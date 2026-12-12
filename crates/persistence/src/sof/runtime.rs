@@ -10,12 +10,14 @@ use std::future::Future;
 use helios_fhir::FhirVersion;
 use serde_json::Value;
 
-use crate::core::sof_runner::{SofError, ViewFilters};
+use crate::core::sof_runner::{SofError, ViewFilters, ViewSlice};
 
-use super::compile_view::build_plan;
+use super::compile_view::build_plan_with_version_pin;
 use super::compiler::{CompileTarget, CompiledQuery, OutputLimitStrategy, SqlDialect, dialect_for};
+use super::decode::ColumnDecode;
 use super::emit::emit_plan;
 use super::ir::{CompartmentFilter, LitValue, PlanNode, ResourceFilter};
+use super::prefilter::{TokenPrefilterCandidate, extract_token_prefilter};
 
 /// Neutral values in SQL slot order. Backend adapters retain their native
 /// representations, especially PostgreSQL timestamps and SQLite numeric constants.
@@ -38,6 +40,8 @@ pub(super) struct PreparedSqlRun {
 pub(super) struct SqlRunPlan {
     plan: PlanNode,
     constants: Vec<LitValue>,
+    columns: Vec<String>,
+    column_decodes: Vec<ColumnDecode>,
     resource_type: String,
     dialect: SqlDialect,
     fhir_version: FhirVersion,
@@ -45,20 +49,31 @@ pub(super) struct SqlRunPlan {
 }
 
 impl SqlRunPlan {
+    #[allow(dead_code)] // used in runtime unit tests
     pub(super) fn compile(
         view: &Value,
         dialect: SqlDialect,
         fhir_version: FhirVersion,
+    ) -> Result<Self, SofError> {
+        Self::compile_with_version_pin(view, dialect, fhir_version, false)
+    }
+
+    pub(super) fn compile_with_version_pin(
+        view: &Value,
+        dialect: SqlDialect,
+        fhir_version: FhirVersion,
+        version_pinned: bool,
     ) -> Result<Self, SofError> {
         let target = match dialect {
             SqlDialect::Sqlite => CompileTarget::Sqlite,
             SqlDialect::Postgres => CompileTarget::Postgres,
         };
         let dial = dialect_for(dialect);
-        let (plan, constants) = build_plan(view, dial.as_ref(), target, fhir_version)?;
+        let (plan, constants) =
+            build_plan_with_version_pin(view, dial.as_ref(), target, fhir_version, version_pinned)?;
         // Emission can reject a computed source (#1862). Check before any
         // group I/O and before an empty-group result could bypass that error.
-        emit_plan(&plan, dial.as_ref())?;
+        let validated = emit_plan(&plan, dial.as_ref())?;
         let resource_type = view["resource"]
             .as_str()
             .expect("build_plan checked ViewDefinition.resource")
@@ -67,11 +82,32 @@ impl SqlRunPlan {
         Ok(Self {
             plan,
             constants,
+            columns: validated.columns,
+            column_decodes: validated.column_decodes,
             resource_type,
             dialect,
             fhir_version,
             limit_strategy,
         })
+    }
+
+    /// Output column names of the compiled plan (available before resolving
+    /// optional `search_index` prefilters).
+    pub(super) fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    /// Output column decode strategies of the compiled plan (available before
+    /// resolving optional `search_index` prefilters).
+    #[allow(dead_code)] // consumed by the SQLite columnar runner
+    pub(super) fn column_decodes(&self) -> &[ColumnDecode] {
+        &self.column_decodes
+    }
+
+    /// Extracts a selective clinical token prefilter candidate from this
+    /// plan's top-level `where` predicates, if eligible.
+    pub(super) fn token_prefilter_candidate(&self) -> Option<TokenPrefilterCandidate> {
+        extract_token_prefilter(&self.plan, &self.resource_type, &self.constants)
     }
 
     /// Finish a view whose group references have already been folded into
@@ -82,7 +118,19 @@ impl SqlRunPlan {
         tenant_id: &str,
         filters: &ViewFilters,
     ) -> Result<PreparedSqlRun, SofError> {
-        self.finish_with(tenant_id, filters, false)
+        self.finish_with(tenant_id, filters, false, None)
+    }
+
+    /// Like [`finish`](Self::finish), optionally attaching a verified
+    /// `search_index` candidate ID list (`prefilter_ids`) alongside the full
+    /// FHIRPath `WHERE` recheck.
+    pub(super) fn finish_with_prefilter(
+        self,
+        tenant_id: &str,
+        filters: &ViewFilters,
+        prefilter_ids: Option<Vec<String>>,
+    ) -> Result<PreparedSqlRun, SofError> {
+        self.finish_with(tenant_id, filters, false, prefilter_ids)
     }
 
     /// Like [`finish`](Self::finish), but the SQL reads one page of resources
@@ -97,38 +145,7 @@ impl SqlRunPlan {
         tenant_id: &str,
         filters: &ViewFilters,
     ) -> Result<PreparedSqlRun, SofError> {
-        self.finish_with(tenant_id, filters, true)
-    }
-
-    /// The view restricted to a list of resource ids: every scan carries
-    /// `r.id = ANY($N::text[])`, where slot `N` is the LAST entry of `params`
-    /// (an empty list the caller replaces). No runtime filter and no `LIMIT`
-    /// apply: this is the statement that keeps a stored copy of the view
-    /// current for the resources a write touched.
-    #[allow(dead_code)] // consumed by the PostgreSQL stored-view maintenance
-    pub(super) fn finish_for_ids(mut self, tenant_id: &str) -> Result<PreparedSqlRun, SofError> {
-        let mut params = vec![
-            RuntimeParam::Text(tenant_id.to_string()),
-            RuntimeParam::Text(self.resource_type.clone()),
-        ];
-        params.extend(self.constants.iter().cloned().map(RuntimeParam::Literal));
-        let refs = push_param(&mut params, RuntimeParam::TextList(Vec::new()));
-        let filter = ResourceFilter {
-            compartment: Some(CompartmentFilter::Owner { refs }),
-            ..ResourceFilter::default()
-        };
-        attach_resource_filter(&mut self.plan, &filter);
-        let emitted = emit_plan(&self.plan, dialect_for(self.dialect).as_ref())?;
-        Ok(PreparedSqlRun {
-            query: CompiledQuery {
-                sql: emitted.sql,
-                columns: emitted.columns,
-                column_decodes: emitted.column_decodes,
-                constants: self.constants,
-            },
-            params,
-            client_limit: None,
-        })
+        self.finish_with(tenant_id, filters, true, None)
     }
 
     fn finish_with(
@@ -136,8 +153,14 @@ impl SqlRunPlan {
         tenant_id: &str,
         filters: &ViewFilters,
         paged: bool,
+        prefilter_ids: Option<Vec<String>>,
     ) -> Result<PreparedSqlRun, SofError> {
         debug_assert!(filters.group.is_empty(), "resolve groups before binding");
+        if paged && filters.slice.is_some() {
+            return Err(SofError::Uncompilable {
+                reason: "cannot combine a peek slice with export paging".to_string(),
+            });
+        }
         let mut params = vec![
             RuntimeParam::Text(tenant_id.to_string()),
             RuntimeParam::Text(self.resource_type.clone()),
@@ -145,11 +168,28 @@ impl SqlRunPlan {
         params.extend(self.constants.iter().cloned().map(RuntimeParam::Literal));
         let mut filter =
             bind_resource_filter(self.fhir_version, &self.resource_type, filters, &mut params);
+        if let Some(ids) = prefilter_ids {
+            let slot = push_param(&mut params, RuntimeParam::TextList(ids));
+            filter.prefilter_ids = Some(slot);
+        }
         if paged {
             // Last, so no existing slot moves.
             let after = push_param(&mut params, RuntimeParam::Text(String::new()));
             let through = push_param(&mut params, RuntimeParam::Text(String::new()));
             filter.id_range = Some((after, through));
+        } else if let Some(slice) = &filters.slice {
+            match slice {
+                ViewSlice::Range { after, through } => {
+                    // Bind the real cursor bounds in the same trailing range slots.
+                    let after_slot = push_param(&mut params, RuntimeParam::Text(after.clone()));
+                    let through_slot = push_param(&mut params, RuntimeParam::Text(through.clone()));
+                    filter.id_range = Some((after_slot, through_slot));
+                }
+                ViewSlice::Ids(ids) => {
+                    let ids_slot = push_param(&mut params, RuntimeParam::TextList(ids.to_vec()));
+                    filter.ids = Some(ids_slot);
+                }
+            }
         }
         attach_resource_filter(&mut self.plan, &filter);
         let emitted = emit_plan(&self.plan, dialect_for(self.dialect).as_ref())?;
@@ -158,7 +198,21 @@ impl SqlRunPlan {
             columns: emitted.columns,
             column_decodes: emitted.column_decodes,
             constants: self.constants,
+            reads_resource_data: emitted.reads_resource_data,
         };
+        // Explicit total order inside a slice page for unionAll/repeat plans,
+        // which emit no outer ORDER BY on their own. Flat and forEach plans
+        // already order by id + occurrence ordinals when `id_range` is set.
+        if filters.slice.is_some()
+            && self.limit_strategy == OutputLimitStrategy::RuntimeOnly
+            && !query.columns.is_empty()
+        {
+            let ordinals = (1..=query.columns.len())
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            query.sql.push_str(&format!("\nORDER BY {ordinals}"));
+        }
         let (sql_limit, client_limit) = if paged {
             (None, filters.limit)
         } else {
@@ -175,31 +229,56 @@ impl SqlRunPlan {
     }
 }
 
-/// One run preamble for both SQL backends. `None` is the existing empty-group
-/// short-circuit, reached only after full compilation and emission validation.
-pub(super) async fn prepare_sql_run<F, Fut>(
+/// Compiles a ViewDefinition and resolves any `group` filter into `patient`,
+/// leaving final SQL emission and optional `search_index` prefiltering to the
+/// runner's execution snapshot. Returns `None` on an empty group short-circuit.
+pub(super) async fn prepare_sql_run_plan<F, Fut>(
     view: &Value,
     dialect: SqlDialect,
     fhir_version: FhirVersion,
-    tenant_id: &str,
     mut filters: ViewFilters,
     load_groups: F,
-) -> Result<Option<PreparedSqlRun>, SofError>
+) -> Result<Option<(SqlRunPlan, ViewFilters)>, SofError>
 where
     F: FnOnce(Vec<String>) -> Fut,
     Fut: Future<Output = Result<Vec<Value>, SofError>>,
 {
     // A run restricted to one stored version (#2254) reads the view in that
     // version too: its field types and compartment definitions apply.
+    let version_pinned = filters.fhir_version.is_some();
     let fhir_version = filters.fhir_version.unwrap_or(fhir_version);
-    let plan = SqlRunPlan::compile(view, dialect, fhir_version)?;
+    let plan = SqlRunPlan::compile_with_version_pin(view, dialect, fhir_version, version_pinned)?;
     if !filters.group.is_empty() {
         let documents = load_groups(filters.group.clone()).await?;
         if !resolve_group_filter(&mut filters, &documents) {
             return Ok(None);
         }
     }
-    plan.finish(tenant_id, &filters).map(Some)
+    Ok(Some((plan, filters)))
+}
+
+/// One run preamble for both SQL backends. `None` is the existing empty-group
+/// short-circuit, reached only after full compilation and emission validation.
+#[allow(dead_code)] // kept for existing callers and tests without prefiltering
+pub(super) async fn prepare_sql_run<F, Fut>(
+    view: &Value,
+    dialect: SqlDialect,
+    fhir_version: FhirVersion,
+    tenant_id: &str,
+    filters: ViewFilters,
+    load_groups: F,
+) -> Result<Option<PreparedSqlRun>, SofError>
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<Value>, SofError>>,
+{
+    let Some((plan, filters)) =
+        prepare_sql_run_plan(view, dialect, fhir_version, filters, load_groups).await?
+    else {
+        return Ok(None);
+    };
+    plan.finish_with_prefilter(tenant_id, &filters, None)
+        .map(Some)
 }
 
 /// [`prepare_sql_run`] for one page of an id-ordered export read; see
@@ -219,8 +298,9 @@ where
 {
     // A run restricted to one stored version (#2254) reads the view in that
     // version too: its field types and compartment definitions apply.
+    let version_pinned = filters.fhir_version.is_some();
     let fhir_version = filters.fhir_version.unwrap_or(fhir_version);
-    let plan = SqlRunPlan::compile(view, dialect, fhir_version)?;
+    let plan = SqlRunPlan::compile_with_version_pin(view, dialect, fhir_version, version_pinned)?;
     if !filters.group.is_empty() {
         let documents = load_groups(filters.group.clone()).await?;
         if !resolve_group_filter(&mut filters, &documents) {
@@ -317,6 +397,8 @@ fn bind_resource_filter(
         fhir_version: stored_version,
         compartment,
         id_range: None,
+        ids: None,
+        prefilter_ids: None,
     }
 }
 
@@ -616,9 +698,9 @@ mod tests {
             } else {
                 ("?4", "?5")
             };
-            // PostgreSQL scans the table as `res` (`r` is the detoasted copy).
+            // Single-read flat view scans `resources r` directly on both dialects.
             let (collation, r) = if dialect == SqlDialect::Postgres {
-                ("\"C\"", "res")
+                ("\"C\"", "r")
             } else {
                 ("BINARY", "r")
             };

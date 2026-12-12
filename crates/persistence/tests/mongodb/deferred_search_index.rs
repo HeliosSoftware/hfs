@@ -5002,13 +5002,80 @@ async fn migrating_from_v12_creates_the_ledger_collection_and_index() {
 // The backlog and the post-commit step as numbers (#2034, #2036)
 // ---------------------------------------------------------------------------
 
-/// Plants a ledger document created `age` ago and due now, naming a resource
-/// that does not exist (a repair that takes it finds nothing marked and clears
-/// it).
-async fn plant_aged_chunk(db: &mongodb::Database, tenant_id: &str, bundle_id: &str, age: Duration) {
+/// Verifies that every ledger document in `db` was stamped near `now` (within
+/// +/- 60 s, proving the transaction populated `created_at` and `not_before`)
+/// and shifts both timestamps earlier by `by`.
+///
+/// Tests that assert a non-zero `oldest_pending` age and immediately follow
+/// with a `Duration::ZERO` repair pass use this instead of a short wall-clock
+/// sleep: if `CLOCK_REALTIME` steps backwards (for example during an NTP or VM
+/// time-sync adjustment), a 250 ms-old `not_before` lands in the future,
+/// clamping `oldest_pending` to `0ns` and causing `Duration::ZERO` repair to
+/// skip the document.
+async fn backdate_ledger_documents(db: &mongodb::Database, by: Duration) {
+    let ledger = db.collection::<Document>("search_index_pending");
+    let now_ms = mongodb::bson::DateTime::now().timestamp_millis();
+    let shift_ms = i64::try_from(by.as_millis()).expect("backdate fits in i64 ms");
+    let docs: Vec<Document> = ledger
+        .find(doc! {})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        !docs.is_empty(),
+        "expected at least one ledger document to backdate"
+    );
+    for doc in docs {
+        let id = doc.get("_id").expect("ledger document has _id").clone();
+        let created_ms = doc
+            .get_datetime("created_at")
+            .expect("ledger document has created_at")
+            .timestamp_millis();
+        let not_before_ms = doc
+            .get_datetime("not_before")
+            .expect("ledger document has not_before")
+            .timestamp_millis();
+        assert!(
+            (now_ms - created_ms).abs() < 60_000,
+            "created_at should be stamped near now: created_ms={created_ms} now_ms={now_ms}"
+        );
+        assert!(
+            (now_ms - not_before_ms).abs() < 60_000,
+            "not_before should be stamped near now: not_before_ms={not_before_ms} now_ms={now_ms}"
+        );
+        ledger
+            .update_one(
+                doc! { "_id": id },
+                doc! {
+                    "$set": {
+                        "created_at": mongodb::bson::DateTime::from_millis(created_ms - shift_ms),
+                        "not_before": mongodb::bson::DateTime::from_millis(not_before_ms - shift_ms),
+                    }
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// Plants a ledger document created `age` ago and due `not_before_ago` ago,
+/// naming a resource that does not exist (a repair that takes it finds nothing
+/// marked and clears it).
+async fn plant_aged_chunk(
+    db: &mongodb::Database,
+    tenant_id: &str,
+    bundle_id: &str,
+    age: Duration,
+    not_before_ago: Duration,
+) {
     let now = mongodb::bson::DateTime::now();
     let created = mongodb::bson::DateTime::from_millis(
         now.timestamp_millis() - i64::try_from(age.as_millis()).unwrap(),
+    );
+    let not_before = mongodb::bson::DateTime::from_millis(
+        now.timestamp_millis() - i64::try_from(not_before_ago.as_millis()).unwrap(),
     );
     db.collection::<Document>("search_index_pending")
         .insert_one(doc! {
@@ -5019,7 +5086,7 @@ async fn plant_aged_chunk(db: &mongodb::Database, tenant_id: &str, bundle_id: &s
             "chunks": 1_i32,
             "entries": 1_i64,
             "created_at": created,
-            "not_before": now,
+            "not_before": not_before,
             "attempts": 0_i32,
             "refs": ["Patient/planted-aged"],
         })
@@ -5079,7 +5146,8 @@ async fn a_repair_pass_reports_the_backlog_and_the_age_of_its_oldest_document() 
     };
     let resources = located(&result);
     assert_eq!(ledger_count(&backend).await, 1);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let db = raw_db(&backend).await;
+    backdate_ledger_documents(&db, Duration::from_secs(30)).await;
     let report = backend
         .repair_deferred_search_index(one_hour, 10)
         .await
@@ -5091,15 +5159,22 @@ async fn a_repair_pass_reports_the_backlog_and_the_age_of_its_oldest_document() 
     );
     let age = report.oldest_pending.expect("one document is owed");
     assert!(
-        age >= Duration::from_millis(200) && age < Duration::from_secs(60),
-        "a document left a moment ago: {age:?}"
+        age >= Duration::from_secs(10) && age < Duration::from_secs(120),
+        "a document aged by 30 s: {age:?}"
     );
 
     // An older document makes the oldest the planted one, by `created_at`:
-    // its `not_before` is now, so the order of the repair's own query (by
-    // `not_before`) would have put it last.
-    let db = raw_db(&backend).await;
-    plant_aged_chunk(&db, tenant_id, "backlog-old", one_hour).await;
+    // its `not_before` is 15 s ago (newer than the Bundle document's 30 s), so
+    // the order of the repair's own query (by `not_before`) still puts it last
+    // while leaving room for backward wall-clock adjustments.
+    plant_aged_chunk(
+        &db,
+        tenant_id,
+        "backlog-old",
+        one_hour,
+        Duration::from_secs(15),
+    )
+    .await;
     let report = backend
         .repair_deferred_search_index(one_hour, 10)
         .await
@@ -5111,7 +5186,7 @@ async fn a_repair_pass_reports_the_backlog_and_the_age_of_its_oldest_document() 
     );
     let age = report.oldest_pending.expect("two documents are owed");
     assert!(
-        age >= one_hour && age < one_hour + Duration::from_secs(60),
+        age >= one_hour - Duration::from_secs(15) && age < one_hour + Duration::from_secs(60),
         "the planted document is the oldest: {age:?}"
     );
 
@@ -5355,8 +5430,12 @@ async fn the_step_and_the_repair_publish_the_deferred_index_metrics() {
         "{text}"
     );
 
-    // A pass that takes nothing publishes the backlog.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // A pass that takes nothing publishes the backlog. Backdating the ledger
+    // document by 30 s (after asserting the transaction stamped it near now)
+    // keeps both the oldest-age gauge and the subsequent `Duration::ZERO`
+    // repair pass immune to backward wall-clock steps.
+    let db = raw_db(&backend).await;
+    backdate_ledger_documents(&db, Duration::from_secs(30)).await;
     let report = backend
         .repair_deferred_search_index(Duration::from_secs(3600), 10)
         .await
@@ -5373,7 +5452,7 @@ async fn the_step_and_the_repair_publish_the_deferred_index_metrics() {
         "mongodb_deferred_search_index_oldest_pending_seconds",
     )
     .expect("the oldest age is published");
-    assert!((0.2..60.0).contains(&oldest), "{oldest}\n{text}");
+    assert!((10.0..120.0).contains(&oldest), "{oldest}\n{text}");
 
     // A pass that finishes it empties both gauges and counts no failure.
     let repair = same_db_backend(&backend, "def-metrics-repair")
@@ -5427,14 +5506,94 @@ const SECOND_CHUNK: usize = 40;
 /// The code every Observation of a [`two_chunk_bundle`] carries.
 const TWO_CHUNK_CODE: &str = "two-chunk-code";
 
-/// The tests of a [`two_chunk_bundle`] take turns. Each Bundle is 5,040 entries,
-/// a transaction of some tens of MB on a test mongod whose WiredTiger cache is
-/// 0.25 GB, and each test has a backend of its own, so nothing else keeps them
-/// from running together: four at once roll each other back for cache pressure
-/// ("rolled back for eviction") and a Bundle that holds the whole admission room
-/// is not replayed for it (#1895), so it fails as a lone eviction. Alone, a
-/// Bundle commits (measured: about 14-24 s in a debug build).
+/// The tests of a [`two_chunk_bundle`] take turns on a dedicated 1 GB replica
+/// set ([`two_chunk_mongod_url`]). Each Bundle is 5,040 entries (~25+ MB of
+/// dirty WiredTiger updates across `resources`, `resource_history`, indexes,
+/// two ledger documents and the oplog). On the harness's shared 0.25 GB
+/// WiredTiger cache, concurrent activity from the rest of the suite pushed
+/// these transactions past WiredTiger's eviction triggers (`WriteConflict` 112
+/// `"Cache capacity has overflown"` / `"Transaction has the oldest pinned
+/// transaction ID"`), ending a lone backend's Bundle without replay (#1895).
+/// Isolating them onto one dedicated 1 GB server (matching
+/// `bundle_create_chunks::own_mongod`, #2377) keeps both these tests and the
+/// shared 0.25 GB server free of cross-test cache pressure; `TWO_CHUNK_TURN`
+/// serialises the four tests' transactions and failpoints on that server.
+const TWO_CHUNK_WT_CACHE_GB: &str = "1";
+
+struct TwoChunkMongod {
+    url: String,
+    /// Kept alive for the binary; removed at process exit by `container_cleanup`.
+    _container: testcontainers::ContainerAsync<testcontainers_modules::mongo::Mongo>,
+}
+
+static TWO_CHUNK_MONGOD: tokio::sync::OnceCell<Option<TwoChunkMongod>> =
+    tokio::sync::OnceCell::const_new();
+
 static TWO_CHUNK_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Returns the URL of the shared dedicated 1 GB replica set for the
+/// [`two_chunk_bundle`] tests, starting it once on first use.
+async fn two_chunk_mongod_url(test: &str) -> Option<String> {
+    let server = TWO_CHUNK_MONGOD
+        .get_or_init(|| async {
+            let started = shared_mongo::start_dedicated_replica_set(
+                TWO_CHUNK_WT_CACHE_GB,
+                &[
+                    "--oplogSize",
+                    "128",
+                    "--setParameter",
+                    "enableTestCommands=1",
+                    "--setParameter",
+                    "minSnapshotHistoryWindowInSeconds=5",
+                ],
+            )
+            .await;
+            match started {
+                Ok((container, url)) => {
+                    eprintln!(
+                        "{test}: dedicated two-chunk mongod ({TWO_CHUNK_WT_CACHE_GB} GB WiredTiger cache) at {url}"
+                    );
+                    Some(TwoChunkMongod {
+                        url,
+                        _container: container,
+                    })
+                }
+                Err(shared_mongo::DedicatedMongodError::NotStarted(error)) => {
+                    skip_or_fail_unavailable(&format!(
+                        "{test}: dedicated two-chunk Mongo container did not start ({error})"
+                    ));
+                    None
+                }
+                Err(shared_mongo::DedicatedMongodError::NoAddress(error)) => {
+                    skip_or_fail_unavailable(&format!(
+                        "{test}: dedicated two-chunk Mongo container has no reachable address ({error})"
+                    ));
+                    None
+                }
+            }
+        })
+        .await;
+    server.as_ref().map(|s| s.url.clone())
+}
+
+async fn two_chunk_backend(
+    name: &str,
+    db_prefix: &str,
+    app: &str,
+    configure: impl FnOnce(&mut MongoBackendConfig),
+) -> Option<(String, MongoBackend)> {
+    let url = two_chunk_mongod_url(name).await?;
+    let backend = deferred_backend_at(&url, db_prefix, app, Some(THRESHOLD), configure)
+        .await
+        .unwrap_or_else(|| panic!("{name}: no backend on dedicated two-chunk mongod at {url}"));
+    Some((url, backend))
+}
+
+async fn drop_two_chunk_db(backend: &MongoBackend) {
+    if let Ok(db) = backend.get_database().await {
+        let _ = db.drop().await;
+    }
+}
 
 /// The MRN of Patient `k` of a [`two_chunk_bundle`].
 fn two_chunk_mrn(k: usize) -> String {
@@ -5692,10 +5851,9 @@ const STEP_DONE: &str = "search rows written after commit";
 async fn a_two_chunk_bundle_writes_two_ledger_documents_and_clears_both() {
     const NAME: &str = "a_two_chunk_bundle_writes_two_ledger_documents_and_clears_both";
     let _turn = TWO_CHUNK_TURN.lock().await;
-    let Some(backend) =
-        deferred_backend("def_two_chunks", "def-two-chunks", Some(THRESHOLD), |_| {}).await
+    let Some((_url, backend)) =
+        two_chunk_backend(NAME, "def_two_chunks", "def-two-chunks", |_| {}).await
     else {
-        eprintln!("Skipping {NAME} (requires Docker or HFS_TEST_MONGODB_URL)");
         return;
     };
     let tenant = create_tenant("def-two-chunks");
@@ -5773,6 +5931,7 @@ async fn a_two_chunk_bundle_writes_two_ledger_documents_and_clears_both() {
         "{}",
         done[0]
     );
+    drop_two_chunk_db(&backend).await;
 }
 
 /// The state of a [`two_chunk_bundle`] whose step finished none of its batches:
@@ -5834,6 +5993,7 @@ async fn repair_finishes_the_bundle(
     );
     assert_eq!(ledger_count(backend).await, 0);
     assert_two_chunk_bundle_indexed(backend, tenant).await;
+    drop_two_chunk_db(backend).await;
 }
 
 /// The step's left-work WARN of the test, which must be the only one.
@@ -5853,7 +6013,11 @@ async fn a_two_chunk_bundle_cut_before_its_first_batch_leaves_both_documents_to_
     const NAME: &str =
         "a_two_chunk_bundle_cut_before_its_first_batch_leaves_both_documents_to_the_repair";
     let _turn = TWO_CHUNK_TURN.lock().await;
-    let Some(backend) = cut_by_the_deadline("def_two_cut", "def-two-cut").await else {
+    let Some((_url, backend)) = two_chunk_backend(NAME, "def_two_cut", "def-two-cut", |c| {
+        c.bundle_transaction_deadline = Some(Duration::from_millis(1));
+    })
+    .await
+    else {
         return;
     };
     let tenant = create_tenant("def-two-cut");
@@ -5902,16 +6066,15 @@ async fn a_two_chunk_bundle_whose_second_chunk_fails_keeps_only_the_second_docum
     const NAME: &str = "a_two_chunk_bundle_whose_second_chunk_fails_keeps_only_the_second_document";
     let _turn = TWO_CHUNK_TURN.lock().await;
     let app = "fp-def-two-second";
-    let Some(backend) = deferred_backend("def_two_second", app, Some(THRESHOLD), |_| {}).await
-    else {
-        eprintln!("Skipping {NAME} (requires Docker or HFS_TEST_MONGODB_URL)");
+    let Some((url, backend)) = two_chunk_backend(NAME, "def_two_second", app, |_| {}).await else {
         return;
     };
     let tenant = create_tenant("def-two-second");
     let tenant_id = tenant.tenant_id().as_str();
     // A catalog `update` of a type's first write would count against `skip`.
     record_missing_fingerprints(&backend).await;
-    let Some(fail_point) = FailPoint::enable(
+    let Some(fail_point) = FailPoint::enable_at(
+        &url,
         app,
         doc! { "failCommands": ["update"], "errorCode": 2 },
         doc! { "skip": FIRST_CHUNK_BATCHES as i64 },
@@ -5996,14 +6159,13 @@ async fn a_two_chunk_bundle_whose_first_batch_fails_leaves_both_documents_to_the
         "a_two_chunk_bundle_whose_first_batch_fails_leaves_both_documents_to_the_repair";
     let _turn = TWO_CHUNK_TURN.lock().await;
     let app = "fp-def-two-first";
-    let Some(backend) = deferred_backend("def_two_first", app, Some(THRESHOLD), |_| {}).await
-    else {
-        eprintln!("Skipping {NAME} (requires Docker or HFS_TEST_MONGODB_URL)");
+    let Some((url, backend)) = two_chunk_backend(NAME, "def_two_first", app, |_| {}).await else {
         return;
     };
     let tenant = create_tenant("def-two-first");
     record_missing_fingerprints(&backend).await;
-    let Some(fail_point) = FailPoint::enable(
+    let Some(fail_point) = FailPoint::enable_at(
+        &url,
         app,
         doc! { "failCommands": ["update"], "errorCode": 2 },
         doc! { "times": 100 },

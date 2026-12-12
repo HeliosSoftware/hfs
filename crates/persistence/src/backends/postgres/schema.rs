@@ -15,13 +15,36 @@ use crate::error::{BackendError, StorageResult};
 ///
 /// A build refuses to start on a database that records a newer version, and
 /// never lowers the recorded one (#2367).
-pub const SCHEMA_VERSION: i32 = 59;
+pub const SCHEMA_VERSION: i32 = 60;
 
 /// Advisory-lock key serializing schema migration across HFS instances sharing
 /// one database. Arbitrary but must stay stable across releases.
 const MIGRATION_LOCK_KEY: i64 = 0x4846_5300_4d49_4752; // "HFS\0MIGR"
 const MIGRATION_LOCK_RETRY_DELAY: Duration = Duration::from_millis(100);
 const POST_MIGRATION_ANALYZE_TIMEOUT: &str = "30s";
+
+/// Lock timeout when dropping legacy 0.2.12 stored ViewDefinition objects.
+pub(crate) const LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Initial interval between background retries when startup cleanup of legacy
+/// 0.2.12 stored ViewDefinition objects fails (e.g. lock timeout). Doubles on
+/// each retry up to [`LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL`].
+pub(crate) const LEGACY_STORED_VIEW_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum backoff interval between background retries of legacy 0.2.12 stored
+/// ViewDefinition cleanup.
+const LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// Outcome of [`initialize_schema_with_patient_export_index`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SchemaInitOutcome {
+    /// True only for a verified usable patient export candidate index.
+    pub(crate) patient_export_index_ready: bool,
+    /// True when startup cleanup of legacy 0.2.12 stored ViewDefinition objects
+    /// failed with a retryable error and the caller should retry in the
+    /// background.
+    pub(crate) legacy_stored_views_retry_needed: bool,
+}
 
 #[cfg(test)]
 tokio::task_local! {
@@ -133,36 +156,11 @@ async fn require_supported_schema_version(
 /// cancellation while waiting cannot strand a newly acquired session lock.
 #[cfg(test)]
 pub async fn initialize_schema(client: &mut deadpool_postgres::Client) -> StorageResult<()> {
-    initialize_schema_with_patient_export_index(client, true)
-        .await
-        .map(|_| ())
-}
-
-/// Initializes the schema and optionally builds the patient export candidate index.
-/// Audit-only PostgreSQL instances do not need this large index; search-offloaded
-/// ones do, because `$export` still reads compartments from PostgreSQL (#1663).
-/// The returned capability is true only for a verified usable index. A server
-/// older than PostgreSQL 14 is refused first ([`MIN_SERVER_VERSION_NUM`]). A
-/// database that records a newer schema_version than [`SCHEMA_VERSION`] is
-/// refused next, under the migration lock and before anything is changed, so
-/// neither the migrations nor the ensure steps below run on it (#2367).
-pub async fn initialize_schema_with_patient_export_index(
-    client: &mut deadpool_postgres::Client,
-    build_patient_export_index: bool,
-) -> StorageResult<bool> {
     require_supported_server(client).await?;
     acquire_migration_lock(client).await?;
 
-    let result = async {
-        run_migrations(client).await?;
-        ensure_legacy_composite_index(client).await?;
-        if build_patient_export_index {
-            ensure_patient_export_index(client).await
-        } else {
-            Ok(false)
-        }
-    }
-    .await;
+    let result =
+        run_schema_init_locked(client, true, true, LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT).await;
 
     // Release even on failure; the connection may be recycled into the pool.
     if let Err(e) = client
@@ -172,7 +170,638 @@ pub async fn initialize_schema_with_patient_export_index(
         tracing::warn!("Failed to release migration advisory lock: {}", e);
     }
 
+    result.map(|_| ())
+}
+
+async fn run_schema_init_locked(
+    client: &mut deadpool_postgres::Client,
+    build_patient_export_index: bool,
+    cleanup_legacy_stored_views: bool,
+    legacy_cleanup_lock_timeout: Duration,
+) -> StorageResult<SchemaInitOutcome> {
+    run_migrations(client).await?;
+    ensure_legacy_composite_index(client).await?;
+    ensure_search_index_dirty_table(client).await?;
+    let patient_export_index_ready = if build_patient_export_index {
+        ensure_patient_export_index(client).await?
+    } else {
+        false
+    };
+    let legacy_stored_views_retry_needed = if cleanup_legacy_stored_views {
+        drop_legacy_stored_view_objects(client, legacy_cleanup_lock_timeout).await
+            == LegacyCleanupStatus::Retry
+    } else {
+        false
+    };
+    Ok(SchemaInitOutcome {
+        patient_export_index_ready,
+        legacy_stored_views_retry_needed,
+    })
+}
+
+/// Initializes the schema, optionally builds the patient export candidate
+/// index, and optionally cleans up legacy 0.2.12 stored ViewDefinition objects.
+/// Audit-only PostgreSQL instances pass `false` for both flags: they do not
+/// need the large export index (#1663), and 0.2.12 never installed stored
+/// views on audit-only backends. Search-offloaded primaries still pass `true`
+/// because `$export` reads compartments from PostgreSQL. The returned
+/// capability is true only for a verified usable index. A server older than
+/// PostgreSQL 14 is refused first ([`MIN_SERVER_VERSION_NUM`]). A database
+/// that records a newer schema_version than [`SCHEMA_VERSION`] is refused
+/// next, under the migration lock and before anything is changed, so neither
+/// the migrations, the ensure steps, nor the legacy stored-view cleanup run on
+/// it (#2367).
+///
+/// Takes `client` by value so that if releasing the migration advisory lock
+/// fails (for example after a connection error during cleanup), the session is
+/// discarded instead of returned to the pool while still holding the lock.
+pub(crate) async fn initialize_schema_with_patient_export_index(
+    mut client: deadpool_postgres::Client,
+    build_patient_export_index: bool,
+    cleanup_legacy_stored_views: bool,
+    legacy_cleanup_lock_timeout: Duration,
+) -> StorageResult<SchemaInitOutcome> {
+    require_supported_server(&client).await?;
+    acquire_migration_lock(&client).await?;
+
+    let result = run_schema_init_locked(
+        &mut client,
+        build_patient_export_index,
+        cleanup_legacy_stored_views,
+        legacy_cleanup_lock_timeout,
+    )
+    .await;
+
+    unlock_migration_lock_or_discard(client).await;
+
     result
+}
+
+/// Advisory-lock namespace ("HFSV") and transaction lock key used by HFS
+/// 0.2.12's `enable_stored_views` / `disable_stored_views`.
+const LEGACY_STORED_VIEW_LOCK_NAMESPACE: i32 = 0x4846_5356;
+const LEGACY_STORED_VIEW_INSTALL_LOCK_KEY: i32 = 2;
+
+/// Statement triggers on `resources` installed by HFS 0.2.12 stored views.
+const LEGACY_STORED_VIEW_TRIGGERS: &[&str] = &[
+    "hfs_sof_views_insert",
+    "hfs_sof_views_update",
+    "hfs_sof_views_delete",
+    "hfs_sof_views_truncate",
+];
+
+/// Zero-argument trigger functions installed by HFS 0.2.12 stored views.
+const LEGACY_STORED_VIEW_FUNCTIONS: &[&str] =
+    &["hfs_sof_views_maintain", "hfs_sof_views_truncated"];
+
+/// Database-wide schema holding HFS 0.2.12 generated stored-view tables.
+const LEGACY_STORED_VIEW_SCHEMA: &str = "hfs_sof_views";
+
+/// Catalog tables installed by HFS 0.2.12 stored views, in drop order.
+const LEGACY_STORED_VIEW_TABLES: &[&str] = &[
+    "sof_stored_view_pending",
+    "sof_stored_view_stale",
+    "sof_stored_views",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyCleanupStatus {
+    /// Cleanup finished (nothing existed, every present object was dropped, or
+    /// a non-retryable error was logged and automatic retries were stopped).
+    Done,
+    /// A retryable error occurred (lock timeout, canceled query, or connection
+    /// failure); retry in the background with backoff.
+    Retry,
+}
+
+/// Present legacy 0.2.12 stored-view objects with their resolved namespaces.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PresentLegacyStoredViews {
+    /// `(resources_schema, trigger_name)` in drop order.
+    triggers: Vec<(String, String)>,
+    /// `(schema, function_name)` in drop order.
+    functions: Vec<(String, String)>,
+    /// Whether the database-wide `hfs_sof_views` schema exists.
+    schema: bool,
+    /// `(schema, table_name)` in drop order.
+    tables: Vec<(String, String)>,
+}
+
+impl PresentLegacyStoredViews {
+    fn tx1_is_empty(&self) -> bool {
+        self.triggers.is_empty() && self.functions.is_empty()
+    }
+
+    fn tx2_is_empty(&self) -> bool {
+        !self.schema && self.tables.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tx1_is_empty() && self.tx2_is_empty()
+    }
+
+    /// Transaction 1: triggers on `resources` and the two trigger functions,
+    /// keeping the `ACCESS EXCLUSIVE` lock on `resources` as brief as possible.
+    fn tx1_sql(&self) -> String {
+        let mut sql = String::new();
+        for (nsp, name) in &self.triggers {
+            sql.push_str(&format!(
+                "DROP TRIGGER IF EXISTS {} ON {};\n",
+                quote_pg_ident(name),
+                quote_pg_qualified(nsp, "resources"),
+            ));
+        }
+        for (nsp, name) in &self.functions {
+            sql.push_str(&format!(
+                "DROP FUNCTION IF EXISTS {}();\n",
+                quote_pg_qualified(nsp, name),
+            ));
+        }
+        sql
+    }
+
+    /// Transaction 2: the `hfs_sof_views` schema (`CASCADE`) and the three
+    /// catalog tables (`pending`, `stale`, `catalog`).
+    fn tx2_sql(&self) -> String {
+        let mut sql = String::new();
+        if self.schema {
+            sql.push_str(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE;\n",
+                quote_pg_ident(LEGACY_STORED_VIEW_SCHEMA),
+            ));
+        }
+        for (nsp, name) in &self.tables {
+            sql.push_str(&format!(
+                "DROP TABLE IF EXISTS {};\n",
+                quote_pg_qualified(nsp, name),
+            ));
+        }
+        sql
+    }
+
+    fn tx1_labels(&self) -> Vec<String> {
+        let mut labels = Vec::with_capacity(self.triggers.len() + self.functions.len());
+        for (nsp, name) in &self.triggers {
+            labels.push(format!("trigger {name} on {nsp}.resources"));
+        }
+        for (nsp, name) in &self.functions {
+            labels.push(format!("function {nsp}.{name}()"));
+        }
+        labels
+    }
+
+    fn tx2_labels(&self) -> Vec<String> {
+        let mut labels = Vec::with_capacity(usize::from(self.schema) + self.tables.len());
+        if self.schema {
+            labels.push(format!("schema {LEGACY_STORED_VIEW_SCHEMA}"));
+        }
+        for (nsp, name) in &self.tables {
+            labels.push(format!("table {nsp}.{name}"));
+        }
+        labels
+    }
+
+    fn all_labels(&self) -> Vec<String> {
+        let mut labels = self.tx1_labels();
+        labels.extend(self.tx2_labels());
+        labels
+    }
+}
+
+fn quote_pg_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn quote_pg_qualified(schema: &str, name: &str) -> String {
+    format!("{}.{}", quote_pg_ident(schema), quote_pg_ident(name))
+}
+
+fn format_pg_timeout(duration: Duration) -> String {
+    let millis = duration.as_millis().max(1);
+    if millis.is_multiple_of(1_000) {
+        format!("{}s", millis / 1_000)
+    } else {
+        format!("{millis}ms")
+    }
+}
+
+fn next_legacy_cleanup_backoff(current: Duration, max: Duration) -> Duration {
+    current.saturating_mul(2).min(max.max(current))
+}
+
+fn is_retryable_sqlstate(code: &tokio_postgres::error::SqlState) -> bool {
+    *code == tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE
+        || *code == tokio_postgres::error::SqlState::QUERY_CANCELED
+        || *code == tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED
+        || *code == tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
+        || code.code().starts_with("08")
+        || *code == tokio_postgres::error::SqlState::ADMIN_SHUTDOWN
+        || *code == tokio_postgres::error::SqlState::CRASH_SHUTDOWN
+        || *code == tokio_postgres::error::SqlState::CANNOT_CONNECT_NOW
+}
+
+fn is_retryable_pg_error(error: &tokio_postgres::Error) -> bool {
+    match error.code() {
+        Some(code) => is_retryable_sqlstate(code),
+        // No PostgreSQL SQLSTATE means a transport/connection/closed error.
+        None => true,
+    }
+}
+
+fn all_legacy_candidate_labels() -> String {
+    let mut labels = Vec::new();
+    for name in LEGACY_STORED_VIEW_TRIGGERS {
+        labels.push(format!("trigger {name}"));
+    }
+    for name in LEGACY_STORED_VIEW_FUNCTIONS {
+        labels.push(format!("function {name}()"));
+    }
+    labels.push(format!("schema {LEGACY_STORED_VIEW_SCHEMA}"));
+    for name in LEGACY_STORED_VIEW_TABLES {
+        labels.push(format!("table {name}"));
+    }
+    labels.join(", ")
+}
+
+async fn probe_legacy_stored_view_objects(
+    client: &deadpool_postgres::Client,
+) -> Result<PresentLegacyStoredViews, tokio_postgres::Error> {
+    let triggers = LEGACY_STORED_VIEW_TRIGGERS.to_vec();
+    let functions = LEGACY_STORED_VIEW_FUNCTIONS.to_vec();
+    let tables = LEGACY_STORED_VIEW_TABLES.to_vec();
+
+    let rows = client
+        .query(
+            "WITH target_resources AS (
+                 SELECT c.oid, n.nspname::text AS nspname
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.oid = to_regclass('resources')
+             ),
+             target_namespaces AS (
+                 SELECT DISTINCT nspname
+                 FROM (
+                     SELECT current_schema()::text AS nspname
+                     UNION
+                     SELECT nspname FROM target_resources
+                 ) s
+                 WHERE nspname IS NOT NULL
+             )
+             SELECT 'trigger'::text AS kind, r.nspname, t.tgname::text AS name
+             FROM pg_trigger t
+             JOIN target_resources r ON r.oid = t.tgrelid
+             WHERE NOT t.tgisinternal
+               AND t.tgname = ANY($1::text[])
+             UNION ALL
+             SELECT 'function'::text, n.nspname::text, p.proname::text
+             FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+             WHERE n.nspname IN (SELECT nspname FROM target_namespaces)
+               AND p.prokind = 'f'
+               AND p.pronargs = 0
+               AND p.prorettype = 'trigger'::regtype
+               AND p.proname = ANY($2::text[])
+             UNION ALL
+             SELECT 'schema'::text, ''::text, n.nspname::text
+             FROM pg_namespace n
+             WHERE n.nspname = $3
+             UNION ALL
+             SELECT 'table'::text, n.nspname::text, c.relname::text
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname IN (SELECT nspname FROM target_namespaces)
+               AND c.relname = ANY($4::text[])
+               AND c.relkind IN ('r', 'p')",
+            &[&triggers, &functions, &LEGACY_STORED_VIEW_SCHEMA, &tables],
+        )
+        .await?;
+
+    let mut raw_triggers = Vec::new();
+    let mut raw_functions = Vec::new();
+    let mut schema = false;
+    let mut raw_tables = Vec::new();
+
+    for row in rows {
+        let kind: String = row.get(0);
+        let nsp: String = row.get(1);
+        let name: String = row.get(2);
+        match kind.as_str() {
+            "trigger" => raw_triggers.push((nsp, name)),
+            "function" => raw_functions.push((nsp, name)),
+            "schema" => schema = true,
+            "table" => raw_tables.push((nsp, name)),
+            _ => {}
+        }
+    }
+
+    let order_by = |mut items: Vec<(String, String)>, order: &[&str]| {
+        items.sort_by(|(nsp_a, name_a), (nsp_b, name_b)| {
+            let pos_a = order.iter().position(|n| n == name_a).unwrap_or(usize::MAX);
+            let pos_b = order.iter().position(|n| n == name_b).unwrap_or(usize::MAX);
+            pos_a.cmp(&pos_b).then_with(|| nsp_a.cmp(nsp_b))
+        });
+        items
+    };
+
+    Ok(PresentLegacyStoredViews {
+        triggers: order_by(raw_triggers, LEGACY_STORED_VIEW_TRIGGERS),
+        functions: order_by(raw_functions, LEGACY_STORED_VIEW_FUNCTIONS),
+        schema,
+        tables: order_by(raw_tables, LEGACY_STORED_VIEW_TABLES),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyTx2Outcome {
+    Dropped,
+    TriggersReappeared,
+}
+
+async fn run_legacy_drop_tx1(
+    client: &mut deadpool_postgres::Client,
+    lock_timeout: Duration,
+    sql: &str,
+) -> Result<(), tokio_postgres::Error> {
+    let timeout_str = format_pg_timeout(lock_timeout);
+    let tx = client.transaction().await?;
+    let exec_result = async {
+        tx.batch_execute(&format!(
+            "SET LOCAL statement_timeout = 0;\n\
+             SET LOCAL lock_timeout = '{timeout_str}';\n\
+             SELECT pg_advisory_xact_lock({LEGACY_STORED_VIEW_LOCK_NAMESPACE}, {LEGACY_STORED_VIEW_INSTALL_LOCK_KEY});"
+        ))
+        .await?;
+        tx.batch_execute(sql).await
+    }
+    .await;
+    if let Err(e) = exec_result {
+        let _ = tx.rollback().await;
+        return Err(e);
+    }
+    tx.commit().await
+}
+
+async fn run_legacy_drop_tx2(
+    client: &mut deadpool_postgres::Client,
+    lock_timeout: Duration,
+    sql: &str,
+) -> Result<LegacyTx2Outcome, tokio_postgres::Error> {
+    let timeout_str = format_pg_timeout(lock_timeout);
+    let triggers = LEGACY_STORED_VIEW_TRIGGERS.to_vec();
+    let tx = client.transaction().await?;
+    let exec_result: Result<LegacyTx2Outcome, tokio_postgres::Error> = async {
+        tx.batch_execute(&format!(
+            "SET LOCAL statement_timeout = 0;\n\
+             SET LOCAL lock_timeout = '{timeout_str}';\n\
+             SELECT pg_advisory_xact_lock({LEGACY_STORED_VIEW_LOCK_NAMESPACE}, {LEGACY_STORED_VIEW_INSTALL_LOCK_KEY});"
+        ))
+        .await?;
+        // A 0.2.12 node still in its install-retry loop may have recreated the
+        // triggers between Tx1 and Tx2. Never drop catalog tables while a
+        // trigger still references them, or writes on `resources` will fail
+        // with 42P01.
+        let triggers_reappeared: bool = tx
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1
+                     FROM pg_trigger t
+                     WHERE t.tgrelid = to_regclass('resources')
+                       AND NOT t.tgisinternal
+                       AND t.tgname = ANY($1::text[])
+                 )",
+                &[&triggers],
+            )
+            .await?
+            .get(0);
+        if triggers_reappeared {
+            return Ok(LegacyTx2Outcome::TriggersReappeared);
+        }
+        tx.batch_execute(sql).await?;
+        Ok(LegacyTx2Outcome::Dropped)
+    }
+    .await;
+    match exec_result {
+        Ok(LegacyTx2Outcome::Dropped) => {
+            tx.commit().await?;
+            Ok(LegacyTx2Outcome::Dropped)
+        }
+        Ok(LegacyTx2Outcome::TriggersReappeared) => {
+            let _ = tx.rollback().await;
+            Ok(LegacyTx2Outcome::TriggersReappeared)
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+fn log_legacy_cleanup_error(error: &tokio_postgres::Error, remaining: &str) -> LegacyCleanupStatus {
+    if is_retryable_pg_error(error) {
+        tracing::error!(
+            "Failed to drop legacy 0.2.12 stored ViewDefinition objects ({error}); \
+             remaining objects: {remaining}; will retry in the background"
+        );
+        LegacyCleanupStatus::Retry
+    } else {
+        tracing::error!(
+            "Failed to drop legacy 0.2.12 stored ViewDefinition objects ({error}); \
+             remaining objects: {remaining}; stopping automatic retries — drop them \
+             manually or start HFS once with privileges to drop them"
+        );
+        LegacyCleanupStatus::Done
+    }
+}
+
+/// Probes the PostgreSQL catalogs for any surviving 0.2.12 stored
+/// ViewDefinition objects and drops only those that exist, split across two
+/// transactions each bounded by `lock_timeout` with `statement_timeout = 0`
+/// and serialized against 0.2.12's own install lock:
+///
+/// 1. Triggers on `resources` and the two trigger functions (keeps the
+///    `ACCESS EXCLUSIVE` lock on `resources` brief).
+/// 2. Re-check that no legacy trigger reappeared on `resources`, then drop the
+///    `hfs_sof_views` schema (`CASCADE`) and the three catalog tables.
+///
+/// Probing per object avoids taking any lock on `resources` on a clean
+/// database, while letting any partially cleaned database converge.
+async fn drop_legacy_stored_view_objects(
+    client: &mut deadpool_postgres::Client,
+    lock_timeout: Duration,
+) -> LegacyCleanupStatus {
+    let present = match probe_legacy_stored_view_objects(client).await {
+        Ok(present) => present,
+        Err(e) => {
+            let candidates = all_legacy_candidate_labels();
+            return log_legacy_cleanup_error(&e, &candidates);
+        }
+    };
+
+    if present.is_empty() {
+        return LegacyCleanupStatus::Done;
+    }
+
+    let mut tx1_removed = false;
+    if !present.tx1_is_empty() {
+        if let Err(e) = run_legacy_drop_tx1(client, lock_timeout, &present.tx1_sql()).await {
+            let remaining = present.all_labels().join(", ");
+            return log_legacy_cleanup_error(&e, &remaining);
+        }
+        tx1_removed = true;
+    }
+
+    if !present.tx2_is_empty() {
+        match run_legacy_drop_tx2(client, lock_timeout, &present.tx2_sql()).await {
+            Ok(LegacyTx2Outcome::Dropped) => {}
+            Ok(LegacyTx2Outcome::TriggersReappeared) => {
+                if tx1_removed {
+                    let removed = present.tx1_labels().join(", ");
+                    tracing::info!(
+                        "Removed legacy 0.2.12 stored ViewDefinition objects from PostgreSQL: {removed}"
+                    );
+                }
+                let remaining = present.tx2_labels().join(", ");
+                tracing::error!(
+                    "Legacy 0.2.12 stored ViewDefinition triggers reappeared on resources \
+                     before catalog objects could be dropped; remaining objects: {remaining}; \
+                     will retry in the background"
+                );
+                return LegacyCleanupStatus::Retry;
+            }
+            Err(e) => {
+                if tx1_removed {
+                    let removed = present.tx1_labels().join(", ");
+                    tracing::info!(
+                        "Removed legacy 0.2.12 stored ViewDefinition objects from PostgreSQL: {removed}"
+                    );
+                }
+                let remaining = present.tx2_labels().join(", ");
+                return log_legacy_cleanup_error(&e, &remaining);
+            }
+        }
+    }
+
+    let removed = present.all_labels().join(", ");
+    tracing::info!(
+        "Removed legacy 0.2.12 stored ViewDefinition objects from PostgreSQL: {removed}"
+    );
+    LegacyCleanupStatus::Done
+}
+
+async fn unlock_migration_lock_or_discard(client: deadpool_postgres::Client) {
+    if let Err(e) = client
+        .execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK_KEY])
+        .await
+    {
+        tracing::warn!(
+            "Failed to release migration advisory lock after legacy stored-view cleanup ({e}); \
+             discarding connection so the lock-holding session is not returned to the pool"
+        );
+        drop(deadpool_postgres::Object::take(client));
+    }
+}
+
+/// Retries [`drop_legacy_stored_view_objects`] with exponential backoff
+/// (doubling from `initial_interval` up to 15 minutes) until cleanup finishes,
+/// a non-retryable error stops it, the database `schema_version` advances past
+/// [`SCHEMA_VERSION`], the pool closes, or all owning backend handles are
+/// dropped (`alive`).
+pub(crate) fn spawn_legacy_stored_view_cleanup_retry(
+    pool: deadpool_postgres::Pool,
+    initial_interval: Duration,
+    lock_timeout: Duration,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    alive: std::sync::Weak<()>,
+) {
+    struct ClearOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    tokio::spawn(async move {
+        let _guard = ClearOnDrop(running);
+        let mut delay = initial_interval;
+        loop {
+            tokio::time::sleep(delay).await;
+            if alive.upgrade().is_none() {
+                return;
+            }
+            let mut client = match pool.get().await {
+                Ok(client) => client,
+                Err(deadpool_postgres::PoolError::Closed) => return,
+                Err(e) => {
+                    tracing::error!(
+                        "Background cleanup of legacy 0.2.12 stored ViewDefinition objects \
+                         could not acquire a PostgreSQL connection ({e}); will retry"
+                    );
+                    delay =
+                        next_legacy_cleanup_backoff(delay, LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL);
+                    continue;
+                }
+            };
+            let acquired: bool = match client
+                .query_one("SELECT pg_try_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
+                .await
+            {
+                Ok(row) => row.get(0),
+                Err(e) => {
+                    let candidates = all_legacy_candidate_labels();
+                    if log_legacy_cleanup_error(&e, &candidates) == LegacyCleanupStatus::Done {
+                        return;
+                    }
+                    delay =
+                        next_legacy_cleanup_backoff(delay, LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL);
+                    continue;
+                }
+            };
+            if !acquired {
+                delay = next_legacy_cleanup_backoff(delay, LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL);
+                continue;
+            }
+
+            // Re-check schema_version under the advisory lock: another node may
+            // have upgraded the database since startup.
+            let recorded_version = client
+                .query_opt(
+                    "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1",
+                    &[],
+                )
+                .await
+                .map(|row| row.map(|r| r.get::<_, i32>(0)));
+            match recorded_version {
+                Ok(Some(recorded)) if recorded > SCHEMA_VERSION => {
+                    tracing::warn!(
+                        "Stopping background cleanup of legacy 0.2.12 stored ViewDefinition \
+                         objects: database schema_version {recorded} is newer than \
+                         {SCHEMA_VERSION} supported by this HFS build"
+                    );
+                    unlock_migration_lock_or_discard(client).await;
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let candidates = all_legacy_candidate_labels();
+                    let status = log_legacy_cleanup_error(&e, &candidates);
+                    unlock_migration_lock_or_discard(client).await;
+                    if status == LegacyCleanupStatus::Done {
+                        return;
+                    }
+                    delay =
+                        next_legacy_cleanup_backoff(delay, LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL);
+                    continue;
+                }
+            }
+
+            let status = drop_legacy_stored_view_objects(&mut client, lock_timeout).await;
+            unlock_migration_lock_or_discard(client).await;
+            if status == LegacyCleanupStatus::Done {
+                return;
+            }
+            delay = next_legacy_cleanup_backoff(delay, LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL);
+        }
+    });
 }
 
 async fn acquire_migration_lock(client: &deadpool_postgres::Client) -> StorageResult<()> {
@@ -602,6 +1231,9 @@ async fn migrate_schema(
             56 => migrate_v56_to_v57(client).await?,
             57 => migrate_v57_to_v58(client).await?,
             58 => migrate_v58_to_v59(client).await?,
+            // Not transactional: concurrent index build + swap; the common loop
+            // stamps the v60 marker only after the new index is verified valid.
+            59 => migrate_v59_to_v60(client).await?,
             _ => {
                 return Err(pg_error(format!("Unknown schema version: {}", version)));
             }
@@ -5383,91 +6015,104 @@ async fn migrate_v47_to_v48(client: &mut deadpool_postgres::Client) -> StorageRe
     Ok(())
 }
 
-/// The partial index v49 adds for the cross-tenant live-resource count
-/// ([`PostgresBackend::COUNT_BY_TENANT_SQL`](super::PostgresBackend::COUNT_BY_TENANT_SQL)).
+/// The partial index v49 adds (and v60 widens) for live-resource counts:
+/// cross-tenant [`PostgresBackend::COUNT_BY_TENANT_SQL`](super::PostgresBackend::COUNT_BY_TENANT_SQL)
+/// and per-type / per-version `_summary=count` queries.
 const LIVE_TENANT_COUNT_INDEX_NAME: &str = "idx_resources_live_tenant";
 
-/// Whether [`LIVE_TENANT_COUNT_INDEX_NAME`] exists with exactly the shape v49
-/// builds: a valid, ready, live, non-unique btree on `resources (tenant_id)`
-/// alone, in the column's collation, with no expression and the predicate
-/// `is_deleted = false`. `None` means no index of that name in the current
-/// schema; `Some(false)` means one exists but cannot be trusted — an
-/// interrupted concurrent build leaves exactly that, invalid, under the
-/// desired name.
-async fn live_tenant_count_index_state(
+/// Temporary index name used by [`migrate_v59_to_v60`] so the existing v49
+/// index stays online while the widened v60 index is built `CONCURRENTLY`.
+const LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME: &str = "idx_resources_live_tenant_v60";
+
+/// Whether `index_name` exists in the current schema with exactly the v60
+/// shape: a valid, ready, live, non-unique btree on
+/// `resources (tenant_id, fhir_version, resource_type)` in each column's
+/// native collation, with no expression and the predicate `is_deleted = false`.
+/// `None` means no index of that name on `resources` in the current schema;
+/// `Some(false)` means one exists on `resources` but is invalid or has another
+/// shape (such as v49's single-column `(tenant_id)` index or an interrupted
+/// concurrent build).
+async fn live_tenant_count_index_v60_state(
     client: &deadpool_postgres::Client,
+    index_name: &str,
 ) -> StorageResult<Option<bool>> {
     let row = client
         .query_opt(
             "SELECT COALESCE(i.indisvalid AND i.indisready AND i.indislive
                     AND am.amname = 'btree'
                     AND NOT i.indisunique
-                    AND i.indnatts = 1
+                    AND i.indnatts = 3
                     AND i.indexprs IS NULL
-                    AND i.indkey[0] = a.attnum
-                    AND i.indcollation[0] = a.attcollation
+                    AND i.indkey[0] = a_tenant.attnum
+                    AND i.indcollation[0] = a_tenant.attcollation
+                    AND i.indkey[1] = a_ver.attnum
+                    AND i.indcollation[1] = a_ver.attcollation
+                    AND i.indkey[2] = a_type.attnum
+                    AND i.indcollation[2] = a_type.attcollation
                     AND replace(replace(pg_get_expr(i.indpred, i.indrelid), '(', ''), ')', '')
                         = 'is_deleted = false', FALSE)
              FROM pg_class c
              JOIN pg_namespace n ON n.oid = c.relnamespace
              JOIN pg_index i ON i.indexrelid = c.oid
              JOIN pg_am am ON am.oid = c.relam
-             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attname = 'tenant_id'
+             JOIN pg_attribute a_tenant ON a_tenant.attrelid = i.indrelid AND a_tenant.attname = 'tenant_id'
+             JOIN pg_attribute a_ver ON a_ver.attrelid = i.indrelid AND a_ver.attname = 'fhir_version'
+             JOIN pg_attribute a_type ON a_type.attrelid = i.indrelid AND a_type.attname = 'resource_type'
              WHERE n.nspname = current_schema()
                AND c.relname = $1
                AND i.indrelid = 'resources'::regclass",
-            &[&LIVE_TENANT_COUNT_INDEX_NAME],
+            &[&index_name],
         )
         .await
-        .map_err(|e| pg_error(format!("inspect live tenant count index: {e}")))?;
+        .map_err(|e| pg_error(format!("inspect live tenant count index ({index_name}): {e}")))?;
     Ok(row.map(|r| r.get(0)))
 }
 
-/// v48 -> v49: `idx_resources_live_tenant` for the cross-tenant count (#1911).
+/// Checks whether [`LIVE_TENANT_COUNT_INDEX_NAME`] exists with the current
+/// (v60) shape.
+async fn live_tenant_count_index_state(
+    client: &deadpool_postgres::Client,
+) -> StorageResult<Option<bool>> {
+    live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_NAME).await
+}
+
+/// Returns an error if a relation named `name` exists in the current schema
+/// and is NOT an index on `resources` (for example a same-named table).
+async fn reject_non_resources_index_collision(
+    client: &deadpool_postgres::Client,
+    name: &str,
+    label: &str,
+) -> StorageResult<()> {
+    let row = client
+        .query_opt(
+            "SELECT c.relkind::text, i.indrelid = 'resources'::regclass
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             LEFT JOIN pg_index i ON i.indexrelid = c.oid
+             WHERE n.nspname = current_schema() AND c.relname = $1",
+            &[&name],
+        )
+        .await
+        .map_err(|e| pg_error(format!("Migration {label} failed (inspect {name}): {e}")))?;
+    if let Some(row) = row {
+        let relkind: String = row.get(0);
+        let on_resources: Option<bool> = row.get(1);
+        if relkind != "i" || on_resources != Some(true) {
+            return Err(pg_error(format!(
+                "Migration {label} failed: relation '{name}' already exists and is not an index on resources"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// v48 -> v49: `idx_resources_live_tenant` for live-resource counts (#1911).
 ///
-/// [`count_by_tenant`](crate::core::ResourceStorage::count_by_tenant) counts
-/// every live row per tenant. Without this index its cheapest plan is an
-/// index-only scan of `idx_resources_reindex_id (tenant_id, resource_type, id
-/// COLLATE "C")`, whose entries carry two columns the count never reads. This
-/// partial btree on `tenant_id` alone, over the same live rows, is a fraction
-/// of its size. Measured on a ~19M-resource corpus (PostgreSQL 16): built in
-/// 12.3 s, 125.3 MiB, the planner picks it without hints, and the warm count
-/// drops from ~2.43 s to ~1.00 s (to ~0.60 s once `VACUUM` has set the
-/// visibility map).
-///
-/// ## Why `CONCURRENTLY` here, unlike v15/v19/v42 (and like v43)
-///
-/// Those steps build inside the migration transaction, so the marker commits
-/// atomically with the index. `CREATE INDEX CONCURRENTLY` cannot run in a
-/// transaction, so this step runs in autocommit and leans on two things
-/// instead: the marker is written by the common loop only after this function
-/// returns `Ok`, and it returns `Ok` only once the catalog shows a valid index
-/// of exactly the expected shape ([`live_tenant_count_index_state`]). In
-/// exchange, writes to `resources` continue during the build (`SHARE UPDATE
-/// EXCLUSIVE`), where a plain build would block them for its whole duration.
-///
-/// | Found at v48                         | Action                          |
-/// |--------------------------------------|---------------------------------|
-/// | nothing                              | build                           |
-/// | valid, right shape (pre-built by an operator, or a crash after the build and before the marker) | none; stamp v49 |
-/// | invalid (interrupted build) or wrong shape | `DROP INDEX CONCURRENTLY`, build |
-/// | a non-index relation with the name   | fail loudly, stay at v48        |
-///
-/// A failed build leaves the marker at v48 and the next startup retries;
-/// an invalid leftover is dropped on the spot when possible, and repaired by
-/// the retry otherwise.
-///
-/// ## Cost
-///
-/// The concurrent build waits for every transaction older than it in this
-/// database (long exports, sessions idle in a transaction) and blocks other
-/// DDL and `VACUUM` on `resources` while it runs. The session
-/// `statement_timeout` is set to 0 for the build — `SET LOCAL` is not an
-/// option outside a transaction — and the previous value is put back with
-/// `set_config` on every path, not `RESET`, so a session value set before
-/// startup survives as it does through the transactional steps. The
-/// migration advisory lock keeps a second instance from building at the same
-/// time; an older binary skips unknown versions, so a rollback is safe.
+/// Originally built as `(tenant_id) WHERE is_deleted = FALSE`; as of v60 this
+/// step directly builds the widened `(tenant_id, fhir_version, resource_type)`
+/// shape so fresh databases and upgrades from <= v48 avoid building the narrow
+/// index only to immediately rebuild it in [`migrate_v59_to_v60`]. Databases
+/// already at v49..v59 are upgraded online by [`migrate_v59_to_v60`].
 async fn migrate_v48_to_v49(client: &deadpool_postgres::Client) -> StorageResult<()> {
     let failed = |e: &dyn std::fmt::Display| pg_error(format!("Migration v48->v49 failed: {e}"));
     let must_drop = match live_tenant_count_index_state(client)
@@ -5506,7 +6151,8 @@ async fn migrate_v48_to_v49(client: &deadpool_postgres::Client) -> StorageResult
         client
             .batch_execute(&format!(
                 "CREATE INDEX CONCURRENTLY {LIVE_TENANT_COUNT_INDEX_NAME}
-                 ON resources (tenant_id) WHERE is_deleted = FALSE"
+                 ON resources (tenant_id, fhir_version, resource_type)
+                 WHERE is_deleted = FALSE"
             ))
             .await
     }
@@ -5525,15 +6171,14 @@ async fn migrate_v48_to_v49(client: &deadpool_postgres::Client) -> StorageResult
         // A failed concurrent build leaves an invalid index that every write
         // still maintains; drop it now if possible; the retry repairs it
         // otherwise.
-        if matches!(live_tenant_count_index_state(client).await, Ok(Some(false))) {
-            if let Err(drop_error) = client
+        if matches!(live_tenant_count_index_state(client).await, Ok(Some(false)))
+            && let Err(drop_error) = client
                 .batch_execute(&format!(
                     "DROP INDEX CONCURRENTLY IF EXISTS {LIVE_TENANT_COUNT_INDEX_NAME}"
                 ))
                 .await
-            {
-                tracing::warn!(%drop_error, "Could not drop the invalid {LIVE_TENANT_COUNT_INDEX_NAME}");
-            }
+        {
+            tracing::warn!(%drop_error, "Could not drop the invalid {LIVE_TENANT_COUNT_INDEX_NAME}");
         }
         return Err(failed(&error));
     }
@@ -5546,6 +6191,214 @@ async fn migrate_v48_to_v49(client: &deadpool_postgres::Client) -> StorageResult
         Some(true) => Ok(()),
         state => Err(failed(&format!(
             "{LIVE_TENANT_COUNT_INDEX_NAME} is not a usable index after the build ({state:?})"
+        ))),
+    }
+}
+
+/// v59 -> v60: widen `idx_resources_live_tenant` from `(tenant_id)` to
+/// `(tenant_id, fhir_version, resource_type) WHERE is_deleted = FALSE`.
+///
+/// ## Motivation
+///
+/// The v49 index `(tenant_id) WHERE is_deleted = FALSE` served cross-tenant
+/// `count_by_tenant`, but per-type versioned counts (`WHERE tenant_id = $1 AND
+/// resource_type = $2 AND is_deleted = FALSE AND fhir_version = $3`) had no
+/// covering index on `fhir_version` and fell back to a multi-gigabyte
+/// `Parallel Seq Scan` of `resources`.
+///
+/// Widening the existing partial index to `(tenant_id, fhir_version,
+/// resource_type)` replaces one index with one index (PostgreSQL B-tree
+/// deduplication keeps the size growth to ~2%, ~408 KiB on 2.88M rows), keeps
+/// `count_by_tenant` as a `Parallel Index Only Scan`, accelerates versioned
+/// per-type counts by 12–33× (800–1,450× fewer buffers), and keeps `id` out of
+/// the index so generic-plan point reads still choose `resources_pkey`.
+///
+/// ## Online swap & recovery
+///
+/// Builds `idx_resources_live_tenant_v60` `CONCURRENTLY` (`ShareUpdateExclusiveLock`,
+/// ~2.9 s on 2.88M rows) while the existing v49 index stays online, then drops
+/// the old index `CONCURRENTLY` (zero gap because `_v60` is already valid and
+/// serving queries) and renames `_v60` to `idx_resources_live_tenant`. Every
+/// interrupted state (invalid `_v60`, crash after build before drop, crash
+/// between drop and rename) recovers cleanly on the next startup.
+async fn migrate_v59_to_v60(client: &mut deadpool_postgres::Client) -> StorageResult<()> {
+    let failed = |e: &dyn std::fmt::Display| pg_error(format!("Migration v59->v60 failed: {e}"));
+    reject_non_resources_index_collision(client, LIVE_TENANT_COUNT_INDEX_NAME, "v59->v60").await?;
+    reject_non_resources_index_collision(client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME, "v59->v60")
+        .await?;
+
+    if live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_NAME)
+        .await
+        .map_err(|e| failed(&e))?
+        == Some(true)
+    {
+        // Clean up any leftover temp index from an external pre-build.
+        if live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME)
+            .await
+            .map_err(|e| failed(&e))?
+            .is_some()
+        {
+            let prev: String = client
+                .query_one("SELECT current_setting('statement_timeout')", &[])
+                .await
+                .map_err(|e| failed(&format!("read statement_timeout: {e}")))?
+                .get(0);
+            client
+                .batch_execute("SET statement_timeout = 0")
+                .await
+                .map_err(|e| failed(&format!("disable statement_timeout: {e}")))?;
+            let drop_res = client
+                .batch_execute(&format!(
+                    "DROP INDEX CONCURRENTLY IF EXISTS {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}"
+                ))
+                .await;
+            let restore = client
+                .execute(
+                    "SELECT set_config('statement_timeout', $1, false)",
+                    &[&prev],
+                )
+                .await;
+            if let Err(err) = drop_res {
+                let _ = restore;
+                return Err(failed(&err));
+            }
+            restore.map_err(|e| failed(&format!("restore statement_timeout: {e}")))?;
+        }
+        return Ok(());
+    }
+
+    let previous_timeout: String = client
+        .query_one("SELECT current_setting('statement_timeout')", &[])
+        .await
+        .map_err(|e| failed(&format!("read statement_timeout: {e}")))?
+        .get(0);
+    client
+        .batch_execute("SET statement_timeout = 0")
+        .await
+        .map_err(|e| failed(&format!("disable statement_timeout: {e}")))?;
+
+    let swap = async {
+        match live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME)
+            .await?
+        {
+            Some(true) => {
+                // Re-use the already-built valid temp index after a crash
+                // before the drop/rename completed.
+            }
+            Some(false) => {
+                tracing::warn!(
+                    "Rebuilding unusable {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME} during v59->v60"
+                );
+                client
+                    .batch_execute(&format!(
+                        "DROP INDEX CONCURRENTLY IF EXISTS {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}"
+                    ))
+                    .await
+                    .map_err(|e| failed(&e))?;
+                client
+                    .batch_execute(&format!(
+                        "CREATE INDEX CONCURRENTLY {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}
+                         ON resources (tenant_id, fhir_version, resource_type)
+                         WHERE is_deleted = FALSE"
+                    ))
+                    .await
+                    .map_err(|e| failed(&e))?;
+            }
+            None => {
+                client
+                    .batch_execute(&format!(
+                        "CREATE INDEX CONCURRENTLY {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}
+                         ON resources (tenant_id, fhir_version, resource_type)
+                         WHERE is_deleted = FALSE"
+                    ))
+                    .await
+                    .map_err(|e| failed(&e))?;
+            }
+        }
+
+        if live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME)
+            .await?
+            != Some(true)
+        {
+            return Err(failed(&format!(
+                "{LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME} is not a usable index after the build"
+            )));
+        }
+
+        // Drop the old v49 index concurrently (zero query gap: `_v60` is
+        // already valid and covering every live-tenant count query).
+        client
+            .batch_execute(&format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {LIVE_TENANT_COUNT_INDEX_NAME}"
+            ))
+            .await
+            .map_err(|e| failed(&e))?;
+
+        // Rename `_v60` into place under a short bounded lock_timeout retry.
+        const RENAME_ATTEMPTS: u32 = 60;
+        for attempt in 1..=RENAME_ATTEMPTS {
+            let rename_res: Result<(), tokio_postgres::Error> = async {
+                let tx = client.transaction().await?;
+                tx.batch_execute("SET LOCAL lock_timeout = '2s'").await?;
+                tx.batch_execute(&format!(
+                    "ALTER INDEX {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}
+                     RENAME TO {LIVE_TENANT_COUNT_INDEX_NAME}"
+                ))
+                .await?;
+                tx.commit().await
+            }
+            .await;
+            match rename_res {
+                Ok(()) => break,
+                Err(e)
+                    if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+                        && attempt < RENAME_ATTEMPTS =>
+                {
+                    tracing::warn!(
+                        "Migration v59->v60: waiting to rename {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}, attempt {attempt}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => return Err(failed(&e)),
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let restore = client
+        .execute(
+            "SELECT set_config('statement_timeout', $1, false)",
+            &[&previous_timeout],
+        )
+        .await;
+
+    if let Err(error) = swap {
+        if let Err(restore_error) = restore {
+            tracing::warn!(%restore_error, "Could not restore statement_timeout after v60 failure");
+        }
+        if matches!(
+            live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME).await,
+            Ok(Some(false))
+        ) && let Err(drop_error) = client
+            .batch_execute(&format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}"
+            ))
+            .await
+        {
+            tracing::warn!(%drop_error, "Could not drop the invalid {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}");
+        }
+        return Err(error);
+    }
+    restore.map_err(|e| failed(&format!("restore statement_timeout: {e}")))?;
+
+    match live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_NAME)
+        .await
+        .map_err(|e| failed(&e))?
+    {
+        Some(true) => Ok(()),
+        state => Err(failed(&format!(
+            "{LIVE_TENANT_COUNT_INDEX_NAME} is not a usable index after the swap ({state:?})"
         ))),
     }
 }
@@ -5823,6 +6676,92 @@ async fn migrate_v52_to_v53(client: &mut deadpool_postgres::Client) -> StorageRe
     })?;
     Ok(())
 }
+
+/// Idempotently ensures the append-only `search_index_dirty` ledger table
+/// exists without bumping `SCHEMA_VERSION`. Any write that leaves local
+/// `search_index` potentially incomplete (deferred indexing, `clearOnly`,
+/// offloaded writes, `SearchParameter` overlay mutations, or extraction
+/// failures/timeouts) inserts a row inside the same transaction; only a clean,
+/// zero-error `$reindex` clears the marker IDs captured before its scan began.
+///
+/// An empty ledger reads as "the index is complete", which is only known for
+/// writes made while the ledger existed. A database that held resources
+/// before the table did may carry an index left incomplete by an earlier
+/// build (a `clearOnly` `$reindex`, writes while search was offloaded, a
+/// failed extraction, a `SearchParameter` change without `$reindex`), and
+/// nothing recorded it. So the transaction that creates the table also
+/// writes one `'*'` marker for every tenant that already has resources:
+/// those tenants read as incomplete until a clean tenant-wide `$reindex`
+/// clears the marker. A new database has no resources and gets no marker.
+pub(super) async fn ensure_search_index_dirty_table(
+    client: &mut deadpool_postgres::Client,
+) -> StorageResult<()> {
+    let tx = client
+        .transaction()
+        .await
+        .map_err(|e| pg_error(format!("begin search_index_dirty table: {e}")))?;
+    tx.execute("SET LOCAL statement_timeout = 0", &[])
+        .await
+        .map_err(|e| {
+            pg_error(format!(
+                "disable statement timeout for search_index_dirty table: {e}"
+            ))
+        })?;
+    let existed: bool = tx
+        .query_one("SELECT to_regclass('search_index_dirty') IS NOT NULL", &[])
+        .await
+        .map_err(|e| pg_error(format!("look up search_index_dirty table: {e}")))?
+        .get(0);
+    tx.batch_execute(
+        "CREATE TABLE IF NOT EXISTS search_index_dirty (
+            id BIGSERIAL PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            resource_type TEXT NOT NULL,
+            min_affected_at TIMESTAMPTZ
+        );
+        CREATE INDEX IF NOT EXISTS idx_search_index_dirty_lookup
+            ON search_index_dirty (tenant_id, resource_type);",
+    )
+    .await
+    .map_err(|e| pg_error(format!("ensure search_index_dirty table: {e}")))?;
+    if !existed {
+        let seeded = tx
+            .execute(SEED_SEARCH_INDEX_DIRTY_SQL, &[])
+            .await
+            .map_err(|e| pg_error(format!("seed search_index_dirty table: {e}")))?;
+        if seeded > 0 {
+            tracing::warn!(
+                tenants = seeded,
+                "search_index_dirty was created on a database that already holds resources; \
+                 every existing tenant is marked as possibly incompletely indexed, so \
+                 SQL-on-FHIR runs scan instead of using the search index until a full \
+                 $reindex of the tenant completes without errors"
+            );
+        }
+    }
+    tx.commit()
+        .await
+        .map_err(|e| pg_error(format!("commit search_index_dirty table: {e}")))?;
+    Ok(())
+}
+
+/// Writes one `'*'` (whole tenant, no lower time bound) marker into
+/// `search_index_dirty` for every tenant that has a row in `resources`.
+///
+/// The tenants are read with one primary-key probe each (the key starts with
+/// `tenant_id`), not with a scan of the table, so the cost follows the number
+/// of tenants and not the number of resources.
+const SEED_SEARCH_INDEX_DIRTY_SQL: &str = "WITH RECURSIVE existing(tenant_id) AS (
+        (SELECT tenant_id FROM resources ORDER BY tenant_id LIMIT 1)
+        UNION ALL
+        SELECT (SELECT r.tenant_id FROM resources r
+                WHERE r.tenant_id > existing.tenant_id
+                ORDER BY r.tenant_id LIMIT 1)
+        FROM existing
+        WHERE existing.tenant_id IS NOT NULL
+    )
+    INSERT INTO search_index_dirty (tenant_id, resource_type, min_affected_at)
+    SELECT tenant_id, '*', NULL FROM existing WHERE tenant_id IS NOT NULL";
 
 /// Fresh denormalized databases do not create ordinary legacy probes. Legacy
 /// writers populate slots; its nullable rows may be folded during a transition,
@@ -8181,7 +9120,7 @@ mod postgres_integration_migrations {
             .await
             .expect("migrate v57 to v58");
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 59);
+        assert_eq!(SCHEMA_VERSION, 60);
 
         async fn epochs(client: &deadpool_postgres::Client) -> Vec<(String, i64)> {
             client
@@ -8265,7 +9204,7 @@ mod postgres_integration_migrations {
             .await
             .expect("migrate v54 to v55");
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 59);
+        assert_eq!(SCHEMA_VERSION, 60);
         for (i, vector) in vectors.iter().enumerate() {
             let got: Option<String> = client
                 .query_one(
@@ -8432,7 +9371,7 @@ mod postgres_integration_migrations {
             .await
             .expect("migrate v55 to v56");
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 59);
+        assert_eq!(SCHEMA_VERSION, 60);
 
         async fn assert_state(client: &deadpool_postgres::Client) {
             {
@@ -9944,6 +10883,81 @@ mod postgres_integration_migrations {
         }
     }
 
+    #[test]
+    fn legacy_stored_view_drop_order_and_timeout_formatting() {
+        let present = PresentLegacyStoredViews {
+            triggers: LEGACY_STORED_VIEW_TRIGGERS
+                .iter()
+                .map(|n| ("my\"schema".to_string(), (*n).to_string()))
+                .collect(),
+            functions: LEGACY_STORED_VIEW_FUNCTIONS
+                .iter()
+                .map(|n| ("public".to_string(), (*n).to_string()))
+                .collect(),
+            schema: true,
+            tables: LEGACY_STORED_VIEW_TABLES
+                .iter()
+                .map(|n| ("public".to_string(), (*n).to_string()))
+                .collect(),
+        };
+        assert_eq!(
+            present.tx1_sql(),
+            concat!(
+                "DROP TRIGGER IF EXISTS \"hfs_sof_views_insert\" ON \"my\"\"schema\".\"resources\";\n",
+                "DROP TRIGGER IF EXISTS \"hfs_sof_views_update\" ON \"my\"\"schema\".\"resources\";\n",
+                "DROP TRIGGER IF EXISTS \"hfs_sof_views_delete\" ON \"my\"\"schema\".\"resources\";\n",
+                "DROP TRIGGER IF EXISTS \"hfs_sof_views_truncate\" ON \"my\"\"schema\".\"resources\";\n",
+                "DROP FUNCTION IF EXISTS \"public\".\"hfs_sof_views_maintain\"();\n",
+                "DROP FUNCTION IF EXISTS \"public\".\"hfs_sof_views_truncated\"();\n",
+            )
+        );
+        assert_eq!(
+            present.tx2_sql(),
+            concat!(
+                "DROP SCHEMA IF EXISTS \"hfs_sof_views\" CASCADE;\n",
+                "DROP TABLE IF EXISTS \"public\".\"sof_stored_view_pending\";\n",
+                "DROP TABLE IF EXISTS \"public\".\"sof_stored_view_stale\";\n",
+                "DROP TABLE IF EXISTS \"public\".\"sof_stored_views\";\n",
+            )
+        );
+        assert_eq!(format_pg_timeout(Duration::from_secs(10)), "10s");
+        assert_eq!(format_pg_timeout(Duration::from_millis(200)), "200ms");
+        assert_eq!(format_pg_timeout(Duration::ZERO), "1ms");
+
+        // Backoff doubles up to the 15-minute cap.
+        let cap = LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL;
+        let mut delay = LEGACY_STORED_VIEW_RETRY_INTERVAL;
+        let expected = [60, 120, 240, 480, 900, 900];
+        for secs in expected {
+            delay = next_legacy_cleanup_backoff(delay, cap);
+            assert_eq!(delay, Duration::from_secs(secs));
+        }
+
+        // Only lock timeout, query canceled, deadlock, serialization failure,
+        // and connection/shutdown states retry.
+        assert!(is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE
+        ));
+        assert!(is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::QUERY_CANCELED
+        ));
+        assert!(is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED
+        ));
+        assert!(is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
+        ));
+        assert!(is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::CONNECTION_FAILURE
+        ));
+        assert!(!is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
+        ));
+        assert!(!is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::OUT_OF_MEMORY
+        ));
+    }
+
     /// #1506: on a real PostgreSQL 13 startup fails with the version error
     /// before it takes the migration lock or creates anything. Ignored by
     /// default because it pulls an end-of-life image nothing else in CI needs.
@@ -10263,18 +11277,18 @@ mod postgres_integration_migrations {
             "CREATE INDEX injection did not outlast the session timeout: {elapsed:?}"
         );
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 59);
+        assert_eq!(SCHEMA_VERSION, 60);
         assert_eq!(
             live_tenant_count_index_state(&client).await.unwrap(),
             Some(true)
         );
         let definition = index_definition(&client, LIVE_TENANT_COUNT_INDEX_NAME)
             .await
-            .expect("v49 index must exist");
+            .expect("v49/v60 index must exist");
         assert!(
-            definition.contains("USING btree (tenant_id)")
+            definition.contains("USING btree (tenant_id, fhir_version, resource_type)")
                 && definition.contains("WHERE (is_deleted = false)"),
-            "unexpected v49 index: {definition}"
+            "unexpected live-tenant index: {definition}"
         );
         // The migration session gets its own timeout back; the pool's other
         // sessions never saw the change.
@@ -10353,9 +11367,12 @@ mod postgres_integration_migrations {
         for wrong_shape in [
             "CREATE INDEX idx_resources_live_tenant ON resources (id)",
             "CREATE INDEX idx_resources_live_tenant ON resources (tenant_id)",
+            "CREATE INDEX idx_resources_live_tenant ON resources (tenant_id)
+             WHERE is_deleted = FALSE",
             "CREATE INDEX idx_resources_live_tenant ON resources (tenant_id, resource_type)
              WHERE is_deleted = FALSE",
-            "CREATE INDEX idx_resources_live_tenant ON resources (tenant_id COLLATE \"C\")
+            "CREATE INDEX idx_resources_live_tenant ON resources (tenant_id, fhir_version, resource_type)",
+            "CREATE INDEX idx_resources_live_tenant ON resources (tenant_id COLLATE \"C\", fhir_version, resource_type)
              WHERE is_deleted = FALSE",
         ] {
             client
@@ -10432,6 +11449,146 @@ mod postgres_integration_migrations {
         assert_eq!(
             live_tenant_count_index_state(&client).await.unwrap(),
             Some(true)
+        );
+        assert_eq!(statement_timeout(&client).await, "900ms");
+    }
+
+    /// v59 -> v60 widens an existing v49 `(tenant_id)` index online via a
+    /// concurrent `_v60` temp build + swap, survives a short `statement_timeout`,
+    /// restores the session timeout, is idempotent on replay, and recovers from
+    /// both an invalid `_v60` leftover and a crash between `DROP` and `RENAME`.
+    #[tokio::test]
+    async fn postgres_integration_v59_to_v60_widens_live_tenant_index_and_recovers() {
+        let _guard = POSTGRES_TEST_LOCK.lock().await;
+        let backend = create_database(
+            shared_pg().await,
+            &format!("hfs_v60_test_{}", uuid::Uuid::new_v4().simple()),
+        )
+        .await;
+        let mut client = backend.get_client().await.unwrap();
+        initialize_schema(&mut client)
+            .await
+            .expect("initialize current schema fixture");
+        seed_live_and_deleted_resources(&client).await;
+
+        // Rewind the fixture to v59 with the legacy 1-column v49 index.
+        client
+            .batch_execute(
+                "DROP INDEX idx_resources_live_tenant;
+                 CREATE INDEX idx_resources_live_tenant ON resources (tenant_id)
+                     WHERE is_deleted = FALSE;",
+            )
+            .await
+            .expect("stage legacy v49 live-tenant index");
+        force_schema_version(&client, 59)
+            .await
+            .expect("mark fixture as v59");
+        assert_eq!(
+            live_tenant_count_index_state(&client).await.unwrap(),
+            Some(false)
+        );
+
+        // Migrate under a short statement_timeout with a delayed CREATE INDEX.
+        client
+            .batch_execute(
+                "SET statement_timeout = '900ms';
+                 CREATE FUNCTION delay_v60_create_index() RETURNS event_trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     PERFORM pg_sleep(1.2);
+                 END
+                 $$;
+                 CREATE EVENT TRIGGER delay_v60_create_index
+                 ON ddl_command_start WHEN TAG IN ('CREATE INDEX')
+                 EXECUTE FUNCTION delay_v60_create_index();",
+            )
+            .await
+            .expect("install delayed v60 CREATE INDEX injection");
+
+        let started = tokio::time::Instant::now();
+        initialize_schema(&mut client)
+            .await
+            .expect("migrate v59 to v60");
+        let elapsed = started.elapsed();
+        client
+            .batch_execute(
+                "DROP EVENT TRIGGER delay_v60_create_index;
+                 DROP FUNCTION delay_v60_create_index();",
+            )
+            .await
+            .expect("remove delayed v60 CREATE INDEX injection");
+        assert!(
+            elapsed >= Duration::from_millis(1_100),
+            "CREATE INDEX injection did not outlast the session timeout: {elapsed:?}"
+        );
+        assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            live_tenant_count_index_state(&client).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            live_tenant_count_index_v60_state(&client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME)
+                .await
+                .unwrap(),
+            None,
+            "temp index must be renamed away after swap"
+        );
+        assert_eq!(statement_timeout(&client).await, "900ms");
+
+        // Idempotent replay from v59 keeps the exact same valid OID.
+        let oid = index_oid(&client, LIVE_TENANT_COUNT_INDEX_NAME).await;
+        force_schema_version(&client, 59).await.unwrap();
+        initialize_schema(&mut client)
+            .await
+            .expect("replay v59 to v60 over valid v60 index");
+        assert_eq!(index_oid(&client, LIVE_TENANT_COUNT_INDEX_NAME).await, oid);
+        assert_eq!(statement_timeout(&client).await, "900ms");
+
+        // Recovery 1: invalid leftover `_v60` alongside legacy 1-column index.
+        client
+            .batch_execute(
+                "DROP INDEX idx_resources_live_tenant;
+                 CREATE INDEX idx_resources_live_tenant ON resources (tenant_id)
+                     WHERE is_deleted = FALSE;
+                 CREATE INDEX idx_resources_live_tenant_v60
+                     ON resources (tenant_id, fhir_version, resource_type)
+                     WHERE is_deleted = FALSE;
+                 UPDATE pg_index SET indisvalid = FALSE
+                     WHERE indexrelid = 'idx_resources_live_tenant_v60'::regclass;",
+            )
+            .await
+            .expect("stage invalid v60 temp index");
+        force_schema_version(&client, 59).await.unwrap();
+        initialize_schema(&mut client)
+            .await
+            .expect("recover from invalid v60 temp index");
+        assert_eq!(
+            live_tenant_count_index_state(&client).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            live_tenant_count_index_v60_state(&client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Recovery 2: crash between DROP old and RENAME temp reuses the temp OID.
+        client
+            .batch_execute(
+                "ALTER INDEX idx_resources_live_tenant RENAME TO idx_resources_live_tenant_v60;",
+            )
+            .await
+            .expect("stage post-drop pre-rename state");
+        let temp_oid = index_oid(&client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME).await;
+        force_schema_version(&client, 59).await.unwrap();
+        initialize_schema(&mut client)
+            .await
+            .expect("finish rename without rebuilding");
+        assert_eq!(
+            index_oid(&client, LIVE_TENANT_COUNT_INDEX_NAME).await,
+            temp_oid,
+            "a valid pre-built temp index must be renamed, not rebuilt"
         );
         assert_eq!(statement_timeout(&client).await, "900ms");
     }

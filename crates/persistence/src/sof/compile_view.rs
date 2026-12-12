@@ -25,6 +25,7 @@ use crate::core::sof_runner::SofError;
 
 use super::compile_path::{
     CompileEnv, Constant, compile_fhirpath_ast, compile_fhirpath_expr, fhir_type_of_path,
+    is_focus_path_version_ambiguous, register_focus_from_path, resolve_first_is_array,
     split_for_each_where, walk_fhir_type, walk_fhir_type_from,
 };
 use super::decode::ColumnDecode;
@@ -51,6 +52,18 @@ pub fn build_plan(
     dialect: &dyn super::dialect::Dialect,
     target: super::compiler::CompileTarget,
     fhir_version: FhirVersion,
+) -> Result<(PlanNode, Vec<LitValue>), SofError> {
+    build_plan_with_version_pin(view_json, dialect, target, fhir_version, false)
+}
+
+/// Like [`build_plan`], with `version_pinned` indicating whether the scan SQL
+/// filters rows to `fhir_version` (`AND r.fhir_version = $N`).
+pub(super) fn build_plan_with_version_pin(
+    view_json: &Value,
+    dialect: &dyn super::dialect::Dialect,
+    target: super::compiler::CompileTarget,
+    fhir_version: FhirVersion,
+    version_pinned: bool,
 ) -> Result<(PlanNode, Vec<LitValue>), SofError> {
     let resource_type = view_json
         .get("resource")
@@ -88,6 +101,7 @@ pub fn build_plan(
         resource_type.clone(),
         fhir_version,
     );
+    env.version_pinned = version_pinned;
     populate_constants(view_json, &mut env)?;
 
     // Top-level where filters apply to the resource row, before any unnest.
@@ -368,28 +382,30 @@ fn read_clause_columns_and_iter(
             env.root_alias = parent_focus.to_string();
             let expr = compile_fhirpath_expr(s, env)?;
             env.root_alias = prev_root;
-            match expr {
-                SqlExpr::JsonPath { path, .. } => {
-                    let descends = path.0.iter().any(|step| matches!(step, PathStep::Field(_)));
-                    let names_resource = parent_focus == format!("{ROOT_ALIAS}.data")
-                        && matches!(
-                            path.0.as_slice(),
-                            [PathStep::Field(name)] if *name == env.resource_type
-                        );
-                    if !descends || names_resource {
-                        return Err(SofError::InvalidViewDefinition(format!(
-                            "repeat path '{s}' does not descend: it returns the node it starts \
-                             from, so the traversal would never end"
-                        )));
-                    }
-                    step_paths.push(path);
+            let path = match expr {
+                SqlExpr::JsonPath { path, .. } => path,
+                SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+                    super::ir::JsonPath(vec![PathStep::Field("id".to_string())])
                 }
                 _ => {
                     return Err(SofError::Uncompilable {
                         reason: format!("repeat path '{s}' must be a simple JSON path"),
                     });
                 }
+            };
+            let descends = path.0.iter().any(|step| matches!(step, PathStep::Field(_)));
+            let names_resource = parent_focus == format!("{ROOT_ALIAS}.data")
+                && matches!(
+                    path.0.as_slice(),
+                    [PathStep::Field(name)] if *name == env.resource_type
+                );
+            if !descends || names_resource {
+                return Err(SofError::InvalidViewDefinition(format!(
+                    "repeat path '{s}' does not descend: it returns the node it starts \
+                     from, so the traversal would never end"
+                )));
             }
+            step_paths.push(path);
         }
         // A descent the schema stops after one level is a `forEach`, which
         // streams row by row; a recursive CTE builds its whole seed level
@@ -414,7 +430,15 @@ fn read_clause_columns_and_iter(
         let alias = alias_seq.next_recurse();
         let focus = format!("{alias}.node");
         if let Some(node_type) = repeat_node_type(parent_focus, &step_paths, env) {
+            let ambiguous = step_paths
+                .iter()
+                .any(|p| is_focus_path_version_ambiguous(parent_focus, p, &node_type, env));
             env.focus_types.insert(focus.clone(), node_type);
+            if ambiguous {
+                env.focus_version_ambiguous.insert(focus.clone());
+            } else {
+                env.focus_version_ambiguous.remove(&focus);
+            }
         }
         let mut columns = read_columns(clause, &focus, env)?;
         // Nested `select[]` under `repeat:` may add columns at the recursive
@@ -475,6 +499,9 @@ fn read_clause_columns_and_iter(
         env.root_alias = prev_root;
         let path = match path_expr? {
             SqlExpr::JsonPath { path, .. } => path,
+            SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+                super::ir::JsonPath(vec![PathStep::Field("id".to_string())])
+            }
             _ => {
                 return Err(SofError::Uncompilable {
                     reason: format!("forEach path '{src}' must be a simple JSON path"),
@@ -517,9 +544,7 @@ fn read_clause_columns_and_iter(
             let (chain_sql, deepest_alias) =
                 build_degenerate_chain_sql(&segments, parent_focus, alias_seq, dialect);
             let column_focus = format!("{deepest_alias}.value");
-            if let Some((ty, _)) = walk_fhir_type(parent_focus, &chain_path, env) {
-                env.focus_types.insert(column_focus.clone(), ty);
-            }
+            register_focus_from_path(&column_focus, parent_focus, &chain_path, env);
             let filter = match &where_crit {
                 Some(crit) => {
                     let prev_root = env.root_alias.clone();
@@ -580,6 +605,7 @@ fn read_clause_columns_and_iter(
                             inner: Box::new(SqlExpr::JsonPath {
                                 root: parent_focus.to_string(),
                                 path: super::ir::JsonPath(Vec::new()),
+                                first_is_array: None,
                             }),
                         }),
                     }]
@@ -617,9 +643,7 @@ fn read_clause_columns_and_iter(
             let (chain_sql, deepest_alias) =
                 build_degenerate_chain_sql(&segments, parent_focus, alias_seq, dialect);
             let leaf_focus = format!("{deepest_alias}.value");
-            if let Some((ty, _)) = walk_fhir_type(parent_focus, &chain_path, env) {
-                env.focus_types.insert(leaf_focus.clone(), ty);
-            }
+            register_focus_from_path(&leaf_focus, parent_focus, &chain_path, env);
             let filter = match &where_crit {
                 Some(crit) => {
                     let prev_root = env.root_alias.clone();
@@ -632,9 +656,7 @@ fn read_clause_columns_and_iter(
             };
             let alias = alias_seq.next();
             let focus = format!("{alias}.value");
-            if let Some((ty, _)) = walk_fhir_type(parent_focus, &chain_path, env) {
-                env.focus_types.insert(focus.clone(), ty);
-            }
+            register_focus_from_path(&focus, parent_focus, &chain_path, env);
             (
                 vec![UnnestStep {
                     source: SqlExpr::ChainArray {
@@ -655,9 +677,7 @@ fn read_clause_columns_and_iter(
         } else if let Some(n) = trailing_index {
             let alias = alias_seq.next();
             let focus = format!("{alias}.value");
-            if let Some((ty, _)) = walk_fhir_type(parent_focus, &chain_path, env) {
-                env.focus_types.insert(focus.clone(), ty);
-            }
+            register_focus_from_path(&focus, parent_focus, &chain_path, env);
             let on_filter = match &where_crit {
                 Some(crit) => {
                     let prev_root = env.root_alias.clone();
@@ -673,6 +693,7 @@ fn read_clause_columns_and_iter(
                     source: SqlExpr::JsonPath {
                         root: parent_focus.to_string(),
                         path: chain_path,
+                        first_is_array: None,
                     },
                     out_alias: alias,
                     left_join: is_left_join,
@@ -710,6 +731,7 @@ fn read_clause_columns_and_iter(
                     SqlExpr::JsonPath {
                         root: parent_focus.to_string(),
                         path: chain_path.clone(),
+                        first_is_array: None,
                     }
                 };
                 vec![(Some(source), chain_path.0.clone())]
@@ -722,6 +744,7 @@ fn read_clause_columns_and_iter(
                 let source = prebuilt.unwrap_or_else(|| SqlExpr::JsonPath {
                     root: focus.clone(),
                     path: super::ir::JsonPath(seg_steps.clone()),
+                    first_is_array: None,
                 });
                 // Compile the trailing `where(crit)` filter against the LAST
                 // unnest's iteration alias, so `name.where(use=X)` filters the
@@ -736,10 +759,10 @@ fn read_clause_columns_and_iter(
                     }
                     _ => None,
                 };
-                let seg_type = walk_fhir_type(&focus, &super::ir::JsonPath(seg_steps.clone()), env);
+                let seg_path = super::ir::JsonPath(seg_steps.clone());
                 let array_source = !flatten
                     && matches!(seg_steps.as_slice(), [PathStep::Field(_)])
-                    && matches!(seg_type, Some((_, true)));
+                    && resolve_first_is_array(&focus, &seg_path, env) == Some(true);
                 unnests.push(UnnestStep {
                     source,
                     out_alias: alias.clone(),
@@ -750,10 +773,9 @@ fn read_clause_columns_and_iter(
                     flat_index: None,
                     array_source,
                 });
-                if let Some((ty, _)) = seg_type {
-                    env.focus_types.insert(format!("{alias}.value"), ty);
-                }
-                focus = format!("{alias}.value");
+                let next_focus = format!("{alias}.value");
+                register_focus_from_path(&next_focus, &focus, &seg_path, env);
+                focus = next_focus;
             }
             (unnests, focus)
         }
@@ -856,12 +878,21 @@ fn read_columns(
         // (where(), join(), etc.) keeps its scalar form.
         let final_expr = if collection {
             match expr {
-                SqlExpr::JsonPath { root, path } => {
+                SqlExpr::JsonPath { root, path, .. } => {
                     // The aggregate is a JSON array; the element type lives in
                     // the Arrow schema. Casting the array to the element type
                     // would turn `[1,2]` into 0 (SQLite) or fail (PostgreSQL).
                     ty = SqlType::Text;
                     SqlExpr::CollectionAgg { root, path }
+                }
+                SqlExpr::ColRef(ref col_name)
+                    if col_name == super::compile_path::RESOURCE_ID_COLUMN =>
+                {
+                    ty = SqlType::Text;
+                    SqlExpr::CollectionAgg {
+                        root: format!("{ROOT_ALIAS}.data"),
+                        path: super::ir::JsonPath(vec![PathStep::Field("id".to_string())]),
+                    }
                 }
                 other => other,
             }
@@ -1014,7 +1045,7 @@ fn infer_decode(expr: &SqlExpr, env: &CompileEnv) -> ColumnDecode {
         SqlExpr::Lit(LitValue::Decimal(_)) => ColumnDecode::Decimal,
         // Indexed forEach columns wrap the per-element projection.
         SqlExpr::ScalarFromChain { projection, .. } => infer_decode(projection, env),
-        SqlExpr::JsonPath { root, path } => fhir_type_of_path(root, path, env)
+        SqlExpr::JsonPath { root, path, .. } => fhir_type_of_path(root, path, env)
             .map(|t| ColumnDecode::from_fhir_type(&t))
             .unwrap_or(ColumnDecode::Auto),
         SqlExpr::Alias { inner, .. } => infer_decode(inner, env),

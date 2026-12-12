@@ -88,7 +88,6 @@ pub(crate) mod schema;
 pub mod search;
 mod search_impl;
 mod sof_terminology;
-mod sof_views;
 mod storage;
 mod subscription_authority;
 mod sync_failures;
@@ -101,7 +100,7 @@ pub use backend::{PostgresBackend, PostgresConfig};
 /// [`PostgresBackend::pool_status`], re-exported so callers need no direct
 /// deadpool dependency.
 pub use deadpool_postgres::Status as PoolStatus;
-pub use sof_views::StoredViewsReport;
+pub use schema::SCHEMA_VERSION;
 pub use tls::{
     PostgresChannelBinding, PostgresSslMode, PostgresSslNegotiation, PostgresTlsSettings,
     PostgresTlsVersion,

@@ -127,6 +127,7 @@ pub(crate) fn sql_run_definition() -> Value {
         "kind": "operation",
         "code": "sql-run",
         "base": helios_sof::canonical::SQL_RUN_OPERATION_DEFINITION,
+        "description": "Evaluates a ViewDefinition, SQLQuery Library, or SQLView Library synchronously. Over stored data, each of the three supports RFC 7240 Prefer: peek[=auto|prefix|cohort][; patients=K], wait=N for a preview in bounded time, returned as a buffered 200 response with Preference-Applied and X-HFS-Peek headers. A run over inline resources (the resource parameter) ignores Prefer: peek.",
         "system": true,
         "type": false,
         "instance": false,
@@ -157,7 +158,20 @@ pub(crate) fn sql_run_definition() -> Value {
             {"name": "patient", "use": "in", "min": 0, "max": "*", "type": "Reference"},
             {"name": "group", "use": "in", "min": 0, "max": "*", "type": "Reference"},
             {"name": "_since", "use": "in", "min": 0, "max": "1", "type": "instant"},
-            {"name": "_limit", "use": "in", "min": 0, "max": "1", "type": "integer"},
+            {
+                "name": "_limit", "use": "in", "min": 0, "max": "1", "type": "integer",
+                "documentation": format!(
+                    "Maximum number of rows to return. ViewDefinition subject: 1..={view_max}, \
+                     and 400 outside that range. SQLQuery or SQLView Library subject: any \
+                     non-negative integer; the result is cut at the smaller of _limit and the \
+                     server's row cap, and a _limit above the cap is not an error. Under \
+                     Prefer: peek, for every subject: 1..={peek_max} (default {peek_default}), \
+                     and 400 outside that range.",
+                    view_max = super::run::MAX_VIEW_LIMIT,
+                    peek_max = super::peek::PEEK_MAX_LIMIT,
+                    peek_default = super::peek::PEEK_DEFAULT_LIMIT,
+                )
+            },
             {"name": "return", "use": "out", "min": 1, "max": "1", "type": "Binary"}
         ]
     })
@@ -370,5 +384,41 @@ mod tests {
     #[test]
     fn run_offers_limit() {
         assert!(param_names(&sql_run_definition()).contains(&"_limit"));
+    }
+
+    /// The text names the subjects that support peek and the `_limit` ranges
+    /// the handlers accept, each by its own subject kind.
+    #[test]
+    fn run_describes_peek_for_libraries_and_the_limit_ranges_per_subject() {
+        let d = sql_run_definition();
+        let description = d["description"].as_str().unwrap();
+        assert!(
+            description.contains("each of the three supports RFC 7240 Prefer: peek"),
+            "{description}"
+        );
+        assert!(
+            !description.contains("single ViewDefinitions"),
+            "{description}"
+        );
+        let limit = d["parameter"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "_limit")
+            .unwrap()["documentation"]
+            .as_str()
+            .unwrap();
+        assert!(
+            limit.contains("ViewDefinition subject: 1..=10000"),
+            "{limit}"
+        );
+        assert!(
+            limit.contains("Library subject: any non-negative integer"),
+            "{limit}"
+        );
+        assert!(
+            limit.contains("Prefer: peek, for every subject: 1..=1000 (default 100)"),
+            "{limit}"
+        );
     }
 }

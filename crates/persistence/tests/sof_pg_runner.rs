@@ -34,6 +34,14 @@ mod sof_pr410_views;
 #[path = "common/sof_native_sql.rs"]
 mod sof_native_sql;
 
+#[cfg(feature = "R4")]
+#[path = "common/sof_peek.rs"]
+mod sof_peek;
+
+#[cfg(feature = "R4")]
+#[path = "common/sof_id_invariant.rs"]
+mod sof_id_invariant;
+
 mod sof_pg_runner_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -170,7 +178,7 @@ mod sof_pg_runner_tests {
     #[ignore = "profile; needs Docker and takes minutes"]
     async fn native_sql_profile() {
         use helios_persistence::core::sof_runner::{
-            NativeRelation, NativeRelationSource, NativeSqlQuery,
+            NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder,
         };
         use std::time::{Duration, Instant};
 
@@ -249,13 +257,16 @@ mod sof_pg_runner_tests {
                             display: "observation_flat".to_string(),
                             labels: vec!["obs".to_string()],
                             source: NativeRelationSource::View(view.clone()),
-                            definition_key: None,
+                            slice: None,
                         }],
                         sql: sql.to_string(),
                         bindings: Vec::new(),
                         filters: ViewFilters::default(),
                         max_rows: 100_000,
                         timeout: Duration::from_secs(300),
+                        peek: false,
+                        peek_order: PeekOrder::Preserve,
+                        export: false,
                     },
                 )
                 .await
@@ -281,6 +292,43 @@ mod sof_pg_runner_tests {
         );
         let prefix = format!("native-{}", uuid::Uuid::new_v4());
         super::sof_native_sql::run_suite(backend.as_ref(), runner, &prefix).await;
+    }
+
+    /// Peek-by-slice contract suite on the PostgreSQL in-DB runner.
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn postgres_peek_slice_contract() {
+        let backend = create_backend().await;
+        let runner = backend.sof_runner().expect("runner");
+        let prefix = format!("pg-peek-{}", uuid::Uuid::new_v4());
+        super::sof_peek::run_suite(
+            backend.as_ref(),
+            runner.clone(),
+            &prefix,
+            super::sof_peek::PeekSuiteOptions::default(),
+        )
+        .await;
+        super::sof_peek::run_cohort_suite(backend.as_ref(), runner, &prefix, true).await;
+    }
+
+    /// CI stand-in for G1 on PostgreSQL: 2,048 flat resources, `_limit=100`
+    /// hits the row cap on page 1 (<= 256 resources).
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn postgres_peek_g1_flatness_standin() {
+        let backend = create_backend().await;
+        let runner = backend.sof_runner().expect("runner");
+        let prefix = format!("pg-peek-g1-{}", uuid::Uuid::new_v4());
+        super::sof_peek::run_g1_flatness_standin(backend.as_ref(), runner, &prefix, 2_048).await;
+    }
+
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    #[tokio::test]
+    async fn postgres_peek_slice_fhir_version_contract() {
+        let backend = create_backend().await;
+        let runner = backend.sof_runner().expect("runner");
+        let prefix = format!("pg-peek-ver-{}", uuid::Uuid::new_v4());
+        super::sof_peek::run_fhir_version_slice_suite(backend.as_ref(), runner, &prefix).await;
     }
 
     #[cfg(all(feature = "R4", feature = "R5"))]
@@ -2827,6 +2875,955 @@ mod sof_pg_runner_tests {
         store(&backend, &wide, "over", flat(MAX_REPEAT_NODES + 1)).await;
         assert_node_limit(row_count(&backend, &wide, repeat(&["item"])).await);
     }
+
+    // =========================================================================
+    // Cancel-on-drop tests: abandoned SQL Query and ViewDefinition streams must
+    // cancel the PostgreSQL backend immediately and detach the dirty session
+    // instead of poisoning the pool or hitting a recycled session (#1826).
+    // =========================================================================
+
+    async fn open_observer(pg: &SharedPg) -> (tokio_postgres::Client, tokio::task::JoinHandle<()>) {
+        let mut cfg = tokio_postgres::Config::new();
+        cfg.host(&pg.host)
+            .port(pg.port)
+            .dbname("postgres")
+            .user("postgres")
+            .password("postgres");
+        let (client, connection) = cfg
+            .connect(tokio_postgres::NoTls)
+            .await
+            .expect("connect observer");
+        let task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        (client, task)
+    }
+
+    fn single_conn_pool(pg: &SharedPg) -> deadpool_postgres::Pool {
+        let mut pool_cfg = deadpool_postgres::Config::new();
+        pool_cfg.host = Some(pg.host.clone());
+        pool_cfg.port = Some(pg.port);
+        pool_cfg.user = Some("postgres".into());
+        pool_cfg.password = Some("postgres".into());
+        pool_cfg.dbname = Some("postgres".into());
+        pool_cfg.pool = Some(deadpool_postgres::PoolConfig::new(1));
+        pool_cfg
+            .create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
+            .expect("build 1-connection pool")
+    }
+
+    async fn wait_for_active_pid(observer: &tokio_postgres::Client, pattern: &str) -> i32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(row) = observer
+                .query_opt(
+                    "SELECT pid FROM pg_stat_activity \
+                     WHERE datname = current_database() \
+                       AND pid <> pg_backend_pid() \
+                       AND state = 'active' \
+                       AND query LIKE $1 \
+                     ORDER BY query_start DESC LIMIT 1",
+                    &[&pattern],
+                )
+                .await
+                .expect("poll pg_stat_activity for active pid")
+            {
+                return row.get::<_, i32>(0);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for active query matching {pattern}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn assert_pid_inactive_within(
+        observer: &tokio_postgres::Client,
+        pid: i32,
+        limit: std::time::Duration,
+        label: &str,
+    ) {
+        let start = std::time::Instant::now();
+        loop {
+            let active: bool = observer
+                .query_one(
+                    "SELECT EXISTS ( \
+                       SELECT 1 FROM pg_stat_activity \
+                       WHERE datname = current_database() \
+                         AND pid = $1 \
+                         AND state = 'active' \
+                     )",
+                    &[&pid],
+                )
+                .await
+                .expect("check pg_stat_activity")
+                .get(0);
+            if !active {
+                return;
+            }
+            assert!(
+                start.elapsed() < limit,
+                "{label}: backend pid {pid} stayed active in pg_stat_activity past {limit:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    fn simple_patient_view() -> Value {
+        json!({
+            "resourceType": "ViewDefinition",
+            "status": "active",
+            "resource": "Patient",
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        })
+    }
+
+    fn native_sql_query(
+        view: Value,
+        sql: String,
+    ) -> helios_persistence::core::sof_runner::NativeSqlQuery {
+        use helios_persistence::core::sof_runner::{
+            NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder,
+        };
+        NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".into(),
+                display: "pts".into(),
+                labels: vec!["pts".into()],
+                source: NativeRelationSource::View(view),
+                slice: None,
+            }],
+            sql,
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: std::time::Duration::from_secs(60),
+            peek: false,
+            peek_order: PeekOrder::Preserve,
+            export: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_on_drop_abandoned_sql_query_cancels_pg_backend_and_does_not_stall_pool() {
+        use helios_persistence::sof::postgres::PgInDbRunner;
+
+        let pg = shared_pg().await;
+        let backend = create_backend().await;
+        let tenant = test_tenant();
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "p-cancel-sql"}),
+                FhirVersion::default_enabled(),
+            )
+            .await
+            .expect("seed patient");
+
+        let (observer, obs_task) = open_observer(pg).await;
+
+        // 1. Direct 1-connection pool (NoTls cancel path).
+        let pool = single_conn_pool(pg);
+        let runner = PgInDbRunner::new(pool);
+        let marker = format!("cancel_sql_{}", uuid::Uuid::new_v4().simple());
+        let slow_query = native_sql_query(
+            simple_patient_view(),
+            format!(
+                "WITH RECURSIVE c(n) AS ( \
+                   SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 40000000 \
+                 ) SELECT COUNT(*) AS {marker} FROM c JOIN pts ON 1 = 1"
+            ),
+        );
+
+        let pattern = format!("%{marker}%");
+        let mut slow_fut = Box::pin(runner.run_sql_query(&tenant, slow_query));
+        let abandoned_pid = tokio::select! {
+            res = &mut slow_fut => panic!("slow query finished unexpectedly before drop: {:?}", res.map(|r| r.rows.len())),
+            pid = async {
+                let pid = wait_for_active_pid(&observer, &pattern).await;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                pid
+            } => pid,
+        };
+        // Drop the in-flight query future (same as hyper/axum disconnect or TimeoutLayer).
+        drop(slow_fut);
+
+        // A probe on the sole pooled connection must complete well under 1 s
+        // rather than stalling behind the abandoned 40M-iteration query.
+        let probe_start = std::time::Instant::now();
+        let probe = runner
+            .run_sql_query(
+                &tenant,
+                native_sql_query(
+                    simple_patient_view(),
+                    "SELECT COUNT(*) AS ok_n FROM pts".into(),
+                ),
+            )
+            .await
+            .expect("follow-up probe on 1-conn pool must succeed");
+        assert_eq!(probe.rows.len(), 1);
+        assert!(
+            probe_start.elapsed() < std::time::Duration::from_secs(3),
+            "1-connection pool probe stalled after disconnect: {:?}",
+            probe_start.elapsed()
+        );
+
+        // And the abandoned PostgreSQL backend must disappear from pg_stat_activity quickly.
+        assert_pid_inactive_within(
+            &observer,
+            abandoned_pid,
+            std::time::Duration::from_secs(3),
+            "abandoned SQL query (NoTls pool)",
+        )
+        .await;
+
+        // 2. Through `PostgresBackend::sof_runner()` (carries `PostgresTlsConnector`, 2-conn pool).
+        let tight_backend = PostgresBackend::new(PostgresConfig {
+            host: pg.host.clone(),
+            port: pg.port,
+            dbname: "postgres".to_string(),
+            user: "postgres".to_string(),
+            password: Some("postgres".to_string()),
+            max_connections: 2,
+            data_dir: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.join("data"))
+                    .unwrap_or_else(|| PathBuf::from("data")),
+            ),
+            ..Default::default()
+        })
+        .await
+        .expect("create 2-conn PostgresBackend");
+        let tls_runner = tight_backend.sof_runner().expect("postgres sof_runner");
+        let marker2 = format!("cancel_tls_sql_{}", uuid::Uuid::new_v4().simple());
+        let slow_query2 = native_sql_query(
+            simple_patient_view(),
+            format!(
+                "WITH RECURSIVE c(n) AS ( \
+                   SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 40000000 \
+                 ) SELECT COUNT(*) AS {marker2} FROM c JOIN pts ON 1 = 1"
+            ),
+        );
+        let pattern2 = format!("%{marker2}%");
+        let mut slow_fut2 = Box::pin(tls_runner.run_sql_query(&tenant, slow_query2));
+        let abandoned_pid2 = tokio::select! {
+            res = &mut slow_fut2 => panic!("slow TLS-runner query finished before drop: {:?}", res.map(|r| r.rows.len())),
+            pid = async {
+                let pid = wait_for_active_pid(&observer, &pattern2).await;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                pid
+            } => pid,
+        };
+        drop(slow_fut2);
+
+        // Run 4 concurrent follow-up probes on the 2-conn backend to guarantee
+        // neither pool slot is head-of-line blocked.
+        let pstart = std::time::Instant::now();
+        let (r1, r2, r3, r4) = tokio::join!(
+            tls_runner.run_sql_query(
+                &tenant,
+                native_sql_query(
+                    simple_patient_view(),
+                    "SELECT COUNT(*) AS a FROM pts".into()
+                )
+            ),
+            tls_runner.run_sql_query(
+                &tenant,
+                native_sql_query(
+                    simple_patient_view(),
+                    "SELECT COUNT(*) AS b FROM pts".into()
+                )
+            ),
+            tls_runner.run_sql_query(
+                &tenant,
+                native_sql_query(
+                    simple_patient_view(),
+                    "SELECT COUNT(*) AS c FROM pts".into()
+                )
+            ),
+            tls_runner.run_sql_query(
+                &tenant,
+                native_sql_query(
+                    simple_patient_view(),
+                    "SELECT COUNT(*) AS d FROM pts".into()
+                )
+            ),
+        );
+        r1.expect("probe 1");
+        r2.expect("probe 2");
+        r3.expect("probe 3");
+        r4.expect("probe 4");
+        assert!(
+            pstart.elapsed() < std::time::Duration::from_secs(3),
+            "2-conn PostgresBackend probes stalled after disconnect: {:?}",
+            pstart.elapsed()
+        );
+        assert_pid_inactive_within(
+            &observer,
+            abandoned_pid2,
+            std::time::Duration::from_secs(3),
+            "abandoned SQL query (PostgresBackend TLS connector)",
+        )
+        .await;
+
+        obs_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_on_drop_abandoned_view_stream_before_first_row_cancels_pg_backend() {
+        use helios_persistence::sof::postgres::PgInDbRunner;
+
+        let pg = shared_pg().await;
+        let backend = create_backend().await;
+        let tenant = test_tenant();
+        // Seed Patients with 4 arrays of 40 items so 4 sibling forEach clauses
+        // produce 40^4 = 2.56M combinations per Patient (20.48M rows across 8
+        // patients). The compiler's deterministic `ORDER BY res.last_updated,
+        // res.id COLLATE "C", ...` forces PostgreSQL to materialize and sort
+        // millions of tuples before ever yielding row 1.
+        let names: Vec<Value> = (0..40)
+            .map(|i| json!({"family": format!("fam-{i}")}))
+            .collect();
+        let telecoms: Vec<Value> = (0..40)
+            .map(|i| json!({"value": format!("tel-{i}")}))
+            .collect();
+        let addrs: Vec<Value> = (0..40)
+            .map(|i| json!({"city": format!("city-{i}")}))
+            .collect();
+        let idents: Vec<Value> = (0..40)
+            .map(|i| json!({"value": format!("id-{i}")}))
+            .collect();
+        for idx in 0..8 {
+            backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({
+                        "resourceType": "Patient",
+                        "id": format!("p-view-slow-{idx}"),
+                        "name": names,
+                        "telecom": telecoms,
+                        "address": addrs,
+                        "identifier": idents,
+                    }),
+                    FhirVersion::default_enabled(),
+                )
+                .await
+                .expect("seed heavy patient");
+        }
+
+        let (observer, obs_task) = open_observer(pg).await;
+        let pool = single_conn_pool(pg);
+
+        let make_slow_view = |alias: &str| {
+            // 4 sibling forEach clauses -> 40^4 * 8 = 20.48M rows sorted by
+            // (last_updated, id, ordinalities) in PostgreSQL, taking >10 s
+            // before row 1 is emitted.
+            json!({
+                "resourceType": "ViewDefinition",
+                "status": "active",
+                "resource": "Patient",
+                "select": [
+                    {
+                        "forEach": "name",
+                        "column": [{"name": alias, "path": "family", "type": "string"}]
+                    },
+                    {
+                        "forEach": "telecom",
+                        "column": [{"name": "tel", "path": "value", "type": "string"}]
+                    },
+                    {
+                        "forEach": "address",
+                        "column": [{"name": "city", "path": "city", "type": "string"}]
+                    },
+                    {
+                        "forEach": "identifier",
+                        "column": [{"name": "ident", "path": "value", "type": "string"}]
+                    }
+                ],
+                "where": [{"path": "name.exists()"}]
+            })
+        };
+
+        // Test both unbudgeted and budgeted row streams, plus columnar stream,
+        // all dropped BEFORE row 1 is ever read.
+        for budgeted in [false, true] {
+            let runner = if budgeted {
+                PgInDbRunner::new(pool.clone())
+                    .with_statement_timeout(std::time::Duration::from_secs(60))
+            } else {
+                PgInDbRunner::new(pool.clone())
+            };
+
+            let alias = format!("slow_vd_row_{}", uuid::Uuid::new_v4().simple());
+            let mut stream = runner
+                .run_view(&tenant, make_slow_view(&alias), ViewFilters::default())
+                .await
+                .expect("start slow view stream");
+            let pattern = format!("%\"{alias}\"%");
+            let abandoned_pid = wait_for_active_pid(&observer, &pattern).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            use futures::FutureExt as _;
+            assert!(
+                stream.next().now_or_never().is_none(),
+                "slow view must not have yielded row 1 before drop (budgeted={budgeted})"
+            );
+            drop(stream);
+
+            let probe_start = std::time::Instant::now();
+            let mut fast = runner
+                .run_view(&tenant, simple_patient_view(), ViewFilters::default())
+                .await
+                .expect("follow-up fast view");
+            let mut n = 0usize;
+            while let Some(row) = fast.next().await {
+                row.expect("fast row ok");
+                n += 1;
+            }
+            assert_eq!(n, 8);
+            assert!(
+                probe_start.elapsed() < std::time::Duration::from_secs(3),
+                "1-conn pool view probe stalled (budgeted={budgeted}): {:?}",
+                probe_start.elapsed()
+            );
+            assert_pid_inactive_within(
+                &observer,
+                abandoned_pid,
+                std::time::Duration::from_secs(3),
+                &format!("abandoned run_view before first row (budgeted={budgeted})"),
+            )
+            .await;
+
+            // Columnar stream dropped before first batch.
+            let col_alias = format!("slow_vd_col_{}", uuid::Uuid::new_v4().simple());
+            let mut col_stream = runner
+                .run_view_columnar(&tenant, make_slow_view(&col_alias), ViewFilters::default())
+                .await
+                .expect("start slow columnar stream")
+                .expect("columnar supported");
+            let col_pattern = format!("%\"{col_alias}\"%");
+            let col_pid = wait_for_active_pid(&observer, &col_pattern).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(
+                col_stream.next().now_or_never().is_none(),
+                "slow columnar view must not have yielded batch 1 before drop (budgeted={budgeted})"
+            );
+            drop(col_stream);
+
+            let col_probe_start = std::time::Instant::now();
+            let mut fast_col = runner
+                .run_view_columnar(&tenant, simple_patient_view(), ViewFilters::default())
+                .await
+                .expect("follow-up columnar view")
+                .expect("columnar supported");
+            let mut total_rows = 0usize;
+            while let Some(batch) = fast_col.next().await {
+                total_rows += batch.expect("batch ok").num_rows();
+            }
+            assert_eq!(total_rows, 8);
+            assert!(
+                col_probe_start.elapsed() < std::time::Duration::from_secs(3),
+                "1-conn pool columnar probe stalled (budgeted={budgeted}): {:?}",
+                col_probe_start.elapsed()
+            );
+            assert_pid_inactive_within(
+                &observer,
+                col_pid,
+                std::time::Duration::from_secs(3),
+                &format!("abandoned run_view_columnar before first batch (budgeted={budgeted})"),
+            )
+            .await;
+
+            // Export-paged stream (`for_export_job`) dropped mid-page before row 1.
+            let export_runner = runner.for_export_job().expect("export runner");
+            let exp_alias = format!("slow_vd_exp_{}", uuid::Uuid::new_v4().simple());
+            let mut exp_stream = export_runner
+                .run_view(&tenant, make_slow_view(&exp_alias), ViewFilters::default())
+                .await
+                .expect("start slow export stream");
+            let exp_pattern = format!("%\"{exp_alias}\"%");
+            let exp_pid = wait_for_active_pid(&observer, &exp_pattern).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(
+                exp_stream.next().now_or_never().is_none(),
+                "slow export view must not have yielded row 1 before drop (budgeted={budgeted})"
+            );
+            drop(exp_stream);
+
+            let exp_probe_start = std::time::Instant::now();
+            let mut fast_exp = export_runner
+                .run_view(&tenant, simple_patient_view(), ViewFilters::default())
+                .await
+                .expect("follow-up export view");
+            let mut exp_n = 0usize;
+            while let Some(row) = fast_exp.next().await {
+                row.expect("fast export row ok");
+                exp_n += 1;
+            }
+            assert_eq!(exp_n, 8);
+            assert!(
+                exp_probe_start.elapsed() < std::time::Duration::from_secs(3),
+                "1-conn pool export probe stalled (budgeted={budgeted}): {:?}",
+                exp_probe_start.elapsed()
+            );
+            assert_pid_inactive_within(
+                &observer,
+                exp_pid,
+                std::time::Duration::from_secs(3),
+                &format!("abandoned for_export_job before first row (budgeted={budgeted})"),
+            )
+            .await;
+        }
+
+        obs_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_on_drop_late_cancel_cannot_hit_recycled_session_and_clean_runs_reuse_pool() {
+        use helios_persistence::sof::postgres::PgInDbRunner;
+
+        let pg = shared_pg().await;
+        let backend = create_backend().await;
+        let tenant = test_tenant();
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "p-late-cancel"}),
+                FhirVersion::default_enabled(),
+            )
+            .await
+            .expect("seed patient");
+
+        let (observer, obs_task) = open_observer(pg).await;
+        let pool = single_conn_pool(pg);
+        let runner = PgInDbRunner::new(pool.clone());
+
+        // 1. Clean runs disarm the guard and reuse the same pooled backend PID.
+        runner
+            .run_sql_query(
+                &tenant,
+                native_sql_query(
+                    simple_patient_view(),
+                    "SELECT COUNT(*) AS n FROM pts".into(),
+                ),
+            )
+            .await
+            .expect("clean run 1");
+        let pid_1: i32 = pool
+            .get()
+            .await
+            .expect("get conn 1")
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("pid 1")
+            .get(0);
+
+        runner
+            .run_sql_query(
+                &tenant,
+                native_sql_query(
+                    simple_patient_view(),
+                    "SELECT COUNT(*) AS n FROM pts".into(),
+                ),
+            )
+            .await
+            .expect("clean run 2");
+        let pid_2: i32 = pool
+            .get()
+            .await
+            .expect("get conn 2")
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("pid 2")
+            .get(0);
+        assert_eq!(
+            pid_1, pid_2,
+            "clean SQL query runs must disarm the guard and reuse the pooled session"
+        );
+
+        // 2. Abandoning a query on `pid_1` detaches and closes `pid_1` so the
+        //    next checkout receives a brand-new backend PID (`pid_3 != pid_1`),
+        //    preventing any late CancelRequest from cancelling `pid_3` (#1826).
+        let marker = format!("late_cancel_{}", uuid::Uuid::new_v4().simple());
+        let slow_query = native_sql_query(
+            simple_patient_view(),
+            format!(
+                "WITH RECURSIVE c(n) AS ( \
+                   SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 40000000 \
+                 ) SELECT COUNT(*) AS {marker} FROM c JOIN pts ON 1 = 1"
+            ),
+        );
+        let pattern = format!("%{marker}%");
+        let mut slow_fut = Box::pin(runner.run_sql_query(&tenant, slow_query));
+        let active_pid = tokio::select! {
+            res = &mut slow_fut => panic!("slow query finished unexpectedly: {:?}", res.map(|r| r.rows.len())),
+            pid = async {
+                let pid = wait_for_active_pid(&observer, &pattern).await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                pid
+            } => pid,
+        };
+        assert_eq!(
+            active_pid, pid_1,
+            "slow query must run on the pooled session"
+        );
+        drop(slow_fut);
+
+        // Immediately check out from the 1-connection pool: must get a NEW pid
+        // without stalling.
+        let checkout_start = std::time::Instant::now();
+        let pid_3: i32 = pool
+            .get()
+            .await
+            .expect("get fresh conn after detach")
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("pid 3")
+            .get(0);
+        assert!(
+            checkout_start.elapsed() < std::time::Duration::from_secs(3),
+            "pool checkout stalled after detach: {:?}",
+            checkout_start.elapsed()
+        );
+        assert_ne!(
+            pid_3, pid_1,
+            "abandoned session must be detached via Object::take and never re-pooled (#1826)"
+        );
+
+        // The detached backend `pid_1` must be completely closed (gone from
+        // pg_stat_activity in any state, not lingering idle). Because `pid_1`
+        // was detached and closed rather than returned to the pool, any late
+        // CancelRequest targeting `(pid_1, secret_1)` cannot hit `pid_3`.
+        let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let still_exists: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                    &[&pid_1],
+                )
+                .await
+                .expect("check pid gone")
+                .get(0);
+            if !still_exists {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < close_deadline,
+                "detached backend pid {pid_1} stayed in pg_stat_activity past 3 s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Verify the replacement session `pid_3` executes cleanly and is reused.
+        let res = runner
+            .run_sql_query(
+                &tenant,
+                native_sql_query(
+                    simple_patient_view(),
+                    "WITH RECURSIVE c(n) AS ( \
+                       SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200000 \
+                     ) SELECT COUNT(*) AS ok_after FROM c JOIN pts ON 1 = 1"
+                        .into(),
+                ),
+            )
+            .await
+            .expect("post-detach query on new session must succeed");
+        assert_eq!(res.rows, vec![vec![Some(json!(200000))]]);
+        let pid_4: i32 = pool
+            .get()
+            .await
+            .expect("get conn 4")
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("pid 4")
+            .get(0);
+        assert_eq!(pid_4, pid_3, "new clean session is reused normally");
+
+        obs_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_on_drop_clean_view_portal_limit_and_export_reuse_pool() {
+        use helios_persistence::sof::postgres::PgInDbRunner;
+
+        let pg = shared_pg().await;
+        let backend = create_backend().await;
+        let tenant = test_tenant();
+        for idx in 0..10 {
+            backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({
+                        "resourceType": "Patient",
+                        "id": format!("p-reuse-{idx:02}"),
+                        "gender": if idx % 2 == 0 { "female" } else { "male" }
+                    }),
+                    FhirVersion::default_enabled(),
+                )
+                .await
+                .expect("seed patient");
+        }
+
+        let union_view = json!({
+            "resourceType": "ViewDefinition",
+            "status": "active",
+            "resource": "Patient",
+            "select": [{
+                "unionAll": [
+                    {"column": [{"name": "id", "path": "id", "type": "id"}]},
+                    {"column": [{"name": "id", "path": "gender", "type": "code"}]}
+                ]
+            }]
+        });
+
+        let pool = single_conn_pool(pg);
+        let current_pid = |pool: &deadpool_postgres::Pool| {
+            let pool = pool.clone();
+            async move {
+                let conn = pool.get().await.expect("checkout pooled conn");
+                let pid: i32 = conn
+                    .query_one("SELECT pg_backend_pid()", &[])
+                    .await
+                    .expect("query pid")
+                    .get(0);
+                pid
+            }
+        };
+
+        let baseline_pid = current_pid(&pool).await;
+
+        for budgeted in [false, true] {
+            let runner = if budgeted {
+                PgInDbRunner::new(pool.clone())
+                    .with_statement_timeout(std::time::Duration::from_secs(30))
+            } else {
+                PgInDbRunner::new(pool.clone())
+            };
+
+            // 1. Clean `run_view` reuses the pooled session.
+            let mut stream = runner
+                .run_view(&tenant, simple_patient_view(), ViewFilters::default())
+                .await
+                .expect("clean run_view");
+            let mut rows = 0usize;
+            while let Some(r) = stream.next().await {
+                r.expect("row ok");
+                rows += 1;
+            }
+            assert_eq!(rows, 10);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "clean run_view must reuse pooled session (budgeted={budgeted})"
+            );
+
+            // 2. Clean `run_view_columnar` reuses the pooled session.
+            let mut col_stream = runner
+                .run_view_columnar(&tenant, simple_patient_view(), ViewFilters::default())
+                .await
+                .expect("clean run_view_columnar")
+                .expect("columnar supported");
+            let mut col_rows = 0usize;
+            while let Some(b) = col_stream.next().await {
+                col_rows += b.expect("batch ok").num_rows();
+            }
+            assert_eq!(col_rows, 10);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "clean run_view_columnar must reuse pooled session (budgeted={budgeted})"
+            );
+
+            // 3. Client-side `_limit` truncation on a non-Direct (`unionAll`)
+            //    view uses a bounded PostgreSQL portal (`max_rows`), returning
+            //    exact rows and reusing the pooled session with zero cancel.
+            let limited_filters = ViewFilters {
+                limit: Some(3),
+                ..Default::default()
+            };
+            let mut lim_stream = runner
+                .run_view(&tenant, union_view.clone(), limited_filters.clone())
+                .await
+                .expect("limited union run_view");
+            let mut lim_rows = 0usize;
+            while let Some(r) = lim_stream.next().await {
+                r.expect("limited row ok");
+                lim_rows += 1;
+            }
+            assert_eq!(lim_rows, 3);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "portal-limited union run_view must reuse pooled session (budgeted={budgeted})"
+            );
+
+            let mut lim_col = runner
+                .run_view_columnar(&tenant, union_view.clone(), limited_filters)
+                .await
+                .expect("limited union columnar")
+                .expect("columnar supported");
+            let mut lim_col_rows = 0usize;
+            while let Some(b) = lim_col.next().await {
+                lim_col_rows += b.expect("limited batch ok").num_rows();
+            }
+            assert_eq!(lim_col_rows, 3);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "portal-limited union run_view_columnar must reuse pooled session (budgeted={budgeted})"
+            );
+
+            // 4. `limit: Some(0)` returns 0 rows cleanly and reuses the session.
+            let zero_filters = ViewFilters {
+                limit: Some(0),
+                ..Default::default()
+            };
+            let mut zero_stream = runner
+                .run_view(&tenant, union_view.clone(), zero_filters.clone())
+                .await
+                .expect("zero-limit union run_view");
+            assert!(zero_stream.next().await.is_none());
+            let mut zero_col = runner
+                .run_view_columnar(&tenant, union_view.clone(), zero_filters)
+                .await
+                .expect("zero-limit union columnar")
+                .expect("columnar supported");
+            assert!(zero_col.next().await.is_none());
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "zero-limit view must reuse pooled session (budgeted={budgeted})"
+            );
+
+            // 5. Full `for_export_job` reuses the pooled session.
+            let export_runner = runner.for_export_job().expect("export runner");
+            let mut exp_stream = export_runner
+                .run_view(&tenant, simple_patient_view(), ViewFilters::default())
+                .await
+                .expect("clean export run_view");
+            let mut exp_rows = 0usize;
+            while let Some(r) = exp_stream.next().await {
+                r.expect("export row ok");
+                exp_rows += 1;
+            }
+            assert_eq!(exp_rows, 10);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "clean for_export_job must reuse pooled session (budgeted={budgeted})"
+            );
+
+            // 6. Export stopped cleanly at `limit` (on page 1) and dropped as
+            //    soon as the last row arrives still rolls back and reuses the
+            //    pooled session rather than losing a `closed()` race.
+            let export_small = if budgeted {
+                PgInDbRunner::new(pool.clone())
+                    .with_statement_timeout(std::time::Duration::from_secs(30))
+                    .with_export_page_size(2)
+            } else {
+                PgInDbRunner::new(pool.clone()).with_export_page_size(2)
+            };
+            let mut limited_export = export_small
+                .run_view(
+                    &tenant,
+                    simple_patient_view(),
+                    ViewFilters {
+                        limit: Some(2),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("limited small-page export run_view");
+            let r1 = limited_export
+                .next()
+                .await
+                .expect("row 1")
+                .expect("row 1 ok");
+            let r2 = limited_export
+                .next()
+                .await
+                .expect("row 2")
+                .expect("row 2 ok");
+            assert!(r1.get("id").is_some() && r2.get("id").is_some());
+            drop(limited_export);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "export stopped at limit must roll back and reuse session (budgeted={budgeted})"
+            );
+        }
+
+        // 7. A budgeted view whose statement finishes with a PostgreSQL error
+        //    (here `57014` statement_timeout) is already settled on the server:
+        //    dropping the stream immediately upon receiving the error must
+        //    still roll back and reuse `baseline_pid` instead of detaching.
+        let names: Vec<Value> = (0..30)
+            .map(|i| json!({"family": format!("f-{i}")}))
+            .collect();
+        let telecoms: Vec<Value> = (0..30)
+            .map(|i| json!({"value": format!("t-{i}")}))
+            .collect();
+        let addrs: Vec<Value> = (0..30).map(|i| json!({"city": format!("c-{i}")})).collect();
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({
+                    "resourceType": "Patient",
+                    "id": "p-reuse-timeout",
+                    "name": names,
+                    "telecom": telecoms,
+                    "address": addrs,
+                }),
+                FhirVersion::default_enabled(),
+            )
+            .await
+            .expect("seed timeout patient");
+        let tight_runner = PgInDbRunner::new(pool.clone())
+            .with_statement_timeout(std::time::Duration::from_millis(5));
+        let slow_view = json!({
+            "resourceType": "ViewDefinition",
+            "status": "active",
+            "resource": "Patient",
+            "select": [
+                {"forEach": "name", "column": [{"name": "a", "path": "family", "type": "string"}]},
+                {"forEach": "telecom", "column": [{"name": "b", "path": "value", "type": "string"}]},
+                {"forEach": "address", "column": [{"name": "c", "path": "city", "type": "string"}]}
+            ]
+        });
+        let mut timed_out = tight_runner
+            .run_view(&tenant, slow_view, ViewFilters::default())
+            .await
+            .expect("start timed-out view");
+        let first_err = timed_out
+            .next()
+            .await
+            .expect("expected timeout error item")
+            .expect_err("expected SofError::Timeout");
+        assert!(
+            matches!(
+                first_err,
+                helios_persistence::core::sof_runner::SofError::Timeout(_)
+            ),
+            "expected SofError::Timeout, got {first_err:?}"
+        );
+        // Drop immediately so `batcher.closed()` is ready before rollback runs.
+        drop(timed_out);
+        assert_eq!(
+            current_pid(&pool).await,
+            baseline_pid,
+            "settled budgeted DB error must roll back cleanly and reuse pooled session"
+        );
+    }
 }
 
 /// #1752: the export reader (`SofRunner::for_export_job`) reads a view in
@@ -3297,11 +4294,13 @@ mod export_paging {
         assert!(!statements.is_empty(), "page statement must be recorded");
         for (sql, _) in &statements {
             assert!(
-                !sql.contains("ORDER BY res.last_updated"),
+                !sql.contains("ORDER BY r.last_updated")
+                    && !sql.contains("ORDER BY res.last_updated"),
                 "export must not sort by last_updated: {sql}"
             );
             assert!(
-                sql.contains("ORDER BY res.id COLLATE \"C\""),
+                sql.contains("ORDER BY r.id COLLATE \"C\"")
+                    || sql.contains("ORDER BY res.id COLLATE \"C\""),
                 "page must be served in id order: {sql}"
             );
         }
@@ -3800,5 +4799,2297 @@ mod total_order_acceptance {
             "NUL emission must fail before empty Group short circuit"
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn every_write_path_preserves_data_id_invariant_on_postgres() {
+        let pg = MatrixPg::start().await;
+        let backend = pg.backend("force_custom_plan").await;
+        backend.init_schema().await.unwrap();
+        let tenant = TenantContext::new(
+            TenantId::new("pg-id-invariant"),
+            TenantPermissions::full_access(),
+        );
+        let runner = backend.sof_runner().expect("in-DB runner");
+        super::sof_id_invariant::run_id_invariant_suite(&backend, runner.as_ref(), &tenant).await;
+
+        let (admin, task) = pg.admin().await;
+        let mismatches: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM resources \
+                 WHERE tenant_id = $1 AND NOT is_deleted AND (data->>'id' IS DISTINCT FROM id)",
+                &[&tenant.tenant_id().as_str()],
+            )
+            .await
+            .expect("query mismatches")
+            .get(0);
+        assert_eq!(
+            mismatches, 0,
+            "every live PG row must satisfy data->>'id' == id"
+        );
+        task.abort();
+    }
+
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn postgres_search_index_prefilter_and_pending_index_fallback() {
+        use futures::StreamExt;
+        use helios_fhir::FhirVersion;
+        use helios_persistence::core::WorkerId;
+        use helios_persistence::core::bulk_submit::{BulkSubmitProvider, SubmissionId};
+        use helios_persistence::core::bulk_submit_worker::{
+            SubmitClaimStrategy, SubmitWorkerStorage,
+        };
+        use helios_persistence::core::sof_runner::{
+            NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder,
+        };
+        use helios_persistence::core::transaction::{
+            Transaction, TransactionOptions, TransactionProvider,
+        };
+        use std::sync::{Arc, Once};
+        use std::time::Duration;
+
+        static LOG_INIT: Once = Once::new();
+        LOG_INIT.call_once(|| {
+            let writer =
+                tracing_test::internal::MockWriter::new(tracing_test::internal::global_buf());
+            let dispatch = tracing_test::internal::get_subscriber(
+                writer,
+                "helios_persistence::sof::prefilter=debug",
+            );
+            let _ = tracing::dispatcher::set_global_default(dispatch);
+        });
+        let logged = |tenant: &str, needle: &str| -> bool {
+            let buf = tracing_test::internal::global_buf().lock().unwrap();
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .any(|l| l.contains(tenant) && l.contains(needle))
+        };
+
+        let pg = MatrixPg::start().await;
+        let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let base_config = PostgresConfig {
+            host: pg.host.clone(),
+            port: pg.port,
+            dbname: "postgres".into(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            max_connections: 5,
+            data_dir: Some(data_dir.clone()),
+            ..Default::default()
+        };
+        let backend = PostgresBackend::new(base_config.clone())
+            .await
+            .expect("create pg backend");
+        backend.init_schema().await.expect("init schema");
+
+        let tenant_name = format!("pg-prefilter-{}", uuid::Uuid::new_v4());
+        let tenant = TenantContext::new(
+            TenantId::new(&tenant_name),
+            TenantPermissions::full_access(),
+        );
+        let runner = backend.sof_runner().expect("pg sof runner");
+
+        // Seed indexed observations:
+        // - obs-rare-1, obs-rare-2: first coding is 5905-5 (match both W3 and W5)
+        // - obs-second-coding: second coding is 5905-5 (matches W3, NOT W5's first().code -> tests exact recheck)
+        // - 30 noise observations with code 718-7
+        for (id, codings) in [
+            (
+                "obs-rare-1",
+                json!([{"system": "http://loinc.org", "code": "5905-5"}]),
+            ),
+            (
+                "obs-rare-2",
+                json!([{"system": "http://loinc.org", "code": "5905-5"}]),
+            ),
+            (
+                "obs-second-coding",
+                json!([
+                    {"system": "http://loinc.org", "code": "8867-4"},
+                    {"system": "http://loinc.org", "code": "5905-5"}
+                ]),
+            ),
+        ] {
+            backend
+                .create(
+                    &tenant,
+                    "Observation",
+                    json!({
+                        "resourceType": "Observation",
+                        "id": id,
+                        "status": "final",
+                        "code": {"coding": codings}
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed target obs");
+        }
+        for i in 0..30 {
+            backend
+                .create(
+                    &tenant,
+                    "Observation",
+                    json!({
+                        "resourceType": "Observation",
+                        "id": format!("obs-noise-{i:02}"),
+                        "status": "final",
+                        "code": {"coding": [{"system": "http://loinc.org", "code": "718-7"}]}
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed noise obs");
+        }
+
+        let w3_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "code.coding.where(code = '5905-5').exists()"}],
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "code_code", "path": "code.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let w5_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "(code.coding.first().code) = '5905-5'"}],
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "code_code", "path": "code.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let make_w5_query = |view: Value, sql: &str| NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "obs".to_string(),
+                labels: vec!["obs".to_string()],
+                source: NativeRelationSource::View(view),
+                slice: None,
+            }],
+            sql: sql.to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: Duration::from_secs(30),
+            peek: false,
+            peek_order: PeekOrder::Preserve,
+            export: false,
+        };
+        let collect_ids = |runner: Arc<dyn SofRunner>, tenant: TenantContext, view: Value| async move {
+            let mut stream = runner
+                .run_view(&tenant, view, ViewFilters::default())
+                .await
+                .expect("run_view");
+            let mut ids = Vec::new();
+            while let Some(row) = stream.next().await {
+                ids.push(row.expect("row")["id"].as_str().unwrap().to_string());
+            }
+            ids.sort();
+            ids
+        };
+
+        // 1. Complete index: prefilter applies, W3 returns 3 rows, W5 returns 2 rows
+        //    (exact FHIRPath recheck drops obs-second-coding).
+        #[cfg(feature = "test-utils")]
+        {
+            let plan_applied = backend
+                .explain_sql_query(
+                    FhirVersion::R4,
+                    &tenant,
+                    make_w5_query(
+                        w5_view.clone(),
+                        "SELECT id FROM obs WHERE code_code = '5905-5'",
+                    ),
+                )
+                .await
+                .expect("explain prefiltered");
+            assert!(
+                plan_applied.to_string().contains("ANY ("),
+                "expected search_index prefilter ANY(...) in EXPLAIN plan: {plan_applied}"
+            );
+        }
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec!["obs-rare-1", "obs-rare-2", "obs-second-coding"]
+        );
+        assert!(
+            logged(
+                &tenant_name,
+                "sof_prefilter_path=\"search_index_prefilter\""
+            ),
+            "expected search_index_prefilter diagnostic log"
+        );
+        assert!(
+            logged(&tenant_name, "candidate_ids=3"),
+            "expected 3 candidate IDs from search_index"
+        );
+        let w5_res = runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(
+                    w5_view.clone(),
+                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
+                ),
+            )
+            .await
+            .expect("w5 query");
+        assert_eq!(
+            w5_res.rows,
+            vec![
+                vec![Some(json!("obs-rare-1"))],
+                vec![Some(json!("obs-rare-2"))],
+            ]
+        );
+        // Zero-match code still returns exact aggregate count = 0.
+        let none_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "(code.coding.first().code) = 'no-such-code'"}],
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let count_res = runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(none_view, "SELECT count(*) AS n FROM obs"),
+            )
+            .await
+            .expect("zero-match aggregate");
+        assert_eq!(count_res.rows, vec![vec![Some(json!(0))]]);
+        assert!(
+            logged(&tenant_name, "candidate_ids=0"),
+            "expected 0 candidate IDs for missing code"
+        );
+
+        // 2. Write an unindexed Observation with defer_search_indexing = true
+        //    WITHOUT creating any bulk_manifests row. The atomic
+        //    `search_index_dirty` ledger must immediately force a full-scan
+        //    fallback (`reason="index_incomplete"`) so obs-unindexed is visible.
+        {
+            let mut tx = backend
+                .begin_transaction(
+                    &tenant,
+                    TransactionOptions::new().defer_search_indexing(true),
+                )
+                .await
+                .expect("begin deferred tx");
+            tx.create(
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-unindexed",
+                    "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "5905-5"}]}
+                }),
+            )
+            .await
+            .expect("create deferred obs");
+            Box::new(tx).commit().await.expect("commit deferred tx");
+        }
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"index_incomplete\""),
+            "deferred tx without bulk_manifests must log index_incomplete fallback"
+        );
+        let w5_deferred = runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(
+                    w5_view.clone(),
+                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
+                ),
+            )
+            .await
+            .expect("w5 under deferred index_incomplete");
+        assert_eq!(
+            w5_deferred.rows,
+            vec![
+                vec![Some(json!("obs-rare-1"))],
+                vec![Some(json!("obs-rare-2"))],
+                vec![Some(json!("obs-unindexed"))],
+            ]
+        );
+
+        // 2b. A clean `$reindex` rebuilds Observation and clears the pre-captured
+        //     `search_index_dirty` snapshot, restoring `search_index_prefilter`
+        //     with all 4 matching candidate IDs.
+        {
+            use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+            let reindex = ReindexOperation::new(
+                Arc::new(backend.clone()),
+                backend.tenant_registries().clone(),
+            );
+            let job_id = reindex
+                .start(
+                    tenant.clone(),
+                    ReindexRequest::for_types(vec!["Observation"]),
+                    None,
+                )
+                .await
+                .expect("start Observation reindex");
+            for _ in 0..200 {
+                let progress = reindex.get_progress(&job_id).await.expect("progress");
+                if progress.status == ReindexStatus::Completed {
+                    assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
+                    break;
+                }
+                assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "candidate_ids=4"),
+            "clean reindex must restore search_index_prefilter with candidate_ids=4"
+        );
+
+        // 3. Real bulk-submit manifest (status = 'processing', then completed +
+        //    index_pending = TRUE for Observation) must fall back with index_pending.
+        let submission = SubmissionId::generate("sof-prefilter-pending");
+        backend
+            .create_submission(&tenant, &submission, None)
+            .await
+            .expect("create submission");
+        let manifest_id = backend
+            .add_manifest(&tenant, &submission, Some("http://provider/m.json"), None)
+            .await
+            .expect("add manifest")
+            .manifest_id;
+        let worker = WorkerId::new("sof-prefilter-worker");
+        let lease = backend
+            .claim_next_manifest(&worker, Duration::from_secs(60))
+            .await
+            .expect("claim manifest")
+            .expect("manifest claimable");
+        assert_eq!(lease.manifest_id, manifest_id);
+
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"index_pending\""),
+            "expected index_pending fallback during in-flight processing manifest"
+        );
+
+        backend
+            .finish_manifest(&lease)
+            .await
+            .expect("finish manifest");
+        backend
+            .mark_manifest_index_pending(&lease, &["Observation".to_string()])
+            .await
+            .expect("mark index_pending");
+
+        #[cfg(feature = "test-utils")]
+        {
+            let plan_pending = backend
+                .explain_sql_query(
+                    FhirVersion::R4,
+                    &tenant,
+                    make_w5_query(
+                        w5_view.clone(),
+                        "SELECT id FROM obs WHERE code_code = '5905-5'",
+                    ),
+                )
+                .await
+                .expect("explain under index_pending");
+            assert!(
+                !plan_pending.to_string().contains("ANY ("),
+                "index_pending must suppress ANY(...) prefilter: {plan_pending}"
+            );
+        }
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+
+        // Condition-only index_pending_types does NOT block Observation prefiltering.
+        backend
+            .mark_manifest_index_pending(&lease, &["Condition".to_string()])
+            .await
+            .expect("mark Condition only pending");
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        backend
+            .clear_manifest_index_pending(&tenant, &manifest_id)
+            .await
+            .expect("clear Condition index_pending");
+
+        // 4. Active bulk index rebuild (search_index_deferred_indexes non-empty)
+        //    also falls back safely with reindex_active.
+        let (admin, task) = pg.admin().await;
+        admin
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS search_index_deferred_indexes (\
+                     index_name TEXT PRIMARY KEY, \
+                     definition TEXT NOT NULL\
+                 ); \
+                 INSERT INTO search_index_deferred_indexes (index_name, definition) \
+                 VALUES ('idx_search_token_code', 'CREATE INDEX idx_search_token_code ON search_index (id)') \
+                 ON CONFLICT (index_name) DO NOTHING",
+            )
+            .await
+            .expect("seed deferred index marker");
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"reindex_active\""),
+            "expected reindex_active fallback log"
+        );
+        admin
+            .execute("DELETE FROM search_index_deferred_indexes", &[])
+            .await
+            .expect("clear deferred index marker");
+
+        // 5. Common code exceeding PREFILTER_MAX_IDS (2,000) falls back with exceeded_cap.
+        admin
+            .execute(
+                "INSERT INTO search_index (tenant_id, resource_type, resource_id, param_name, value_token_code) \
+                 SELECT $1, 'Observation', 'syn-' || g::text, 'code', 'cap-common' \
+                 FROM generate_series(1, 2005) AS g",
+                &[&tenant_name],
+            )
+            .await
+            .expect("seed cap-common rows");
+        let cap_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "(code.coding.first().code) = 'cap-common'"}],
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        assert!(
+            collect_ids(runner.clone(), tenant.clone(), cap_view)
+                .await
+                .is_empty()
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"exceeded_cap\""),
+            "expected exceeded_cap fallback log when >2000 candidates match"
+        );
+
+        // 6. Export-mode runner (`for_export_job()`) falls back with export_mode
+        //    even when running a native SQL query.
+        let export_runner = runner.for_export_job().expect("pg export runner");
+        let export_res = export_runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(
+                    w5_view.clone(),
+                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
+                ),
+            )
+            .await
+            .expect("export-mode native query");
+        assert_eq!(
+            export_res.rows,
+            vec![
+                vec![Some(json!("obs-rare-1"))],
+                vec![Some(json!("obs-rare-2"))],
+                vec![Some(json!("obs-unindexed"))],
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"export_mode\""),
+            "for_export_job() runner must suppress prefiltering with export_mode"
+        );
+
+        // 7. search_offloaded = true MUST fall back to full scan and log search_offloaded.
+        let offloaded_backend = PostgresBackend::new(PostgresConfig {
+            search_offloaded: true,
+            ..base_config
+        })
+        .await
+        .expect("create offloaded backend");
+        let offloaded_runner = offloaded_backend.sof_runner().expect("offloaded runner");
+        assert_eq!(
+            collect_ids(offloaded_runner, tenant.clone(), w3_view).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"search_offloaded\""),
+            "expected search_offloaded fallback log"
+        );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_pg_prefilter_clear_only_and_search_parameter_churn_require_full_reindex() {
+        use futures::StreamExt;
+        use helios_fhir::FhirVersion;
+        use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+        use serde_json::Value;
+        use std::sync::{Arc, Once};
+        use std::time::Duration;
+
+        static LOG_INIT: Once = Once::new();
+        LOG_INIT.call_once(|| {
+            let writer =
+                tracing_test::internal::MockWriter::new(tracing_test::internal::global_buf());
+            let dispatch = tracing_test::internal::get_subscriber(
+                writer,
+                "helios_persistence::sof::prefilter=debug",
+            );
+            let _ = tracing::dispatcher::set_global_default(dispatch);
+        });
+        let logged = |tenant: &str, needle: &str| -> bool {
+            let buf = tracing_test::internal::global_buf().lock().unwrap();
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .any(|l| l.contains(tenant) && l.contains(needle))
+        };
+
+        let pg = MatrixPg::start().await;
+        let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let backend = PostgresBackend::new(PostgresConfig {
+            host: pg.host.clone(),
+            port: pg.port,
+            dbname: "postgres".into(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            max_connections: 5,
+            data_dir: Some(data_dir),
+            ..Default::default()
+        })
+        .await
+        .expect("create pg backend");
+        backend.init_schema().await.expect("init schema");
+
+        let tenant_name = format!("pg-ledger-{}", uuid::Uuid::new_v4());
+        let tenant = TenantContext::new(
+            TenantId::new(&tenant_name),
+            TenantPermissions::full_access(),
+        );
+        let runner = backend.sof_runner().expect("pg sof runner");
+
+        backend
+            .create(
+                &tenant,
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-1",
+                    "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "5905-5"}]}
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed obs-1");
+
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "code.coding.where(code = '5905-5').exists()"}],
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let run_ids = |runner: Arc<dyn SofRunner>, tenant: TenantContext, view: Value| async move {
+            let mut stream = runner
+                .run_view(&tenant, view, ViewFilters::default())
+                .await
+                .expect("run_view");
+            let mut ids = Vec::new();
+            while let Some(row) = stream.next().await {
+                ids.push(row.expect("row")["id"].as_str().unwrap().to_string());
+            }
+            ids.sort();
+            ids
+        };
+        let run_reindex =
+            |backend: &PostgresBackend, tenant: &TenantContext, req: ReindexRequest| {
+                let backend = backend.clone();
+                let tenant = tenant.clone();
+                async move {
+                    let reindex = ReindexOperation::new(
+                        Arc::new(backend.clone()),
+                        backend.tenant_registries().clone(),
+                    );
+                    let job_id = reindex
+                        .start(tenant, req, None)
+                        .await
+                        .expect("start reindex");
+                    for _ in 0..200 {
+                        let progress = reindex.get_progress(&job_id).await.expect("progress");
+                        if progress.status == ReindexStatus::Completed {
+                            assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
+                            return;
+                        }
+                        assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    panic!("reindex did not complete in time");
+                }
+            };
+
+        // Baseline: prefilter applies cleanly.
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view.clone()).await,
+            vec!["obs-1"]
+        );
+        assert!(logged(&tenant_name, "candidate_ids=1"));
+
+        // A. `$reindex` with `clearOnly = true` wipes `search_index` and MUST
+        //    mark `search_index_dirty`, so the view still returns `obs-1` instead
+        //    of 0 rows.
+        run_reindex(
+            &backend,
+            &tenant,
+            ReindexRequest::for_types(vec!["Observation"]).clear_only(),
+        )
+        .await;
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view.clone()).await,
+            vec!["obs-1"],
+            "clearOnly must fall back to full scan and still return obs-1"
+        );
+        assert!(logged(&tenant_name, "reason=\"index_incomplete\""));
+
+        // Clean full reindex restores prefiltering.
+        run_reindex(
+            &backend,
+            &tenant,
+            ReindexRequest::for_types(vec!["Observation"]),
+        )
+        .await;
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view.clone()).await,
+            vec!["obs-1"]
+        );
+
+        // B. Historical SearchParameter churn: create a shadowing SP narrowing
+        //    Observation.code, insert `obs-shadowed` (not indexed under code!),
+        //    then DELETE the shadowing SP so the live registry looks normal again.
+        //    The dirty ledger MUST keep prefiltering disabled until a full reindex.
+        backend
+            .create(
+                &tenant,
+                "SearchParameter",
+                json!({
+                    "resourceType": "SearchParameter",
+                    "id": "shadow-obs-code",
+                    "url": "http://example.org/SearchParameter/shadow-obs-code",
+                    "name": "shadow-obs-code",
+                    "status": "active",
+                    "code": "code",
+                    "base": ["Observation"],
+                    "type": "token",
+                    "expression": "Observation.code.coding.where(system='http://only-custom')"
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("create shadowing SearchParameter");
+        backend
+            .create(
+                &tenant,
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-shadowed",
+                    "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "5905-5"}]}
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("create obs while shadowed");
+        backend
+            .delete(&tenant, "SearchParameter", "shadow-obs-code")
+            .await
+            .expect("delete shadowing SearchParameter");
+
+        // Even after deleting the shadowing SP, obs-shadowed has no search_index
+        // row for 5905-5, so the view MUST still fall back and return BOTH rows.
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view.clone()).await,
+            vec!["obs-1", "obs-shadowed"],
+            "historical SearchParameter churn must keep falling back until full reindex"
+        );
+
+        // A clean full reindex rebuilds obs-shadowed and restores prefiltering with 2 candidates.
+        run_reindex(
+            &backend,
+            &tenant,
+            ReindexRequest::for_types(vec!["Observation"]),
+        )
+        .await;
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view).await,
+            vec!["obs-1", "obs-shadowed"]
+        );
+        assert!(
+            logged(&tenant_name, "candidate_ids=2"),
+            "full reindex after SP churn must restore prefilter with candidate_ids=2"
+        );
+    }
+
+    /// A database written before the `search_index_dirty` ledger existed has
+    /// no record of what left its search index incomplete. Opened by this
+    /// build, every tenant it already holds must read as incomplete (a full
+    /// scan, every row) until a clean tenant-wide `$reindex`; a new database
+    /// and a tenant created afterwards use the prefilter at once.
+    #[tokio::test]
+    async fn pg_prefilter_on_a_database_older_than_the_ledger_scans_until_a_clean_reindex() {
+        use futures::StreamExt;
+        use helios_fhir::FhirVersion;
+        use helios_persistence::search::{
+            ReindexCoverage, ReindexError, ReindexOperation, ReindexRequest, ReindexStatus,
+            ReindexTarget,
+        };
+        use serde_json::Value;
+        use std::sync::{Arc, Once};
+        use std::time::Duration;
+
+        static LOG_INIT: Once = Once::new();
+        LOG_INIT.call_once(|| {
+            let writer =
+                tracing_test::internal::MockWriter::new(tracing_test::internal::global_buf());
+            let dispatch = tracing_test::internal::get_subscriber(
+                writer,
+                "helios_persistence::sof::prefilter=debug",
+            );
+            let _ = tracing::dispatcher::set_global_default(dispatch);
+        });
+        let logged = |tenant: &str, needle: &str| -> bool {
+            let buf = tracing_test::internal::global_buf().lock().unwrap();
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .any(|l| l.contains(tenant) && l.contains(needle))
+        };
+
+        let pg = MatrixPg::start().await;
+        let (admin, _admin_connection) = pg.admin().await;
+        let open = || async {
+            let backend = PostgresBackend::new(PostgresConfig {
+                host: pg.host.clone(),
+                port: pg.port,
+                dbname: "postgres".into(),
+                user: "postgres".into(),
+                password: Some("postgres".into()),
+                max_connections: 5,
+                data_dir: Some(
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+                ),
+                ..Default::default()
+            })
+            .await
+            .expect("create pg backend");
+            backend.init_schema().await.expect("init schema");
+            backend
+        };
+        let ledger = |tenant: String| {
+            let admin = &admin;
+            async move {
+                admin
+                    .query(
+                        "SELECT resource_type FROM search_index_dirty \
+                         WHERE tenant_id = $1 ORDER BY 1",
+                        &[&tenant],
+                    )
+                    .await
+                    .expect("read ledger")
+                    .into_iter()
+                    .map(|row| row.get::<_, String>(0))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let observation = |id: &str, code: &str| {
+            json!({
+                "resourceType": "Observation",
+                "id": id,
+                "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": code}]}
+            })
+        };
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "code.coding.where(system = 'http://loinc.org' and code = '8462-4').exists()"}],
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let run_ids = |runner: Arc<dyn SofRunner>, tenant: TenantContext, view: Value| async move {
+            let mut stream = runner
+                .run_view(&tenant, view, ViewFilters::default())
+                .await
+                .expect("run_view");
+            let mut ids = Vec::new();
+            while let Some(row) = stream.next().await {
+                ids.push(row.expect("row")["id"].as_str().unwrap().to_string());
+            }
+            ids.sort();
+            ids
+        };
+        let matching: Vec<String> = (0..10).map(|i| format!("bp-{i:02}")).collect();
+
+        let old_name = format!("pg-older-{}", uuid::Uuid::new_v4());
+        let old_tenant =
+            TenantContext::new(TenantId::new(&old_name), TenantPermissions::full_access());
+
+        // 1. A new database: no marker, and the prefilter is used at once.
+        {
+            let backend = open().await;
+            for id in &matching {
+                backend
+                    .create(
+                        &old_tenant,
+                        "Observation",
+                        observation(id, "8462-4"),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .expect("seed matching observation");
+            }
+            for i in 0..30 {
+                backend
+                    .create(
+                        &old_tenant,
+                        "Observation",
+                        observation(&format!("other-{i:02}"), "718-7"),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .expect("seed other observation");
+            }
+            assert!(
+                ledger(old_name.clone()).await.is_empty(),
+                "a new database has no marker"
+            );
+            let runner = backend.sof_runner().expect("pg sof runner");
+            assert_eq!(
+                run_ids(runner, old_tenant.clone(), view.clone()).await,
+                matching
+            );
+            assert!(
+                logged(&old_name, "candidate_ids=10"),
+                "a new database must use the prefilter"
+            );
+        }
+
+        // 2. Put the database in the state an earlier build leaves after a
+        //    `clearOnly` `$reindex`: the tenant's index rows are gone, and
+        //    there is no ledger table to say so.
+        let cleared = admin
+            .execute(
+                "DELETE FROM search_index WHERE tenant_id = $1",
+                &[&old_name],
+            )
+            .await
+            .expect("clear the tenant's index");
+        assert!(cleared > 0, "the tenant had index rows to clear");
+        admin
+            .batch_execute("DROP TABLE search_index_dirty")
+            .await
+            .expect("drop the ledger");
+
+        // 3. This build opens it: the tenant is marked, the run scans, and
+        //    every row comes back.
+        let backend = open().await;
+        let runner = backend.sof_runner().expect("pg sof runner");
+        assert_eq!(ledger(old_name.clone()).await, vec!["*"]);
+        assert_eq!(
+            run_ids(runner.clone(), old_tenant.clone(), view.clone()).await,
+            matching,
+            "an index left incomplete before the ledger existed must not hide rows"
+        );
+        assert!(logged(&old_name, "reason=\"index_incomplete\""));
+
+        // Opening it again adds nothing: the table is there now.
+        drop(runner);
+        drop(backend);
+        let backend = open().await;
+        let runner = backend.sof_runner().expect("pg sof runner");
+        assert_eq!(ledger(old_name.clone()).await, vec!["*"]);
+
+        // A tenant first written after the upgrade is not held back.
+        let new_name = format!("pg-newer-{}", uuid::Uuid::new_v4());
+        let new_tenant =
+            TenantContext::new(TenantId::new(&new_name), TenantPermissions::full_access());
+        backend
+            .create(
+                &new_tenant,
+                "Observation",
+                observation("bp-new", "8462-4"),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed the new tenant");
+        assert!(ledger(new_name.clone()).await.is_empty());
+        assert_eq!(
+            run_ids(runner.clone(), new_tenant.clone(), view.clone()).await,
+            vec!["bp-new"]
+        );
+        assert!(logged(&new_name, "candidate_ids=1"));
+
+        let reindex = ReindexOperation::new(
+            Arc::new(backend.clone()),
+            backend.tenant_registries().clone(),
+        );
+        let run_reindex = |request: ReindexRequest| {
+            let reindex = &reindex;
+            let tenant = old_tenant.clone();
+            async move {
+                let job_id = reindex
+                    .start(tenant, request, None)
+                    .await
+                    .expect("start reindex");
+                for _ in 0..400 {
+                    let progress = reindex.get_progress(&job_id).await.expect("progress");
+                    if progress.status == ReindexStatus::Completed {
+                        assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
+                        return;
+                    }
+                    assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                panic!("reindex did not complete in time");
+            }
+        };
+
+        // A clean reindex of less than the whole tenant leaves the marker:
+        // one type, a window of time, or both.
+        let window = Some(chrono::Utc::now() - chrono::Duration::days(1));
+        for request in [
+            ReindexRequest::for_types(["Observation"]),
+            ReindexRequest::all().with_updated_since(window),
+            ReindexRequest::for_types(["Observation"]).with_updated_since(window),
+        ] {
+            run_reindex(request.clone()).await;
+            assert_eq!(ledger(old_name.clone()).await, vec!["*"], "{request:?}");
+        }
+        // `*` is the marker's own value, not a type a reindex can name. The
+        // request is refused, and a ledger read for a list of types never
+        // returns the marker, whatever the list holds.
+        let refused = reindex
+            .start(old_tenant.clone(), ReindexRequest::for_types(["*"]), None)
+            .await;
+        assert!(
+            matches!(refused, Err(ReindexError::InvalidRequest { .. })),
+            "{refused:?}"
+        );
+        let star = ["*".to_string()];
+        for since in [None, window] {
+            assert!(
+                backend
+                    .capture_dirty_index_snapshot(&old_tenant, ReindexCoverage::Types(&star), since)
+                    .await
+                    .is_empty(),
+                "a list of types must not reach the tenant-wide marker (since {since:?})"
+            );
+        }
+        assert_eq!(
+            backend
+                .capture_dirty_index_snapshot(&old_tenant, ReindexCoverage::Tenant, None)
+                .await
+                .len(),
+            1,
+            "tenant coverage reaches it"
+        );
+        assert_eq!(ledger(old_name.clone()).await, vec!["*"]);
+        assert_eq!(
+            run_ids(runner.clone(), old_tenant.clone(), view.clone()).await,
+            matching,
+            "the tenant still reads as incomplete"
+        );
+
+        // 4. A clean tenant-wide `$reindex` clears the marker and the
+        //    prefilter is used again. One more matching resource makes the
+        //    candidate count differ from step 1.
+        backend
+            .create(
+                &old_tenant,
+                "Observation",
+                observation("bp-10", "8462-4"),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("write while marked");
+        run_reindex(ReindexRequest::all()).await;
+        assert!(
+            ledger(old_name.clone()).await.is_empty(),
+            "a clean tenant-wide reindex clears the marker"
+        );
+        let mut expected = matching.clone();
+        expected.push("bp-10".to_string());
+        assert_eq!(run_ids(runner, old_tenant.clone(), view).await, expected);
+        assert!(
+            logged(&old_name, "candidate_ids=11"),
+            "the prefilter must be used again after a clean reindex"
+        );
+    }
+
+    /// A transaction that updates resources with indexing deferred (the
+    /// bulk-submit batch) records them in `search_index_dirty` as one row per
+    /// resource type, carrying the earliest update time, not one row per
+    /// updated resource.
+    #[tokio::test]
+    async fn pg_deferred_updates_write_one_ledger_row_per_type_per_transaction() {
+        use helios_fhir::FhirVersion;
+        use helios_persistence::core::transaction::{
+            Transaction, TransactionOptions, TransactionProvider,
+        };
+
+        let pg = MatrixPg::start().await;
+        let (admin, _admin_connection) = pg.admin().await;
+        let backend = PostgresBackend::new(PostgresConfig {
+            host: pg.host.clone(),
+            port: pg.port,
+            dbname: "postgres".into(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            max_connections: 5,
+            data_dir: Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")),
+            ..Default::default()
+        })
+        .await
+        .expect("create pg backend");
+        backend.init_schema().await.expect("init schema");
+        let name = format!("pg-deferred-{}", uuid::Uuid::new_v4());
+        let tenant = TenantContext::new(TenantId::new(&name), TenantPermissions::full_access());
+        let observation = |i: usize, status: &str| {
+            json!({
+                "resourceType": "Observation",
+                "id": format!("o{i}"),
+                "status": status,
+                "code": {"coding": [{"system": "http://loinc.org", "code": "8462-4"}]}
+            })
+        };
+        let patient = |i: usize, gender: &str| json!({"resourceType": "Patient", "id": format!("p{i}"), "gender": gender});
+        for i in 0..30 {
+            backend
+                .create(
+                    &tenant,
+                    "Observation",
+                    observation(i, "preliminary"),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed observation");
+        }
+        for i in 0..5 {
+            backend
+                .create(&tenant, "Patient", patient(i, "female"), FhirVersion::R4)
+                .await
+                .expect("seed patient");
+        }
+        let ledger_of = |name: &str| {
+            let admin = &admin;
+            let name = name.to_string();
+            async move {
+                admin
+                    .query(
+                        "SELECT resource_type, COUNT(*), \
+                                bool_and(min_affected_at IS NOT NULL AND min_affected_at <= ( \
+                                    SELECT min(r.last_updated) FROM resources r \
+                                    WHERE r.tenant_id = d.tenant_id \
+                                      AND r.resource_type = d.resource_type)) \
+                         FROM search_index_dirty d WHERE tenant_id = $1 GROUP BY 1 ORDER BY 1",
+                        &[&name],
+                    )
+                    .await
+                    .expect("read ledger")
+                    .into_iter()
+                    .map(|row| {
+                        (
+                            row.get::<_, String>(0),
+                            row.get::<_, i64>(1),
+                            row.get::<_, bool>(2),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let ledger = || ledger_of(&name);
+        assert!(ledger().await.is_empty(), "indexed writes leave no row");
+
+        // One transaction with indexing deferred updates all 35 resources.
+        let mut tx = backend
+            .begin_transaction(
+                &tenant,
+                TransactionOptions::new().defer_search_indexing(true),
+            )
+            .await
+            .expect("begin deferred tx");
+        for i in 0..30 {
+            let current = backend
+                .read(&tenant, "Observation", &format!("o{i}"))
+                .await
+                .expect("read observation")
+                .expect("observation exists");
+            tx.update(&current, observation(i, "final"))
+                .await
+                .expect("deferred update");
+        }
+        for i in 0..5 {
+            let current = backend
+                .read(&tenant, "Patient", &format!("p{i}"))
+                .await
+                .expect("read patient")
+                .expect("patient exists");
+            tx.update(&current, patient(i, "male"))
+                .await
+                .expect("deferred update");
+        }
+        Box::new(tx).commit().await.expect("commit deferred tx");
+        assert_eq!(
+            ledger().await,
+            vec![
+                ("Observation".to_string(), 1, true),
+                ("Patient".to_string(), 1, true)
+            ],
+            "35 deferred updates must leave one row per resource type, no later than the \
+             earliest update"
+        );
+        let stale_index_rows: i64 = admin
+            .query_one(
+                "SELECT COUNT(*) FROM search_index WHERE tenant_id = $1",
+                &[&name],
+            )
+            .await
+            .expect("count index rows")
+            .get(0);
+        assert_eq!(
+            stale_index_rows, 0,
+            "a deferred update removes the resource's stale index rows"
+        );
+
+        // A transaction that is rolled back records nothing.
+        let mut tx = backend
+            .begin_transaction(
+                &tenant,
+                TransactionOptions::new().defer_search_indexing(true),
+            )
+            .await
+            .expect("begin deferred tx");
+        let current = backend
+            .read(&tenant, "Patient", "p0")
+            .await
+            .expect("read patient")
+            .expect("patient exists");
+        tx.update(&current, patient(0, "other"))
+            .await
+            .expect("deferred update");
+        Box::new(tx).rollback().await.expect("rollback");
+        assert_eq!(ledger().await.len(), 2);
+        assert!(ledger().await.iter().all(|(_, rows, _)| *rows == 1));
+
+        // Creates follow the same rule. A transaction sends them to the
+        // database in batches; 300 of one type take several, and still leave
+        // one row for the type.
+        let created_name = format!("pg-deferred-creates-{}", uuid::Uuid::new_v4());
+        let created_tenant = TenantContext::new(
+            TenantId::new(&created_name),
+            TenantPermissions::full_access(),
+        );
+        let mut tx = backend
+            .begin_transaction(
+                &created_tenant,
+                TransactionOptions::new().defer_search_indexing(true),
+            )
+            .await
+            .expect("begin deferred tx");
+        for i in 0..300 {
+            tx.create("Observation", observation(i, "final"))
+                .await
+                .expect("deferred create");
+        }
+        for i in 0..3 {
+            tx.create("Patient", patient(i, "female"))
+                .await
+                .expect("deferred create");
+        }
+        Box::new(tx).commit().await.expect("commit deferred tx");
+        assert_eq!(
+            ledger_of(&created_name).await,
+            vec![
+                ("Observation".to_string(), 1, true),
+                ("Patient".to_string(), 1, true)
+            ],
+            "303 deferred creates must leave one row per resource type, no later than the \
+             earliest create"
+        );
+    }
+
+    /// A search-offloaded write skips the local index and says so in
+    /// `search_index_dirty`. That record stays one row per tenant and resource
+    /// type however many resources are written, and a clean tenant-wide
+    /// reindex clears it once the index is maintained locally again.
+    #[tokio::test]
+    async fn pg_offloaded_writes_keep_one_ledger_row_per_type_until_a_clean_local_reindex() {
+        use helios_fhir::FhirVersion;
+        use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let pg = MatrixPg::start().await;
+        let (admin, _admin_connection) = pg.admin().await;
+        let open = |search_offloaded: bool| {
+            let pg = &pg;
+            async move {
+                let backend = PostgresBackend::new(PostgresConfig {
+                    host: pg.host.clone(),
+                    port: pg.port,
+                    dbname: "postgres".into(),
+                    user: "postgres".into(),
+                    password: Some("postgres".into()),
+                    max_connections: 5,
+                    search_offloaded,
+                    data_dir: Some(
+                        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+                    ),
+                    ..Default::default()
+                })
+                .await
+                .expect("create pg backend");
+                backend.init_schema().await.expect("init schema");
+                backend
+            }
+        };
+        let name = format!("pg-offloaded-{}", uuid::Uuid::new_v4());
+        let tenant = TenantContext::new(TenantId::new(&name), TenantPermissions::full_access());
+        let ledger = || {
+            let admin = &admin;
+            let name = name.clone();
+            async move {
+                admin
+                    .query(
+                        "SELECT resource_type, COUNT(*) FROM search_index_dirty \
+                         WHERE tenant_id = $1 GROUP BY 1 ORDER BY 1",
+                        &[&name],
+                    )
+                    .await
+                    .expect("read ledger")
+                    .into_iter()
+                    .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let index_rows = || {
+            let admin = &admin;
+            let name = name.clone();
+            async move {
+                admin
+                    .query_one(
+                        "SELECT COUNT(*) FROM search_index WHERE tenant_id = $1",
+                        &[&name],
+                    )
+                    .await
+                    .expect("count index rows")
+                    .get::<_, i64>(0)
+            }
+        };
+        let one_row_per_type = vec![("Observation".to_string(), 1), ("Patient".to_string(), 1)];
+        let observation = |i: usize, status: &str| {
+            json!({
+                "resourceType": "Observation",
+                "id": format!("o{i}"),
+                "status": status,
+                "code": {"coding": [{"system": "http://loinc.org", "code": "8462-4"}]}
+            })
+        };
+
+        {
+            let offloaded = open(true).await;
+            for i in 0..40 {
+                offloaded
+                    .create(
+                        &tenant,
+                        "Observation",
+                        observation(i, "preliminary"),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .expect("offloaded create");
+            }
+            for i in 0..5 {
+                offloaded
+                    .create(
+                        &tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": format!("p{i}")}),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .expect("offloaded create");
+            }
+            for i in 0..10 {
+                offloaded
+                    .create_or_update(
+                        &tenant,
+                        "Observation",
+                        &format!("o{i}"),
+                        observation(i, "final"),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .expect("offloaded update");
+            }
+            offloaded
+                .delete(&tenant, "Patient", "p0")
+                .await
+                .expect("offloaded delete");
+            assert_eq!(
+                ledger().await,
+                one_row_per_type,
+                "56 offloaded writes must leave one row per resource type"
+            );
+            assert_eq!(index_rows().await, 0);
+        }
+
+        // The same database with search served locally again: the index is
+        // still incomplete, and a clean tenant-wide reindex both rebuilds it
+        // and clears the record.
+        let local = open(false).await;
+        assert_eq!(ledger().await, one_row_per_type);
+        let reindex =
+            ReindexOperation::new(Arc::new(local.clone()), local.tenant_registries().clone());
+        let job_id = reindex
+            .start(tenant.clone(), ReindexRequest::all(), None)
+            .await
+            .expect("start reindex");
+        let mut completed = false;
+        for _ in 0..400 {
+            let progress = reindex.get_progress(&job_id).await.expect("progress");
+            if progress.status == ReindexStatus::Completed {
+                assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
+                completed = true;
+                break;
+            }
+            assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(completed, "reindex did not complete in time");
+        assert_eq!(ledger().await, Vec::<(String, i64)>::new());
+        assert!(index_rows().await > 0);
+    }
+
+    /// Exactness test for PostgreSQL inner `forEach` pre-filtering across all
+    /// JSONB value shapes: missing key, empty array `[]`, JSON `null`,
+    /// non-array singleton object, non-array scalar, and multi-element array,
+    /// plus `forEachOrNull` preservation of missing/empty rows.
+    #[tokio::test]
+    async fn pg_foreach_prefilter_exact_for_null_empty_singleton_and_array() {
+        use futures::StreamExt;
+        use helios_fhir::FhirVersion;
+        use serde_json::Value;
+
+        let pg = MatrixPg::start().await;
+        let backend = PostgresBackend::new(PostgresConfig {
+            host: pg.host.clone(),
+            port: pg.port,
+            dbname: "postgres".into(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            max_connections: 5,
+            ..Default::default()
+        })
+        .await
+        .expect("create pg backend");
+        backend.init_schema().await.expect("init schema");
+
+        let tenant = TenantContext::new(
+            TenantId::new(format!("pg-fe-prefilter-{}", uuid::Uuid::new_v4())),
+            TenantPermissions::full_access(),
+        );
+        let runner = backend.sof_runner().expect("pg sof runner");
+
+        let fixtures = [
+            (
+                "obs-missing",
+                json!({"resourceType": "Observation", "id": "obs-missing", "status": "final"}),
+            ),
+            (
+                "obs-empty",
+                json!({"resourceType": "Observation", "id": "obs-empty", "status": "final", "component": []}),
+            ),
+            (
+                "obs-json-null",
+                json!({"resourceType": "Observation", "id": "obs-json-null", "status": "final", "component": null}),
+            ),
+            (
+                "obs-singleton-obj",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-singleton-obj",
+                    "status": "final",
+                    "component": {"code": {"text": "singleton-bp"}}
+                }),
+            ),
+            (
+                "obs-singleton-scalar",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-singleton-scalar",
+                    "status": "final",
+                    "component": "raw-scalar"
+                }),
+            ),
+            (
+                "obs-array",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-array",
+                    "status": "final",
+                    "component": [
+                        {"code": {"text": "sys"}},
+                        {"code": {"text": "dia"}}
+                    ]
+                }),
+            ),
+        ];
+        for (_, doc) in &fixtures {
+            backend
+                .create(&tenant, "Observation", doc.clone(), FhirVersion::R4)
+                .await
+                .expect("seed observation");
+        }
+
+        let inner_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{
+                "column": [{"name": "id", "path": "id", "type": "id"}],
+                "select": [{
+                    "forEach": "component",
+                    "column": [
+                        {"name": "txt", "path": "code.text", "type": "string"},
+                        {"name": "raw", "path": "$this", "type": "string"}
+                    ]
+                }]
+            }]
+        });
+        let mut inner_rows = Vec::new();
+        let mut stream = runner
+            .run_view(&tenant, inner_view, ViewFilters::default())
+            .await
+            .expect("run inner forEach");
+        while let Some(row) = stream.next().await {
+            let row = row.expect("row");
+            inner_rows.push((
+                row["id"].as_str().unwrap().to_string(),
+                row["txt"].as_str().map(str::to_string),
+                row["raw"].clone(),
+            ));
+        }
+        inner_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        assert_eq!(
+            inner_rows,
+            vec![
+                (
+                    "obs-array".to_string(),
+                    Some("dia".to_string()),
+                    json!("{\"code\": {\"text\": \"dia\"}}")
+                ),
+                (
+                    "obs-array".to_string(),
+                    Some("sys".to_string()),
+                    json!("{\"code\": {\"text\": \"sys\"}}")
+                ),
+                ("obs-json-null".to_string(), None, Value::Null),
+                (
+                    "obs-singleton-obj".to_string(),
+                    Some("singleton-bp".to_string()),
+                    json!("{\"code\": {\"text\": \"singleton-bp\"}}")
+                ),
+                (
+                    "obs-singleton-scalar".to_string(),
+                    None,
+                    json!("raw-scalar")
+                ),
+            ],
+            "inner forEach pre-filter must drop missing and [] while preserving JSON null, singletons, and arrays"
+        );
+
+        let outer_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{
+                "column": [{"name": "id", "path": "id", "type": "id"}],
+                "select": [{
+                    "forEachOrNull": "component",
+                    "column": [{"name": "txt", "path": "code.text", "type": "string"}]
+                }]
+            }]
+        });
+        let mut outer_ids = Vec::new();
+        let mut stream = runner
+            .run_view(&tenant, outer_view, ViewFilters::default())
+            .await
+            .expect("run forEachOrNull");
+        while let Some(row) = stream.next().await {
+            let row = row.expect("row");
+            outer_ids.push((
+                row["id"].as_str().unwrap().to_string(),
+                row["txt"].as_str().map(str::to_string),
+            ));
+        }
+        outer_ids.sort();
+        assert_eq!(
+            outer_ids,
+            vec![
+                ("obs-array".to_string(), Some("dia".to_string())),
+                ("obs-array".to_string(), Some("sys".to_string())),
+                ("obs-empty".to_string(), None),
+                ("obs-json-null".to_string(), None),
+                ("obs-missing".to_string(), None),
+                (
+                    "obs-singleton-obj".to_string(),
+                    Some("singleton-bp".to_string())
+                ),
+                ("obs-singleton-scalar".to_string(), None),
+            ],
+            "forEachOrNull must still preserve missing and empty-array rows"
+        );
+    }
+
+    /// Randomized differential test for double eager aggregation: generates
+    /// deterministic PRNG datasets with NULL join keys, NULL group keys,
+    /// heavy duplicates on both sides, disjoint keys, empty-side cases,
+    /// multi-column joins, and boolean/integer/text types, then executes BOTH
+    /// the rewritten SQL (`peek: false, export: false`) and the unrewritten
+    /// reference SQL (`peek: false, export: true`, which bypasses the rewrite)
+    /// and asserts exact column + multiset/ordered row equality across every
+    /// case.
+    #[tokio::test]
+    async fn pg_double_eager_agg_randomized_differential_against_unrewritten() {
+        use helios_fhir::FhirVersion;
+        use helios_persistence::core::sof_runner::{
+            NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder,
+        };
+        use std::time::Duration;
+
+        let pg = MatrixPg::start().await;
+        let backend = PostgresBackend::new(PostgresConfig {
+            host: pg.host.clone(),
+            port: pg.port,
+            dbname: "postgres".into(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            max_connections: 5,
+            ..Default::default()
+        })
+        .await
+        .expect("create pg backend");
+        backend.init_schema().await.expect("init schema");
+        let runner = backend.sof_runner().expect("pg sof runner");
+
+        let obs_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "subject_id", "path": "subject.reference", "type": "string"},
+                {"name": "category_code", "path": "category.coding.first().code", "type": "code"},
+                {"name": "status", "path": "status", "type": "code"},
+                {"name": "val_int", "path": "valueInteger", "type": "integer"},
+                {"name": "val_dec", "path": "valueQuantity.value", "type": "decimal"},
+                {"name": "flag", "path": "valueBoolean", "type": "boolean"},
+                {"name": "eff_time", "path": "effectiveDateTime", "type": "dateTime"},
+                {"name": "extra_txt", "path": "note.first().text", "type": "string"},
+                {"name": "CatCode", "path": "category.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let proc_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Procedure",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "subject_id", "path": "subject.reference", "type": "string"},
+                {"name": "proc_code", "path": "code.coding.first().code", "type": "code"},
+                {"name": "val_int", "path": "usedCode.first().coding.first().code", "type": "integer"},
+                {"name": "val_dec", "path": "focalDevice.first().action.coding.first().code", "type": "decimal"},
+                {"name": "flag", "path": "status", "type": "boolean"},
+                {"name": "perf_time", "path": "performedDateTime", "type": "dateTime"},
+                {"name": "extra_txt", "path": "note.first().text", "type": "string"}
+            ]}]
+        });
+
+        let mut seed: u64 = 0x5EED_E46E_2026_0401;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let subjects = [
+            None,
+            Some("Patient/p1"),
+            Some("Patient/p2"),
+            Some("Patient/p3"),
+            Some("Patient/p4"),
+            Some("Patient/p5"),
+        ];
+        let categories = [
+            None,
+            Some("vital-signs"),
+            Some("laboratory"),
+            Some("imaging"),
+        ];
+        let statuses = ["final", "amended", "preliminary"];
+        let proc_codes = [None, Some("proc-a"), Some("proc-b"), Some("proc-c")];
+        let decimals = [
+            None,
+            Some("1.0"),
+            Some("1.00"),
+            Some("2.5"),
+            Some("-0.0"),
+            Some("0.0"),
+        ];
+        let timestamps = [
+            None,
+            Some("2024-01-01T00:00:00Z"),
+            Some("2024-01-01T01:00:00+01:00"),
+            Some("2024-06-15T12:30:00Z"),
+        ];
+        let extras = [None, Some("10"), Some("0"), Some("bad"), Some("")];
+
+        // Seed 6 distinct edge-case & skewed tenants once, then fuzz 2,400+ random queries across them.
+        let mut tenants = Vec::new();
+        for round in 0..6usize {
+            let tenant = TenantContext::new(
+                TenantId::new(format!("pg-ea-fuzz-{round}-{}", uuid::Uuid::new_v4())),
+                TenantPermissions::full_access(),
+            );
+            let (n_obs, n_proc) = match round {
+                0 => (20, 0),  // empty right table
+                1 => (0, 20),  // empty left table
+                2 => (15, 15), // all NULL join keys
+                3 => (20, 20), // disjoint join keys (0 matches)
+                4 => (35, 35), // dense duplicates, NULLs, numeric twins, tz offsets, bad cast strings
+                _ => (50, 45), // broad random skewed corpus
+            };
+
+            for i in 0..n_obs {
+                let subj = match round {
+                    2 => None,
+                    3 => Some(format!("Patient/obs-only-{}", i % 4)),
+                    4 => match i % 5 {
+                        0 => None,
+                        1 | 2 => Some("Patient/p1".to_string()),
+                        3 => Some("Patient/p2".to_string()),
+                        _ => Some("Patient/p3".to_string()),
+                    },
+                    _ => subjects[(next_u64() as usize) % subjects.len()].map(str::to_string),
+                };
+                let cat = categories[(next_u64() as usize) % categories.len()];
+                let status = statuses[(next_u64() as usize) % statuses.len()];
+                let val_int: Option<i64> = match next_u64() % 5 {
+                    0 => None,
+                    1 => Some(0),
+                    2 => Some(1),
+                    3 => Some(2),
+                    _ => Some(-1),
+                };
+                let val_dec = decimals[(next_u64() as usize) % decimals.len()];
+                let flag: Option<bool> = match next_u64() % 3 {
+                    0 => None,
+                    1 => Some(true),
+                    _ => Some(false),
+                };
+                let eff = timestamps[(next_u64() as usize) % timestamps.len()];
+                let extra = extras[(next_u64() as usize) % extras.len()];
+                let mut doc = json!({
+                    "resourceType": "Observation",
+                    "id": format!("o-{round}-{i}"),
+                    "status": status,
+                });
+                if let Some(s) = subj {
+                    doc["subject"] = json!({"reference": s});
+                }
+                if let Some(c) = cat {
+                    doc["category"] = json!([{"coding": [{"code": c}]}]);
+                }
+                if let Some(v) = val_int {
+                    doc["valueInteger"] = json!(v);
+                }
+                if let Some(d) = val_dec {
+                    doc["valueQuantity"] =
+                        json!({"value": serde_json::from_str::<serde_json::Value>(d).unwrap()});
+                }
+                if let Some(b) = flag {
+                    doc["valueBoolean"] = json!(b);
+                }
+                if let Some(t) = eff {
+                    doc["effectiveDateTime"] = json!(t);
+                }
+                if let Some(e) = extra {
+                    doc["note"] = json!([{"text": e}]);
+                }
+                backend
+                    .create(&tenant, "Observation", doc, FhirVersion::R4)
+                    .await
+                    .expect("create obs");
+            }
+
+            for i in 0..n_proc {
+                let subj = match round {
+                    2 => None,
+                    3 => Some(format!("Patient/proc-only-{}", i % 4)),
+                    4 => match i % 5 {
+                        0 => None,
+                        1 | 2 => Some("Patient/p1".to_string()),
+                        3 => Some("Patient/p2".to_string()),
+                        _ => Some("Patient/p3".to_string()),
+                    },
+                    _ => subjects[(next_u64() as usize) % subjects.len()].map(str::to_string),
+                };
+                let code = proc_codes[(next_u64() as usize) % proc_codes.len()];
+                let val_int: Option<i64> = match next_u64() % 5 {
+                    0 => None,
+                    1 => Some(0),
+                    2 => Some(1),
+                    3 => Some(2),
+                    _ => Some(-1),
+                };
+                let val_dec = decimals[(next_u64() as usize) % decimals.len()];
+                let flag: Option<bool> = match next_u64() % 3 {
+                    0 => None,
+                    1 => Some(true),
+                    _ => Some(false),
+                };
+                let perf = timestamps[(next_u64() as usize) % timestamps.len()];
+                let extra = extras[(next_u64() as usize) % extras.len()];
+                let mut doc = json!({
+                    "resourceType": "Procedure",
+                    "id": format!("p-{round}-{i}"),
+                });
+                if let Some(s) = subj {
+                    doc["subject"] = json!({"reference": s});
+                }
+                if let Some(c) = code {
+                    doc["code"] = json!({"coding": [{"code": c}]});
+                }
+                if let Some(v) = val_int {
+                    doc["usedCode"] = json!([{"coding": [{"code": v.to_string()}]}]);
+                }
+                if let Some(d) = val_dec {
+                    doc["focalDevice"] = json!([{"action": {"coding": [{"code": d}]}}]);
+                }
+                if let Some(b) = flag {
+                    doc["status"] = json!(if b { "true" } else { "false" });
+                }
+                if let Some(t) = perf {
+                    doc["performedDateTime"] = json!(t);
+                }
+                if let Some(e) = extra {
+                    doc["note"] = json!([{"text": e}]);
+                }
+                backend
+                    .create(&tenant, "Procedure", doc, FhirVersion::R4)
+                    .await
+                    .expect("create proc");
+            }
+            tenants.push(tenant);
+        }
+
+        // Deterministic generator producing 2,400 diverse SQL queries:
+        // ~65% expected-rewritten shapes (covering NULLs, duplicates, empty
+        // sides, multi-key joins, text/int/bool/dateTime keys, total WHERE
+        // predicates, alias/parenthesized-alias/ordinal/COUNT(*) ORDER BY,
+        // LIMIT/OFFSET) + ~35% boundary/negative shapes (outer joins, numeric
+        // keys, cross-type keys, HAVING, DISTINCT, COUNT(col), SUM, fallible
+        // WHERE casts/division/timestamptz, GROUP BY (1), empty GROUP BY).
+        let obs_group_cols = [
+            "o.category_code",
+            "o.status",
+            "o.subject_id",
+            "o.val_int",
+            "o.flag",
+            "o.eff_time",
+            "o.val_dec",
+            "o.\"CatCode\"",
+        ];
+        let proc_group_cols = [
+            "p.proc_code",
+            "p.subject_id",
+            "p.val_int",
+            "p.flag",
+            "p.perf_time",
+            "p.val_dec",
+        ];
+        let join_conds = [
+            "o.subject_id = p.subject_id",
+            "p.subject_id = o.subject_id",
+            "(o.subject_id = p.subject_id)",
+            "o.val_int = p.val_int",
+            "o.flag = p.flag",
+            "o.eff_time = p.perf_time",
+            "o.subject_id = p.subject_id AND o.val_int = p.val_int",
+            "p.flag = o.flag AND o.subject_id = p.subject_id",
+            "o.subject_id = p.subject_id AND p.subject_id = o.subject_id",
+            "o.val_dec = p.val_dec",
+            "o.subject_id = p.subject_id AND o.status = 'final'",
+        ];
+        let obs_wheres = [
+            "",
+            "WHERE o.status = 'final'",
+            "WHERE o.status = 'final' OR o.status = 'amended'",
+            "WHERE o.category_code IS NULL OR o.status = 'final'",
+            "WHERE o.category_code IS NOT NULL AND o.val_int >= 0",
+            "WHERE o.status IN ('final', 'preliminary')",
+            "WHERE o.val_int BETWEEN -1 AND 2",
+            "WHERE o.status LIKE 'f%'",
+            "WHERE o.status ILIKE '%AM%'",
+            "WHERE o.flag IS TRUE",
+            "WHERE o.flag IS NOT FALSE",
+            "WHERE o.category_code IS DISTINCT FROM 'imaging'",
+            "WHERE NOT (o.status = 'amended')",
+            "WHERE status = 'preliminary'",
+            "WHERE o.extra_txt::bigint > 0",
+            "WHERE 10 / o.val_int > 1",
+            "WHERE o.eff_time::timestamptz >= TIMESTAMPTZ '2024-01-01T00:00:00Z'",
+            "WHERE p.proc_code = 'proc-a'",
+            "WHERE o.status = 'final' AND p.flag IS TRUE",
+        ];
+        let proc_wheres = [
+            "",
+            "WHERE p.proc_code = 'proc-a'",
+            "WHERE p.proc_code IS NULL OR p.flag IS TRUE",
+            "WHERE p.val_int IN (0, 1, 2)",
+            "WHERE p.proc_code IS NOT NULL AND p.val_int <> -1",
+            "WHERE p.extra_txt::bigint > 0",
+            "WHERE o.status = 'final'",
+        ];
+
+        // Explicit edge-case regression suite at the front.
+        let mut all_cases: Vec<(usize, String, bool)> = vec![
+            (
+                4,
+                "SELECT o.val_int AS grp, COUNT(*) AS val_int FROM obs o JOIN proc p ON p.subject_id = o.subject_id GROUP BY o.val_int ORDER BY (val_int) ASC, grp ASC NULLS LAST LIMIT 2".into(),
+                true,
+            ),
+            (
+                4,
+                "SELECT o.category_code, COUNT(*) AS n FROM obs o JOIN proc p ON p.subject_id = o.subject_id GROUP BY (1)".into(),
+                false,
+            ),
+            (
+                0,
+                "SELECT o.category_code, COUNT(*) AS n FROM obs o JOIN proc p ON p.subject_id = o.subject_id WHERE o.extra_txt::bigint > 0 GROUP BY o.category_code".into(),
+                false,
+            ),
+            (
+                0,
+                "SELECT o.category_code, COUNT(*) AS n FROM obs o JOIN proc p ON p.subject_id = o.subject_id WHERE 10 / o.val_int > 0 GROUP BY o.category_code".into(),
+                false,
+            ),
+            (
+                4,
+                "SELECT o.val_dec, COUNT(*) AS n FROM obs o JOIN proc p ON o.val_dec = p.val_dec GROUP BY o.val_dec".into(),
+                false,
+            ),
+            (
+                4,
+                "SELECT o.eff_time, COUNT(*) AS n FROM obs o JOIN proc p ON o.eff_time = p.perf_time GROUP BY o.eff_time".into(),
+                false,
+            ),
+        ];
+
+        let total_random = 2_400usize;
+        for _ in 0..total_random {
+            let tidx = (next_u64() as usize) % tenants.len();
+            let join_kw = match next_u64() % 20 {
+                0 => "LEFT JOIN",
+                1 => "RIGHT JOIN",
+                2 => "FULL JOIN",
+                _ => "JOIN",
+            };
+            let on_clause = join_conds[(next_u64() as usize) % join_conds.len()];
+            let right_group = (next_u64() % 3) == 0;
+            let (gcols, wheres) = if right_group {
+                (&proc_group_cols[..], &proc_wheres[..])
+            } else {
+                (&obs_group_cols[..], &obs_wheres[..])
+            };
+            let g1 = gcols[(next_u64() as usize) % gcols.len()];
+            let g2 = gcols[(next_u64() as usize) % gcols.len()];
+            let two_groups = (next_u64() % 4) == 0 && g1 != g2;
+            let where_clause = wheres[(next_u64() as usize) % wheres.len()];
+
+            let shape = next_u64() % 20;
+            let (select_clause, group_clause, having_clause, order_clause, deterministic_order) =
+                match shape {
+                    // Invalid constant GROUP BY (1)
+                    0 => (
+                        format!("SELECT {g1}, COUNT(*) AS n"),
+                        "GROUP BY (1)".to_string(),
+                        String::new(),
+                        String::new(),
+                        false,
+                    ),
+                    // Empty GROUP BY (global aggregate)
+                    1 => (
+                        "SELECT COUNT(*) AS n".to_string(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        false,
+                    ),
+                    // HAVING clause
+                    2 => (
+                        format!("SELECT {g1}, COUNT(*) AS n"),
+                        format!("GROUP BY {g1}"),
+                        if next_u64() % 2 == 0 {
+                            "HAVING COUNT(*) > 1".to_string()
+                        } else {
+                            format!("HAVING {g1} IS NOT NULL")
+                        },
+                        String::new(),
+                        false,
+                    ),
+                    // DISTINCT / non-COUNT(*) aggregates / FILTER
+                    3 => {
+                        let sel = match next_u64() % 4 {
+                            0 => format!("SELECT DISTINCT {g1}, COUNT(*) AS n"),
+                            1 => format!("SELECT {g1}, COUNT(o.status) AS n"),
+                            2 => format!("SELECT {g1}, SUM(o.val_int) AS n"),
+                            _ => {
+                                format!("SELECT {g1}, COUNT(*) FILTER (WHERE o.flag IS TRUE) AS n")
+                            }
+                        };
+                        (
+                            sel,
+                            format!("GROUP BY {g1}"),
+                            String::new(),
+                            String::new(),
+                            false,
+                        )
+                    }
+                    // Cross-side grouping
+                    4 => (
+                        "SELECT o.category_code, p.proc_code, COUNT(*) AS n".to_string(),
+                        "GROUP BY o.category_code, p.proc_code".to_string(),
+                        String::new(),
+                        String::new(),
+                        false,
+                    ),
+                    // Colliding parenthesized output alias `ORDER BY (val_int)`
+                    5 => {
+                        let lim = match next_u64() % 4 {
+                            0 => "",
+                            1 => " LIMIT 0",
+                            2 => " LIMIT 1",
+                            _ => " LIMIT 3 OFFSET 1",
+                        };
+                        (
+                            format!("SELECT {g1} AS grp, COUNT(*) AS val_int"),
+                            format!("GROUP BY {g1}"),
+                            String::new(),
+                            format!("ORDER BY (val_int) ASC, grp ASC NULLS LAST{lim}"),
+                            true,
+                        )
+                    }
+                    // Normal & edge eager-agg-eligible shapes (70% of fuzz!)
+                    _ => {
+                        let count_first = (next_u64() % 5) == 0;
+                        let dup_count = (next_u64() % 7) == 0;
+                        let no_alias = (next_u64() % 6) == 0;
+                        let sel = if two_groups {
+                            if count_first {
+                                format!("SELECT COUNT(*) AS n, {g1} AS g1, {g2} AS g2")
+                            } else if no_alias {
+                                format!("SELECT {g1} AS g1, {g2} AS g2, COUNT(*)")
+                            } else {
+                                format!("SELECT {g1} AS g1, {g2} AS g2, COUNT(*) AS n")
+                            }
+                        } else if dup_count {
+                            format!("SELECT {g1} AS g1, COUNT(*) AS n, COUNT(*) AS n2")
+                        } else if count_first {
+                            format!("SELECT COUNT(*) AS n, {g1} AS g1")
+                        } else if no_alias {
+                            format!("SELECT {g1} AS g1, COUNT(*)")
+                        } else {
+                            format!("SELECT {g1} AS g1, COUNT(*) AS n")
+                        };
+
+                        let grp = if two_groups {
+                            match next_u64() % 3 {
+                                0 => {
+                                    if count_first {
+                                        "GROUP BY 2, 3".to_string()
+                                    } else {
+                                        "GROUP BY 1, 2".to_string()
+                                    }
+                                }
+                                1 => format!("GROUP BY ({g1}), {g2}"),
+                                _ => format!("GROUP BY {g1}, {g2}"),
+                            }
+                        } else {
+                            match next_u64() % 3 {
+                                0 => {
+                                    if count_first {
+                                        "GROUP BY 2".to_string()
+                                    } else {
+                                        "GROUP BY 1".to_string()
+                                    }
+                                }
+                                1 => format!("GROUP BY ({g1})"),
+                                _ => format!("GROUP BY {g1}"),
+                            }
+                        };
+
+                        let count_ref = if no_alias { "COUNT(*)" } else { "n" };
+                        let tie = if two_groups {
+                            format!("{g1} ASC NULLS FIRST, {g2} ASC NULLS LAST")
+                        } else {
+                            format!("{g1} ASC NULLS LAST")
+                        };
+                        let (ord, is_det) = match next_u64() % 8 {
+                            0 => (String::new(), false),
+                            1 => (format!("ORDER BY {count_ref} DESC, {tie}"), true),
+                            2 => (
+                                if no_alias {
+                                    format!("ORDER BY COUNT(*) ASC, {tie} LIMIT 2")
+                                } else {
+                                    format!("ORDER BY ({count_ref}) ASC, {tie} LIMIT 2")
+                                },
+                                true,
+                            ),
+                            3 => (
+                                format!("ORDER BY {count_ref} DESC, {tie} LIMIT 3 OFFSET 1"),
+                                true,
+                            ),
+                            4 => (format!("ORDER BY 1 ASC NULLS FIRST, {tie} LIMIT 5"), true),
+                            5 => (format!("ORDER BY COUNT(*) DESC, {tie} LIMIT 0"), true),
+                            6 => (format!("ORDER BY ({g1}) DESC NULLS FIRST, {tie}"), true),
+                            _ => (format!("ORDER BY {tie} LIMIT 4 OFFSET 1"), true),
+                        };
+                        (sel, grp, String::new(), ord, is_det)
+                    }
+                };
+
+            let sql = format!(
+                "{select_clause} FROM obs o {join_kw} proc p ON {on_clause} {where_clause} {group_clause} {having_clause} {order_clause}"
+            );
+            all_cases.push((tidx, sql, deterministic_order));
+        }
+
+        // Second burst: 600 strictly-eligible shapes exercising mixed-case quoted
+        // identifiers, NOT IN, IS NOT DISTINCT FROM, OFFSET past end, and multi-key
+        // joins across all 6 edge-case tenants.
+        let eligible_obs_cols = [
+            "o.category_code",
+            "o.status",
+            "o.subject_id",
+            "o.val_int",
+            "o.flag",
+            "o.eff_time",
+            "o.\"CatCode\"",
+        ];
+        let eligible_joins = [
+            "o.subject_id = p.subject_id",
+            "p.val_int = o.val_int",
+            "o.flag = p.flag",
+            "o.eff_time = p.perf_time",
+            "o.subject_id = p.subject_id AND o.val_int = p.val_int",
+            "p.flag = o.flag AND p.subject_id = o.subject_id",
+        ];
+        let eligible_wheres = [
+            "",
+            "WHERE o.status NOT IN ('amended')",
+            "WHERE o.category_code IS NOT DISTINCT FROM 'laboratory'",
+            "WHERE o.val_int BETWEEN -1 AND 1 AND o.flag IS NOT TRUE",
+            "WHERE o.\"CatCode\" IS NULL OR o.status = 'final'",
+            "WHERE o.status LIKE 'p%' OR o.val_int <> 0",
+        ];
+        for _ in 0..600usize {
+            let tidx = (next_u64() as usize) % tenants.len();
+            let on_clause = eligible_joins[(next_u64() as usize) % eligible_joins.len()];
+            let g1 = eligible_obs_cols[(next_u64() as usize) % eligible_obs_cols.len()];
+            let where_clause = eligible_wheres[(next_u64() as usize) % eligible_wheres.len()];
+            let tail = match next_u64() % 5 {
+                0 => format!("GROUP BY {g1}"),
+                1 => format!("GROUP BY 1 ORDER BY (n) DESC, {g1} ASC NULLS FIRST LIMIT 3 OFFSET 1"),
+                2 => format!(
+                    "GROUP BY {g1} ORDER BY COUNT(*) ASC, {g1} DESC NULLS LAST LIMIT 2 OFFSET 99"
+                ),
+                3 => format!("GROUP BY ({g1}) ORDER BY 2 DESC, {g1} ASC NULLS LAST LIMIT 5"),
+                _ => format!("GROUP BY {g1} ORDER BY ({g1}) ASC NULLS FIRST LIMIT 1"),
+            };
+            let ordered = tail.contains("ORDER BY");
+            let sql = format!(
+                "SELECT {g1}, COUNT(*) AS n FROM obs o JOIN proc p ON {on_clause} {where_clause} {tail}"
+            );
+            all_cases.push((tidx, sql, ordered));
+        }
+
+        // Count how many fuzz queries actually exercise the eager-agg rewrite.
+        let mut rewritten_count = 0usize;
+        let mut error_parity_count = 0usize;
+        let obs_schema =
+            helios_sof::sqlquery::TableSchema::try_from_view_definition(&obs_view).unwrap();
+        let proc_schema =
+            helios_sof::sqlquery::TableSchema::try_from_view_definition(&proc_view).unwrap();
+        let mut leaf_schemas = std::collections::HashMap::new();
+        leaf_schemas.insert("obs".to_string(), obs_schema);
+        leaf_schemas.insert("proc".to_string(), proc_schema);
+        let relations_set: std::collections::HashSet<String> =
+            ["obs".to_string(), "proc".to_string()]
+                .into_iter()
+                .collect();
+
+        for (idx, (tidx, sql, ordered)) in all_cases.iter().enumerate() {
+            if let Ok(prep) = helios_sof::sqlquery::prepare_native_sql_with_options(
+                sql,
+                helios_sof::sqlquery::NativeDialect::Postgres,
+                &relations_set,
+                &[],
+                1,
+                helios_sof::sqlquery::NativeSqlOptions {
+                    materialize_expensive_join_ctes: false,
+                    eager_agg_schemas: Some(&leaf_schemas),
+                },
+            ) && prep.statement.contains("__sof_ea_g")
+            {
+                rewritten_count += 1;
+            }
+
+            let make_query = |export: bool| NativeSqlQuery {
+                relations: vec![
+                    NativeRelation {
+                        name: "__sof_node_0".to_string(),
+                        display: "obs".to_string(),
+                        labels: vec!["obs".to_string()],
+                        source: NativeRelationSource::View(obs_view.clone()),
+                        slice: None,
+                    },
+                    NativeRelation {
+                        name: "__sof_node_1".to_string(),
+                        display: "proc".to_string(),
+                        labels: vec!["proc".to_string()],
+                        source: NativeRelationSource::View(proc_view.clone()),
+                        slice: None,
+                    },
+                ],
+                sql: sql.clone(),
+                bindings: Vec::new(),
+                filters: ViewFilters::default(),
+                max_rows: 1000,
+                timeout: Duration::from_secs(30),
+                peek: false,
+                peek_order: PeekOrder::Preserve,
+                export,
+            };
+
+            let rewritten = runner
+                .run_sql_query(&tenants[*tidx], make_query(false))
+                .await;
+            let reference = runner
+                .run_sql_query(&tenants[*tidx], make_query(true))
+                .await;
+
+            match (rewritten, reference) {
+                (Ok(rew), Ok(ref_res)) => {
+                    assert_eq!(
+                        rew.columns, ref_res.columns,
+                        "column names diverged on case={idx} tenant={tidx}: {sql}"
+                    );
+                    assert_eq!(
+                        rew.column_types, ref_res.column_types,
+                        "column types diverged on case={idx} tenant={tidx}: {sql}"
+                    );
+                    let canon = |rows: &[Vec<Option<serde_json::Value>>]| -> Vec<String> {
+                        let mut out: Vec<String> = rows
+                            .iter()
+                            .map(|r| serde_json::to_string(r).unwrap())
+                            .collect();
+                        if !*ordered {
+                            out.sort();
+                        }
+                        out
+                    };
+                    assert_eq!(
+                        canon(&rew.rows),
+                        canon(&ref_res.rows),
+                        "rows diverged on case={idx} tenant={tidx}: {sql}"
+                    );
+                }
+                (Err(_), Err(_)) => {
+                    error_parity_count += 1;
+                }
+                (Ok(rew), Err(ref_err)) => {
+                    panic!(
+                        "rewritten succeeded ({} rows) while unrewritten errored ({ref_err}) on case={idx} tenant={tidx}: {sql}",
+                        rew.rows.len()
+                    );
+                }
+                (Err(rew_err), Ok(ref_res)) => {
+                    panic!(
+                        "rewritten errored ({rew_err}) while unrewritten succeeded ({} rows) on case={idx} tenant={tidx}: {sql}",
+                        ref_res.rows.len()
+                    );
+                }
+            }
+        }
+
+        assert!(
+            rewritten_count >= 1_200,
+            "fuzz must heavily exercise the eager-agg rewrite (only {rewritten_count}/{} rewritten)",
+            all_cases.len()
+        );
+        eprintln!(
+            "double eager agg fuzz passed: total={} rewritten={} error_parity={}",
+            all_cases.len(),
+            rewritten_count,
+            error_parity_count
+        );
     }
 }

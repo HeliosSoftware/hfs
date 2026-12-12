@@ -1,6 +1,6 @@
 SELECT
-  CAST(r.id AS TEXT) AS "observation_id",
-  coalesce(json_extract(fe.value, '$.code[0].text'), json_extract(fe.value, '$.code.text')) AS "component_name",
+  r.id AS "observation_id",
+  json_extract(fe.value, '$.code.text') AS "component_name",
   json_extract(fe.value, '$.code.coding[0].code') AS "component_code"
 FROM resources r
 JOIN json_each(CAST(r.data AS TEXT), '$.component') fe ON 1=1

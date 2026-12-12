@@ -449,6 +449,234 @@ in a different sequence. The additional sort keys can increase query cost,
 especially for unlimited output; a preview limit does not guarantee that
 the database reads only N source rows.
 
+### Peek (`Prefer: peek`)
+
+To preview a ViewDefinition or SQL Query / SQL View Library over a large stored
+dataset in bounded time without risking a `408`/`504` timeout, send an RFC 7240
+`Prefer` header on `$sql-run`:
+
+```http
+POST /$sql-run?_format=json&_limit=100
+Prefer: peek, wait=5
+```
+
+- **Opt-in modes**: `Prefer: peek` or `peek=auto`, `peek=prefix`, or
+  `peek=cohort` (with optional `; patients=K`, `1..=HFS_SOF_PEEK_MAX_PATIENTS`,
+  default `50`). ViewDefinition subjects run in prefix mode (`peek=cohort`
+  falls back to prefix, or returns `422` with `Prefer: handling=strict`). SQL
+  Query and SQL View Library subjects support both prefix and cohort modes:
+  - `peek=prefix` always runs prefix mode.
+  - `peek=cohort` runs cohort mode when available; otherwise it falls back to
+    prefix, or returns `422` when `Prefer: handling=strict` is also sent. If
+    graph resolution times out before the plan exists, `handling=strict` still
+    returns `422` for plan-independent reasons (unsupported runner, caller
+    filters on a runner without caller-cohort support, or missing `Patient`
+    grant), whereas plan-dependent availability (such as whether any leaf is in
+    the `Patient` compartment) cannot be enforced before the plan exists and
+    returns `200 OK` with `stop=time`.
+  - Bare `peek` / `peek=auto` runs RowWise prefix when the query is a plain
+    single-leaf `SELECT`, otherwise cohort mode when available, otherwise
+    OneShot prefix.
+- **Adaptive slice scan (ViewDefinitions)**: instead of sorting the entire type
+  by `(last_updated, id)`, peek walks resources in backend slice order in
+  growing pages (`256`, `1024`, `4096`, … ×4; MongoDB caps `unionAll` pages at
+  `1024`) until it collects `_limit + 1` rows, reads
+  `HFS_SOF_PEEK_MAX_RESOURCES` resources, exhausts the type, or reaches the
+  wall-clock deadline (`min(wait, HFS_SOF_PEEK_MAX_WAIT_SECS,
+  HFS_REQUEST_TIMEOUT − 1 s)` minus a 250 ms format reserve). Because pages are
+  separate statements, a peek is not a point-in-time snapshot; writes behind
+  the cursor while the peek runs may not appear. The documented `wait` bound
+  holds for the default non-blocking audit sink configuration; when audit is
+  configured in `block` mode, peek waits to record the `AuditEvent` rather than
+  dropping or skipping audit.
+- **SQL Query and SQL View Libraries**: both stored and inline
+  (`subjectResource`) Libraries support peek under one shared wall-clock
+  deadline. Peek runs an empty-slice validation pass first so SQL and compile
+  errors still surface as `4xx` and output column names are known even when no
+  rows return. It then selects one of three execution paths using a
+  positive-allowlist SQL classifier over the subject and every interior SQL
+  View:
+  - **RowWise prefix**: a single plain `SELECT` over one leaf ViewDefinition
+    with no SQL Views, joins, CTEs, set operations, aggregates, windows,
+    `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`/`FETCH`, subqueries, or volatile
+    calls walks the leaf in adaptive id pages just like a ViewDefinition peek
+    (so `SELECT * FROM v` and `_limit=1` reads inspect only the needed prefix
+    pages).
+  - **OneShot cohort**: available on SQLite, PostgreSQL, and standalone MongoDB
+    (not S3 or search-offloaded composites) when at least one leaf reads
+    `Patient` or a `Patient`-compartment resource type, and — for server-picked
+    cohorts — the caller holds an unrestricted `Patient` read/search grant
+    (otherwise the request falls back to prefix without auditing a `Patient`
+    refusal). On MongoDB, requests carrying caller `patient` or `group` filters
+    also fall back to prefix so in-process filter semantics stay unchanged.
+    - **Cohort choice**: when the caller supplies `patient` and/or `group`,
+      HFS resolves live, tenant-scoped, version-pinned `Group` members under
+      the shared deadline (deleted or absent Groups yield no members), unions
+      them with explicit `patient` references (normalizing each reference once
+      with the same rule as ordinary runs), sorts bytewise, and caps the
+      cohort at `HFS_SOF_PEEK_MAX_PATIENTS` (truncation sets `stop=scan` and
+      `complete=?0`). Otherwise HFS picks the first `K` live `Patient` IDs in
+      bytewise order (`patients=K`, default `50`, respecting the run's stored
+      FHIR version pin and `_since` before `LIMIT`), adds `Patient` to the
+      audited `resource-type` list, and records the clamped applied `K` as
+      `peek-patients-requested` on the `AuditEvent`.
+    - **Per-leaf slicing**: `Patient` leaves receive the cohort IDs;
+      `Patient`-compartment leaves look up their matching resource IDs from the
+      local reference index (`idx_search_reference_pattern` on PostgreSQL,
+      `idx_search_reference_v2` on MongoDB, local `search_index` on SQLite),
+      capped at `min(HFS_SOF_PEEK_MAX_RESOURCES, max_slice_page)` per leaf (and
+      an 8 MiB BSON `$in` byte budget on MongoDB); non-compartment leaves use a
+      prefix slice under a server-picked cohort (marking `joins=unaligned` on
+      multi-relation queries) or an empty slice under a caller-picked cohort.
+      An empty or deleted caller `Group` (with no `patient`) runs with empty
+      slices so aggregates still emit their empty-input row.
+    - **Execution and fallback**: cohort runs once (`max_rows = min(_limit + 1,
+      HFS_SOF_SQLQUERY_MAX_ROWS)`) with no growth ladder. When a caller-picked
+      cohort is neither truncated nor capped on any leaf, HFS executes the
+      ordinary filtered statement (caller `patient`/`group` filters alone, with
+      no `Ids` slices) under the peek deadline, `max_rows`, and canonical
+      wrapper, so the result is the full run itself (`complete=?1,
+      fidelity=exact` when `stop=end`, not volatile, and no `resolve()` leaf).
+      When a caller-picked cohort is truncated or capped on any leaf, the
+      sliced execution keeps the caller's `patient`/`group` predicate alongside
+      the ID slices (`complete=?0`) so a resource whose membership changed
+      between the probe and execution can never appear; a resource moved into
+      the cohort during that window may be missed (the same exposure as any
+      two-statement read). If any cohort ID or Group lookup times out, peek
+      falls back to OneShot prefix with whatever budget remains (`basis=prefix`,
+      `basis=all`, or `stop=time, rows=0` if expired).
+    - **Index lag and versioned references**: cohort ID lookups are not gated
+      on deferred search-index rebuilds; a cohort peek during an active
+      deferred rebuild may miss not-yet-indexed resources. For versioned
+      references (`Patient/x/_history/n`), PostgreSQL and MongoDB strip the
+      `/_history/<vid>` suffix when writing `search_index.value_reference` (so
+      cohort index probes match them), whereas SQLite stores `value_reference`
+      verbatim and MongoDB's in-process caller filter compares the original
+      reference.
+  - **OneShot prefix growth ladder**: every other Library query (or when cohort
+    is unavailable or explicitly bypassed with `peek=prefix`) runs the whole
+    plan on growing per-leaf prefix slices (`256`, `1024`, `4096`, … ×4 up to
+    `min(HFS_SOF_PEEK_MAX_RESOURCES, max_slice_page)` per leaf) while rows
+    remain below `_limit + 1`, any leaf is not exhausted, and budget remains.
+    If a later rung times out, peek returns the last completed rung's rows with
+    `stop=time` (or `0` rows with the validation columns if no rung finished).
+    Reaching `HFS_SOF_SQLQUERY_MAX_ROWS` reports `stop=rows`, never `end`; on
+    embedded backends (MongoDB, S3), a leaf exceeding
+    `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` under peek reports `stop=scan`
+    instead of `422`.
+- **Slice order by backend**:
+  - **SQLite, PostgreSQL, and MongoDB** walk live resources in bytewise
+    resource `id` order; soft-deleted tombstones are excluded from `resources`.
+  - **S3** walks resource directories in object-key order (flat key order in V1
+    keyspace layout, hash-sharded key order in V2); soft-deleted tombstones
+    count toward `resources` in `X-HFS-Peek` while yielding no rows.
+- **Row order and determinism**: flat and `forEach` ViewDefinitions emit rows
+  in slice order plus occurrence ordinals; `unionAll` and `repeat`
+  ViewDefinitions emit rows in a deterministic per-page order. For Library
+  subjects without a top-level `ORDER BY`, peek wraps the statement in a
+  canonical sort (`ORDER BY ROW(__hfs_peek_q.*)::text COLLATE "C"` with
+  `SET LOCAL max_parallel_workers_per_gather = 0` on PostgreSQL; `ORDER BY
+  1..n` on SQLite), so peek row order may differ from a non-peek run while
+  `complete=?1` remains a multiset claim. When the subject carries its own
+  top-level `ORDER BY`, peek preserves it. Repeatable output across identical
+  peek requests (excluding `stop=time`) holds when the query's own full result
+  is deterministic: no volatile calls (`random()`, `now()`, `current_*`,
+  `datetime('now')`, session functions), no ties under its `ORDER BY`, no inner
+  `LIMIT` without a total order, and no order-sensitive aggregate without an
+  `ORDER BY`. `_limit` defaults to `100` (`1..=1000`).
+- **Semi-joins, deduplication, volatile calls, and `resolve()`**:
+  - Semi-joins (`EXISTS`, `IN (SELECT ...)`, `ANY`/`ALL`), outer joins,
+    `DISTINCT`, deduplicating `UNION` (without `ALL`), `EXCEPT`/`INTERSECT`,
+    aggregates, windows, `LIMIT`/`OFFSET`, and unrecognised constructs are
+    classified as non-monotone and report `fidelity=estimate` whenever the read
+    is partial (`UNION ALL` stays monotone). On embedded backends (MongoDB,
+    S3), a plan containing a SQL View also reports `fidelity=estimate` whenever
+    the read is partial.
+  - **Completeness invariant**: `complete=?1 ⇒ fidelity=exact` holds for every
+    basis (`all`, `prefix`, and `cohort`). complete means the peek read all
+    input and its rows are a correct full answer. For queries whose answer
+    depends on row order or ties (LIMIT without a total ORDER BY, window
+    functions, DISTINCT ON, order-sensitive aggregates), another run may return
+    a different correct answer. `fidelity` is classified as `subset` or
+    `estimate` only when the read was partial (or when volatile calls or
+    `resolve()` prevent claiming completeness). With `_format=fhir`, if any
+    output column holds values of more than one JSON kind among non-nulls
+    (integer vs decimal vs string vs boolean), HFS withholds `complete=?0`
+    while leaving `fidelity` unchanged because FHIR cell types are inferred
+    from row order.
+  - Any volatile call forces `fidelity=estimate` and `complete=?0` in every
+    mode, even when every leaf is exhausted. Date/time functions applied to
+    stored text that itself names a relative time are treated as stable.
+  - On in-process runners, FHIRPath `resolve()` operates over per-page
+    resolution pools, so slicing across page boundaries can change emitted
+    rows. Whenever a ViewDefinition (or any leaf ViewDefinition of a Library)
+    uses `resolve()` in any expression (`path`, `forEach`, `forEachOrNull`,
+    `repeat`, or `where.path`), `X-HFS-Peek` keeps `basis` per reach (`all`,
+    `prefix`, or `cohort`) and sets `complete=?0` (`fidelity=subset` for single
+    ViewDefinitions, `fidelity=estimate` for Libraries).
+- **Buffered response and receipt**: every peek returns a buffered `200 OK`
+  (unless the request, ViewDefinition, or SQL is invalid) with `Cache-Control:
+  no-store`, `Vary: Prefer`, `Preference-Applied: peek=prefix|cohort, wait=N`,
+  and an RFC 8941 `X-HFS-Peek` dictionary:
+
+```text
+Preference-Applied: peek=prefix, wait=5
+X-HFS-Peek: complete=?0, stop=rows, basis=prefix, fidelity=subset, rows=100, resources=256, elapsed-ms=41
+```
+
+```text
+Preference-Applied: peek=cohort, wait=5
+X-HFS-Peek: complete=?0, stop=end, basis=cohort, fidelity=subset, patients=50, rows=84, resources=134, elapsed-ms=29
+```
+
+| Key | Values | Meaning |
+|-----|--------|---------|
+| `complete` | `?1` / `?0` | Under prefix, `?1` only when `basis=all`, `stop=end`, not volatile, and no `resolve()` leaf. Under cohort, `?1` only for a caller-picked cohort that was not truncated, with no leaf capped, not volatile, no `resolve()` leaf, and `stop=end`; server-picked cohorts always report `?0`. |
+| `stop` | `end`, `rows`, `scan`, `time` | Input exhausted, `_limit` (or `HFS_SOF_SQLQUERY_MAX_ROWS`) reached, resource/cohort/materialization cap reached, or time budget elapsed. |
+| `basis` | `all`, `prefix`, `cohort` | `all` when every leaf finished (`stop=end`) or was cut by `stop=rows` in prefix mode; `cohort` when cohort-sliced; else `prefix`. |
+| `fidelity` | `exact`, `subset`, `estimate` | `exact` whenever the full read for the request ran without partial slicing (`basis=all` in prefix mode, or an untruncated/uncapped caller cohort with `stop ∈ {end, rows}`), not volatile, and no `resolve()` leaf (`complete=?1 ⇒ fidelity=exact` always holds); `subset` when partial, monotone, not volatile, no `resolve()` leaf, no capped cohort leaf, and not an embedded SQL View under a partial slice; else `estimate`. |
+| `joins` | `unaligned` *(optional)* | Emitted on multi-relation Library peeks (including self-joins and multi-use SQL Views) when `basis=prefix`, or under `basis=cohort` when any leaf was capped or a non-compartment leaf was prefix-sliced. |
+| `patients` | integer *(optional)* | Actual patient cohort size `K'` used; present iff `basis=cohort`. |
+| `rows`, `resources`, `elapsed-ms` | integers | Rows returned, resources covered by completed leaf slices (live resources on SQLite/PostgreSQL/MongoDB; live + tombstone directories on S3), and server time in milliseconds. |
+
+Empty results preserve columns in CSV headers and Parquet/Arrow schemas (for
+Library subjects, ndjson/json/fhir carry no column names on zero rows, so
+clients inspecting schema on empty types use `csv`, `parquet`, or `arrow`).
+`_format=fhir` adds `Parameters.meta.tag` `SUBSETTED` whenever `complete=?0`;
+the `Binary` envelope carries the same response headers. Inline `resource`
+inputs ignore `Prefer: peek`; `$sql-export` rejects `Prefer: peek` with `400`
+while peek is enabled. Capability discovery is advertised via `valueCode`
+extensions (`http://helios.software/fhir/StructureDefinition/sof-peek`) on the
+`sql-run` operation entry in `/metadata`: `prefix` on every slice-capable
+backend, plus `cohort` when the backend supports cohort peeks (SQLite,
+PostgreSQL, and standalone MongoDB without offloaded search).
+
+### Code filters and the search index
+
+On SQLite and PostgreSQL, a view whose `where` tests a clinical code for
+equality, such as
+`code.coding.where(system = 'http://loinc.org' and code = '8462-4').exists()`,
+is narrowed through the search index before the resources are read. The view's
+own `where` is still applied to every candidate, so the rows are the same as
+without the index. Only the time differs.
+
+The index is used only while the server knows it is complete for the tenant
+and resource type. Otherwise the run reads every resource of the type and logs
+`full_scan_fallback` with a reason. The server records an incomplete index in
+the `search_index_dirty` table: after a `$reindex` with `clearOnly`, while
+indexing is deferred or offloaded to a secondary, after a change to a
+SearchParameter, and for a resource whose index entries could not all be
+extracted. A `$reindex` that covers the affected resources and finishes
+without errors removes the record.
+
+A database written by a release that did not keep this record cannot tell the
+server what happened to its index before the upgrade. The first start of a
+release that has the table therefore marks every tenant that already has
+resources as incomplete, and logs how many it marked. Those tenants scan until
+one `$reindex` of the whole tenant finishes without errors: `POST /$reindex`,
+not `POST /{type}/$reindex`, and without `updatedSince`. A new database, and a
+tenant first written after the upgrade, use the index at once.
+
 ---
 
 ## View shape limits
@@ -510,19 +738,7 @@ The SQL is written in the database's own dialect, and the `content` attachment i
 
 Because the Library's SQL runs beside the stored resources, it is checked before it runs, and the statement that runs is rebuilt from the parsed query, not the text received. It must be one `SELECT` (a `WITH` is fine). It can read only its `depends-on` labels and its own CTEs, by unqualified name: a stored table, a schema-qualified name or a catalog is a `400`. `SELECT ... INTO`, `TABLE name`, a locking clause and placeholders other than a declared `:name` are refused. A function must be on the server's list for the database: value, aggregate, window, date, string, math and JSON functions. On PostgreSQL, functions that read files, run SQL held in a string, change settings, take locks or sleep are not on it. On SQLite, neither are `load_extension`, the functions that name the SQLite build (`sqlite_version()`, `sqlite_source_id()`, `sqlite_compileoption_*`) or report on the connection (`changes()`, `total_changes()`, `last_insert_rowid()`), nor the helper functions of the full-text and R-tree modules; `json_each` and `json_tree` (and their `jsonb_` forms) are the only table-valued functions. A call to a function that is not on the list is a `400` naming it. The statement runs in a `READ ONLY` transaction under `HFS_SOF_SQLQUERY_TIMEOUT_SECS` on PostgreSQL, and under a read-only authorizer on SQLite. A result column of a PostgreSQL type the server cannot return (an array, a range, a composite) is a `400` asking for a cast, for example to `text` or with `to_jsonb()`. An error the database raises about the SQL (a syntax error, an unknown column, a failed cast) is a `422` carrying the database's message. A label may not be named after a stored table (`resources`, `search_index`).
 
-**PostgreSQL: materialized views.** Compiling a view means extracting its columns from every JSON document of the resource type on every query, and a join of two views carries those documents through the join. On PostgreSQL, HFS therefore keeps the rows of every stored ViewDefinition in an ordinary table (in the `hfs_sof_views` schema, one per view and tenant) with the columns already typed, and a SQL Query reads that table in place of the view's compiled SQL. Nothing about the Library changes, and the result is the one the live path gives: the request's `patient`, `group` and `_since` select resource ids with the same SQL either way.
-
-The tables are kept current by statement triggers on `resources`, inside the transaction that writes a resource, so every write path is covered and a query never reads a table that is behind. A view is read live instead whenever its table cannot be trusted or does not exist:
-
-| Situation | What a query does |
-|-----------|-------------------|
-| The ViewDefinition was just created or edited | Writing it starts building its table in the background; the `POST` or `PUT` does not wait for that (seconds on a few hundred thousand resources). A query that reads it within `HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS` of the write waits for the table. After that, or with `0`, the query compiles the view live until the table is ready. |
-| A `$bulk-submit` load wrote the view's resource type | Compiles it live until the load has been quiet for 10 seconds and the table has been rebuilt. A load skips per-write maintenance. |
-| The view is passed inline in the request, or the run is restricted to a FHIR version other than `HFS_DEFAULT_FHIR_VERSION` | Compiles it live. An inline view identical to a stored one reads that view's table. |
-| The view's SQL fails on a resource (for example a value that does not cast to the declared `type`) | The write still succeeds; the view is marked failed and compiled live, where the same resource fails the query. It is retried after 5 minutes. |
-| The SQL compiler cannot run the view at all | Unchanged: the query is a `422`, as without materialized views. |
-
-Each stored view costs storage (its rows) and a little work on every write of its resource type. The catalog table `sof_stored_views` lists each view's `status` (`building`, `catchup`, `ready`, `failed`, `unsupported`), `table_name` and last `error`. They are plain tables, not PostgreSQL `MATERIALIZED VIEW` objects, which can only be refreshed whole. Set `HFS_SOF_MATERIALIZED_VIEWS=false` to turn the feature off and remove its triggers and tables. Only SQL Query and SQL View subjects read the tables, in `$sql-run` and `$sql-export` alike; a run whose subject is a single ViewDefinition compiles it.
+**Upgrading from 0.2.12 on PostgreSQL.** HFS 0.2.12 installed stored ViewDefinition objects on PostgreSQL at startup. HFS versions after 0.2.12 remove them at startup without touching `resources`, `ViewDefinition`, or `Library` rows: the four `hfs_sof_views_*` triggers on `resources`, the `hfs_sof_views_maintain()` and `hfs_sof_views_truncated()` functions, the `hfs_sof_views` schema (with its generated tables), and the `sof_stored_view_pending`, `sof_stored_view_stale`, and `sof_stored_views` catalog tables. If `resources` is locked (for example during a long `pg_dump`) or a 0.2.12 node is installing at the same time, startup still succeeds and the newer node waits for or retries the removal in the background with exponential backoff. Because a 0.2.12 node installs these objects when it starts (or while still retrying its first install), whereas an already-running 0.2.12 node whose objects are removed falls back to compiling views live, finish the rollout so no 0.2.12 node is starting for the cleanup to stay final (restarting 0.2.12 with `HFS_SOF_MATERIALIZED_VIEWS=false` also attempts a one-shot best-effort removal, logging a warning on failure); if a 0.2.12 node starts afterwards, the next start of a newer node removes the objects again. Leftover `HFS_SOF_MATERIALIZED_VIEWS*` variables now trigger the "set but no Helios component reads it" warning at startup and can be removed.
 
 **MongoDB and S3: in an embedded engine.** These backends have no SQL engine, so the ViewDefinitions are read from storage (an aggregation pipeline on MongoDB, an in-process scan on S3) and the Library's SQL, in the SQLite dialect, runs in an embedded SQLite database created for the request. The SQLite function list above applies there too. Each `depends-on` ViewDefinition or nested SQL View is materialized into it in full, and the query's `WHERE` is applied afterwards. Only the columns that the SQL names anywhere are read from storage; a query that selects `*` (or `t.*`) or uses `NATURAL JOIN` reads every column of every dependency. The simplest filters are pushed into the dependency: when the query is one plain `SELECT` over a single `depends-on` ViewDefinition (no join, subquery, CTE or set operation, no SQL View in the graph), each top-level `AND` conjunct of the form `column = literal`, `column <> literal`, `column IS NULL` or `column IS NOT NULL` becomes a `where` of the view, provided the column is declared at the top level of the view with a plain navigation `path`, no `collection`, and a declared `type` matching the literal (date, time and binary columns are never filtered this way). Each dependency is subject to `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` (default 1,000,000); one that produces more rows fails the request with a `422` that names it. To stay under the cap, add a `where` to the ViewDefinition, or raise the cap at the cost of memory.
 
@@ -547,10 +763,12 @@ These limits apply to SQL Query and SQL View subjects of `$sql-run` and `$sql-ex
 | `HFS_SOF_SQLQUERY_MAX_ROWS` | `100000` | Maximum rows in a SQL Query's own result. Rows beyond it are silently dropped, not an error. |
 | `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` | `1000000` | MongoDB and S3 only. Maximum rows materialized per dependency (a `depends-on` ViewDefinition or SQL View). A dependency that produces more fails the request with a `422` naming it. A plain `WHERE` filter of the query on a typed column of its single dependency is pushed into the view first (see above), so only the rows it keeps count. Not used on SQLite and PostgreSQL, where nothing is materialized. |
 | `HFS_SOF_SQLQUERY_MAX_VDS` | `16` | Maximum nodes in the resolved dependency graph: every ViewDefinition and SQL View reached, not just the direct `depends-on` entries. |
-| `HFS_SOF_SQLQUERY_TIMEOUT_SECS` | `30` | Timeout, in seconds, for a SQL Query. On SQLite and PostgreSQL the query is one statement and this bounds it (on PostgreSQL as `SET LOCAL statement_timeout`, so `HFS_PG_STATEMENT_TIMEOUT_MS` does not cut it short). On MongoDB and S3 it bounds each step: the query's own SQL, each SQL View's, and the materialization of each ViewDefinition it depends on. A query that runs out of it answers `504` with an OperationOutcome code of `timeout`. On MongoDB and S3 a `$sql-export` job bounds each statement the same way but not the read of a dependency as a whole. |
-| `HFS_SOF_MATERIALIZED_VIEWS` | `true` | PostgreSQL only. Keep a stored copy ("materialized view") of every stored ViewDefinition's rows, which a SQL Query (`$sql-run`, `$sql-export`) reads in place of compiling the view over the JSON documents. Triggers on `resources` keep each copy current inside the writing transaction, so a query never sees a copy that is behind; a `$bulk-submit` load skips that and the copies of the loaded types are rebuilt once the load has been quiet for 10 seconds (queries compile those views live until then). `false` removes the triggers and tables at startup. |
-| `HFS_SOF_MATERIALIZED_VIEWS_INTERVAL_SECS` | `5` | PostgreSQL only. Seconds between passes that build the copy of a new or changed ViewDefinition, rebuild after a bulk load, retry a failed copy and drop the copy of a deleted one. Writing a ViewDefinition starts a pass at once, whatever the interval. |
-| `HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS` | `15` | PostgreSQL only. How many seconds after a ViewDefinition was written a SQL Query that reads it waits for its copy instead of compiling the view at once, so a query sent right after the `POST` or `PUT` reads the finished copy. A query that comes later, or whose copy is not built by then, compiles the view. `0` never waits; at most half of `HFS_REQUEST_TIMEOUT` is used. |
+| `HFS_SOF_SQLQUERY_TIMEOUT_SECS` | `30` | Timeout, in seconds, for a SQL Query. On SQLite and PostgreSQL the query is one statement and this bounds it (on PostgreSQL as `SET LOCAL statement_timeout`, so `HFS_PG_STATEMENT_TIMEOUT_MS` does not cut it short). On MongoDB and S3 it bounds each step — the query's own SQL, each SQL View's, and each leaf ViewDefinition read from storage (via MongoDB `maxTimeMS` and the in-process runner deadline on S3). A query that runs out of it answers `504` with an OperationOutcome code of `timeout`. On MongoDB and S3 a `$sql-export` job bounds the query's own SQL and each SQL View's the same way, but reads each dependency whole without a time limit. |
+| `HFS_SOF_PEEK_ENABLED` | `true` | Master switch for `$sql-run` `Prefer: peek` bounded preview mode. When `false`, `Prefer: peek` is ignored everywhere (including `$sql-export`) and omitted from `/metadata`. |
+| `HFS_SOF_PEEK_DEFAULT_WAIT_SECS` | `5` | Default wall-clock budget, in seconds, for `$sql-run` `Prefer: peek` when the caller omits `wait=N`. Must be ≥ 1 and ≤ `HFS_SOF_PEEK_MAX_WAIT_SECS`. |
+| `HFS_SOF_PEEK_MAX_WAIT_SECS` | `30` | Maximum wall-clock budget, in seconds, for `$sql-run` `Prefer: peek, wait=N`. Larger client `wait` values are clamped to `min(HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT − 1)`. Must be ≥ 1 and ≤ 3600; the server refuses to start otherwise. |
+| `HFS_SOF_PEEK_MAX_RESOURCES` | `50000` | Maximum live resources read per relation during a `$sql-run` peek before stopping with `stop=scan`. |
+| `HFS_SOF_PEEK_MAX_PATIENTS` | `1000` | Maximum `patients=K` parameter accepted on `Prefer: peek; patients=K`. |
 
 ---
 

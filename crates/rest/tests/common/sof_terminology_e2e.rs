@@ -41,12 +41,16 @@ const VD_URL: &str = "http://example.org/ViewDefinition/patients";
 const VS_URL: &str = "http://example.org/ValueSet/cardio";
 const CM_URL: &str = "http://example.org/ConceptMap/to-icd";
 
+type ServerConfigurer = Box<dyn FnOnce(&mut ServerConfig)>;
+type ServerFactory = Box<dyn Fn(ServerConfigurer) -> TestServer + Send + Sync>;
+
 /// A server over one backend, the backend itself for seeding and inspecting
 /// the terminology store, and the tenant every request runs under.
 pub struct Harness {
     pub server: TestServer,
     pub storage: Arc<dyn ResourceStorage>,
     pub tenant: String,
+    make_server: ServerFactory,
 }
 
 /// Builds a [`Harness`] whose server points at `terminology` (the stub's
@@ -89,6 +93,26 @@ where
     config.base_url = "http://localhost".to_string();
     let sink = helios_rest::export::InMemorySink::new("http://localhost");
     let controller = helios_rest::export::InMemoryController::new(Arc::clone(&runner), sink, None);
+    let storage_for_factory = Arc::clone(&storage);
+    let runner_for_factory = Arc::clone(&runner);
+    let term_for_factory = config.terminology_server.clone();
+    let make_server: ServerFactory = Box::new(move |configure: ServerConfigurer| {
+        let mut cfg = ServerConfig::for_testing();
+        cfg.terminology_server = term_for_factory.clone();
+        cfg.base_url = "http://localhost".to_string();
+        configure(&mut cfg);
+        let sink = helios_rest::export::InMemorySink::new("http://localhost");
+        let controller = helios_rest::export::InMemoryController::new(
+            Arc::clone(&runner_for_factory),
+            sink,
+            None,
+        );
+        let state = helios_rest::AppState::new(Arc::clone(&storage_for_factory), cfg)
+            .with_sof_runner(Arc::clone(&runner_for_factory))
+            .with_export_controller(Arc::new(controller));
+        TestServer::new(helios_rest::routing::fhir_routes::create_routes(state))
+            .expect("failed to create test server")
+    });
     let state = helios_rest::AppState::new(Arc::clone(&storage), config)
         .with_sof_runner(runner)
         .with_export_controller(Arc::new(controller));
@@ -98,10 +122,19 @@ where
         server,
         storage,
         tenant: format!("softerm-{}", uuid::Uuid::new_v4().simple()),
+        make_server,
     }
 }
 
 impl Harness {
+    /// Builds an additional [`TestServer`] against the same backend and tenant
+    /// with custom [`ServerConfig`] overrides (e.g. small peek resource caps).
+    pub fn server_with_config(
+        &self,
+        configure: impl FnOnce(&mut ServerConfig) + 'static,
+    ) -> TestServer {
+        (self.make_server)(Box::new(configure))
+    }
     fn tenant(&self) -> TenantContext {
         TenantContext::new(
             TenantId::new(&self.tenant),

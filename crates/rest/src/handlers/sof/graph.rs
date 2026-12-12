@@ -44,24 +44,25 @@
 //! see the `#[cfg(test)]` module below.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt as _};
 use helios_auth::Principal;
 use helios_persistence::core::search::SearchProvider;
 use helios_persistence::core::sof_runner::{
-    NativeRelation, NativeRelationSource, NativeSqlQuery, RowStream, SofError, SofRunner,
-    ViewFilters,
+    NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder, RowStream, SofError,
+    SofRunner, ViewFilters, ViewSlice,
 };
 use helios_persistence::tenant::TenantContext;
 use helios_sof::sqlquery::engine::ColumnSchema;
 use helios_sof::sqlquery::{
     BoundParam, DependencyKind, DependsOnView, InMemorySqlEngine, NativeDialect, QueryResult,
     SqlQueryError, TableSchema, TerminologyKind, TerminologyRelation, project_view_definition,
-    push_down_view_definition, pushable_predicates, referenced_identifiers,
+    push_down_selective_code_predicates, push_down_view_definition, pushable_predicates,
+    referenced_columns_by_table,
 };
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -423,6 +424,14 @@ fn count_node(resolved: &mut usize, max_nodes: usize) -> Option<RestError> {
     (*resolved > max_nodes).then(|| max_nodes_error(*resolved, max_nodes))
 }
 
+/// Dependency origins and resource types already resolved and verified by
+/// [`build_plan_with_progress`] before an outer timeout cancelled the walk (C6).
+#[derive(Debug, Default)]
+pub(crate) struct PartialPlanProgress {
+    pub dependencies: Vec<DependencyOrigin>,
+    pub resource_types: Vec<String>,
+}
+
 /// Phase 1: walks the dependency graph rooted at `subject`, producing a
 /// topologically-ordered [`GraphPlan`] or the aggregated list of every
 /// structural problem found. Runs no SQL and touches the in-memory engine
@@ -439,6 +448,18 @@ pub(crate) async fn build_plan(
     fetcher: &dyn ArtifactFetcher,
     inline: &[Value],
     subject: SubjectNode<'_>,
+) -> Result<GraphPlan, Vec<RestError>> {
+    build_plan_with_progress(fetcher, inline, subject, None).await
+}
+
+/// Same as [`build_plan`], optionally recording each dependency origin and
+/// verified resource type into `progress` as soon as it is resolved so a
+/// timeout caller authorizes and audits only verified dependencies (C6).
+pub(crate) async fn build_plan_with_progress(
+    fetcher: &dyn ArtifactFetcher,
+    inline: &[Value],
+    subject: SubjectNode<'_>,
+    mut progress: Option<&mut PartialPlanProgress>,
 ) -> Result<GraphPlan, Vec<RestError>> {
     let mut errors: Vec<RestError> = Vec::new();
 
@@ -579,6 +600,9 @@ pub(crate) async fn build_plan(
 
         let artifact = match fetch_dependency(fetcher, inline, &dep.url).await {
             Ok((artifact, origin)) => {
+                if let Some(p) = progress.as_deref_mut() {
+                    p.dependencies.push(origin.clone());
+                }
                 dependencies.push(origin);
                 artifact
             }
@@ -590,6 +614,9 @@ pub(crate) async fn build_plan(
                         if let Some(err) = count_node(&mut resolved_nodes, max_nodes) {
                             errors.push(err);
                             return Err(errors);
+                        }
+                        if let Some(p) = progress.as_deref_mut() {
+                            p.resource_types.push(relation.kind.as_str().to_string());
                         }
                         let internal_name = next_internal_name(&mut next_internal_id);
                         finished.insert(dep.url.clone(), internal_name.clone());
@@ -666,6 +693,11 @@ pub(crate) async fn build_plan(
                 if let Some(err) = count_node(&mut resolved_nodes, max_nodes) {
                     errors.push(err);
                     return Err(errors);
+                }
+                if let Some(p) = progress.as_deref_mut()
+                    && let Some(rt) = super::authz::view_resource_type(&artifact)
+                {
+                    p.resource_types.push(rt.to_string());
                 }
                 let internal_name = next_internal_name(&mut next_internal_id);
                 finished.insert(dep.url.clone(), internal_name.clone());
@@ -765,6 +797,38 @@ fn max_nodes_error(count: usize, max_vds: usize) -> RestError {
 /// The final assertion on a finished plan: [`build_plan`] already stops at the
 /// first node past [`SubjectNode::max_nodes`], and this stays so that any plan
 /// is checked however it was built.
+/// Checks `depends_on` count and distinct direct target count against
+/// `max_vds` before `build_plan` starts fetching external dependencies (S7).
+pub(crate) fn check_direct_depends_on_limits(
+    subject_identity: Option<&str>,
+    depends_on: &[DependsOnView],
+    max_vds: usize,
+) -> Result<(), RestError> {
+    let max_depends_on = super::input_limits::max_depends_on(max_vds);
+    if depends_on.len() > max_depends_on {
+        return Err(super::input_limits::depends_on_limit_error(
+            subject_identity.unwrap_or("<subject>"),
+            depends_on.len(),
+            max_depends_on,
+        ));
+    }
+    let mut unique: HashSet<&str> = HashSet::with_capacity(depends_on.len());
+    for dep in depends_on {
+        // Leave self-cycles for `build_plan`'s cycle diagnostic.
+        if subject_identity.is_some_and(|id| id == dep.url) {
+            return Ok(());
+        }
+        unique.insert(dep.url.as_str());
+    }
+    if unique.len() > max_vds {
+        // Report the node the walk would stop at, the first one past the
+        // limit, as `build_plan` does, so the message does not depend on
+        // whether this pre-check or the walk caught the excess (#1804).
+        return Err(max_nodes_error(max_vds.saturating_add(1), max_vds));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_max_nodes(plan: &GraphPlan, max_vds: usize) -> Result<(), RestError> {
     let count = plan.node_count();
     if count > max_vds {
@@ -823,6 +887,55 @@ pub(crate) struct ExecLimits {
     /// each its own bounded statement, so a dependency that takes longer in
     /// total than one statement may is exactly what the job is for (#2577).
     pub bound_materialization: bool,
+    /// Optional shared wall-clock deadline (set by `$sql-run` peek). When
+    /// `Some`, every leaf run, SQL View, terminology insert, label
+    /// materialization, and subject statement receives the remaining `Duration`
+    /// until `deadline` with sub-second precision and no per-operation reset.
+    /// When `None`, non-peek execution keeps per-operation `timeout_secs`.
+    pub deadline: Option<Instant>,
+    /// True when executing as part of a `$sql-run` peek.
+    pub peek: bool,
+    /// Canonical outer ordering wrapper for peek runs without a top-level
+    /// `ORDER BY`.
+    pub peek_order: PeekOrder,
+}
+
+/// Per-leaf slice configuration for [`execute_plan_counting`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LeafSlices<'a> {
+    /// Non-peek execution (and `$sql-export`): every leaf runs unsliced.
+    Unbounded,
+    /// Peek execution: every `PlanNode::Leaf` must have an entry keyed by its
+    /// `internal_name`. A missing entry fails closed with
+    /// [`SqlQueryError::Internal`] rather than running an unsliced full read.
+    Bounded(&'a HashMap<String, ViewSlice>),
+}
+
+impl LeafSlices<'_> {
+    fn slice_for(&self, internal_name: &str) -> Result<Option<ViewSlice>, SqlQueryError> {
+        match self {
+            LeafSlices::Unbounded => Ok(None),
+            LeafSlices::Bounded(map) => {
+                map.get(internal_name).cloned().map(Some).ok_or_else(|| {
+                    SqlQueryError::Internal(format!(
+                        "missing peek slice for leaf dependency '{internal_name}'"
+                    ))
+                })
+            }
+        }
+    }
+}
+
+fn step_budget(limits: &ExecLimits) -> Result<Duration, SqlQueryError> {
+    match limits.deadline {
+        Some(deadline) => deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(SqlQueryError::Timeout {
+                secs: limits.timeout_secs,
+            }),
+        None => Ok(Duration::from_secs(limits.timeout_secs)),
+    }
 }
 
 /// Materializes every node in `plan`, then executes `subject_sql` against
@@ -875,6 +988,7 @@ pub(crate) async fn execute_plan(
         subject_sql,
         subject_bindings,
         limits,
+        LeafSlices::Unbounded,
         &materialized,
     )
     .await
@@ -892,6 +1006,7 @@ pub(crate) async fn execute_plan_counting(
     subject_sql: &str,
     subject_bindings: &[BoundParam],
     limits: ExecLimits,
+    slices: LeafSlices<'_>,
     materialized: &AtomicUsize,
 ) -> Result<(QueryResult, Vec<TableSchema>), SqlQueryError> {
     // A backend that speaks SQL runs the whole query itself, as one statement
@@ -905,6 +1020,7 @@ pub(crate) async fn execute_plan_counting(
             subject_sql,
             subject_bindings,
             limits,
+            slices,
         )
         .await;
     }
@@ -914,13 +1030,6 @@ pub(crate) async fn execute_plan_counting(
     let labels_by_target = labels_by_target(plan);
     let mut leaf_schemas: Vec<TableSchema> = Vec::new();
     let referenced = referenced_columns(plan, subject_sql);
-    // One budget for every statement of the query, the materialization of
-    // each dependency included; a runner that executes views as backend
-    // statements runs them under it too (#2577).
-    let budget = Duration::from_secs(limits.timeout_secs);
-    let leaf_runner: Arc<dyn SofRunner> = runner
-        .with_statement_timeout(budget)
-        .unwrap_or_else(|| Arc::clone(runner));
     // A filter of the subject's SQL can be pushed into a dependency only when
     // the subject is the sole reader of it (#2574): an interior SQL View
     // reads its dependencies in full.
@@ -935,6 +1044,25 @@ pub(crate) async fn execute_plan_counting(
                 internal_name,
                 view,
             } => {
+                let leaf_slice = slices.slice_for(internal_name)?;
+                let budget = step_budget(&limits)?;
+                // An export job (`bound_materialization == false` and no shared
+                // deadline) reads each dependency whole without a deadline: on
+                // MongoDB and S3 a runner budget bounds the read of a
+                // dependency as a whole (`maxTimeMS`, the in-process run
+                // deadline), which would cut a large export short.
+                let leaf_runner: Arc<dyn SofRunner> =
+                    if limits.bound_materialization || limits.deadline.is_some() {
+                        runner
+                            .with_statement_timeout(budget)
+                            .unwrap_or_else(|| Arc::clone(runner))
+                    } else {
+                        Arc::clone(runner)
+                    };
+                let leaf_filters = ViewFilters {
+                    slice: leaf_slice,
+                    ..filters.clone()
+                };
                 // An invalid `ansi/type` tag is a client error: name the view
                 // and column instead of silently dropping the tag. Checked on
                 // the view as declared, so a column the SQL never reads is
@@ -945,16 +1073,21 @@ pub(crate) async fn execute_plan_counting(
                         artifact_display_name(view, internal_name)
                     ))
                 })?;
-                // #2574: read only the columns some SQL in the plan can name.
+                // #2574: read only the columns some SQL in the plan can name
+                // on this dependency.
                 let projected = referenced
                     .as_ref()
-                    .and_then(|referenced| project_view_definition(view, referenced));
-                let (view, schema) = match &projected {
+                    .and_then(|by_node| by_node.get(internal_name))
+                    .and_then(|cols| project_view_definition(view, cols));
+                let (view, exec_schema, reported_schema) = match &projected {
                     Some(projected) => match TableSchema::try_from_view_definition(projected) {
-                        Ok(schema) => (projected, schema),
-                        Err(_) => (view, declared),
+                        Ok(schema) => {
+                            let reported = reported_leaf_schema(declared, &schema);
+                            (projected, schema, reported)
+                        }
+                        Err(_) => (view, declared.clone(), declared),
                     },
-                    None => (view, declared),
+                    None => (view, declared.clone(), declared),
                 };
                 // #2574: yield only the rows the subject's WHERE can keep, when
                 // the subject is one plain SELECT over this one dependency and
@@ -968,7 +1101,7 @@ pub(crate) async fn execute_plan_counting(
                     })
                     .and_then(|predicates| push_down_view_definition(view, &predicates));
                 let view = pushed.as_ref().unwrap_or(view);
-                engine.create_table(internal_name, &schema)?;
+                engine.create_table(internal_name, &exec_schema)?;
                 let view_label = artifact_display_name(view, internal_name);
                 let start = std::time::Instant::now();
                 // The engine sees row errors as bare strings; this keeps the
@@ -977,12 +1110,20 @@ pub(crate) async fn execute_plan_counting(
                 // into a 503 (#2048) or a 504 (#2577) below.
                 let failure: Arc<OnceLock<SourceFailure>> = Arc::new(OnceLock::new());
                 // The engine reads the rows on a blocking thread; dropping
-                // `stop_tx` ends the stream there, so giving up on the
-                // dependency below also releases that thread.
+                // `stop_tx` ends the stream there and setting the persistent
+                // cancel flag + interrupt ensures a queued or idle worker
+                // aborts as soon as it wakes up (R6).
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+                let cancel_flag = engine.cancel_flag();
+                let interrupt = engine.interrupt_handle();
+                let mut cancel_guard = EngineCancelGuard::new(move || {
+                    drop(stop_tx);
+                    cancel_flag.store(true, Ordering::Relaxed);
+                    interrupt.interrupt();
+                });
                 let materialize = async {
                     let row_stream = leaf_runner
-                        .run_view(tenant, view.clone(), filters.clone())
+                        .run_view(tenant, view.clone(), leaf_filters)
                         .await
                         .map_err(MaterializeFailure::Start)?;
                     let row_stream =
@@ -990,7 +1131,7 @@ pub(crate) async fn execute_plan_counting(
                     engine
                         .insert_rows(
                             internal_name,
-                            &schema,
+                            &exec_schema,
                             Box::pin(row_stream),
                             limits.max_source_rows_per_vd,
                         )
@@ -1004,13 +1145,16 @@ pub(crate) async fn execute_plan_counting(
                 // statement ends on the server too, not only here (#2577). An
                 // export job leaves the whole unbounded and relies on the
                 // runner's per-statement budget (`bound_materialization`).
-                let outcome = if limits.bound_materialization {
+                let outcome = if limits.bound_materialization || limits.deadline.is_some() {
                     tokio::time::timeout(budget, materialize).await
                 } else {
                     Ok(materialize.await)
                 };
                 let (returned_engine, inserted) = match outcome {
-                    Ok(Ok(v)) => v,
+                    Ok(Ok(v)) => {
+                        cancel_guard.disarm();
+                        v
+                    }
                     Ok(Err(MaterializeFailure::Start(SofError::Unavailable(message)))) => {
                         warn!(
                             table = %internal_name,
@@ -1100,7 +1244,7 @@ pub(crate) async fn execute_plan_counting(
                         return Err(e);
                     }
                     Err(_elapsed) => {
-                        drop(stop_tx);
+                        drop(cancel_guard);
                         warn!(
                             table = %internal_name,
                             view = %view_label,
@@ -1120,14 +1264,15 @@ pub(crate) async fn execute_plan_counting(
                     table = %internal_name,
                     view = %view_label,
                     rows = inserted,
-                    columns = schema.columns.len(),
+                    columns = exec_schema.columns.len(),
                     projected = projected.is_some(),
                     pushed = pushed.is_some(),
                     elapsed_ms,
                     "materialized SQL query dependency"
                 );
-                leaf_schemas.push(schema);
-                engine = materialize_labels(engine, internal_name, &labels_by_target).await?;
+                leaf_schemas.push(reported_schema);
+                engine =
+                    materialize_labels(engine, internal_name, &labels_by_target, &limits).await?;
             }
             PlanNode::SqlView {
                 internal_name,
@@ -1136,11 +1281,13 @@ pub(crate) async fn execute_plan_counting(
                 ..
             } => {
                 let start = std::time::Instant::now();
+                let budget = step_budget(&limits)?;
                 let (returned_engine, result) = run_select_with_timeout(
                     engine,
                     sql.clone(),
                     Vec::new(),
                     limits.max_source_rows_per_vd.saturating_add(1),
+                    budget,
                     limits.timeout_secs,
                 )
                 .await?;
@@ -1156,7 +1303,7 @@ pub(crate) async fn execute_plan_counting(
                 }
                 let rows = result.rows.len();
                 materialized.fetch_add(rows, Ordering::Relaxed);
-                engine = materialize_query_result(engine, internal_name, result).await?;
+                engine = materialize_query_result(engine, internal_name, result, &limits).await?;
                 let elapsed_ms = start.elapsed().as_millis();
                 debug!(
                     table = %internal_name,
@@ -1164,7 +1311,8 @@ pub(crate) async fn execute_plan_counting(
                     elapsed_ms,
                     "materialized SQL view node"
                 );
-                engine = materialize_labels(engine, internal_name, &labels_by_target).await?;
+                engine =
+                    materialize_labels(engine, internal_name, &labels_by_target, &limits).await?;
             }
             PlanNode::Terminology {
                 internal_name,
@@ -1175,30 +1323,51 @@ pub(crate) async fn execute_plan_counting(
                 engine.create_table(internal_name, &schema)?;
                 let rows: Vec<Result<Value, String>> =
                     relation.rows.iter().cloned().map(Ok).collect();
-                let (returned_engine, inserted) = engine
-                    .insert_rows(
-                        internal_name,
-                        &schema,
-                        Box::pin(futures::stream::iter(rows)),
-                        limits.max_source_rows_per_vd,
-                    )
-                    .await
-                    .map_err(|e| match e {
-                        SqlQueryError::RowCapExceeded { max } => {
-                            materialized.fetch_add(max, Ordering::Relaxed);
-                            SqlQueryError::DependencyRowCapExceeded {
-                                label: dependency_label(&labels_by_target, internal_name, name)
-                                    .to_string(),
-                                kind: match relation.kind {
-                                    TerminologyKind::ValueSet => DependencyKind::ValueSet,
-                                    TerminologyKind::ConceptMap => DependencyKind::ConceptMap,
-                                },
-                                view: name.clone(),
-                                max,
-                            }
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+                let cancel_flag = engine.cancel_flag();
+                let interrupt = engine.interrupt_handle();
+                let mut cancel_guard = EngineCancelGuard::new(move || {
+                    drop(stop_tx);
+                    cancel_flag.store(true, Ordering::Relaxed);
+                    interrupt.interrupt();
+                });
+                let insert_fut = engine.insert_rows(
+                    internal_name,
+                    &schema,
+                    Box::pin(futures::stream::iter(rows).take_until(stop_rx)),
+                    limits.max_source_rows_per_vd,
+                );
+                let inserted_outcome = if limits.deadline.is_some() {
+                    let budget = step_budget(&limits)?;
+                    match tokio::time::timeout(budget, insert_fut).await {
+                        Ok(res) => res,
+                        Err(_elapsed) => {
+                            drop(cancel_guard);
+                            return Err(SqlQueryError::Timeout {
+                                secs: limits.timeout_secs,
+                            });
                         }
-                        other => other,
-                    })?;
+                    }
+                } else {
+                    insert_fut.await
+                };
+                let (returned_engine, inserted) = inserted_outcome.map_err(|e| match e {
+                    SqlQueryError::RowCapExceeded { max } => {
+                        materialized.fetch_add(max, Ordering::Relaxed);
+                        SqlQueryError::DependencyRowCapExceeded {
+                            label: dependency_label(&labels_by_target, internal_name, name)
+                                .to_string(),
+                            kind: match relation.kind {
+                                TerminologyKind::ValueSet => DependencyKind::ValueSet,
+                                TerminologyKind::ConceptMap => DependencyKind::ConceptMap,
+                            },
+                            view: name.clone(),
+                            max,
+                        }
+                    }
+                    other => other,
+                })?;
+                cancel_guard.disarm();
                 engine = returned_engine;
                 materialized.fetch_add(inserted, Ordering::Relaxed);
                 debug!(
@@ -1208,16 +1377,20 @@ pub(crate) async fn execute_plan_counting(
                     "materialized SQL query terminology dependency"
                 );
                 leaf_schemas.push(schema);
-                engine = materialize_labels(engine, internal_name, &labels_by_target).await?;
+                engine =
+                    materialize_labels(engine, internal_name, &labels_by_target, &limits).await?;
             }
         }
     }
 
+    let budget = step_budget(&limits)?;
+    let final_sql = wrap_embedded_peek_order(subject_sql, limits.peek_order, limits.max_rows)?;
     let (_, result) = run_select_with_timeout(
         engine,
-        subject_sql.to_string(),
+        final_sql,
         subject_bindings.to_vec(),
         limits.max_rows,
+        budget,
         limits.timeout_secs,
     )
     .await?;
@@ -1231,7 +1404,9 @@ pub(crate) async fn execute_plan_counting(
 ///
 /// No dependency is materialized, so `max_source_rows_per_vd` does not apply:
 /// the database applies the query's filters and joins while it reads the
-/// views. `max_rows` still caps the result and `timeout_secs` the statement.
+/// views. `max_rows` still caps the result and `timeout_secs` (or `deadline`)
+/// the statement.
+#[allow(clippy::too_many_arguments)]
 async fn execute_plan_native(
     runner: &Arc<dyn SofRunner>,
     tenant: &TenantContext,
@@ -1240,9 +1415,14 @@ async fn execute_plan_native(
     subject_sql: &str,
     subject_bindings: &[BoundParam],
     limits: ExecLimits,
+    slices: LeafSlices<'_>,
 ) -> Result<(QueryResult, Vec<TableSchema>), SqlQueryError> {
     let labels_by_target = labels_by_target(plan);
     let referenced = referenced_columns(plan, subject_sql);
+    let subject_only = !plan
+        .nodes
+        .iter()
+        .any(|node| matches!(node, PlanNode::SqlView { .. }));
     let labels_of = |internal_name: &str| -> Vec<String> {
         let mut labels = labels_by_target
             .get(internal_name)
@@ -1259,6 +1439,7 @@ async fn execute_plan_native(
                 internal_name,
                 view,
             } => {
+                let leaf_slice = slices.slice_for(internal_name)?;
                 let display = artifact_display_name(view, internal_name).to_string();
                 // An invalid `ansi/type` tag is a client error, checked on the
                 // view as declared, so a column the SQL never reads is still
@@ -1266,28 +1447,47 @@ async fn execute_plan_native(
                 let declared = TableSchema::try_from_view_definition(view).map_err(|e| {
                     SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {e}"))
                 })?;
-                // Of the view as declared: a stored copy holds every column.
-                let definition_key = Some(
-                    helios_persistence::core::sof_runner::view_definition_key(view),
-                );
-                // Compile only the columns some SQL in the plan can name.
+                // Compile only the columns some SQL in the plan can name on
+                // this dependency.
                 let projected = referenced
                     .as_ref()
-                    .and_then(|referenced| project_view_definition(view, referenced));
-                let (view, schema) = match projected {
+                    .and_then(|by_node| by_node.get(internal_name))
+                    .and_then(|cols| project_view_definition(view, cols));
+                let (view, reported_schema) = match projected {
                     Some(projected) => match TableSchema::try_from_view_definition(&projected) {
-                        Ok(schema) => (projected, schema),
+                        Ok(schema) => {
+                            let reported = reported_leaf_schema(declared, &schema);
+                            (projected, reported)
+                        }
                         Err(_) => (view.clone(), declared),
                     },
                     None => (view.clone(), declared),
                 };
-                leaf_schemas.push(schema);
+                // In non-peek, bounded-materialization full mode (skipping
+                // `$sql-export` jobs where `bound_materialization` is false),
+                // push selective clinical code equalities (`code` /
+                // `vaccineCode`) from a single-table SQL WHERE into the leaf
+                // ViewDefinition so the native runner can apply its
+                // `search_index` prefilter while keeping the full SQL WHERE.
+                let pushed = (!limits.peek
+                    && limits.bound_materialization
+                    && leaf_slice.is_none()
+                    && subject_only)
+                    .then(|| labels_by_target.get(internal_name))
+                    .flatten()
+                    .and_then(|labels| match labels.as_slice() {
+                        [label] => pushable_predicates(subject_sql, label),
+                        _ => None,
+                    })
+                    .and_then(|predicates| push_down_selective_code_predicates(&view, &predicates));
+                let view = pushed.unwrap_or(view);
+                leaf_schemas.push(reported_schema);
                 relations.push(NativeRelation {
                     name: internal_name.clone(),
                     display,
                     labels: labels_of(internal_name),
                     source: NativeRelationSource::View(view),
-                    definition_key,
+                    slice: leaf_slice,
                 });
             }
             PlanNode::SqlView {
@@ -1300,7 +1500,7 @@ async fn execute_plan_native(
                 display: name.clone(),
                 labels: labels_of(internal_name),
                 source: NativeRelationSource::Sql(sql.clone()),
-                definition_key: None,
+                slice: None,
             }),
             PlanNode::Terminology {
                 internal_name,
@@ -1323,11 +1523,12 @@ async fn execute_plan_native(
                             .collect(),
                         rows: relation.rows.clone(),
                     },
-                    definition_key: None,
+                    slice: None,
                 });
             }
         }
     }
+    let timeout = step_budget(&limits)?;
     let start = std::time::Instant::now();
     let result = runner
         .run_sql_query(
@@ -1338,7 +1539,10 @@ async fn execute_plan_native(
                 bindings: subject_bindings.to_vec(),
                 filters: filters.clone(),
                 max_rows: limits.max_rows,
-                timeout: Duration::from_secs(limits.timeout_secs),
+                timeout,
+                peek: limits.peek,
+                peek_order: limits.peek_order,
+                export: !limits.bound_materialization,
             },
         )
         .await
@@ -1360,22 +1564,79 @@ async fn execute_plan_native(
     Ok((result, leaf_schemas))
 }
 
-/// Every identifier the plan's SQL — the subject's and each interior SQLView
-/// node's — can resolve to a column, lower-cased; `None` when any of them may
-/// read columns it does not name (see
-/// [`helios_sof::sqlquery::referenced_identifiers`]).
+/// Builds the response-metadata schema for a projected leaf ViewDefinition:
+/// keeps only the column names materialized in `projected`, while preserving
+/// each column's original declared FHIR type and `ansi/type` tag from
+/// `declared`. This ensures a zero-column constant `'1'` fallback (which
+/// rewrites its execution path to a string literal) never mutates the public
+/// `$sql-run` / Parquet output type of a same-named result column.
+fn reported_leaf_schema(declared: TableSchema, projected: &TableSchema) -> TableSchema {
+    let kept: HashSet<&str> = projected.columns.iter().map(|c| c.name.as_str()).collect();
+    TableSchema {
+        columns: declared
+            .columns
+            .into_iter()
+            .filter(|c| kept.contains(c.name.as_str()))
+            .collect(),
+    }
+}
+
+/// For each leaf dependency node (keyed by `internal_name`), the set of
+/// lower-cased column names any consumer SQL in the plan can resolve on it;
+/// `None` when any SQL in the plan may read columns it does not name (see
+/// [`helios_sof::sqlquery::referenced_columns_by_table`]).
 ///
-/// One set for the whole plan: a dependency is read under labels by several
-/// consumers, and a name any of them spells is kept in every view. Coarser
-/// than a per-table analysis, and never wrong.
-fn referenced_columns(plan: &GraphPlan, subject_sql: &str) -> Option<HashSet<String>> {
-    let mut referenced = referenced_identifiers(subject_sql)?;
+/// Qualified references (`o.category_code`) stay scoped to the dependency
+/// bound to `o`, while unqualified references and `USING` columns are
+/// attributed to every in-scope dependency of that statement. Both the
+/// embedded SQLite engine and the native composer expose all plan labels in a
+/// flat namespace, so every SQL statement's references are credited against
+/// all leaf edges in the plan (not only that node's direct `edges`).
+fn referenced_columns(
+    plan: &GraphPlan,
+    subject_sql: &str,
+) -> Option<HashMap<String, HashSet<String>>> {
+    let mut by_node: HashMap<String, HashSet<String>> = HashMap::new();
     for node in &plan.nodes {
-        if let PlanNode::SqlView { sql, .. } = node {
-            referenced.extend(referenced_identifiers(sql)?);
+        if let PlanNode::Leaf { internal_name, .. } = node {
+            by_node.entry(internal_name.clone()).or_default();
         }
     }
-    Some(referenced)
+
+    let mut leaf_edges: Vec<(&str, &str)> = Vec::new();
+    for edge in &plan.subject_edges {
+        if by_node.contains_key(&edge.target_internal_name) {
+            leaf_edges.push((&edge.label, &edge.target_internal_name));
+        }
+    }
+    for node in &plan.nodes {
+        if let PlanNode::SqlView { edges, .. } = node {
+            for edge in edges {
+                if by_node.contains_key(&edge.target_internal_name) {
+                    leaf_edges.push((&edge.label, &edge.target_internal_name));
+                }
+            }
+        }
+    }
+
+    let mut absorb = |sql: &str| -> Option<()> {
+        let refs = referenced_columns_by_table(sql)?;
+        for &(label, target) in &leaf_edges {
+            by_node
+                .entry(target.to_string())
+                .or_default()
+                .extend(refs.columns_for(label));
+        }
+        Some(())
+    };
+
+    absorb(subject_sql)?;
+    for node in &plan.nodes {
+        if let PlanNode::SqlView { sql, .. } = node {
+            absorb(sql)?;
+        }
+    }
+    Some(by_node)
 }
 
 /// Picks a human-readable name for a dependency artifact (a ViewDefinition
@@ -1450,20 +1711,45 @@ async fn materialize_labels(
     engine: InMemorySqlEngine,
     internal_name: &str,
     labels_by_target: &HashMap<String, Vec<String>>,
+    limits: &ExecLimits,
 ) -> Result<InMemorySqlEngine, SqlQueryError> {
     let Some(labels) = labels_by_target.get(internal_name) else {
         return Ok(engine);
     };
     let internal_name = internal_name.to_string();
     let labels = labels.clone();
-    tokio::task::spawn_blocking(move || {
+    let cancel_flag = engine.cancel_flag();
+    let interrupt = engine.interrupt_handle();
+    let mut cancel_guard = EngineCancelGuard::new(move || {
+        cancel_flag.store(true, Ordering::Relaxed);
+        interrupt.interrupt();
+    });
+    let fut = tokio::task::spawn_blocking(move || {
         for label in &labels {
             engine.create_view(label, &internal_name)?;
         }
         Ok(engine)
-    })
-    .await
-    .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?
+    });
+    let result = if limits.deadline.is_some() {
+        let budget = step_budget(limits)?;
+        match tokio::time::timeout(budget, fut).await {
+            Ok(joined) => joined
+                .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?,
+            Err(_elapsed) => {
+                drop(cancel_guard);
+                return Err(SqlQueryError::Timeout {
+                    secs: limits.timeout_secs,
+                });
+            }
+        }
+    } else {
+        fut.await
+            .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?
+    };
+    if result.is_ok() {
+        cancel_guard.disarm();
+    }
+    result
 }
 
 /// Builds a [`TableSchema`] from a [`QueryResult`]'s columns and inferred
@@ -1496,6 +1782,7 @@ async fn materialize_query_result(
     engine: InMemorySqlEngine,
     table_name: &str,
     result: QueryResult,
+    limits: &ExecLimits,
 ) -> Result<InMemorySqlEngine, SqlQueryError> {
     let schema = schema_from_query_result(&result);
     engine.create_table(table_name, &schema)?;
@@ -1509,33 +1796,254 @@ async fn materialize_query_result(
         }
         Ok(Value::Object(obj))
     });
-    let (returned_engine, _inserted) = engine
-        .insert_rows(
-            table_name,
-            &schema,
-            Box::pin(futures::stream::iter(rows)),
-            cap,
-        )
-        .await?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancel_flag = engine.cancel_flag();
+    let interrupt = engine.interrupt_handle();
+    let mut cancel_guard = EngineCancelGuard::new(move || {
+        drop(stop_tx);
+        cancel_flag.store(true, Ordering::Relaxed);
+        interrupt.interrupt();
+    });
+    let insert_fut = engine.insert_rows(
+        table_name,
+        &schema,
+        Box::pin(futures::stream::iter(rows).take_until(stop_rx)),
+        cap,
+    );
+    let (returned_engine, _inserted) = if limits.deadline.is_some() {
+        let budget = step_budget(limits)?;
+        match tokio::time::timeout(budget, insert_fut).await {
+            Ok(res) => res?,
+            Err(_elapsed) => {
+                drop(cancel_guard);
+                return Err(SqlQueryError::Timeout {
+                    secs: limits.timeout_secs,
+                });
+            }
+        }
+    } else {
+        insert_fut.await?
+    };
+    cancel_guard.disarm();
     Ok(returned_engine)
+}
+
+/// Cancels the embedded SQLite engine (both its persistent cancel flag and its
+/// `sqlite3_interrupt` handle) if the owning future is dropped or times out
+/// before completion. Disarmed on normal completion via [`Self::disarm`].
+struct EngineCancelGuard<F: FnOnce()> {
+    cancel: Option<F>,
+}
+
+impl<F: FnOnce()> EngineCancelGuard<F> {
+    fn new(cancel: F) -> Self {
+        Self {
+            cancel: Some(cancel),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.cancel = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for EngineCancelGuard<F> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
+/// Converts a 1-based `(line, column)` `sqlparser` [`Location`] (counting
+/// Unicode characters, `\n` starting a new line) into a UTF-8 byte offset in
+/// `sql`.
+fn location_to_byte_offset(sql: &str, loc: sqlparser::tokenizer::Location) -> Option<usize> {
+    let mut cur_line = 1u64;
+    let mut cur_col = 1u64;
+    for (byte_idx, ch) in sql.char_indices() {
+        if cur_line == loc.line && cur_col == loc.column {
+            return Some(byte_idx);
+        }
+        if ch == '\n' {
+            cur_line += 1;
+            cur_col = 1;
+        } else {
+            cur_col += 1;
+        }
+    }
+    if cur_line == loc.line && cur_col == loc.column {
+        Some(sql.len())
+    } else {
+        None
+    }
+}
+
+/// Wraps a validated embedded-SQLite subject query with the canonical peek row
+/// order and row limit without re-serializing its AST (S5).
+///
+/// Tokenizes the validated SQL with `SQLiteDialect`, drops trailing
+/// whitespace, comment, and semicolon tokens, and slices the original string
+/// up to the end of the last kept token so SQLite-specific syntax (`0x1F`,
+/// `NOTNULL`, quoted column names like `s."1+2"`) is preserved verbatim.
+fn wrap_embedded_peek_order(
+    subject_sql: &str,
+    peek_order: PeekOrder,
+    max_rows: usize,
+) -> Result<String, SqlQueryError> {
+    match peek_order {
+        PeekOrder::Canonical { columns } if columns > 0 => {
+            use sqlparser::dialect::SQLiteDialect;
+            use sqlparser::tokenizer::{Token, Tokenizer};
+
+            let tokens = Tokenizer::new(&SQLiteDialect {}, subject_sql)
+                .tokenize_with_location()
+                .map_err(|e| {
+                    SqlQueryError::Internal(format!(
+                        "failed to tokenize validated SQL for canonical peek wrapper: {e}"
+                    ))
+                })?;
+            let last_kept = tokens.iter().rev().find(|t| {
+                !matches!(
+                    t.token,
+                    Token::Whitespace(_) | Token::SemiColon | Token::EOF
+                )
+            });
+            let Some(last) = last_kept else {
+                return Err(SqlQueryError::Internal(
+                    "expected a non-empty SELECT query for canonical peek wrapper".to_string(),
+                ));
+            };
+            let end_byte =
+                location_to_byte_offset(subject_sql, last.span.end).ok_or_else(|| {
+                    SqlQueryError::Internal(
+                        "failed to map token end location for canonical peek wrapper".to_string(),
+                    )
+                })?;
+            let inner = &subject_sql[..end_byte];
+            let ordinals = (1..=columns)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
+            Ok(format!(
+                "SELECT * FROM (\n{inner}\n) AS __hfs_peek_q ORDER BY {ordinals} LIMIT {limit}"
+            ))
+        }
+        _ => Ok(subject_sql.to_string()),
+    }
+}
+
+/// Aborts the timeout watchdog and interrupts the SQLite engine if the future
+/// owning `run_select_with_timeout` is dropped before completion.
+struct SelectWatchdogGuard<F: FnOnce()> {
+    watchdog: Option<tokio::task::JoinHandle<()>>,
+    on_abort: Option<F>,
+}
+
+impl<F: FnOnce()> Drop for SelectWatchdogGuard<F> {
+    fn drop(&mut self) {
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.abort();
+        }
+        if let Some(cancel) = self.on_abort.take() {
+            cancel();
+        }
+    }
 }
 
 /// Runs one SELECT statement on a blocking thread under a watchdog timeout
 /// (mirrors the exact mechanism `$sql-run` has always used for the
 /// subject's own query), returning ownership of `engine` alongside the
 /// result so the caller can keep using it for the next node.
+///
+/// S2: On success, sets the per-call `done` flag, aborts and awaits the
+/// watchdog task, and clears the engine cancel flag so a timeout firing right
+/// at the completion boundary can never poison subsequent SqlView
+/// materialization on the same engine.
+/// Test-only synchronization hook for `run_select_with_timeout_with_hook` (C9):
+/// forces the watchdog to fire *after* `execute_select` returned `Ok` and
+/// *before* `done` is stored, deterministically exercising the boundary path
+/// where `engine.clear_cancelled()` must un-poison the engine.
+#[cfg(test)]
+struct WatchdogBoundarySync {
+    select_done_tx: tokio::sync::oneshot::Sender<()>,
+    select_done_rx: tokio::sync::oneshot::Receiver<()>,
+    watchdog_fired_tx: tokio::sync::oneshot::Sender<()>,
+    watchdog_fired_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
 async fn run_select_with_timeout(
     engine: InMemorySqlEngine,
     sql: String,
     bindings: Vec<BoundParam>,
     max_rows: usize,
+    budget: Duration,
     timeout_secs: u64,
 ) -> Result<(InMemorySqlEngine, QueryResult), SqlQueryError> {
-    let interrupt = engine.interrupt_handle();
+    run_select_with_timeout_inner(
+        engine,
+        sql,
+        bindings,
+        max_rows,
+        budget,
+        timeout_secs,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn run_select_with_timeout_inner(
+    engine: InMemorySqlEngine,
+    sql: String,
+    bindings: Vec<BoundParam>,
+    max_rows: usize,
+    budget: Duration,
+    timeout_secs: u64,
+    #[cfg(test)] sync: Option<WatchdogBoundarySync>,
+) -> Result<(InMemorySqlEngine, QueryResult), SqlQueryError> {
+    #[cfg(test)]
+    let (select_done_tx, select_done_rx, watchdog_fired_tx, watchdog_fired_rx) = match sync {
+        Some(s) => (
+            Some(s.select_done_tx),
+            Some(s.select_done_rx),
+            Some(s.watchdog_fired_tx),
+            Some(s.watchdog_fired_rx),
+        ),
+        None => (None, None, None, None),
+    };
+    let done = Arc::new(AtomicBool::new(false));
+    let watchdog_done = Arc::clone(&done);
+    let watchdog_flag = engine.cancel_flag();
+    let watchdog_interrupt = engine.interrupt_handle();
+    let drop_flag = engine.cancel_flag();
+    let drop_interrupt = engine.interrupt_handle();
     let watchdog = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
-        interrupt.interrupt();
+        #[cfg(test)]
+        if let Some(rx) = select_done_rx {
+            let _ = rx.await;
+        } else {
+            tokio::time::sleep(budget).await;
+        }
+        #[cfg(not(test))]
+        tokio::time::sleep(budget).await;
+        if !watchdog_done.load(Ordering::Acquire) {
+            watchdog_flag.store(true, Ordering::Release);
+            watchdog_interrupt.interrupt();
+        }
+        #[cfg(test)]
+        if let Some(tx) = watchdog_fired_tx {
+            let _ = tx.send(());
+        }
     });
+    let mut guard = SelectWatchdogGuard {
+        watchdog: Some(watchdog),
+        on_abort: Some(move || {
+            drop_flag.store(true, Ordering::Release);
+            drop_interrupt.interrupt();
+        }),
+    };
     let (engine, exec_result) = tokio::task::spawn_blocking(move || {
         let mut engine = engine;
         let r = engine.execute_select(&sql, &bindings, max_rows);
@@ -1543,9 +2051,23 @@ async fn run_select_with_timeout(
     })
     .await
     .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?;
-    watchdog.abort();
+    #[cfg(test)]
+    if let (Some(tx), Some(rx)) = (select_done_tx, watchdog_fired_rx) {
+        let _ = tx.send(());
+        let _ = rx.await;
+    }
+    done.store(true, Ordering::Release);
+    guard.on_abort = None;
+    if let Some(handle) = guard.watchdog.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
+    drop(guard);
     match exec_result {
-        Ok(r) => Ok((engine, r)),
+        Ok(r) => {
+            engine.clear_cancelled();
+            Ok((engine, r))
+        }
         Err(e) if e.to_string().contains("interrupted") => {
             Err(SqlQueryError::Timeout { secs: timeout_secs })
         }
@@ -2413,6 +2935,9 @@ mod tests {
             max_rows,
             timeout_secs: 5,
             bound_materialization: true,
+            deadline: None,
+            peek: false,
+            peek_order: PeekOrder::Preserve,
         }
     }
 
@@ -2444,6 +2969,7 @@ mod tests {
             subject_sql,
             &[],
             limits,
+            LeafSlices::Unbounded,
             materialized,
         )
         .await
@@ -2872,6 +3398,9 @@ mod tests {
                 max_rows: 1000,
                 timeout_secs: 7,
                 bound_materialization: true,
+                deadline: None,
+                peek: false,
+                peek_order: PeekOrder::Preserve,
             },
         )
         .await
@@ -3019,6 +3548,9 @@ mod tests {
                 max_rows: 1000,
                 timeout_secs: 1,
                 bound_materialization: true,
+                deadline: None,
+                peek: false,
+                peek_order: PeekOrder::Preserve,
             },
         )
         .await
@@ -3083,6 +3615,9 @@ mod tests {
                     max_rows: 1000,
                     timeout_secs: 1,
                     bound_materialization,
+                    deadline: None,
+                    peek: false,
+                    peek_order: PeekOrder::Preserve,
                 },
             )
             .await;
@@ -3444,6 +3979,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn joined_dependencies_keep_only_their_own_qualified_columns() {
+        let plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: wide_view("obs", &["id", "subject_id", "category_code", "status"]),
+                },
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_1".to_string(),
+                    view: wide_view("proc", &["id", "subject_id", "category_code", "status"]),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("obs", "__sof_node_0"), edge("proc", "__sof_node_1")],
+        };
+        let (result, _, seen) = run_recorded(
+            &plan,
+            "SELECT o.category_code, COUNT(*) AS n \
+             FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
+             GROUP BY o.category_code ORDER BY o.category_code",
+        )
+        .await;
+        assert_eq!(
+            seen,
+            vec![vec!["subject_id", "category_code"], vec!["subject_id"]]
+        );
+        assert_eq!(result.rows.len(), 2);
+    }
+
+    #[tokio::test]
     async fn a_wildcard_keeps_every_column() {
         let (result, _, seen) = run_recorded(&wide_leaf_plan(), "SELECT * FROM p").await;
         assert_eq!(seen, [["id", "gender", "birth", "city"]]);
@@ -3482,6 +4047,63 @@ mod tests {
         assert_eq!(seen, [["id", "gender", "birth", "city"]]);
     }
 
+    /// An interior SQL View can read a sibling leaf label visible in the flat
+    /// plan namespace even without a direct edge; projection must still keep
+    /// the columns that SQL View names on that leaf.
+    #[tokio::test]
+    async fn sibling_label_read_by_interior_sql_view_keeps_columns() {
+        let plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: wide_view("wide", &["id", "gender", "birth", "city"]),
+                },
+                PlanNode::SqlView {
+                    internal_name: "__sof_node_1".to_string(),
+                    sql: "SELECT p.gender FROM p".to_string(),
+                    edges: Vec::new(),
+                    name: "mid".to_string(),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("p", "__sof_node_0"), edge("mid", "__sof_node_1")],
+        };
+        let (result, _, seen) = run_recorded(&plan, "SELECT gender FROM mid ORDER BY gender").await;
+        assert_eq!(seen, [["gender"]]);
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[0][0], Some(json!("gender0")));
+    }
+
+    /// Zero-column constant `'1'` fallback must not overwrite the declared
+    /// FHIR type of a leaf column in the reported `TableSchema` metadata.
+    #[tokio::test]
+    async fn zero_column_fallback_preserves_declared_type_in_reported_schema() {
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "name": "counts",
+            "resource": "Observation",
+            "select": [{"column": [
+                {"name": "n", "path": "valueInteger", "type": "integer64"}
+            ]}]
+        });
+        let plan = GraphPlan {
+            nodes: vec![PlanNode::Leaf {
+                internal_name: "__sof_node_0".to_string(),
+                view,
+            }],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("v", "__sof_node_0")],
+        };
+        let (result, schemas, seen) = run_recorded(&plan, "SELECT COUNT(*) AS n FROM v").await;
+        assert_eq!(seen, [["n"]]);
+        assert_eq!(result.rows[0][0], Some(json!(2)));
+        assert_eq!(
+            schemas[0].columns[0].fhir_type,
+            helios_sof::sqlquery::ColumnFhirType::Integer64,
+            "fallback rewrite to `'1'` must not mutate reported leaf schema type to string"
+        );
+    }
+
     /// A dropped column is still validated: an invalid `ansi/type` tag on a
     /// column the SQL never reads is the same client error as before.
     #[tokio::test]
@@ -3511,5 +4133,424 @@ mod tests {
         .err()
         .expect("invalid tag is rejected");
         assert!(matches!(err, SqlQueryError::MalformedLibrary(_)), "{err:?}");
+    }
+
+    struct SlowLeafRunner {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl SofRunner for SlowLeafRunner {
+        async fn run_view(
+            &self,
+            _tenant: &TenantContext,
+            _view_definition: Value,
+            _filters: ViewFilters,
+        ) -> Result<RowStream, SofError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                json!({"id": "p1"}),
+            )])))
+        }
+
+        fn runner_name(&self) -> &'static str {
+            "slow-leaf-test-runner"
+        }
+    }
+
+    struct NativeMockRunner {
+        called: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SofRunner for NativeMockRunner {
+        async fn run_view(
+            &self,
+            _tenant: &TenantContext,
+            _view_definition: Value,
+            _filters: ViewFilters,
+        ) -> Result<RowStream, SofError> {
+            unreachable!("native runner executes via run_sql_query")
+        }
+
+        fn runner_name(&self) -> &'static str {
+            "native-mock-test-runner"
+        }
+
+        fn native_sql_dialect(&self) -> Option<NativeDialect> {
+            Some(NativeDialect::Sqlite)
+        }
+
+        async fn run_sql_query(
+            &self,
+            _tenant: &TenantContext,
+            _query: NativeSqlQuery,
+        ) -> Result<QueryResult, SqlQueryError> {
+            self.called.fetch_add(1, Ordering::Relaxed);
+            Ok(QueryResult {
+                columns: vec!["id".to_string()],
+                column_types: vec![helios_sof::ColumnFhirType::String("string".to_string())],
+                rows: Vec::new(),
+            })
+        }
+    }
+
+    /// R12: `execute_plan_counting` enforces a single shared `ExecLimits.deadline`
+    /// across multiple sequential leaves without any outer timeout wrapper.
+    #[tokio::test]
+    async fn shared_deadline_bounds_two_slow_leaves_without_outer_timeout() {
+        let plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: view_definition("http://example.org/leaf-0"),
+                },
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_1".to_string(),
+                    view: view_definition("http://example.org/leaf-1"),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("a", "__sof_node_0"), edge("b", "__sof_node_1")],
+        };
+        let runner: Arc<dyn SofRunner> = Arc::new(SlowLeafRunner {
+            delay: Duration::from_millis(500),
+        });
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let started = Instant::now();
+        let mut exec_limits = limits(100, 100);
+        exec_limits.timeout_secs = 1;
+        exec_limits.deadline = Some(started + Duration::from_millis(750));
+        exec_limits.peek = true;
+        let materialized = AtomicUsize::new(0);
+
+        let err = execute_plan_counting(
+            &runner,
+            &tenant,
+            &ViewFilters::default(),
+            &plan,
+            "SELECT a.id FROM a INNER JOIN b ON a.id = b.id",
+            &[],
+            exec_limits,
+            LeafSlices::Unbounded,
+            &materialized,
+        )
+        .await
+        .err()
+        .expect("two 500 ms leaves must time out under a 750 ms shared deadline");
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, SqlQueryError::Timeout { .. }), "{err:?}");
+        assert!(
+            elapsed < Duration::from_millis(950),
+            "expected shared deadline timeout under ~900 ms, took {elapsed:?}"
+        );
+    }
+
+    /// R12: `LeafSlices::Bounded` missing a leaf entry fails closed with
+    /// `SqlQueryError::Internal` on both the embedded and native paths.
+    #[tokio::test]
+    async fn bounded_leaf_slices_missing_entry_fails_closed_on_embedded_and_native() {
+        let plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: view_definition("http://example.org/leaf-0"),
+                },
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_1".to_string(),
+                    view: view_definition("http://example.org/leaf-1"),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("a", "__sof_node_0"), edge("b", "__sof_node_1")],
+        };
+        let mut partial_slices = HashMap::new();
+        partial_slices.insert(
+            "__sof_node_0".to_string(),
+            ViewSlice::Range {
+                after: String::new(),
+                through: "z".to_string(),
+            },
+        );
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let materialized = AtomicUsize::new(0);
+
+        // Embedded path.
+        let embedded_runner: Arc<dyn SofRunner> = Arc::new(RecordingRunner::default());
+        let embedded_err = execute_plan_counting(
+            &embedded_runner,
+            &tenant,
+            &ViewFilters::default(),
+            &plan,
+            "SELECT a.id FROM a INNER JOIN b ON a.id = b.id",
+            &[],
+            limits(100, 100),
+            LeafSlices::Bounded(&partial_slices),
+            &materialized,
+        )
+        .await
+        .err()
+        .expect("missing slice on embedded path must fail closed");
+        assert!(
+            matches!(embedded_err, SqlQueryError::Internal(_)),
+            "{embedded_err:?}"
+        );
+
+        // Native path.
+        let native_mock = Arc::new(NativeMockRunner {
+            called: AtomicUsize::new(0),
+        });
+        let native_runner: Arc<dyn SofRunner> = native_mock.clone();
+        let native_err = execute_plan_counting(
+            &native_runner,
+            &tenant,
+            &ViewFilters::default(),
+            &plan,
+            "SELECT a.id FROM a INNER JOIN b ON a.id = b.id",
+            &[],
+            limits(100, 100),
+            LeafSlices::Bounded(&partial_slices),
+            &materialized,
+        )
+        .await
+        .err()
+        .expect("missing slice on native path must fail closed");
+        assert!(
+            matches!(native_err, SqlQueryError::Internal(_)),
+            "{native_err:?}"
+        );
+        assert_eq!(
+            native_mock.called.load(Ordering::Relaxed),
+            0,
+            "native runner must not execute when a leaf slice is missing"
+        );
+    }
+
+    /// R8 / S5: Embedded SQLite canonical wrapper preserves raw SQLite syntax
+    /// (`0x1F`, `NOTNULL`, `s."1+2"`) while stripping trailing semicolons and
+    /// comments (`; -- note`, `/* end */`) without AST re-serialization.
+    #[tokio::test]
+    async fn embedded_canonical_peek_wrapper_survives_trailing_comments() {
+        let plan = wide_leaf_plan();
+        let runner: Arc<dyn SofRunner> = Arc::new(RecordingRunner::default());
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let mut exec_limits = limits(100, 100);
+        exec_limits.peek = true;
+        exec_limits.peek_order = PeekOrder::Canonical { columns: 4 };
+        let materialized = AtomicUsize::new(0);
+
+        for sql in ["select * from p; -- note", "select * from p; /* end */"] {
+            let (result, _) = execute_plan_counting(
+                &runner,
+                &tenant,
+                &ViewFilters::default(),
+                &plan,
+                sql,
+                &[],
+                exec_limits,
+                LeafSlices::Unbounded,
+                &materialized,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("canonical wrapper failed for `{sql}`: {e:?}"));
+            assert_eq!(result.columns, ["id", "gender", "birth", "city"]);
+            assert_eq!(result.rows.len(), 2);
+            assert_eq!(result.rows[0][0], Some(json!("id0")));
+            assert_eq!(result.rows[1][0], Some(json!("id1")));
+        }
+
+        // S5: SQLite-specific syntax preserved verbatim (never re-serialized).
+        exec_limits.peek_order = PeekOrder::Canonical { columns: 2 };
+        for (sql, expected_first_col) in [
+            ("SELECT 0x1F AS hex_val, id FROM p; -- hex", json!(31)),
+            (
+                "SELECT id, gender FROM p WHERE id NOTNULL /* end */",
+                json!("id0"),
+            ),
+            (
+                "SELECT s.\"1+2\", s.gender FROM (SELECT id AS \"1+2\", gender FROM p) s;",
+                json!("id0"),
+            ),
+        ] {
+            let wrapped = wrap_embedded_peek_order(sql, PeekOrder::Canonical { columns: 2 }, 10)
+                .unwrap_or_else(|e| panic!("wrap failed for `{sql}`: {e:?}"));
+            assert!(
+                !wrapped.contains("-- hex") && !wrapped.contains("/* end */"),
+                "trailing comments must be stripped: {wrapped}"
+            );
+            let (result, _) = execute_plan_counting(
+                &runner,
+                &tenant,
+                &ViewFilters::default(),
+                &plan,
+                sql,
+                &[],
+                exec_limits,
+                LeafSlices::Unbounded,
+                &materialized,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("canonical wrapper execution failed for `{sql}`: {e:?}"));
+            assert_eq!(result.rows.len(), 2, "for `{sql}`");
+            assert_eq!(result.rows[0][0], Some(expected_first_col), "for `{sql}`");
+        }
+    }
+
+    /// S2 / C9: Deterministically synchronizes the watchdog to fire *after*
+    /// `execute_select` completes `Ok` and *before* `done` is stored, proving
+    /// that `run_select_with_timeout` clears the engine's cancel flag and never
+    /// poisons subsequent `SqlView` materialization on the same engine.
+    #[tokio::test]
+    async fn select_watchdog_boundary_never_poisons_sqlview_materialization() {
+        let exec_limits = limits(100, 100);
+        let engine = InMemorySqlEngine::open().expect("engine");
+        let schema = TableSchema {
+            columns: vec![ColumnSchema {
+                name: "id".to_string(),
+                fhir_type: helios_sof::ColumnFhirType::String("id".to_string()),
+                ansi: None,
+            }],
+        };
+        engine.create_table("src", &schema).expect("create_table");
+        let rows = futures::stream::iter(vec![Ok(json!({"id": "p-1"})), Ok(json!({"id": "p-2"}))]);
+        let (engine, _) = engine
+            .insert_rows("src", &schema, Box::pin(rows), 10)
+            .await
+            .expect("insert");
+        let cancel_flag = engine.cancel_flag();
+
+        let (select_done_tx, select_done_rx) = tokio::sync::oneshot::channel();
+        let (watchdog_fired_tx, watchdog_fired_rx) = tokio::sync::oneshot::channel();
+        let (returned_engine, result) = run_select_with_timeout_inner(
+            engine,
+            "SELECT id FROM src".to_string(),
+            Vec::new(),
+            10,
+            Duration::from_secs(5),
+            5,
+            Some(WatchdogBoundarySync {
+                select_done_tx,
+                select_done_rx,
+                watchdog_fired_tx,
+                watchdog_fired_rx,
+            }),
+        )
+        .await
+        .expect("synchronized boundary SELECT must succeed");
+        assert_eq!(result.rows.len(), 2);
+        assert!(
+            !cancel_flag.load(Ordering::Acquire),
+            "engine cancel flag must be cleared after boundary watchdog fired"
+        );
+
+        // Subsequent SqlView materialization on `returned_engine` MUST succeed
+        // because `engine.clear_cancelled()` cleared the flag set by the watchdog.
+        let returned_engine =
+            materialize_query_result(returned_engine, "sv_out", result, &exec_limits)
+                .await
+                .expect("SqlView materialization after boundary watchdog must not fail");
+        let (_, verify) = run_select_with_timeout(
+            returned_engine,
+            "SELECT count(*) AS n FROM sv_out".to_string(),
+            Vec::new(),
+            10,
+            Duration::from_secs(5),
+            5,
+        )
+        .await
+        .expect("follow-up select on materialized SqlView must succeed");
+        assert_eq!(verify.rows, vec![vec![Some(json!(2))]]);
+    }
+
+    #[derive(Default)]
+    struct RecordingNativeRunner {
+        seen_max_rows: std::sync::Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl SofRunner for RecordingNativeRunner {
+        async fn run_view(
+            &self,
+            _tenant: &TenantContext,
+            _view_definition: Value,
+            _filters: ViewFilters,
+        ) -> Result<RowStream, SofError> {
+            unreachable!("native SQL runner executes via run_sql_query")
+        }
+
+        fn runner_name(&self) -> &'static str {
+            "recording-native-test-runner"
+        }
+
+        fn native_sql_dialect(&self) -> Option<NativeDialect> {
+            Some(NativeDialect::Postgres)
+        }
+
+        async fn run_sql_query(
+            &self,
+            _tenant: &TenantContext,
+            query: NativeSqlQuery,
+        ) -> Result<QueryResult, SqlQueryError> {
+            self.seen_max_rows.lock().unwrap().push(query.max_rows);
+            let rows = (0..5usize)
+                .take(query.max_rows)
+                .map(|i| vec![Some(json!(format!("p{i}")))])
+                .collect();
+            Ok(QueryResult {
+                columns: vec!["id".to_string()],
+                column_types: vec![helios_sof::ColumnFhirType::String("string".to_string())],
+                rows,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_plan_forwards_max_rows_to_native_runner() {
+        let recorder = Arc::new(RecordingNativeRunner::default());
+        let runner: Arc<dyn SofRunner> = recorder.clone();
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let plan = leaf_plan(vec![edge("obs", "__sof_node_0")]);
+
+        for max_rows in [2, 0, 100] {
+            let (result, _) = execute_plan(
+                &runner,
+                &tenant,
+                &ViewFilters::default(),
+                &plan,
+                "SELECT id FROM obs",
+                &[],
+                limits(100, max_rows),
+            )
+            .await
+            .expect("native plan runs");
+            assert_eq!(result.columns, vec!["id"]);
+            assert_eq!(result.rows.len(), max_rows.min(5));
+        }
+
+        assert_eq!(*recorder.seen_max_rows.lock().unwrap(), vec![2, 0, 100]);
+    }
+
+    #[tokio::test]
+    async fn execute_plan_embedded_respects_max_rows_including_zero() {
+        let plan = leaf_plan(vec![edge("obs", "__sof_node_0")]);
+
+        let (below, _) = run_plan(5, limits(100, 2), &plan, "SELECT id FROM obs ORDER BY id")
+            .await
+            .expect("below cap");
+        assert_eq!(below.columns, vec!["id"]);
+        assert_eq!(below.rows.len(), 2);
+
+        let (zero, _) = run_plan(5, limits(100, 0), &plan, "SELECT id FROM obs ORDER BY id")
+            .await
+            .expect("zero cap");
+        assert_eq!(zero.columns, vec!["id"]);
+        assert!(zero.rows.is_empty());
+
+        let (above, _) = run_plan(5, limits(100, 100), &plan, "SELECT id FROM obs ORDER BY id")
+            .await
+            .expect("above row count");
+        assert_eq!(above.columns, vec!["id"]);
+        assert_eq!(above.rows.len(), 5);
     }
 }

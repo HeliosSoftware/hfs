@@ -14,6 +14,7 @@ use rusqlite::{Connection, ToSql, params_from_iter};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::native::sqlite_function_allowed;
@@ -366,6 +367,10 @@ pub struct QueryResult {
 ///   margin over that is no lower than the default.
 pub const MAX_SQL_VALUE_BYTES: i32 = 128 * 1024 * 1024;
 
+/// SQLite virtual-machine steps between two checks of the embedded engine's
+/// persistent cancellation flag.
+const PROGRESS_STEPS: i32 = 10_000;
+
 /// Longest statement, in bytes, that a SQLite connection running a SQL Query
 /// may prepare (`SQLITE_LIMIT_SQL_LENGTH`). SQLite's own default is
 /// 1,000,000,000. The parse tree of a statement is many times its text, so
@@ -473,6 +478,10 @@ impl SavedSqlLimits {
 /// The in-memory SQLite engine.
 pub struct InMemorySqlEngine {
     conn: Connection,
+    /// Persistent cancellation flag checked at blocking-worker start, before
+    /// each statement/insert row, and from the SQLite progress handler so
+    /// queued or idle work stops immediately when a caller times out or drops.
+    cancelled: Arc<AtomicBool>,
 }
 
 impl InMemorySqlEngine {
@@ -486,7 +495,10 @@ impl InMemorySqlEngine {
              PRAGMA foreign_keys = OFF;",
         )?;
         conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE_BYTES)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     /// Returns an interrupt handle that can cancel a running statement from
@@ -495,8 +507,38 @@ impl InMemorySqlEngine {
         self.conn.get_interrupt_handle()
     }
 
+    /// Returns the persistent cancellation flag shared with this engine's
+    /// blocking workers and SQLite progress handler. Setting it to `true`
+    /// causes queued, idle, and in-flight operations to abort with an
+    /// interrupted error.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    /// Clears the persistent cancellation flag after a statement succeeded and
+    /// its timeout watchdog has stopped, preventing a boundary-fired watchdog
+    /// from poisoning subsequent operations on the same engine (S2).
+    pub fn clear_cancelled(&self) {
+        self.cancelled.store(false, Ordering::Release);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn check_cancelled(&self) -> Result<(), SqlQueryError> {
+        if self.is_cancelled() {
+            return Err(SqlQueryError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                Some("interrupted".to_string()),
+            )));
+        }
+        Ok(())
+    }
+
     /// Create a table with the given label and schema.
     pub fn create_table(&self, label: &str, schema: &TableSchema) -> Result<(), SqlQueryError> {
+        self.check_cancelled()?;
         validate_identifier(label)?;
         let mut columns_ddl = Vec::with_capacity(schema.columns.len());
         for col in &schema.columns {
@@ -524,12 +566,14 @@ impl InMemorySqlEngine {
     /// The view lives in this request's in-memory database and disappears
     /// with it.
     pub fn create_view(&self, label: &str, source: &str) -> Result<(), SqlQueryError> {
+        self.check_cancelled()?;
         validate_identifier(label)?;
         validate_identifier(source)?;
         self.conn.execute(
             &format!("CREATE VIEW \"{label}\" AS SELECT * FROM \"{source}\""),
             [],
         )?;
+        self.check_cancelled()?;
         // SQLite defers a view's column/table resolution to first use (the
         // same forward-reference allowance it grants triggers), so a missing
         // `source` would otherwise go unnoticed until a caller later queries
@@ -580,6 +624,7 @@ impl InMemorySqlEngine {
         tokio::task::spawn_blocking(move || {
             let handle = tokio::runtime::Handle::current();
             let mut engine = self;
+            engine.check_cancelled()?;
             let inserted = engine.insert_rows_blocking(&label, &schema, rows, max_rows, &handle)?;
             Ok((engine, inserted))
         })
@@ -602,6 +647,7 @@ impl InMemorySqlEngine {
     where
         S: Stream<Item = Result<Value, String>> + Send + ?Sized,
     {
+        self.check_cancelled()?;
         validate_identifier(label)?;
         for col in &schema.columns {
             validate_identifier(&col.name)?;
@@ -609,7 +655,11 @@ impl InMemorySqlEngine {
         if schema.columns.is_empty() {
             // Drain the stream without inserting; nothing to persist.
             let mut n = 0usize;
-            while let Some(item) = handle.block_on(rows.next()) {
+            while let Some(item) = {
+                self.check_cancelled()?;
+                handle.block_on(rows.next())
+            } {
+                self.check_cancelled()?;
                 item.map_err(SqlQueryError::SourceStream)?;
                 n += 1;
                 if n > max_rows {
@@ -630,11 +680,22 @@ impl InMemorySqlEngine {
             .join(", ");
         let insert_sql = format!("INSERT INTO \"{label}\" ({cols_quoted}) VALUES ({placeholders})");
 
+        let cancel_flag = Arc::clone(&self.cancelled);
+        self.conn.progress_handler(
+            PROGRESS_STEPS,
+            Some(move || cancel_flag.load(Ordering::Relaxed)),
+        )?;
+
         self.conn.execute("BEGIN", [])?;
         let mut inserted = 0usize;
         let result: Result<usize, SqlQueryError> = (|| {
+            self.check_cancelled()?;
             let mut stmt = self.conn.prepare(&insert_sql)?;
-            while let Some(item) = handle.block_on(rows.next()) {
+            while let Some(item) = {
+                self.check_cancelled()?;
+                handle.block_on(rows.next())
+            } {
+                self.check_cancelled()?;
                 let row = item.map_err(SqlQueryError::SourceStream)?;
                 inserted += 1;
                 if inserted > max_rows {
@@ -646,11 +707,13 @@ impl InMemorySqlEngine {
                     .map(|c| json_to_sqlite_value(&row, c))
                     .collect();
                 let param_refs: Vec<&dyn ToSql> = params.iter().map(|v| v as &dyn ToSql).collect();
+                self.check_cancelled()?;
                 stmt.execute(params_from_iter(param_refs))?;
             }
+            self.check_cancelled()?;
             Ok(inserted)
         })();
-        match result {
+        let outcome = match result {
             Ok(n) => {
                 self.conn.execute("COMMIT", [])?;
                 Ok(n)
@@ -659,7 +722,9 @@ impl InMemorySqlEngine {
                 let _ = self.conn.execute("ROLLBACK", []);
                 Err(e)
             }
-        }
+        };
+        let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+        outcome
     }
 
     /// Run a SELECT with named bindings and a row cap.
@@ -687,6 +752,7 @@ impl InMemorySqlEngine {
         bindings: &[BoundParam],
         max_rows: usize,
     ) -> Result<QueryResult, SqlQueryError> {
+        self.check_cancelled()?;
         let refused: Arc<OnceLock<Refusal>> = Arc::default();
         let record = Arc::clone(&refused);
         let read_only = move |ctx: AuthContext<'_>| match ctx.action {
@@ -704,8 +770,17 @@ impl InMemorySqlEngine {
             }
         };
         let saved = SavedSqlLimits::lower(&self.conn)?;
+        let cancel_flag = Arc::clone(&self.cancelled);
+        if let Err(e) = self.conn.progress_handler(
+            PROGRESS_STEPS,
+            Some(move || cancel_flag.load(Ordering::Relaxed)),
+        ) {
+            saved.restore(&self.conn);
+            return Err(e.into());
+        }
         // Fail closed: if the authorizer cannot be installed, run nothing.
         if let Err(e) = self.conn.authorizer(Some(read_only)) {
+            let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
             saved.restore(&self.conn);
             return Err(e.into());
         }
@@ -713,6 +788,7 @@ impl InMemorySqlEngine {
         let removed = self
             .conn
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
         saved.restore(&self.conn);
         match refused.get() {
             Some(Refusal::Statement(keyword)) => Err(not_select(keyword)),
@@ -759,8 +835,10 @@ impl InMemorySqlEngine {
 /// NULLs or text is `string`).
 ///
 /// A result longer than `max_rows` is cut, not an error: SoF v2 (spec PR
-/// #353) lets a server silently cap a result at a server-defined maximum.
-/// Caller-supplied `_limit` is also a silent cap, enforced by the handler.
+/// #353) lets a server silently cap a result at a server-defined maximum, and
+/// caller-supplied `_limit` is pushed into `max_rows` the same way. When
+/// `max_rows` is `0`, no rows are stepped and the statement's output column
+/// names are still returned.
 ///
 /// A result whose values pass [`MAX_SQL_RESULT_BYTES`] is an error,
 /// [`SqlQueryError::ResultTooLarge`]: cutting it would return part of a row.
@@ -801,11 +879,16 @@ fn read_query_result_within(
     let mut rows_out: Vec<Vec<Option<Value>>> = Vec::new();
     let mut result_bytes = 0usize;
 
+    if max_rows == 0 {
+        return Ok(QueryResult {
+            columns,
+            column_types,
+            rows: rows_out,
+        });
+    }
+
     let mut rows_iter = stmt.raw_query();
     while let Some(row) = rows_iter.next()? {
-        if rows_out.len() >= max_rows {
-            break;
-        }
         let mut row_vals: Vec<Option<Value>> = Vec::with_capacity(columns.len());
         for (i, _) in columns.iter().enumerate() {
             result_bytes = result_bytes.saturating_add(buffered_bytes(row.get_ref(i)?));
@@ -822,6 +905,9 @@ fn read_query_result_within(
             row_vals.push(json_val);
         }
         rows_out.push(row_vals);
+        if rows_out.len() >= max_rows {
+            break;
+        }
     }
 
     Ok(QueryResult {
@@ -2120,5 +2206,55 @@ mod tests {
             .execute_select("SELECT COUNT(*) FROM v", &[], 10)
             .unwrap();
         assert_eq!(result.rows[0][0], Some(Value::Number(2.into())));
+    }
+
+    #[tokio::test]
+    async fn execute_select_max_rows_zero_returns_columns_without_stepping() {
+        let engine = InMemorySqlEngine::open().unwrap();
+        let s = schema(&[("n", ColumnFhirType::Integer)]);
+        engine.create_table("t", &s).unwrap();
+        let rows = stream::iter((1..=5).map(|i| Ok(json!({"n": i}))));
+        let (mut engine, _) = engine
+            .insert_rows("t", &s, Box::pin(rows), 100)
+            .await
+            .unwrap();
+
+        let result = engine
+            .execute_select("SELECT n, n + 1 AS next_n FROM t ORDER BY n", &[], 0)
+            .unwrap();
+        assert_eq!(result.columns, vec!["n", "next_n"]);
+        assert!(result.rows.is_empty());
+
+        // Each query fails with a malformed-JSON error on the exact row just
+        // past `max_rows` (row 1 for `max_rows = 0`, row 4 for `max_rows = 3`),
+        // proving `read_query_result` never steps past the cap.
+        let zero = engine
+            .execute_select(
+                "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) \
+                 SELECT CASE WHEN i = 1 THEN json('invalid') ELSE i END AS i FROM r",
+                &[],
+                0,
+            )
+            .unwrap();
+        assert_eq!(zero.columns, vec!["i"]);
+        assert!(zero.rows.is_empty());
+
+        let three = engine
+            .execute_select(
+                "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) \
+                 SELECT CASE WHEN i = 4 THEN json('invalid') ELSE i END AS i FROM r",
+                &[],
+                3,
+            )
+            .unwrap();
+        assert_eq!(three.columns, vec!["i"]);
+        assert_eq!(
+            three.rows,
+            vec![
+                vec![Some(json!(1))],
+                vec![Some(json!(2))],
+                vec![Some(json!(3))],
+            ]
+        );
     }
 }

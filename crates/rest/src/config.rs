@@ -2012,6 +2012,12 @@ impl BulkSubmitConfig {
     }
 }
 
+/// Upper bound, in seconds, for `HFS_SOF_PEEK_MAX_WAIT_SECS` (one hour).
+///
+/// A peek deadline is `Instant::now() + wait`. The bound keeps that sum far
+/// from overflow on every platform, and no preview is meant to wait longer.
+pub const SOF_PEEK_MAX_WAIT_SECS_LIMIT: u64 = 3600;
+
 /// Server configuration for the FHIR REST API.
 ///
 /// This struct can be constructed from environment variables using [`ServerConfig::from_env`],
@@ -2728,46 +2734,6 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_SOF_SQLQUERY_TIMEOUT_SECS", default_value = "30")]
     pub sof_sqlquery_timeout_secs: u64,
 
-    /// Keep a stored copy ("materialized view") of every stored
-    /// ViewDefinition's rows, which SQL Queries (`$sql-run`, `$sql-export`)
-    /// read in place of compiling the view over the JSON documents. PostgreSQL only; ignored
-    /// by the other backends. Triggers on `resources` keep each copy current
-    /// inside the writing transaction; a bulk load rebuilds them afterwards.
-    ///
-    /// `false` removes the triggers, the catalog and the tables of an earlier
-    /// run at startup, and every view is compiled on every query again.
-    #[arg(
-        long,
-        env = "HFS_SOF_MATERIALIZED_VIEWS",
-        default_value = "true",
-        action = clap::ArgAction::Set
-    )]
-    pub sof_materialized_views: bool,
-
-    /// Seconds between passes that make the materialized views match the
-    /// stored ViewDefinitions: build a new or changed view, rebuild after a
-    /// bulk load, retry a failed one, drop a deleted one. Writing a
-    /// ViewDefinition starts a pass at once, whatever the interval.
-    #[arg(
-        long,
-        env = "HFS_SOF_MATERIALIZED_VIEWS_INTERVAL_SECS",
-        default_value = "5",
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    pub sof_materialized_views_interval_secs: u64,
-
-    /// How many seconds after a ViewDefinition was written a SQL Query that
-    /// reads it waits for its materialized view, instead of compiling it
-    /// over the JSON documents at once. A query that comes later, or whose
-    /// view is not built by then, compiles it. `0` never waits; at most half
-    /// of `HFS_REQUEST_TIMEOUT` is used.
-    #[arg(
-        long,
-        env = "HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS",
-        default_value = "15"
-    )]
-    pub sof_materialized_views_wait_secs: u64,
-
     /// Add an `X-HFS-Runner` response header naming the SQL-on-FHIR runner
     /// that served a `$sql-run` ViewDefinition request (e.g. `sqlite-indb`,
     /// `postgres-indb`, `in-process`).
@@ -2776,6 +2742,41 @@ pub struct ServerConfig {
     /// caller; it is meant for debugging.
     #[arg(long, env = "HFS_SOF_RUNNER_HEADER", default_value = "false")]
     pub sof_runner_header: bool,
+
+    /// Master switch for `$sql-run` `Prefer: peek` bounded preview mode.
+    /// When `false`, `Prefer: peek` is ignored everywhere (no `Preference-Applied`,
+    /// no `/metadata` extension, and `$sql-export` ignores it as well).
+    #[arg(long, env = "HFS_SOF_PEEK_ENABLED", default_value = "true")]
+    pub sof_peek_enabled: bool,
+
+    /// Default wall-clock budget (seconds) for `$sql-run` `Prefer: peek` when
+    /// the caller omits `wait=N`. Must be at least 1 and no larger than
+    /// `HFS_SOF_PEEK_MAX_WAIT_SECS`.
+    #[arg(long, env = "HFS_SOF_PEEK_DEFAULT_WAIT_SECS", default_value = "5")]
+    pub sof_peek_default_wait_secs: u64,
+
+    /// Maximum wall-clock budget (seconds) accepted for `$sql-run`
+    /// `Prefer: peek, wait=N`. Larger client `wait` values are clamped to
+    /// `min(HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT - 1)`. Must be at
+    /// least 1 and at most 3600 ([`SOF_PEEK_MAX_WAIT_SECS_LIMIT`]).
+    #[arg(long, env = "HFS_SOF_PEEK_MAX_WAIT_SECS", default_value = "30")]
+    pub sof_peek_max_wait_secs: u64,
+
+    /// Maximum live resources read per relation during a `$sql-run` peek
+    /// before stopping with `stop=scan`.
+    #[arg(long, env = "HFS_SOF_PEEK_MAX_RESOURCES", default_value = "50000")]
+    pub sof_peek_max_resources: usize,
+
+    /// Maximum value accepted for the `patients=K` parameter of
+    /// `Prefer: peek; patients=K`.
+    #[arg(long, env = "HFS_SOF_PEEK_MAX_PATIENTS", default_value = "1000")]
+    pub sof_peek_max_patients: usize,
+
+    /// Internal test hook overriding the first page size of the adaptive
+    /// `$sql-run` peek loop (default `None` => 256).
+    #[arg(skip)]
+    #[doc(hidden)]
+    pub sof_peek_first_page_size: Option<usize>,
 
     /// URL of the Helios Terminology Server (HTS) for terminology operations.
     ///
@@ -2916,10 +2917,13 @@ impl fmt::Debug for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd,
             sof_sqlquery_max_vds,
             sof_sqlquery_timeout_secs,
-            sof_materialized_views,
-            sof_materialized_views_interval_secs,
-            sof_materialized_views_wait_secs,
             sof_runner_header,
+            sof_peek_enabled,
+            sof_peek_default_wait_secs,
+            sof_peek_max_wait_secs,
+            sof_peek_max_resources,
+            sof_peek_max_patients,
+            sof_peek_first_page_size,
             terminology_server,
             multitenancy,
             bulk_export,
@@ -3060,16 +3064,13 @@ impl fmt::Debug for ServerConfig {
             )
             .field("sof_sqlquery_max_vds", sof_sqlquery_max_vds)
             .field("sof_sqlquery_timeout_secs", sof_sqlquery_timeout_secs)
-            .field("sof_materialized_views", sof_materialized_views)
-            .field(
-                "sof_materialized_views_interval_secs",
-                sof_materialized_views_interval_secs,
-            )
-            .field(
-                "sof_materialized_views_wait_secs",
-                sof_materialized_views_wait_secs,
-            )
             .field("sof_runner_header", sof_runner_header)
+            .field("sof_peek_enabled", sof_peek_enabled)
+            .field("sof_peek_default_wait_secs", sof_peek_default_wait_secs)
+            .field("sof_peek_max_wait_secs", sof_peek_max_wait_secs)
+            .field("sof_peek_max_resources", sof_peek_max_resources)
+            .field("sof_peek_max_patients", sof_peek_max_patients)
+            .field("sof_peek_first_page_size", sof_peek_first_page_size)
             .field(
                 "terminology_server",
                 &terminology_server.as_deref().map(redact_url),
@@ -3285,10 +3286,13 @@ impl Default for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
-            sof_materialized_views: true,
-            sof_materialized_views_interval_secs: 5,
-            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
+            sof_peek_enabled: true,
+            sof_peek_default_wait_secs: 5,
+            sof_peek_max_wait_secs: 30,
+            sof_peek_max_resources: 50_000,
+            sof_peek_max_patients: 1_000,
+            sof_peek_first_page_size: None,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
             bulk_export: BulkExportConfig::default(),
@@ -3454,6 +3458,31 @@ impl ServerConfig {
 
         if self.export_max_running_jobs_per_tenant == Some(0) {
             errors.push("HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT cannot be 0".to_string());
+        }
+
+        if self.sof_peek_default_wait_secs == 0 {
+            errors.push("HFS_SOF_PEEK_DEFAULT_WAIT_SECS cannot be 0".to_string());
+        }
+        if self.sof_peek_max_wait_secs == 0 {
+            errors.push("HFS_SOF_PEEK_MAX_WAIT_SECS cannot be 0".to_string());
+        }
+        if self.sof_peek_max_wait_secs > SOF_PEEK_MAX_WAIT_SECS_LIMIT {
+            errors.push(format!(
+                "HFS_SOF_PEEK_MAX_WAIT_SECS ({}) cannot exceed {SOF_PEEK_MAX_WAIT_SECS_LIMIT}",
+                self.sof_peek_max_wait_secs
+            ));
+        }
+        if self.sof_peek_default_wait_secs > self.sof_peek_max_wait_secs {
+            errors.push(format!(
+                "HFS_SOF_PEEK_DEFAULT_WAIT_SECS ({}) cannot exceed HFS_SOF_PEEK_MAX_WAIT_SECS ({})",
+                self.sof_peek_default_wait_secs, self.sof_peek_max_wait_secs
+            ));
+        }
+        if self.sof_peek_max_resources == 0 {
+            errors.push("HFS_SOF_PEEK_MAX_RESOURCES cannot be 0".to_string());
+        }
+        if self.sof_peek_max_patients == 0 {
+            errors.push("HFS_SOF_PEEK_MAX_PATIENTS cannot be 0".to_string());
         }
 
         if self.elasticsearch_nested_objects_limit == 0 {
@@ -3689,10 +3718,13 @@ impl ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
-            sof_materialized_views: true,
-            sof_materialized_views_interval_secs: 5,
-            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
+            sof_peek_enabled: true,
+            sof_peek_default_wait_secs: 5,
+            sof_peek_max_wait_secs: 30,
+            sof_peek_max_resources: 50_000,
+            sof_peek_max_patients: 1_000,
+            sof_peek_first_page_size: None,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
             bulk_export: BulkExportConfig::default(),
@@ -3878,6 +3910,63 @@ mod tests {
                 .any(|e| e.contains("HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn test_validate_sof_peek_settings() {
+        let mut config = ServerConfig::default();
+        assert!(config.sof_peek_enabled);
+        assert_eq!(config.sof_peek_default_wait_secs, 5);
+        assert_eq!(config.sof_peek_max_wait_secs, 30);
+        assert_eq!(config.sof_peek_max_resources, 50_000);
+        assert_eq!(config.sof_peek_max_patients, 1_000);
+        assert!(config.validate().is_ok());
+
+        for (mutate, expected) in [
+            (
+                (|c: &mut ServerConfig| c.sof_peek_default_wait_secs = 0) as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_DEFAULT_WAIT_SECS",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_wait_secs = 0) as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_WAIT_SECS",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_wait_secs = SOF_PEEK_MAX_WAIT_SECS_LIMIT + 1)
+                    as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_WAIT_SECS (3601) cannot exceed 3600",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_wait_secs = u64::MAX)
+                    as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_WAIT_SECS (18446744073709551615) cannot exceed 3600",
+            ),
+            (
+                (|c: &mut ServerConfig| {
+                    c.sof_peek_default_wait_secs = 20;
+                    c.sof_peek_max_wait_secs = 10;
+                }) as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_DEFAULT_WAIT_SECS",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_resources = 0) as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_RESOURCES",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_patients = 0) as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_PATIENTS",
+            ),
+        ] {
+            config = ServerConfig::default();
+            mutate(&mut config);
+            let errors = config
+                .validate()
+                .expect_err(&format!("expected error mentioning {expected}"));
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "expected {expected} in {errors:?}"
+            );
+        }
     }
 
     #[test]

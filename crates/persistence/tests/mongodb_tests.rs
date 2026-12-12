@@ -52,6 +52,10 @@ mod clear_interrupted;
 #[path = "common/sof_pr410_views.rs"]
 mod sof_pr410_views;
 
+#[cfg(feature = "R4")]
+#[path = "common/sof_peek.rs"]
+mod sof_peek;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -458,10 +462,12 @@ mod shared_mongo {
         ]
         .into_iter()
         .chain(extra_flags.iter().copied());
+        let run_id = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
         let container = super::container_cleanup::with_cleanup_label(
             Mongo::default()
                 .with_tag("9.0.8")
                 .with_env_var("MONGO_TCMALLOC_PER_CPU_CACHE_SIZE_BYTES", "10485760")
+                .with_label("github.run_id", &run_id)
                 .with_cmd(command)
                 .with_ulimit("nofile", 64000, Some(64000))
                 .with_startup_timeout(Duration::from_secs(120)),
@@ -4290,6 +4296,7 @@ async fn mongodb_integration_purge_tenant_data_leaves_no_tenant_rows() {
         "login_sessions",
         "missing_params_fingerprints",
         "schema_version",
+        "bulk_submit_locks",
     ];
     // Tenant-keyed collections this test seeds, so they must hold rows first.
     const SEEDED: &[&str] = &[
@@ -14651,17 +14658,17 @@ mod bulk_submit {
     pub(super) struct FailPoint {
         admin: mongodb::Database,
         initial_count: i64,
-        _lock: tokio::sync::MutexGuard<'static, ()>,
+        _lock: Option<tokio::sync::MutexGuard<'static, ()>>,
     }
 
     impl FailPoint {
-        /// Configures `failCommand` for connections whose `appName` is `app_name`.
-        /// Returns `None`, after printing why, when no Mongo is available or
-        /// the server was not started with `enableTestCommands=1` (an
-        /// external `HFS_TEST_MONGODB_URL`).
+        /// Configures `failCommand` on the shared server for connections whose
+        /// `appName` is `app_name`. Returns `None`, after printing why, when no
+        /// Mongo is available or the server was not started with
+        /// `enableTestCommands=1` (an external `HFS_TEST_MONGODB_URL`).
         pub(super) async fn enable(
             app_name: &str,
-            mut data: Document,
+            data: Document,
             mode: Document,
         ) -> Option<FailPoint> {
             let lock = FAILPOINT_LOCK.lock().await;
@@ -14669,7 +14676,28 @@ mod bulk_submit {
                 eprintln!("Skipping failpoint test (requires Docker or HFS_TEST_MONGODB_URL)");
                 return None;
             };
-            let admin = Client::with_uri_str(&connection_string)
+            Self::enable_on(&connection_string, app_name, data, mode, Some(lock)).await
+        }
+
+        /// Configures `failCommand` on a dedicated server at `connection_string`.
+        /// Callers are responsible for serialising failpoints on that server.
+        pub(super) async fn enable_at(
+            connection_string: &str,
+            app_name: &str,
+            data: Document,
+            mode: Document,
+        ) -> Option<FailPoint> {
+            Self::enable_on(connection_string, app_name, data, mode, None).await
+        }
+
+        async fn enable_on(
+            connection_string: &str,
+            app_name: &str,
+            mut data: Document,
+            mode: Document,
+            lock: Option<tokio::sync::MutexGuard<'static, ()>>,
+        ) -> Option<FailPoint> {
+            let admin = Client::with_uri_str(connection_string)
                 .await
                 .unwrap()
                 .database("admin");
@@ -16217,6 +16245,252 @@ mod bulk_submit {
             &create_tenant("claim-fairness-other"),
         )
         .await;
+    }
+
+    /// Simultaneous claims from two separate `MongoBackend` instances sharing a
+    /// database (modeling two server pods) must still land on different tenants
+    /// rather than letting a second worker's stale `distinct` scan past the
+    /// first worker's claimed manifest.
+    #[tokio::test]
+    async fn test_simultaneous_claims_across_separate_backends_land_on_different_tenants() {
+        use helios_persistence::core::bulk_submit_worker::SubmitClaimStrategy;
+
+        let Some(uri) = shared_mongo::connection_string().await else {
+            return;
+        };
+        let db_name = build_test_database_name("submit_claim_cross_instance");
+        let make = || MongoBackendConfig {
+            connection_string: uri.clone(),
+            database_name: db_name.clone(),
+            data_dir: Some(repo_data_dir()),
+            ..Default::default()
+        };
+        let Some(backend_a) = build_backend(make()).await else {
+            return;
+        };
+        let Some(backend_b) = build_backend(make()).await else {
+            return;
+        };
+        let busy = create_tenant("claim-cross-busy");
+        let other = create_tenant("claim-cross-other");
+        let backlog = SubmissionId::generate("claim-cross-backlog");
+        backend_a
+            .create_submission(&busy, &backlog, None)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            backend_a
+                .add_manifest(
+                    &busy,
+                    &backlog,
+                    Some(&format!("http://provider/{i}.json")),
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let single = SubmissionId::generate("claim-cross-single");
+        backend_a
+            .create_submission(&other, &single, None)
+            .await
+            .unwrap();
+        backend_a
+            .add_manifest(&other, &single, Some("http://provider/other.json"), None)
+            .await
+            .unwrap();
+
+        let lease = std::time::Duration::from_secs(300);
+        let w1 = WorkerId::new("cross-worker-1");
+        let w2 = WorkerId::new("cross-worker-2");
+        for round in 0..20 {
+            let (a, b) = tokio::join!(
+                backend_a.claim_next_manifest(&w1, lease),
+                backend_b.claim_next_manifest(&w2, lease),
+            );
+            let a = a.unwrap().expect("two manifests are claimable");
+            let b = b.unwrap().expect("two manifests are claimable");
+            let mut claimed = [a.submission_id.clone(), b.submission_id.clone()];
+            claimed.sort_by_key(|id| *id != backlog);
+            assert_eq!(
+                claimed,
+                [backlog.clone(), single.clone()],
+                "round {round}: cross-instance simultaneous claims land on different tenants"
+            );
+            assert!(SubmitClaimStrategy::release(&backend_a, a).await.unwrap());
+            assert!(SubmitClaimStrategy::release(&backend_b, b).await.unwrap());
+        }
+    }
+
+    /// Two tenants each carrying a multi-manifest backlog must still split
+    /// across separate backend instances on simultaneous claims (a case where
+    /// symmetric optimistic claim-and-revert can drop both into arrival-order
+    /// fallback and double-assign one tenant).
+    #[tokio::test]
+    async fn test_simultaneous_claims_across_two_multi_manifest_tenants() {
+        use helios_persistence::core::bulk_submit_worker::SubmitClaimStrategy;
+
+        let Some(uri) = shared_mongo::connection_string().await else {
+            return;
+        };
+        let db_name = build_test_database_name("submit_claim_two_backlogs");
+        let make = || MongoBackendConfig {
+            connection_string: uri.clone(),
+            database_name: db_name.clone(),
+            data_dir: Some(repo_data_dir()),
+            ..Default::default()
+        };
+        let Some(backend_a) = build_backend(make()).await else {
+            return;
+        };
+        let Some(backend_b) = build_backend(make()).await else {
+            return;
+        };
+        let tenant_a = create_tenant("claim-backlog-a");
+        let tenant_b = create_tenant("claim-backlog-b");
+        let sub_a = SubmissionId::generate("claim-sub-a");
+        let sub_b = SubmissionId::generate("claim-sub-b");
+        backend_a
+            .create_submission(&tenant_a, &sub_a, None)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            backend_a
+                .add_manifest(
+                    &tenant_a,
+                    &sub_a,
+                    Some(&format!("http://provider/a-{i}.json")),
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        backend_a
+            .create_submission(&tenant_b, &sub_b, None)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            backend_a
+                .add_manifest(
+                    &tenant_b,
+                    &sub_b,
+                    Some(&format!("http://provider/b-{i}.json")),
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        let lease = std::time::Duration::from_secs(300);
+        let w1 = WorkerId::new("multi-worker-1");
+        let w2 = WorkerId::new("multi-worker-2");
+        for round in 0..20 {
+            let (a, b) = tokio::join!(
+                backend_a.claim_next_manifest(&w1, lease),
+                backend_b.claim_next_manifest(&w2, lease),
+            );
+            let a = a.unwrap().expect("two tenants have claimable manifests");
+            let b = b.unwrap().expect("two tenants have claimable manifests");
+            assert_ne!(
+                a.tenant.tenant_id(),
+                b.tenant.tenant_id(),
+                "round {round}: two multi-manifest tenants must not double-assign one tenant"
+            );
+            assert!(SubmitClaimStrategy::release(&backend_a, a).await.unwrap());
+            assert!(SubmitClaimStrategy::release(&backend_b, b).await.unwrap());
+        }
+    }
+
+    /// Covers the distributed claim lock's lifecycle invariants:
+    /// 1. A live lock held beyond the wait budget causes `claim_next_manifest`
+    ///    to return `Ok(None)` rather than claiming unlocked.
+    /// 2. A stale owner token cannot release a lock owned by another holder.
+    /// 3. An expired lock (simulating a crashed holder) is stolen cleanly.
+    #[tokio::test]
+    async fn test_claim_lock_takeover_fencing_and_timeout() {
+        use helios_persistence::core::bulk_submit_worker::SubmitClaimStrategy;
+        use mongodb::bson::{DateTime as BsonDateTime, doc};
+
+        let Some(backend) = create_backend("submit_claim_lock_lifecycle").await else {
+            return;
+        };
+        let tenant = create_tenant("claim-lock-tenant");
+        let sub = SubmissionId::generate("claim-lock-sub");
+        backend
+            .create_submission(&tenant, &sub, None)
+            .await
+            .unwrap();
+        backend
+            .add_manifest(&tenant, &sub, Some("http://provider/0.json"), None)
+            .await
+            .unwrap();
+
+        let db = purge_raw_db(&backend).await;
+        let locks = db.collection::<mongodb::bson::Document>("bulk_submit_locks");
+        let future_ms = (chrono::Utc::now() + chrono::Duration::seconds(60)).timestamp_millis();
+        locks
+            .insert_one(doc! {
+                "_id": "claim_queue",
+                "owner": "live-holder",
+                "lease_expiry": BsonDateTime::from_millis(future_ms),
+            })
+            .await
+            .unwrap();
+
+        let lease = std::time::Duration::from_secs(300);
+        let worker = WorkerId::new("lock-test-worker");
+
+        // 1. Wait-budget expiry defers to the next poll instead of claiming unlocked.
+        let deferred = backend.claim_next_manifest(&worker, lease).await.unwrap();
+        assert!(
+            deferred.is_none(),
+            "live claim lock must not be bypassed after wait budget expires"
+        );
+
+        // 2. A stale owner token cannot clear the live holder's lock.
+        locks
+            .update_one(
+                doc! { "_id": "claim_queue", "owner": "stale-holder" },
+                doc! { "$set": { "lease_expiry": BsonDateTime::from_millis(0) } },
+            )
+            .await
+            .unwrap();
+        let still_held = locks
+            .find_one(doc! { "_id": "claim_queue" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_held.get_str("owner").unwrap(), "live-holder");
+        assert_eq!(
+            still_held
+                .get_datetime("lease_expiry")
+                .unwrap()
+                .timestamp_millis(),
+            future_ms
+        );
+
+        // 3. Once the crashed holder's lease expires, the worker steals the lock and claims.
+        let expired_ms = (chrono::Utc::now() - chrono::Duration::seconds(10)).timestamp_millis();
+        locks
+            .update_one(
+                doc! { "_id": "claim_queue", "owner": "live-holder" },
+                doc! { "$set": { "lease_expiry": BsonDateTime::from_millis(expired_ms) } },
+            )
+            .await
+            .unwrap();
+        let claimed = backend
+            .claim_next_manifest(&worker, lease)
+            .await
+            .unwrap()
+            .expect("expired claim lock should be stolen and manifest claimed");
+        assert_eq!(claimed.submission_id, sub);
+        assert!(
+            SubmitClaimStrategy::release(&backend, claimed)
+                .await
+                .unwrap()
+        );
     }
 
     #[async_trait::async_trait]
@@ -26674,4 +26948,77 @@ async fn mongodb_integration_offloaded_to_standalone_switch_rebuilds_and_reindex
         .await
         .unwrap();
     assert_eq!(ids(&missing), vec!["sw-nogender"]);
+}
+
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn mongodb_integration_sof_peek_slice_contract() {
+    let Some(backend) = create_backend("sof_peek_contract").await else {
+        eprintln!(
+            "Skipping mongodb_integration_sof_peek_slice_contract (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
+    let union_view = json!({
+        "resourceType": "ViewDefinition",
+        "resource": "Patient",
+        "status": "active",
+        "select": [{
+            "unionAll": [
+                {"column": [{"name": "id", "path": "id"}]}
+            ]
+        }]
+    });
+    assert_eq!(runner.max_slice_page(&union_view), Some(1024));
+
+    sof_peek::run_suite(
+        &backend,
+        runner.clone(),
+        "mongo-peek",
+        sof_peek::PeekSuiteOptions::default(),
+    )
+    .await;
+    sof_peek::run_cohort_suite(&backend, runner.clone(), "mongo-peek", true).await;
+    sof_peek::run_g1_flatness_standin(&backend, runner, "mongo-peek", 2_048).await;
+}
+
+/// Runs the shared peek-by-slice contract suite against a MongoDB database
+/// initialised with `search_offloaded = true` (the mongo-es index layout,
+/// where `idx_resources_live_id` is absent and slice reads fall back to
+/// `idx_resources_identity`).
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn mongodb_integration_sof_peek_slice_contract_search_offloaded() {
+    let Some(backend) =
+        create_backend_with_search_offloaded("sof_peek_contract_offloaded", true).await
+    else {
+        eprintln!(
+            "Skipping mongodb_integration_sof_peek_slice_contract_search_offloaded (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
+    sof_peek::run_suite(
+        &backend,
+        runner.clone(),
+        "mongo-peek-offloaded",
+        sof_peek::PeekSuiteOptions::default(),
+    )
+    .await;
+    sof_peek::run_cohort_suite(&backend, runner.clone(), "mongo-peek-offloaded", false).await;
+    sof_peek::run_g1_flatness_standin(&backend, runner, "mongo-peek-offloaded", 2_048).await;
+}
+
+#[cfg(all(feature = "R4", feature = "R5"))]
+#[tokio::test]
+async fn mongodb_integration_sof_peek_slice_fhir_version_contract() {
+    let Some(backend) = create_backend("sof_peek_fhir_version").await else {
+        eprintln!(
+            "Skipping mongodb_integration_sof_peek_slice_fhir_version_contract (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
+    sof_peek::run_fhir_version_slice_suite(&backend, runner, "mongo-peek-ver").await;
 }

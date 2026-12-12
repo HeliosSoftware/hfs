@@ -32,6 +32,8 @@ pub mod emit;
 pub mod in_process;
 pub mod ir;
 pub mod normalize_union;
+#[cfg(any(feature = "sqlite", feature = "postgres", test))]
+pub(crate) mod prefilter;
 pub mod reference_resolver;
 #[cfg(any(feature = "sqlite", feature = "postgres", test))]
 mod runtime;
@@ -52,11 +54,7 @@ pub mod sqlite_udfs;
 mod sqlite_native;
 
 #[cfg(feature = "postgres")]
-mod postgres_native;
-
-#[cfg(any(feature = "sqlite", feature = "postgres", test))]
-#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-pub(crate) mod stored_view;
+pub(crate) mod postgres_native;
 
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -68,6 +66,20 @@ pub mod emit_mongo;
 pub mod mongodb;
 
 use helios_fhir::FhirVersion;
+
+/// All FHIR versions compiled into this build.
+pub(super) fn enabled_fhir_versions() -> &'static [FhirVersion] {
+    &[
+        #[cfg(feature = "R4")]
+        FhirVersion::R4,
+        #[cfg(feature = "R4B")]
+        FhirVersion::R4B,
+        #[cfg(feature = "R5")]
+        FhirVersion::R5,
+        #[cfg(feature = "R6")]
+        FhirVersion::R6,
+    ]
+}
 
 /// Thin alias for [`helios_fhir::get_field_type`] — keeps existing
 /// `super::lookup_field_type(...)` call sites inside this crate working

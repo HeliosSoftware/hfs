@@ -374,6 +374,12 @@ const CACHE_OVERFLOW_ROLLBACK_REASON: &str = "rolled back because of cache overf
 /// instead of `TooLargeForCache`, as on 7.0 before #1975.
 const CACHE_CAPACITY_OVERFLOW_REASON: &str = "Cache capacity has overflown";
 
+/// Newer WiredTiger (WT-13947, observed on MongoDB 9.0.8) reports the
+/// oldest-pinned eviction rollback on index writes as
+/// `"Transaction has the oldest pinned transaction ID"`, without 7.0's
+/// `"rolled back for eviction"` tail.
+const OLDEST_PINNED_TX_REASON: &str = "Transaction has the oldest pinned transaction ID";
+
 /// The part of mongod's `WriteConflict` message for a transaction whose
 /// snapshot predates a catalog change on the collection it writes, such as an
 /// index build starting or committing ("Unable to write to collection ... due
@@ -988,10 +994,10 @@ fn server_error_message(err: &MongoError, code: i32) -> Option<&str> {
 }
 
 /// True when WiredTiger rolled the transaction back under cache pressure
-/// ("oldest pinned transaction ID rolled back for eviction", #1895, or
-/// "transaction rolled back because of cache overflow", #1975): code 365
-/// whatever its message, or a `WriteConflict` whose message names the reason.
-/// A plain `WriteConflict` (a lost race) is not one.
+/// ([`EVICTION_ROLLBACK_REASON`], [`CACHE_OVERFLOW_ROLLBACK_REASON`],
+/// [`CACHE_CAPACITY_OVERFLOW_REASON`], or [`OLDEST_PINNED_TX_REASON`]): code
+/// 365 whatever its message, or a `WriteConflict` whose message names one of
+/// those reasons. A plain `WriteConflict` (a lost race) is not one.
 ///
 /// Inside a multi-document transaction mongod reports the rollback as a
 /// labelled 112 carrying the reason; at commit it arrives as an unlabelled 365.
@@ -1002,6 +1008,7 @@ fn is_eviction_rollback(err: &MongoError) -> bool {
             message.contains(EVICTION_ROLLBACK_REASON)
                 || message.contains(CACHE_OVERFLOW_ROLLBACK_REASON)
                 || message.contains(CACHE_CAPACITY_OVERFLOW_REASON)
+                || message.contains(OLDEST_PINNED_TX_REASON)
         })
 }
 
@@ -2392,12 +2399,26 @@ impl crate::sof::in_process::ResourceScan for MongoResourceScan {
         ids: &[String],
         version: Option<FhirVersion>,
     ) -> Result<Vec<Value>, crate::core::sof_runner::SofError> {
+        self.read_resources_of_version_budgeted(tenant, resource_type, ids, version, None)
+            .await
+    }
+
+    async fn read_resources_of_version_budgeted(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        ids: &[String],
+        version: Option<FhirVersion>,
+        budget: Option<std::time::Duration>,
+    ) -> Result<Vec<Value>, crate::core::sof_runner::SofError> {
         use crate::core::sof_runner::SofError;
+        use crate::sof::mongodb::{is_mongo_timeout_error, remaining_mongo_budget};
 
         if ids.is_empty() {
             return Ok(Vec::new());
         }
 
+        let deadline = budget.map(|b| std::time::Instant::now() + b);
         let client = self
             .client
             .get_or_try_init(|| {
@@ -2419,19 +2440,29 @@ impl crate::sof::in_process::ResourceScan for MongoResourceScan {
         if let Some(version) = version {
             filter.insert("fhir_version", version.as_mime_param());
         }
-        let mut cursor = client
+        let collection = client
             .database(&self.config.database_name)
-            .collection::<Document>(MongoBackend::RESOURCES_COLLECTION)
-            .find(filter)
-            .await
-            .map_err(|e| SofError::Storage(e.to_string()))?;
+            .collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
+        let mut find_op = collection.find(filter);
+        if let Some(rem) = remaining_mongo_budget(deadline, "read_resources")? {
+            find_op = find_op.max_time(rem);
+        }
+        let mut cursor = find_op.await.map_err(|e| {
+            if is_mongo_timeout_error(&e) {
+                SofError::Timeout(format!("read_resources: {e}"))
+            } else {
+                SofError::Storage(e.to_string())
+            }
+        })?;
 
         let mut out = Vec::with_capacity(ids.len());
-        while cursor
-            .advance()
-            .await
-            .map_err(|e| SofError::Storage(e.to_string()))?
-        {
+        while cursor.advance().await.map_err(|e| {
+            if is_mongo_timeout_error(&e) {
+                SofError::Timeout(format!("read_resources cursor: {e}"))
+            } else {
+                SofError::Storage(e.to_string())
+            }
+        })? {
             let doc = cursor
                 .deserialize_current()
                 .map_err(|e| SofError::Storage(e.to_string()))?;
@@ -2441,6 +2472,153 @@ impl crate::sof::in_process::ResourceScan for MongoResourceScan {
             out.push(value);
         }
         Ok(out)
+    }
+
+    fn supports_slices(&self) -> bool {
+        true
+    }
+
+    async fn page_bound(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        after: &str,
+        max: usize,
+        budget: Option<std::time::Duration>,
+    ) -> Result<crate::core::sof_runner::PageBound, crate::core::sof_runner::SofError> {
+        use crate::core::sof_runner::SofError;
+        use crate::sof::mongodb::mongo_peek_page_bound;
+
+        let client = self
+            .client
+            .get_or_try_init(|| {
+                super::backend::connect_client(&self.config, Some(self.topology_events.clone()))
+            })
+            .await
+            .map_err(|e| SofError::Storage(e.to_string()))?;
+        let collection = client
+            .database(&self.config.database_name)
+            .collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
+
+        mongo_peek_page_bound(
+            &collection,
+            tenant,
+            resource_type,
+            after,
+            max,
+            budget,
+            self.config.search_offloaded,
+        )
+        .await
+    }
+
+    async fn scan_range(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        version: Option<FhirVersion>,
+        after: &str,
+        through: &str,
+        budget: Option<std::time::Duration>,
+    ) -> Result<crate::sof::in_process::ResourceStream, crate::core::sof_runner::SofError> {
+        use crate::core::sof_runner::SofError;
+        use crate::sof::mongodb::{
+            initial_slice_hint, is_mongo_hint_rejected, is_mongo_timeout_error,
+            remaining_mongo_budget,
+        };
+        use futures::stream;
+        use mongodb::options::Hint;
+
+        if after == through || through.is_empty() {
+            return Ok(Box::pin(stream::empty()));
+        }
+
+        let deadline = budget.map(|b| std::time::Instant::now() + b);
+        let client = self
+            .client
+            .get_or_try_init(|| {
+                super::backend::connect_client(&self.config, Some(self.topology_events.clone()))
+            })
+            .await
+            .map_err(|e| SofError::Storage(e.to_string()))?;
+        let collection = client
+            .database(&self.config.database_name)
+            .collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
+
+        let id_bounds = if after.is_empty() {
+            doc! { "$lte": through }
+        } else {
+            doc! { "$gt": after, "$lte": through }
+        };
+        let mut filter = doc! {
+            "tenant_id": tenant.tenant_id().as_str(),
+            "resource_type": resource_type,
+            "is_deleted": false,
+            "id": id_bounds,
+        };
+        if let Some(version) = version {
+            filter.insert("fhir_version", version.as_mime_param());
+        }
+
+        let mut hint_name = initial_slice_hint(self.config.search_offloaded);
+        let cursor = loop {
+            let mut op = collection
+                .find(filter.clone())
+                .sort(doc! { "id": 1 })
+                .batch_size(self.config.sof_cursor_batch_size)
+                .hint(Hint::Name(hint_name.to_owned()));
+            if let Some(rem) = remaining_mongo_budget(deadline, "scan_range")? {
+                op = op.max_time(rem);
+            }
+            match op.await {
+                Ok(c) => break c,
+                Err(e)
+                    if hint_name == super::schema::RESOURCES_LIVENESS_INDEX
+                        && is_mongo_hint_rejected(&e) =>
+                {
+                    tracing::warn!(
+                        error = %e,
+                        hint = hint_name,
+                        fallback = RESOURCES_IDENTITY_INDEX,
+                        "Liveness index missing for scan_range; falling back to identity index"
+                    );
+                    hint_name = RESOURCES_IDENTITY_INDEX;
+                }
+                Err(e) if is_mongo_timeout_error(&e) => {
+                    return Err(SofError::Timeout(format!("scan_range: {e}")));
+                }
+                Err(e) => return Err(SofError::Storage(e.to_string())),
+            }
+        };
+
+        let tenant_owned = tenant.clone();
+        let resource_type = resource_type.to_string();
+
+        let scan_stream = stream::try_unfold(cursor, move |mut cursor| {
+            let tenant_owned = tenant_owned.clone();
+            let resource_type = resource_type.clone();
+            async move {
+                match cursor.advance().await {
+                    Err(e) if is_mongo_timeout_error(&e) => {
+                        Err(SofError::Timeout(format!("scan_range cursor: {e}")))
+                    }
+                    Err(e) => Err(SofError::Storage(e.to_string())),
+                    Ok(false) => Ok(None),
+                    Ok(true) => {
+                        let doc = cursor
+                            .deserialize_current()
+                            .map_err(|e| SofError::Storage(e.to_string()))?;
+                        let value =
+                            document_to_stored_resource(&doc, &tenant_owned, &resource_type)
+                                .map(StoredResource::into_content_with_meta)
+                                .map_err(|e| SofError::Storage(e.to_string()))?;
+                        Ok(Some((value, cursor)))
+                    }
+                }
+            }
+        });
+
+        Ok(Box::pin(scan_stream))
     }
 }
 
@@ -14125,6 +14303,10 @@ mod transient_abort_tests {
     /// MongoDB 9.0.8's wording of the same cache-overflow rollback (#2605).
     const CACHE_CAPACITY_OVERFLOW_112: &str = "Caused by :: Rollback ocurred while performing initial write to 'hfs.search_index_pending'. Reason: 'Cache capacity has overflown' :: Please retry your operation or multi-document transaction.";
 
+    /// MongoDB 9.0.8's wording of the oldest-pinned WiredTiger `-31800`
+    /// eviction rollback on an index insert.
+    const OLDEST_PINNED_112: &str = "Caused by :: WiredTigerIndexStandard::_insert: index: idx_history_type_updated; uri: table:index-0 -31800: Transaction has the oldest pinned transaction ID :: Please retry your operation or multi-document transaction.";
+
     /// A `WriteConflict` (112) the way a single write reports it: as a
     /// per-write error rather than a failed command.
     fn write_conflict_write_error(errmsg: &str) -> MongoError {
@@ -15649,6 +15831,10 @@ mod transient_abort_tests {
                 CACHE_CAPACITY_OVERFLOW_112,
             ),
             write_conflict_write_error(CACHE_CAPACITY_OVERFLOW_112),
+            insert_many_write_error_at(0, WRITE_CONFLICT_CODE, CACHE_CAPACITY_OVERFLOW_112),
+            command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", OLDEST_PINNED_112),
+            write_conflict_write_error(OLDEST_PINNED_112),
+            insert_many_write_error_at(0, WRITE_CONFLICT_CODE, OLDEST_PINNED_112),
         ] {
             assert!(is_eviction_rollback(&driver), "{driver}");
         }
@@ -15709,6 +15895,15 @@ mod transient_abort_tests {
             command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", EVICTION_112),
             command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", CACHE_OVERFLOW_112),
             write_conflict_write_error(CACHE_OVERFLOW_112),
+            command_error_with_message(
+                WRITE_CONFLICT_CODE,
+                "WriteConflict",
+                CACHE_CAPACITY_OVERFLOW_112,
+            ),
+            write_conflict_write_error(CACHE_CAPACITY_OVERFLOW_112),
+            command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", OLDEST_PINNED_112),
+            write_conflict_write_error(OLDEST_PINNED_112),
+            insert_many_write_error_at(0, WRITE_CONFLICT_CODE, OLDEST_PINNED_112),
         ] {
             let err =
                 internal_driver_error("Failed to insert deferred search index entries", driver);
@@ -15756,6 +15951,12 @@ mod transient_abort_tests {
             command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", EVICTION_112),
             command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", CACHE_OVERFLOW_112),
             write_conflict_write_error(CACHE_OVERFLOW_112),
+            command_error_with_message(
+                WRITE_CONFLICT_CODE,
+                "WriteConflict",
+                CACHE_CAPACITY_OVERFLOW_112,
+            ),
+            command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", OLDEST_PINNED_112),
             command_error(WRITE_CONFLICT_CODE, "WriteConflict"),
             command_error(2, "BadValue"),
             insert_many_write_error(11000),
@@ -17824,6 +18025,46 @@ mod single_write_topology_tests {
             }
             other => panic!("expected NoUsableServer, got {other:?}"),
         }
+    }
+
+    /// #2308: `replay_aborted_writes` stops after the first attempt when the
+    /// attempt fails with no usable server, independent of wall-clock timing.
+    #[tokio::test]
+    async fn replay_aborted_writes_does_not_replay_no_usable_server() {
+        let options = mongodb::options::ClientOptions::parse(
+            "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=200&connectTimeoutMS=200",
+        )
+        .await
+        .expect("client options");
+        let client = mongodb::Client::with_options(options).expect("lazy client");
+        let selection = client
+            .database("x")
+            .run_command(doc! { "ping": 1_i32 })
+            .await
+            .expect_err("nothing listens on port 1");
+        assert!(
+            matches!(
+                selection.kind.as_ref(),
+                MongoErrorKind::ServerSelection { .. }
+            ),
+            "{selection:?}"
+        );
+
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let result: StorageResult<()> = replay_aborted_writes("create", || {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let err =
+                internal_driver_error("Failed to check existence (session)", selection.clone());
+            async move { Err(err) }
+        })
+        .await;
+
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a server-selection failure must end replay_aborted_writes on the first attempt"
+        );
+        assert!(no_usable_server(&result.expect_err("selection error surfaces")).is_some());
     }
 
     /// A failed single-resource write attempt has its open transaction aborted

@@ -28,13 +28,14 @@
 //! [`helios_sof::sqlquery::prepare_native_sql`], which is the check that keeps
 //! it from naming anything but these relations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use helios_fhir::FhirVersion;
 use helios_sof::sqlquery::{
-    ColumnFhirType, NativeDialect, RESERVED_RELATION_PREFIX, SqlQueryError, SqlValue, TableSchema,
-    prepare_native_sql,
+    ColumnFhirType, NativeDialect, NativeSqlOptions, RESERVED_RELATION_PREFIX, SqlQueryError,
+    SqlValue, TableSchema, is_single_unjoined_table_query, prepare_native_sql,
+    prepare_native_sql_with_options,
 };
 use serde_json::Value;
 
@@ -45,8 +46,8 @@ use crate::core::sof_runner::{
 use super::compiler::SqlDialect;
 use super::decode::ColumnDecode;
 use super::emit::strip_trailing_order_by;
-use super::runtime::{RuntimeParam, SqlRunPlan, prepare_sql_run};
-use super::stored_view::{RID, StoredColumn};
+use super::prefilter::TokenPrefilterCandidate;
+use super::runtime::{RuntimeParam, prepare_sql_run_plan};
 
 /// Stored tables the compiled view SQL reads. A label or a CTE of the same
 /// name, defined beside the view in one `WITH` list, would be read in the
@@ -65,39 +66,14 @@ pub(super) enum NativeParam {
     Json(String),
 }
 
-/// A stored copy of a ViewDefinition's rows that a query may read in place of
-/// compiling the view (PostgreSQL; see `stored_view`).
-#[derive(Debug, Clone)]
-pub(super) struct StoredViewRef {
-    /// The table, schema-qualified and quoted.
-    pub table: String,
-    /// The view's column names; column `i` is stored as `c{i}`.
-    pub columns: Vec<String>,
-}
-
-/// Stored copies available to one query, by
-/// [`view_definition_key`](crate::core::sof_runner::view_definition_key).
-pub(super) type StoredViews = std::collections::HashMap<String, StoredViewRef>;
-
-/// A view with the same resource type and one column, the resource id: what
-/// the request's `patient`, `group` and `_since` select, compiled exactly as
-/// they are for the view itself.
-fn id_view(resource_type: &str) -> Value {
-    serde_json::json!({
-        "resourceType": "ViewDefinition",
-        "resource": resource_type,
-        "select": [{"column": [{"name": "id", "path": "getResourceKey()"}]}]
-    })
-}
-
 /// The statement and its bound slots.
 #[derive(Debug)]
 pub(super) struct ComposedQuery {
     pub sql: String,
     pub params: Vec<NativeParam>,
-    /// Whether the statement reads a stored copy of a view.
-    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-    pub used_stored: bool,
+    /// True when the subject SQL or any dependency SQL View contains a join
+    /// or subquery semi-/anti-join (`NativeSql::has_join`).
+    pub has_join: bool,
 }
 
 fn native_dialect(dialect: SqlDialect) -> NativeDialect {
@@ -120,12 +96,13 @@ fn quoted(name: &str) -> Result<String, SqlQueryError> {
 /// How a failure to compile or prepare a dependency view is reported: a view
 /// the backend cannot run is the Library's problem (`422`), not a server
 /// fault.
-fn view_error(display: &str, error: SofError) -> SqlQueryError {
+fn view_error(display: &str, error: SofError, peek: bool, timeout_secs: u64) -> SqlQueryError {
     match error {
         SofError::Uncompilable { .. } | SofError::InvalidViewDefinition(_) => {
             SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {error}"))
         }
         SofError::Unavailable(message) => SqlQueryError::SourceUnavailable(message),
+        SofError::Timeout(_) if peek => SqlQueryError::Timeout { secs: timeout_secs },
         other => SqlQueryError::SourceStream(format!("dependency view '{display}': {other}")),
     }
 }
@@ -137,21 +114,6 @@ fn view_error(display: &str, error: SofError) -> SqlQueryError {
 /// quoted identifier or a comment is copied unchanged: a JSON path such as
 /// `'$.name'` or `'$[0]'` is data, not a slot.
 pub(super) fn shift_slots(sql: &str, dialect: SqlDialect, offset: usize) -> String {
-    let marker = match dialect {
-        SqlDialect::Sqlite => '?',
-        SqlDialect::Postgres => '$',
-    };
-    map_slots(sql, dialect, |n| format!("{marker}{}", n + offset))
-}
-
-/// Replaces every bound-slot reference of compiled view SQL with what
-/// `replacement` returns for its number. Literals, quoted identifiers and
-/// comments are copied unchanged, as in [`shift_slots`].
-pub(super) fn map_slots(
-    sql: &str,
-    dialect: SqlDialect,
-    mut replacement: impl FnMut(usize) -> String,
-) -> String {
     let marker = match dialect {
         SqlDialect::Sqlite => '?',
         SqlDialect::Postgres => '$',
@@ -213,7 +175,8 @@ pub(super) fn map_slots(
                     n = n * 10 + chars[j].to_digit(10).expect("ascii digit") as usize;
                     j += 1;
                 }
-                out.push_str(&replacement(n));
+                out.push(marker);
+                out.push_str(&(n + offset).to_string());
                 i = j;
             }
             other => {
@@ -226,7 +189,7 @@ pub(super) fn map_slots(
 }
 
 /// The SQL type a declared column has inside a query, or `None` for text.
-pub(super) fn sql_type(dialect: SqlDialect, fhir_type: &ColumnFhirType) -> Option<&'static str> {
+fn sql_type(dialect: SqlDialect, fhir_type: &ColumnFhirType) -> Option<&'static str> {
     match (dialect, fhir_type) {
         (SqlDialect::Postgres, ColumnFhirType::Boolean) => Some("boolean"),
         (SqlDialect::Postgres, ColumnFhirType::Integer | ColumnFhirType::Integer64) => {
@@ -244,7 +207,7 @@ pub(super) fn sql_type(dialect: SqlDialect, fhir_type: &ColumnFhirType) -> Optio
 
 /// Turns raw column `raw` of a compiled view (see the module documentation)
 /// into the value a query sees for a column declared as `fhir_type`.
-pub(super) fn typed_column(
+fn typed_column(
     dialect: SqlDialect,
     raw: &str,
     fhir_type: &ColumnFhirType,
@@ -321,148 +284,76 @@ struct Composer<'a> {
     fhir_version: FhirVersion,
     tenant_id: &'a str,
     filters: ViewFilters,
+    peek: bool,
+    timeout_secs: u64,
     ctes: Vec<String>,
     params: Vec<NativeParam>,
     /// Lookup keys of every label defined so far, and of all labels of the
     /// query (what its SQL may name).
     labels: HashSet<String>,
-    stored: &'a StoredViews,
-    /// Whether any relation reads a stored copy.
-    used_stored: bool,
+    /// True when the query has only one dependency relation (no cross-view join
+    /// whose join selectivity could be skewed by pulling up `resources.id`).
+    single_relation: bool,
+    /// True once any dependency SQL View contains a join or semi-/anti-join.
+    has_join: bool,
+    /// Declared schemas for leaf ViewDefinition relations only, keyed by
+    /// `label_keys(dialect, label)`. Used by strictly-gated PostgreSQL planner
+    /// rewrites that require exact column types.
+    leaf_schemas: HashMap<String, TableSchema>,
 }
 
 impl Composer<'_> {
-    /// Defines `relation` over the stored copy of its view, when there is one
-    /// that has every column the query reads. Returns whether it did.
-    ///
-    /// The rows are the ones the live path computes: the table holds the
-    /// view's typed columns for every live resource, and the request's
-    /// filters select resource ids with the SQL the live path filters by.
-    async fn add_stored_view<F, Fut>(
-        &mut self,
-        relation: &NativeRelation,
-        view: &Value,
-        load_groups: &F,
-    ) -> Result<bool, SqlQueryError>
-    where
-        F: Fn(Vec<String>) -> Fut,
-        Fut: Future<Output = Result<Vec<Value>, SofError>>,
-    {
-        let Some(stored) = relation
-            .definition_key
-            .as_ref()
-            .and_then(|key| self.stored.get(key))
-        else {
-            return Ok(false);
-        };
-        let display = relation.display.as_str();
-        // The columns in the order the live path yields them (`SELECT *`
-        // shows it), first declaration of a repeated name only.
-        let compiled = SqlRunPlan::compile(view, self.dialect, self.fhir_version)
-            .and_then(|plan| plan.finish(self.tenant_id, &ViewFilters::default()))
-            .map_err(|e| view_error(display, e))?;
-        let mut seen = HashSet::new();
-        let mut projection = Vec::new();
-        for name in &compiled.query.columns {
-            if !seen.insert(name.as_str()) {
-                continue;
-            }
-            let Some(position) = stored.columns.iter().position(|c| c == name) else {
-                return Ok(false);
-            };
-            projection.push(format!(
-                "{} AS {}",
-                StoredColumn::storage_name(position),
-                quoted(name)?
-            ));
-        }
-        if projection.is_empty() {
-            return Ok(false);
-        }
-        let node = quoted(&relation.name)?;
-        let filters = &self.filters;
-        let filtered = !filters.patient.is_empty()
-            || !filters.group.is_empty()
-            || filters.since.is_some()
-            || filters.fhir_version.is_some();
-        let restriction = if filtered {
-            let resource_type = view.get("resource").and_then(Value::as_str).unwrap_or("");
-            let prepared = prepare_sql_run(
-                &id_view(resource_type),
-                self.dialect,
-                self.fhir_version,
-                self.tenant_id,
-                self.filters.clone(),
-                load_groups,
-            )
-            .await
-            .map_err(|e| view_error(display, e))?;
-            let Some(prepared) = prepared else {
-                let schema = TableSchema::try_from_view_definition(view).map_err(|e| {
-                    SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {e}"))
-                })?;
-                self.ctes.push(format!(
-                    "{node} AS ({})",
-                    empty_view(self.dialect, &schema)?
-                ));
-                return Ok(true);
-            };
-            let ids = shift_slots(
-                strip_trailing_order_by(&prepared.query.sql),
-                self.dialect,
-                self.params.len(),
-            );
-            self.params
-                .extend(prepared.params.into_iter().map(NativeParam::Runtime));
-            format!(" WHERE {RID} IN (\n{ids}\n)")
-        } else {
-            String::new()
-        };
-        self.ctes.push(format!(
-            "{node} AS (SELECT {} FROM {}{restriction})",
-            projection.join(", "),
-            stored.table
-        ));
-        self.used_stored = true;
-        Ok(true)
-    }
-
-    async fn add_view<F, Fut>(
+    async fn add_view<F, Fut, P, PFut>(
         &mut self,
         index: usize,
         relation: &NativeRelation,
         view: &Value,
         load_groups: &F,
+        resolve_prefilter: &P,
     ) -> Result<(), SqlQueryError>
     where
         F: Fn(Vec<String>) -> Fut,
         Fut: Future<Output = Result<Vec<Value>, SofError>>,
+        P: Fn(TokenPrefilterCandidate) -> PFut,
+        PFut: Future<Output = Result<Option<Vec<String>>, SqlQueryError>>,
     {
-        if self.add_stored_view(relation, view, load_groups).await? {
-            return Ok(());
-        }
         let display = relation.display.as_str();
         let schema = TableSchema::try_from_view_definition(view).map_err(|e| {
             SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {e}"))
         })?;
+        for label in &relation.labels {
+            for key in label_keys(self.dialect, label) {
+                self.leaf_schemas.insert(key, schema.clone());
+            }
+        }
         let node = quoted(&relation.name)?;
-        let prepared = prepare_sql_run(
-            view,
-            self.dialect,
-            self.fhir_version,
-            self.tenant_id,
-            self.filters.clone(),
-            load_groups,
-        )
-        .await
-        .map_err(|e| view_error(display, e))?;
-        let Some(prepared) = prepared else {
+        let filters = ViewFilters {
+            slice: relation.slice.clone(),
+            ..self.filters.clone()
+        };
+        let allow_prefilter = !self.peek && relation.slice.is_none();
+        let Some((plan, resolved_filters)) =
+            prepare_sql_run_plan(view, self.dialect, self.fhir_version, filters, load_groups)
+                .await
+                .map_err(|e| view_error(display, e, self.peek, self.timeout_secs))?
+        else {
             self.ctes.push(format!(
                 "{node} AS ({})",
                 empty_view(self.dialect, &schema)?
             ));
             return Ok(());
         };
+        let prefilter_ids = if allow_prefilter && resolved_filters.slice.is_none() {
+            match plan.token_prefilter_candidate() {
+                Some(cand) => resolve_prefilter(cand).await?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let prepared = plan
+            .finish_with_prefilter(self.tenant_id, &resolved_filters, prefilter_ids)
+            .map_err(|e| view_error(display, e, self.peek, self.timeout_secs))?;
         let compiled = prepared.query;
         if compiled.columns.is_empty() {
             return Err(SqlQueryError::MalformedLibrary(format!(
@@ -487,6 +378,7 @@ impl Composer<'_> {
         // the row runners' JSON objects.
         let mut seen = HashSet::new();
         let mut projection = Vec::with_capacity(compiled.columns.len());
+        let mut output_names = Vec::with_capacity(compiled.columns.len());
         for (i, name) in compiled.columns.iter().enumerate() {
             if !seen.insert(name.as_str()) {
                 continue;
@@ -498,20 +390,91 @@ impl Composer<'_> {
                 .map(|c| c.fhir_type.clone())
                 .unwrap_or_else(|| ColumnFhirType::String("string".to_string()));
             let decode = compiled.column_decodes.get(i).copied().unwrap_or_default();
+            let qname = quoted(name)?;
             projection.push(format!(
-                "{} AS {}",
+                "{} AS {qname}",
                 typed_column(self.dialect, &raw_columns[i], &fhir_type, decode),
-                quoted(name)?
             ));
+            output_names.push(qname);
         }
         self.ctes.push(format!(
             "{raw}({}) AS (\n{view_sql}\n)",
             raw_columns.join(", ")
         ));
-        self.ctes.push(format!(
-            "{node} AS (SELECT {} FROM {raw})",
-            projection.join(", ")
-        ));
+        match self.dialect {
+            SqlDialect::Postgres => {
+                // Skip the barrier when:
+                // 1. This is a single-relation query and the view never touches
+                //    `resources.data` (e.g. an `id`-only or constant-only
+                //    fallback for `SELECT COUNT(*)`): omitting
+                //    `generate_series(1, 1)` lets PostgreSQL pull up the scan
+                //    and run a direct Index-Only Scan without `ProjectSet`.
+                //    Multi-relation queries keep the barrier even on `id`-only
+                //    views: pulling `resources.id` into a join exposes its
+                //    table-wide `ndistinct = -1` against default `ndistinct =
+                //    200` on JSONB join keys, causing ~100x join-row
+                //    underestimates and spilling `GroupAggregate` sorts to disk
+                //    instead of choosing `Partial HashAggregate`.
+                // 2. The view already occupies all `MaxTupleAttributeNumber`
+                //    (1664) subquery targetlist entries, so an extra barrier
+                //    column would exceed PostgreSQL's column limit.
+                const PG_MAX_TARGET_COLUMNS: usize = 1664;
+                if (self.single_relation && !compiled.reads_resource_data)
+                    || output_names.len() >= PG_MAX_TARGET_COLUMNS
+                {
+                    self.ctes.push(format!(
+                        "{node} AS (SELECT {} FROM {raw})",
+                        projection.join(", "),
+                    ));
+                } else {
+                    // Pick a barrier column alias that cannot collide with any
+                    // projected column name of this view (case-insensitively).
+                    let mut barrier = format!("{RESERVED_RELATION_PREFIX}barrier");
+                    while seen.iter().any(|col| col.eq_ignore_ascii_case(&barrier)) {
+                        barrier.push('_');
+                    }
+                    let qbarrier = quoted(&barrier)?;
+                    let qsub = quoted(&format!("{RESERVED_RELATION_PREFIX}p_{index}"))?;
+                    // PostgreSQL narrow-projection barrier: placing
+                    // `pg_catalog.generate_series(1, 1)` in the inner
+                    // targetlist sets `hasTargetSRFs = true` with an exact
+                    // `rows = 1` planner support function, `IMMUTABLE`, and
+                    // `PARALLEL SAFE`. This produces three measured planner
+                    // effects (pinned by plan tests on PostgreSQL 16 and 18 in
+                    // `postgres_native`):
+                    //
+                    // 1. Blocks `pull_up_simple_subquery`, keeping the full
+                    //    `r.data` JSONB document out of Hash Joins, Sorts, and
+                    //    HashAggregates so only the narrow projected columns
+                    //    cross the view boundary.
+                    // 2. Fixes the 1-group cardinality collapse caused by the
+                    //    1-row lateral `jsonb_extract_path` scan:
+                    //    `estimate_num_groups` sizes `GROUP BY` from the
+                    //    subquery's row estimate instead of `rows = 1`,
+                    //    yielding hash/merge joins without needing
+                    //    `enable_nestloop = off`.
+                    // 3. Stays `PARALLEL SAFE` (`Parallel Seq/Index Scan`,
+                    //    `Parallel Hash Join`, `Parallel Partial
+                    //    HashAggregate`) while PostgreSQL still pushes outer
+                    //    `WHERE` predicates on non-SRF columns down past the
+                    //    barrier into the view scan.
+                    //
+                    // The outer `SELECT` drops the barrier column so `SELECT *`
+                    // on the view's label never exposes it.
+                    self.ctes.push(format!(
+                        "{node} AS (SELECT {} FROM (SELECT {}, pg_catalog.generate_series(1, 1) AS {qbarrier} FROM {raw}) AS {qsub})",
+                        output_names.join(", "),
+                        projection.join(", "),
+                    ));
+                }
+            }
+            SqlDialect::Sqlite => {
+                self.ctes.push(format!(
+                    "{node} AS (SELECT {} FROM {raw})",
+                    projection.join(", ")
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -524,6 +487,7 @@ impl Composer<'_> {
             self.params.len() + 1,
         )
         .map_err(|e| in_sql_view(&relation.display, e))?;
+        self.has_join |= prepared.has_join;
         self.ctes.push(format!(
             "{} AS (\n{}\n)",
             quoted(&relation.name)?,
@@ -607,20 +571,57 @@ fn in_sql_view(display: &str, error: SqlQueryError) -> SqlQueryError {
 
 /// Builds the one statement that runs `query` in a `dialect` database for
 /// `tenant_id`. `load_groups` fetches the Group documents a `group` filter
-/// names. A ViewDefinition with an entry in `stored` is read from that table
-/// instead of being compiled.
+/// names.
 pub(super) async fn compose<F, Fut>(
     dialect: SqlDialect,
     fhir_version: FhirVersion,
     tenant_id: &str,
     query: &NativeSqlQuery,
-    stored: &StoredViews,
     load_groups: F,
 ) -> Result<ComposedQuery, SqlQueryError>
 where
     F: Fn(Vec<String>) -> Fut,
     Fut: Future<Output = Result<Vec<Value>, SofError>>,
 {
+    compose_with_prefilter(
+        dialect,
+        fhir_version,
+        tenant_id,
+        query,
+        load_groups,
+        |_| async { Ok(None) },
+    )
+    .await
+}
+
+/// Returns `true` when `query` is a full, non-peek, non-export, non-sliced SQL
+/// Query (eligible for full-mode PostgreSQL planner rewrites and guards).
+pub(super) fn is_full_sql_query(query: &NativeSqlQuery) -> bool {
+    !query.peek && !query.export && query.relations.iter().all(|r| r.slice.is_none())
+}
+
+/// Like [`compose`], invoking `resolve_prefilter` for each non-peek,
+/// non-sliced dependency ViewDefinition that carries a selective clinical token
+/// equality candidate.
+pub(super) async fn compose_with_prefilter<F, Fut, P, PFut>(
+    dialect: SqlDialect,
+    fhir_version: FhirVersion,
+    tenant_id: &str,
+    query: &NativeSqlQuery,
+    load_groups: F,
+    resolve_prefilter: P,
+) -> Result<ComposedQuery, SqlQueryError>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<Value>, SofError>>,
+    P: Fn(TokenPrefilterCandidate) -> PFut,
+    PFut: Future<Output = Result<Option<Vec<String>>, SqlQueryError>>,
+{
+    if query.filters.slice.is_some() {
+        return Err(SqlQueryError::Internal(
+            "slice filters are not supported on NativeSqlQuery.filters".to_string(),
+        ));
+    }
     let mut labels = HashSet::new();
     for relation in &query.relations {
         for label in &relation.labels {
@@ -646,33 +647,55 @@ where
             limit: None,
             ..query.filters.clone()
         },
+        peek: query.peek,
+        timeout_secs: query.timeout.as_secs(),
         ctes: Vec::new(),
         params: Vec::new(),
         labels,
-        stored,
-        used_stored: false,
+        single_relation: query.relations.len() == 1 && is_single_unjoined_table_query(&query.sql),
+        has_join: false,
+        leaf_schemas: HashMap::new(),
     };
     for (index, relation) in query.relations.iter().enumerate() {
         match &relation.source {
             NativeRelationSource::View(view) => {
                 composer
-                    .add_view(index, relation, view, &load_groups)
+                    .add_view(index, relation, view, &load_groups, &resolve_prefilter)
                     .await?
             }
-            NativeRelationSource::Sql(sql) => composer.add_sql_view(relation, sql)?,
+            NativeRelationSource::Sql(sql) => {
+                if relation.slice.is_some() {
+                    return Err(SqlQueryError::Internal(format!(
+                        "slice filter is not valid on SQL View relation '{}'",
+                        relation.name
+                    )));
+                }
+                composer.add_sql_view(relation, sql)?
+            }
             NativeRelationSource::Rows { columns, rows } => {
+                if relation.slice.is_some() {
+                    return Err(SqlQueryError::Internal(format!(
+                        "slice filter is not valid on Rows relation '{}'",
+                        relation.name
+                    )));
+                }
                 composer.add_rows(relation, columns, rows)?
             }
         }
         composer.add_labels(relation)?;
     }
 
-    let subject = prepare_native_sql(
+    let allow_pg_rewrites = dialect == SqlDialect::Postgres && is_full_sql_query(query);
+    let subject = prepare_native_sql_with_options(
         &query.sql,
         native_dialect(dialect),
         &composer.labels,
         &query.bindings,
         composer.params.len() + 1,
+        NativeSqlOptions {
+            materialize_expensive_join_ctes: allow_pg_rewrites,
+            eager_agg_schemas: allow_pg_rewrites.then_some(&composer.leaf_schemas),
+        },
     )?;
     for name in &subject.cte_names {
         let lower = name.to_lowercase();
@@ -693,7 +716,6 @@ where
             .push(NativeParam::User(query.bindings[*index].value.clone()));
     }
 
-    let used_stored = composer.used_stored;
     let mut ctes = composer.ctes;
     ctes.extend(subject.ctes);
     let sql = if ctes.is_empty() {
@@ -709,7 +731,7 @@ where
     Ok(ComposedQuery {
         sql,
         params: composer.params,
-        used_stored,
+        has_join: composer.has_join || subject.has_join,
     })
 }
 
@@ -739,5 +761,624 @@ mod tests {
         assert_eq!(label_keys(SqlDialect::Postgres, "Obs"), vec!["obs", "Obs"]);
         assert_eq!(label_keys(SqlDialect::Postgres, "obs"), vec!["obs"]);
         assert_eq!(label_keys(SqlDialect::Sqlite, "Obs"), vec!["obs"]);
+    }
+
+    #[tokio::test]
+    async fn postgres_view_cte_wraps_projection_with_hidden_barrier() {
+        let view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "__sof_barrier", "path": "gender", "type": "code"}
+            ]}]
+        });
+        let query = NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "patients".to_string(),
+                labels: vec!["patients".to_string()],
+                source: NativeRelationSource::View(view),
+                slice: None,
+            }],
+            sql: "SELECT * FROM patients".to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 10,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        };
+        let pg = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg.sql.contains(
+                "\"__sof_node_0\" AS (SELECT \"id\", \"__sof_barrier\" FROM (SELECT \"c0\" AS \"id\", \"c1\" AS \"__sof_barrier\", pg_catalog.generate_series(1, 1) AS \"__sof_barrier_\" FROM \"__sof_raw_0\") AS \"__sof_p_0\")"
+            ),
+            "{}",
+            pg.sql
+        );
+
+        let sqlite = compose(
+            SqlDialect::Sqlite,
+            FhirVersion::default_enabled(),
+            "t",
+            &query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(!sqlite.sql.contains("generate_series"), "{}", sqlite.sql);
+    }
+
+    #[tokio::test]
+    async fn postgres_barrier_is_omitted_at_1664_column_limit() {
+        let mut cols: Vec<Value> = (0..1663)
+            .map(|i| serde_json::json!({"name": format!("c_{i}"), "path": "id", "type": "id"}))
+            .collect();
+        // Include one `r.data`-reading column so this test exercises the 1664
+        // targetlist limit rather than the zero-`r.data` barrier skip.
+        cols.push(serde_json::json!({"name": "c_1663", "path": "gender", "type": "code"}));
+        let view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": cols}]
+        });
+        let query = NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "wide".to_string(),
+                labels: vec!["wide".to_string()],
+                source: NativeRelationSource::View(view),
+                slice: None,
+            }],
+            sql: "SELECT * FROM wide LIMIT 1".to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 1,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        };
+        let pg = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !pg.sql.contains("generate_series"),
+            "1664-column view must skip barrier to avoid PG MaxTupleAttributeNumber error"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_barrier_is_omitted_for_single_relation_zero_data_views_only() {
+        let id_only = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"}
+            ]}]
+        });
+        let const_only = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "marker", "path": "'1'", "type": "string"}
+            ]}]
+        });
+        let filtered_on_data = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "where": [{"path": "gender = 'female'"}],
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"}
+            ]}]
+        });
+        let single_query = |label: &str, view: Value| NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: label.to_string(),
+                labels: vec![label.to_string()],
+                source: NativeRelationSource::View(view),
+                slice: None,
+            }],
+            sql: format!("SELECT COUNT(*) FROM {label}"),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 10,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        };
+
+        let pg_id = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &single_query("p", id_only.clone()),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg_id
+                .sql
+                .contains("\"__sof_node_0\" AS (SELECT \"c0\" AS \"id\" FROM \"__sof_raw_0\")"),
+            "single-relation id-only view should omit generate_series barrier:\n{}",
+            pg_id.sql
+        );
+
+        let pg_const = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &single_query("o", const_only.clone()),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg_const
+                .sql
+                .contains("\"__sof_node_0\" AS (SELECT \"c0\" AS \"marker\" FROM \"__sof_raw_0\")"),
+            "single-relation constant-only view should omit generate_series barrier:\n{}",
+            pg_const.sql
+        );
+
+        let pg_filtered = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &single_query("f", filtered_on_data),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg_filtered.sql.contains("pg_catalog.generate_series(1, 1)"),
+            "view with WHERE reading r.data must keep generate_series barrier:\n{}",
+            pg_filtered.sql
+        );
+
+        // Multi-relation query must KEEP the barrier even on an id-only view
+        // to avoid join-selectivity underestimates from `resources.id`'s
+        // table-wide ndistinct=-1.
+        let joined_query = NativeSqlQuery {
+            relations: vec![
+                NativeRelation {
+                    name: "__sof_node_0".to_string(),
+                    display: "p".to_string(),
+                    labels: vec!["p".to_string()],
+                    source: NativeRelationSource::View(id_only),
+                    slice: None,
+                },
+                NativeRelation {
+                    name: "__sof_node_1".to_string(),
+                    display: "o".to_string(),
+                    labels: vec!["o".to_string()],
+                    source: NativeRelationSource::View(const_only),
+                    slice: None,
+                },
+            ],
+            sql: "SELECT p.id, COUNT(o.marker) FROM p LEFT JOIN o ON o.marker = p.id GROUP BY 1"
+                .to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 10,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        };
+        let pg_joined = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &joined_query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg_joined.sql.contains("pg_catalog.generate_series(1, 1)"),
+            "multi-relation query must keep generate_series barrier on id-only views:\n{}",
+            pg_joined.sql
+        );
+    }
+
+    #[tokio::test]
+    async fn cte_materialization_applies_only_to_non_peek_non_export_non_sliced_postgres() {
+        let orders = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "ServiceRequest",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "order_id", "path": "id", "type": "id"},
+                {"name": "stay_id", "path": "encounter.getReferenceKey()", "type": "string"},
+                {"name": "ordered_at", "path": "authoredOn", "type": "dateTime"}
+            ]}]
+        });
+        let stays = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Encounter",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "stay_id", "path": "id", "type": "id"},
+                {"name": "discharged_at", "path": "period.end", "type": "dateTime"}
+            ]}]
+        });
+        let sql = "\
+            WITH parsed AS ( \
+                SELECT o.order_id, o.stay_id, \
+                       CASE WHEN regexp_like(o.ordered_at, '^20[0-9]{2}') THEN CAST(o.ordered_at AS TIMESTAMPTZ) END AS ordered_ts, \
+                       CASE WHEN regexp_like(s.discharged_at, '^20[0-9]{2}') THEN CAST(s.discharged_at AS TIMESTAMPTZ) END AS discharged_ts \
+                FROM orders o JOIN stays s ON s.stay_id = o.stay_id \
+            ), \
+            filtered AS (SELECT * FROM parsed WHERE ordered_ts < discharged_ts) \
+            SELECT count(*), min(discharged_ts - ordered_ts) FROM filtered";
+        let base_query =
+            |peek: bool, export: bool, slice: Option<crate::core::sof_runner::ViewSlice>| {
+                NativeSqlQuery {
+                    relations: vec![
+                        NativeRelation {
+                            name: "__sof_node_0".to_string(),
+                            display: "orders".to_string(),
+                            labels: vec!["orders".to_string()],
+                            source: NativeRelationSource::View(orders.clone()),
+                            slice,
+                        },
+                        NativeRelation {
+                            name: "__sof_node_1".to_string(),
+                            display: "stays".to_string(),
+                            labels: vec!["stays".to_string()],
+                            source: NativeRelationSource::View(stays.clone()),
+                            slice: None,
+                        },
+                    ],
+                    sql: sql.to_string(),
+                    bindings: Vec::new(),
+                    filters: ViewFilters::default(),
+                    max_rows: 100,
+                    timeout: std::time::Duration::from_secs(30),
+                    peek,
+                    peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+                    export,
+                }
+            };
+
+        let pg_full = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &base_query(false, false, None),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg_full.sql.contains("parsed AS MATERIALIZED ("),
+            "full non-peek PG query should materialize eligible join+regex CTE:\n{}",
+            pg_full.sql
+        );
+
+        let pg_peek = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &base_query(true, false, None),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !pg_peek.sql.contains("AS MATERIALIZED"),
+            "peek query must never materialize CTEs:\n{}",
+            pg_peek.sql
+        );
+
+        let pg_export = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &base_query(false, true, None),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !pg_export.sql.contains("AS MATERIALIZED"),
+            "export query must never materialize CTEs:\n{}",
+            pg_export.sql
+        );
+
+        let pg_sliced = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &base_query(
+                false,
+                false,
+                Some(crate::core::sof_runner::ViewSlice::Range {
+                    after: "a".to_string(),
+                    through: "z".to_string(),
+                }),
+            ),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !pg_sliced.sql.contains("AS MATERIALIZED"),
+            "sliced query must never materialize CTEs:\n{}",
+            pg_sliced.sql
+        );
+
+        // A Library's SQL may not call `regexp_like` on SQLite (#3397), so the
+        // SQLite case keeps the same CTE shape with `LIKE`.
+        let mut sqlite_query = base_query(false, false, None);
+        sqlite_query.sql = sql
+            .replace(
+                "regexp_like(o.ordered_at, '^20[0-9]{2}')",
+                "o.ordered_at LIKE '20%'",
+            )
+            .replace(
+                "regexp_like(s.discharged_at, '^20[0-9]{2}')",
+                "s.discharged_at LIKE '20%'",
+            );
+        assert!(!sqlite_query.sql.contains("regexp_like"));
+        let sqlite_full = compose(
+            SqlDialect::Sqlite,
+            FhirVersion::default_enabled(),
+            "t",
+            &sqlite_query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !sqlite_full.sql.contains("AS MATERIALIZED"),
+            "SQLite query must never materialize CTEs:\n{}",
+            sqlite_full.sql
+        );
+    }
+
+    #[tokio::test]
+    async fn double_eager_agg_applies_only_to_non_peek_non_export_non_sliced_postgres() {
+        let obs = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "subject_id", "path": "subject.reference", "type": "string"},
+                {"name": "category_code", "path": "category.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let proc = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Procedure",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "subject_id", "path": "subject.reference", "type": "string"}
+            ]}]
+        });
+        let sql = "SELECT o.category_code, COUNT(*) AS n \
+                   FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
+                   GROUP BY o.category_code";
+        let make = |peek: bool, export: bool, slice: Option<crate::core::sof_runner::ViewSlice>| {
+            NativeSqlQuery {
+                relations: vec![
+                    NativeRelation {
+                        name: "__sof_node_0".to_string(),
+                        display: "obs".to_string(),
+                        labels: vec!["obs".to_string()],
+                        source: NativeRelationSource::View(obs.clone()),
+                        slice,
+                    },
+                    NativeRelation {
+                        name: "__sof_node_1".to_string(),
+                        display: "proc".to_string(),
+                        labels: vec!["proc".to_string()],
+                        source: NativeRelationSource::View(proc.clone()),
+                        slice: None,
+                    },
+                ],
+                sql: sql.to_string(),
+                bindings: Vec::new(),
+                filters: ViewFilters::default(),
+                max_rows: 100,
+                timeout: std::time::Duration::from_secs(30),
+                peek,
+                peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+                export,
+            }
+        };
+
+        let pg_full = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &make(false, false, None),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg_full.sql.contains("\"__sof_ea_g\"") && pg_full.sql.contains("\"__sof_ea_m\""),
+            "full PG grouped COUNT(*) join should apply double eager agg:\n{}",
+            pg_full.sql
+        );
+
+        for (label, dialect, q) in [
+            ("peek", SqlDialect::Postgres, make(true, false, None)),
+            ("export", SqlDialect::Postgres, make(false, true, None)),
+            (
+                "sliced",
+                SqlDialect::Postgres,
+                make(
+                    false,
+                    false,
+                    Some(crate::core::sof_runner::ViewSlice::Range {
+                        after: "a".into(),
+                        through: "z".into(),
+                    }),
+                ),
+            ),
+            ("sqlite", SqlDialect::Sqlite, make(false, false, None)),
+        ] {
+            let composed = compose(
+                dialect,
+                FhirVersion::default_enabled(),
+                "t",
+                &q,
+                |_| async { Ok(Vec::new()) },
+            )
+            .await
+            .unwrap();
+            assert!(
+                !composed.sql.contains("__sof_ea_g"),
+                "{label} must never apply double eager agg:\n{}",
+                composed.sql
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn self_join_on_single_zero_data_view_keeps_generate_series_barrier() {
+        let id_only_view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "name": "p",
+            "resource": "Patient",
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let make = |sql: &str| NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "p".to_string(),
+                labels: vec!["p".to_string()],
+                source: NativeRelationSource::View(id_only_view.clone()),
+                slice: None,
+            }],
+            sql: sql.to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        };
+
+        // Single unjoined scan omits the barrier for direct Index-Only Scan.
+        let single = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &make("SELECT COUNT(*) FROM p"),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !single.sql.contains("generate_series(1, 1)"),
+            "unjoined single-view COUNT(*) should omit barrier:\n{}",
+            single.sql
+        );
+
+        // Self-join and CTE self-join over the single relation must keep the barrier.
+        for joined_sql in [
+            "SELECT COUNT(*) FROM p a JOIN p b ON a.id = b.id",
+            "WITH q AS NOT MATERIALIZED (SELECT id FROM p) SELECT COUNT(*) FROM q a JOIN q b ON a.id = lower(b.id)",
+        ] {
+            let joined = compose(
+                SqlDialect::Postgres,
+                FhirVersion::default_enabled(),
+                "t",
+                &make(joined_sql),
+                |_| async { Ok(Vec::new()) },
+            )
+            .await
+            .unwrap();
+            assert!(
+                joined.sql.contains("generate_series(1, 1)"),
+                "joined query over single zero-data view must keep barrier:\n{joined_sql}\n{}",
+                joined.sql
+            );
+            assert!(joined.has_join, "joined query must set has_join=true");
+        }
+        assert!(
+            !single.has_join,
+            "single-table COUNT(*) must keep has_join=false"
+        );
+    }
+
+    #[tokio::test]
+    async fn composed_has_join_propagates_from_dependency_sql_views() {
+        let view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "status": "active",
+            "resource": "Patient",
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let query = NativeSqlQuery {
+            relations: vec![
+                NativeRelation {
+                    name: "__sof_node_0".to_string(),
+                    display: "p".to_string(),
+                    labels: vec!["p".to_string()],
+                    source: NativeRelationSource::View(view),
+                    slice: None,
+                },
+                NativeRelation {
+                    name: "__sof_node_1".to_string(),
+                    display: "joined_sv".to_string(),
+                    labels: vec!["joined_sv".to_string()],
+                    source: NativeRelationSource::Sql(
+                        "SELECT a.id FROM p a JOIN p b ON a.id = b.id".to_string(),
+                    ),
+                    slice: None,
+                },
+            ],
+            sql: "SELECT COUNT(*) FROM joined_sv".to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        };
+        let composed = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            composed.has_join,
+            "join inside dependency SqlView must propagate to ComposedQuery::has_join"
+        );
     }
 }

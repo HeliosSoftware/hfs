@@ -4,7 +4,14 @@
 //! `READ ONLY` transaction with `statement_timeout` set to the query's time
 //! limit, the layer below the SQL check of `helios_sof::sqlquery::native`:
 //! whatever the statement contains, PostgreSQL refuses a write and stops it
-//! at the limit.
+//! at the limit. JIT thresholds are raised to `50_000_000` for the statement's
+//! transaction (`apply_planner_guards`): normal composed JSONB/view queries
+//! (cost ~10k–2M) avoid LLVM compilation overhead while genuinely massive
+//! nested-loop plans (cost >= 50M) still receive optimized+inlined JIT. On
+//! PostgreSQL 18+, full (non-peek, non-export, non-sliced, non-compartment)
+//! join queries also set `enable_nestloop = off` transaction-locally so
+//! multi-predicate JSONB selectivity collapse does not trap joins in nested
+//! loops.
 //!
 //! At most `max_rows` rows are returned: the statement runs as
 //! `SELECT * FROM (<statement>) AS hfs_query_result LIMIT <max_rows>`, so the
@@ -19,333 +26,494 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use deadpool_postgres::{GenericClient, Pool};
+use deadpool_postgres::Pool;
 use helios_fhir::FhirVersion;
 use helios_sof::sqlquery::{ColumnFhirType, QueryResult, SqlQueryError, SqlValue};
 use serde_json::Value;
-
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
 
-use crate::core::sof_runner::{
-    NativeRelation, NativeRelationSource, NativeSqlQuery, view_definition_key,
-};
+use crate::backends::postgres::tls::PostgresTlsConnector;
+use crate::core::sof_runner::{NativeRelationSource, NativeSqlQuery, PeekOrder, SofError};
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
-use super::native_query::{NativeParam, StoredViewRef, StoredViews, compose};
-use super::postgres::{PgParam, box_params, load_group_documents};
-use super::stored_view::{CATALOG_TABLE, STALE_TABLE, StoredViewsState, qualified_table};
+use super::native_query::{NativeParam, compose, compose_with_prefilter, is_full_sql_query};
+use super::postgres::{
+    PgCancelGuard, PgParam, box_params, load_group_documents, load_group_documents_on_client,
+};
+use super::prefilter::{PrefilterContext, PrefilterOutcome, resolve_pg_prefilter};
 
-/// Stored copies of the query's ViewDefinitions that are complete as of the
-/// transaction's snapshot: built (`ready`) with the FHIR version this runner
-/// compiles with, and with no bulk load of their resource type waiting for a
-/// rebuild.
-async fn stored_views(
-    tx: &tokio_postgres::Transaction<'_>,
-    tenant_id: &str,
-    fhir_version: FhirVersion,
-    keys: &[String],
-) -> Result<StoredViews, tokio_postgres::Error> {
-    let rows = tx
-        .query(
-            &format!(
-                "SELECT s.definition_key, s.table_name, s.columns
-                   FROM {CATALOG_TABLE} s
-                  WHERE s.tenant_id = $1
-                    AND s.definition_key = ANY($2)
-                    AND s.fhir_version = $3
-                    AND s.status = 'ready'
-                    AND s.table_name IS NOT NULL
-                    AND NOT EXISTS (SELECT 1 FROM {STALE_TABLE} d
-                                     WHERE d.tenant_id = s.tenant_id
-                                       AND d.resource_type = s.resource_type)"
-            ),
-            &[&tenant_id, &keys, &fhir_version.as_mime_param()],
-        )
-        .await?;
-    let mut stored = StoredViews::new();
-    for row in rows {
-        let key: String = row.get(0);
-        let table: String = row.get(1);
-        let columns: Value = row.get(2);
-        let Some(columns) = columns.as_array().map(|names| {
-            names
-                .iter()
-                .filter_map(|name| name.as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-        }) else {
-            continue;
-        };
-        stored.insert(
-            key,
-            StoredViewRef {
-                table: qualified_table(&table),
-                columns,
-            },
-        );
+/// Remaining whole milliseconds until `deadline`, or [`SqlQueryError::Timeout`]
+/// once the deadline has passed (or fewer than 1 ms remain, since PostgreSQL
+/// `statement_timeout = 0` disables the limit and we never run a 1 ms
+/// statement past the budget).
+fn remaining_ms(deadline: Instant, secs: u64) -> Result<u64, SqlQueryError> {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(SqlQueryError::Timeout { secs });
+    };
+    let ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+    if ms == 0 {
+        return Err(SqlQueryError::Timeout { secs });
     }
-    Ok(stored)
+    Ok(ms)
 }
 
-/// How often a query that waits for a stored view looks again.
-const BUILD_POLL: Duration = Duration::from_millis(100);
-
-/// A ViewDefinition of the query that may be a stored one: its resource id
-/// and [`view_definition_key`].
-struct Candidate {
-    id: String,
-    key: String,
-}
-
-/// How much longer to wait for the stored copies of `candidates`: the time
-/// left until the newest ViewDefinition whose copy is still to be built was
-/// written `wait` ago. `None` when there is nothing to wait for.
+/// Wraps the composed statement with the row limit and, when requested, the
+/// canonical peek row order.
 ///
-/// A copy is on its way when the ViewDefinition is stored in the tenant with
-/// the content the query uses and the catalog does not know that content yet,
-/// or is building it. A view that failed or cannot be stored, and a resource
-/// type a bulk load is writing, is not waited for, and neither is an inline
-/// view (no such resource).
-async fn builds_to_wait_for(
-    client: &impl GenericClient,
-    tenant_id: &str,
-    fhir_version: FhirVersion,
-    candidates: &[Candidate],
-    wait: Duration,
-) -> Result<Option<Duration>, tokio_postgres::Error> {
-    let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
-    let keys: Vec<&str> = candidates.iter().map(|c| c.key.as_str()).collect();
-    let rows = client
-        .query(
-            &format!(
-                "SELECT w.key, r.data,
-                        EXTRACT(EPOCH FROM (clock_timestamp() - r.last_updated))::float8
-                   FROM unnest($2::text[], $3::text[]) AS w(id, key)
-                   JOIN resources r
-                     ON r.tenant_id = $1 AND r.resource_type = 'ViewDefinition'
-                    AND r.id = w.id AND r.is_deleted = false
-                   LEFT JOIN {CATALOG_TABLE} s
-                     ON s.tenant_id = $1 AND s.view_id = w.id AND s.definition_key = w.key
-                  WHERE (s.status IS NULL OR s.status IN ('building', 'catchup'))
-                    AND clock_timestamp() - r.last_updated
-                        < make_interval(secs => $4::float8)
-                    AND NOT EXISTS (SELECT 1 FROM {CATALOG_TABLE} c
-                                     WHERE c.tenant_id = $1 AND c.definition_key = w.key
-                                       AND c.fhir_version = $5 AND c.status = 'ready')
-                    AND NOT EXISTS (SELECT 1 FROM {STALE_TABLE} d
-                                     WHERE d.tenant_id = $1
-                                       AND d.resource_type = r.data->>'resource')"
-            ),
-            &[
-                &tenant_id,
-                &ids,
-                &keys,
-                &wait.as_secs_f64(),
-                &fhir_version.as_mime_param(),
-            ],
-        )
-        .await?;
-    let mut left: Option<Duration> = None;
-    for row in rows {
-        let key: String = row.get(0);
-        let stored: Value = row.get(1);
-        let age: f64 = row.get(2);
-        if view_definition_key(&stored) == key {
-            // `last_updated` is the writing node's clock; one that is ahead
-            // of the database's must not stretch the wait.
-            let remaining = wait.saturating_sub(Duration::from_secs_f64(age.max(0.0)));
-            left = left.max(Some(remaining));
+/// The canonical branch uses `ORDER BY ROW(__hfs_peek_q.*)::text COLLATE "C"`:
+/// - `__hfs_peek_q.*` is a range-table-qualified star expansion, so PostgreSQL
+///   always resolves `__hfs_peek_q` to the subquery alias in `FROM`, never to
+///   an output column of the subject query (even if the subject projects a
+///   column named `__hfs_peek_q` or duplicate column names).
+/// - `ROW(...)::text` converts the full tuple (including columns whose own
+///   PostgreSQL type such as `json` has no btree ordering operator) to a
+///   single bytewise-ordered text key without changing the returned column
+///   names or types.
+pub(super) fn wrap_peek_order(sql: &str, peek_order: PeekOrder, max_rows: usize) -> String {
+    let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
+    match peek_order {
+        PeekOrder::Canonical { .. } => format!(
+            "SELECT * FROM (\n{sql}\n) AS __hfs_peek_q ORDER BY ROW(__hfs_peek_q.*)::text COLLATE \"C\" LIMIT {limit}"
+        ),
+        PeekOrder::Preserve => {
+            format!("SELECT * FROM (\n{sql}\n) AS hfs_query_result LIMIT {limit}")
         }
     }
-    Ok(left)
 }
 
-/// Waits until no copy of `candidates` is on its way any more, or `left` has
-/// passed. Holds no connection while it sleeps.
-async fn wait_for_builds(
-    pool: &Pool,
-    tenant_id: &str,
-    fhir_version: FhirVersion,
-    candidates: &[Candidate],
-    wait: Duration,
-    left: Duration,
-) {
-    let started = Instant::now();
-    while let Some(rest) = left.checked_sub(started.elapsed()).filter(|r| !r.is_zero()) {
-        tokio::time::sleep(BUILD_POLL.min(rest)).await;
-        let Ok(client) = pool.get().await else { break };
-        let pending = builds_to_wait_for(&client, tenant_id, fhir_version, candidates, wait).await;
-        match pending {
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(e) => {
-                warn!(runner = "postgres-indb", error = %e, "stored view wait ended early");
-                break;
-            }
-        }
-    }
-    debug!(
-        runner = "postgres-indb",
-        tenant = %tenant_id,
-        waited_ms = started.elapsed().as_millis() as u64,
-        "waited for the stored views of a SQL query"
-    );
+/// Returns true when `query` has at least one non-sliced ViewDefinition with a
+/// non-empty `where` array (the only shape that can yield a selective token
+/// prefilter candidate).
+fn has_non_sliced_view_where(query: &NativeSqlQuery) -> bool {
+    query.relations.iter().any(|rel| {
+        rel.slice.is_none()
+            && matches!(
+                &rel.source,
+                NativeRelationSource::View(v)
+                    if v.get("where")
+                        .and_then(Value::as_array)
+                        .is_some_and(|w| !w.is_empty())
+            )
+    })
 }
 
 /// Runs `query` for `tenant` as one read-only statement.
-///
-/// When `state` is enabled, a ViewDefinition that has a complete stored copy
-/// is read from it. A query that needs the copy of a ViewDefinition written
-/// moments ago asks for a reconcile pass and waits for the copy (see
-/// [`builds_to_wait_for`]); one that is not there in time is compiled live.
-/// The wait comes before, and does not count against, the query's time limit.
-///
-/// The catalog lookup and the statement share one
-/// `REPEATABLE READ` snapshot, so a copy found complete is complete for the
-/// statement too. If a table found there is gone by the time the statement
-/// is prepared (a rebuild replaced it), the query runs again with every view
-/// compiled live.
 pub(super) async fn run_sql_query(
     pool: &Pool,
+    tls: Option<&PostgresTlsConnector>,
     fhir_version: FhirVersion,
     tenant: &TenantContext,
     query: NativeSqlQuery,
-    state: &StoredViewsState,
+    prefilter: PrefilterContext,
 ) -> Result<QueryResult, SqlQueryError> {
+    let peek = query.peek;
+    let timeout = query.timeout;
+    let peek_deadline = peek.then(|| Instant::now() + timeout);
+    let secs = timeout.as_secs();
     let tenant_id = tenant.tenant_id().to_string();
-    let stored_version = query.filters.fhir_version.map(|v| v.as_mime_param());
+    let requested_version = query.filters.fhir_version;
+    let stored_version = requested_version.map(|v| v.as_mime_param());
     let group_tenant = tenant_id.as_str();
-    let keys: Vec<String> = query
-        .relations
-        .iter()
-        .filter_map(|relation| relation.definition_key.clone())
-        .collect();
-    // A run restricted to one stored FHIR version compiles its views in that
-    // version; the copies are compiled in the runner's.
-    let mut try_stored = state.enabled()
-        && !keys.is_empty()
-        && query.filters.fhir_version.is_none_or(|v| v == fhir_version);
 
-    let wait = state.wait();
-    let mut may_wait = !wait.is_zero();
-
-    let secs = query.timeout.as_secs();
-    loop {
-        let mut client = pool.get().await.map_err(|e| {
+    if !peek && has_non_sliced_view_where(&query) {
+        let client = pool.get().await.map_err(|e| {
             SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
         })?;
-        let mut builder = client.build_transaction().read_only(true);
-        if try_stored {
-            builder = builder.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead);
-        }
-        let tx = builder.start().await.map_err(|e| query_error(&e, secs))?;
-        let stored = if try_stored {
-            match stored_views(&tx, &tenant_id, fhir_version, &keys).await {
-                Ok(stored) => stored,
-                Err(e) => {
-                    // The failed statement aborted the transaction.
-                    warn!(runner = "postgres-indb", error = %e, "stored view lookup failed; compiling every view");
-                    let _ = tx.rollback().await;
-                    try_stored = false;
-                    continue;
-                }
-            }
-        } else {
-            StoredViews::new()
-        };
-        if try_stored && may_wait {
-            may_wait = false;
-            let missing: Vec<Candidate> = query
-                .relations
-                .iter()
-                .filter_map(|relation| candidate(relation, &stored))
-                .collect();
-            if !missing.is_empty() {
-                match builds_to_wait_for(&tx, &tenant_id, fhir_version, &missing, wait).await {
-                    Ok(None) => {}
-                    Ok(Some(left)) => {
-                        let _ = tx.rollback().await;
-                        drop(client);
-                        // The write has asked already, unless the listener
-                        // is down.
-                        state.wake();
-                        wait_for_builds(pool, &tenant_id, fhir_version, &missing, wait, left).await;
-                        continue;
-                    }
-                    Err(e) => {
-                        warn!(runner = "postgres-indb", error = %e, "looking for stored views being built failed; not waiting");
-                        let _ = tx.rollback().await;
-                        continue;
-                    }
-                }
-            }
-        }
-        let composed =
-            match compose(
-                SqlDialect::Postgres,
-                fhir_version,
-                &tenant_id,
-                &query,
-                &stored,
-                |refs| async move {
-                    load_group_documents(pool, group_tenant, stored_version, &refs).await
-                },
-            )
+        let mut guard = PgCancelGuard::armed(client, tls.cloned());
+        let tx = guard
+            .client_mut()
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
             .await
-            {
-                Ok(composed) => composed,
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    return Err(e);
+            .map_err(|e| query_error(&e, secs))?;
+        let deadline = Instant::now() + timeout;
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if let Err(e) = async {
+            tx.batch_execute(JIT_GUARD).await?;
+            tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
+                .await
+        }
+        .await
+        {
+            if tx.rollback().await.is_ok() {
+                guard.disarm();
+            }
+            return Err(query_error(&e, secs));
+        }
+        let composed = match compose_with_prefilter(
+            SqlDialect::Postgres,
+            fhir_version,
+            &tenant_id,
+            &query,
+            |refs| {
+                let tx: &tokio_postgres::Transaction<'_> = &tx;
+                async move {
+                    load_group_documents_on_client(tx, group_tenant, stored_version, &refs).await
                 }
-            };
-        debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), stored = composed.used_stored, "running SQL query in the primary database");
+            },
+            |cand| {
+                let tx: &tokio_postgres::Transaction<'_> = &tx;
+                let prefilter = &prefilter;
+                async move {
+                    match resolve_pg_prefilter(
+                        tx,
+                        prefilter,
+                        group_tenant,
+                        requested_version,
+                        &cand,
+                    )
+                    .await
+                    {
+                        Ok(PrefilterOutcome::Applied { ids }) => Ok(Some(ids)),
+                        Ok(PrefilterOutcome::Fallback { .. }) => Ok(None),
+                        Err(e) => Err(query_error(&e, secs)),
+                    }
+                }
+            },
+        )
+        .await
+        {
+            Ok(composed) => composed,
+            Err(e) => {
+                if tx.rollback().await.is_ok() {
+                    guard.disarm();
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = apply_pg18_nestloop_guard(&tx, &query, composed.has_join).await {
+            if tx.rollback().await.is_ok() {
+                guard.disarm();
+            }
+            return Err(query_error(&e, secs));
+        }
+        debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
         trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
-
-        let used_stored = composed.used_stored;
         let result = execute(
             &tx,
             &composed.sql,
             composed.params,
             query.max_rows,
-            query.timeout,
+            timeout,
+            Some(deadline),
+            false,
+            secs,
+            query.peek_order,
         )
         .await;
-        let _ = tx.rollback().await;
-        return match result {
-            Ok(result) => Ok(result),
-            Err(Failure::Postgres(e))
-                if used_stored && e.code() == Some(&SqlState::UNDEFINED_TABLE) =>
-            {
-                debug!(
-                    runner = "postgres-indb",
-                    "a stored view table was replaced; compiling every view"
-                );
-                try_stored = false;
-                continue;
-            }
-            Err(Failure::Postgres(e)) => Err(query_error(&e, secs)),
-            Err(Failure::Query(e)) => Err(e),
-        };
+        if tx.rollback().await.is_ok() {
+            guard.disarm();
+        }
+        return result.map_err(|e| match e {
+            Failure::Postgres(e) => query_error(&e, secs),
+            Failure::Query(e) => e,
+        });
     }
+
+    let composed = compose(
+        SqlDialect::Postgres,
+        fhir_version,
+        &tenant_id,
+        &query,
+        |refs| async move {
+            let group_budget = match peek_deadline {
+                Some(deadline) => Some(
+                    deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                        .ok_or_else(|| {
+                            SofError::Timeout("SQL query group load timed out".into())
+                        })?,
+                ),
+                None => Some(timeout),
+            };
+            load_group_documents(pool, tls, group_tenant, stored_version, group_budget, &refs).await
+        },
+    )
+    .await?;
+    if let Some(deadline) = peek_deadline {
+        let _ = remaining_ms(deadline, secs)?;
+    }
+    debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
+    trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
+
+    let client = pool.get().await.map_err(|e| {
+        SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
+    })?;
+    let mut guard = PgCancelGuard::armed(client, tls.cloned());
+    let tx = guard
+        .client_mut()
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .map_err(|e| query_error(&e, secs))?;
+    if let Err(e) = apply_planner_guards(&tx, &query, composed.has_join).await {
+        if tx.rollback().await.is_ok() {
+            guard.disarm();
+        }
+        return Err(query_error(&e, secs));
+    }
+    let result = execute(
+        &tx,
+        &composed.sql,
+        composed.params,
+        query.max_rows,
+        timeout,
+        peek_deadline,
+        query.peek,
+        secs,
+        query.peek_order,
+    )
+    .await;
+    if tx.rollback().await.is_ok() {
+        guard.disarm();
+    }
+    result.map_err(|e| match e {
+        Failure::Postgres(e) => query_error(&e, secs),
+        Failure::Query(e) => e,
+    })
 }
 
-/// The ViewDefinition of `relation`, when `stored` has no copy of it.
-fn candidate(relation: &NativeRelation, stored: &StoredViews) -> Option<Candidate> {
-    let key = relation.definition_key.as_ref()?;
-    let NativeRelationSource::View(view) = &relation.source else {
-        return None;
-    };
-    if stored.contains_key(key) {
-        return None;
+/// Runs `EXPLAIN (FORMAT JSON)` on the composed and peek-wrapped production
+/// statement for `query` with its bound parameters.
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) async fn explain_sql_query(
+    pool: &Pool,
+    fhir_version: FhirVersion,
+    tenant: &TenantContext,
+    query: NativeSqlQuery,
+    prefilter: PrefilterContext,
+) -> Result<Value, SqlQueryError> {
+    let secs = query.timeout.as_secs();
+    let tenant_id = tenant.tenant_id().to_string();
+    let requested_version = query.filters.fhir_version;
+    let stored_version = requested_version.map(|v| v.as_mime_param());
+    let group_tenant = tenant_id.as_str();
+
+    if !query.peek && has_non_sliced_view_where(&query) {
+        let mut client = pool.get().await.map_err(|e| {
+            SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
+        })?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|e| query_error(&e, secs))?;
+        let composed = match compose_with_prefilter(
+            SqlDialect::Postgres,
+            fhir_version,
+            &tenant_id,
+            &query,
+            |refs| {
+                let tx: &tokio_postgres::Transaction<'_> = &tx;
+                async move {
+                    load_group_documents_on_client(tx, group_tenant, stored_version, &refs).await
+                }
+            },
+            |cand| {
+                let tx: &tokio_postgres::Transaction<'_> = &tx;
+                let prefilter = &prefilter;
+                async move {
+                    match resolve_pg_prefilter(
+                        tx,
+                        prefilter,
+                        group_tenant,
+                        requested_version,
+                        &cand,
+                    )
+                    .await
+                    {
+                        Ok(PrefilterOutcome::Applied { ids }) => Ok(Some(ids)),
+                        Ok(PrefilterOutcome::Fallback { .. }) => Ok(None),
+                        Err(e) => Err(query_error(&e, secs)),
+                    }
+                }
+            },
+        )
+        .await
+        {
+            Ok(composed) => composed,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
+        let wrapped = wrap_peek_order(&composed.sql, query.peek_order, query.max_rows);
+        let explain_sql = format!("EXPLAIN (FORMAT JSON)\n{wrapped}");
+        let result: Result<Value, tokio_postgres::Error> = async {
+            apply_planner_guards(&tx, &query, composed.has_join).await?;
+            let statement = tx.prepare(&explain_sql).await?;
+            let boxed = bind(composed.params);
+            let refs: Vec<&(dyn ToSql + Sync)> = boxed
+                .iter()
+                .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+                .collect();
+            let row = tx.query_one(&statement, &refs).await?;
+            row.try_get::<_, Value>(0)
+        }
+        .await;
+        let _ = tx.rollback().await;
+        return result.map_err(|e| query_error(&e, secs));
     }
-    Some(Candidate {
-        id: view.get("id")?.as_str()?.to_string(),
-        key: key.clone(),
-    })
+
+    let composed = compose(
+        SqlDialect::Postgres,
+        fhir_version,
+        &tenant_id,
+        &query,
+        |refs| async move {
+            load_group_documents(
+                pool,
+                None,
+                group_tenant,
+                stored_version,
+                Some(query.timeout),
+                &refs,
+            )
+            .await
+        },
+    )
+    .await?;
+    let wrapped = wrap_peek_order(&composed.sql, query.peek_order, query.max_rows);
+    let explain_sql = format!("EXPLAIN (FORMAT JSON)\n{wrapped}");
+    let mut client = pool.get().await.map_err(|e| {
+        SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
+    })?;
+    let tx = client
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .map_err(|e| query_error(&e, secs))?;
+    let result: Result<Value, tokio_postgres::Error> = async {
+        apply_planner_guards(&tx, &query, composed.has_join).await?;
+        if query.peek {
+            tx.batch_execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                .await?;
+        }
+        let statement = tx.prepare(&explain_sql).await?;
+        let boxed = bind(composed.params);
+        let refs: Vec<&(dyn ToSql + Sync)> = boxed
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
+        let row = tx.query_one(&statement, &refs).await?;
+        row.try_get::<_, Value>(0)
+    }
+    .await;
+    let _ = tx.rollback().await;
+    result.map_err(|e| query_error(&e, secs))
+}
+
+/// Transaction-scoped JIT cost threshold for composed SQL Query runs on all
+/// PostgreSQL versions.
+///
+/// Setting all three thresholds to `50_000_000`:
+/// - keeps normal composed JSONB/view queries (typical root cost 10k–2M, even
+///   on multi-million-row corpora) completely off JIT (0 ms LLVM compile);
+/// - lets genuinely massive CPU-bound nested-loop plans (cost >= 50M, e.g.
+///   correlated `EXISTS` over materialized CTEs at ~300M cost) keep full
+///   optimized+inlined LLVM JIT (~20% faster than interpreted execution);
+/// - avoids the unoptimized `O0` JIT cliff (where `jit_above_cost` triggers
+///   without `jit_inline_above_cost` / `jit_optimize_above_cost`, which
+///   measured ~30% slower than the interpreter on PostgreSQL 18.3).
+const JIT_GUARD: &str = "SET LOCAL jit_above_cost = 50000000; \
+                         SET LOCAL jit_inline_above_cost = 50000000; \
+                         SET LOCAL jit_optimize_above_cost = 50000000";
+
+/// Transaction-scoped `enable_nestloop = off` on PostgreSQL 18+ only.
+///
+/// Gated strictly to `server_version_num >= 180000`:
+/// - PostgreSQL 18 tracks disabled plan nodes via `disabled_nodes` separately
+///   from `startup_cost` / `total_cost`, so mandatory `LATERAL` view detoast
+///   fences keep exact costs, preserve parallel workers, keep Hash Join over
+///   Merge Join on `LIMIT` queries, and never trip the 50M JIT threshold.
+/// - Earlier versions (16/17) add `disable_cost = 1e10` directly into cost for
+///   every `LATERAL` fence, causing PostgreSQL's 1% fuzzy cost tie-breaker
+///   (`STD_FUZZ_FACTOR`) to drop parallel plans and pick full-Sort Merge Joins
+///   even with `jit = off`.
+const PG18_NESTLOOP_GUARD: &str = concat!(
+    "SELECT pg_catalog.set_config('enable_nestloop', 'off', true) ",
+    "WHERE pg_catalog.current_setting('server_version_num')::pg_catalog.int4 >= 180000"
+);
+
+/// Transaction-scoped JIT guard plus `enable_nestloop = off` on PostgreSQL 18+
+/// in the same round trip.
+const JIT_AND_PG18_NESTLOOP_GUARD: &str = concat!(
+    "SET LOCAL jit_above_cost = 50000000; ",
+    "SET LOCAL jit_inline_above_cost = 50000000; ",
+    "SET LOCAL jit_optimize_above_cost = 50000000; ",
+    "SELECT pg_catalog.set_config('enable_nestloop', 'off', true) ",
+    "WHERE pg_catalog.current_setting('server_version_num')::pg_catalog.int4 >= 180000"
+);
+
+/// Returns `true` when the composed statement should run with
+/// `enable_nestloop = off` on PostgreSQL 18+.
+///
+/// Multi-predicate JSONB filters on unindexed view CTEs can collapse
+/// PostgreSQL's row estimate to single digits while yielding tens of thousands
+/// of rows, trapping joins in nested loops that run for minutes where a hash
+/// join finishes in seconds. Disabling nested loops is strictly limited to:
+/// - full SQL Queries (`is_full_sql_query`: `!peek`, `!export`, no per-relation `slice`);
+/// - queries without `patient` or `group` compartment filters (which compile
+///   to indexed `EXISTS` lookups over `search_index` that want nested loops);
+/// - queries whose user SQL or dependency SQL View actually contains a join or
+///   subquery existence/membership predicate (`composed_has_join`).
+fn should_disable_nestloop(query: &NativeSqlQuery, composed_has_join: bool) -> bool {
+    composed_has_join
+        && is_full_sql_query(query)
+        && query.filters.patient.is_empty()
+        && query.filters.group.is_empty()
+}
+
+/// Applies transaction-scoped JIT thresholds and (when eligible on PostgreSQL
+/// 18+) `enable_nestloop = off` in one round trip.
+///
+/// Every setting is transaction-local (`SET LOCAL` / `set_config(..., true)`),
+/// so pooled connections keep their default settings after rollback.
+async fn apply_planner_guards(
+    tx: &tokio_postgres::Transaction<'_>,
+    query: &NativeSqlQuery,
+    composed_has_join: bool,
+) -> Result<(), tokio_postgres::Error> {
+    apply_planner_guards_raw(tx, should_disable_nestloop(query, composed_has_join)).await
+}
+
+/// Applies only the PostgreSQL 18+ `enable_nestloop = off` guard when `query`
+/// is eligible (used after `compose_with_prefilter` when `JIT_GUARD` was
+/// already applied at transaction start).
+async fn apply_pg18_nestloop_guard(
+    tx: &tokio_postgres::Transaction<'_>,
+    query: &NativeSqlQuery,
+    composed_has_join: bool,
+) -> Result<(), tokio_postgres::Error> {
+    if should_disable_nestloop(query, composed_has_join) {
+        tx.batch_execute(PG18_NESTLOOP_GUARD).await?;
+    }
+    Ok(())
+}
+
+async fn apply_planner_guards_raw(
+    tx: &tokio_postgres::Transaction<'_>,
+    disable_nestloop: bool,
+) -> Result<(), tokio_postgres::Error> {
+    let sql = if disable_nestloop {
+        JIT_AND_PG18_NESTLOOP_GUARD
+    } else {
+        JIT_GUARD
+    };
+    tx.batch_execute(sql).await
 }
 
 enum Failure {
@@ -359,22 +527,36 @@ impl From<tokio_postgres::Error> for Failure {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     tx: &tokio_postgres::Transaction<'_>,
     sql: &str,
     params: Vec<NativeParam>,
     max_rows: usize,
     timeout: Duration,
+    deadline: Option<Instant>,
+    disable_parallel: bool,
+    timeout_secs: u64,
+    peek_order: PeekOrder,
 ) -> Result<QueryResult, Failure> {
-    // At least 1 ms: `0` would lift the limit.
-    let ms = u64::try_from(timeout.as_millis())
-        .unwrap_or(u64::MAX)
-        .max(1);
-    tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
-        .await?;
+    let prep_ms = if let Some(deadline) = deadline {
+        remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?
+    } else {
+        // Non-peek without a caller-provided deadline: at least 1 ms (`0` would lift the limit).
+        u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    };
+    let stmt = if disable_parallel {
+        format!(
+            "SET LOCAL statement_timeout = {prep_ms}; SET LOCAL max_parallel_workers_per_gather = 0"
+        )
+    } else {
+        format!("SET LOCAL statement_timeout = {prep_ms}")
+    };
+    tx.batch_execute(&stmt).await?;
 
-    let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
-    let sql = format!("SELECT * FROM (\n{sql}\n) AS hfs_query_result LIMIT {limit}");
+    let sql = wrap_peek_order(sql, peek_order, max_rows);
     let statement = tx.prepare(&sql).await?;
     let mut columns = Vec::with_capacity(statement.columns().len());
     let mut column_types = Vec::with_capacity(statement.columns().len());
@@ -391,11 +573,20 @@ async fn execute(
         column_types.push(fhir_type);
     }
 
+    // S4: Bind parameters first, then refresh `statement_timeout` and recheck
+    // the deadline immediately before `tx.query` so expiry returns `Timeout`
+    // cleanly through the transaction rollback path.
     let boxed = bind(params);
     let refs: Vec<&(dyn ToSql + Sync)> = boxed
         .iter()
         .map(|p| p.as_ref() as &(dyn ToSql + Sync))
         .collect();
+    if let Some(deadline) = deadline {
+        let exec_ms = remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?;
+        tx.batch_execute(&format!("SET LOCAL statement_timeout = {exec_ms}"))
+            .await?;
+        let _ = remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?;
+    }
     let fetched = tx.query(&statement, &refs).await?;
 
     let mut rows = Vec::with_capacity(fetched.len().min(max_rows));
@@ -658,4 +849,80 @@ mod tests {
         );
         assert!(numeric_text(&[0, 1]).is_err());
     }
+
+    #[test]
+    fn nestloop_guard_applies_only_to_full_unfiltered_join_queries() {
+        use crate::core::sof_runner::{NativeRelation, ViewFilters, ViewSlice};
+        use serde_json::json;
+
+        let base = NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".into(),
+                display: "obs".into(),
+                labels: vec!["obs".into()],
+                source: NativeRelationSource::View(json!({
+                    "resourceType": "ViewDefinition",
+                    "status": "active",
+                    "resource": "Observation",
+                    "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+                })),
+                slice: None,
+            }],
+            sql: "SELECT * FROM obs a JOIN obs b ON a.id = b.id".into(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: Duration::from_secs(30),
+            peek: false,
+            peek_order: PeekOrder::Preserve,
+            export: false,
+        };
+
+        // Full unfiltered join query -> enabled (PG 18+ at runtime).
+        assert!(should_disable_nestloop(&base, true));
+
+        // Single-table / non-join query -> disabled.
+        assert!(!should_disable_nestloop(&base, false));
+
+        // Peek -> disabled.
+        let mut peek = base.clone();
+        peek.peek = true;
+        assert!(!should_disable_nestloop(&peek, true));
+
+        // Export -> disabled.
+        let mut export = base.clone();
+        export.export = true;
+        assert!(!should_disable_nestloop(&export, true));
+
+        // Per-relation slice -> disabled (even if peek were false).
+        let mut sliced = base.clone();
+        sliced.relations[0].slice = Some(ViewSlice::Ids(vec!["1".into()].into()));
+        assert!(!should_disable_nestloop(&sliced, true));
+
+        // Patient compartment filter -> disabled.
+        let mut patient = base.clone();
+        patient.filters.patient = vec!["Patient/1".into()];
+        assert!(!should_disable_nestloop(&patient, true));
+
+        // Group compartment filter -> disabled.
+        let mut group = base.clone();
+        group.filters.group = vec!["Group/1".into()];
+        assert!(!should_disable_nestloop(&group, true));
+    }
 }
+
+/// Transaction-scoped JIT and peek planner settings against real PostgreSQL
+/// (starts containers).
+#[cfg(test)]
+mod jit_guard_tests;
+
+/// Plan guarantees for the `generate_series(1, 1)` narrow-projection barrier
+/// on PostgreSQL 16 and 18 (starts containers).
+#[cfg(test)]
+mod barrier_plan_tests;
+
+/// The `@>` containment form of `where(...).exists()` against the `EXISTS`
+/// form, on stored JSON that does not follow the FHIR schema (starts
+/// containers).
+#[cfg(test)]
+mod containment_parity_tests;
