@@ -290,8 +290,8 @@ where
 /// Returns a `Parameters` resource containing a short-lived token, expiration,
 /// and the WebSocket URL for binding. The caller needs the Search grant on
 /// every resource type the subscription's topic names, or the answer is `403`.
-/// The token is issued to the calling principal, whose unused tokens and
-/// bound clients count against its own allowance on the subscription. With
+/// The token is issued to the calling principal, whose unused tokens and bound
+/// clients count against its own allowance on the subscription. With
 /// authentication disabled every caller shares one allowance.
 ///
 /// # HTTP Request

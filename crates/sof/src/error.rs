@@ -168,7 +168,7 @@ impl IntoResponse for ServerError {
 }
 
 /// Create a FHIR R4 OperationOutcome for error responses
-fn create_operation_outcome(code: &str, details: &str) -> serde_json::Value {
+pub(crate) fn create_operation_outcome(code: &str, details: &str) -> serde_json::Value {
     serde_json::json!({
         "resourceType": "OperationOutcome",
         "issue": [{

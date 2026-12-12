@@ -115,7 +115,7 @@
 //! |----------|---------|-------------|
 //! | `HFS_SERVER_PORT` | 8080 | Server port |
 //! | `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
-//! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
+//! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 //! | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body size (bytes; measured after decompression for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds); `/ui` routes answer within it plus 5 seconds |
@@ -171,6 +171,7 @@ pub mod patient_compartment;
 pub(crate) mod public_url;
 pub(crate) mod rate_limit;
 pub(crate) mod reference_integrity;
+mod response_body;
 pub mod responses;
 pub mod routing;
 pub mod state;
@@ -1029,6 +1030,10 @@ where
                     "HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS",
                     default_sub_config.ws_send_timeout,
                 ),
+                ws_delivery_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS",
+                    default_sub_config.ws_delivery_timeout,
+                ),
                 ..default_sub_config
             };
             let sub_config =
@@ -1159,9 +1164,10 @@ where
     // Tenant-scoped console metrics sit behind the same bearer-token auth as the
     // FHIR routes. The tenant is taken authoritatively from the JWT claim (see
     // TenantExtractor), so a spoofed `X-Tenant-ID` cannot widen access, and each
-    // handler only ever reads the caller's own tenant. `authz_middleware` no
-    // longer mis-classifies these `/console/*` paths as FHIR operations (see
-    // `extract_operation`), so it is a no-op here — authentication alone is the
+    // handler only ever reads the caller's own tenant. `authz_middleware` does
+    // not classify these `/console/*` routes as FHIR operations (they are not
+    // declared in `routing::requirements`; see `unrouted_operation`), so it
+    // runs no scope check here — authentication alone is the
     // control. When auth is disabled server-wide, this tier is unprotected like
     // every other route, matching existing behaviour.
     let protected_console = routing::console_metrics::protected_routes(console_protected_state);
@@ -1581,6 +1587,21 @@ fn subscription_dispatch_config(
         lookup(TENANT_SUBSCRIPTIONS).as_deref(),
         config.max_subscriptions_per_tenant,
     );
+    // Unset keeps the default; zero or garbage keeps it too.
+    const WS_STREAM_LIFETIME: &str = "HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS";
+    if let Some(raw) = lookup(WS_STREAM_LIFETIME) {
+        match raw.trim().parse::<u64>() {
+            Ok(secs) if secs > 0 => {
+                config.ws_max_stream_lifetime = std::time::Duration::from_secs(secs);
+            }
+            _ => warn!(
+                setting = WS_STREAM_LIFETIME,
+                configured = raw.as_str(),
+                effective_secs = config.ws_max_stream_lifetime.as_secs(),
+                "Invalid WebSocket stream lifetime; using default"
+            ),
+        }
+    }
     // Unlike the limits above, 0 is valid here: it disables the `$events` history.
     if let Some(raw) = lookup("HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE") {
         match raw.trim().parse::<usize>() {
@@ -2038,6 +2059,31 @@ mod subscription_dispatch_config_tests {
     }
 
     #[test]
+    fn websocket_stream_lifetime_env_is_read_and_garbage_keeps_the_default() {
+        let lifetime = |raw: Option<&str>| {
+            subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| {
+                    (name == "HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS")
+                        .then(|| raw.map(str::to_string))
+                        .flatten()
+                },
+            )
+            .ws_max_stream_lifetime
+        };
+        let default = std::time::Duration::from_secs(86_400);
+        assert_eq!(lifetime(None), default);
+        assert_eq!(
+            lifetime(Some(" 3600 ")),
+            std::time::Duration::from_secs(3600)
+        );
+        assert_eq!(lifetime(Some("0")), default);
+        assert_eq!(lifetime(Some("-1")), default);
+        assert_eq!(lifetime(Some("1.5")), default);
+        assert_eq!(lifetime(Some("a day")), default);
+    }
+
+    #[test]
     fn event_history_size_env_accepts_zero_and_ignores_garbage() {
         let size = |raw: Option<&str>| {
             subscription_dispatch_config(
@@ -2103,6 +2149,7 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT" => "1024",
                         "HFS_SUBSCRIPTION_WS_MAX_CLIENTS" => "500",
                         "HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT" => "50",
+                        "HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS" => "900",
                         "HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT" => "5",
                         _ => panic!("unknown dispatch setting: {name}"),
                     }
@@ -2114,6 +2161,10 @@ mod subscription_dispatch_config_tests {
         assert_eq!(config.ws_max_queued_bytes_per_tenant, Some(1024));
         assert_eq!(config.ws_max_clients, Some(500));
         assert_eq!(config.ws_max_clients_per_tenant, Some(50));
+        assert_eq!(
+            config.ws_max_stream_lifetime,
+            std::time::Duration::from_secs(900)
+        );
         assert_eq!(config.ws_max_unbound_connections, 4);
         assert_eq!(config.ws_client_queue_capacity, 5);
         let engine = helios_subscriptions::SubscriptionEngine::new(

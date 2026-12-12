@@ -47,7 +47,7 @@ tail -f ./audit/audit.ndjson
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `HFS_AUDIT_FILE_PATH` | Yes | Path to the NDJSON audit file (parent dirs created automatically). On Unix the file is created `0600` and missing parent directories `0700`; existing ones keep their mode, so a log shipper that reads the file as another user needs the file or directory pre-created with the mode it wants. |
+| `HFS_AUDIT_FILE_PATH` | Yes | Path to the NDJSON audit file (parent dirs created automatically). On Unix the file is created `0600` and missing parent directories `0700`; existing ones keep their mode, so a log shipper that reads the file as another user needs the file or directory pre-created with the mode it wants. When an existing file is accessible to group or others, the server logs one warning at startup with the path and the mode and leaves the mode unchanged; run `chmod 600` on a log left by an older version unless another account must read it. |
 
 ### `DatabaseSink` — FHIR storage backend (`HFS_AUDIT_BACKEND=database`)
 
@@ -271,7 +271,13 @@ When the crate tries to attach patient context, it checks in this order:
 `AuditBridge` records:
 
 - **Authentication success** as action `E`, outcome `0`
-- **Authentication failure** (invalid/missing token) as action `E`, outcome `8`
+- **Authentication failure** (invalid/missing token) as action `E`, outcome `8`.
+  The server records the first 10 failures from one client address per minute in
+  full. It counts the rest and records one notice when counting starts and one
+  summary with the count. Both name the address. Behind a reverse proxy listed in
+  `HFS_TRUSTED_PROXIES` the address is the client the proxy reports in
+  `X-Forwarded-For`; without that setting it is the proxy, and all clients behind
+  it share one allowance
 - **Authorization grant** (scope check passed) as action `E`, outcome `0`, with resource type and operation
 - **Authorization denial** (insufficient scopes) as action `E`, outcome `8`, with resource type and operation
 - **Authorization denial by a handler** as action `E`, outcome `8`, with the handler's reason. A `403` that follows a grant names the resource type and operation. A `403` from an operation authorized only in its handler, which has no grant (`POST /$reindex`, `POST /$bulk-submit`, `POST /$export`, a transaction Bundle refused whole), names the method and path. Such a refusal is recorded once: this event is not written when the audit middleware already recorded the reason (`GET /$export`, `$purge`, the `$reindex-status` and export job routes), when the handler recorded its own denial (`$sql-run`, `$sql-export`), or when the path is in `HFS_AUDIT_EXCLUDE_PATHS`

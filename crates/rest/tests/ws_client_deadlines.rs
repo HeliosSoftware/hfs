@@ -1,7 +1,7 @@
 //! The limits of a `/ws/subscriptions/bind` connection and the close frame
 //! that names the one it ran into: `bind-timeout` for a connection that does
 //! not bind, `client-too-slow` for a bound client that does not accept a frame
-//! in time or lets its notification queue overflow. A peer that does not read
+//! in time, stays behind, or lets its notification queue overflow. A peer that does not read
 //! the close frame either is dropped without it.
 #![cfg(feature = "subscriptions")]
 
@@ -76,6 +76,11 @@ async fn connect(addr: std::net::SocketAddr) -> Client {
 /// notifications arrived before that, and the code and reason of its close
 /// frame, or `None` if it ended without one.
 async fn read_to_end(socket: &mut Client) -> (usize, Closed) {
+    read_slowly_to_end(socket, Duration::ZERO).await
+}
+
+/// Like [`read_to_end`], waiting `pause` after each notification.
+async fn read_slowly_to_end(socket: &mut Client, pause: Duration) -> (usize, Closed) {
     tokio::time::timeout(Duration::from_secs(20), async {
         let mut notifications = 0;
         while let Some(frame) = socket.next().await {
@@ -87,7 +92,10 @@ async fn read_to_end(socket: &mut Client) -> (usize, Closed) {
                     );
                 }
                 Ok(Message::Close(None)) | Err(_) => break,
-                Ok(Message::Text(_)) => notifications += 1,
+                Ok(Message::Text(_)) => {
+                    notifications += 1;
+                    tokio::time::sleep(pause).await;
+                }
                 Ok(_) => {}
             }
         }
@@ -286,6 +294,59 @@ async fn a_client_whose_queue_overflows_is_told_it_was_too_slow() {
     );
 }
 
+/// Reads one notification every 100 ms, each well inside the send deadline,
+/// and never has more than 24 of the 256 allowed waiting.
+#[tokio::test]
+async fn a_slow_reader_that_stays_under_the_queue_capacity_is_closed() {
+    let (addr, engine) = serve(SubscriptionConfig {
+        ws_delivery_timeout: Duration::from_millis(500),
+        ..Default::default()
+    })
+    .await;
+    let mut socket = bound_client(addr, &engine).await;
+
+    notify(&engine, 24, 4 * 1024 * 1024);
+
+    let (notifications, closed) = read_slowly_to_end(&mut socket, Duration::from_millis(100)).await;
+    assert_eq!(closed, policy_violation("client-too-slow"));
+    assert!(
+        notifications < 24,
+        "the queued notifications are not all delivered, got {notifications}"
+    );
+    assert_eq!(
+        engine.ws_manager().client_count(TENANT_ID, SUBSCRIPTION_ID),
+        0
+    );
+}
+
+/// The delivery deadline counts from each notification, not from the bind or
+/// from the first one.
+#[tokio::test]
+async fn a_client_that_keeps_up_outlives_the_delivery_deadline() {
+    let (addr, engine) = serve(SubscriptionConfig {
+        ws_delivery_timeout: Duration::from_secs(1),
+        ..Default::default()
+    })
+    .await;
+    let mut socket = bound_client(addr, &engine).await;
+
+    for i in 0..20 {
+        notify(&engine, 1, 16);
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("the notification arrives");
+        assert!(
+            matches!(frame, Some(Ok(Message::Text(_)))),
+            "notification {i} is delivered, got {frame:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        engine.ws_manager().client_count(TENANT_ID, SUBSCRIPTION_ID),
+        1
+    );
+}
+
 #[tokio::test]
 async fn a_deleted_subscription_does_not_call_its_client_too_slow() {
     let (addr, engine) = serve(SubscriptionConfig::default()).await;
@@ -301,4 +362,74 @@ async fn a_deleted_subscription_does_not_call_its_client_too_slow() {
         .await;
 
     assert_eq!(read_to_end(&mut socket).await, (0, None));
+}
+
+/// When the byte budget is full, the client with the longest backlog is told
+/// it was too slow; a client of the subscription whose notification did not
+/// fit is dropped without being called slow.
+#[tokio::test]
+async fn a_client_dropped_for_the_byte_budget_is_told_it_was_too_slow() {
+    const OTHER_SUBSCRIPTION_ID: &str = "sub-ws-2";
+    let notification = json!({"resourceType": "Bundle", "padding": "x".repeat(1024)});
+    let size = serde_json::to_vec(&notification).expect("serialize").len();
+    let (addr, engine) = serve(SubscriptionConfig {
+        ws_max_queued_bytes: size * 4,
+        ..Default::default()
+    })
+    .await;
+    let mut lagging = bound_client(addr, &engine).await;
+
+    engine
+        .on_resource_event(event(
+            "Subscription",
+            OTHER_SUBSCRIPTION_ID,
+            ResourceEventType::Create,
+            Some(json!({
+                "resourceType": "Subscription",
+                "id": OTHER_SUBSCRIPTION_ID,
+                "status": "requested",
+                "criteria": TOPIC_URL,
+                "channel": {
+                    "type": "websocket",
+                    "payload": "application/fhir+json"
+                }
+            })),
+        ))
+        .await;
+    let token = engine
+        .ws_token_manager()
+        .generate_token(TENANT_ID, OTHER_SUBSCRIPTION_ID)
+        .expect("a binding token is issued")
+        .0;
+    let mut reader = connect(addr).await;
+    reader
+        .send(Message::Text(format!("bind-with-token {token}").into()))
+        .await
+        .expect("send bind message");
+    let handshake = tokio::time::timeout(Duration::from_secs(5), reader.next())
+        .await
+        .expect("handshake arrives");
+    assert!(matches!(handshake, Some(Ok(Message::Text(_)))));
+
+    // No await between these sends, so neither handler runs: two
+    // notifications fill the tenant's share of the budget (half of it by
+    // default) in the first client's queue, and the third, for the other
+    // subscription, does not fit.
+    let manager = engine.ws_manager();
+    for _ in 0..2 {
+        assert_eq!(
+            manager.send_to_subscription(TENANT_ID, SUBSCRIPTION_ID, &notification),
+            1
+        );
+    }
+    assert_eq!(
+        manager.send_to_subscription(TENANT_ID, OTHER_SUBSCRIPTION_ID, &notification),
+        0
+    );
+
+    assert_eq!(
+        read_to_end(&mut lagging).await,
+        (0, policy_violation("client-too-slow"))
+    );
+    assert_eq!(read_to_end(&mut reader).await, (0, None));
 }

@@ -106,7 +106,8 @@ pub struct RemoteResolveConfig {
     /// load balancer / reverse proxy (e.g. Traefik) by hostname. Even when `true`,
     /// the always-blocked ranges (loopback, link-local incl. cloud metadata,
     /// multicast, broadcast, unspecified, CGNAT, documentation, benchmarking,
-    /// reserved) remain refused — see [`is_blocked_address`].
+    /// reserved, IPv6 outside `2000::/3`) remain refused — see
+    /// [`is_blocked_address`].
     pub allow_private_addresses: bool,
     /// Maximum entries in the cross-chunk fetched-resource cache used by the
     /// streaming path (`SOF_RESOLVE_CACHE_MAX_ENTRIES`). The cache (LRU, with
