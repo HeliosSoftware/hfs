@@ -2,7 +2,8 @@
 //! that names the one it ran into: `bind-timeout` for a connection that does
 //! not bind, `client-too-slow` for a bound client that does not accept a frame
 //! in time, stays behind, or lets its notification queue overflow. A peer that does not read
-//! the close frame either is dropped without it.
+//! the close frame either is dropped without it, unless the OS makes room for
+//! the close frame anyway (Windows enlarges a full send buffer).
 #![cfg(feature = "subscriptions")]
 
 use std::sync::Arc;
@@ -266,11 +267,29 @@ async fn a_stalled_client_that_never_reads_does_not_hold_the_close_frame() {
 
     tokio::time::sleep(CLOSE_TIMEOUT + Duration::from_secs(2)).await;
 
+    // `read_to_end` panics unless the connection ends.
     let (_, closed) = read_to_end(&mut socket).await;
-    assert_eq!(
-        closed, None,
-        "the server gave up on the close frame and dropped the connection"
+    assert!(
+        close_frame_held_back(&closed),
+        "the server gave up on the close frame and dropped the connection, got {closed:?}"
     );
+}
+
+/// Whether the close frame of a client that never read was held back.
+///
+/// When a send stalls, a partly sent frame of at most `MAX_FRAME_PAYLOAD_BYTES`
+/// is left ahead of the close frame. Linux does not enlarge a full send buffer,
+/// so the close frame never fits and the connection ends without it. Windows
+/// enlarges the send buffer of a connection with data waiting, so the rest of
+/// that frame and the close frame can still go out within `CLOSE_TIMEOUT`.
+/// There the client may read the close frame, and the test can only check
+/// that the connection ended.
+fn close_frame_held_back(closed: &Closed) -> bool {
+    if cfg!(windows) {
+        closed.is_none() || *closed == policy_violation("client-too-slow")
+    } else {
+        closed.is_none()
+    }
 }
 
 #[tokio::test]
