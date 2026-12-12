@@ -201,6 +201,7 @@ mod parquet_zip;
 pub mod reference_collector;
 pub mod remote_fetch;
 pub mod remote_resolver;
+mod response_body;
 pub mod run_limits;
 pub mod sqlquery;
 pub mod traits;

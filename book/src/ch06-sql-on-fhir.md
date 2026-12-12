@@ -150,7 +150,7 @@ This is **off by default** and gated by a strict allowlist. Enable it with the
 | `SOF_RESOLVE_TIMEOUT_MS` | `5000` | Per-request timeout. |
 | `SOF_RESOLVE_MAX_FETCHES` | `256` | Hard cap on fetches per run. |
 | `SOF_RESOLVE_MAX_DEPTH` | `1` | Rounds of chained-reference following. |
-| `SOF_RESOLVE_MAX_RESPONSE_BYTES` | `5000000` | Response size cap. |
+| `SOF_RESOLVE_MAX_RESPONSE_BYTES` | `5000000` | Response size cap. A larger response is not read past this size, with or without a `Content-Length`, and the reference stays unresolved. |
 | `SOF_RESOLVE_CONCURRENCY` | `8` | Max concurrent fetches. |
 | `SOF_RESOLVE_AUTH` | *(none)* | Optional per-host bearer tokens, `host=token,host2=token2`. |
 | `SOF_RESOLVE_ALLOW_PRIVATE_ADDRESSES` | `false` | Permit allowlisted hostnames to resolve to private/internal addresses (RFC1918 / IPv6-ULA), e.g. an internal load balancer. Loopback and link-local stay blocked. |

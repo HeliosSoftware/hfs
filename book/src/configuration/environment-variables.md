@@ -118,7 +118,7 @@ sent to the model (never patient data), cost, and abuse prevention.
 | `HFS_NL_SEARCH_ENABLED` | `true` | Master switch. `false` removes the feature: no endpoint, no UI, no mention |
 | `HFS_NL_SEARCH_API_KEY` | *(unset)* | LLM provider API key. Unset → the UI advertises the feature and how to enable it, but it does not function |
 | `HFS_NL_SEARCH_MODEL` | `claude-opus-4-8` | Model used for translation |
-| `HFS_NL_SEARCH_BASE_URL` | `https://api.anthropic.com` | Provider endpoint (proxy or self-hosted). No redirect from it is followed: a `3xx` answer fails the translation |
+| `HFS_NL_SEARCH_BASE_URL` | `https://api.anthropic.com` | Provider endpoint (proxy or self-hosted). No redirect from it is followed: a `3xx` answer fails the translation. An answer over 4 MiB is not read past that size and fails the translation |
 | `HFS_NL_SEARCH_RATE_LIMIT` | `10` | Requests per window, per caller |
 | `HFS_NL_SEARCH_RATE_WINDOW_SECS` | `60` | Rate-limit window (seconds) |
 | `HFS_NL_SEARCH_DAILY_LIMIT` | `200` | Requests per caller per UTC day |
