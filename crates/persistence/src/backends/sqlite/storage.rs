@@ -6633,7 +6633,11 @@ impl ReindexTarget for SqliteBackend {
             };
             let type_matches = match coverage {
                 crate::search::ReindexCoverage::Tenant => true,
-                crate::search::ReindexCoverage::Types(types) => types.iter().any(|t| t == &rt),
+                // A `'*'` row marks the whole tenant: only tenant coverage
+                // reaches it, whatever the type list holds.
+                crate::search::ReindexCoverage::Types(types) => {
+                    rt != "*" && types.iter().any(|t| t == &rt)
+                }
             };
             if !type_matches {
                 continue;

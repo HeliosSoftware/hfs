@@ -8554,6 +8554,8 @@ impl ReindexTarget for PostgresBackend {
             return Vec::new();
         };
         let tenant_id = tenant.tenant_id().as_str();
+        // A `'*'` row marks the whole tenant: only tenant coverage reaches
+        // it, whatever the type list holds.
         let rows = match (coverage, updated_since) {
             (crate::search::ReindexCoverage::Tenant, None) => {
                 client
@@ -8581,7 +8583,8 @@ impl ReindexTarget for PostgresBackend {
                 client
                     .query(
                         "SELECT id FROM search_index_dirty \
-                         WHERE tenant_id = $1 AND resource_type = ANY($2)",
+                         WHERE tenant_id = $1 AND resource_type = ANY($2) \
+                           AND resource_type <> '*'",
                         &[&tenant_id, &types_vec],
                     )
                     .await
@@ -8595,6 +8598,7 @@ impl ReindexTarget for PostgresBackend {
                     .query(
                         "SELECT id FROM search_index_dirty \
                          WHERE tenant_id = $1 AND resource_type = ANY($2) \
+                           AND resource_type <> '*' \
                            AND min_affected_at IS NOT NULL AND min_affected_at >= $3",
                         &[&tenant_id, &types_vec, &since],
                     )

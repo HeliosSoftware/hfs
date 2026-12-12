@@ -1033,6 +1033,15 @@ impl ReindexRequest {
                 message: message.to_string(),
             })
         };
+        // `*` is not a resource type. In `search_index_dirty` it marks the
+        // whole tenant, and a run over a list of types must never clear that.
+        if self
+            .resource_types
+            .as_ref()
+            .is_some_and(|types| types.iter().any(|t| t == "*"))
+        {
+            return invalid("'*' is not a resource type; omit the types to reindex every type");
+        }
         if self.clear_only && self.resource_ids.is_some() {
             return invalid("clearOnly cannot be combined with named resources");
         }
@@ -9113,6 +9122,11 @@ mod tests {
                     .clear_only()
                     .with_bulk_index_rebuild(true),
                 "clearOnly cannot be combined with a bulk index rebuild",
+            ),
+            (ReindexRequest::for_types(["*"]), "not a resource type"),
+            (
+                ReindexRequest::for_types(["Patient", "*"]).clear_only(),
+                "not a resource type",
             ),
         ];
         for (request, expected) in cases {

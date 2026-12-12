@@ -3833,7 +3833,10 @@ mod columnar_parity {
     async fn sqlite_prefilter_on_a_database_older_than_the_ledger_scans_until_a_clean_reindex() {
         use futures::StreamExt;
         use helios_persistence::backends::sqlite::SqliteBackendConfig;
-        use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+        use helios_persistence::search::{
+            ReindexCoverage, ReindexError, ReindexOperation, ReindexRequest, ReindexStatus,
+            ReindexTarget,
+        };
         use serde_json::Value;
         use std::sync::Once;
         use std::time::Duration;
@@ -4007,6 +4010,77 @@ mod columnar_parity {
         );
         assert!(logged(&new_name, "candidate_ids=1"));
 
+        let reindex = ReindexOperation::new(
+            Arc::new(backend.clone()),
+            backend.tenant_registries().clone(),
+        );
+        let run_reindex = |request: ReindexRequest| {
+            let reindex = &reindex;
+            let tenant = old_tenant.clone();
+            async move {
+                let job_id = reindex
+                    .start(tenant, request, None)
+                    .await
+                    .expect("start reindex");
+                for _ in 0..400 {
+                    let progress = reindex.get_progress(&job_id).await.expect("progress");
+                    if progress.status == ReindexStatus::Completed {
+                        assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
+                        return;
+                    }
+                    assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                panic!("reindex did not complete in time");
+            }
+        };
+
+        // A clean reindex of less than the whole tenant leaves the marker:
+        // one type, a window of time, or both.
+        let window = Some(chrono::Utc::now() - chrono::Duration::days(1));
+        for request in [
+            ReindexRequest::for_types(["Observation"]),
+            ReindexRequest::all().with_updated_since(window),
+            ReindexRequest::for_types(["Observation"]).with_updated_since(window),
+        ] {
+            run_reindex(request.clone()).await;
+            assert_eq!(ledger(&old_name), vec!["*"], "{request:?}");
+        }
+        // `*` is the marker's own value, not a type a reindex can name. The
+        // request is refused, and a ledger read for a list of types never
+        // returns the marker, whatever the list holds.
+        let refused = reindex
+            .start(old_tenant.clone(), ReindexRequest::for_types(["*"]), None)
+            .await;
+        assert!(
+            matches!(refused, Err(ReindexError::InvalidRequest { .. })),
+            "{refused:?}"
+        );
+        let star = ["*".to_string()];
+        for since in [None, window] {
+            assert!(
+                backend
+                    .capture_dirty_index_snapshot(&old_tenant, ReindexCoverage::Types(&star), since)
+                    .await
+                    .is_empty(),
+                "a list of types must not reach the tenant-wide marker (since {since:?})"
+            );
+        }
+        assert_eq!(
+            backend
+                .capture_dirty_index_snapshot(&old_tenant, ReindexCoverage::Tenant, None)
+                .await
+                .len(),
+            1,
+            "tenant coverage reaches it"
+        );
+        assert_eq!(ledger(&old_name), vec!["*"]);
+        assert_eq!(
+            run_ids(runner.clone(), old_tenant.clone(), view.clone()).await,
+            matching,
+            "the tenant still reads as incomplete"
+        );
+
         // 4. A clean tenant-wide `$reindex` clears the marker and the
         //    prefilter is used again. One more matching resource makes the
         //    candidate count differ from step 1.
@@ -4019,26 +4093,7 @@ mod columnar_parity {
             )
             .await
             .expect("write while marked");
-        let reindex = ReindexOperation::new(
-            Arc::new(backend.clone()),
-            backend.tenant_registries().clone(),
-        );
-        let job_id = reindex
-            .start(old_tenant.clone(), ReindexRequest::all(), None)
-            .await
-            .expect("start reindex");
-        let mut completed = false;
-        for _ in 0..400 {
-            let progress = reindex.get_progress(&job_id).await.expect("progress");
-            if progress.status == ReindexStatus::Completed {
-                assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
-                completed = true;
-                break;
-            }
-            assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(completed, "reindex did not complete in time");
+        run_reindex(ReindexRequest::all()).await;
         assert!(
             ledger(&old_name).is_empty(),
             "a clean tenant-wide reindex clears the marker"
