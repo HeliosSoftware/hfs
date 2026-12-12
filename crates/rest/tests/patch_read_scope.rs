@@ -1118,3 +1118,94 @@ async fn a_bundle_json_patch_copy_or_move_needs_read() {
         }
     }
 }
+
+/// Stores a Patient profile that fixes `name.family` to `family`, and returns
+/// its canonical URL.
+async fn seed_family_profile(server: &TestServer, id: &str, family: &str) -> String {
+    let url = format!("http://example.org/fhir/StructureDefinition/{id}");
+    let response = server
+        .put(&format!("/StructureDefinition/{id}"))
+        .add_header(AUTHORIZATION, bearer(SYSTEM))
+        .json(&json!({
+            "resourceType": "StructureDefinition",
+            "id": id,
+            "url": url,
+            "name": id.replace('-', ""),
+            "status": "active",
+            "kind": "resource",
+            "abstract": false,
+            "type": "Patient",
+            "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Patient",
+            "derivation": "constraint",
+            "differential": {"element": [{
+                "id": "Patient.name.family",
+                "path": "Patient.name.family",
+                "fixedString": family
+            }]}
+        }))
+        .await;
+    assert!(
+        response.status_code().is_success(),
+        "seed StructureDefinition/{id}: {}",
+        response.text()
+    );
+    url
+}
+
+async fn meta_add_profile(
+    server: &TestServer,
+    token: &str,
+    id: &str,
+    profile: &str,
+) -> TestResponse {
+    server
+        .post(&format!("/Patient/{id}/$meta-add"))
+        .add_header(AUTHORIZATION, bearer(token))
+        .json(&json!({
+            "resourceType": "Parameters",
+            "parameter": [{"name": "meta", "valueMeta": {"profile": [profile]}}]
+        }))
+        .await
+}
+
+/// `$meta-add` validates the stored resource with the claimed profile, so its
+/// `422` is judged like a PATCH's (#3883): `Patient/p1` stores family `Doe`,
+/// and the profile fixes it to another value.
+#[tokio::test]
+async fn a_meta_add_validation_failure_quotes_no_stored_value_without_read() {
+    let server = enforcing_server().await;
+    let profile = seed_family_profile(&server, "family-fixed", "Zzz").await;
+    let before = stored(&server, "p1").await;
+
+    let withheld = meta_add_profile(&server, UPDATE, "p1", &profile).await;
+    assert_unprocessable(&withheld);
+    let outcome: Value = withheld.json();
+    assert!(!withheld.text().contains("Doe"), "{outcome}");
+    let issues = outcome["issue"].as_array().expect("issues");
+    assert!(!issues.is_empty(), "{outcome}");
+    for issue in issues {
+        assert!(issue["code"].is_string(), "{issue}");
+        assert!(issue.get("diagnostics").is_none(), "{issue}");
+        let text = issue["details"]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("is withheld"), "{issue}");
+    }
+    assert!(
+        issues.iter().any(|issue| issue["expression"].is_array()),
+        "{outcome}"
+    );
+
+    let kept = meta_add_profile(&server, UPDATE_READ, "p1", &profile).await;
+    assert_unprocessable(&kept);
+    assert!(kept.text().contains("Doe"), "{}", kept.text());
+    assert!(!kept.text().contains("is withheld"), "{}", kept.text());
+
+    // A `patient/` read grant keeps the text for the launch patient only.
+    let other = meta_add_profile(&server, UPDATE_READ_P2, "p1", &profile).await;
+    assert_unprocessable(&other);
+    assert!(other.text().contains("is withheld"), "{}", other.text());
+    let own = meta_add_profile(&server, UPDATE_READ_P2, "p2", &profile).await;
+    assert_unprocessable(&own);
+    assert!(own.text().contains("Roe"), "{}", own.text());
+
+    assert_eq!(stored(&server, "p1").await, before);
+}
