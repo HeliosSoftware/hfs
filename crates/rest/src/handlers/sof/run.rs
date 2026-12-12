@@ -240,9 +240,9 @@ where
     // request-entry deadline (S6). Malformed peek preferences still pass
     // through `authorize_reads` before returning 400, and so do the other
     // values of a request without peek. Only a well-formed peek on a Library
-    // has its parameter bindings and `_format` checked before authorization,
-    // because its graph resolution is bounded by the wait (see
-    // `run_library_subject`). Inline `resource` runs ignore peek.
+    // has its parameter bindings, `_format` and peek `_limit` checked before
+    // authorization, because its graph resolution is bounded by the wait
+    // (see `run_library_subject`). Inline `resource` runs ignore peek.
     let peek_settings = super::peek::PeekSettings::from_config(state.config());
     let peek_result = if body_params.inline_resources.is_empty()
         && state.sof_runner().is_some_and(|r| r.supports_slices())
