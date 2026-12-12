@@ -33,6 +33,13 @@
 //! binds again. Without authentication there is no token, and the longest
 //! lifetime alone is the deadline.
 //!
+//! A notification larger than [`MAX_FRAME_PAYLOAD_BYTES`] is sent as one
+//! fragmented message. The WebSocket library copies each outgoing frame into a
+//! write buffer it keeps for the life of the connection, so the frame size is
+//! what a connection holds however large its notifications are. axum's
+//! `WebSocket` sends whole messages only, so the connection is upgraded to a
+//! `tokio_tungstenite` stream here.
+//!
 //! Connections that have not bound yet are limited in number
 //! (`HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS`): an upgrade past the limit
 //! is refused with `503` and `Retry-After`. The allocator keeps the memory
@@ -45,18 +52,31 @@ use std::time::Duration;
 
 use axum::{
     Extension,
-    extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket},
     extract::{State, WebSocketUpgrade},
-    response::Response,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
 };
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::{SinkExt, StreamExt};
 use helios_auth::Principal;
 use helios_persistence::core::ResourceStorage;
+use hyper::upgrade::{OnUpgrade, Upgraded};
+use hyper_util::rt::TokioIo;
+use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
+use tungstenite::Message;
+use tungstenite::handshake::derive_accept_key;
+use tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
+use tungstenite::protocol::frame::{CloseFrame, Frame};
+use tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::error::{RestError, RestResult};
 use crate::extractors::TenantExtractor;
 use crate::state::AppState;
+
+/// The WebSocket connection of one client.
+type Socket = WebSocketStream<TokioIo<Upgraded>>;
 
 /// The largest message or frame the route reads from a client. The protocol
 /// reads one `bind-with-token <token>` message of a few dozen bytes and
@@ -64,6 +84,9 @@ use crate::state::AppState;
 /// WebSocket library allows by default would only let a peer make the server
 /// buffer that much per connection.
 const MAX_INCOMING_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// The largest payload of one outgoing frame.
+const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// How long a close frame may take to send. The peer may be bound and not
 /// reading, so the send must not wait on it.
@@ -118,7 +141,11 @@ pub async fn ws_bind_handler<S>(
     State(state): State<AppState<S>>,
     tenant: TenantExtractor,
     principal: Option<Extension<Principal>>,
-    ws: WebSocketUpgrade,
+    // Taken before `WebSocketUpgrade`, which removes it from the request.
+    on_upgrade: Option<Extension<OnUpgrade>>,
+    // Refuses a request that is not a WebSocket upgrade.
+    _upgrade: WebSocketUpgrade,
+    headers: HeaderMap,
 ) -> RestResult<Response>
 where
     S: ResourceStorage + Send + Sync + 'static,
@@ -128,6 +155,14 @@ where
         .ok_or(RestError::NotImplemented {
             feature: "Subscriptions".to_string(),
         })?;
+
+    let (Some(Extension(on_upgrade)), Some(key)) =
+        (on_upgrade, headers.get(header::SEC_WEBSOCKET_KEY))
+    else {
+        return Err(RestError::BadRequest {
+            message: "Not a WebSocket upgrade request".to_string(),
+        });
+    };
 
     let engine = Arc::clone(engine);
     let unbound = engine.try_reserve_unbound_ws_connection().ok_or_else(|| {
@@ -140,27 +175,51 @@ where
     let request_tenant_id = tenant.tenant_id().to_string();
     let credential_expires_at = principal.map(|Extension(principal)| principal.expires_at);
 
-    // Upgrade the HTTP connection to WebSocket.
-    Ok(ws
-        .max_message_size(MAX_INCOMING_MESSAGE_BYTES)
-        .max_frame_size(MAX_INCOMING_MESSAGE_BYTES)
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_INCOMING_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_INCOMING_MESSAGE_BYTES))
         // The library reads into a 128 KiB buffer per connection by default,
         // which no message this route accepts can fill.
-        .read_buffer_size(MAX_INCOMING_MESSAGE_BYTES)
-        .on_upgrade(move |socket| async move {
-            handle_ws_connection(
-                socket,
-                engine,
-                request_tenant_id,
-                base_url,
-                credential_expires_at,
-                unbound,
-            )
-            .await;
-            if CLOSED_CONNECTIONS.record() {
-                crate::memory_trim::release_free_memory();
+        .read_buffer_size(MAX_INCOMING_MESSAGE_BYTES);
+
+    // Upgrade the HTTP connection to WebSocket.
+    tokio::spawn(async move {
+        let upgraded = match on_upgrade.await {
+            Ok(upgraded) => upgraded,
+            Err(e) => {
+                debug!(error = %e, "WebSocket upgrade was not completed");
+                return;
             }
-        }))
+        };
+        let socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
+                .await;
+        handle_ws_connection(
+            socket,
+            engine,
+            request_tenant_id,
+            base_url,
+            credential_expires_at,
+            unbound,
+        )
+        .await;
+        if CLOSED_CONNECTIONS.record() {
+            crate::memory_trim::release_free_memory();
+        }
+    });
+
+    Ok((
+        StatusCode::SWITCHING_PROTOCOLS,
+        [
+            (header::CONNECTION, "upgrade".to_string()),
+            (header::UPGRADE, "websocket".to_string()),
+            (
+                header::SEC_WEBSOCKET_ACCEPT,
+                derive_accept_key(key.as_bytes()),
+            ),
+        ],
+    )
+        .into_response())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -194,7 +253,7 @@ fn validate_binding_token_for_request(
 /// `unbound` is the connection's slot among those waiting to bind. It is
 /// given back once the bind message has arrived or the wait for it has ended.
 async fn handle_ws_connection(
-    mut socket: WebSocket,
+    mut socket: Socket,
     engine: Arc<helios_subscriptions::SubscriptionEngine>,
     request_tenant_id: String,
     base_url: String,
@@ -362,34 +421,25 @@ async fn handle_ws_connection(
                             );
                             break Some(CLIENT_TOO_SLOW);
                         };
-                        match Utf8Bytes::try_from(notification.payload) {
-                            Ok(msg) => match send_within_deadline(&mut socket, msg, send_limit.duration).await {
-                                Ok(()) => {}
-                                Err(SendFailure::Disconnected) => {
-                                    debug!(
-                                        client_id = %client_id,
-                                        "Client disconnected during send"
-                                    );
-                                    break None;
-                                }
-                                Err(SendFailure::Stalled) => {
-                                    warn!(
-                                        client_id = %client_id,
-                                        deadline_ms = send_limit.duration.as_millis() as u64,
-                                        limit = send_limit.limit.name(),
-                                        send_timeout_ms = send_timeout.as_millis() as u64,
-                                        delivery_timeout_ms = delivery_timeout.as_millis() as u64,
-                                        "Client did not accept a notification within the deadline; closing"
-                                    );
-                                    break Some(CLIENT_TOO_SLOW);
-                                }
-                            },
-                            Err(e) => {
+                        match send_within_deadline(&mut socket, notification.payload, send_limit.duration).await {
+                            Ok(()) => {}
+                            Err(SendFailure::Disconnected) => {
+                                debug!(
+                                    client_id = %client_id,
+                                    "Client disconnected during send"
+                                );
+                                break None;
+                            }
+                            Err(SendFailure::Stalled) => {
                                 warn!(
                                     client_id = %client_id,
-                                    error = %e,
-                                    "Notification payload is not UTF-8"
+                                    deadline_ms = send_limit.duration.as_millis() as u64,
+                                    limit = send_limit.limit.name(),
+                                    send_timeout_ms = send_timeout.as_millis() as u64,
+                                    delivery_timeout_ms = delivery_timeout.as_millis() as u64,
+                                    "Client did not accept a notification within the deadline; closing"
                                 );
+                                break Some(CLIENT_TOO_SLOW);
                             }
                         }
                     }
@@ -406,7 +456,7 @@ async fn handle_ws_connection(
                 }
             }
             // Monitor for client close / disconnect.
-            msg = socket.recv() => {
+            msg = socket.next() => {
                 match msg {
                     Some(Ok(Message::Close(_))) | None => {
                         debug!(
@@ -416,7 +466,7 @@ async fn handle_ws_connection(
                         break None;
                     }
                     Some(Ok(Message::Text(text))) => {
-                        if parse_bind_with_token_message(text.as_ref()).is_some() {
+                        if parse_bind_with_token_message(text.as_str()).is_some() {
                             warn!(
                                 client_id = %client_id,
                                 "Received additional bind-with-token message after initial bind"
@@ -516,14 +566,35 @@ fn send_deadline(
     }
 }
 
-/// Sends one text frame, giving up after `deadline`: a peer that stops reading
-/// leaves `send` pending once the socket buffers are full.
+/// The frames of one text message whose UTF-8 bytes are `payload`: a text frame
+/// and as many continuation frames as it takes to keep each payload within
+/// [`MAX_FRAME_PAYLOAD_BYTES`]. They share the bytes of `payload`.
+fn text_frames(mut payload: Bytes) -> impl Iterator<Item = Frame> {
+    let mut next = Some(Data::Text);
+    std::iter::from_fn(move || {
+        let opcode = next?;
+        let chunk = payload.split_to(payload.len().min(MAX_FRAME_PAYLOAD_BYTES));
+        let is_final = payload.is_empty();
+        next = (!is_final).then_some(Data::Continue);
+        Some(Frame::message(chunk, OpCode::Data(opcode), is_final))
+    })
+}
+
+/// Sends one text message, giving up after `deadline`: a peer that stops
+/// reading leaves `send` pending once the socket buffers are full. Each frame
+/// is flushed before the next is buffered.
 async fn send_within_deadline(
-    socket: &mut WebSocket,
-    msg: Utf8Bytes,
+    socket: &mut Socket,
+    payload: Bytes,
     deadline: Duration,
 ) -> Result<(), SendFailure> {
-    match tokio::time::timeout(deadline, socket.send(Message::Text(msg))).await {
+    let send = async {
+        for frame in text_frames(payload) {
+            socket.send(Message::Frame(frame)).await?;
+        }
+        Ok::<(), tungstenite::Error>(())
+    };
+    match tokio::time::timeout(deadline, send).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(SendFailure::Disconnected),
         Err(_) => Err(SendFailure::Stalled),
@@ -602,8 +673,8 @@ fn stream_deadline(
     }
 }
 
-async fn receive_bind_token(socket: &mut WebSocket, deadline: Duration) -> Option<String> {
-    let first = match tokio::time::timeout(deadline, socket.recv()).await {
+async fn receive_bind_token(socket: &mut Socket, deadline: Duration) -> Option<String> {
+    let first = match tokio::time::timeout(deadline, socket.next()).await {
         Ok(first) => first,
         Err(_) => {
             warn!(
@@ -616,7 +687,7 @@ async fn receive_bind_token(socket: &mut WebSocket, deadline: Duration) -> Optio
     };
     match first {
         Some(Ok(Message::Text(text))) => {
-            if let Some(token) = parse_bind_with_token_message(text.as_ref()) {
+            if let Some(token) = parse_bind_with_token_message(text.as_str()) {
                 Some(token.to_string())
             } else {
                 warn!("Invalid websocket bind message");
@@ -651,37 +722,37 @@ fn parse_bind_with_token_message(message: &str) -> Option<&str> {
 }
 
 /// Sends a close frame, giving up after [`CLOSE_TIMEOUT`].
-async fn close(socket: &mut WebSocket, (code, reason): Closing) {
+async fn close(socket: &mut Socket, (code, reason): Closing) {
     let frame = Message::Close(Some(CloseFrame {
-        code,
+        code: CloseCode::from(code),
         reason: reason.into(),
     }));
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(frame)).await;
 }
 
-async fn close_with_policy_violation(socket: &mut WebSocket, reason: &'static str) {
+async fn close_with_policy_violation(socket: &mut Socket, reason: &'static str) {
     close(socket, (1008, reason)).await;
 }
 
 /// Whether `error` is the WebSocket layer refusing a message or frame larger
 /// than [`MAX_INCOMING_MESSAGE_BYTES`].
-fn is_message_too_big(error: &axum::Error) -> bool {
-    std::error::Error::source(error)
-        .and_then(|source| source.downcast_ref::<tungstenite::Error>())
-        .is_some_and(|source| matches!(source, tungstenite::Error::Capacity(_)))
+fn is_message_too_big(error: &tungstenite::Error) -> bool {
+    matches!(error, tungstenite::Error::Capacity(_))
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
+    use bytes::Bytes;
     use chrono::Utc;
+    use tungstenite::protocol::frame::coding::{Data, OpCode};
 
     use super::{
-        BindingTokenRejection, CLIENT_TOO_SLOW, ClosedConnections, SendDeadline, SendLimit,
-        StreamDeadline, StreamEnd, TRIM_AFTER_CLOSED_CONNECTIONS, parse_bind_with_token_message,
-        release_closing, send_deadline, stream_deadline, time_until,
-        validate_binding_token_for_request,
+        BindingTokenRejection, CLIENT_TOO_SLOW, ClosedConnections, MAX_FRAME_PAYLOAD_BYTES,
+        SendDeadline, SendLimit, StreamDeadline, StreamEnd, TRIM_AFTER_CLOSED_CONNECTIONS,
+        parse_bind_with_token_message, release_closing, send_deadline, stream_deadline,
+        text_frames, time_until, validate_binding_token_for_request,
     };
 
     #[test]
@@ -711,6 +782,53 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// Opcode, finality and payload length of each frame, after checking that
+    /// the frames put together are the message and share its bytes.
+    fn frames_of(payload: Bytes) -> Vec<(OpCode, bool, usize)> {
+        let frames: Vec<_> = text_frames(payload.clone()).collect();
+        let mut offset = 0;
+        for frame in &frames {
+            let chunk = frame.payload();
+            assert_eq!(chunk, &payload[offset..offset + chunk.len()]);
+            if !chunk.is_empty() {
+                assert_eq!(
+                    chunk.as_ptr(),
+                    payload[offset..].as_ptr(),
+                    "a frame does not copy the payload"
+                );
+            }
+            offset += chunk.len();
+        }
+        assert_eq!(offset, payload.len());
+        frames
+            .iter()
+            .map(|frame| {
+                let header = frame.header();
+                (header.opcode, header.is_final, frame.payload().len())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_message_is_split_into_frames_of_bounded_size() {
+        const MAX: usize = MAX_FRAME_PAYLOAD_BYTES;
+        let text = OpCode::Data(Data::Text);
+        let more = OpCode::Data(Data::Continue);
+        let message = |len: usize| Bytes::from(vec![b'x'; len]);
+
+        assert_eq!(frames_of(message(0)), [(text, true, 0)]);
+        assert_eq!(frames_of(message(10)), [(text, true, 10)]);
+        assert_eq!(frames_of(message(MAX)), [(text, true, MAX)]);
+        assert_eq!(
+            frames_of(message(MAX + 1)),
+            [(text, false, MAX), (more, true, 1)]
+        );
+        assert_eq!(
+            frames_of(message(2 * MAX + 7)),
+            [(text, false, MAX), (more, false, MAX), (more, true, 7)]
+        );
     }
 
     #[test]
