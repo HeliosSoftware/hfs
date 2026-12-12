@@ -20,6 +20,10 @@
 //!   compiled (#3512). The statement they bound is the composed one, the
 //!   compiled views included.
 //!
+//! The rows read from the statement are bounded by [`MAX_SQL_RESULT_BYTES`]
+//! as well as by the row limit (#3768).
+//!
+//! [`MAX_SQL_RESULT_BYTES`]: helios_sof::sqlquery::MAX_SQL_RESULT_BYTES
 //! [`CALLER_SQL_LIMITS`]: helios_sof::sqlquery::CALLER_SQL_LIMITS
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -488,7 +492,7 @@ fn refusal(action: &AuthAction<'_>) -> String {
 mod tests {
     use helios_sof::sqlquery::{
         CALLER_SQL_LIMITS, MAX_SQL_COMPOUND_SELECT_TERMS, MAX_SQL_LIKE_PATTERN_BYTES,
-        MAX_SQL_STATEMENT_BYTES, MAX_SQL_VALUE_BYTES,
+        MAX_SQL_RESULT_BYTES, MAX_SQL_STATEMENT_BYTES, MAX_SQL_VALUE_BYTES,
     };
     use rusqlite::limits::Limit;
     use serde_json::{Value, json};
@@ -628,6 +632,50 @@ mod tests {
         let pool = pool();
         let result = select(&pool, "SELECT length(randomblob(1000000)) AS n").expect("query");
         assert_eq!(result.rows, vec![vec![Some(serde_json::json!(1_000_000))]]);
+    }
+
+    fn rows_of(rows: usize, value: &str) -> String {
+        format!(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT {rows}) \
+             SELECT {value} FROM c"
+        )
+    }
+
+    /// #3768: 12 rows with one value of about 100 MB each end at the result
+    /// budget instead of being buffered, and the connection stays usable.
+    #[test]
+    fn a_result_past_the_byte_budget_fails_the_statement() {
+        let pool = pool();
+        let before = limits(&pool);
+        let sql = rows_of(12, "printf('%.*c', 100000000, 'x') AS v");
+        let err = match select(&pool, &sql) {
+            Ok(result) => panic!("expected a refusal, got {} rows", result.rows.len()),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err,
+                SqlQueryError::ResultTooLarge {
+                    max_bytes: MAX_SQL_RESULT_BYTES
+                }
+            ),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains(&MAX_SQL_RESULT_BYTES.to_string()),
+            "{err}"
+        );
+        assert_eq!(limits(&pool), before);
+        let result = select(&pool, "SELECT 1 AS n").expect("query");
+        assert_eq!(result.rows, vec![vec![Some(json!(1))]]);
+    }
+
+    #[test]
+    fn a_result_inside_the_byte_budget_is_returned() {
+        let pool = pool();
+        let result =
+            select(&pool, &rows_of(12, "printf('%.*c', 1000000, 'x') AS v")).expect("query");
+        assert_eq!(result.rows.len(), 12);
     }
 
     #[test]

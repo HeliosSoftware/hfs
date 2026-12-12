@@ -407,6 +407,23 @@ pub const MAX_SQL_LIKE_PATTERN_BYTES: i32 = 1024;
 /// SQLite's "too many terms in compound SELECT" error.
 pub const MAX_SQL_COMPOUND_SELECT_TERMS: i32 = 128;
 
+/// Most bytes of values the rows read from one SQL Query statement may hold
+/// (#3768). [`MAX_SQL_VALUE_BYTES`] bounds one value; this bounds their sum
+/// over every row and column of the result, which is buffered whole in
+/// [`QueryResult`]. Text counts its bytes, a BLOB the bytes of its base64
+/// form, a number 8 bytes, NULL nothing.
+///
+/// It is twice [`MAX_SQL_VALUE_BYTES`], so one value at that cap still fits,
+/// and about 2,700 bytes a row at the default `HFS_SOF_SQLQUERY_MAX_ROWS`
+/// (100,000). A value is counted before it is copied out of SQLite, so a
+/// result past the budget fails with [`SqlQueryError::ResultTooLarge`]
+/// without the value that passed it being read.
+///
+/// It is not one of [`CALLER_SQL_LIMITS`]: SQLite has no per-connection
+/// memory limit, so what a statement holds inside SQLite while it runs (a
+/// sort, a materialised subquery) is bounded only by the row and time limits.
+pub const MAX_SQL_RESULT_BYTES: usize = 256 * 1024 * 1024;
+
 const CALLER_SQL_LIMIT_COUNT: usize = 4;
 
 /// The SQLite run-time limits a connection has while it runs caller SQL, with
@@ -823,11 +840,35 @@ impl InMemorySqlEngine {
 /// `max_rows` is `0`, no rows are stepped and the statement's output column
 /// names are still returned.
 ///
+/// A result whose values pass [`MAX_SQL_RESULT_BYTES`] is an error,
+/// [`SqlQueryError::ResultTooLarge`]: cutting it would return part of a row.
+///
 /// Shared by the embedded engine and by the SQLite backend, which runs a SQL
 /// Query in the primary database with the same value mapping.
 pub fn read_query_result(
     stmt: &mut rusqlite::Statement<'_>,
     max_rows: usize,
+) -> Result<QueryResult, SqlQueryError> {
+    read_query_result_within(stmt, max_rows, MAX_SQL_RESULT_BYTES)
+}
+
+/// What one value of a result adds to the byte count that
+/// [`MAX_SQL_RESULT_BYTES`] bounds: the size it has once buffered.
+fn buffered_bytes(value: rusqlite::types::ValueRef<'_>) -> usize {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => 0,
+        ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+        ValueRef::Text(text) => text.len(),
+        ValueRef::Blob(blob) => blob.len().div_ceil(3).saturating_mul(4),
+    }
+}
+
+/// [`read_query_result`] with the byte budget of the result as an argument.
+fn read_query_result_within(
+    stmt: &mut rusqlite::Statement<'_>,
+    max_rows: usize,
+    max_bytes: usize,
 ) -> Result<QueryResult, SqlQueryError> {
     let columns: Vec<String> = stmt.column_names().map(String::from).collect();
     // Pre-seed with String to be overwritten per row.
@@ -836,6 +877,7 @@ pub fn read_query_result(
         .map(|_| ColumnFhirType::String("string".to_string()))
         .collect();
     let mut rows_out: Vec<Vec<Option<Value>>> = Vec::new();
+    let mut result_bytes = 0usize;
 
     if max_rows == 0 {
         return Ok(QueryResult {
@@ -849,6 +891,10 @@ pub fn read_query_result(
     while let Some(row) = rows_iter.next()? {
         let mut row_vals: Vec<Option<Value>> = Vec::with_capacity(columns.len());
         for (i, _) in columns.iter().enumerate() {
+            result_bytes = result_bytes.saturating_add(buffered_bytes(row.get_ref(i)?));
+            if result_bytes > max_bytes {
+                return Err(SqlQueryError::ResultTooLarge { max_bytes });
+            }
             let v: rusqlite::types::Value = row.get(i)?;
             let (json_val, inferred) = sqlite_value_to_json(v);
             if matches!(column_types[i], ColumnFhirType::String(_))
@@ -1029,6 +1075,87 @@ mod tests {
             result.rows,
             vec![vec![Some(json!(1_000_000)), Some(json!(1_000_000))]]
         );
+    }
+
+    fn rows_of(rows: usize, value: &str) -> String {
+        format!(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT {rows}) \
+             SELECT {value} FROM c"
+        )
+    }
+
+    /// #3768: 12 rows with one value of about 100 MB each end at the result
+    /// budget instead of being buffered.
+    #[test]
+    fn a_result_past_the_byte_budget_fails_the_statement() {
+        let mut engine = InMemorySqlEngine::open().unwrap();
+        let sql = rows_of(12, "printf('%.*c', 100000000, 'x') AS v");
+        let err = match engine.execute_select(&sql, &[], 1000) {
+            Ok(result) => panic!("expected a refusal, got {} rows", result.rows.len()),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err,
+                SqlQueryError::ResultTooLarge {
+                    max_bytes: MAX_SQL_RESULT_BYTES
+                }
+            ),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains(&MAX_SQL_RESULT_BYTES.to_string()),
+            "{err}"
+        );
+        let result = engine.execute_select("SELECT 1 AS n", &[], 10).unwrap();
+        assert_eq!(result.rows, vec![vec![Some(json!(1))]]);
+    }
+
+    #[test]
+    fn a_result_inside_the_byte_budget_is_returned() {
+        let mut engine = InMemorySqlEngine::open().unwrap();
+        let result = engine
+            .execute_select(&rows_of(12, "printf('%.*c', 1000000, 'x') AS v"), &[], 1000)
+            .unwrap();
+        assert_eq!(result.rows.len(), 12);
+    }
+
+    /// The budget counts text by its bytes, a BLOB by its base64 form, a
+    /// number as 8 bytes and NULL as nothing, over every row and column.
+    #[test]
+    fn the_byte_budget_counts_what_the_result_buffers() {
+        let conn = Connection::open_in_memory().unwrap();
+        let read = |sql: &str, max_bytes: usize| {
+            let mut stmt = conn.prepare(sql).unwrap();
+            read_query_result_within(&mut stmt, 1000, max_bytes).map(|result| result.rows.len())
+        };
+        for (sql, bytes) in [
+            (rows_of(10, "'abcde' AS v"), 50),
+            (rows_of(10, "x AS n, 1.5 AS r, NULL AS z"), 160),
+            ("SELECT zeroblob(4) AS b".to_string(), 8),
+            (
+                "SELECT 'abc' AS a, 'de' AS b, zeroblob(3) AS c".to_string(),
+                9,
+            ),
+        ] {
+            assert!(read(&sql, bytes).is_ok(), "{sql} fits {bytes} bytes");
+            let under = bytes - 1;
+            let err = read(&sql, under).expect_err("one byte under what the result holds");
+            assert!(
+                matches!(err, SqlQueryError::ResultTooLarge { max_bytes } if max_bytes == under),
+                "{sql}: {err}"
+            );
+        }
+        assert_eq!(read(&rows_of(10, "'abcde' AS v"), 50).unwrap(), 10);
+    }
+
+    /// Rows past `max_rows` are not read, so they do not count.
+    #[test]
+    fn rows_past_the_row_limit_do_not_count_toward_the_byte_budget() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut stmt = conn.prepare(&rows_of(10, "'abcde' AS v")).unwrap();
+        let result = read_query_result_within(&mut stmt, 2, 10).unwrap();
+        assert_eq!(result.rows.len(), 2);
     }
 
     /// One statement past each lowered limit of [`CALLER_SQL_LIMITS`], named

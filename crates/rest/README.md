@@ -143,6 +143,14 @@ with `410 Gone`. `$purge` removes the bytes, which is what erasure requirements
   reports `500` with a failure `AuditEvent` (outcome `8`) naming the backend, so
   the purge stays retryable rather than destroying the system of record while
   leaving a searchable copy behind.
+- On a SQLite primary, an instance `$purge` and a type `$purge` erase to the
+  same standard as a tenant purge (`DELETE /admin/tenants/{id}?purge=true`):
+  SQLite's `secure_delete` and the FTS5 `secure-delete` option are on for the
+  purge, so the deleted rows and full-text entries are overwritten with zeros,
+  and the write-ahead log is folded back and truncated after the commit
+  (#3821). The checkpoint waits up to 5 seconds for other readers and writers.
+  If it cannot finish, the purge still answers `200`, a `warn` is logged, and
+  the purged rows stay in the `-wal` file until the next checkpoint.
 
 **`$reindex`** rebuilds the search index from the stored resources, which is
 needed after a `SearchParameter` is added or changed — existing resources were
@@ -549,13 +557,14 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_FETCH_READ_TIMEOUT` | `60` | Seconds the input-file fetcher waits for the next bytes before treating the body as broken and resuming it with `Range`. Connecting is capped at 10 s. |
 | `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT` | `600` | Wall-clock budget, in seconds, for downloading one JWE-encrypted input file, which is buffered whole before it can be decrypted. Past it the file fails and is not fetched again. Unencrypted files stream and are bounded by the read timeout and the resume limit instead. Must be `> 0`. |
 | `HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET` | `1800` | Wall-clock budget, in seconds, one run of a manifest may spend on input files that could not be fetched, added up across its `output` and `deleted` files. A file that could not be opened is charged the time the open took; a file that opened and then failed mid-stream (a stalled or dropped connection) is charged the whole time from the start of its fetch to the failure. A JWE-encrypted file is downloaded whole as part of opening it, so each one that runs out of `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT` is charged its full time. Once the sum reaches the budget the files not yet started are not fetched: each is recorded as a failed file whose error names this setting, and the manifest ends `failed`. Files read to their end are never charged, however large or slow. Must be `> 0`. |
-| `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC` | `1024` | Floor, in bytes per second as received on the wire, on the average rate of a streamed (unencrypted) input file. The read timeout only bounds idle time and the resume limit only counts failures, so neither ends a body that keeps arriving a little at a time; a file whose origin averages below this floor over a window (next row) fails with an error naming this setting and is not fetched again, and the worker moves on. Only time spent waiting on the origin counts, so a slow database does not fail a fast origin. `0` sets no floor. |
+| `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC` | `1024` | Floor, in bytes per second as received on the wire, on the average rate of a streamed (unencrypted) input file. The read timeout only bounds idle time and the resume limit only counts failures, so neither ends a body that keeps arriving a little at a time; a file whose origin averages below this floor over a window (next row) fails with an error naming this setting and is not fetched again, and the worker moves on. Only time spent waiting on the origin counts, so a slow database does not fail a fast origin. `0` sets no floor. The floor bounds the rate, not the time: an origin sending just above it, with a body that never ends or a manifest of many such files, still holds a worker for as long as it likes. `HFS_BULK_SUBMIT_MAX_MANIFEST_SECS` bounds that time. |
 | `HFS_BULK_SUBMIT_MIN_STREAM_WINDOW` | `120` | Seconds spent waiting on the origin over which `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC` is averaged. Each window is judged on its own, so a fast start buys no credit for a later crawl. Must be `> 0`. |
 | `HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT` | `600` | Wall-clock budget, in seconds, for fetching one remote Bulk Export manifest. The read timeout above only bounds idle time, so a body that keeps producing bytes never trips it; past this budget the manifest fails with a fetch error and the worker moves on to the next claim. The claim itself prefers tenants holding no live lease, so one tenant cannot take every worker while another tenant waits. |
 | `HFS_BULK_SUBMIT_SIZING_TIMEOUT` | `60` | Wall-clock budget, in seconds, for sizing a manifest's output files (one `HEAD` each) before the ingest. Sizing only feeds the progress percentage, and a slow answer to a `HEAD` is not an error, so nothing else bounds the phase. Past this budget the worker stops sizing, logs a warning naming this setting, and ingests; the manifest does not fail, and its byte total is learned file by file, so the percentage may be missing or move backwards until every file has been opened. Must be `> 0`. |
 | `HFS_BULK_SUBMIT_MAX_ATTEMPTS` | `3` | Claims one manifest may use in a row without making progress. A run that crashes the worker, hangs, or loses its lease leaves the manifest to be claimed again; the claim past this cap fails it, with an error artifact saying it was abandoned after N attempts when the output store accepts that write, instead of running it again. A graceful-shutdown release gives its claim back, so rolling restarts do not count. A run that walks an input file to its end, or commits entries beyond the lines an earlier run of that file reached, clears the count, so only consecutive runs that advance nothing reach the cap (on the S3 backend only a finished file counts as progress). Must be at least 1. |
 | `HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES` | `67108864` (64 MiB) | Ceiling, in decoded bytes, on a Bulk Export manifest the worker fetches; the manifest is read whole, and a body that passes the ceiling fails the manifest as soon as it does. |
 | `HFS_BULK_SUBMIT_MAX_MANIFEST_FILES` | `10000` | Most files one manifest may list, `output` and `deleted` together. A manifest listing more fails with one error naming this setting, before any of its files is sized or fetched. Each file that fails or is skipped writes its own error artifact, status-manifest `error` entry and progress update, so this is also the most of each that one run of a manifest can cause, whatever the submitter sends. Must be at least 1. |
+| `HFS_BULK_SUBMIT_MAX_MANIFEST_SECS` | unset (no ceiling) | Wall-clock ceiling, in seconds, on one run of a manifest, counted from the moment a worker starts the run (the manifest fetch and the sizing included). Opt-in: unset, a run may take as long as its files take, so a large healthy import is never stopped. Set, it is the longest an origin can hold a worker, whatever its rate. Past it the request in flight is stopped: a file being read fails like one that could not be read to its end, after the batches already read from it are written. The files not yet started are not fetched: each is recorded as a failed file whose error names this setting, and the manifest ends `failed`. It is not run again, since a second run would meet the same ceiling. Resources already stored stay stored, and the search sync, receipts and error artifacts are still written afterwards, which the ceiling does not bound. Choose a value above the longest import you expect. Must be `> 0` when set. |
 | `HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES` | `1073741824` (1 GiB) | Ceiling, in decoded bytes, on a JWE-encrypted input file, which is buffered whole (the authentication tag trails the ciphertext). Unencrypted NDJSON streams and has no ceiling. Memory per file is about 3.6 times its size; the budget below bounds the total. |
 | `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES` | `0` (four times the ceiling above: 4 GiB) | Memory, in bytes, that the JWE-encrypted input files in flight may hold together across every worker of the process; size the pod from this. A file is held in memory about 3.6 times over while it is downloaded and decrypted (the compact body, the decoded ciphertext and the plaintext at once), so it is charged four times its declared length before its body is read. A body of undeclared length (a `gzip` or chunked transfer) is charged four times what has arrived, 64 KiB of body at a time as it is read, so a slow body holds what it has received and not the budget (#3541); a payload that may inflate (a `zip` JWE, the JSON serialization) is charged four times the ceiling above once it is downloaded. Once decrypted a file keeps the size of its plaintext until it has been read. A file whose charge is not free drops its response, waits for the others holding nothing, whatever `HFS_BULK_SUBMIT_WORKER_CONCURRENCY` and `HFS_BULK_SUBMIT_FILE_CONCURRENCY` say, and is requested again once it holds the charge; a body of undeclared length that cannot grow by a step gives back what it holds, drops what it has read, and waits for the charge of a file at the ceiling. Under contention a file is therefore requested twice, or three times when both waits fall on one file, which a Data Provider serving single-use file URLs would refuse. Must be `0` or at least four times the ceiling above, so that one file at the ceiling fits; lower the ceiling to lower the budget. |
 | `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT` | `600` | Seconds one JWE-encrypted input file may wait for the budget above, all its waits together. Past it the file fails with an error naming this setting and is not fetched again, so its worker is not held for as long as other files keep the budget. The default is the download budget of one file (`HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`), so a file queued behind one download is not failed by it. Must be `> 0`. |
@@ -787,11 +796,16 @@ unspecified address, nor to the reserved and special-purpose ranges
 multicast, `240.0.0.0/4`, NAT64 `64:ff9b:1::/48`, IPv6 discard-only
 `100::/64`, benchmarking `2001:2::/48`, the non-routable identifier ranges
 `2001:10::/28`, `2001:20::/28` and `2001:30::/28`, the IPv6 documentation
-ranges `2001:db8::/32` and `3fff::/20`, SRv6 SIDs `5f00::/16`). An IPv6
+ranges `2001:db8::/32` and `3fff::/20`, SRv6 SIDs `5f00::/16`, and every
+other IPv6 address outside global unicast `2000::/3`, which is unallocated or
+reserved space). An IPv6
 address that carries an IPv4 address (IPv4-mapped, IPv4-compatible,
 IPv4-translated `::ffff:0:0:0/96`, NAT64 `64:ff9b::/96`, 6to4, Teredo, or an
 ISATAP interface identifier `0:5efe:a.b.c.d` / `200:5efe:a.b.c.d` under any
-prefix) is judged by that IPv4 address. A URL whose host is such an address is refused before any
+prefix) is judged by that IPv4 address. Outside `2000::/3` only the
+IPv4-mapped, IPv4-compatible, IPv4-translated and NAT64 `64:ff9b::/96` forms
+can pass, so a NAT64 address that carries a public IPv4 address stays
+reachable. A URL whose host is such an address is refused before any
 request, a kick-off naming one is `400`, and a host name is resolved through a
 resolver that drops those addresses, so a name that points inward, or rebinds
 to an inward address, has nothing to connect to. The submitter reads the same
@@ -1037,6 +1051,16 @@ A statement past one is a `422` carrying SQLite's message. SQLite's other
 limits keep their defaults; the values and the reasons are documented on
 `MAX_SQL_VALUE_BYTES` in `crates/sof/src/sqlquery/engine.rs`. PostgreSQL is
 not affected.
+
+The rows read from one such statement (the query's own, and each SQL View the
+embedded engine runs) may hold at most 256 MiB of values in total
+(`MAX_SQL_RESULT_BYTES`, not configurable). Text counts its bytes, a BLOB the
+bytes of its base64 form, a number 8 bytes. A result past it is a `422` that
+names the limit (`result exceeds the limit of 268435456 bytes of values for one
+SQL statement`); unlike the row limit it does not cut the result. This bounds
+what the server buffers of a result. It does not bound what SQLite holds while
+the statement runs (a sort or a materialised subquery over large values);
+that is bounded by the row limits and `HFS_SOF_SQLQUERY_TIMEOUT_SECS`.
 
 Cancelling a job (`DELETE` on the status URL) deletes its already-written
 partial shards immediately and stops the job. A job still waiting for an

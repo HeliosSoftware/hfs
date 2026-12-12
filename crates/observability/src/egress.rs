@@ -23,8 +23,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 ///   prefix `64:ff9b:1::/48`, whose embedded IPv4 address has no fixed
 ///   position, discard-only `100::/64`, benchmarking `2001:2::/48`, the
 ///   non-routable identifiers `2001:10::/28`, `2001:20::/28` and
-///   `2001:30::/28`, documentation `2001:db8::/32` and `3fff::/20`, and SRv6
-///   SIDs `5f00::/16`.
+///   `2001:30::/28`, documentation `2001:db8::/32` and `3fff::/20`, SRv6
+///   SIDs `5f00::/16`, and every other address outside global unicast
+///   `2000::/3` (unallocated and reserved space, #3817) except the two
+///   private ranges and the four IPv4-carrying forms below.
 ///
 /// Refused unless `allow_private`: RFC 1918, IPv6 unique local `fc00::/7` and
 /// the deprecated IPv6 site-local `fec0::/10`.
@@ -32,7 +34,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// An IPv6 address that carries an IPv4 address (IPv4-mapped, IPv4-compatible,
 /// IPv4-translated `::ffff:0:0:0/96`, NAT64 `64:ff9b::/96`, 6to4, Teredo, or an
 /// ISATAP interface identifier under any prefix) is refused when that IPv4
-/// address is.
+/// address is. Outside `2000::/3` only the mapped, compatible, translated and
+/// NAT64 forms are reachable at all, each when its IPv4 address is.
 pub fn is_blocked_address(ip: IpAddr, allow_private: bool) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_v4(v4, allow_private),
@@ -84,6 +87,20 @@ fn is_blocked_v6(ip: Ipv6Addr, allow_private: bool) -> bool {
         || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0);
     // SRv6 SIDs, RFC 9602.
     let srv6_sids = segments[0] == 0x5f00;
+    // IANA allocates global unicast from `2000::/3` only. Outside it, an
+    // address is public only in a form judged by the IPv4 address it carries:
+    // IPv4-compatible, IPv4-mapped, IPv4-translated or NAT64 `64:ff9b::/96`.
+    // The private ranges follow `allow_private` below. The rest is unallocated
+    // or reserved, and is refused whatever `allow_private` is, like the other
+    // ranges that are never public.
+    let global_unicast = (segments[0] & 0xe000) == 0x2000;
+    let judged_by_ipv4 = matches!(
+        segments,
+        [0, 0, 0, 0, 0, 0 | 0xffff, _, _]
+            | [0, 0, 0, 0, 0xffff, 0, _, _]
+            | [0x64, 0xff9b, 0, 0, 0, 0, _, _]
+    );
+    let unallocated = !(global_unicast || unique_local || site_local || judged_by_ipv4);
     ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
@@ -94,6 +111,7 @@ fn is_blocked_v6(ip: Ipv6Addr, allow_private: bool) -> bool {
         || identifiers
         || documentation
         || srv6_sids
+        || unallocated
         || (!allow_private && (unique_local || site_local))
         || embedded_ipv4(ip)
             .into_iter()
@@ -318,6 +336,52 @@ mod tests {
             // SRv6 SIDs.
             "5f00::",
             "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // The neighbours of global unicast `2000::/3`.
+            "1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "4000::",
+            // Unallocated and reserved space outside `2000::/3`: formerly
+            // NSAP-mapped `200::/7`, then the unallocated blocks in order.
+            "200::1",
+            "3ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "400::1",
+            "800::1",
+            "1000::1",
+            "4000::1",
+            "5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "5f01::",
+            "6000::1",
+            "8000::1",
+            "a000::1",
+            "c000::1",
+            "e000::1",
+            "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fe00::",
+            "fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // `100::/8` outside discard-only `100::/64`.
+            "100:0:0:1::",
+            "100::1:0:0:0:1",
+            "1ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // `::/8` outside the forms that carry an IPv4 address, whatever
+            // the last 32 bits spell.
+            "::1:0:0",
+            "::1:8.8.8.8",
+            "::fffe:0:127.0.0.1",
+            "::ffff:1:127.0.0.1",
+            "::ffff:1:8.8.8.8",
+            "::1:ffff:0:127.0.0.1",
+            "0:0:0:1::",
+            "1::",
+            "64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff",
+            "64:ff9b:0:0:0:1:a00:1",
+            "64:ff9b::1:8.8.8.8",
+            "64:ff9b:2::",
+            "ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // An ISATAP interface identifier with a public address under an
+            // unallocated prefix.
+            "4000::5efe:8.8.8.8",
+            // NAT64 carrying loopback and link-local addresses.
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
             // IPv4-translated and ISATAP carrying loopback, link-local and
             // "this network" addresses.
             "::ffff:0:127.0.0.1",
@@ -343,6 +407,9 @@ mod tests {
             "fec0::",
             "fec0::1",
             "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // NAT64 carrying a private address.
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::192.168.1.1",
             // IPv4-translated and ISATAP carrying a private address.
             "::ffff:0:10.0.0.1",
             "::ffff:0:192.168.1.1",
@@ -363,11 +430,12 @@ mod tests {
             // Neighbours of the prefixes above.
             "2001:1::1",
             "2003::1",
-            "64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff",
-            "64:ff9b:0:0:0:1:a00:1",
-            "64:ff9b:2::",
-            "ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
-            "100:0:0:1::",
+            // The first and last address of global unicast `2000::/3`.
+            "2000::",
+            "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // NAT64 carrying a public address.
+            "64:ff9b::8.8.8.8",
+            "64:ff9b::93.184.216.34",
             "2001:1:ffff:ffff:ffff:ffff:ffff:ffff",
             "2001:2:1::",
             "2001:f:ffff:ffff:ffff:ffff:ffff:ffff",
@@ -376,17 +444,12 @@ mod tests {
             "2001:db9::",
             "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
             "3fff:1000::",
-            "5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
-            "5f01::",
             // IPv4-translated and ISATAP carrying a public address.
             "::ffff:0:8.8.8.8",
             "2606:4700::5efe:8.8.8.8",
             "2606:4700::200:5efe:93.184.216.34",
-            // Near the IPv4-translated prefix and the ISATAP identifier, with
-            // a loopback address in the last 32 bits.
-            "::fffe:0:127.0.0.1",
-            "::ffff:1:127.0.0.1",
-            "::1:ffff:0:127.0.0.1",
+            // Near the ISATAP identifier, with a loopback address in the last
+            // 32 bits.
             "2606:4700::100:5efe:127.0.0.1",
             "2606:4700::5efd:127.0.0.1",
             "2606:4700::5eff:127.0.0.1",
