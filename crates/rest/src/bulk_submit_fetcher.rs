@@ -518,23 +518,14 @@ impl HttpSubmitInputFetcher {
         !self.trusted_providers.is_empty()
     }
 
-    /// Refuses a URL outside the trusted providers, a literal private
-    /// address or, with a proxy set, a name that resolves to any private
-    /// address, before any request is sent. The first two refusals say why:
-    /// the submitter wrote the address or the origin. The last reads like any
-    /// other failed fetch, and which name was refused goes to the log at
-    /// `warn` (#3649).
-    async fn check_source(&self, url: &str) -> StorageResult<()> {
-        let shown = redact_url(url);
-        if let Some(reason) = self.trusted_providers.refusal(url) {
-            return Err(Self::err(format!("{shown} {reason}")));
-        }
-        match self.trusted_providers.resolved_refusal(url).await {
+    /// Refuses a URL outside the trusted providers or a literal private
+    /// address, before anything else is done for the request. The refusal
+    /// says why: the submitter wrote the address or the origin. A name that
+    /// resolves to a private address is refused by [`refuse_inward_name`].
+    fn check_source(&self, url: &str) -> StorageResult<()> {
+        match self.trusted_providers.refusal(url) {
             None => Ok(()),
-            Some(reason) => Err(self.failure(
-                &shown,
-                format!("{shown} {reason} (its host name resolves to such an address)"),
-            )),
+            Some(reason) => Err(Self::err(format!("{} {reason}", redact_url(url)))),
         }
     }
 
@@ -699,6 +690,7 @@ impl HttpSubmitInputFetcher {
             with_token,
             oauth_metadata_urls: oauth_metadata_urls.to_vec(),
             detail_to_submitter: self.detail_to_submitter(),
+            trusted_providers: self.trusted_providers.clone(),
         }
     }
 
@@ -1128,6 +1120,29 @@ fn withheld_text(shown: &str) -> String {
     format!("fetching {shown} failed; the reason is in the server log")
 }
 
+/// Refuses, with a proxy set, a URL whose host name resolves to any private
+/// address. The text reads like any other failed fetch, and which name was
+/// refused goes to the log at `warn` (#3649).
+///
+/// It is the last check before a request is sent: a request that its key or
+/// its token refuses fails with that refusal whatever the name resolves to
+/// (#3807).
+async fn refuse_inward_name(
+    trusted_providers: &TrustedProviders,
+    detail_to_submitter: bool,
+    url: &str,
+    shown: &str,
+) -> Result<(), String> {
+    match trusted_providers.resolved_refusal(url).await {
+        None => Ok(()),
+        Some(reason) => Err(submitter_text(
+            detail_to_submitter,
+            shown,
+            format!("{shown} {reason} (its host name resolves to such an address)"),
+        )),
+    }
+}
+
 /// Why a capped read did not return the whole body.
 enum ReadCapped {
     /// The body passed its ceiling; re-fetching cannot help.
@@ -1258,6 +1273,9 @@ struct FileRequest {
     oauth_metadata_urls: Vec<String>,
     /// See [`HttpSubmitInputFetcher::detail_to_submitter`].
     detail_to_submitter: bool,
+    /// The origin and address rules the name is checked against before each
+    /// send.
+    trusted_providers: TrustedProviders,
 }
 
 impl FileRequest {
@@ -1322,9 +1340,10 @@ impl FileRequest {
 
     /// Sends the GET. A transport failure is [`Retry::Transient`]; a request
     /// that cannot even be built (no token) is [`Retry::Fatal`], and so is a
-    /// host that resolved only to refused addresses. That last failure reads,
-    /// to the submitter, like any other transport failure: which name
-    /// resolved inward stays in the server log.
+    /// host that resolved only to refused addresses or, with a proxy set, to
+    /// any (see [`refuse_inward_name`], which runs once the request is
+    /// built). That last failure reads, to the submitter, like any other
+    /// transport failure: which name resolved inward stays in the server log.
     async fn send(
         &self,
         accept_encoding: &str,
@@ -1334,6 +1353,14 @@ impl FileRequest {
             .get(accept_encoding, extra_headers)
             .await
             .map_err(|e| Retry::Fatal(e.to_string()))?;
+        refuse_inward_name(
+            &self.trusted_providers,
+            self.detail_to_submitter,
+            &self.url,
+            &self.shown_url,
+        )
+        .await
+        .map_err(Retry::Fatal)?;
         rb.send().await.map_err(|e| {
             let message = format!("file GET {} failed: {}", self.shown_url, error_chain(&e));
             if crate::bulk_submit_egress::is_blocked_resolution(&e) {
@@ -1796,7 +1823,7 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         // The manifest itself may be protected; attempt with a token when one is
         // configured, falling back to anonymous when not.
         let with_token = self.token_provider.is_some() && !oauth_metadata_urls.is_empty();
-        self.check_source(url).await?;
+        self.check_source(url)?;
         let shown = redact_url(url);
         let rb = self
             .build_get(
@@ -1807,6 +1834,14 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
                 oauth_metadata_urls,
             )
             .await?;
+        refuse_inward_name(
+            &self.trusted_providers,
+            self.detail_to_submitter(),
+            url,
+            &shown,
+        )
+        .await
+        .map_err(Self::err)?;
         let resp = rb.send().await.map_err(|e| {
             self.failure(
                 &shown,
@@ -1880,7 +1915,7 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         oauth_metadata_urls: &[String],
         encryption_key: Option<&Value>,
     ) -> StorageResult<(Box<dyn AsyncBufRead + Send + Unpin>, Option<u64>)> {
-        self.check_source(url).await?;
+        self.check_source(url)?;
         // Resolve the key before the fetch so a misconfigured submission fails
         // without pulling the file body.
         let keys = self.resolve_keys_off_runtime(encryption_key).await?;
