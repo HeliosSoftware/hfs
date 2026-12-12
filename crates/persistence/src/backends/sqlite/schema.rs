@@ -366,49 +366,16 @@ fn ensure_tenants_table(conn: &Connection) -> StorageResult<()> {
 /// `$reindex` clears the marker. A new database has no resources and gets no
 /// marker.
 fn ensure_search_index_dirty_table(conn: &Connection) -> StorageResult<()> {
-    let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master
-                            WHERE type = 'table' AND name = 'search_index_dirty')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| migration_err(format!("look up search_index_dirty table: {e}")))?;
-    if !exists {
-        // A savepoint, not BEGIN: it also works inside a caller's transaction.
-        conn.execute_batch("SAVEPOINT ensure_search_index_dirty")
-            .map_err(|e| migration_err(format!("begin search_index_dirty table: {e}")))?;
-        let created = conn
-            .execute_batch(
-                "CREATE TABLE search_index_dirty (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    tenant_id TEXT NOT NULL,
-                    resource_type TEXT NOT NULL,
-                    min_affected_at TEXT
-                );",
-            )
-            .and_then(|()| conn.execute(SEED_SEARCH_INDEX_DIRTY_SQL, []))
-            .and_then(|seeded| {
-                conn.execute_batch("RELEASE ensure_search_index_dirty")
-                    .map(|()| seeded)
-            });
-        match created {
-            Ok(0) => {}
-            Ok(seeded) => tracing::warn!(
+    if !search_index_dirty_table_exists(conn)? {
+        match create_and_seed_search_index_dirty_table(conn)? {
+            None | Some(0) => {}
+            Some(seeded) => tracing::warn!(
                 tenants = seeded,
                 "search_index_dirty was created on a database that already holds resources; \
                  every existing tenant is marked as possibly incompletely indexed, so \
                  SQL-on-FHIR runs scan instead of using the search index until a full \
                  $reindex of the tenant completes without errors"
             ),
-            Err(e) => {
-                let _ = conn.execute_batch(
-                    "ROLLBACK TO ensure_search_index_dirty; RELEASE ensure_search_index_dirty;",
-                );
-                return Err(migration_err(format!(
-                    "create and seed search_index_dirty table: {e}"
-                )));
-            }
         }
     }
     conn.execute_batch(
@@ -417,6 +384,59 @@ fn ensure_search_index_dirty_table(conn: &Connection) -> StorageResult<()> {
     )
     .map_err(|e| migration_err(format!("ensure search_index_dirty index: {e}")))?;
     Ok(())
+}
+
+fn search_index_dirty_table_exists(conn: &Connection) -> StorageResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                        WHERE type = 'table' AND name = 'search_index_dirty')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| migration_err(format!("look up search_index_dirty table: {e}")))
+}
+
+/// Creates `search_index_dirty` and writes the markers of the existing
+/// tenants, and returns how many it wrote.
+///
+/// `None` when the table is there after all: another process opening the same
+/// file created it between the caller's look-up and this statement. The table
+/// and its markers are written in one transaction, so whoever creates the
+/// table is the only one to write them, and the loser has nothing to add.
+fn create_and_seed_search_index_dirty_table(conn: &Connection) -> StorageResult<Option<usize>> {
+    // A savepoint, not BEGIN: it also works inside a caller's transaction.
+    conn.execute_batch("SAVEPOINT ensure_search_index_dirty")
+        .map_err(|e| migration_err(format!("begin search_index_dirty table: {e}")))?;
+    // Not `IF NOT EXISTS`: the markers must be written by the statement
+    // sequence that creates the table, and by no other.
+    let created = conn
+        .execute_batch(
+            "CREATE TABLE search_index_dirty (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                resource_type TEXT NOT NULL,
+                min_affected_at TEXT
+            );",
+        )
+        .and_then(|()| conn.execute(SEED_SEARCH_INDEX_DIRTY_SQL, []))
+        .and_then(|seeded| {
+            conn.execute_batch("RELEASE ensure_search_index_dirty")
+                .map(|()| seeded)
+        });
+    match created {
+        Ok(seeded) => Ok(Some(seeded)),
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO ensure_search_index_dirty; RELEASE ensure_search_index_dirty;",
+            );
+            if search_index_dirty_table_exists(conn)? {
+                return Ok(None);
+            }
+            Err(migration_err(format!(
+                "create and seed search_index_dirty table: {e}"
+            )))
+        }
+    }
 }
 
 /// Writes one `'*'` (whole tenant, no lower time bound) marker into
@@ -4104,6 +4124,56 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// Two processes that open the same older file both find no ledger
+    /// table. The one that creates it second must take the first one's table
+    /// and markers as they are: no error, and no second set of markers.
+    #[test]
+    fn creating_the_search_index_ledger_second_adds_no_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two-openers.db");
+        let first = Connection::open(&path).unwrap();
+        initialize_schema(&first).unwrap();
+        first
+            .execute_batch(
+                "INSERT INTO resources (tenant_id, resource_type, id, version_id, data, last_updated)
+                 VALUES ('a', 'Patient', '1', '1', x'7b7d', '2026-01-01T00:00:00Z'),
+                        ('b', 'Patient', '1', '1', x'7b7d', '2026-01-01T00:00:00Z');
+                 DROP TABLE search_index_dirty;",
+            )
+            .unwrap();
+        let second = Connection::open(&path).unwrap();
+        // Both looked before either created.
+        assert!(!search_index_dirty_table_exists(&first).unwrap());
+        assert!(!search_index_dirty_table_exists(&second).unwrap());
+
+        assert_eq!(
+            create_and_seed_search_index_dirty_table(&first).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            create_and_seed_search_index_dirty_table(&second).unwrap(),
+            None
+        );
+        assert!(second.is_autocommit(), "the savepoint is closed");
+        ensure_search_index_dirty_table(&second).unwrap();
+        initialize_schema(&second).unwrap();
+
+        let markers: Vec<(String, String)> = second
+            .prepare("SELECT tenant_id, resource_type FROM search_index_dirty ORDER BY 1")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            markers,
+            [
+                ("a".to_string(), "*".to_string()),
+                ("b".to_string(), "*".to_string())
+            ]
+        );
     }
 
     /// #2366: a `schema_version` row that cannot be read as an `i32` must fail
