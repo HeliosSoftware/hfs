@@ -1,9 +1,9 @@
 //! The Subscription operations ($status, $events, $get-ws-binding-token) are
 //! routed on a static `/Subscription/{id}/$op` path. Another type segment
-//! never reaches them: it falls through to the compartment search route, which
-//! refuses the operation name as a target type with `400`, whatever the token
-//! is granted on that type. The Subscription form is judged by a read grant on
-//! Subscription.
+//! never reaches them: it matches the compartment search route, which needs a
+//! search grant on the operation name as a target type. A token granted on
+//! that other type alone is refused with `403`. The Subscription form is
+//! judged by a read grant on Subscription.
 #![cfg(feature = "subscriptions")]
 
 use std::sync::Arc;
@@ -59,6 +59,7 @@ fn server() -> TestServer {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let app = helios_rest::create_app_with_auth(
         backend,
@@ -80,7 +81,7 @@ async fn the_operations_exist_on_subscription_only() {
             .await;
         assert_eq!(
             other.status_code(),
-            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
             "{op} under another type: {}",
             other.text()
         );

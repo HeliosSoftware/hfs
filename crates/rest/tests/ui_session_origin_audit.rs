@@ -149,6 +149,7 @@ fn server_for_peer(exclusions: ExclusionFilter, peer: Option<&str>) -> (TestServ
         tenant_url_routing: false,
         sessions: Some(store_with_session()),
         public_base_url: "https://hfs.example.com".to_string(),
+        trusted_proxies: Default::default(),
     });
     let app = Router::new()
         .route(

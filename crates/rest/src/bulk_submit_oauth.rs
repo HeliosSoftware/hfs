@@ -413,8 +413,8 @@ struct ProviderLocation {
 
 impl ProviderLocation {
     /// Parses `scheme://host[:port]` or `scheme://host[:port]/path`. A query
-    /// or fragment is refused, and so is a path with an encoded separator,
-    /// which no URL would be matched against.
+    /// or fragment is refused, and so is a path with an encoded separator, a
+    /// `;` or an encoded percent sign, which no URL would be matched against.
     fn parse(entry: &str) -> Result<Self, String> {
         let url =
             reqwest::Url::parse(entry).map_err(|_| format!("'{entry}' is not an absolute URL"))?;
@@ -433,6 +433,11 @@ impl ProviderLocation {
                 "'{entry}' has a percent-encoded slash or backslash in its path"
             ));
         }
+        if has_path_parameter_or_encoded_percent(path) {
+            return Err(format!(
+                "'{entry}' has a ';' or a percent-encoded percent sign (%25) in its path"
+            ));
+        }
         Ok(Self {
             origin: url.origin().ascii_serialization(),
             path: path.to_string(),
@@ -441,9 +446,10 @@ impl ProviderLocation {
 
     /// Whether `url` is at this location: the same origin and, when a path
     /// prefix is configured, a path equal to it or below it by whole
-    /// segments. A path with a percent-encoded slash or backslash is never
-    /// below a prefix, since the server it is sent to may read it as another
-    /// path.
+    /// segments. A path with a percent-encoded slash or backslash, a `;` or
+    /// a percent-encoded percent sign is never below a prefix, since the
+    /// server it is sent to may read it as another path (#3770). An
+    /// origin-only location covers such a path like any other.
     fn covers(&self, url: &reqwest::Url) -> bool {
         if url.origin().ascii_serialization() != self.origin {
             return false;
@@ -453,6 +459,7 @@ impl ProviderLocation {
         }
         let path = url.path();
         !has_encoded_separator(path)
+            && !has_path_parameter_or_encoded_percent(path)
             && path
                 .strip_prefix(self.path.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -463,6 +470,13 @@ impl ProviderLocation {
 fn has_encoded_separator(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     path.contains("%2f") || path.contains("%5c")
+}
+
+/// Whether a URL path carries a `;` or a percent-encoded percent sign
+/// (`%25`). A server that strips path parameters reads `..;/` as `../`,
+/// and one that decodes twice reads `%252f` as `/`.
+fn has_path_parameter_or_encoded_percent(path: &str) -> bool {
+    path.contains(';') || path.contains("%25")
 }
 
 /// Whether a redirect leads to a host no earlier hop of the request visited
@@ -1825,6 +1839,57 @@ CbOPbIKiVSNWN6XfYk/ZDEU=
     }
 
     #[test]
+    fn provider_tenants_refuse_path_parameters_and_encoded_percents_below_a_prefix() {
+        let bound = ProviderTenants::parse(["https://ehr.example/org-a=tx"]).unwrap();
+        for url in [
+            "https://ehr.example/org-a/..;/org-b/manifest.json",
+            "https://ehr.example/org-a/..;x=y/org-b/manifest.json",
+            "https://ehr.example/org-a/%2e%2e;/org-b/manifest.json",
+            "https://ehr.example/org-a/%2E%2e;x=y/org-b/manifest.json",
+            "https://ehr.example/org-a/bulk;v=1/manifest.json",
+            "https://ehr.example/org-a/manifest.json;jsessionid=abc",
+            "https://ehr.example/org-a;x=y/manifest.json",
+            "https://ehr.example/org-a/%252e%252e%252forg-b/manifest.json",
+            "https://ehr.example/org-a/%252E%252e%252Forg-b/manifest.json",
+            "https://ehr.example/org-a/%252e%252e/org-b/manifest.json",
+            "https://ehr.example/org-a/..%252forg-b/manifest.json",
+            "https://ehr.example/org-a/..%252Forg-b/manifest.json",
+            "https://ehr.example/org-a/..%255corg-b/manifest.json",
+            "https://ehr.example/org-a/100%25/manifest.json",
+            "https://ehr.example/org-a/%25",
+        ] {
+            assert!(!bound.permits(url, "tx"), "{url}");
+            assert!(bound.refusal(url, "tx").is_some(), "{url}");
+        }
+
+        for url in [
+            "https://ehr.example/org-a",
+            "https://ehr.example/org-a/bulk/Patient.ndjson",
+            "https://ehr.example/org-a/my%20file.ndjson",
+            "https://ehr.example/org-a/caf%C3%A9/Patient.ndjson",
+            "https://ehr.example/org-a/a%3Ab/Patient.ndjson",
+            "https://ehr.example/org-a/manifest.json?a=1;b=2",
+            "https://ehr.example/org-a/manifest.json?next=%252Fx&pct=100%25",
+            "https://ehr.example/org-a/manifest.json#a;b%25",
+        ] {
+            assert!(bound.permits(url, "tx"), "{url}");
+        }
+    }
+
+    #[test]
+    fn provider_tenants_origin_only_entries_cover_path_parameters_and_encoded_percents() {
+        let bound = ProviderTenants::parse(["https://ehr.example=tx"]).unwrap();
+        for url in [
+            "https://ehr.example/bulk/manifest.json;jsessionid=abc",
+            "https://ehr.example/org-a/..;/org-b/manifest.json",
+            "https://ehr.example/org-a/%252e%252e%252forg-b/manifest.json",
+            "https://ehr.example/100%25/manifest.json",
+        ] {
+            assert!(bound.permits(url, "tx"), "{url}");
+        }
+    }
+
+    #[test]
     fn provider_tenants_merge_entries_for_one_location() {
         let bound = ProviderTenants::parse([
             "https://ehr.example/org-a=tx",
@@ -1846,6 +1911,11 @@ CbOPbIKiVSNWN6XfYk/ZDEU=
             ("https://p.example/fhir?a=t1", "has a query or fragment"),
             ("https://p.example/fhir#frag=t1", "has a query or fragment"),
             ("https://p.example/a%2Fb=t1", "percent-encoded slash"),
+            ("https://p.example/a;v=1=t1", "has a ';'"),
+            (
+                "https://p.example/a%252fb=t1",
+                "percent-encoded percent sign",
+            ),
             ("p.example=t1", "is not an absolute URL"),
             ("data:text/plain,hi=t1", "has no host"),
         ] {
