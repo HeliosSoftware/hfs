@@ -4181,6 +4181,7 @@ mod tests {
             tokio::spawn(async move {
                 f.open_file_stream(
                     &tenant(),
+                    None,
                     &format!("http://{slow_addr}/slow.ndjson.jwe"),
                     &[],
                     false,
@@ -4274,6 +4275,7 @@ mod tests {
         let err = match f
             .open_file_stream(
                 &tenant(),
+                None,
                 &format!("{base}/f.ndjson.jwe"),
                 &[],
                 false,
