@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../fixtures";
 import { findHtsBinary } from "../support/find-hts-binary.cjs";
 
 // Issue #802: the ICD-9-CM bootstrap importer previously required a pipe

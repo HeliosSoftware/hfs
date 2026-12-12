@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../fixtures";
 
 // Phase 2 Slice D: ConceptMap browser + detail with an embedded
 // `$translate` workbench. Mirrors value-sets.spec.ts: walks the browser
