@@ -621,7 +621,9 @@ Leave `HFS_ELASTICSEARCH_REFRESH_INTERVAL` at its `1s` code default (the benchma
 
 For protected provider files (`requiresAccessToken`), HFS acquires a read-scoped
 token via SMART Backend Services (`client_credentials` + `private_key_jwt`) when
-`HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` are set.
+`HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` are set. An
+authorization server metadata document or a token response over 1 MiB is not
+read past that size: no token is obtained and the file fetch fails.
 
 That token is obtained with HFS's own client identity, at a provider the
 submitter names, and what it fetches is ingested into the submitter's tenant.
@@ -1282,6 +1284,10 @@ search entry and the same search at `GET [base]/[type]?…`.
 An entry that fails enforce-mode write validation carries the validator's **full
 multi-issue outcome** — per-issue `code`, `severity` and `expression` (the
 FHIRPath location of the failing element) — exactly as `POST [base]/[type]` does.
+A `PATCH` entry from a caller without `read` on the patched type keeps those
+three and has a fixed sentence as the text of every issue (#3743), as a direct
+`PATCH` does: the validated resource is mostly stored content, and the
+validator's text can quote it.
 
 `required` and `value` are both children of `invalid` in the `issue-type`
 hierarchy, and `invalid` is used where the distinction between an absent element

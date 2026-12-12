@@ -12,6 +12,10 @@
 //! reconnects and reads what it missed from `$events`, which lists only the
 //! most recent events, by reference.
 //!
+//! A client that keeps its queue below that limit can still be far behind, so
+//! each queued notification carries the time it was queued and the connection
+//! handler closes a client that does not take one in time.
+//!
 //! A notification is serialized once per broadcast and every client's queue
 //! holds a reference-counted handle to the same bytes, so the memory a
 //! broadcast retains does not grow with the number of clients. One requester
@@ -48,7 +52,8 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -121,8 +126,17 @@ impl Drop for ClientSlot {
     }
 }
 
+/// A notification in a client's queue.
+#[derive(Debug, Clone)]
+pub struct QueuedNotification {
+    /// The serialized notification bundle.
+    pub payload: WsPayload,
+    /// When the notification was queued for the client.
+    pub queued_at: Instant,
+}
+
 /// Sender half given to a connected WebSocket client.
-pub type WsClientSender = mpsc::Sender<WsPayload>;
+pub type WsClientSender = mpsc::Sender<QueuedNotification>;
 
 /// Receiver half given to the handler of a bound WebSocket connection.
 ///
@@ -132,12 +146,29 @@ pub type WsClientSender = mpsc::Sender<WsPayload>;
 /// done, so a client the manager has dropped still counts while its
 /// connection is open.
 pub struct WsClientReceiver {
-    receiver: mpsc::Receiver<WsPayload>,
+    receiver: mpsc::Receiver<QueuedNotification>,
     too_slow: Arc<AtomicBool>,
     _slot: ClientSlot,
 }
 
 impl WsClientReceiver {
+    /// The next queued notification, or `None` once the queue is empty and the
+    /// manager has released the client. Cancel safe.
+    pub async fn recv(&mut self) -> Option<WsPayload> {
+        Some(self.recv_queued().await?.payload)
+    }
+
+    /// Like [`recv`](Self::recv), with the time the notification was queued.
+    /// Cancel safe.
+    pub async fn recv_queued(&mut self) -> Option<QueuedNotification> {
+        self.receiver.recv().await
+    }
+
+    /// The next notification if one is already queued.
+    pub fn try_recv(&mut self) -> Result<WsPayload, TryRecvError> {
+        Ok(self.receiver.try_recv()?.payload)
+    }
+
     /// Whether the manager released the client because it was not draining
     /// its notifications: its own queue was full, or it had the longest
     /// backlog when a notification did not fit in the byte budget.
@@ -156,7 +187,7 @@ impl WsClientReceiver {
 }
 
 impl Deref for WsClientReceiver {
-    type Target = mpsc::Receiver<WsPayload>;
+    type Target = mpsc::Receiver<QueuedNotification>;
 
     fn deref(&self) -> &Self::Target {
         &self.receiver
@@ -708,6 +739,10 @@ impl WebSocketManager {
                 return 0;
             }
         };
+        let notification = QueuedNotification {
+            payload,
+            queued_at: Instant::now(),
+        };
         let Some(mut entry) = self.clients.get_mut(&key) else {
             return 0;
         };
@@ -729,7 +764,7 @@ impl WebSocketManager {
                 );
                 return false;
             }
-            match client.sender.try_send(payload.clone()) {
+            match client.sender.try_send(notification.clone()) {
                 Ok(()) => {
                     delivered += 1;
                     true
@@ -1016,6 +1051,26 @@ mod tests {
         assert_eq!(mgr.send_to_subscription("t1", "sub-1", &n), 0);
         assert!(rx.is_closed());
         assert!(rx.was_too_slow());
+    }
+
+    /// A queued notification keeps the time it was queued, however long the
+    /// client leaves it in the queue.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_notification_carries_the_time_it_was_queued() {
+        let mgr = WebSocketManager::new();
+        let (_id, mut rx) = mgr.register_client("t1", "sub-1").unwrap();
+
+        let n = json!({"type": "event-notification"});
+        mgr.send_to_subscription("t1", "sub-1", &n);
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        mgr.send_to_subscription("t1", "sub-1", &n);
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+
+        let first = rx.recv_queued().await.unwrap();
+        assert_eq!(first.queued_at.elapsed().as_secs(), 7);
+        assert_eq!(json(first.payload), n);
+        let second = rx.recv_queued().await.unwrap();
+        assert_eq!(second.queued_at.elapsed().as_secs(), 2);
     }
 
     /// A client that stopped reading keeps its queued notifications until the

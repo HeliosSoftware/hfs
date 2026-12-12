@@ -171,7 +171,7 @@ impl FromStr for Network {
 /// When every address is a trusted proxy the left-most one is used. A missing
 /// header, or an entry that is not an address before an untrusted one is
 /// found, leaves the request attributed to `peer`.
-fn client_addr(peer: IpAddr, headers: &HeaderMap, trusted: &TrustedProxies) -> IpAddr {
+pub(crate) fn client_addr(peer: IpAddr, headers: &HeaderMap, trusted: &TrustedProxies) -> IpAddr {
     if !trusted.contains(peer) {
         return peer;
     }

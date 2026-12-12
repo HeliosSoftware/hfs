@@ -34,6 +34,13 @@ fixture carries no bearer token, so the reset there always comes back
 outright. All of that is silently swallowed; only navigation failures a test
 actually depends on should ever fail it.
 
+The same `page` fixture fails a test in teardown when its page logged a
+Content-Security-Policy violation (#3679, `pages/csp.ts`). A browser only logs
+a blocked script, handler or load; the control then does nothing. Messages
+from another origin's document, such as the identity provider's login page,
+are ignored. `crates/hts-ui/e2e/fixtures.ts` applies the same check to the HTS
+suite.
+
 | Path | What it covers |
 |------|----------------|
 | `tests/a11y.spec.ts` | axe-core WCAG 2.2 AA over every full page, light × dark, plus three targeted states on the ViewDefinition editor (#821): the completion popup, the lint hover tooltip, and the lint panel, each open, in both themes |

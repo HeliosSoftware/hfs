@@ -254,7 +254,8 @@
 
     /* Live $expand picker (#365): bound inputs carry data-vs-url; typing
      * debounces a request to the UI's terminology proxy and fills a per-row
-     * datalist. 204 (no server configured) leaves the plain input alone.
+     * datalist. 204 (no server configured, or a caller who may not search
+     * ValueSet) leaves the plain input alone.
      * The add-picker's own typeahead is `window.HfsEditorAdd.attach(root)`,
      * wired once above (#1239). */
     var expandTimer = null;

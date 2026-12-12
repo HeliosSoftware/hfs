@@ -405,7 +405,7 @@ refuses to start without them. The browser login is off unless
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_AUTH_ENABLED` | `false` | Enables JWT bearer validation when `true`, `1`, `yes` or `on`. |
-| `HFS_AUTH_JWKS_URL` | *(unset)* | JWKS endpoint used to verify token signatures. Required when auth is enabled. HFS follows no redirect from it: a `3xx` answer fails the key fetch. |
+| `HFS_AUTH_JWKS_URL` | *(unset)* | JWKS endpoint used to verify token signatures. Required when auth is enabled. HFS follows no redirect from it: a `3xx` answer fails the key fetch. A key set over 1 MiB fails the key fetch too. |
 | `HFS_AUTH_ISSUER` | *(unset)* | Expected `iss` claim, compared exactly. Required when auth is enabled. |
 | `HFS_AUTH_AUDIENCE` | *(unset)* | Expected `aud` claim. If unset, any audience is accepted and a warning is logged at startup. |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | Claim read as the tenant id. Okta tokens need not carry it. |
@@ -421,9 +421,9 @@ refuses to start without them. The browser login is off unless
 | `HFS_SMART_MANAGEMENT_ENDPOINT` | *(unset)* | Token management endpoint advertised in the SMART discovery document. |
 | `HFS_SMART_REGISTRATION_ENDPOINT` | *(unset)* | Registration endpoint advertised in the SMART discovery document. |
 | `HFS_SMART_REVOCATION_ENDPOINT` | *(unset)* | Revocation endpoint advertised in the SMART discovery document. |
-| `HFS_SMART_END_SESSION_ENDPOINT` | *(unset)* | OIDC logout endpoint used by Sign out. When unset, discovered from the issuer's `.well-known/openid-configuration`. |
+| `HFS_SMART_END_SESSION_ENDPOINT` | *(unset)* | OIDC logout endpoint used by Sign out. When unset, discovered from the issuer's `.well-known/openid-configuration`. A discovery document over 1 MiB is not read past that size and counts as unavailable. |
 | `HFS_OUTBOUND_BEARER_TOKEN` | *(unset)* | Static bearer token for HFS's own outbound calls when there is no session. Unset means no credentials. |
-| `HFS_UI_LOGIN_CLIENT_ID` | *(unset)* | Client id of the login application. Setting it enables the browser login and the session gate on `/ui`. |
+| `HFS_UI_LOGIN_CLIENT_ID` | *(unset)* | Client id of the login application. Setting it enables the browser login and the session gate on `/ui`. A token response from the identity provider over 1 MiB is not read past that size and fails the login. |
 | `HFS_UI_LOGIN_CLIENT_SECRET` | *(unset)* | Client secret of a confidential login application. Leave unset for a public PKCE client. |
 | `HFS_UI_LOGIN_REDIRECT_URI` | `{HFS_BASE_URL}/ui/callback` | Redirect URI registered at the IdP. Derived from `HFS_BASE_URL`, trailing slash trimmed. |
 | `HFS_UI_LOGIN_SCOPES` | `openid profile email` | Scopes requested at login. Override it; see below. |

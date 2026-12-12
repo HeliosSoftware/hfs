@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../fixtures";
 
 // #2609: the browse pages' filter strip (search fields + Reset) must stay
 // inside its card at every width — fields shrink, then the row wraps —

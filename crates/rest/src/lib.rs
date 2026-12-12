@@ -171,6 +171,7 @@ pub mod patient_compartment;
 pub(crate) mod public_url;
 pub(crate) mod rate_limit;
 pub(crate) mod reference_integrity;
+mod response_body;
 pub mod responses;
 pub mod routing;
 pub mod state;
@@ -1028,6 +1029,10 @@ where
                 ws_send_timeout: subscription_duration_ms_from_env(
                     "HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS",
                     default_sub_config.ws_send_timeout,
+                ),
+                ws_delivery_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS",
+                    default_sub_config.ws_delivery_timeout,
                 ),
                 ..default_sub_config
             };

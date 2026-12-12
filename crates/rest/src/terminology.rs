@@ -29,6 +29,8 @@ use helios_persistence::core::bulk_submit_input::redact_urls_in;
 use reqwest::Client;
 use serde_json::{Value, json};
 
+use crate::response_body::{ReadError, read_limited, read_prefix};
+
 /// Largest 2xx response body the client reads, in bytes after decompression.
 const DEFAULT_MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -61,40 +63,23 @@ fn parse_max_response_bytes(raw: Option<&str>) -> u64 {
 /// has been buffered. A `Content-Length` above the limit fails before any
 /// byte of the body is read.
 pub(crate) async fn read_json(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_bytes: u64,
 ) -> Result<Value, TerminologyError> {
-    if response
-        .content_length()
-        .is_some_and(|declared| declared > max_bytes)
-    {
-        return Err(TerminologyError::ResponseTooLarge { limit: max_bytes });
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    let body = read_limited(response, max_bytes)
         .await
-        .map_err(|e| TerminologyError::Network(redact_urls_in(&e.to_string())))?
-    {
-        if (body.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
-            return Err(TerminologyError::ResponseTooLarge { limit: max_bytes });
-        }
-        body.extend_from_slice(&chunk);
-    }
+        .map_err(|e| match e {
+            ReadError::TooLarge { limit } => TerminologyError::ResponseTooLarge { limit },
+            ReadError::Transfer(e) => TerminologyError::Network(redact_urls_in(&e.to_string())),
+        })?;
     serde_json::from_slice(&body).map_err(|e| TerminologyError::Parse(e.to_string()))
 }
 
 /// The first [`ERROR_BODY_BYTES`] decoded bytes of a non-2xx response body,
 /// as text, or fewer when the body is shorter or the transfer fails. Nothing
 /// past them is read.
-async fn read_error_body(mut response: reqwest::Response) -> String {
-    let mut body = Vec::new();
-    while body.len() < ERROR_BODY_BYTES
-        && let Ok(Some(chunk)) = response.chunk().await
-    {
-        let take = chunk.len().min(ERROR_BODY_BYTES - body.len());
-        body.extend_from_slice(&chunk[..take]);
-    }
+async fn read_error_body(response: reqwest::Response) -> String {
+    let body = read_prefix(response, ERROR_BODY_BYTES).await;
     String::from_utf8_lossy(&body).into_owned()
 }
 

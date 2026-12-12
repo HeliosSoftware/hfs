@@ -13,6 +13,7 @@ Use this when working in `helios-sof`, `sof-cli`, `sof-server`, or ViewDefinitio
 |---|---|---|
 | `SOF_SERVER_PORT` | `8080` | Server port |
 | `SOF_SERVER_HOST` | `127.0.0.1` | Host to bind. A non-loopback bind logs a startup warning unless `SOF_SERVER_API_TOKEN` is set |
+| `SOF_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `SOF_CORS_ORIGINS` is `*` |
 | `SOF_SERVER_API_TOKEN` | none | Shared bearer token (`--api-token`). When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>`, else `401` with `WWW-Authenticate: Bearer` and an OperationOutcome; CORS preflights still answered. Unset or empty: every route open. Compared in constant time, never logged (`helios_observability::api_token`) |
 | `SOF_LOG_LEVEL` | `info` | Log level |
 | `SOF_MAX_BODY_SIZE` | `10485760` | Max request body size in bytes, applied after decompression |
@@ -104,7 +105,12 @@ lint does not model them.
 `MAX_CROSSED_ITERATIONS` (8) iterations: sibling `forEach`/`forEachOrNull`/
 `repeat` clauses, counted by `helios_sof::crossed_iterations` (nested
 iterations count as their innermost ones, a `unionAll` as its widest branch)
-(#3130). The in-DB compiler's `build_plan` (`helios-persistence`) calls the
+(#3130). A nested iteration counts in addition to its parent when its path
+is not a plain navigation from the parent element: anything but member
+steps, `$this`, indexers, `as`/`is` and the functions in
+`NAVIGATION_FUNCTIONS` (`where`, `ofType`, `extension`, `first`, ...). So
+`%resource.name`, a literal collection or a union nested in a `forEach`
+multiplies like a sibling (#3777). The in-DB compiler's `build_plan` (`helios-persistence`) calls the
 same `check_crossed_iterations`, so SQLite, PostgreSQL, MongoDB and the
 in-process engine refuse the same views with the same `InvalidViewDefinition`
 message (`422`). Raising the limit means changing that one constant; the

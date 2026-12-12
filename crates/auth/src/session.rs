@@ -35,6 +35,17 @@ use sha2::{Digest, Sha256};
 
 use crate::config::redact_url;
 use crate::error::AuthError;
+use crate::response_body::{ReadError, read_limited, read_prefix};
+
+/// Largest OpenID Connect discovery document read, in bytes.
+const MAX_DISCOVERY_BYTES: u64 = 1024 * 1024;
+
+/// Largest 2xx token endpoint response read, in bytes.
+const MAX_TOKEN_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+/// How much of a non-2xx token endpoint response is read, in bytes. The rest
+/// is not read.
+const MAX_TOKEN_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Name of the cookie carrying the session id when the cookie is not
 /// `Secure` (plain-HTTP local development).
@@ -846,8 +857,9 @@ impl SessionStore {
                 AuthError::InternalError(format!("token endpoint unreachable: {}", e.without_url()))
             })?;
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
+            let body = read_prefix(response, MAX_TOKEN_ERROR_BODY_BYTES).await;
+            let body = String::from_utf8_lossy(&body).into_owned();
             let oauth_error = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
                 v.get("error_description")
                     .or_else(|| v.get("error"))
@@ -869,7 +881,20 @@ impl SessionStore {
                 "token endpoint answered {status}: {detail}"
             )));
         }
-        serde_json::from_str(&body).map_err(|e| {
+        let body = read_limited(response, MAX_TOKEN_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                AuthError::ValidationError(match e {
+                    ReadError::TooLarge { limit } => {
+                        format!("token endpoint sent a response larger than the {limit}-byte limit")
+                    }
+                    ReadError::Transfer(e) => format!(
+                        "token endpoint sent an unreadable response: {}",
+                        e.without_url()
+                    ),
+                })
+            })?;
+        serde_json::from_slice(&body).map_err(|e| {
             AuthError::ValidationError(format!("token endpoint sent an unreadable response: {e}"))
         })
     }
@@ -1146,6 +1171,9 @@ impl std::fmt::Debug for SessionStore {
 /// only clears HFS's cookie and the IdP's own SSO session signs the user
 /// straight back in on the next page.
 ///
+/// A document larger than 1 MiB is not read past that size and counts as one
+/// that cannot be fetched.
+///
 /// When the document cannot be fetched but authorize + token are explicit,
 /// login is still possible, so that degrades to a warning with no end-session
 /// endpoint rather than a startup failure; with nothing explicit there is
@@ -1232,12 +1260,21 @@ async fn fetch_discovery(url: &str) -> Result<Value, AuthError> {
             response.status()
         )));
     }
-    response.json().await.map_err(|e| {
-        AuthError::InternalError(format!(
-            "OIDC discovery at {shown} unreadable: {}",
-            e.without_url()
-        ))
-    })
+    let body = read_limited(response, MAX_DISCOVERY_BYTES)
+        .await
+        .map_err(|e| {
+            AuthError::InternalError(match e {
+                ReadError::TooLarge { limit } => format!(
+                    "OIDC discovery at {shown} unreadable: the document is larger than the \
+                     {limit}-byte limit"
+                ),
+                ReadError::Transfer(e) => {
+                    format!("OIDC discovery at {shown} unreadable: {}", e.without_url())
+                }
+            })
+        })?;
+    serde_json::from_slice(&body)
+        .map_err(|e| AuthError::InternalError(format!("OIDC discovery at {shown} unreadable: {e}")))
 }
 
 /// The value of `cookie_name` in a request's `Cookie` header(s), when the
@@ -1772,13 +1809,17 @@ mod token_endpoint_tests {
     use super::*;
 
     fn config_for(server: &MockServer) -> LoginConfig {
+        config_at(&server.uri())
+    }
+
+    fn config_at(base: &str) -> LoginConfig {
         LoginConfig {
             client_id: "hfs-web".to_string(),
             client_secret: None,
             redirect_uri: "http://localhost:8080/ui/callback".to_string(),
             scopes: "openid profile email".to_string(),
-            authorization_endpoint: format!("{}/auth", server.uri()),
-            token_endpoint: format!("{}/token", server.uri()),
+            authorization_endpoint: format!("{base}/auth"),
+            token_endpoint: format!("{base}/token"),
             end_session_endpoint: None,
             cookie_secure: true,
         }
@@ -2099,6 +2140,181 @@ mod token_endpoint_tests {
                 "a {status} reached the redirect target"
             );
         }
+    }
+
+    const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+    fn grant() -> [(&'static str, String); 1] {
+        [("grant_type", "authorization_code".to_string())]
+    }
+
+    #[tokio::test]
+    async fn a_token_response_declared_above_the_limit_fails_the_exchange() {
+        use crate::response_body::test_support::padded;
+
+        let limit = MAX_TOKEN_RESPONSE_BYTES as usize;
+        let tokens = json!({"access_token": "at-1", "expires_in": 300});
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(padded(&tokens, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+            let store = SessionStore::new(config_for(&server));
+
+            let result = store.post_token(&grant()).await;
+
+            if accepted {
+                assert_eq!(result.unwrap().access_token, "at-1");
+            } else {
+                let err = result.unwrap_err();
+                assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+                assert!(
+                    err.to_string()
+                        .contains(&format!("larger than the {limit}-byte limit")),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_token_response_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+        let store = SessionStore::new(config_at(&uri));
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+
+        let err = store
+            .complete(&pending_id, &state, "the-code")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+        assert!(
+            err.to_string().contains(&format!(
+                "larger than the {MAX_TOKEN_RESPONSE_BYTES}-byte limit"
+            )),
+            "{err}"
+        );
+        assert!(store.is_empty());
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn only_the_start_of_a_token_error_body_is_read() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) =
+            chunked_body_server("503 Service Unavailable", STREAMED_BODY_BYTES).await;
+        let store = SessionStore::new(config_at(&uri));
+
+        let err = store.post_token(&grant()).await.unwrap_err();
+
+        assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+        assert!(err.to_string().contains("503"), "{err}");
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn an_oauth_error_within_the_read_limit_is_still_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "invalid_grant",
+                "error_description": "Code not valid",
+                "padding": "x".repeat(MAX_TOKEN_ERROR_BODY_BYTES / 2)
+            })))
+            .mount(&server)
+            .await;
+        let store = SessionStore::new(config_for(&server));
+
+        let err = store.post_token(&grant()).await.unwrap_err();
+
+        assert!(err.to_string().contains("Code not valid"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_discovery_document_declared_above_the_limit_fails_discovery() {
+        use crate::response_body::test_support::padded;
+
+        let limit = MAX_DISCOVERY_BYTES as usize;
+        let document = json!({
+            "authorization_endpoint": "https://idp/auth",
+            "token_endpoint": "https://idp/token"
+        });
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/.well-known/openid-configuration"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(padded(&document, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+
+            let result = discover_endpoints(&server.uri(), None, None, None).await;
+
+            if accepted {
+                let (auth, token, end) = result.unwrap();
+                assert_eq!(auth, "https://idp/auth");
+                assert_eq!(token, "https://idp/token");
+                assert!(end.is_none());
+            } else {
+                let err = result.unwrap_err();
+                assert!(matches!(err, AuthError::InternalError(_)), "{err}");
+                assert!(
+                    err.to_string()
+                        .contains(&format!("larger than the {limit}-byte limit")),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_discovery_document_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+
+        let err = discover_endpoints(&uri, None, None, None)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AuthError::InternalError(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains(&format!("larger than the {MAX_DISCOVERY_BYTES}-byte limit")),
+            "{err}"
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+
+        // With explicit endpoints the oversized document only costs the
+        // end-session endpoint.
+        let (uri, _served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+        let (auth, token, end) = discover_endpoints(
+            &uri,
+            Some("https://explicit/auth".to_string()),
+            Some("https://explicit/token".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(auth, "https://explicit/auth");
+        assert_eq!(token, "https://explicit/token");
+        assert!(end.is_none());
     }
 
     #[tokio::test]
