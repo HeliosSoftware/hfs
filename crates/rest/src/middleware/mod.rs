@@ -19,6 +19,7 @@ pub mod content_type;
 pub mod cross_origin;
 pub mod panics;
 pub mod prefer;
+pub mod request_timeout;
 pub mod resource_type;
 pub mod tenant;
 pub mod tenant_prefix;

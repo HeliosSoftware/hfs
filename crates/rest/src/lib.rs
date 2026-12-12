@@ -118,7 +118,7 @@
 //! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 //! | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body size (bytes; measured after decompression for compressed requests) |
-//! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds); `/ui` routes answer within it plus 5 seconds |
+//! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds); `/ui` routes answer within it plus 5 seconds. A request that runs past it is answered `408` and logged as a warning with its method and path |
 //! | `HFS_ENABLE_CORS` | true | Enable CORS |
 //! | `HFS_CORS_ORIGINS` | * | Allowed CORS origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
 //! | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
@@ -1276,6 +1276,12 @@ where
             TraceLayer::new_for_http()
                 .make_span_with(helios_observability::middleware::request_span),
         )
+        // Just outside the timeout layer, which answers 408 without a log
+        // line: a request that ran out of time is logged here (#3915).
+        .layer(axum::middleware::from_fn_with_state(
+            std::time::Duration::from_secs(config.request_timeout),
+            middleware::request_timeout::log_request_timeout,
+        ))
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_secs(config.request_timeout),
