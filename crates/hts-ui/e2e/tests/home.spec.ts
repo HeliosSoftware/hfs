@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../fixtures";
 import { openUserMenu } from "../../../ui/e2e/pages/user-menu";
 
 // Phase 2 Slice A blocker smoke: the Home page renders live cards fed by

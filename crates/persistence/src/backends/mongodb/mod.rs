@@ -44,6 +44,7 @@ pub(crate) mod search_index_builder;
 pub(crate) mod search_index_catalog;
 mod sof_terminology;
 mod storage;
+mod subscription_authority;
 mod sync_failures;
 mod topology_events;
 mod transaction_bundle_gate;

@@ -260,9 +260,73 @@ fn serialize_expansion_contains(
             .iter()
             .map(|child| serialize_expansion_contains(child, multi_version_systems))
             .collect::<Result<_, _>>()?;
-        item.insert("contains".into(), json!(nested));
+        // Moved in, not `json!(nested)`: that copies the subtree again at every
+        // level above it.
+        item.insert("contains".into(), Value::Array(nested));
     }
     Ok(Value::Object(item))
+}
+
+/// Distinct codes per system in `contains` and everything nested in it, in
+/// first-seen order.
+///
+/// The passes below ask the backend once for the whole tree with these. Asking
+/// once per `contains[]` level makes a hierarchical expansion quadratic: a tree
+/// has about as many levels as concepts, and several of the backend calls read
+/// the whole CodeSystem resource (#3767).
+fn codes_by_system(contains: &[ExpansionContains]) -> std::collections::HashMap<&str, Vec<String>> {
+    fn walk<'a>(
+        list: &'a [ExpansionContains],
+        seen: &mut std::collections::HashSet<(&'a str, &'a str)>,
+        out: &mut std::collections::HashMap<&'a str, Vec<String>>,
+    ) {
+        for c in list {
+            if seen.insert((c.system.as_str(), c.code.as_str())) {
+                out.entry(c.system.as_str())
+                    .or_default()
+                    .push(c.code.clone());
+            }
+            walk(&c.contains, seen, out);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = std::collections::HashMap::new();
+    walk(contains, &mut seen, &mut out);
+    out
+}
+
+/// Distinct codes in `contains` and everything nested in it, whatever their
+/// system, in first-seen order.
+fn distinct_codes(contains: &[ExpansionContains]) -> Vec<String> {
+    fn walk<'a>(
+        list: &'a [ExpansionContains],
+        seen: &mut std::collections::HashSet<&'a str>,
+        out: &mut Vec<String>,
+    ) {
+        for c in list {
+            if seen.insert(c.code.as_str()) {
+                out.push(c.code.clone());
+            }
+            walk(&c.contains, seen, out);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    walk(contains, &mut seen, &mut out);
+    out
+}
+
+/// For each entry of one `contains[]` level, whether it is the first entry of
+/// that level with its system and code.
+///
+/// A level can hold the same code twice, once per CodeSystem version. Only the
+/// first of them receives the looked-up designations, properties and display.
+fn first_in_level(level: &[ExpansionContains]) -> Vec<bool> {
+    let mut seen = std::collections::HashSet::with_capacity(level.len());
+    level
+        .iter()
+        .map(|c| seen.insert((c.system.as_str(), c.code.as_str())))
+        .collect()
 }
 
 /// Resolve `is_abstract` / `inactive` flags on each expansion entry via a
@@ -277,13 +341,7 @@ fn populate_concept_flags<'a, B: TerminologyBackend>(
     Box::pin(async move {
         use std::collections::HashMap;
         // Bucket codes per system so we issue one query per system.
-        let mut by_system: HashMap<&str, Vec<String>> = HashMap::new();
-        for c in contains.iter() {
-            by_system
-                .entry(c.system.as_str())
-                .or_default()
-                .push(c.code.clone());
-        }
+        let by_system = codes_by_system(contains);
         // Issue per-system queries concurrently — ValueSets often span 5+
         // systems (e.g. EX04 VSAC extensional pulls from SNOMED/LOINC/RxNorm
         // simultaneously) and serialising the awaits makes the post-expand
@@ -311,20 +369,25 @@ fn populate_concept_flags<'a, B: TerminologyBackend>(
                 }
             }
         }
-        for c in contains.iter_mut() {
-            if let Some(f) = flag_map.get(&(c.system.clone(), c.code.clone())) {
-                if f.is_abstract {
-                    c.is_abstract = Some(true);
-                }
-                if f.inactive {
-                    c.inactive = Some(true);
-                }
+        set_concept_flags(contains, &flag_map);
+    })
+}
+
+fn set_concept_flags(
+    contains: &mut [ExpansionContains],
+    flag_map: &std::collections::HashMap<(String, String), crate::traits::ConceptExpansionFlags>,
+) {
+    for c in contains.iter_mut() {
+        if let Some(f) = flag_map.get(&(c.system.clone(), c.code.clone())) {
+            if f.is_abstract {
+                c.is_abstract = Some(true);
             }
-            if !c.contains.is_empty() {
-                populate_concept_flags(backend, ctx, &mut c.contains).await;
+            if f.inactive {
+                c.inactive = Some(true);
             }
         }
-    })
+        set_concept_flags(&mut c.contains, flag_map);
+    }
 }
 
 /// Populate `designations` on each expansion entry in-place via a per-system
@@ -338,13 +401,7 @@ fn populate_designations<'a, B: TerminologyBackend>(
     Box::pin(async move {
         use crate::types::ExpansionContainsDesignation;
         use std::collections::HashMap;
-        let mut by_system: HashMap<&str, Vec<String>> = HashMap::new();
-        for c in contains.iter() {
-            by_system
-                .entry(c.system.as_str())
-                .or_default()
-                .push(c.code.clone());
-        }
+        let by_system = codes_by_system(contains);
         // Per-system designation queries fan out concurrently for the same
         // reason as `populate_concept_flags`: VSAC-style multi-system
         // expansions otherwise pay N×spawn_blocking + r2d2 round-trips.
@@ -378,15 +435,24 @@ fn populate_designations<'a, B: TerminologyBackend>(
                 }
             }
         }
-        for c in contains.iter_mut() {
-            if let Some(ds) = map.remove(&(c.system.clone(), c.code.clone())) {
-                c.designations = ds;
-            }
-            if !c.contains.is_empty() {
-                populate_designations(backend, ctx, &mut c.contains).await;
-            }
-        }
+        set_designations(contains, &map);
     })
+}
+
+fn set_designations(
+    contains: &mut [ExpansionContains],
+    map: &std::collections::HashMap<
+        (String, String),
+        Vec<crate::types::ExpansionContainsDesignation>,
+    >,
+) {
+    let first = first_in_level(contains);
+    for (c, first) in contains.iter_mut().zip(first) {
+        if first && let Some(ds) = map.get(&(c.system.clone(), c.code.clone())) {
+            c.designations = ds.clone();
+        }
+        set_designations(&mut c.contains, map);
+    }
 }
 
 /// Populate `properties` on each expansion entry from a per-system batched
@@ -399,15 +465,9 @@ fn populate_properties<'a, B: TerminologyBackend>(
     properties: &'a [String],
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-        use crate::types::{ExpansionContainsProperty, PropertyValue};
+        use crate::types::PropertyValue;
         use std::collections::HashMap;
-        let mut by_system: HashMap<&str, Vec<String>> = HashMap::new();
-        for c in contains.iter() {
-            by_system
-                .entry(c.system.as_str())
-                .or_default()
-                .push(c.code.clone());
-        }
+        let by_system = codes_by_system(contains);
         let mut map: HashMap<(String, String), Vec<PropertyValue>> = HashMap::new();
         // `prop_types_by_system` holds the (property_code → FHIR type) mapping
         // declared on each contributing CodeSystem (and any supplements that
@@ -469,73 +529,84 @@ fn populate_properties<'a, B: TerminologyBackend>(
                 }
             }
         }
-        for c in contains.iter_mut() {
-            if let Some(list) = map.remove(&(c.system.clone(), c.code.clone())) {
-                let cs_types = prop_types_by_system.get(&c.system);
-                // Dedupe identical (property, value) pairs. `concept_property_values`
-                // joins by CodeSystem URL only, so when the same URL is stored
-                // in more than one version (e.g. v3-ActReason from UTG plus the
-                // IG's own cs-act-reason.json fixture), a concept's `status`
-                // property is returned once per version. The IG
-                // `tho/expand-vs-act-exclusion` fixture expects a single
-                // `status` entry — an exact-pair dedupe collapses the versions
-                // while still allowing genuinely-distinct same-code properties
-                // (e.g. multiple `parent` values) through.
-                // A Coding object and a scalar containing its JSON text are distinct.
-                let mut seen: std::collections::HashSet<(String, String, bool)> =
-                    std::collections::HashSet::new();
-                c.properties = list
-                    .into_iter()
-                    .filter(|property| {
-                        // The `status` property is auto-included in the
-                        // population lookup so retired/deprecated/withdrawn
-                        // concepts get a per-concept marker without the
-                        // caller asking. Active codes carry no marker — the
-                        // IG `tho/expand-vs-act-class`, `fragment/fragment-expand`,
-                        // and `parameters/parameters-expand-supplement-good`
-                        // fixtures all omit `status:active` from contains[].
-                        // Only emit when the status is non-active.
-                        !(property.code == "status" && property.value == "active")
-                    })
-                    .filter(|property| {
-                        seen.insert((
-                            property.code.clone(),
-                            property.value.clone(),
-                            property.value_type == "Coding",
-                        ))
-                    })
-                    .map(|property| {
-                        // Pick the FHIR `value[x]` shape from the property
-                        // code:
-                        //   - When the CS / supplement declares the property
-                        //     with an explicit `type`, honour that.
-                        //   - `definition` is always a string per FHIR (it's
-                        //     the synthesised CS column).
-                        //   - Everything else defaults to `Code` — concept
-                        //     property values are most commonly Code and
-                        //     tests have not flagged false positives.
-                        let value_type = if property.value_type == "Coding" {
-                            "Coding".to_string()
-                        } else {
-                            match cs_types.and_then(|m| m.get(&property.code)) {
-                                Some(ty) => fhir_property_type_to_value_type(ty),
-                                None if property.code == "definition" => "string".to_string(),
-                                None => "Code".to_string(),
-                            }
-                        };
-                        ExpansionContainsProperty {
-                            code: property.code,
-                            value_type,
-                            value: property.value,
-                        }
-                    })
-                    .collect();
-            }
-            if !c.contains.is_empty() {
-                populate_properties(backend, ctx, &mut c.contains, properties).await;
-            }
-        }
+        set_properties(contains, &map, &prop_types_by_system);
     })
+}
+
+fn set_properties(
+    contains: &mut [ExpansionContains],
+    map: &std::collections::HashMap<(String, String), Vec<crate::types::PropertyValue>>,
+    prop_types_by_system: &std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, String>,
+    >,
+) {
+    use crate::types::ExpansionContainsProperty;
+    let first = first_in_level(contains);
+    for (c, first) in contains.iter_mut().zip(first) {
+        if first && let Some(list) = map.get(&(c.system.clone(), c.code.clone())) {
+            let cs_types = prop_types_by_system.get(&c.system);
+            // Dedupe identical (property, value) pairs. `concept_property_values`
+            // joins by CodeSystem URL only, so when the same URL is stored
+            // in more than one version (e.g. v3-ActReason from UTG plus the
+            // IG's own cs-act-reason.json fixture), a concept's `status`
+            // property is returned once per version. The IG
+            // `tho/expand-vs-act-exclusion` fixture expects a single
+            // `status` entry — an exact-pair dedupe collapses the versions
+            // while still allowing genuinely-distinct same-code properties
+            // (e.g. multiple `parent` values) through.
+            // A Coding object and a scalar containing its JSON text are distinct.
+            let mut seen: std::collections::HashSet<(String, String, bool)> =
+                std::collections::HashSet::new();
+            c.properties = list
+                .iter()
+                .filter(|property| {
+                    // The `status` property is auto-included in the
+                    // population lookup so retired/deprecated/withdrawn
+                    // concepts get a per-concept marker without the
+                    // caller asking. Active codes carry no marker — the
+                    // IG `tho/expand-vs-act-class`, `fragment/fragment-expand`,
+                    // and `parameters/parameters-expand-supplement-good`
+                    // fixtures all omit `status:active` from contains[].
+                    // Only emit when the status is non-active.
+                    !(property.code == "status" && property.value == "active")
+                })
+                .filter(|property| {
+                    seen.insert((
+                        property.code.clone(),
+                        property.value.clone(),
+                        property.value_type == "Coding",
+                    ))
+                })
+                .map(|property| {
+                    // Pick the FHIR `value[x]` shape from the property
+                    // code:
+                    //   - When the CS / supplement declares the property
+                    //     with an explicit `type`, honour that.
+                    //   - `definition` is always a string per FHIR (it's
+                    //     the synthesised CS column).
+                    //   - Everything else defaults to `Code` — concept
+                    //     property values are most commonly Code and
+                    //     tests have not flagged false positives.
+                    let value_type = if property.value_type == "Coding" {
+                        "Coding".to_string()
+                    } else {
+                        match cs_types.and_then(|m| m.get(&property.code)) {
+                            Some(ty) => fhir_property_type_to_value_type(ty),
+                            None if property.code == "definition" => "string".to_string(),
+                            None => "Code".to_string(),
+                        }
+                    };
+                    ExpansionContainsProperty {
+                        code: property.code.clone(),
+                        value_type,
+                        value: property.value.clone(),
+                    }
+                })
+                .collect();
+        }
+        set_properties(&mut c.contains, map, prop_types_by_system);
+    }
 }
 
 /// Translate a FHIR `CodeSystem.property[].type` value (one of `code`,
@@ -726,12 +797,7 @@ fn apply_supplement_designations<'a, B: TerminologyBackend>(
         if supplement_urls.is_empty() {
             return;
         }
-        let mut codes: Vec<String> = Vec::new();
-        for c in contains.iter() {
-            if !codes.contains(&c.code) {
-                codes.push(c.code.clone());
-            }
-        }
+        let codes = distinct_codes(contains);
         let map = backend
             .supplement_designations(ctx, supplement_urls, &codes)
             .await
@@ -753,17 +819,22 @@ fn apply_supplement_designations<'a, B: TerminologyBackend>(
                 .collect();
             by_code.insert(code, entries);
         }
-        for c in contains.iter_mut() {
-            if let Some(extra) = by_code.get(&c.code) {
-                for d in extra {
-                    c.designations.push(d.clone());
-                }
-            }
-            if !c.contains.is_empty() {
-                apply_supplement_designations(backend, ctx, &mut c.contains, supplement_urls).await;
+        append_supplement_designations(contains, &by_code);
+    })
+}
+
+fn append_supplement_designations(
+    contains: &mut [ExpansionContains],
+    by_code: &std::collections::HashMap<String, Vec<crate::types::ExpansionContainsDesignation>>,
+) {
+    for c in contains.iter_mut() {
+        if let Some(extra) = by_code.get(&c.code) {
+            for d in extra {
+                c.designations.push(d.clone());
             }
         }
-    })
+        append_supplement_designations(&mut c.contains, by_code);
+    }
 }
 
 /// Append property values contributed by applied CodeSystem supplements onto
@@ -781,17 +852,12 @@ fn apply_supplement_properties<'a, B: TerminologyBackend>(
     properties: &'a [String],
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-        use crate::types::{ExpansionContainsProperty, PropertyValue};
+        use crate::types::PropertyValue;
         use std::collections::HashMap;
         if supplement_urls.is_empty() || properties.is_empty() {
             return;
         }
-        let mut codes: Vec<String> = Vec::new();
-        for c in contains.iter() {
-            if !codes.contains(&c.code) {
-                codes.push(c.code.clone());
-            }
-        }
+        let codes = distinct_codes(contains);
         let map = backend
             .supplement_property_values(ctx, supplement_urls, &codes, properties)
             .await
@@ -835,36 +901,35 @@ fn apply_supplement_properties<'a, B: TerminologyBackend>(
                 }
             }
         }
-        for c in contains.iter_mut() {
-            if let Some(extra) = by_code.get(&c.code) {
-                for property in extra {
-                    let value_type = if property.value_type == "Coding" {
-                        "Coding".to_string()
-                    } else {
-                        match supp_prop_types.get(&property.code) {
-                            Some(ty) => fhir_property_type_to_value_type(ty),
-                            None => "Code".to_string(),
-                        }
-                    };
-                    c.properties.push(ExpansionContainsProperty {
-                        code: property.code.clone(),
-                        value_type,
-                        value: property.value.clone(),
-                    });
-                }
-            }
-            if !c.contains.is_empty() {
-                apply_supplement_properties(
-                    backend,
-                    ctx,
-                    &mut c.contains,
-                    supplement_urls,
-                    properties,
-                )
-                .await;
+        append_supplement_properties(contains, &by_code, &supp_prop_types);
+    })
+}
+
+fn append_supplement_properties(
+    contains: &mut [ExpansionContains],
+    by_code: &std::collections::HashMap<String, Vec<crate::types::PropertyValue>>,
+    supp_prop_types: &std::collections::HashMap<String, String>,
+) {
+    for c in contains.iter_mut() {
+        if let Some(extra) = by_code.get(&c.code) {
+            for property in extra {
+                let value_type = if property.value_type == "Coding" {
+                    "Coding".to_string()
+                } else {
+                    match supp_prop_types.get(&property.code) {
+                        Some(ty) => fhir_property_type_to_value_type(ty),
+                        None => "Code".to_string(),
+                    }
+                };
+                c.properties.push(crate::types::ExpansionContainsProperty {
+                    code: property.code.clone(),
+                    value_type,
+                    value: property.value.clone(),
+                });
             }
         }
-    })
+        append_supplement_properties(&mut c.contains, by_code, supp_prop_types);
+    }
 }
 
 /// Standards-extension URLs that surface as concept-level FHIR extensions on
@@ -971,16 +1036,9 @@ fn apply_concept_extension_data<'a, B: TerminologyBackend>(
     supplement_urls: &'a [String],
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-        use crate::types::ExpansionContainsProperty;
         use std::collections::HashMap;
         // Bucket codes per system for one batched lookup per system.
-        let mut by_system: HashMap<String, Vec<String>> = HashMap::new();
-        for c in contains.iter() {
-            by_system
-                .entry(c.system.clone())
-                .or_default()
-                .push(c.code.clone());
-        }
+        let by_system = codes_by_system(contains);
         // For each system: fetch base concept entries and supplement
         // concept entries (one map per system).
         let mut base_entries: HashMap<(String, String), Value> = HashMap::new();
@@ -988,7 +1046,7 @@ fn apply_concept_extension_data<'a, B: TerminologyBackend>(
         for (system, codes) in &by_system {
             if let Ok(map) = backend.concept_resource_entries(ctx, system, codes).await {
                 for (code, entry) in map {
-                    base_entries.insert((system.clone(), code), entry);
+                    base_entries.insert(((*system).to_string(), code), entry);
                 }
             }
             if !supplement_urls.is_empty() {
@@ -997,144 +1055,148 @@ fn apply_concept_extension_data<'a, B: TerminologyBackend>(
                     .await
                 {
                     for (code, entries) in map {
-                        supp_entries.insert((system.clone(), code), entries);
+                        supp_entries.insert(((*system).to_string(), code), entries);
                     }
                 }
             }
         }
 
-        for c in contains.iter_mut() {
-            // Order the contributing entries: base first, then any supplement
-            // overrides (later wins for properties; for extensions the IG
-            // expects supplement values to OVERRIDE the base for the same
-            // URL — see `extensions-enumerated` which expects the supplement
-            // rendering-style/rendering-xhtml on code2 instead of base).
-            let mut sources: Vec<&Value> = Vec::new();
-            if let Some(base) = base_entries.get(&(c.system.clone(), c.code.clone())) {
-                sources.push(base);
-            }
-            if let Some(extras) = supp_entries.get(&(c.system.clone(), c.code.clone())) {
-                for e in extras {
-                    sources.push(e);
-                }
-            }
-
-            // Pass 1: passthrough concept-level extensions. Supplement
-            // entries OVERRIDE the base for the same URL — drop any prior
-            // entry with the same url before pushing.
-            for src in &sources {
-                let Some(exts) = src.get("extension").and_then(|e| e.as_array()) else {
-                    continue;
-                };
-                for ext in exts {
-                    let url = match ext.get("url").and_then(|u| u.as_str()) {
-                        Some(s) => s,
-                        None => continue,
-                    };
-                    if !PASSTHROUGH_CONCEPT_EXTENSIONS.contains(&url) {
-                        continue;
-                    }
-                    c.extensions.retain(|existing| {
-                        existing.get("url").and_then(|u| u.as_str()) != Some(url)
-                    });
-                    c.extensions.push(ext.clone());
-                }
-            }
-
-            // Pass 2: synthesise properties from well-known extensions.
-            // Supplement-provided values override base for the same property
-            // code (so e.g. base codesystem-conceptOrder=6 → order=6, but a
-            // supplement codesystem-conceptOrder would override it).
-            for src in &sources {
-                let Some(exts) = src.get("extension").and_then(|e| e.as_array()) else {
-                    continue;
-                };
-                for ext in exts {
-                    let url = match ext.get("url").and_then(|u| u.as_str()) {
-                        Some(s) => s,
-                        None => continue,
-                    };
-                    let Some(prop_code) = extension_to_property_code(url) else {
-                        continue;
-                    };
-                    let Some((value_type, value)) = extension_value_for_property(ext) else {
-                        continue;
-                    };
-                    // For the standards-status → status mapping, only emit
-                    // when the status is deprecated/withdrawn (matches IG
-                    // extensions-all expectation; an `active` status would
-                    // otherwise add noise to every concept).
-                    if prop_code == "status"
-                        && !matches!(value.as_str(), "deprecated" | "withdrawn")
-                    {
-                        continue;
-                    }
-                    // Drop any existing property with the same code so the
-                    // last-seen (supplement-overrides-base) value wins.
-                    c.properties.retain(|p| p.code != prop_code);
-                    c.properties.push(ExpansionContainsProperty {
-                        code: prop_code.to_string(),
-                        value_type: value_type.to_string(),
-                        value,
-                    });
-                }
-            }
-
-            // Pass 3: per-designation extensions. Match each base/supplement
-            // designation against the entry's existing designations by
-            // (language, value) and copy across its extension[].
-            //
-            // Only annotate ALREADY-PRESENT designations — never invent new
-            // ones here.  Pre-Pass 3 the only path that populates
-            // `c.designations` is `populate_designations` (gated on
-            // `includeDesignations=true`) and `apply_supplement_designations`
-            // (gated on `includeDesignations` AND a supplement being applied).
-            // Adding designations here unconditionally surfaces base CS
-            // designations on every expansion, breaking
-            // `parameters/parameters-expand-supplement-none` which expects
-            // a designation-free response.
-            for src in &sources {
-                let Some(desigs) = src.get("designation").and_then(|d| d.as_array()) else {
-                    continue;
-                };
-                for d in desigs {
-                    let value = match d.get("value").and_then(|v| v.as_str()) {
-                        Some(s) => s,
-                        None => continue,
-                    };
-                    let language = d
-                        .get("language")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    let Some(d_exts) = d.get("extension").and_then(|e| e.as_array()) else {
-                        continue;
-                    };
-                    if d_exts.is_empty() {
-                        continue;
-                    }
-                    let target = c.designations.iter_mut().find(|existing| {
-                        existing.value.eq_ignore_ascii_case(value) && existing.language == language
-                    });
-                    if let Some(t) = target {
-                        for d_ext in d_exts {
-                            let url = match d_ext.get("url").and_then(|u| u.as_str()) {
-                                Some(s) => s,
-                                None => continue,
-                            };
-                            t.extensions
-                                .retain(|e| e.get("url").and_then(|u| u.as_str()) != Some(url));
-                            t.extensions.push(d_ext.clone());
-                        }
-                    }
-                    // (No `else` branch — see comment above.)
-                }
-            }
-
-            if !c.contains.is_empty() {
-                apply_concept_extension_data(backend, ctx, &mut c.contains, supplement_urls).await;
-            }
-        }
+        merge_concept_extension_data(contains, &base_entries, &supp_entries);
     })
+}
+
+fn merge_concept_extension_data(
+    contains: &mut [ExpansionContains],
+    base_entries: &std::collections::HashMap<(String, String), Value>,
+    supp_entries: &std::collections::HashMap<(String, String), Vec<Value>>,
+) {
+    use crate::types::ExpansionContainsProperty;
+    for c in contains.iter_mut() {
+        // Order the contributing entries: base first, then any supplement
+        // overrides (later wins for properties; for extensions the IG
+        // expects supplement values to OVERRIDE the base for the same
+        // URL — see `extensions-enumerated` which expects the supplement
+        // rendering-style/rendering-xhtml on code2 instead of base).
+        let mut sources: Vec<&Value> = Vec::new();
+        if let Some(base) = base_entries.get(&(c.system.clone(), c.code.clone())) {
+            sources.push(base);
+        }
+        if let Some(extras) = supp_entries.get(&(c.system.clone(), c.code.clone())) {
+            for e in extras {
+                sources.push(e);
+            }
+        }
+
+        // Pass 1: passthrough concept-level extensions. Supplement
+        // entries OVERRIDE the base for the same URL — drop any prior
+        // entry with the same url before pushing.
+        for src in &sources {
+            let Some(exts) = src.get("extension").and_then(|e| e.as_array()) else {
+                continue;
+            };
+            for ext in exts {
+                let url = match ext.get("url").and_then(|u| u.as_str()) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                if !PASSTHROUGH_CONCEPT_EXTENSIONS.contains(&url) {
+                    continue;
+                }
+                c.extensions
+                    .retain(|existing| existing.get("url").and_then(|u| u.as_str()) != Some(url));
+                c.extensions.push(ext.clone());
+            }
+        }
+
+        // Pass 2: synthesise properties from well-known extensions.
+        // Supplement-provided values override base for the same property
+        // code (so e.g. base codesystem-conceptOrder=6 → order=6, but a
+        // supplement codesystem-conceptOrder would override it).
+        for src in &sources {
+            let Some(exts) = src.get("extension").and_then(|e| e.as_array()) else {
+                continue;
+            };
+            for ext in exts {
+                let url = match ext.get("url").and_then(|u| u.as_str()) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                let Some(prop_code) = extension_to_property_code(url) else {
+                    continue;
+                };
+                let Some((value_type, value)) = extension_value_for_property(ext) else {
+                    continue;
+                };
+                // For the standards-status → status mapping, only emit
+                // when the status is deprecated/withdrawn (matches IG
+                // extensions-all expectation; an `active` status would
+                // otherwise add noise to every concept).
+                if prop_code == "status" && !matches!(value.as_str(), "deprecated" | "withdrawn") {
+                    continue;
+                }
+                // Drop any existing property with the same code so the
+                // last-seen (supplement-overrides-base) value wins.
+                c.properties.retain(|p| p.code != prop_code);
+                c.properties.push(ExpansionContainsProperty {
+                    code: prop_code.to_string(),
+                    value_type: value_type.to_string(),
+                    value,
+                });
+            }
+        }
+
+        // Pass 3: per-designation extensions. Match each base/supplement
+        // designation against the entry's existing designations by
+        // (language, value) and copy across its extension[].
+        //
+        // Only annotate ALREADY-PRESENT designations — never invent new
+        // ones here.  Pre-Pass 3 the only path that populates
+        // `c.designations` is `populate_designations` (gated on
+        // `includeDesignations=true`) and `apply_supplement_designations`
+        // (gated on `includeDesignations` AND a supplement being applied).
+        // Adding designations here unconditionally surfaces base CS
+        // designations on every expansion, breaking
+        // `parameters/parameters-expand-supplement-none` which expects
+        // a designation-free response.
+        for src in &sources {
+            let Some(desigs) = src.get("designation").and_then(|d| d.as_array()) else {
+                continue;
+            };
+            for d in desigs {
+                let value = match d.get("value").and_then(|v| v.as_str()) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                let language = d
+                    .get("language")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let Some(d_exts) = d.get("extension").and_then(|e| e.as_array()) else {
+                    continue;
+                };
+                if d_exts.is_empty() {
+                    continue;
+                }
+                let target = c.designations.iter_mut().find(|existing| {
+                    existing.value.eq_ignore_ascii_case(value) && existing.language == language
+                });
+                if let Some(t) = target {
+                    for d_ext in d_exts {
+                        let url = match d_ext.get("url").and_then(|u| u.as_str()) {
+                            Some(s) => s,
+                            None => continue,
+                        };
+                        t.extensions
+                            .retain(|e| e.get("url").and_then(|u| u.as_str()) != Some(url));
+                        t.extensions.push(d_ext.clone());
+                    }
+                }
+                // (No `else` branch — see comment above.)
+            }
+        }
+
+        merge_concept_extension_data(&mut c.contains, base_entries, supp_entries);
+    }
 }
 
 /// Replace each contains[] entry's `display` with a designation matching the
@@ -1159,18 +1221,11 @@ fn apply_display_language<'a, B: TerminologyBackend>(
     cs_lang_by_url: &'a std::collections::HashMap<String, Option<String>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-        use crate::types::ExpansionContainsDesignation;
         use std::collections::HashMap;
         let language = spec.preferred.as_str();
 
         // Bucket codes per system for a single batched designation lookup.
-        let mut by_system: HashMap<&str, Vec<String>> = HashMap::new();
-        for c in contains.iter() {
-            by_system
-                .entry(c.system.as_str())
-                .or_default()
-                .push(c.code.clone());
-        }
+        let by_system = codes_by_system(contains);
         // (system, code) → (designation language tag, designation value).
         // Match using BCP 47 / RFC 4647 Lookup: prefer an exact match, then
         // a designation whose tag extends the requested tag with a `-`
@@ -1192,57 +1247,98 @@ fn apply_display_language<'a, B: TerminologyBackend>(
             }
         }
 
-        for c in contains.iter_mut() {
-            let cs_lang = cs_lang_by_url.get(&c.system).cloned().flatten();
-            let original_display = c.display.clone();
-            // When the CS's own `language` already matches the requested
-            // displayLanguage exactly, the top-level `display` is already
-            // in the requested language. Don't promote a (broader-match)
-            // designation in that case — doing so would drop the source
-            // designation entry that the IG `language/expand-echo-de-multi-de-*`
-            // fixtures expect to survive (e.g. a `de-CH` designation alongside
-            // a CS with `language=de`).
-            let cs_lang_already_matches = cs_lang.as_deref() == Some(language);
-            if cs_lang_already_matches {
-                // Skip the swap entirely; designations are preserved as-is.
-                if !c.contains.is_empty() {
-                    apply_display_language(backend, ctx, &mut c.contains, spec, cs_lang_by_url)
-                        .await;
-                }
-                continue;
-            }
-            if let Some((matched_lang, matched_value)) =
-                match_map.remove(&(c.system.clone(), c.code.clone()))
+        swap_display_language(contains, spec, cs_lang_by_url, &match_map);
+    })
+}
+
+fn swap_display_language(
+    contains: &mut [ExpansionContains],
+    spec: &DisplayLangSpec,
+    cs_lang_by_url: &std::collections::HashMap<String, Option<String>>,
+    match_map: &std::collections::HashMap<(String, String), (Option<String>, String)>,
+) {
+    use crate::types::ExpansionContainsDesignation;
+    let language = spec.preferred.as_str();
+    let first = first_in_level(contains);
+    for (c, first) in contains.iter_mut().zip(first) {
+        let cs_lang = cs_lang_by_url.get(&c.system).cloned().flatten();
+        let original_display = c.display.clone();
+        // When the CS's own `language` already matches the requested
+        // displayLanguage exactly, the top-level `display` is already
+        // in the requested language. Don't promote a (broader-match)
+        // designation in that case — doing so would drop the source
+        // designation entry that the IG `language/expand-echo-de-multi-de-*`
+        // fixtures expect to survive (e.g. a `de-CH` designation alongside
+        // a CS with `language=de`).
+        let cs_lang_already_matches = cs_lang.as_deref() == Some(language);
+        if cs_lang_already_matches {
+            // Skip the swap entirely; designations are preserved as-is.
+            swap_display_language(&mut c.contains, spec, cs_lang_by_url, match_map);
+            continue;
+        }
+        let matched = if first {
+            match_map.get(&(c.system.clone(), c.code.clone())).cloned()
+        } else {
+            None
+        };
+        if let Some((matched_lang, matched_value)) = matched {
+            // Swap top-level display for the matching-language designation.
+            c.display = Some(matched_value.clone());
+
+            // Drop the source designation we just promoted (matched on
+            // both language + value to be precise — broader-match designations
+            // for unrelated codes survive untouched).
+            c.designations
+                .retain(|d| !(d.language == matched_lang && d.value == matched_value));
+
+            // Rotate the former display into designations[] tagged with the
+            // CS's own language and `use=preferredForLanguage`. Skip when
+            // the original display would just duplicate the matched value
+            // (degenerate case where CS-lang == requested lang).
+            if let Some(orig) =
+                original_display.filter(|s| !s.is_empty() && cs_lang.as_deref() != Some(language))
             {
-                // Swap top-level display for the matching-language designation.
-                c.display = Some(matched_value.clone());
-
-                // Drop the source designation we just promoted (matched on
-                // both language + value to be precise — broader-match designations
-                // for unrelated codes survive untouched).
-                c.designations
-                    .retain(|d| !(d.language == matched_lang && d.value == matched_value));
-
-                // Rotate the former display into designations[] tagged with the
-                // CS's own language and `use=preferredForLanguage`. Skip when
-                // the original display would just duplicate the matched value
-                // (degenerate case where CS-lang == requested lang).
-                if let Some(orig) = original_display
-                    .filter(|s| !s.is_empty() && cs_lang.as_deref() != Some(language))
-                {
+                let already = c
+                    .designations
+                    .iter()
+                    .any(|d| d.language == cs_lang && d.value == orig);
+                if !already {
+                    // Insert at the FRONT: the rotated entry represents the
+                    // CodeSystem's primary `display`, which the IG
+                    // `language/expand-xform-*` fixtures list ahead of any
+                    // explicit designation. The HL7 validator sorts
+                    // designations by language (stable) before comparing, so
+                    // when an explicit designation shares the CS language
+                    // (e.g. en-multi `code2aII`) the preferredForLanguage
+                    // entry must precede it to match `designation[0]`.
+                    c.designations.insert(
+                        0,
+                        ExpansionContainsDesignation {
+                            language: cs_lang.clone(),
+                            use_system: Some(HL7_TERM_MAINT_INFRA_SYSTEM.to_string()),
+                            use_code: Some("preferredForLanguage".to_string()),
+                            value: orig,
+                            extensions: vec![],
+                        },
+                    );
+                }
+            }
+        } else if spec.hard_fallback {
+            // No matching designation and the caller forbade fallback —
+            // drop the top-level display entirely. The IG fixtures still
+            // surface the original (CS-default) display as a designation
+            // with `use=preferredForLanguage` so consumers can recover it.
+            if let Some(orig) = original_display {
+                if !orig.is_empty() {
                     let already = c
                         .designations
                         .iter()
                         .any(|d| d.language == cs_lang && d.value == orig);
                     if !already {
-                        // Insert at the FRONT: the rotated entry represents the
-                        // CodeSystem's primary `display`, which the IG
-                        // `language/expand-xform-*` fixtures list ahead of any
-                        // explicit designation. The HL7 validator sorts
-                        // designations by language (stable) before comparing, so
-                        // when an explicit designation shares the CS language
-                        // (e.g. en-multi `code2aII`) the preferredForLanguage
-                        // entry must precede it to match `designation[0]`.
+                        // Front-insert for the same reason as the swap branch
+                        // above: the primary-display rotation must precede any
+                        // explicit same-language designation (en-multi
+                        // `code2aII`) under the validator's language-sort.
                         c.designations.insert(
                             0,
                             ExpansionContainsDesignation {
@@ -1255,43 +1351,12 @@ fn apply_display_language<'a, B: TerminologyBackend>(
                         );
                     }
                 }
-            } else if spec.hard_fallback {
-                // No matching designation and the caller forbade fallback —
-                // drop the top-level display entirely. The IG fixtures still
-                // surface the original (CS-default) display as a designation
-                // with `use=preferredForLanguage` so consumers can recover it.
-                if let Some(orig) = original_display {
-                    if !orig.is_empty() {
-                        let already = c
-                            .designations
-                            .iter()
-                            .any(|d| d.language == cs_lang && d.value == orig);
-                        if !already {
-                            // Front-insert for the same reason as the swap branch
-                            // above: the primary-display rotation must precede any
-                            // explicit same-language designation (en-multi
-                            // `code2aII`) under the validator's language-sort.
-                            c.designations.insert(
-                                0,
-                                ExpansionContainsDesignation {
-                                    language: cs_lang.clone(),
-                                    use_system: Some(HL7_TERM_MAINT_INFRA_SYSTEM.to_string()),
-                                    use_code: Some("preferredForLanguage".to_string()),
-                                    value: orig,
-                                    extensions: vec![],
-                                },
-                            );
-                        }
-                    }
-                }
-                c.display = None;
             }
-
-            if !c.contains.is_empty() {
-                apply_display_language(backend, ctx, &mut c.contains, spec, cs_lang_by_url).await;
-            }
+            c.display = None;
         }
-    })
+
+        swap_display_language(&mut c.contains, spec, cs_lang_by_url, match_map);
+    }
 }
 
 /// Value-carrying parameters `$expand` defines or reads whose values may
@@ -2524,6 +2589,13 @@ async fn process_expand_inner<B: TerminologyBackend>(
             .and_then(|c| c.get("include"))
             .and_then(|i| i.as_array())
         {
+            /// Compose concepts that carry a designation or an extension:
+            /// code → (include system, concept), in compose order.
+            type ComposeConcepts<'a> =
+                std::collections::HashMap<&'a str, Vec<(Option<&'a str>, &'a Value)>>;
+            // Indexed by code so the expansion is walked once, not once per
+            // compose concept.
+            let mut compose_concepts: ComposeConcepts<'_> = std::collections::HashMap::new();
             for inc in includes {
                 let inc_sys = inc.get("system").and_then(|s| s.as_str());
                 let Some(concepts) = inc.get("concept").and_then(|c| c.as_array()) else {
@@ -2533,46 +2605,77 @@ async fn process_expand_inner<B: TerminologyBackend>(
                     let Some(code) = concept.get("code").and_then(|v| v.as_str()) else {
                         continue;
                     };
-                    // VS-compose-level designations attach to the matching
-                    // contains[] entry, alongside any base/supplement-derived
-                    // designations. The IG `extensions/expand-echo-enumerated`
-                    // fixture pins a `de`-language designation on the VS-
-                    // compose `code2` concept that must surface on the
-                    // expansion's contains entry — without this merge the
-                    // server only emits the supplement-contributed designation.
-                    if let Some(desigs) = concept.get("designation").and_then(|d| d.as_array()) {
-                        fn merge_designations_into_contains(
-                            list: &mut [crate::types::ExpansionContains],
-                            wanted_sys: Option<&str>,
-                            wanted_code: &str,
-                            desigs: &[Value],
-                        ) {
-                            use crate::types::ExpansionContainsDesignation;
-                            for c in list.iter_mut() {
-                                if c.code == wanted_code && wanted_sys.is_none_or(|s| s == c.system)
-                                {
-                                    for d in desigs {
-                                        let Some(value) = d.get("value").and_then(|v| v.as_str())
-                                        else {
-                                            continue;
-                                        };
-                                        let language = d
-                                            .get("language")
-                                            .and_then(|v| v.as_str())
-                                            .map(str::to_string);
-                                        // De-dupe by (language, value).
-                                        let dup = c.designations.iter().any(|existing| {
-                                            existing.value == value && existing.language == language
-                                        });
-                                        if dup {
-                                            continue;
-                                        }
-                                        // Only carry over extensions whose URL
-                                        // is well-known to the IG (the fixture
-                                        // doesn't expect every ad-hoc
-                                        // extension to round-trip — e.g.
-                                        // `unknown-extension-6` is filtered).
-                                        let extensions = d
+                    if concept.get("designation").is_some_and(Value::is_array)
+                        || concept.get("extension").is_some_and(Value::is_array)
+                    {
+                        compose_concepts
+                            .entry(code)
+                            .or_default()
+                            .push((inc_sys, concept));
+                    }
+                }
+            }
+            fn merge_compose_concepts(
+                list: &mut [crate::types::ExpansionContains],
+                compose_concepts: &ComposeConcepts<'_>,
+            ) {
+                for c in list.iter_mut() {
+                    if let Some(entries) = compose_concepts.get(c.code.as_str()) {
+                        for &(wanted_sys, concept) in entries {
+                            if !wanted_sys.is_none_or(|s| s == c.system) {
+                                continue;
+                            }
+                            if let Some(desigs) =
+                                concept.get("designation").and_then(|d| d.as_array())
+                            {
+                                merge_compose_designations(c, desigs);
+                            }
+                            if let Some(exts) = concept.get("extension").and_then(|e| e.as_array())
+                            {
+                                merge_compose_extensions(c, exts);
+                            }
+                        }
+                    }
+                    merge_compose_concepts(&mut c.contains, compose_concepts);
+                }
+            }
+            if !compose_concepts.is_empty() {
+                merge_compose_concepts(&mut resp.contains, &compose_concepts);
+            }
+            // VS-compose-level designations attach to the matching
+            // contains[] entry, alongside any base/supplement-derived
+            // designations. The IG `extensions/expand-echo-enumerated`
+            // fixture pins a `de`-language designation on the VS-
+            // compose `code2` concept that must surface on the
+            // expansion's contains entry — without this merge the
+            // server only emits the supplement-contributed designation.
+            fn merge_compose_designations(
+                c: &mut crate::types::ExpansionContains,
+                desigs: &[Value],
+            ) {
+                use crate::types::ExpansionContainsDesignation;
+                for d in desigs {
+                    let Some(value) = d.get("value").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let language = d
+                        .get("language")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    // De-dupe by (language, value).
+                    let dup = c
+                        .designations
+                        .iter()
+                        .any(|existing| existing.value == value && existing.language == language);
+                    if dup {
+                        continue;
+                    }
+                    // Only carry over extensions whose URL
+                    // is well-known to the IG (the fixture
+                    // doesn't expect every ad-hoc
+                    // extension to round-trip — e.g.
+                    // `unknown-extension-6` is filtered).
+                    let extensions = d
                                             .get("extension")
                                             .and_then(|e| e.as_array())
                                             .map(|a| {
@@ -2589,109 +2692,74 @@ async fn process_expand_inner<B: TerminologyBackend>(
                                                     .collect::<Vec<_>>()
                                             })
                                             .unwrap_or_default();
-                                        c.designations.push(ExpansionContainsDesignation {
-                                            language,
-                                            use_system: None,
-                                            use_code: None,
-                                            value: value.to_string(),
-                                            extensions,
-                                        });
-                                    }
-                                }
-                                if !c.contains.is_empty() {
-                                    merge_designations_into_contains(
-                                        &mut c.contains,
-                                        wanted_sys,
-                                        wanted_code,
-                                        desigs,
-                                    );
-                                }
-                            }
-                        }
-                        merge_designations_into_contains(&mut resp.contains, inc_sys, code, desigs);
+                    c.designations.push(ExpansionContainsDesignation {
+                        language,
+                        use_system: None,
+                        use_code: None,
+                        value: value.to_string(),
+                        extensions,
+                    });
+                }
+            }
+            // VS-compose-applied extensions get a SUPERSET of the
+            // base passthrough list. The `deprecated/expand-deprecating`
+            // fixture pins `structuredefinition-standards-status:
+            // deprecated` on a VS-compose concept and expects it to
+            // surface verbatim on the matching contains[] entry.
+            // (We don't add it to `PASSTHROUGH_CONCEPT_EXTENSIONS` for
+            // the CS-resource path because `apply_concept_extension_data`
+            // already converts that extension to a `status` property
+            // for CS-native concepts — see `extension_to_property_code`.)
+            fn vs_compose_passthrough(url: &str) -> bool {
+                PASSTHROUGH_CONCEPT_EXTENSIONS.contains(&url)
+                    || url
+                        == "http://hl7.org/fhir/StructureDefinition/structuredefinition-standards-status"
+            }
+            /// Map VS-compose-level extension URLs onto the FHIR
+            /// concept-property `code` they synthesise. Mirrors
+            /// [`extension_to_property_code`] but for the
+            /// VS-compose-level shape (`valueset-conceptOrder` /
+            /// `valueset-label`).  These OVERRIDE the CS-level values
+            /// when both exist — IG `parameters/parameters-expand-
+            /// enum-definitions3` and `extensions/expand-echo-
+            /// enumerated` pin VS-compose `valueset-conceptOrder=0,1,
+            /// 2,…` over a CS-level `codesystem-conceptOrder=6,5,4,…`.
+            fn vs_compose_property_code(url: &str) -> Option<&'static str> {
+                match url {
+                    "http://hl7.org/fhir/StructureDefinition/valueset-conceptOrder" => {
+                        Some("order")
                     }
-                    let Some(exts) = concept.get("extension").and_then(|e| e.as_array()) else {
-                        continue;
+                    "http://hl7.org/fhir/StructureDefinition/valueset-label" => Some("label"),
+                    "http://hl7.org/fhir/StructureDefinition/itemWeight" => Some("weight"),
+                    _ => None,
+                }
+            }
+            fn merge_compose_extensions(c: &mut crate::types::ExpansionContains, exts: &[Value]) {
+                use crate::types::ExpansionContainsProperty;
+                for ext in exts {
+                    let url = match ext.get("url").and_then(|u| u.as_str()) {
+                        Some(s) => s,
+                        None => continue,
                     };
-                    // VS-compose-applied extensions get a SUPERSET of the
-                    // base passthrough list. The `deprecated/expand-deprecating`
-                    // fixture pins `structuredefinition-standards-status:
-                    // deprecated` on a VS-compose concept and expects it to
-                    // surface verbatim on the matching contains[] entry.
-                    // (We don't add it to `PASSTHROUGH_CONCEPT_EXTENSIONS` for
-                    // the CS-resource path because `apply_concept_extension_data`
-                    // already converts that extension to a `status` property
-                    // for CS-native concepts — see `extension_to_property_code`.)
-                    fn vs_compose_passthrough(url: &str) -> bool {
-                        PASSTHROUGH_CONCEPT_EXTENSIONS.contains(&url)
-                            || url
-                                == "http://hl7.org/fhir/StructureDefinition/structuredefinition-standards-status"
+                    if vs_compose_passthrough(url) {
+                        c.extensions.retain(|existing| {
+                            existing.get("url").and_then(|u| u.as_str()) != Some(url)
+                        });
+                        c.extensions.push(ext.clone());
                     }
-                    /// Map VS-compose-level extension URLs onto the FHIR
-                    /// concept-property `code` they synthesise. Mirrors
-                    /// [`extension_to_property_code`] but for the
-                    /// VS-compose-level shape (`valueset-conceptOrder` /
-                    /// `valueset-label`).  These OVERRIDE the CS-level values
-                    /// when both exist — IG `parameters/parameters-expand-
-                    /// enum-definitions3` and `extensions/expand-echo-
-                    /// enumerated` pin VS-compose `valueset-conceptOrder=0,1,
-                    /// 2,…` over a CS-level `codesystem-conceptOrder=6,5,4,…`.
-                    fn vs_compose_property_code(url: &str) -> Option<&'static str> {
-                        match url {
-                            "http://hl7.org/fhir/StructureDefinition/valueset-conceptOrder" => {
-                                Some("order")
-                            }
-                            "http://hl7.org/fhir/StructureDefinition/valueset-label" => {
-                                Some("label")
-                            }
-                            "http://hl7.org/fhir/StructureDefinition/itemWeight" => Some("weight"),
-                            _ => None,
+                    // Synthesise/override CS-level property
+                    // values from VS-compose-level extensions
+                    // (last-writer-wins by `code`).
+                    if let Some(prop_code) = vs_compose_property_code(url) {
+                        if let Some((value_type, value)) = extension_value_for_property(ext) {
+                            c.properties.retain(|p| p.code != prop_code);
+                            c.properties.push(ExpansionContainsProperty {
+                                code: prop_code.to_string(),
+                                value_type: value_type.to_string(),
+                                value,
+                            });
                         }
                     }
-                    fn merge_into_contains(
-                        list: &mut [crate::types::ExpansionContains],
-                        wanted_sys: Option<&str>,
-                        wanted_code: &str,
-                        exts: &[Value],
-                    ) {
-                        use crate::types::ExpansionContainsProperty;
-                        for c in list.iter_mut() {
-                            if c.code == wanted_code && wanted_sys.is_none_or(|s| s == c.system) {
-                                for ext in exts {
-                                    let url = match ext.get("url").and_then(|u| u.as_str()) {
-                                        Some(s) => s,
-                                        None => continue,
-                                    };
-                                    if vs_compose_passthrough(url) {
-                                        c.extensions.retain(|existing| {
-                                            existing.get("url").and_then(|u| u.as_str())
-                                                != Some(url)
-                                        });
-                                        c.extensions.push(ext.clone());
-                                    }
-                                    // Synthesise/override CS-level property
-                                    // values from VS-compose-level extensions
-                                    // (last-writer-wins by `code`).
-                                    if let Some(prop_code) = vs_compose_property_code(url) {
-                                        if let Some((value_type, value)) =
-                                            extension_value_for_property(ext)
-                                        {
-                                            c.properties.retain(|p| p.code != prop_code);
-                                            c.properties.push(ExpansionContainsProperty {
-                                                code: prop_code.to_string(),
-                                                value_type: value_type.to_string(),
-                                                value,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            if !c.contains.is_empty() {
-                                merge_into_contains(&mut c.contains, wanted_sys, wanted_code, exts);
-                            }
-                        }
-                    }
-                    merge_into_contains(&mut resp.contains, inc_sys, code, exts);
                 }
             }
         }
@@ -5601,6 +5669,155 @@ mod tests {
         assert_eq!(
             resp1["expansion"]["contains"],
             resp2["expansion"]["contains"]
+        );
+    }
+
+    const TREE_STYLE_EXTENSION: &str = "http://hl7.org/fhir/StructureDefinition/rendering-style";
+
+    fn tree_code(i: usize) -> String {
+        format!("c{i:05}")
+    }
+
+    /// Seeds a binary tree of `n` concepts, one parent each: concept `i` is a
+    /// child of concept `(i - 1) / 2`. The CodeSystem resource lists every
+    /// concept, as an imported CodeSystem does. The last concept, a leaf, is
+    /// inactive and carries a `rendering-style` extension.
+    fn make_app_with_binary_tree(n: usize) -> Router {
+        let concepts: Vec<Value> = (0..n)
+            .map(|i| {
+                let mut concept = json!({
+                    "code": tree_code(i),
+                    "display": format!("Concept {i}"),
+                    "definition": format!("Concept number {i} of the binary tree"),
+                });
+                if i == n - 1 {
+                    concept["extension"] = json!([
+                        { "url": TREE_STYLE_EXTENSION, "valueString": "color: red" }
+                    ]);
+                }
+                concept
+            })
+            .collect();
+        let resource = json!({
+            "resourceType": "CodeSystem",
+            "url": "http://example.org/cs-tree",
+            "version": "1.0",
+            "status": "active",
+            "content": "complete",
+            "concept": concepts,
+        });
+
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let conn = backend.pool().get().unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO code_systems
+                 (id, url, version, name, status, content, created_at, updated_at, resource_json)
+             VALUES ('cs-tree', 'http://example.org/cs-tree', '1.0', 'TreeCS',
+                     'active', 'complete', '2024-01-01', '2024-01-01', '{resource}');
+
+             INSERT INTO value_sets
+                 (id, url, name, status, compose_json, created_at, updated_at)
+             VALUES ('vs-tree', 'http://example.org/vs-tree', 'TreeVS', 'active',
+                     '{{\"include\":[{{\"system\":\"http://example.org/cs-tree\"}}]}}',
+                     '2024-01-01', '2024-01-01');"
+        ))
+        .unwrap();
+
+        let mut sql = String::from("BEGIN;");
+        for i in 0..n {
+            sql.push_str(&format!(
+                "INSERT INTO concepts (id, system_id, code, display)
+                 VALUES ({}, 'cs-tree', '{}', 'Concept {i}');",
+                1000 + i,
+                tree_code(i),
+            ));
+            if i > 0 {
+                sql.push_str(&format!(
+                    "INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                     VALUES ('cs-tree', '{}', '{}');",
+                    tree_code((i - 1) / 2),
+                    tree_code(i),
+                ));
+            }
+        }
+        sql.push_str(&format!(
+            "INSERT INTO concept_properties (concept_id, property, value_type, value)
+             VALUES ({}, 'inactive', 'boolean', 'true');",
+            1000 + n - 1,
+        ));
+        sql.push_str("COMMIT;");
+        conn.execute_batch(&sql).unwrap();
+        drop(conn);
+
+        let state = AppState::new(backend);
+        Router::new()
+            .route(
+                "/ValueSet/$expand",
+                post(expand_handler::<SqliteTerminologyBackend>),
+            )
+            .with_state(state)
+    }
+
+    fn count_tree_nodes(nodes: &[Value]) -> usize {
+        let mut count = nodes.len();
+        for node in nodes {
+            if let Some(children) = node["contains"].as_array() {
+                count += count_tree_nodes(children);
+            }
+        }
+        count
+    }
+
+    fn find_tree_node<'a>(nodes: &'a [Value], code: &str) -> Option<&'a Value> {
+        nodes.iter().find_map(|node| {
+            if node["code"] == code {
+                return Some(node);
+            }
+            find_tree_node(node["contains"].as_array()?, code)
+        })
+    }
+
+    /// A hierarchical expansion asks the backend once for the whole tree, not
+    /// once per `contains[]` level (#3767). Asking per level made this tree
+    /// take time quadratic in its size: over 30 s on a debug build.
+    #[tokio::test]
+    async fn expand_hierarchical_of_a_large_tree_is_not_quadratic() {
+        const CONCEPTS: usize = 3_000;
+        let app = make_app_with_binary_tree(CONCEPTS);
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                { "name": "url", "valueUri": "http://example.org/vs-tree" },
+                { "name": "hierarchical", "valueBoolean": true }
+            ]
+        });
+
+        let started = Instant::now();
+        let resp = post_json(app, "/ValueSet/$expand", body).await;
+        assert_eq!(resp.status(), 200);
+        let json = body_json(resp).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(json["expansion"]["total"], CONCEPTS);
+        let roots = json["expansion"]["contains"].as_array().unwrap();
+        assert_eq!(roots.len(), 1, "the tree has one root");
+        assert_eq!(roots[0]["code"], tree_code(0));
+        assert_eq!(count_tree_nodes(roots), CONCEPTS);
+
+        // Nested entries still get what the per-concept lookups add.
+        let leaf = find_tree_node(roots, &tree_code(CONCEPTS - 1)).expect("the last leaf");
+        assert_eq!(leaf["inactive"], true);
+        assert_eq!(
+            leaf["extension"],
+            json!([{ "url": TREE_STYLE_EXTENSION, "valueString": "color: red" }])
+        );
+        let parent = find_tree_node(roots, &tree_code((CONCEPTS - 2) / 2)).expect("its parent");
+        assert!(parent.get("inactive").is_none());
+        assert!(parent.get("extension").is_none());
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "hierarchical $expand of {CONCEPTS} concepts took {elapsed:?}"
         );
     }
 

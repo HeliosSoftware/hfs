@@ -860,6 +860,7 @@ The server can be configured via command-line arguments or environment variables
 |---------------------|--------------|-------------|---------|
 | `FHIRPATH_SERVER_PORT` | `--port` | Server port | `3000` |
 | `FHIRPATH_SERVER_HOST` | `--host` | Server host. Any other address than loopback is logged as a warning at startup when `FHIRPATH_SERVER_API_TOKEN` is not set: see [Network placement](#network-placement) | `127.0.0.1` |
+| `FHIRPATH_ALLOWED_HOSTS` | `--allowed-hosts` | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. A request with more than one `Host` header is refused with `400`, whatever this is set to. Empty: checked only when `FHIRPATH_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included) or is not an IP address, in which case `fhirpath-server` binds `127.0.0.1`; then only `localhost` and loopback addresses are allowed. Any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound `fhirpath-server`, list the public name here. The check alone does not stop a page on another origin from reading answers while `FHIRPATH_CORS_ORIGINS` is `*`: see [Network placement](#network-placement) | (empty) |
 | `FHIRPATH_SERVER_API_TOKEN` | `--api-token` | Shared bearer token. When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>` and answers `401` without it. Unset or empty leaves every route open. See [Network placement](#network-placement) | none |
 | `FHIRPATH_LOG_LEVEL` | `--log-level` | Log level (error/warn/info/debug/trace) | `info` |
 | `FHIRPATH_ENABLE_CORS` | `--enable-cors` | Enable CORS | `true` |
@@ -874,8 +875,20 @@ The server can be configured via command-line arguments or environment variables
 | `FHIRPATH_TERMINOLOGY_MAX_RESPONSE_BYTES` | — | Largest terminology response body read, in bytes after decompression; a larger one fails the lookup (`0` disables) | `67108864` |
 | `FHIRPATH_TERMINOLOGY_MAX_CALLS` | — | Max remote terminology server calls per evaluation: each distinct lookup, plus each identical lookup re-sent after a transient failure; a rate-limited answer (429, or 503 with `Retry-After`) is held, after the client's own back-off, until the server's retry time (default 1 s, at most 60 s); cache hits do not count (`0` disables) | `1000` |
 | `FHIRPATH_MAX_EVALUATION_STEPS` | — | Max work of one evaluation, in steps: one per evaluated sub-expression (so one or more per item a function such as `select()`, `where()` or `repeat()` iterates) plus one per item of each collection produced. Past it the evaluation fails with an error naming this variable (`0` disables) | `100000000` |
+| `FHIRPATH_MAX_EVALUATION_BYTES` | — | Max memory one evaluation may hold at once, in estimated bytes: its intermediate results that are alive together (the base and arguments of a call, the collection a function is building, `$total`). An object item is a full copy, so a collection of resources is counted by its size and not by its item count. The input resources and the variables of the context are not counted, and the process uses somewhat more than the estimate. Past it the evaluation fails with an error naming this variable (`0` disables). Read by the evaluator itself, so it applies to every FHIRPath caller in the process | `536870912` (512 MiB) |
+
+Two limits are fixed and not configurable: an expression cannot build a string longer than 8 MiB (a string read from the data is passed through whatever its size), and no collection may hold more than 1,000,000 items, whether they come from the data or from the expression. Past either one the evaluation fails with an error naming the limit. The item limit does not bound memory, because an item can be a whole resource; `FHIRPATH_MAX_EVALUATION_BYTES` does.
 
 Two limits are fixed and not configurable: an expression cannot build a string longer than 8 MiB (a string read from the data is passed through whatever its size), and no collection may hold more than 1,000,000 items, whether they come from the data or from the expression. Past either one the evaluation fails with an error naming the limit.
+
+A library caller can also bound evaluations by time.
+`helios_fhirpath::with_evaluation_deadline(Some(instant), || ...)` sets a
+deadline for the evaluations the closure runs on the calling thread. An
+evaluation still running when the deadline has passed ends with
+`EvaluationError::DeadlineExceeded`. The clock is read every few hundred steps,
+so one long step can run past the deadline. No deadline is set by default, and
+no environment variable sets one. The HFS validator uses it for
+`HFS_VALIDATION_CONSTRAINT_BUDGET_MS`.
 
 #### Network placement
 
@@ -888,6 +901,17 @@ meant to be open.
 - The default bind is `127.0.0.1`. The container image binds `0.0.0.0`.
 - On any address that is not loopback, `fhirpath-server` logs a warning at
   startup, unless `FHIRPATH_SERVER_API_TOKEN` is set.
+- On a loopback bind, a request whose `Host` header names anything but
+  `localhost` or a loopback address is refused with `421`. This stops a web
+  page from reaching the server through DNS rebinding. `FHIRPATH_ALLOWED_HOSTS`
+  lists further names, and `*` turns the check off. Any other bind is not
+  checked until names are listed.
+- A request with more than one `Host` header is refused with `400`, on any
+  bind and whatever `FHIRPATH_ALLOWED_HOSTS` is set to.
+- The `Host` check alone does not stop cross-origin reads. `FHIRPATH_CORS_ORIGINS`
+  defaults to `*`, so a page on any origin can call the server and read the
+  answer without a rebind. Set `FHIRPATH_CORS_ORIGINS` to the origins that need
+  access to close that.
 
 `FHIRPATH_SERVER_API_TOKEN` (or `--api-token`) sets one shared secret. When it
 is set, every route but `/health` and `/metrics` needs

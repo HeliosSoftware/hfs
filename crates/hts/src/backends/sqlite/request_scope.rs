@@ -9,7 +9,7 @@
 //! running statement once the flag of the thread it runs on is raised. The
 //! statement fails with `SQLITE_INTERRUPT`, the closure returns, and its
 //! connection goes back to the pool. Loops that match rows already read,
-//! such as a `regex` filter, look at the flag with [`check_every`].
+//! such as a `regex` filter, look at the flag with [`check`] on every row.
 //!
 //! Work that is not started through [`request_blocking`] (startup, imports,
 //! background threads) has no flag and is never interrupted.
@@ -24,10 +24,8 @@
 use rusqlite::Connection;
 
 #[cfg(test)]
-pub(crate) use crate::backends::request_scope::abandoned_for_test;
-pub(crate) use crate::backends::request_scope::{
-    cancelled, check, check_every, request_blocking, shield,
-};
+pub(crate) use crate::backends::request_scope::{abandoned_for_test, awaited_for_test};
+pub(crate) use crate::backends::request_scope::{cancelled, check, request_blocking, shield};
 
 /// Virtual-machine instructions SQLite runs between two looks at the flag.
 const PROGRESS_OPS: i32 = 1000;

@@ -555,9 +555,9 @@ async fn websocket_binding_token_lifecycle() {
     // Validate and consume the token.
     let result = engine.ws_token_manager().validate_and_consume(&token);
     assert!(result.is_some());
-    let (tenant, sub_id) = result.unwrap();
-    assert_eq!(tenant, TENANT_ID);
-    assert_eq!(sub_id, "sub-ws-1");
+    let binding = result.unwrap();
+    assert_eq!(binding.tenant_id, TENANT_ID);
+    assert_eq!(binding.subscription_id, "sub-ws-1");
 
     // Token is single-use.
     assert!(

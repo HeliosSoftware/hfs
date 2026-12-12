@@ -1328,6 +1328,11 @@ fn build_rows(ctx: &RowCtx<'_>, path: &[Step], depth: usize, out: &mut Vec<Row>)
 /// terminology server and returns a compact JSON code list for the picker.
 /// Responds 204 when no terminology server is configured — the picker then
 /// stays a plain input.
+///
+/// The request goes out with the server's own credentials, so it is made
+/// only for a caller who may search `ValueSet`
+/// ([`crate::terminology_access::TerminologyAccess`]); any other caller gets
+/// the same 204 and the terminology server is not asked (#3773).
 #[derive(Deserialize)]
 pub struct ExpandQuery {
     pub url: String,
@@ -1349,6 +1354,9 @@ pub async fn expand(State(state): State<WebState>, Query(query): Query<ExpandQue
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
 
+    if !crate::terminology_access::current().value_set {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let Some(base) = state.terminology.as_ref() else {
         return StatusCode::NO_CONTENT.into_response();
     };

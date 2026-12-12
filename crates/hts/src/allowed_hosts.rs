@@ -1,18 +1,9 @@
 //! Refusal of requests addressed to a host name the server does not answer to.
 //!
-//! A server bound to a loopback address is reachable only from its own
-//! machine, but a browser on that machine can be pointed at it by DNS
-//! rebinding: a page loaded from an attacker's name keeps its origin while
-//! the name is re-resolved to `127.0.0.1`. Its requests are then same-origin
-//! as far as the browser knows, so `Origin` and `Sec-Fetch-Site` say nothing
-//! is wrong. The `Host` header still carries the attacker's name, and that is
-//! what this check reads.
-//!
-//! A request whose `Host` (or, without that header, the authority of its
-//! request target, which is where HTTP/2 `:authority` arrives) names a host
-//! outside the allow-list is refused with `421`. Ports are not compared. A
-//! request that names no host at all did not come from a browser and is let
-//! through.
+//! The check itself is [`helios_observability::allowed_hosts`], shared with
+//! the other Helios servers; that module describes what it stops and how a
+//! request is judged. This module binds it to the HTS settings and to the
+//! body HTS answers a refusal with.
 //!
 //! The allow-list comes from `HTS_ALLOWED_HOSTS` (comma-separated names, `*`
 //! for no check). Left empty, the check is in force only when
@@ -21,215 +12,49 @@
 //! `.localhost`, `127.0.0.0/8`, `[::1]`, `[::ffff:127.0.0.1]`) are allowed as
 //! well.
 
-use std::net::{IpAddr, Ipv6Addr};
-use std::sync::Arc;
-
 use axum::extract::Request;
-use axum::http::uri::Authority;
-use axum::http::{StatusCode, header};
+use axum::http::header;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use helios_observability::allowed_hosts::{self as shared, AllowedHosts};
 
-/// The host names requests may be addressed to, or no restriction.
-#[derive(Debug, Clone)]
-pub(crate) struct AllowedHosts(Option<Arc<Vec<String>>>);
+/// Builds the allow-list from `HTS_SERVER_HOST` and `HTS_ALLOWED_HOSTS`.
+pub(crate) fn from_settings(bind_host: &str, allowed_hosts: &str) -> AllowedHosts {
+    AllowedHosts::new(bind_host, allowed_hosts, None)
+}
 
-impl AllowedHosts {
-    /// Builds the allow-list from `HTS_SERVER_HOST` and `HTS_ALLOWED_HOSTS`.
-    ///
-    /// `*` anywhere in `allowed_hosts` lifts the restriction. An empty list
-    /// restricts a loopback `bind_host` to the loopback names, and leaves any
-    /// other bind unrestricted.
-    pub(crate) fn new(bind_host: &str, allowed_hosts: &str) -> Self {
-        if allowed_hosts.split(',').any(|entry| entry.trim() == "*") {
-            return Self(None);
+fn refusal(reason: shared::Refusal) -> Response {
+    let (code, diagnostics) = match reason {
+        shared::Refusal::DuplicateHost => {
+            ("invalid", "the request carries more than one Host header")
         }
-        let names: Vec<String> = allowed_hosts
-            .split(',')
-            .filter_map(normalise_host)
-            .collect();
-        if names.is_empty() && !is_loopback_bind(bind_host) {
-            return Self(None);
-        }
-        Self(Some(Arc::new(names)))
-    }
-
-    /// Whether any host name is refused.
-    pub(crate) fn is_enforced(&self) -> bool {
-        self.0.is_some()
-    }
-
-    /// Whether a request addressed to `host` (a `Host` header value, with or
-    /// without a port) is accepted.
-    pub(crate) fn allows(&self, host: &str) -> bool {
-        let Some(names) = &self.0 else {
-            return true;
-        };
-        normalise_host(host).is_some_and(|host| is_loopback_name(&host) || names.contains(&host))
-    }
-
-    fn allows_request(&self, request: &Request) -> bool {
-        if !self.is_enforced() {
-            return true;
-        }
-        if let Some(value) = request.headers().get(header::HOST) {
-            return value.to_str().is_ok_and(|host| self.allows(host));
-        }
-        request
-            .uri()
-            .authority()
-            .is_none_or(|authority| self.allows(authority.as_str()))
-    }
-}
-
-/// The host of `value` without its port, lowercase, without a trailing dot,
-/// an IPv6 address in brackets. `None` when `value` is not a host.
-fn normalise_host(value: &str) -> Option<String> {
-    let value = value.trim();
-    if let Ok(address) = value.parse::<Ipv6Addr>() {
-        return Some(format!("[{address}]"));
-    }
-    let authority = value.parse::<Authority>().ok()?;
-    let host = authority.host();
-    if let Some(address) = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-    {
-        let address = address.parse::<Ipv6Addr>().ok()?;
-        return Some(format!("[{address}]"));
-    }
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    (!host.is_empty()).then_some(host)
-}
-
-/// Whether `host` is a literal loopback address, an IPv4-mapped one
-/// (`::ffff:127.0.0.1`) included (#3692).
-fn loopback_address(host: &str) -> bool {
-    let host = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host);
-    host.parse::<IpAddr>()
-        .is_ok_and(|address| address.to_canonical().is_loopback())
-}
-
-/// Whether a normalised host can only ever name this machine.
-fn is_loopback_name(host: &str) -> bool {
-    host == "localhost" || host.ends_with(".localhost") || loopback_address(host)
-}
-
-fn is_loopback_bind(bind_host: &str) -> bool {
-    let bind_host = bind_host.trim();
-    bind_host.eq_ignore_ascii_case("localhost") || loopback_address(bind_host)
-}
-
-/// Middleware: refuses a request addressed to a host outside `allowed`.
-pub(crate) async fn refuse_unknown_hosts(
-    allowed: AllowedHosts,
-    request: Request,
-    next: Next,
-) -> Response {
-    if allowed.allows_request(&request) {
-        return next.run(request).await;
-    }
+        shared::Refusal::UnknownHost => (
+            "forbidden",
+            "the request names a host this server does not answer to; list the host in HTS_ALLOWED_HOSTS to allow it",
+        ),
+    };
     let body = serde_json::json!({
         "resourceType": "OperationOutcome",
         "issue": [{
             "severity": "error",
-            "code": "forbidden",
-            "diagnostics": "the request names a host this server does not answer to; list the host in HTS_ALLOWED_HOSTS to allow it"
+            "code": code,
+            "diagnostics": diagnostics
         }]
     });
     (
-        StatusCode::MISDIRECTED_REQUEST,
+        reason.status(),
         [(header::CONTENT_TYPE, "application/fhir+json")],
         body.to_string(),
     )
         .into_response()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_loopback_bind_answers_to_loopback_names_only() {
-        let allowed = AllowedHosts::new("127.0.0.1", "");
-        assert!(allowed.is_enforced());
-        for host in [
-            "localhost",
-            "localhost:8090",
-            "LOCALHOST:8090",
-            "localhost.",
-            "127.0.0.1",
-            "127.0.0.1:8090",
-            "[::1]",
-            "[::1]:8090",
-            "[0:0:0:0:0:0:0:1]:8090",
-            "[::ffff:127.0.0.1]",
-            "[::ffff:127.0.0.1]:8090",
-            "[::FFFF:7f00:1]:8090",
-        ] {
-            assert!(allowed.allows(host), "{host}");
-        }
-        for host in [
-            "rebind.attacker.example:8090",
-            "localhost.attacker.example",
-            "notlocalhost",
-            "10.0.0.5:8090",
-            "[2001:db8::1]:8090",
-            "[::ffff:10.0.0.1]:8090",
-            "",
-            "two words",
-        ] {
-            assert!(!allowed.allows(host), "{host}");
-        }
-    }
-
-    #[test]
-    fn every_loopback_bind_form_is_recognised() {
-        for bind in [
-            "127.0.0.1",
-            "127.0.0.2",
-            "::1",
-            "[::1]",
-            "localhost",
-            "::ffff:127.0.0.1",
-            "[::ffff:127.0.0.1]",
-            "::ffff:7f00:1",
-        ] {
-            assert!(AllowedHosts::new(bind, "").is_enforced(), "{bind}");
-        }
-    }
-
-    #[test]
-    fn another_bind_is_unrestricted_until_hosts_are_listed() {
-        for bind in [
-            "0.0.0.0",
-            "::",
-            "10.0.0.5",
-            "::ffff:10.0.0.1",
-            "hts.internal",
-        ] {
-            let allowed = AllowedHosts::new(bind, "");
-            assert!(!allowed.is_enforced(), "{bind}");
-            assert!(allowed.allows("rebind.attacker.example"));
-        }
-
-        let listed = AllowedHosts::new("0.0.0.0", "tx.example, Api.Example:8443 ,::1");
-        assert!(listed.is_enforced());
-        assert!(listed.allows("tx.example:8090"));
-        assert!(listed.allows("api.example"));
-        assert!(listed.allows("localhost:8090"));
-        assert!(!listed.allows("rebind.attacker.example"));
-    }
-
-    #[test]
-    fn a_star_lifts_the_restriction() {
-        for setting in ["*", " * ", "tx.example,*"] {
-            let allowed = AllowedHosts::new("127.0.0.1", setting);
-            assert!(!allowed.is_enforced(), "{setting}");
-            assert!(allowed.allows("rebind.attacker.example"));
-        }
-    }
+/// Middleware: refuses a request with more than one `Host` header, or one
+/// addressed to a host outside `allowed`.
+pub(crate) async fn refuse_unknown_hosts(
+    allowed: AllowedHosts,
+    request: Request,
+    next: Next,
+) -> Response {
+    shared::refuse_unknown_hosts(allowed, refusal, request, next).await
 }

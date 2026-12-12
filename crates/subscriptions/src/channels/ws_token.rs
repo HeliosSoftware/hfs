@@ -6,9 +6,14 @@
 
 use chrono::{DateTime, Duration, Utc};
 
-/// Binding tokens one subscription may have outstanding (issued, unused and
-/// unexpired). A further request is refused until one is used or expires.
-pub const MAX_PENDING_TOKENS_PER_SUBSCRIPTION: usize = 16;
+/// Binding tokens one requester may have outstanding (issued, unused and
+/// unexpired) for one subscription. A further request is refused until one is
+/// used or expires.
+pub const MAX_PENDING_TOKENS_PER_REQUESTER: usize = 16;
+
+/// Binding tokens one subscription may have outstanding across all its
+/// requesters.
+pub const MAX_PENDING_TOKENS_PER_SUBSCRIPTION: usize = 256;
 use dashmap::DashMap;
 use uuid::Uuid;
 
@@ -16,7 +21,19 @@ use uuid::Uuid;
 struct WsBindingToken {
     subscription_id: String,
     tenant_id: String,
+    requester: Option<String>,
     expires_at: DateTime<Utc>,
+}
+
+/// What a consumed binding token grants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsBinding {
+    /// Tenant the token was issued in.
+    pub tenant_id: String,
+    /// Subscription the token binds to.
+    pub subscription_id: String,
+    /// Who requested the token, or `None` for an unidentified caller.
+    pub requester: Option<String>,
 }
 
 /// Manages short-lived WebSocket binding tokens.
@@ -38,7 +55,9 @@ impl WsBindingTokenManager {
         }
     }
 
-    /// Generates a short-lived binding token for a subscription.
+    /// Generates a short-lived binding token for a subscription, for a caller
+    /// without an identity. Such callers share one allowance; see
+    /// [`generate_token_for`](Self::generate_token_for).
     ///
     /// Returns `(token_string, expiration_datetime)`.
     pub fn generate_token(
@@ -46,14 +65,38 @@ impl WsBindingTokenManager {
         tenant_id: &str,
         subscription_id: &str,
     ) -> Option<(String, DateTime<Utc>)> {
+        self.generate_token_for(tenant_id, subscription_id, None)
+    }
+
+    /// Generates a short-lived binding token for a subscription, issued to
+    /// `requester`: an opaque key identifying the caller, or `None` for a
+    /// caller without an identity.
+    ///
+    /// Returns `(token_string, expiration_datetime)`, or `None` when the
+    /// requester has [`MAX_PENDING_TOKENS_PER_REQUESTER`] outstanding tokens
+    /// for the subscription, or the subscription has
+    /// [`MAX_PENDING_TOKENS_PER_SUBSCRIPTION`] across all requesters.
+    pub fn generate_token_for(
+        &self,
+        tenant_id: &str,
+        subscription_id: &str,
+        requester: Option<&str>,
+    ) -> Option<(String, DateTime<Utc>)> {
         // Lazily clean up expired tokens.
         self.cleanup_expired();
-        let pending = self
-            .tokens
-            .iter()
-            .filter(|t| t.tenant_id == tenant_id && t.subscription_id == subscription_id)
-            .count();
-        if pending >= MAX_PENDING_TOKENS_PER_SUBSCRIPTION {
+        let mut pending = 0;
+        let mut pending_for_requester = 0;
+        for token in self.tokens.iter() {
+            if token.tenant_id == tenant_id && token.subscription_id == subscription_id {
+                pending += 1;
+                if token.requester.as_deref() == requester {
+                    pending_for_requester += 1;
+                }
+            }
+        }
+        if pending_for_requester >= MAX_PENDING_TOKENS_PER_REQUESTER
+            || pending >= MAX_PENDING_TOKENS_PER_SUBSCRIPTION
+        {
             return None;
         }
 
@@ -65,6 +108,7 @@ impl WsBindingTokenManager {
             WsBindingToken {
                 subscription_id: subscription_id.to_string(),
                 tenant_id: tenant_id.to_string(),
+                requester: requester.map(str::to_string),
                 expires_at,
             },
         );
@@ -79,16 +123,20 @@ impl WsBindingTokenManager {
 
     /// Validates and consumes a token (single-use).
     ///
-    /// Returns `Some((tenant_id, subscription_id))` on success, `None` if
-    /// the token is invalid, expired, or already consumed.
-    pub fn validate_and_consume(&self, token: &str) -> Option<(String, String)> {
+    /// Returns the [`WsBinding`] on success, `None` if the token is invalid,
+    /// expired, or already consumed.
+    pub fn validate_and_consume(&self, token: &str) -> Option<WsBinding> {
         let (_, binding) = self.tokens.remove(token)?;
 
         if Utc::now() > binding.expires_at {
             return None;
         }
 
-        Some((binding.tenant_id, binding.subscription_id))
+        Some(WsBinding {
+            tenant_id: binding.tenant_id,
+            subscription_id: binding.subscription_id,
+            requester: binding.requester,
+        })
     }
 
     /// Removes all expired tokens.
@@ -119,9 +167,26 @@ mod tests {
         let result = mgr.validate_and_consume(&token);
         assert!(result.is_some());
 
-        let (tenant, sub) = result.unwrap();
-        assert_eq!(tenant, "tenant-1");
-        assert_eq!(sub, "sub-1");
+        let binding = result.unwrap();
+        assert_eq!(binding.tenant_id, "tenant-1");
+        assert_eq!(binding.subscription_id, "sub-1");
+        assert_eq!(binding.requester, None);
+    }
+
+    #[test]
+    fn a_consumed_token_names_its_requester() {
+        let mgr = WsBindingTokenManager::new(30);
+        let (token, _) = mgr
+            .generate_token_for("tenant-1", "sub-1", Some("alice"))
+            .unwrap();
+        assert_eq!(
+            mgr.validate_and_consume(&token),
+            Some(WsBinding {
+                tenant_id: "tenant-1".to_string(),
+                subscription_id: "sub-1".to_string(),
+                requester: Some("alice".to_string()),
+            })
+        );
     }
 
     #[test]
@@ -133,13 +198,13 @@ mod tests {
         assert!(mgr.validate_and_consume(&token).is_none());
     }
 
-    /// A subscription has at most `MAX_PENDING_TOKENS_PER_SUBSCRIPTION` unused
-    /// tokens; using one frees a place, and the cap is per subscription
-    /// (#2721).
+    /// A requester has at most `MAX_PENDING_TOKENS_PER_REQUESTER` unused tokens
+    /// for a subscription; using one frees a place, and the cap is per
+    /// subscription. Callers without an identity are one requester.
     #[test]
-    fn a_subscription_has_at_most_the_pending_token_cap() {
+    fn a_requester_has_at_most_the_pending_token_cap() {
         let mgr = WsBindingTokenManager::new(30);
-        let tokens: Vec<String> = (0..MAX_PENDING_TOKENS_PER_SUBSCRIPTION)
+        let tokens: Vec<String> = (0..MAX_PENDING_TOKENS_PER_REQUESTER)
             .map(|_| mgr.generate_token("t1", "sub-1").unwrap().0)
             .collect();
         assert!(mgr.generate_token("t1", "sub-1").is_none());
@@ -148,6 +213,51 @@ mod tests {
 
         assert!(mgr.validate_and_consume(&tokens[0]).is_some());
         assert!(mgr.generate_token("t1", "sub-1").is_some());
+    }
+
+    /// A requester at its cap keeps no other requester, identified or not,
+    /// from obtaining a token.
+    #[test]
+    fn a_requester_at_its_cap_does_not_refuse_another() {
+        let mgr = WsBindingTokenManager::new(30);
+        for _ in 0..MAX_PENDING_TOKENS_PER_REQUESTER {
+            assert!(
+                mgr.generate_token_for("t1", "sub-1", Some("mallory"))
+                    .is_some()
+            );
+        }
+        assert!(
+            mgr.generate_token_for("t1", "sub-1", Some("mallory"))
+                .is_none()
+        );
+        assert!(
+            mgr.generate_token_for("t1", "sub-1", Some("owner"))
+                .is_some()
+        );
+        assert!(mgr.generate_token("t1", "sub-1").is_some());
+    }
+
+    /// All requesters together have at most
+    /// `MAX_PENDING_TOKENS_PER_SUBSCRIPTION` unused tokens.
+    #[test]
+    fn a_subscription_has_at_most_the_total_pending_token_cap() {
+        let mgr = WsBindingTokenManager::new(30);
+        for i in 0..MAX_PENDING_TOKENS_PER_SUBSCRIPTION {
+            let requester = format!("user-{}", i / MAX_PENDING_TOKENS_PER_REQUESTER);
+            assert!(
+                mgr.generate_token_for("t1", "sub-1", Some(&requester))
+                    .is_some(),
+                "token {i} fits"
+            );
+        }
+        assert!(
+            mgr.generate_token_for("t1", "sub-1", Some("late"))
+                .is_none()
+        );
+        assert!(
+            mgr.generate_token_for("t1", "sub-2", Some("late"))
+                .is_some()
+        );
     }
 
     #[test]
