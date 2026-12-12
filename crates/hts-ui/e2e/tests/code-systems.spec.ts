@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../fixtures";
 
 // Phase 2 Slice B: CodeSystem browser + detail with embedded workbench.
 // These specs walk the four §7.2 / §7.3 interactions that HTML-only Rust

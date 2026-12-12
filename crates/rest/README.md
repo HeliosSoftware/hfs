@@ -621,7 +621,9 @@ Leave `HFS_ELASTICSEARCH_REFRESH_INTERVAL` at its `1s` code default (the benchma
 
 For protected provider files (`requiresAccessToken`), HFS acquires a read-scoped
 token via SMART Backend Services (`client_credentials` + `private_key_jwt`) when
-`HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` are set.
+`HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` are set. An
+authorization server metadata document or a token response over 1 MiB is not
+read past that size: no token is obtained and the file fetch fails.
 
 That token is obtained with HFS's own client identity, at a provider the
 submitter names, and what it fetches is ingested into the submitter's tenant.
@@ -822,7 +824,11 @@ host, and refuses it when any address it resolves to is such an address: the
 proxy, not HFS, picks the address it connects to, so a Data Provider whose
 name carries both a public and a private record is refused behind a proxy. The
 submitter reads the same error for that name as for any other failed fetch;
-which name was refused is in the server log at `warn`. HFS cannot check what
+which name was refused is in the server log at `warn`. The name is checked
+last, after the `fileEncryptionKey` is resolved and the access token is
+obtained, so a request refused for its key or its token reads the same
+whatever its host resolves to. A token may therefore be requested for a file
+whose host is then refused; that token is not sent. HFS cannot check what
 the proxy resolves: a name only the proxy can resolve, or one that answers
 differently the second time, is the proxy's to refuse, and startup logs a
 `warn` saying so. The proxy's own host may be on a private address.
@@ -1280,6 +1286,10 @@ search entry and the same search at `GET [base]/[type]?…`.
 An entry that fails enforce-mode write validation carries the validator's **full
 multi-issue outcome** — per-issue `code`, `severity` and `expression` (the
 FHIRPath location of the failing element) — exactly as `POST [base]/[type]` does.
+A `PATCH` entry from a caller without `read` on the patched type keeps those
+three and has a fixed sentence as the text of every issue (#3743), as a direct
+`PATCH` does: the validated resource is mostly stored content, and the
+validator's text can quote it.
 
 `required` and `value` are both children of `invalid` in the `issue-type`
 hierarchy, and `invalid` is used where the distinction between an absent element

@@ -115,7 +115,7 @@
 //! |----------|---------|-------------|
 //! | `HFS_SERVER_PORT` | 8080 | Server port |
 //! | `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
-//! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
+//! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 //! | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body size (bytes; measured after decompression for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds); `/ui` routes answer within it plus 5 seconds |
@@ -171,6 +171,7 @@ pub mod patient_compartment;
 pub(crate) mod public_url;
 pub(crate) mod rate_limit;
 pub(crate) mod reference_integrity;
+mod response_body;
 pub mod responses;
 pub mod routing;
 pub mod state;
@@ -1021,6 +1022,18 @@ where
                     "HFS_SUBSCRIPTION_STATUS_WRITE_TIMEOUT_MS",
                     default_sub_config.status_write_timeout,
                 ),
+                ws_bind_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_BIND_TIMEOUT_MS",
+                    default_sub_config.ws_bind_timeout,
+                ),
+                ws_send_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS",
+                    default_sub_config.ws_send_timeout,
+                ),
+                ws_delivery_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS",
+                    default_sub_config.ws_delivery_timeout,
+                ),
                 ..default_sub_config
             };
             let sub_config =
@@ -1490,6 +1503,10 @@ fn subscription_dispatch_config(
         (
             "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS",
             &mut config.ws_max_unbound_connections,
+        ),
+        (
+            "HFS_SUBSCRIPTION_WS_CLIENT_QUEUE_CAPACITY",
+            &mut config.ws_client_queue_capacity,
         ),
     ] {
         *field = subscription_dispatch_limit(name, lookup(name).as_deref(), *field);
@@ -2137,6 +2154,7 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY" => "1",
                         "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY_PER_TENANT" => "1",
                         "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS" => "4",
+                        "HFS_SUBSCRIPTION_WS_CLIENT_QUEUE_CAPACITY" => "5",
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE" => "0",
                         "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => "4096",
@@ -2160,6 +2178,7 @@ mod subscription_dispatch_config_tests {
             std::time::Duration::from_secs(900)
         );
         assert_eq!(config.ws_max_unbound_connections, 4);
+        assert_eq!(config.ws_client_queue_capacity, 5);
         let engine = helios_subscriptions::SubscriptionEngine::new(
             config,
             "https://example.org/fhir".into(),

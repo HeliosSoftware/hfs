@@ -365,6 +365,17 @@ Run it on a private network, behind a proxy that authenticates callers, or with
 - The default bind is `127.0.0.1`. The container image binds `0.0.0.0`.
 - On any address that is not loopback, `sof-server` logs a warning at startup,
   unless `SOF_SERVER_API_TOKEN` is set.
+- On a loopback bind, a request whose `Host` header names anything but
+  `localhost` or a loopback address is refused with `421`. This stops a web
+  page from reaching the server through DNS rebinding. `SOF_ALLOWED_HOSTS`
+  lists further names, and `*` turns the check off. Any other bind is not
+  checked until names are listed.
+- A request with more than one `Host` header is refused with `400`, on any
+  bind and whatever `SOF_ALLOWED_HOSTS` is set to.
+- The `Host` check alone does not stop cross-origin reads. `SOF_CORS_ORIGINS`
+  defaults to `*`, so a page on any origin can call the server and read the
+  answer without a rebind. Set `SOF_CORS_ORIGINS` to the origins that need
+  access to close that.
 - `SOF_CORS_ORIGINS` limits which web pages may read answers in a browser. It is
   not access control.
 
@@ -399,6 +410,7 @@ compressed and returned as-is.
 |----------|-------------|---------|
 | `SOF_SERVER_PORT` | Server port | `8080` |
 | `SOF_SERVER_HOST` | Server host address. Any other address than loopback is logged as a warning at startup when `SOF_SERVER_API_TOKEN` is not set: see [Network placement](#network-placement) | `127.0.0.1` |
+| `SOF_ALLOWED_HOSTS` | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. A request with more than one `Host` header is refused with `400`, whatever this is set to. Empty: checked only when `SOF_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included) or is not an IP address, in which case `sof-server` binds `127.0.0.1`; then only `localhost` and loopback addresses are allowed. Any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound `sof-server`, list the public name here. The check alone does not stop a page on another origin from reading answers while `SOF_CORS_ORIGINS` is `*`: see [Network placement](#network-placement) | (empty) |
 | `SOF_SERVER_API_TOKEN` | Shared bearer token (`--api-token`). When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>` and answers `401` without it. Unset or empty leaves every route open. See [Network placement](#network-placement) | (none) |
 | `SOF_LOG_LEVEL` | Log level (error, warn, info, debug, trace) | `info` |
 | `SOF_MAX_BODY_SIZE` | Maximum request body size in bytes (applies to the decompressed body for compressed requests) | `10485760` (10MB) |
@@ -449,6 +461,7 @@ item columns still fall back to property access and yield null.
 |----------|-------|-------------|---------|
 | `--port` | `-p` | Server port | `8080` |
 | `--host` | `-H` | Server host address | `127.0.0.1` |
+| `--allowed-hosts` | | Host names requests may be addressed to (comma-separated, `*` for any) | (empty) |
 | `--log-level` | `-l` | Log level | `info` |
 | `--max-body-size` | `-m` | Max request body (bytes) | `10485760` |
 | `--request-timeout` | `-t` | Request timeout (seconds) | `30` |
@@ -814,7 +827,10 @@ A view that passes the lint is still refused with `422` before any rows are eval
 its rows cross more than `MAX_CROSSED_ITERATIONS` (8) iterations: sibling `forEach`,
 `forEachOrNull` and `repeat` clauses, each of which multiplies the rows of the others. A
 clause with iterations nested in it counts as those iterations, and a `unionAll` as its
-widest branch. `sof-cli` and `pysof` report it as an invalid ViewDefinition. The HFS
+widest branch. A nested clause counts in addition to its parent when its path does not
+navigate from the parent element, for example `%resource.name` or `(1 | 2)`: only member
+steps, `$this`, indexers, `as`/`is` and the functions `where`, `ofType`, `extension`,
+`first`, `last`, `tail`, `skip`, `take`, `single` and `distinct` are taken to navigate. `sof-cli` and `pysof` report it as an invalid ViewDefinition. The HFS
 server's in-database runners apply the same limit; see the
 [view shape limits](../../book/src/ch06-sql-on-fhir.md#view-shape-limits).
 

@@ -4,11 +4,17 @@
 //! crate uses this to broadcast notifications, while the REST crate uses
 //! it to register new connections from the WebSocket upgrade handler.
 //!
-//! Each client has a bounded queue of [`CLIENT_QUEUE_CAPACITY`]
-//! notifications. A client that stops reading its socket stops draining the
-//! queue; once the queue is full the client is dropped rather than letting
-//! every further matching write retain another bundle in the process until
-//! the socket closes. The client reconnects and replays through `$events`.
+//! Each client has a bounded queue of notifications
+//! ([`CLIENT_QUEUE_CAPACITY`] unless configured otherwise). A client that
+//! stops reading its socket stops draining the queue; once the queue is full
+//! the client is dropped rather than letting every further matching write
+//! retain another bundle in the process until the socket closes. The client
+//! reconnects and reads what it missed from `$events`, which lists only the
+//! most recent events, by reference.
+//!
+//! A client that keeps its queue below that limit can still be far behind, so
+//! each queued notification carries the time it was queued and the connection
+//! handler closes a client that does not take one in time.
 //!
 //! A notification is serialized once per broadcast and every client's queue
 //! holds a reference-counted handle to the same bytes, so the memory a
@@ -38,18 +44,19 @@
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-/// Notifications a bound client may have waiting before it counts as not
-/// draining and is dropped.
+/// Notifications a bound client may have waiting, by default, before it
+/// counts as not draining and is dropped.
 pub const CLIENT_QUEUE_CAPACITY: usize = 256;
 
 /// Clients one subscription may have bound at a time. A further bind is
@@ -113,8 +120,17 @@ impl Drop for ClientSlot {
     }
 }
 
+/// A notification in a client's queue.
+#[derive(Debug, Clone)]
+pub struct QueuedNotification {
+    /// The serialized notification bundle.
+    pub payload: WsPayload,
+    /// When the notification was queued for the client.
+    pub queued_at: Instant,
+}
+
 /// Sender half given to a connected WebSocket client.
-pub type WsClientSender = mpsc::Sender<WsPayload>;
+pub type WsClientSender = mpsc::Sender<QueuedNotification>;
 
 /// Receiver half given to the handler of a bound WebSocket connection.
 ///
@@ -124,12 +140,48 @@ pub type WsClientSender = mpsc::Sender<WsPayload>;
 /// done, so a client the manager has dropped still counts while its
 /// connection is open.
 pub struct WsClientReceiver {
-    receiver: mpsc::Receiver<WsPayload>,
+    receiver: mpsc::Receiver<QueuedNotification>,
+    too_slow: Arc<AtomicBool>,
     _slot: ClientSlot,
 }
 
+impl WsClientReceiver {
+    /// The next queued notification, or `None` once the queue is empty and the
+    /// manager has released the client. Cancel safe.
+    pub async fn recv(&mut self) -> Option<WsPayload> {
+        Some(self.recv_queued().await?.payload)
+    }
+
+    /// Like [`recv`](Self::recv), with the time the notification was queued.
+    /// Cancel safe.
+    pub async fn recv_queued(&mut self) -> Option<QueuedNotification> {
+        self.receiver.recv().await
+    }
+
+    /// The next notification if one is already queued.
+    pub fn try_recv(&mut self) -> Result<WsPayload, TryRecvError> {
+        Ok(self.receiver.try_recv()?.payload)
+    }
+
+    /// Whether the manager released the client because it was not draining
+    /// its notifications: its own queue was full, or it had the longest
+    /// backlog when a notification did not fit in the byte budget.
+    pub fn was_too_slow(&self) -> bool {
+        self.too_slow.load(Ordering::Acquire)
+    }
+
+    /// Lets go of the notifications still queued and accepts no more, while
+    /// keeping the client's place in the bound-client counts. For a handler
+    /// that is done delivering but whose connection is still open, such as
+    /// while its close frame is being sent.
+    pub fn discard_queue(&mut self) {
+        self.receiver.close();
+        while self.receiver.try_recv().is_ok() {}
+    }
+}
+
 impl Deref for WsClientReceiver {
-    type Target = mpsc::Receiver<WsPayload>;
+    type Target = mpsc::Receiver<QueuedNotification>;
 
     fn deref(&self) -> &Self::Target {
         &self.receiver
@@ -241,6 +293,8 @@ struct BoundClient {
     /// lifetime a stream may have, whichever is sooner. Nothing is delivered
     /// to the client from then on.
     deadline: Option<DateTime<Utc>>,
+    /// Shared with the client's [`WsClientReceiver`].
+    too_slow: Arc<AtomicBool>,
 }
 
 impl BoundClient {
@@ -253,6 +307,8 @@ impl BoundClient {
 pub struct WebSocketManager {
     /// Connected clients keyed by (tenant_id, subscription_id).
     clients: DashMap<(String, String), Vec<BoundClient>>,
+    /// Notifications a client may have waiting.
+    queue_capacity: usize,
     /// Bytes of the notifications some client still holds.
     queued_bytes: Arc<AtomicUsize>,
     max_queued_bytes: usize,
@@ -273,6 +329,7 @@ impl WebSocketManager {
     pub fn new() -> Self {
         Self {
             clients: DashMap::new(),
+            queue_capacity: CLIENT_QUEUE_CAPACITY,
             queued_bytes: Arc::new(AtomicUsize::new(0)),
             max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
             max_queued_bytes_per_tenant: None,
@@ -281,6 +338,13 @@ impl WebSocketManager {
             max_clients_per_tenant: None,
             tenants: DashMap::new(),
         }
+    }
+
+    /// Sets how many notifications a client registered from now on may have
+    /// waiting. Must be at least 1.
+    pub fn with_queue_capacity(mut self, queue_capacity: usize) -> Self {
+        self.queue_capacity = queue_capacity;
+        self
     }
 
     /// Sets the bytes of serialized notifications all clients may hold
@@ -380,7 +444,8 @@ impl WebSocketManager {
 
     /// Drops the clients with the longest backlog, among one tenant's
     /// subscriptions or, with `None`, every tenant's, so the notifications
-    /// queued for them are released when their connections close. Returns
+    /// queued for them are released when their connections close. They are
+    /// marked too slow, like a client whose own queue overflowed. Returns
     /// how many were dropped; none when no client in scope has anything
     /// queued.
     fn drop_slowest_clients(&self, tenant_id: Option<&str>) -> usize {
@@ -404,7 +469,13 @@ impl WebSocketManager {
                 return true;
             }
             let before = clients.len();
-            clients.retain(|client| backlog(&client.sender) < longest);
+            clients.retain(|client| {
+                if backlog(&client.sender) < longest {
+                    return true;
+                }
+                client.too_slow.store(true, Ordering::Release);
+                false
+            });
             dropped += before - clients.len();
             !clients.is_empty()
         });
@@ -435,10 +506,11 @@ impl WebSocketManager {
     ///
     /// Returns `(client_id, receiver)`. The caller (WebSocket handler) reads
     /// notifications from the receiver and forwards them over the socket.
-    /// The receiver is closed ([`mpsc::Receiver::is_closed`]) as soon as the
-    /// subscription is deregistered or the client let
-    /// [`CLIENT_QUEUE_CAPACITY`] notifications pile up, while the queued ones
-    /// are still buffered; the handler stops there instead of draining them.
+    /// The receiver is closed ([`WsClientReceiver::is_closed`]) as soon as the
+    /// subscription is deregistered or the client's queue overflows, while the
+    /// queued notifications are still buffered; the handler stops there
+    /// instead of draining them. [`WsClientReceiver::was_too_slow`] tells the
+    /// two apart.
     ///
     /// Refuses the bind when the subscription already has
     /// [`MAX_CLIENTS_PER_SUBSCRIPTION`] connected clients, or the tenant or
@@ -496,12 +568,14 @@ impl WebSocketManager {
             };
             return Err(refuse_bind(tenant_id, subscription_id, refused));
         }
-        let (tx, rx) = mpsc::channel(CLIENT_QUEUE_CAPACITY);
+        let (tx, queue) = mpsc::channel(self.queue_capacity);
+        let too_slow = Arc::new(AtomicBool::new(false));
         let client_id = Uuid::new_v4().to_string();
         entry.push(BoundClient {
             id: client_id.clone(),
             sender: tx,
             deadline,
+            too_slow: Arc::clone(&too_slow),
         });
         drop(entry);
 
@@ -515,7 +589,8 @@ impl WebSocketManager {
         Ok((
             client_id,
             WsClientReceiver {
-                receiver: rx,
+                receiver: queue,
+                too_slow,
                 _slot: slot,
             },
         ))
@@ -605,6 +680,10 @@ impl WebSocketManager {
                 return 0;
             }
         };
+        let notification = QueuedNotification {
+            payload,
+            queued_at: Instant::now(),
+        };
         let Some(mut entry) = self.clients.get_mut(&key) else {
             return 0;
         };
@@ -626,17 +705,18 @@ impl WebSocketManager {
                 );
                 return false;
             }
-            match client.sender.try_send(payload.clone()) {
+            match client.sender.try_send(notification.clone()) {
                 Ok(()) => {
                     delivered += 1;
                     true
                 }
                 Err(TrySendError::Full(_)) => {
+                    client.too_slow.store(true, Ordering::Release);
                     warn!(
                         tenant_id,
                         subscription_id,
                         client_id = %client.id,
-                        queued = CLIENT_QUEUE_CAPACITY,
+                        queued = self.queue_capacity,
                         "WebSocket client is not draining its notifications; dropping it"
                     );
                     false
@@ -843,6 +923,45 @@ mod tests {
 
         // Receiver should return None (channel closed).
         assert!(rx1.recv().await.is_none());
+        assert!(
+            !rx1.was_too_slow(),
+            "a deregistered subscription's client was not too slow"
+        );
+    }
+
+    /// The configured queue capacity replaces the default one.
+    #[tokio::test]
+    async fn a_client_is_dropped_at_the_configured_queue_capacity() {
+        let mgr = WebSocketManager::new().with_queue_capacity(2);
+        let (_id, rx) = mgr.register_client("t1", "sub-1").unwrap();
+
+        let n = json!({"type": "event-notification"});
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &n), 1);
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &n), 1);
+        assert!(!rx.is_closed());
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &n), 0);
+        assert!(rx.is_closed());
+        assert!(rx.was_too_slow());
+    }
+
+    /// A queued notification keeps the time it was queued, however long the
+    /// client leaves it in the queue.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_notification_carries_the_time_it_was_queued() {
+        let mgr = WebSocketManager::new();
+        let (_id, mut rx) = mgr.register_client("t1", "sub-1").unwrap();
+
+        let n = json!({"type": "event-notification"});
+        mgr.send_to_subscription("t1", "sub-1", &n);
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        mgr.send_to_subscription("t1", "sub-1", &n);
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+
+        let first = rx.recv_queued().await.unwrap();
+        assert_eq!(first.queued_at.elapsed().as_secs(), 7);
+        assert_eq!(json(first.payload), n);
+        let second = rx.recv_queued().await.unwrap();
+        assert_eq!(second.queued_at.elapsed().as_secs(), 2);
     }
 
     /// A client that stopped reading keeps its queued notifications until the
@@ -873,7 +992,9 @@ mod tests {
         // still full: the signal the connection handler stops on, rather
         // than delivering the backlog (#2720).
         assert!(stalled_rx.is_closed());
+        assert!(stalled_rx.was_too_slow());
         assert!(!draining_rx.is_closed());
+        assert!(!draining_rx.was_too_slow());
 
         let mut queued = 0;
         while let Some(n) = stalled_rx.recv().await.map(json) {
@@ -911,6 +1032,28 @@ mod tests {
         assert_eq!(mgr.queued_bytes(), size, "held while it is being sent");
         drop(held);
         assert_eq!(mgr.queued_bytes(), 0);
+    }
+
+    /// A handler that is done delivering frees its queued notifications but
+    /// keeps its place in the bound-client counts until it lets go of the
+    /// receiver (#3444).
+    #[tokio::test]
+    async fn discarding_the_queue_frees_its_bytes_and_keeps_the_client_counted() {
+        let mgr = WebSocketManager::new();
+        let (id, mut rx) = mgr.register_client("t1", "sub-1").unwrap();
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &filler(1000)), 1);
+        assert!(mgr.queued_bytes() > 0);
+
+        rx.discard_queue();
+        mgr.remove_client("t1", "sub-1", &id);
+        assert_eq!(mgr.queued_bytes(), 0);
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &filler(1000)), 0);
+        assert_eq!(mgr.bound_clients(), 1, "the connection is still open");
+        assert_eq!(mgr.tenant_bound_clients("t1"), 1);
+
+        drop(rx);
+        assert_eq!(mgr.bound_clients(), 0);
+        assert_eq!(mgr.tenant_bound_clients("t1"), 0);
     }
 
     /// A notification nobody is bound to receive is not counted.
@@ -986,7 +1129,12 @@ mod tests {
 
         assert_eq!(mgr.send_to_subscription("t2", "target", &notification), 0);
         assert!(stalled_rx.is_closed(), "the longest backlog is dropped");
+        assert!(stalled_rx.was_too_slow(), "and is told it was too slow");
         assert!(target_rx.is_closed(), "its clients missed a notification");
+        assert!(
+            !target_rx.was_too_slow(),
+            "a client that only missed a notification is not called too slow"
+        );
         assert!(!idle_rx.is_closed(), "an idle client elsewhere is kept");
         assert_eq!(mgr.client_count("t2", "idle"), 1);
         assert_eq!(mgr.queued_bytes(), size * 3, "nothing more was queued");
@@ -1274,6 +1422,7 @@ mod tests {
         );
         assert_eq!(json(unbounded_rx.recv().await.unwrap()), after);
         assert!(expiring_rx.recv().await.is_none());
+        assert!(!expiring_rx.was_too_slow());
         assert_eq!(mgr.client_count("t1", "sub-1"), 1);
     }
 

@@ -2,7 +2,8 @@
 //! are served with (`helios_ui_chrome::scripting::SCRIPT_POLICY`).
 //!
 //! Under `script-src 'self'` a browser runs no inline `<script>`, no inline
-//! event handler, no `javascript:` URL and no `eval`. A template or script
+//! event handler, no `javascript:` URL, no `eval` and no timer given a string
+//! of code. A template or script
 //! that needs one of them would not fail any server-side test: the page
 //! would render and then quietly not work. These tests fail instead.
 
@@ -63,6 +64,29 @@ fn is_event_handler_attribute(token: &str) -> bool {
     };
     let letters = name.chars().take_while(|c| c.is_ascii_lowercase()).count();
     letters > 0 && name[letters..].starts_with('=')
+}
+
+/// The first `setTimeout(` or `setInterval(` call in `script` whose first
+/// argument is a string literal, which the browser would compile as code.
+/// A timer given a variable that holds a string is not seen.
+fn string_timer(script: &str) -> Option<&str> {
+    for timer in ["setTimeout", "setInterval"] {
+        for (at, _) in script.match_indices(timer) {
+            let after_name = script[at + timer.len()..].trim_start();
+            let Some(argument) = after_name.strip_prefix('(') else {
+                continue;
+            };
+            if argument.trim_start().starts_with(['"', '\'', '`']) {
+                let call = &script[at..];
+                let shown = call
+                    .char_indices()
+                    .nth(40)
+                    .map_or(call.len(), |(end, _)| end);
+                return Some(&call[..shown]);
+            }
+        }
+    }
+    None
 }
 
 #[test]
@@ -140,7 +164,30 @@ fn the_ui_scripts_evaluate_no_strings() {
                 path.display()
             );
         }
+        let timer = string_timer(&text);
+        assert!(
+            timer.is_none(),
+            "{}: `{}` passes a timer a string, which script-src 'self' refuses",
+            path.display(),
+            timer.unwrap_or_default()
+        );
     }
+}
+
+#[test]
+fn a_timer_given_a_string_is_recognised() {
+    assert_eq!(
+        string_timer("x = 1; setTimeout(\"tick()\", 100);"),
+        Some("setTimeout(\"tick()\", 100);")
+    );
+    assert!(string_timer("window.setInterval('poll()', 1000)").is_some());
+    assert!(string_timer("setTimeout (\n  `refresh()`, 0)").is_some());
+    assert!(string_timer("setTimeout(tick, 0); setInterval( \"poll()\", 5)").is_some());
+
+    assert!(string_timer("setTimeout(function () { tick(\"a\"); }, 100)").is_none());
+    assert!(string_timer("timer = setInterval(elapsed, 1000)").is_none());
+    assert!(string_timer("window.setTimeout(\n  settle,\n  1000)").is_none());
+    assert!(string_timer("clearTimeout(timer); var setTimeoutLabel = \"x\";").is_none());
 }
 
 #[test]

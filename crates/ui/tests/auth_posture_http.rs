@@ -16,6 +16,13 @@ fn app() -> Router {
 }
 
 fn app_with(settings: Option<std::sync::Arc<support::InMemorySettingsStore>>) -> Router {
+    mount(settings, None)
+}
+
+fn mount(
+    settings: Option<std::sync::Arc<support::InMemorySettingsStore>>,
+    terminology: Option<String>,
+) -> Router {
     let settings =
         settings.map(|store| store as std::sync::Arc<dyn helios_persistence::core::SettingsStore>);
     helios_ui::mount_with_conformance_source(
@@ -34,10 +41,54 @@ fn app_with(settings: Option<std::sync::Arc<support::InMemorySettingsStore>>) ->
             std::path::Path::new("../../data"),
         )),
         helios_fhir::FhirVersion::R4,
-        None,
+        terminology,
         "http://localhost:8080".to_string(),
         None,
     )
+}
+
+/// A loopback terminology server whose `GET /ValueSet/$expand` always answers
+/// one code. Returns its base URL and the count of requests it answered.
+async fn counting_terminology() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counted = std::sync::Arc::clone(&hits);
+    let stub = Router::new().route(
+        "/ValueSet/$expand",
+        axum::routing::get(move || {
+            let hits = std::sync::Arc::clone(&counted);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    [("content-type", "application/fhir+json")],
+                    r#"{"resourceType":"ValueSet","expansion":{"contains":[
+                        {"system":"http://loinc.org","code":"8302-2","display":"Body height"}
+                    ]}}"#,
+                )
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+    (format!("http://{addr}"), hits)
+}
+
+/// `GET /ui/editor/expand` with no credential, against a UI mounted on the
+/// terminology server at `terminology`.
+async fn expand(terminology: &str) -> (StatusCode, String) {
+    let response = mount(None, Some(terminology.to_string()))
+        .oneshot(
+            Request::get("/ui/editor/expand?url=http%3A%2F%2Floinc.org%2Fvs&filter=he")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let code = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (code, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
 async fn status(method: &str, uri: &str) -> (StatusCode, String) {
@@ -204,7 +255,25 @@ async fn the_shell_says_once_that_no_browser_sign_in_is_configured() {
         "no page reads the shared document for an anonymous caller"
     );
 
+    // #3773: the editor's `$expand` proxy asks the terminology server with
+    // the server's own credentials, so it answers an anonymous caller as it
+    // does with no terminology server configured, and asks nothing.
+    let (terminology, expands) = counting_terminology().await;
+    let (code, body) = expand(&terminology).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert!(body.is_empty(), "{body}");
+    assert_eq!(
+        expands.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the terminology server was asked for an anonymous caller"
+    );
+
     helios_ui::set_bearer_only_auth(false);
+    // With authentication off there is no caller to judge: the proxy answers.
+    let (code, body) = expand(&terminology).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(body.contains("8302-2"), "{body}");
+    assert_eq!(expands.load(std::sync::atomic::Ordering::SeqCst), 1);
     // With authentication off the same page load records its selection.
     let response = app_with(Some(store.clone()))
         .oneshot(
