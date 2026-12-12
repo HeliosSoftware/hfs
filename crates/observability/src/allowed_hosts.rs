@@ -14,6 +14,10 @@
 //! request that names no host at all did not come from a browser and is let
 //! through.
 //!
+//! A request with more than one `Host` header is refused with `400`
+//! (RFC 9112 §3.2), whatever the values are, and also when the allow-list is
+//! not in force (#3819).
+//!
 //! Each server builds its [`AllowedHosts`] from its own settings
 //! (`HFS_ALLOWED_HOSTS`, `HTS_ALLOWED_HOSTS`, `SOF_ALLOWED_HOSTS`,
 //! `FHIRPATH_ALLOWED_HOSTS`: comma-separated names, `*` for no check). Left
@@ -23,8 +27,9 @@
 //! `[::1]`, `[::ffff:127.0.0.1]`) are allowed as well, and so is the host of
 //! the public base URL of a server that has one.
 //!
-//! The `421` body is the server's own: [`guard`] and [`refuse_unknown_hosts`]
-//! take the function that builds it.
+//! The body of a refusal is the server's own: [`guard`] and
+//! [`refuse_unknown_hosts`] take the function that builds it from the
+//! [`Refusal`].
 
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
@@ -33,8 +38,28 @@ use axum::Router;
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::Response;
-use http::header;
 use http::uri::Authority;
+use http::{StatusCode, header};
+
+/// Why a request is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The request carries more than one `Host` header.
+    DuplicateHost,
+    /// The request names a host outside the allow-list.
+    UnknownHost,
+}
+
+impl Refusal {
+    /// The status the refusal is answered with: `400` for
+    /// [`Refusal::DuplicateHost`], `421` for [`Refusal::UnknownHost`].
+    pub fn status(self) -> StatusCode {
+        match self {
+            Self::DuplicateHost => StatusCode::BAD_REQUEST,
+            Self::UnknownHost => StatusCode::MISDIRECTED_REQUEST,
+        }
+    }
+}
 
 /// The host names requests may be addressed to, or no restriction.
 #[derive(Debug, Clone)]
@@ -78,20 +103,35 @@ impl AllowedHosts {
         normalise_host(host).is_some_and(|host| is_loopback_name(&host) || names.contains(&host))
     }
 
-    /// Whether `request` is accepted: its `Host` header is read, or without
-    /// that header the authority of its request target. A request that names
-    /// no host is accepted.
-    pub fn allows_request<B>(&self, request: &http::Request<B>) -> bool {
+    /// Why `request` is refused, or `None` when it is accepted.
+    ///
+    /// More than one `Host` header is refused whether or not any host name
+    /// is. Otherwise the `Host` header is read, or without that header the
+    /// authority of the request target. A request that names no host is
+    /// accepted.
+    pub fn refusal_of<B>(&self, request: &http::Request<B>) -> Option<Refusal> {
+        let mut hosts = request.headers().get_all(header::HOST).iter();
+        let host = hosts.next();
+        if hosts.next().is_some() {
+            return Some(Refusal::DuplicateHost);
+        }
         if !self.is_enforced() {
-            return true;
+            return None;
         }
-        if let Some(value) = request.headers().get(header::HOST) {
-            return value.to_str().is_ok_and(|host| self.allows(host));
-        }
-        request
-            .uri()
-            .authority()
-            .is_none_or(|authority| self.allows(authority.as_str()))
+        let allowed = match host {
+            Some(value) => value.to_str().is_ok_and(|host| self.allows(host)),
+            None => request
+                .uri()
+                .authority()
+                .is_none_or(|authority| self.allows(authority.as_str())),
+        };
+        (!allowed).then_some(Refusal::UnknownHost)
+    }
+
+    /// Whether `request` is accepted: [`Self::refusal_of`] finds no reason
+    /// to refuse it.
+    pub fn allows_request<B>(&self, request: &http::Request<B>) -> bool {
+        self.refusal_of(request).is_none()
     }
 }
 
@@ -141,22 +181,23 @@ fn is_loopback_bind(bind_host: &str) -> bool {
     bind_host.eq_ignore_ascii_case("localhost") || loopback_address(bind_host)
 }
 
-/// Middleware: answers a request addressed to a host outside `allowed` with
-/// `refusal()`, which is expected to be a `421`.
+/// Middleware: answers a request with more than one `Host` header, or one
+/// addressed to a host outside `allowed`, with `refusal(reason)`, which is
+/// expected to carry [`Refusal::status`].
 pub async fn refuse_unknown_hosts(
     allowed: AllowedHosts,
-    refusal: fn() -> Response,
+    refusal: fn(Refusal) -> Response,
     request: Request,
     next: Next,
 ) -> Response {
-    if allowed.allows_request(&request) {
-        return next.run(request).await;
+    match allowed.refusal_of(&request) {
+        Some(reason) => refusal(reason),
+        None => next.run(request).await,
     }
-    refusal()
 }
 
 /// Wraps every route of `router` in [`refuse_unknown_hosts`].
-pub fn guard(router: Router, allowed: AllowedHosts, refusal: fn() -> Response) -> Router {
+pub fn guard(router: Router, allowed: AllowedHosts, refusal: fn(Refusal) -> Response) -> Router {
     router.layer(axum::middleware::from_fn(move |request, next| {
         refuse_unknown_hosts(allowed.clone(), refusal, request, next)
     }))
@@ -286,6 +327,86 @@ mod tests {
         assert!(
             AllowedHosts::new("0.0.0.0", "", None)
                 .allows_request(&request("/health", Some("rebind.attacker.example")))
+        );
+    }
+
+    #[test]
+    fn a_request_with_more_than_one_host_header_is_refused() {
+        let request = |uri: &str, hosts: &[&str]| {
+            let mut request = http::Request::get(uri);
+            for host in hosts {
+                request = request.header(header::HOST, *host);
+            }
+            request.body(()).unwrap()
+        };
+        let loopback = AllowedHosts::new("127.0.0.1", "", None);
+        let listed = AllowedHosts::new("0.0.0.0", "fhir.example,api.example", None);
+        let unchecked = AllowedHosts::new("0.0.0.0", "", None);
+        let star = AllowedHosts::new("127.0.0.1", "*", None);
+        assert!(!unchecked.is_enforced());
+        assert!(!star.is_enforced());
+
+        for allowed in [&loopback, &listed, &unchecked, &star] {
+            for hosts in [
+                ["localhost:8080", "rebind.attacker.example"],
+                ["rebind.attacker.example", "localhost:8080"],
+                ["localhost:8080", "localhost:8080"],
+                ["localhost:8080", "127.0.0.1:8080"],
+                ["fhir.example", "api.example"],
+            ] {
+                let request = request("/health", &hosts);
+                assert_eq!(
+                    allowed.refusal_of(&request),
+                    Some(Refusal::DuplicateHost),
+                    "{hosts:?}"
+                );
+                assert!(!allowed.allows_request(&request), "{hosts:?}");
+            }
+            assert_eq!(
+                allowed.refusal_of(&request(
+                    "http://localhost:8080/health",
+                    &["localhost:8080", "localhost:8080"]
+                )),
+                Some(Refusal::DuplicateHost)
+            );
+        }
+
+        for allowed in [&loopback, &listed, &unchecked, &star] {
+            assert_eq!(
+                allowed.refusal_of(&request("/health", &["localhost:8080"])),
+                None
+            );
+            assert_eq!(allowed.refusal_of(&request("/health", &[])), None);
+            // HTTP/2: `:authority` arrives as the authority of the target,
+            // with or without a `Host` header that repeats it.
+            assert_eq!(
+                allowed.refusal_of(&request("http://localhost:8080/health", &[])),
+                None
+            );
+            assert_eq!(
+                allowed.refusal_of(&request(
+                    "http://localhost:8080/health",
+                    &["localhost:8080"]
+                )),
+                None
+            );
+        }
+        assert_eq!(
+            loopback.refusal_of(&request("/health", &["rebind.attacker.example"])),
+            Some(Refusal::UnknownHost)
+        );
+        assert_eq!(
+            unchecked.refusal_of(&request("/health", &["rebind.attacker.example"])),
+            None
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_answered_with_400_or_421() {
+        assert_eq!(Refusal::DuplicateHost.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            Refusal::UnknownHost.status(),
+            StatusCode::MISDIRECTED_REQUEST
         );
     }
 }

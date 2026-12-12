@@ -34,7 +34,8 @@
 //!   a fixed `pool` label.
 //! - [`allowed_hosts`] — refuses, with `421`, a request whose `Host` names a
 //!   host the server does not answer to; in force by default on a loopback
-//!   bind, where it stops DNS rebinding (#3629).
+//!   bind, where it stops DNS rebinding (#3629). Refuses, with `400`, a
+//!   request with more than one `Host` header (#3819).
 //! - [`exposure`] — startup warning for a server that authenticates no caller
 //!   and is bound to an address other hosts can reach.
 //! - [`api_token`] — optional shared bearer token a standalone server can
