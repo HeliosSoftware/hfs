@@ -504,6 +504,96 @@ impl ProviderLocation {
                 .strip_prefix(self.path.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
+
+    /// The path prefix as [`path_readings`] reads a URL path, for matching
+    /// one of its readings; empty for an origin-only location.
+    fn path_reading(&self) -> String {
+        if self.path.is_empty() {
+            String::new()
+        } else {
+            normalize_path_once(&self.path).to_lowercase()
+        }
+    }
+}
+
+/// The paths a Data Provider might serve for the URL path `path`: as
+/// written, then decoded once, twice and so on until decoding changes
+/// nothing (at most four times), each with backslashes read as slashes, `;`
+/// parameters dropped, empty and `.` segments removed, `..` segments
+/// applied, and in lower case. Used where missing a reading would fail open
+/// ([`ProviderClients`]).
+fn path_readings(path: &str) -> Vec<String> {
+    let mut readings = vec![resolve_segments(path).to_lowercase()];
+    let mut current = path.to_string();
+    for _ in 0..4 {
+        let next = normalize_path_once(&current);
+        let reading = next.to_lowercase();
+        if !readings.contains(&reading) {
+            readings.push(reading);
+        }
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    readings
+}
+
+/// Percent-decodes `path` once and resolves its segments
+/// ([`resolve_segments`]).
+fn normalize_path_once(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            decoded.push((high * 16 + low) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    resolve_segments(&String::from_utf8_lossy(&decoded))
+}
+
+/// Resolves the segments of a path without decoding it: `/` and `\` both
+/// separate, a segment's `;` parameters are dropped, empty and `.` segments
+/// are removed and `..` removes the segment before it. Returns `/` for an
+/// empty result and never a trailing slash.
+fn resolve_segments(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split(['/', '\\']) {
+        match segment.split(';').next().unwrap_or_default() {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    if segments.is_empty() {
+        return "/".to_string();
+    }
+    segments.iter().fold(String::new(), |mut out, segment| {
+        out.push('/');
+        out.push_str(segment);
+        out
+    })
+}
+
+/// Whether the path reading `reading` is at or below the location reading
+/// `prefix` by whole segments; an empty prefix (an origin-only location)
+/// covers every reading.
+fn reading_is_below(reading: &str, prefix: &str) -> bool {
+    prefix.is_empty()
+        || reading
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Whether a URL path carries a percent-encoded `/` or `\`.
@@ -700,20 +790,40 @@ impl ProviderClients {
         self.bindings.is_empty()
     }
 
-    /// The location that refuses `client` at `url`: the most specific
-    /// listed location covering `url`, when it does not list `client`.
-    /// `None` when no listed location covers `url`, or the one that decides
-    /// lists `client`. A URL that does not parse is covered by no location;
-    /// [`ProviderTenants`] refuses it.
+    /// The location that refuses `client` at `url`, or `None` when no listed
+    /// location covers `url` or every one that decides lists `client`.
+    ///
+    /// Unlike [`ProviderTenants`], where a URL no location covers is refused,
+    /// a URL no location covers is unrestricted here, so matching must not
+    /// miss a URL the provider serves from a restricted path. The path is
+    /// therefore read every way a lenient server might read it
+    /// ([`path_readings`]: percent-decoded once or more, with empty and dot
+    /// segments, `;` parameters and backslashes resolved, in any case), and
+    /// for each reading the most specific listed location of the URL's
+    /// origin that covers it must list `client`. A URL that does not parse
+    /// is covered by no location; [`ProviderTenants`] refuses it.
     fn refusing_location(&self, url: &str, client: Option<&str>) -> Option<&ProviderLocation> {
         let url = reqwest::Url::parse(url).ok()?;
-        let (location, clients) = self
+        let origin = url.origin().ascii_serialization();
+        let same_origin: Vec<_> = self
             .bindings
             .iter()
-            .filter(|binding| binding.0.covers(&url))
-            .max_by_key(|binding| binding.0.path.len())?;
-        let listed = client.is_some_and(|client| clients.iter().any(|c| c == client));
-        (!listed).then_some(location)
+            .filter(|(location, _)| location.origin == origin)
+            .map(|(location, clients)| (location, location.path_reading(), clients))
+            .collect();
+        if same_origin.is_empty() {
+            return None;
+        }
+        let listed = |clients: &Vec<String>| {
+            client.is_some_and(|client| clients.iter().any(|c| c == client))
+        };
+        path_readings(url.path()).iter().find_map(|reading| {
+            let (location, _, clients) = same_origin
+                .iter()
+                .filter(|(_, prefix, _)| reading_is_below(reading, prefix))
+                .max_by_key(|(_, prefix, _)| prefix.len())?;
+            (!listed(clients)).then_some(*location)
+        })
     }
 
     /// Whether HFS may use its outbound identity for `url` on behalf of
@@ -2288,6 +2398,79 @@ CbOPbIKiVSNWN6XfYk/ZDEU=
             );
             assert!(clients.permits(unrestricted, None), "{unrestricted}");
         }
+    }
+
+    #[test]
+    fn provider_clients_cover_every_spelling_of_a_restricted_path() {
+        let clients = ProviderClients::parse(["https://ehr.example/org-a=client-a"]).unwrap();
+        for spelled in [
+            "https://ehr.example/ORG-A/m.json",
+            "https://ehr.example/Org-a",
+            "https://ehr.example/org-%61/m.json",
+            "https://ehr.example/org%2Da/m.json",
+            "https://ehr.example/org%2da",
+            "https://ehr.example//org-a/m.json",
+            "https://ehr.example/org-a//m.json",
+            "https://ehr.example/org-a;v=1/m.json",
+            "https://ehr.example/org-a%2Fm.json",
+            "https://ehr.example/org-b%2F..%2Forg-a/m.json",
+            "https://ehr.example/org-b%5C..%5Corg-a/m.json",
+            "https://ehr.example/org-b/..;/org-a/m.json",
+            "https://ehr.example/org-b%252F..%252Forg-a/m.json",
+            "https://ehr.example/org-%2561/m.json",
+            "https://ehr.example/%2e%2e/org-a/m.json",
+            "https://ehr.example/x/%2e%2e/org-a",
+        ] {
+            assert!(!clients.permits(spelled, Some("client-b")), "{spelled}");
+            assert!(!clients.permits(spelled, None), "{spelled}");
+            assert!(clients.permits(spelled, Some("client-a")), "{spelled}");
+        }
+        for unrestricted in [
+            "https://ehr.example/org-b/m%20n.json",
+            "https://ehr.example/org-ab",
+            "https://ehr.example/org-a-2/m.json",
+            "https://ehr.example/org-%62",
+            "https://ehr.example/org-a%2D2/m.json",
+            "https://ehr.example/org-b/%",
+            "https://ehr.example/org-b/%zz",
+        ] {
+            assert!(
+                clients.permits(unrestricted, Some("client-b")),
+                "{unrestricted}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_clients_a_spelling_that_reads_as_a_more_specific_location_decides_too() {
+        let clients = ProviderClients::parse([
+            "https://ehr.example=client-a|client-b",
+            "https://ehr.example/org-a=client-a",
+        ])
+        .unwrap();
+        assert!(clients.permits("https://ehr.example/org-b/m.json", Some("client-b")));
+        assert!(!clients.permits("https://ehr.example/org-%61/m.json", Some("client-b")));
+        assert!(!clients.permits("https://ehr.example//ORG-A/m.json", Some("client-b")));
+        assert!(clients.permits("https://ehr.example/org-%61/m.json", Some("client-a")));
+    }
+
+    #[test]
+    fn path_readings_decode_until_stable() {
+        assert_eq!(path_readings("/a/b"), ["/a/b"]);
+        assert_eq!(path_readings("/"), ["/"]);
+        assert_eq!(path_readings("/A//b/"), ["/a/b"]);
+        assert_eq!(
+            path_readings("/x%252Fy"),
+            ["/x%252fy", "/x%2fy", "/x/y"],
+            "each decoding is a reading"
+        );
+        assert_eq!(path_readings("/a/../../b"), ["/b"]);
+        assert_eq!(path_readings("/a;p=1/b;q"), ["/a/b"]);
+        assert_eq!(
+            path_readings("/a/..%2Fb"),
+            ["/a/..%2fb", "/b"],
+            "a server that does not decode reads the segment as written"
+        );
     }
 
     #[test]
