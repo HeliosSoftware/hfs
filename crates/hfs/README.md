@@ -86,7 +86,7 @@ variable records it in a debug build.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_SERVER_PORT` | 8080 | Server port |
-| `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
+| `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind. With authentication off (`HFS_AUTH_ENABLED`), any other address than loopback is logged as a warning at startup: any peer that can reach the listener can read and write every tenant's resources |
 | `HFS_BASE_URL` | http://localhost:8080 | Public HTTP(S) base for response links and `Location` headers |
 | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HFS_UI_ENABLED` | true | Serve the web UI at `/ui`; `false` for headless deployments (`/ui` then returns 404 + OperationOutcome) |
@@ -95,7 +95,7 @@ variable records it in a debug build.
 | `HFS_DATA_DIR` | ./data | Path to FHIR data directory (search parameters) |
 | `HFS_SEARCH_PARAM_CACHE_TTL` | 3600 | Seconds between refreshes of the in-memory SearchParameter registry from storage; a param POSTed to one cluster node becomes visible to others within this interval. `0` disables the refresh. |
 | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body size (bytes; applies to the decompressed body for compressed requests). The 128 MiB default covers the largest per-patient Synthea Bundle (#1662); a batch or transaction body is parsed whole in memory, so lower it on small hosts. A bundle that size takes minutes to process (the largest, 27,056 entries, took about 2 minutes on a release build with SQLite), and `HFS_REQUEST_TIMEOUT` can answer 408 before it finishes: raise that too when posting large bundles. |
-| `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds). A streamed `$sql-run` (ViewDefinition subject) body is also ended when the client takes nothing of it for this long. A client that reads steadily but slowly is ended as well, because the limit is on how long the server waits to hand over the next part of the body: measured on loopback at the default, a reader at 30 kB/s was ended and one at 60 kB/s was not. Raise this value for slow consumers |
+| `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds). A streamed `$sql-run` (ViewDefinition subject) body that is not complete this long after the request started is ended as an aborted chunked transfer, so the limit covers the whole streamed run; use `$sql-export` for results that take longer. The body is also ended when the client takes nothing of it for this long. A client that reads steadily but slowly is ended as well, because the limit is on how long the server waits to hand over the next part of the body: measured on loopback at the default, a reader at 30 kB/s was ended and one at 60 kB/s was not. Raise this value for slow consumers |
 | `HFS_DASHBOARD_RECONCILE_SECS` | 30 | Seconds between Home dashboard reconcile passes against storage (CLI `--dashboard-reconcile-interval-secs`). Whole seconds, must be `> 0`; `0` or a non-numeric value is a startup error. A tenant's full recount is additionally spaced to at most every max(interval, 10 × its last recount duration); also how soon a failed background seed is retried. |
 | `HFS_DASHBOARD_REFRESH_SECS` | 5 | Seconds between refreshes of a Home dashboard whose figures are moving (approximate, or an import running) (CLI `--dashboard-refresh-secs`). Re-reads in-memory counters only, never storage. Whole seconds, must be `> 0` and `<=` `HFS_DASHBOARD_IDLE_REFRESH_SECS`; otherwise a startup error. |
 | `HFS_DASHBOARD_IDLE_REFRESH_SECS` | 10 | Seconds between watch ticks of a Home dashboard whose figures are settled (exact, no import running), so an open tab notices an import starting (CLI `--dashboard-idle-refresh-secs`). Whole seconds, must be `> 0` and `>=` `HFS_DASHBOARD_REFRESH_SECS`; otherwise a startup error. |
@@ -237,7 +237,7 @@ cargo build -p helios-hfs --features sqlite
 
 The in-memory database is meant for tests and short-lived local runs. It holds at most 1 GiB, after which writes fail with `database or disk is full`; set `HFS_SQLITE_MEMORY_MAX_MB` (in MiB, for example `4096`) to raise the limit.
 
-On Unix, a SQLite database file the server creates is owner-only (`0600`), and SQLite gives its `-wal` and `-shm` files the same mode; a directory the server creates to hold a database is `0700`. An existing database file or directory keeps its mode, so when upgrading an existing deployment run `chmod 600` on the database and its `-wal` and `-shm` files yourself.
+On Unix, a SQLite database file the server creates is owner-only (`0600`), and SQLite gives its `-wal` and `-shm` files the same mode; a directory the server creates to hold a database is `0700`. An existing database file or directory keeps its mode, so when upgrading an existing deployment run `chmod 600` on the database and its `-wal` and `-shm` files yourself. When one of those files is readable or writable by group or others, the server logs one warning at startup with the path and the mode, and leaves the mode as it is; if another account reads the file on purpose, ignore the warning. The bulk-export job store `bulk_export.db` is the exception: an existing one is tightened to `0600` at every start.
 
 ### PostgreSQL
 

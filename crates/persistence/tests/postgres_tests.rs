@@ -14496,6 +14496,7 @@ mod postgres_integration {
             if_none_exist: Some("identifier=http://example.org/mrn|MRN-TX-COND-1".to_string()),
             full_url: Some(full_url.to_string()),
             criteria: None,
+            update_only: false,
         }
     }
 
@@ -14598,6 +14599,7 @@ mod postgres_integration {
                         if_none_exist: None,
                         full_url: Some("urn:uuid:observation".to_string()),
                         criteria: None,
+                        update_only: false,
                     },
                 ],
                 FhirVersion::default(),
@@ -14643,6 +14645,7 @@ mod postgres_integration {
                         if_none_exist: None,
                         full_url: None,
                         criteria: None,
+                        update_only: false,
                     },
                     if_none_exist_entry("Ambiguous", "urn:uuid:ambiguous"),
                 ],
@@ -34838,6 +34841,14 @@ mod postgres_integration {
     pg_conditional_url_test!(
         postgres_integration_conditional_put_creates_when_nothing_matches,
         conditional_put_creates_when_nothing_matches
+    );
+    pg_conditional_url_test!(
+        postgres_integration_update_only_conditional_put_is_refused_when_nothing_matches,
+        update_only_conditional_put_is_refused_when_nothing_matches
+    );
+    pg_conditional_url_test!(
+        postgres_integration_update_only_put_updates_but_never_creates_or_restores,
+        update_only_put_updates_but_never_creates_or_restores
     );
     pg_conditional_url_test!(
         postgres_integration_conditional_put_with_several_matches_rolls_back,

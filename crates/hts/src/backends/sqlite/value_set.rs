@@ -5051,51 +5051,55 @@ fn query_ancestors_full(
 /// support PCRE features such as backreferences (`\1`) or lookaround
 /// (`(?=…)`, `(?!…)`).  Patterns that rely on those constructs are rejected
 /// with `vs-invalid`; the HL7 tx-ecosystem fixtures we know of do not use
-/// them.
+/// them.  So is a pattern whose compiled program is over
+/// [`REGEX_SIZE_LIMIT`](crate::backends::regex_filter::REGEX_SIZE_LIMIT).
 fn compile_vs_regex(pattern: &str) -> Result<Regex, HtsError> {
-    if pattern.is_empty() {
-        return Err(HtsError::VsInvalid(
-            "ValueSet compose filter with op='regex' has an empty value".to_string(),
-        ));
-    }
-    let anchored = format!("\\A(?:{pattern})\\z");
-    Regex::new(&anchored).map_err(|e| {
-        HtsError::VsInvalid(format!(
-            "ValueSet compose filter has an invalid regular expression '{pattern}': {e}"
-        ))
-    })
+    crate::backends::regex_filter::compile(pattern)
+}
+
+/// Whether `value` fully matches `regex`, for one row of a matching loop.
+///
+/// Fails once the request this thread is working for has been dropped, and
+/// for a value longer than
+/// [`MAX_REGEX_MATCH_LEN`](crate::backends::regex_filter::MAX_REGEX_MATCH_LEN).
+fn regex_row_matches(regex: &Regex, value: &str) -> Result<bool, HtsError> {
+    super::request_scope::check()?;
+    crate::backends::regex_filter::is_match(regex, value)
 }
 
 /// Keeps the concepts whose code fully matches `regex`.
 ///
-/// Fails once the request this thread is working for has been dropped.
+/// Fails as [`regex_row_matches`] does.
 fn retain_regex_code_matches(
     concepts: &mut Vec<ExpansionContains>,
     regex: &Regex,
 ) -> Result<(), HtsError> {
     let mut outcome: Result<(), HtsError> = Ok(());
-    let mut index = 0usize;
     concepts.retain(|c| {
-        if outcome.is_ok() {
-            outcome = super::request_scope::check_every(index);
+        if outcome.is_err() {
+            return false;
         }
-        index += 1;
-        outcome.is_ok() && regex.is_match(&c.code)
+        match regex_row_matches(regex, &c.code) {
+            Ok(matched) => matched,
+            Err(e) => {
+                outcome = Err(e);
+                false
+            }
+        }
     });
     outcome
 }
 
 /// The codes of the `(code, value)` rows whose value fully matches `regex`.
 ///
-/// Fails once the request this thread is working for has been dropped.
+/// Fails as [`regex_row_matches`] does.
 fn codes_with_regex_value_match(
-    rows: Vec<(String, String)>,
+    rows: impl IntoIterator<Item = (String, String)>,
     regex: &Regex,
 ) -> Result<HashSet<String>, HtsError> {
     let mut keep: HashSet<String> = HashSet::new();
-    for (index, (code, value)) in rows.into_iter().enumerate() {
-        super::request_scope::check_every(index)?;
-        if regex.is_match(&value) {
+    for (code, value) in rows {
+        if regex_row_matches(regex, &value)? {
             keep.insert(code);
         }
     }
@@ -5107,8 +5111,7 @@ fn codes_with_regex_value_match(
 /// value for `property` fully matches `pattern`.
 ///
 /// The match is performed in Rust after the candidate rows have been loaded,
-/// and ends with an error once the request this thread is working for has
-/// been dropped.
+/// and ends with an error as [`regex_row_matches`] does.
 /// For property-value regex we narrow at the SQL level to rows that even have
 /// a value for `property`; for `code` regex we scan all concepts in the system.
 fn query_regex_match(
@@ -5137,9 +5140,8 @@ fn query_regex_match(
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| HtsError::StorageError(e.to_string()))?;
         let mut out: Vec<ExpansionContains> = Vec::new();
-        for (index, (code, display)) in rows.into_iter().enumerate() {
-            super::request_scope::check_every(index)?;
-            if regex.is_match(&code) {
+        for (code, display) in rows {
+            if regex_row_matches(&regex, &code)? {
                 out.push(ExpansionContains {
                     system: system_url.to_owned(),
                     version: None,
@@ -5182,9 +5184,8 @@ fn query_regex_match(
         // any value matches.  Dedupe by code in case more than one value matches.
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<ExpansionContains> = Vec::new();
-        for (index, (code, display, value)) in rows.into_iter().enumerate() {
-            super::request_scope::check_every(index)?;
-            if regex.is_match(&value) && seen.insert(code.clone()) {
+        for (code, display, value) in rows {
+            if regex_row_matches(&regex, &value)? && seen.insert(code.clone()) {
                 out.push(ExpansionContains {
                     system: system_url.to_owned(),
                     version: None,
@@ -12551,7 +12552,7 @@ mod tests {
     #[test]
     fn regex_matching_is_unchanged_for_a_request_that_is_awaited() {
         let regex = compile_vs_regex("A[0-9]+").unwrap();
-        let rows = 3 * crate::backends::request_scope::CHECK_ITEMS;
+        let rows = 768;
 
         let mut concepts: Vec<ExpansionContains> = (0..rows)
             .flat_map(|i| [format!("A{i}"), format!("B{i}")])
@@ -12590,6 +12591,62 @@ mod tests {
         ));
 
         let values = vec![("c1".to_owned(), "A1".to_owned())];
+        assert!(matches!(
+            codes_with_regex_value_match(values, &regex),
+            Err(HtsError::TooCostly(_))
+        ));
+    }
+
+    /// A request dropped while its rows are being matched ends the loop at
+    /// the next row, not at a later interval (#3779).
+    #[test]
+    fn regex_matching_stops_at_the_first_row_after_the_request_is_dropped() {
+        use std::sync::atomic::Ordering;
+
+        let regex = compile_vs_regex("A[0-9]+").unwrap();
+        let (_scope, flag) = super::super::request_scope::awaited_for_test();
+
+        let mut read = 0usize;
+        let rows = (0..10).map(|i| {
+            read += 1;
+            if i == 3 {
+                flag.store(true, Ordering::Relaxed);
+            }
+            (format!("c{i}"), format!("A{i}"))
+        });
+        assert!(matches!(
+            codes_with_regex_value_match(rows, &regex),
+            Err(HtsError::TooCostly(_))
+        ));
+        assert_eq!(read, 4);
+    }
+
+    /// A pattern whose compiled program is over the size limit is refused
+    /// before any row is read (#3779).
+    #[test]
+    fn a_regex_filter_over_the_compiled_size_limit_is_refused() {
+        match compile_vs_regex(r"(?:\w{1,10}){1,10}") {
+            Err(HtsError::VsInvalid(message)) => {
+                assert!(message.contains("compiles to more than"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A value over the length limit fails the request instead of being
+    /// left out of the result (#3779).
+    #[test]
+    fn a_regex_filter_refuses_a_value_over_the_length_limit() {
+        let regex = compile_vs_regex("a+").unwrap();
+        let long = "a".repeat(crate::backends::regex_filter::MAX_REGEX_MATCH_LEN + 1);
+
+        let mut concepts = vec![regex_test_concept("aa"), regex_test_concept(&long)];
+        assert!(matches!(
+            retain_regex_code_matches(&mut concepts, &regex),
+            Err(HtsError::TooCostly(_))
+        ));
+
+        let values = vec![("c1".to_owned(), "aa".to_owned()), ("c2".to_owned(), long)];
         assert!(matches!(
             codes_with_regex_value_match(values, &regex),
             Err(HtsError::TooCostly(_))

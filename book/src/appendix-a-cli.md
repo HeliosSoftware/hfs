@@ -19,7 +19,7 @@ See the full reference in [Environment Variables](configuration/environment-vari
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_SERVER_PORT` | `8080` | Port to listen on |
-| `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind. With authentication off (`HFS_AUTH_ENABLED`), any other address than loopback is logged as a warning at startup: any peer that can reach the listener can read and write every tenant's resources |
 | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 | `HFS_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `HFS_STORAGE_BACKEND` | `sqlite` | `sqlite`, `sqlite-es`, `postgres`, `pg-es`, `s3`, `s3-es` |
@@ -170,6 +170,7 @@ No command-line flags. All configuration is via environment variables.
 |----------|---------|-------------|
 | `FHIRPATH_SERVER_PORT` | `3000` | Port to listen on |
 | `FHIRPATH_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `FHIRPATH_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `FHIRPATH_CORS_ORIGINS` is `*` |
 | `FHIRPATH_SERVER_API_TOKEN` | *(none)* | Shared bearer token. When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>` and answers 401 without it. Unset or empty, every route is open. |
 | `FHIRPATH_LOG_LEVEL` | `info` | Log level |
 | `FHIRPATH_ENABLE_CORS` | `true` | Enable CORS |
@@ -236,6 +237,7 @@ No command-line flags. All configuration is via environment variables.
 |----------|---------|-------------|
 | `SOF_SERVER_PORT` | `8080` | Port to listen on |
 | `SOF_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `SOF_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `SOF_CORS_ORIGINS` is `*` |
 | `SOF_SERVER_API_TOKEN` | (none) | Shared bearer token. When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>` and answers 401 without it. Unset or empty, every route is open. |
 | `SOF_LOG_LEVEL` | `info` | Log level |
 | `SOF_MAX_BODY_SIZE` | `10485760` | Max request body (bytes; applies to the decompressed body for compressed requests) |

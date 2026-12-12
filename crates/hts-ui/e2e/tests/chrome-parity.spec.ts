@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../fixtures";
 
 // Chrome / visual parity between HTS and HFS (design doc §14, added
 // 2026-08-20). Complements crates/hts-ui/tests/chrome_parity.rs: the Rust

@@ -32,7 +32,12 @@ is authoritative when present, and the self-call scopes each request with
 `X-Tenant-ID` so every tenant's conformance view stays reachable. A token
 pinned to one tenant pins every conformance page to that tenant. With
 `HFS_AUTH_REQUIRE_TENANT_CLAIM=true` the service token is still accepted
-without the claim as long as every scope it holds is a `system/` scope.
+without the claim as long as every scope it holds is a `system/` scope. That
+setting refuses every other claimless token on tenant-scoped routes; the
+server recognises the self-call by its bearer, which must be the configured
+`HFS_OUTBOUND_BEARER_TOKEN`, on a `GET` of `/metadata`, `/SearchParameter` or
+`/CompartmentDefinition`, and serves it from the default tenant. The same
+token is refused `403` on any other tenant-scoped route.
 
 ## Degraded state
 

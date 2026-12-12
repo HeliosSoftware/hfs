@@ -10,6 +10,7 @@ use axum::{
     Router,
     routing::{get, post},
 };
+use helios_observability::allowed_hosts::AllowedHosts;
 use helios_observability::api_token::{self, ApiToken};
 use http::{HeaderValue, Method};
 use tower_http::cors::CorsLayer;
@@ -44,6 +45,10 @@ pub struct ServerConfig {
     pub terminology_server: Option<String>,
     /// The URL prefixes a `$sql-run` `source` may name; empty refuses `source`.
     pub source_prefixes: crate::data_source::SourcePolicy,
+    /// Host names requests may be addressed to (comma-separated list, "*" for
+    /// any). Empty: only the loopback names on a loopback bind, no check on
+    /// any other bind.
+    pub allowed_hosts: String,
     /// Shared bearer token every route but `/health` and `/metrics` requires
     /// (#3144). `None` or blank leaves every route open.
     pub api_token: Option<String>,
@@ -66,6 +71,7 @@ impl std::fmt::Debug for ServerConfig {
             cors_headers,
             terminology_server,
             source_prefixes,
+            allowed_hosts,
             api_token,
         } = self;
         f.debug_struct("ServerConfig")
@@ -85,6 +91,7 @@ impl std::fmt::Debug for ServerConfig {
                     .as_deref()
                     .map(helios_observability::redact::redact_url),
             )
+            .field("allowed_hosts", allowed_hosts)
             .field("api_token", &api_token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -104,6 +111,7 @@ impl Default for ServerConfig {
             cors_headers: "Accept,Accept-Language,Content-Type,Content-Language,Authorization,X-Requested-With,Content-Encoding".to_string(),
             terminology_server: None,
             source_prefixes: crate::data_source::SourcePolicy::default(),
+            allowed_hosts: String::new(),
             api_token: None,
         }
     }
@@ -219,14 +227,45 @@ pub fn create_app_with_config(config: &ServerConfig) -> Router {
         TraceLayer::new_for_http().make_span_with(helios_observability::middleware::request_span),
     );
 
-    // Observability: `/metrics` (state-free) + per-request metrics/trace span.
-    app = app
-        .merge(helios_observability::metrics::router())
-        .layer(axum::middleware::from_fn(
-            helios_observability::middleware::track,
-        ));
+    // Observability: `/metrics` (state-free).
+    app = app.merge(helios_observability::metrics::router());
 
-    app
+    // Refuse a request addressed to a host this server does not answer to,
+    // on every route, `/health` and `/metrics` included.
+    app =
+        helios_observability::allowed_hosts::guard(app, allowed_hosts(config), misdirected_request);
+
+    // Per-request metrics and trace span, around the check so that a refused
+    // request is counted too.
+    app.layer(axum::middleware::from_fn(
+        helios_observability::middleware::track,
+    ))
+}
+
+/// The allow-list `SOF_ALLOWED_HOSTS` and `SOF_SERVER_HOST` describe.
+///
+/// A host that is not an IP address counts as `127.0.0.1`, which is what the
+/// binary binds in that case.
+pub fn allowed_hosts(config: &ServerConfig) -> AllowedHosts {
+    let bind_host = match config.host.parse::<std::net::IpAddr>() {
+        Ok(_) => config.host.as_str(),
+        Err(_) => "127.0.0.1",
+    };
+    AllowedHosts::new(bind_host, &config.allowed_hosts, None)
+}
+
+/// The `421` answered to a request addressed to a host outside the allow-list.
+fn misdirected_request() -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    (
+        http::StatusCode::MISDIRECTED_REQUEST,
+        axum::Json(crate::error::create_operation_outcome(
+            "forbidden",
+            "the request names a host this server does not answer to; list the host in SOF_ALLOWED_HOSTS to allow it",
+        )),
+    )
+        .into_response()
 }
 
 /// Build CORS layer from configuration

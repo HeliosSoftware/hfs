@@ -28,14 +28,16 @@ pub mod terminology;
 pub use bind::{BINDABLE_PARAMETER_TYPES, BoundParam, SqlValue, bind_supplied_params};
 pub use engine::{
     CALLER_SQL_LIMITS, ColumnFhirType, InMemorySqlEngine, MAX_SQL_COMPOUND_SELECT_TERMS,
-    MAX_SQL_LIKE_PATTERN_BYTES, MAX_SQL_STATEMENT_BYTES, MAX_SQL_VALUE_BYTES, QueryResult,
-    SavedSqlLimits, TableSchema, read_query_result,
+    MAX_SQL_LIKE_PATTERN_BYTES, MAX_SQL_RESULT_BYTES, MAX_SQL_STATEMENT_BYTES, MAX_SQL_VALUE_BYTES,
+    QueryResult, SavedSqlLimits, TableSchema, read_query_result,
 };
 pub use library::{
     DependsOnView, LibraryParameter, SqlQueryLibrary, parse_sqlquery_library,
     parse_sqlquery_library_for,
 };
-pub use native::{NativeDialect, NativeSql, RESERVED_RELATION_PREFIX, prepare_native_sql};
+pub use native::{
+    NativeDialect, NativeSql, RESERVED_RELATION_PREFIX, prepare_native_sql, sqlite_function_allowed,
+};
 pub use output::format_fhir_parameters;
 pub use params::{SqlQueryRunParams, extract_sqlquery_params_from_json};
 pub use projection::{project_view_definition, referenced_identifiers};
@@ -116,6 +118,15 @@ pub enum SqlQueryError {
         max: usize,
     },
 
+    /// The rows of one statement run in SQLite hold more bytes of values
+    /// than [`MAX_SQL_RESULT_BYTES`] (#3768). A client error: the query
+    /// selects too many rows of large values.
+    #[error(
+        "result exceeds the limit of {max_bytes} bytes of values for one SQL statement; \
+         select fewer rows or smaller values"
+    )]
+    ResultTooLarge { max_bytes: usize },
+
     #[error("query exceeded {secs}s timeout")]
     Timeout { secs: u64 },
 
@@ -179,6 +190,18 @@ pub enum SqlQueryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_too_large_message_names_the_limit() {
+        let err = SqlQueryError::ResultTooLarge {
+            max_bytes: MAX_SQL_RESULT_BYTES,
+        };
+        assert_eq!(
+            err.to_string(),
+            "result exceeds the limit of 268435456 bytes of values for one SQL statement; \
+             select fewer rows or smaller values"
+        );
+    }
 
     #[test]
     fn dependency_row_cap_message_for_a_view_definition() {

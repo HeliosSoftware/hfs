@@ -18,10 +18,11 @@
 //! - it has no `SELECT ... INTO`, no `TABLE name`, no locking clause, and no
 //!   `FROM` item other than a table, a subquery, a join, `UNNEST` or an
 //!   allow-listed table function;
-//! - on PostgreSQL, every function it calls is on an allow-list (PostgreSQL
-//!   has functions that read files, run SQL held in a string, change session
-//!   settings or take locks), is not schema-qualified, and it uses no custom
-//!   `OPERATOR(...)`;
+//! - every function it calls is on the allow-list of its database and is not
+//!   schema-qualified (PostgreSQL has functions that read files, run SQL held
+//!   in a string, change session settings or take locks; SQLite has functions
+//!   that load code, name the build or report on the connection), and it uses
+//!   no custom `OPERATOR(...)`;
 //! - every placeholder is a `:name` the caller declared.
 //!
 //! The statement that is executed is the **re-serialized syntax tree**, not
@@ -258,13 +259,16 @@ impl Checker<'_> {
         let ident = self.single_part(name, "function")?;
         let lower = ident.value.to_lowercase();
         let allowed = match self.dialect {
-            // SQLite's built-in functions cannot read a table or a file.
-            // `load_extension` loads code; `pragma_*` table functions read
-            // the schema. Both are refused by the authorizer as well.
+            // SQLite compares a function name without case, quoted or not.
+            // The authorizer applies the same list to the statement that runs.
             NativeDialect::Sqlite => {
-                lower != "load_extension"
-                    && !(table_valued
-                        && (lower.starts_with("pragma_") || lower.starts_with("sqlite_")))
+                if table_valued {
+                    SQLITE_TABLE_FUNCTIONS
+                        .binary_search(&lower.as_str())
+                        .is_ok()
+                } else {
+                    SQLITE_FUNCTIONS.binary_search(&lower.as_str()).is_ok()
+                }
             }
             NativeDialect::Postgres => {
                 // A quoted name is taken as written, so only an all-lower-case
@@ -720,6 +724,164 @@ const POSTGRES_TABLE_FUNCTIONS: &[&str] = &[
     "unnest",
 ];
 
+/// Functions a SQL Query may call on SQLite. Sorted (binary search).
+///
+/// These are the names SQLite reports to an authorizer, so the operators it
+/// runs as functions are here under their function names: `LIKE`, `GLOB`,
+/// `->`, `->>`, and `CURRENT_DATE` / `CURRENT_TIME` / `CURRENT_TIMESTAMP`.
+///
+/// Everything here computes a value from its arguments (or is a pure
+/// aggregate or window function, or reads the clock or the random number
+/// generator). Left out on purpose: `load_extension`; whatever names the
+/// build (`sqlite_version`, `sqlite_source_id`, `sqlite_compileoption_*`);
+/// whatever reports on the connection or the database file (`changes`,
+/// `total_changes`, `last_insert_rowid`, `sqlite_offset`); `sqlite_log`,
+/// which writes to the server's log; the helper functions of the full-text
+/// and R-tree modules (`fts3_tokenizer`, `fts5`, `snippet`, `rtreecheck`,
+/// ...); and every function the server registers for its own SQL.
+const SQLITE_FUNCTIONS: &[&str] = &[
+    "->",
+    "->>",
+    "abs",
+    "acos",
+    "acosh",
+    "asin",
+    "asinh",
+    "atan",
+    "atan2",
+    "atanh",
+    "avg",
+    "ceil",
+    "ceiling",
+    "char",
+    "coalesce",
+    "concat",
+    "concat_ws",
+    "cos",
+    "cosh",
+    "count",
+    "cume_dist",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "date",
+    "datetime",
+    "degrees",
+    "dense_rank",
+    "exp",
+    "first_value",
+    "floor",
+    "format",
+    "glob",
+    "group_concat",
+    "hex",
+    "if",
+    "ifnull",
+    "iif",
+    "instr",
+    "json",
+    "json_array",
+    "json_array_length",
+    "json_error_position",
+    "json_extract",
+    "json_group_array",
+    "json_group_object",
+    "json_insert",
+    "json_object",
+    "json_patch",
+    "json_pretty",
+    "json_quote",
+    "json_remove",
+    "json_replace",
+    "json_set",
+    "json_type",
+    "json_valid",
+    "jsonb",
+    "jsonb_array",
+    "jsonb_extract",
+    "jsonb_group_array",
+    "jsonb_group_object",
+    "jsonb_insert",
+    "jsonb_object",
+    "jsonb_patch",
+    "jsonb_remove",
+    "jsonb_replace",
+    "jsonb_set",
+    "julianday",
+    "lag",
+    "last_value",
+    "lead",
+    "length",
+    "like",
+    "likelihood",
+    "likely",
+    "ln",
+    "log",
+    "log10",
+    "log2",
+    "lower",
+    "ltrim",
+    "max",
+    "min",
+    "mod",
+    "nth_value",
+    "ntile",
+    "nullif",
+    "octet_length",
+    "percent_rank",
+    "pi",
+    "pow",
+    "power",
+    "printf",
+    "quote",
+    "radians",
+    "random",
+    "randomblob",
+    "rank",
+    "replace",
+    "round",
+    "row_number",
+    "rtrim",
+    "sign",
+    "sin",
+    "sinh",
+    "soundex",
+    "sqrt",
+    "strftime",
+    "string_agg",
+    "substr",
+    "substring",
+    "sum",
+    "tan",
+    "tanh",
+    "time",
+    "timediff",
+    "total",
+    "trim",
+    "trunc",
+    "typeof",
+    "unhex",
+    "unicode",
+    "unistr",
+    "unistr_quote",
+    "unixepoch",
+    "unlikely",
+    "upper",
+    "zeroblob",
+];
+
+/// Functions a SQL Query may use as a `FROM` item on SQLite. Sorted.
+const SQLITE_TABLE_FUNCTIONS: &[&str] = &["json_each", "json_tree", "jsonb_each", "jsonb_tree"];
+
+/// Whether a SQL Query may call the SQLite function `name`, which is compared
+/// without case. This is the test a SQLite authorizer applies to every
+/// function a statement calls, whatever syntax called it.
+pub fn sqlite_function_allowed(name: &str) -> bool {
+    SQLITE_FUNCTIONS
+        .binary_search(&name.to_ascii_lowercase().as_str())
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,7 +917,12 @@ mod tests {
 
     #[test]
     fn function_lists_are_sorted_for_binary_search() {
-        for list in [POSTGRES_FUNCTIONS, POSTGRES_TABLE_FUNCTIONS] {
+        for list in [
+            POSTGRES_FUNCTIONS,
+            POSTGRES_TABLE_FUNCTIONS,
+            SQLITE_FUNCTIONS,
+            SQLITE_TABLE_FUNCTIONS,
+        ] {
             assert!(list.windows(2).all(|pair| pair[0] < pair[1]), "{list:?}");
         }
     }
@@ -976,6 +1143,118 @@ mod tests {
             "SELECT strftime('%Y', effective), substr(code, 1, 3), ifnull(value, 0) FROM obs",
         ] {
             prepare(sql, NativeDialect::Sqlite).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+
+    #[test]
+    fn sqlite_functions_outside_the_list_are_refused() {
+        for (sql, name) in [
+            ("SELECT sqlite_version()", "sqlite_version"),
+            ("SELECT sqlite_source_id()", "sqlite_source_id"),
+            (
+                "SELECT sqlite_compileoption_get(0)",
+                "sqlite_compileoption_get",
+            ),
+            (
+                "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
+                "sqlite_compileoption_used",
+            ),
+            ("SELECT fts5_source_id()", "fts5_source_id"),
+            ("SELECT fts3_tokenizer('simple')", "fts3_tokenizer"),
+            ("SELECT rtreecheck('t')", "rtreecheck"),
+            ("SELECT fhir_last_segment(id) FROM obs", "fhir_last_segment"),
+            ("SELECT changes()", "changes"),
+            ("SELECT total_changes()", "total_changes"),
+            ("SELECT last_insert_rowid()", "last_insert_rowid"),
+            ("SELECT sqlite_log(1, 'x')", "sqlite_log"),
+            ("SELECT LOAD_EXTENSION('x')", "LOAD_EXTENSION"),
+            ("SELECT \"sqlite_version\"()", "\"sqlite_version\""),
+            ("SELECT a_function_added_later(1)", "a_function_added_later"),
+            (
+                "SELECT count(*) FILTER (WHERE sqlite_version() IS NULL) FROM obs",
+                "sqlite_version",
+            ),
+            (
+                "SELECT * FROM obs ORDER BY sqlite_version()",
+                "sqlite_version",
+            ),
+            (
+                "SELECT id FROM obs WHERE EXISTS (SELECT 1 FROM fp WHERE sqlite_version() > '3')",
+                "sqlite_version",
+            ),
+            (
+                "SELECT row_number() OVER (ORDER BY sqlite_version()) FROM obs",
+                "sqlite_version",
+            ),
+            ("SELECT * FROM fts5vocab('a', 'row')", "fts5vocab"),
+            ("SELECT * FROM generate_series(1, 3)", "generate_series"),
+            ("SELECT * FROM abs(1)", "abs"),
+        ] {
+            let message = refused(sql, NativeDialect::Sqlite);
+            assert_eq!(
+                message,
+                SqlQueryError::Unsupported(format!(
+                    "function '{name}' is not available to SQL Queries on SQLite"
+                ))
+                .to_string(),
+                "{sql}"
+            );
+        }
+        assert!(refused("SELECT main.lower('A')", NativeDialect::Sqlite).contains("qualified"));
+    }
+
+    #[test]
+    fn ordinary_sqlite_sql_is_accepted() {
+        for sql in [
+            "SELECT lower(code), COUNT(*), round(avg(value), 2), group_concat(id, ',') FROM obs GROUP BY 1",
+            "SELECT id, row_number() OVER (PARTITION BY patient_id ORDER BY value DESC), \
+             lag(value) OVER (ORDER BY effective), sum(value) OVER () FROM obs",
+            "SELECT date(effective), datetime(effective), strftime('%Y-%m', effective), \
+             julianday(effective), unixepoch(effective), time(effective) FROM obs",
+            "SELECT CURRENT_TIMESTAMP, CURRENT_DATE, CURRENT_TIME, date('now') FROM obs",
+            "SELECT coalesce(value, 0), ifnull(value, 0), nullif(value, 0), iif(value > 1, 'a', 'b'), \
+             CAST(value AS INTEGER), typeof(value), max(value, 1), min(value, 1) FROM obs",
+            "SELECT substr(code, 1, 3), substring(code, 1, 3), trim(code), ltrim(code), rtrim(code), \
+             replace(code, '-', ''), instr(code, '-'), length(code), upper(code), printf('%05d', value), \
+             format('%s', code), hex(code), quote(code), concat(code, id), concat_ws('-', code, id) FROM obs",
+            "SELECT abs(value), sign(value), ceil(value), floor(value), sqrt(value), power(value, 2), \
+             mod(value, 2), ln(value), log10(value), trunc(value), random() FROM obs",
+            "SELECT json_extract(codes, '$[0]'), json_array_length(codes), json_type(codes), \
+             json_valid(codes), json_object('id', id), json_array(id, code), json_quote(code), \
+             json(codes) FROM obs",
+            "SELECT json_group_array(id), json_group_object(id, value), total(value), \
+             string_agg(id, ',') FROM obs",
+            "SELECT j.value FROM obs, json_each(obs.codes) AS j",
+            "SELECT t.fullkey FROM obs, json_tree(obs.codes) AS t",
+            "SELECT id FROM obs WHERE code LIKE 'a%'",
+            "SELECT \"LOWER\"(code), Upper(code) FROM obs",
+        ] {
+            prepare(sql, NativeDialect::Sqlite).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+
+    #[test]
+    fn the_sqlite_authorizer_test_ignores_case() {
+        for name in [
+            "lower",
+            "LOWER",
+            "Json_Extract",
+            "like",
+            "->>",
+            "current_timestamp",
+        ] {
+            assert!(sqlite_function_allowed(name), "{name}");
+        }
+        for name in [
+            "sqlite_version",
+            "SQLITE_VERSION",
+            "load_extension",
+            "fts3_tokenizer",
+            "fhir_last_segment",
+            "json_each",
+            "",
+        ] {
+            assert!(!sqlite_function_allowed(name), "{name}");
         }
     }
 

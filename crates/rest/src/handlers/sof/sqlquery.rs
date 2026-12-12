@@ -620,6 +620,11 @@ pub(crate) fn sqlquery_err_to_rest(e: SqlQueryError) -> RestError {
                  HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD."
             ),
         },
+        // One statement's rows hold more bytes than the fixed result budget
+        // on SQLite (#3768): a 422 like the other SQLite limits.
+        e @ SqlQueryError::ResultTooLarge { .. } => RestError::UnprocessableEntity {
+            message: e.to_string(),
+        },
         // The query's own SQL, a SQL View's, or the materialization of a
         // dependency ran out of HFS_SOF_SQLQUERY_TIMEOUT_SECS: a 504 with code
         // `timeout`, as a cancelled CRUD statement answers, not a 422 (#2577).
@@ -694,6 +699,18 @@ mod tests {
             row_cap.client_response().0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+
+    /// #3768: a result past the byte budget of one SQLite statement is a 422
+    /// that names the limit.
+    #[test]
+    fn a_result_past_the_byte_budget_is_a_422() {
+        let rest = sqlquery_err_to_rest(SqlQueryError::ResultTooLarge {
+            max_bytes: helios_sof::sqlquery::MAX_SQL_RESULT_BYTES,
+        });
+        let (status, _code, message) = rest.client_response();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(message.contains("268435456 bytes"), "{message}");
     }
 
     /// #2048: a dependency the store could not serve (an object read that ran

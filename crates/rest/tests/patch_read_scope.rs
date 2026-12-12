@@ -4,6 +4,8 @@
 //! `test` operation, a FHIRPath `where()` predicate) or relocates it (a JSON
 //! Patch `copy` or `move` operation, #3485) is refused without it, on
 //! `PATCH [type]/[id]`, `PATCH [type]?criteria` and Bundle entries alike.
+//! A validation failure of the patched resource is answered to such a token
+//! without the text of its issues, which can quote stored content (#3743).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -122,6 +124,7 @@ async fn server_with(config: ServerConfig) -> TestServer {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let app =
         helios_rest::create_app_with_auth(backend, config, AuthConfig::default(), Some(auth), None);
@@ -765,6 +768,252 @@ async fn a_transaction_patch_entry_is_judged_the_same_way() {
         body["entry"][0]["resource"]["name"][0]["family"], "Doe",
         "{body}"
     );
+}
+
+/// The name of the Organization contained in a resource stored by
+/// [`seed_container`]. No request of these tests sends it after the seed.
+const CONTAINED_NAME: &str = "Zebrafinch Clinic";
+
+/// Stores `Patient/{id}` with a contained Organization named
+/// [`CONTAINED_NAME`].
+async fn seed_container(server: &TestServer, id: &str, mrn: &str) {
+    let response = server
+        .put(&format!("/Patient/{id}"))
+        .add_header(AUTHORIZATION, bearer(SYSTEM))
+        .json(&json!({
+            "resourceType": "Patient",
+            "id": id,
+            "identifier": [{"system": "https://example.org/mrn", "value": mrn}],
+            "contained": [{
+                "resourceType": "Organization",
+                "id": "org",
+                "name": CONTAINED_NAME
+            }],
+            "managingOrganization": {"reference": "#org"}
+        }))
+        .await;
+    assert!(
+        response.status_code().is_success(),
+        "seed Patient/{id}: {}",
+        response.text()
+    );
+}
+
+/// A JSON Patch that re-types the contained Organization: its `name`, a
+/// string, is then read as a Practitioner's list of names.
+fn retype_contained() -> Value {
+    json!([{"op": "replace", "path": "/contained/0/resourceType", "value": "Practitioner"}])
+}
+
+/// [`retype_contained`] as a FHIRPath Patch operation.
+fn fhirpath_retype_contained() -> Value {
+    json!({"name": "operation", "part": [
+        {"name": "type", "valueCode": "replace"},
+        {"name": "path", "valueString": "Patient.contained[0].resourceType"},
+        {"name": "value", "valueString": "Practitioner"}
+    ]})
+}
+
+/// The issues of `outcome` keep what locates and classifies them, and carry
+/// the fixed sentence in place of their text.
+fn assert_issue_text_withheld(outcome: &Value) {
+    assert_eq!(outcome["resourceType"], "OperationOutcome", "{outcome}");
+    let issues = outcome["issue"].as_array().expect("issues");
+    assert!(!issues.is_empty(), "{outcome}");
+    for issue in issues {
+        assert!(issue["severity"].is_string(), "{issue}");
+        assert!(issue["code"].is_string(), "{issue}");
+        assert!(issue.get("diagnostics").is_none(), "{issue}");
+        let text = issue["details"]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("is withheld"), "{issue}");
+    }
+    assert!(
+        issues.iter().any(|issue| issue["expression"].is_array()),
+        "{outcome}"
+    );
+    assert!(!outcome.to_string().contains(CONTAINED_NAME), "{outcome}");
+}
+
+/// The issues of `outcome` are answered as the validator wrote them, the
+/// quoted stored value included.
+fn assert_issue_text_kept(outcome: &Value) {
+    let text = outcome.to_string();
+    assert!(text.contains(CONTAINED_NAME), "{text}");
+    assert!(!text.contains("is withheld"), "{text}");
+}
+
+fn assert_unprocessable(response: &TestResponse) {
+    assert_eq!(
+        response.status_code(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        response.text()
+    );
+}
+
+#[tokio::test]
+async fn a_validation_failure_quotes_no_stored_value_without_read() {
+    let server = enforcing_server().await;
+    seed_container(&server, "c1", "33333").await;
+    let before = stored(&server, "c1").await;
+
+    for (content_type, document) in [
+        (JSON_PATCH, retype_contained()),
+        (FHIRPATH_PATCH, fhirpath(vec![fhirpath_retype_contained()])),
+    ] {
+        for prefer in [None, Some("return=OperationOutcome")] {
+            let invalid = patch(
+                &server,
+                UPDATE,
+                "/Patient/c1",
+                content_type,
+                prefer,
+                document.clone(),
+            )
+            .await;
+            assert_unprocessable(&invalid);
+            assert!(
+                !invalid.text().contains(CONTAINED_NAME),
+                "{content_type}: {}",
+                invalid.text()
+            );
+            assert_issue_text_withheld(&invalid.json());
+        }
+    }
+    assert_eq!(stored(&server, "c1").await, before);
+}
+
+#[tokio::test]
+async fn a_validation_failure_keeps_its_text_for_a_token_that_may_read() {
+    let server = enforcing_server().await;
+    seed_container(&server, "c1", "33333").await;
+    let before = stored(&server, "c1").await;
+
+    for (content_type, document) in [
+        (JSON_PATCH, retype_contained()),
+        (FHIRPATH_PATCH, fhirpath(vec![fhirpath_retype_contained()])),
+    ] {
+        let invalid = patch(
+            &server,
+            UPDATE_READ,
+            "/Patient/c1",
+            content_type,
+            None,
+            document,
+        )
+        .await;
+        assert_unprocessable(&invalid);
+        assert_issue_text_kept(&invalid.json());
+    }
+    assert_eq!(stored(&server, "c1").await, before);
+}
+
+#[tokio::test]
+async fn a_conditional_patch_validation_failure_is_judged_the_same_way() {
+    let server = enforcing_server().await;
+    seed_container(&server, "c1", "33333").await;
+    let url = "/Patient?identifier=https://example.org/mrn|33333";
+
+    let withheld = patch(
+        &server,
+        UPDATE_SEARCH,
+        url,
+        JSON_PATCH,
+        None,
+        retype_contained(),
+    )
+    .await;
+    assert_unprocessable(&withheld);
+    assert_issue_text_withheld(&withheld.json());
+
+    let kept = patch(
+        &server,
+        UPDATE_READ,
+        url,
+        JSON_PATCH,
+        None,
+        retype_contained(),
+    )
+    .await;
+    assert_unprocessable(&kept);
+    assert_issue_text_kept(&kept.json());
+}
+
+#[tokio::test]
+async fn a_bundle_patch_validation_failure_is_judged_the_same_way() {
+    let server = enforcing_server().await;
+    seed_container(&server, "c1", "33333").await;
+    let before = stored(&server, "c1").await;
+    let entry = || {
+        json!({
+            "request": {"method": "PATCH", "url": "Patient/c1"},
+            "resource": fhirpath(vec![fhirpath_retype_contained()])
+        })
+    };
+    // A batch answers per entry; a transaction fails whole, with the entry's
+    // status and outcome.
+    let outcome_of = |kind: &str, response: &TestResponse| -> Value {
+        let body: Value = response.json();
+        if kind == "batch" {
+            assert_eq!(
+                response.status_code(),
+                StatusCode::OK,
+                "{}",
+                response.text()
+            );
+            assert!(entry_status(&body).starts_with("422"), "{body}");
+            assert!(body["entry"][0].get("resource").is_none(), "{body}");
+            body["entry"][0]["response"]["outcome"].clone()
+        } else {
+            assert_unprocessable(response);
+            body
+        }
+    };
+
+    for kind in ["batch", "transaction"] {
+        let withheld = post_bundle(&server, UPDATE, kind, entry()).await;
+        assert!(
+            !withheld.text().contains(CONTAINED_NAME),
+            "{kind}: {}",
+            withheld.text()
+        );
+        assert_issue_text_withheld(&outcome_of(kind, &withheld));
+
+        let kept = post_bundle(&server, UPDATE_READ, kind, entry()).await;
+        assert_issue_text_kept(&outcome_of(kind, &kept));
+    }
+    assert_eq!(stored(&server, "c1").await, before);
+}
+
+#[tokio::test]
+async fn a_patient_read_scope_keeps_the_text_for_the_launch_patient_only() {
+    let server = enforcing_server().await;
+    seed_container(&server, "c1", "33333").await;
+    seed_container(&server, "p2", "22222").await;
+
+    let other = patch(
+        &server,
+        UPDATE_READ_P2,
+        "/Patient/c1",
+        JSON_PATCH,
+        None,
+        retype_contained(),
+    )
+    .await;
+    assert_unprocessable(&other);
+    assert_issue_text_withheld(&other.json());
+
+    let own = patch(
+        &server,
+        UPDATE_READ_P2,
+        "/Patient/p2",
+        JSON_PATCH,
+        None,
+        retype_contained(),
+    )
+    .await;
+    assert_unprocessable(&own);
+    assert_issue_text_kept(&own.json());
 }
 
 #[cfg(feature = "R5")]

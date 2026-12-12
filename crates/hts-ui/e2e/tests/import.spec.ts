@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../fixtures";
 
 // Phase 2 Slice F: standalone Import page (§7.7). Complements
 // tests/import.rs (the Rust in-process ring against a mocked upstream)
