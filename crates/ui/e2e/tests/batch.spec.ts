@@ -81,9 +81,15 @@ test("a transaction bundle uploads, previews, executes, and reports", async ({ p
   await expect(page.locator("#batch-execute-error + .card")).toHaveCount(1);
   await expect(page.locator("#batch-preflight .batch-footer")).toHaveCount(1);
 
-  // Execute: outcomes per entry plus the aggregate summary.
+  // Execute: outcomes per entry plus the aggregate summary. On the
+  // Elasticsearch matrix legs every write waits for an index refresh on a
+  // shared Docker host, and while that host is busy the transaction has taken
+  // more than 30s to come back (#3915): wait for it there, within the test's
+  // 90s budget.
   await page.locator("#batch-execute-top").click();
-  await expect(page.locator("#batch-response")).toBeVisible();
+  await expect(page.locator("#batch-response")).toBeVisible({
+    timeout: process.env.HFS_E2E_EVENTUAL_SEARCH === "1" ? 60_000 : 5_000,
+  });
   await expect(page.locator("#batch-outcomes .batch-row")).toHaveCount(2);
   await expect(page.locator("#batch-outcomes .batch-badge").first()).toContainText("201");
   // The created count reads in the card head, beside the status badge (#729).
