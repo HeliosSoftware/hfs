@@ -10,7 +10,7 @@ use axum::{
     Router,
     routing::{get, post},
 };
-use helios_observability::allowed_hosts::AllowedHosts;
+use helios_observability::allowed_hosts::{AllowedHosts, Refusal};
 use helios_observability::api_token::{self, ApiToken};
 use http::{HeaderValue, Method};
 use tower_http::cors::CorsLayer;
@@ -231,9 +231,9 @@ pub fn create_app_with_config(config: &ServerConfig) -> Router {
     app = app.merge(helios_observability::metrics::router());
 
     // Refuse a request addressed to a host this server does not answer to,
-    // on every route, `/health` and `/metrics` included.
-    app =
-        helios_observability::allowed_hosts::guard(app, allowed_hosts(config), misdirected_request);
+    // or with more than one `Host` header, on every route, `/health` and
+    // `/metrics` included.
+    app = helios_observability::allowed_hosts::guard(app, allowed_hosts(config), host_refusal);
 
     // Per-request metrics and trace span, around the check so that a refused
     // request is counted too.
@@ -254,16 +254,21 @@ pub fn allowed_hosts(config: &ServerConfig) -> AllowedHosts {
     AllowedHosts::new(bind_host, &config.allowed_hosts, None)
 }
 
-/// The `421` answered to a request addressed to a host outside the allow-list.
-fn misdirected_request() -> axum::response::Response {
+/// The `400` answered to a request with more than one `Host` header, or the
+/// `421` answered to one addressed to a host outside the allow-list.
+fn host_refusal(reason: Refusal) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    (
-        http::StatusCode::MISDIRECTED_REQUEST,
-        axum::Json(crate::error::create_operation_outcome(
+    let (code, message) = match reason {
+        Refusal::DuplicateHost => ("invalid", "the request carries more than one Host header"),
+        Refusal::UnknownHost => (
             "forbidden",
             "the request names a host this server does not answer to; list the host in SOF_ALLOWED_HOSTS to allow it",
-        )),
+        ),
+    };
+    (
+        reason.status(),
+        axum::Json(crate::error::create_operation_outcome(code, message)),
     )
         .into_response()
 }

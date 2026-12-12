@@ -47,6 +47,14 @@ const MAX_TOKEN_RESPONSE_BYTES: u64 = 1024 * 1024;
 /// is not read.
 const MAX_TOKEN_ERROR_BODY_BYTES: usize = 64 * 1024;
 
+/// Longest the login client waits for a connection to the IdP, TLS handshake
+/// included.
+const LOGIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest one discovery or token endpoint call may take, from connecting to
+/// the last byte of the response body. The same as the JWKS fetch.
+const LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Name of the cookie carrying the session id when the cookie is not
 /// `Secure` (plain-HTTP local development).
 pub const SESSION_COOKIE: &str = "hfs_session";
@@ -407,9 +415,13 @@ pub struct SessionStore {
 impl SessionStore {
     /// Creates an empty, in-process store for `config`.
     pub fn new(config: LoginConfig) -> Self {
+        Self::with_client(config, no_redirect_client())
+    }
+
+    fn with_client(config: LoginConfig, http: reqwest::Client) -> Self {
         Self {
             config,
-            http: no_redirect_client(),
+            http,
             pending: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             persistence: RwLock::new(None),
@@ -883,16 +895,20 @@ impl SessionStore {
         }
         let body = read_limited(response, MAX_TOKEN_RESPONSE_BYTES)
             .await
-            .map_err(|e| {
-                AuthError::ValidationError(match e {
-                    ReadError::TooLarge { limit } => {
-                        format!("token endpoint sent a response larger than the {limit}-byte limit")
-                    }
-                    ReadError::Transfer(e) => format!(
-                        "token endpoint sent an unreadable response: {}",
-                        e.without_url()
-                    ),
-                })
+            .map_err(|e| match e {
+                ReadError::TooLarge { limit } => AuthError::ValidationError(format!(
+                    "token endpoint sent a response larger than the {limit}-byte limit"
+                )),
+                // The request timeout covers the body: a response that does
+                // not finish in time is an endpoint out of reach (#3820).
+                ReadError::Transfer(e) if e.is_timeout() => AuthError::InternalError(format!(
+                    "token endpoint unreachable: the response did not finish in time: {}",
+                    e.without_url()
+                )),
+                ReadError::Transfer(e) => AuthError::ValidationError(format!(
+                    "token endpoint sent an unreadable response: {}",
+                    e.without_url()
+                )),
             })?;
         serde_json::from_slice(&body).map_err(|e| {
             AuthError::ValidationError(format!("token endpoint sent an unreadable response: {e}"))
@@ -1195,7 +1211,7 @@ pub async fn discover_endpoints(
         "{}/.well-known/openid-configuration",
         issuer.trim_end_matches('/')
     );
-    let doc = match fetch_discovery(&url).await {
+    let doc = match fetch_discovery(&no_redirect_client(), &url).await {
         Ok(doc) => doc,
         Err(err) => {
             if let (Some(auth), Some(token)) = (&authorization_endpoint, &token_endpoint) {
@@ -1228,15 +1244,24 @@ pub async fn discover_endpoints(
 
 /// The HTTP client of the login flow. It follows no redirect: the discovery
 /// document and the tokens are read only from the configured URLs, and the
-/// client secret and authorization code are sent only there.
+/// client secret and authorization code are sent only there. A call that does
+/// not connect within [`LOGIN_CONNECT_TIMEOUT`], or is not complete, body
+/// included, within [`LOGIN_REQUEST_TIMEOUT`], fails (#3820).
 fn no_redirect_client() -> reqwest::Client {
+    login_client(LOGIN_CONNECT_TIMEOUT, LOGIN_REQUEST_TIMEOUT)
+}
+
+/// [`no_redirect_client`] with the given connect and whole-request timeouts.
+fn login_client(connect: Duration, request: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect)
+        .timeout(request)
         .build()
         .expect("failed to build the login HTTP client")
 }
 
-async fn fetch_discovery(url: &str) -> Result<Value, AuthError> {
+async fn fetch_discovery(client: &reqwest::Client, url: &str) -> Result<Value, AuthError> {
     // The URL is printed redacted, and stripped from reqwest's own error
     // text, which would otherwise repeat it whole (#2149).
     let shown = redact_url(url);
@@ -1246,7 +1271,7 @@ async fn fetch_discovery(url: &str) -> Result<Value, AuthError> {
             e.without_url()
         ))
     };
-    let response = no_redirect_client()
+    let response = client
         .get(url)
         .send()
         .await
@@ -2340,6 +2365,131 @@ mod token_endpoint_tests {
                 0,
                 "a {status} reached the redirect target"
             );
+        }
+    }
+
+    /// The whole-request timeout the stalled-endpoint tests run with.
+    const SHORT_TIMEOUT: Duration = Duration::from_millis(300);
+
+    /// How long a stalled-endpoint test waits before it counts the call as
+    /// unbounded.
+    const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    /// A response head and the first byte of a chunked JSON body.
+    const HEAD_THEN_ONE_BYTE: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                      Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n";
+
+    fn short_timeout_client() -> reqwest::Client {
+        login_client(SHORT_TIMEOUT, SHORT_TIMEOUT)
+    }
+
+    /// Serves one connection: reads the request head, writes `answer`, then
+    /// keeps the connection open and writes nothing more. Returns the base
+    /// URL.
+    async fn stalling_server(answer: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match socket.read(&mut buffer).await {
+                    Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                    _ => return,
+                }
+            }
+            if socket.write_all(answer.as_bytes()).await.is_err() {
+                return;
+            }
+            while matches!(socket.read(&mut buffer).await, Ok(read) if read > 0) {}
+        });
+        uri
+    }
+
+    fn assert_token_endpoint_unreachable(err: &AuthError) {
+        let AuthError::InternalError(detail) = err else {
+            panic!("expected an internal error, got {err}");
+        };
+        assert!(detail.starts_with("token endpoint unreachable"), "{detail}");
+        assert!(!detail.contains("127.0.0.1"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_token_endpoint_that_never_answers_fails_the_exchange_as_unreachable() {
+        let uri = stalling_server("").await;
+        let store = SessionStore::with_client(config_at(&uri), short_timeout_client());
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+
+        let err = tokio::time::timeout(
+            TEST_DEADLINE,
+            store.complete(&pending_id, &state, "the-code"),
+        )
+        .await
+        .expect("the code exchange is bounded in time")
+        .unwrap_err();
+
+        assert_token_endpoint_unreachable(&err);
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_token_response_whose_body_stalls_fails_the_exchange_as_unreachable() {
+        let uri = stalling_server(HEAD_THEN_ONE_BYTE).await;
+        let store = SessionStore::with_client(config_at(&uri), short_timeout_client());
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+
+        let err = tokio::time::timeout(
+            TEST_DEADLINE,
+            store.complete(&pending_id, &state, "the-code"),
+        )
+        .await
+        .expect("the code exchange is bounded in time")
+        .unwrap_err();
+
+        assert_token_endpoint_unreachable(&err);
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_against_a_stalled_token_endpoint_ends_in_bounded_time() {
+        for answer in ["", HEAD_THEN_ONE_BYTE] {
+            let uri = stalling_server(answer).await;
+            let store = SessionStore::with_client(config_at(&uri), short_timeout_client());
+            let mut session = seeded("stalled");
+            session.access_expires_at = Instant::now();
+            store.insert(session);
+
+            let outcome = tokio::time::timeout(TEST_DEADLINE, store.access_token("stalled"))
+                .await
+                .expect("the refresh is bounded in time");
+
+            assert!(matches!(outcome, AccessOutcome::NoSession), "{outcome:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discovery_endpoint_that_stalls_fails_discovery_as_unreachable() {
+        for answer in ["", HEAD_THEN_ONE_BYTE] {
+            let uri = stalling_server(answer).await;
+            let url = format!("{uri}/.well-known/openid-configuration");
+
+            let err = tokio::time::timeout(
+                TEST_DEADLINE,
+                fetch_discovery(&short_timeout_client(), &url),
+            )
+            .await
+            .expect("discovery is bounded in time")
+            .unwrap_err();
+
+            let AuthError::InternalError(detail) = &err else {
+                panic!("expected an internal error, got {err}");
+            };
+            assert!(detail.starts_with("OIDC discovery at "), "{detail}");
         }
     }
 }

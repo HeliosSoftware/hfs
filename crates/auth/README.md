@@ -229,6 +229,15 @@ The authorize and token endpoints come from `HFS_SMART_AUTHORIZE_ENDPOINT` /
 the discovery document or the token endpoint: a `3xx` answer fails the
 discovery or the login.
 
+Each discovery or token endpoint call has a fixed time limit: 5 seconds to
+connect, and 10 seconds for the whole call, response body included (the same
+total as the JWKS fetch). There is no setting for it. A call that passes the
+limit fails like a call to an endpoint that is out of reach: discovery fails
+at startup (or, with explicit authorize and token endpoints, only the
+end-session endpoint stays unknown), `/ui/callback` answers `502` with a
+fixed sentence while the detail goes to the server log, and a session whose
+token refresh times out is dropped, so the user signs in again.
+
 **Where sessions live.** The session store keeps sessions in process and, on
 a storage backend that implements `SessionPersistence`, also in the primary
 store (`login_sessions` table), so a session established on one node resolves

@@ -177,3 +177,52 @@ async fn listed_hosts_are_answered_and_a_star_turns_the_check_off() {
     };
     assert_eq!(get(&any, "/metadata", Some(REBOUND)).await, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn more_than_one_host_header_is_refused_whatever_the_allow_list_is() {
+    let loopback = ServerConfig::default();
+    let unchecked = ServerConfig {
+        host: "0.0.0.0".to_string(),
+        ..ServerConfig::default()
+    };
+    let any = ServerConfig {
+        allowed_hosts: "*".to_string(),
+        ..ServerConfig::default()
+    };
+    for config in [&loopback, &unchecked, &any] {
+        for (first, second) in [
+            ("localhost:8080", REBOUND),
+            (REBOUND, "localhost:8080"),
+            ("localhost:8080", "localhost:8080"),
+        ] {
+            let response = app(config)
+                .oneshot(
+                    Request::get("/metadata")
+                        .header("host", first)
+                        .header("host", second)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{first} {second}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let outcome: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(outcome["resourceType"], "OperationOutcome");
+            assert_eq!(outcome["issue"][0]["code"], "invalid");
+            assert!(
+                outcome["issue"][0]["details"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("more than one Host header"),
+                "{outcome}"
+            );
+        }
+    }
+}
