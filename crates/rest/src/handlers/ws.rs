@@ -232,14 +232,16 @@ fn validate_binding_token_for_request(
     manager: &helios_subscriptions::WsBindingTokenManager,
     token: &str,
     request_tenant_id: &str,
-) -> Result<(String, String), BindingTokenRejection> {
-    let (token_tenant_id, subscription_id) = manager
+) -> Result<helios_subscriptions::WsBinding, BindingTokenRejection> {
+    let binding = manager
         .validate_and_consume(token)
         .ok_or(BindingTokenRejection::InvalidOrExpired)?;
-    if token_tenant_id != request_tenant_id {
-        return Err(BindingTokenRejection::TenantMismatch { token_tenant_id });
+    if binding.tenant_id != request_tenant_id {
+        return Err(BindingTokenRejection::TenantMismatch {
+            token_tenant_id: binding.tenant_id,
+        });
     }
-    Ok((token_tenant_id, subscription_id))
+    Ok(binding)
 }
 
 /// Handles the WebSocket connection lifecycle after upgrade.
@@ -267,7 +269,11 @@ async fn handle_ws_connection(
     };
 
     // Validate and consume the binding token (single-use).
-    let (tenant_id, subscription_id) = match validate_binding_token_for_request(
+    let helios_subscriptions::WsBinding {
+        tenant_id,
+        subscription_id,
+        requester,
+    } = match validate_binding_token_for_request(
         engine.ws_token_manager(),
         &token,
         &request_tenant_id,
@@ -317,11 +323,13 @@ async fn handle_ws_connection(
         engine.ws_max_stream_lifetime(),
     );
 
-    // Register this client with the WebSocket manager. A bind past a client
+    // Register this client with the WebSocket manager, against the allowance
+    // of the caller its binding token was issued to. A bind past a client
     // limit is closed with a reason naming the limit it reached.
-    let (client_id, mut rx) = match engine.ws_manager().register_client_until(
+    let (client_id, mut rx) = match engine.ws_manager().register_client_for(
         &tenant_id,
         &subscription_id,
+        requester.as_deref(),
         Some(deadline.at),
     ) {
         Ok(client) => client,
@@ -1004,7 +1012,11 @@ mod tests {
 
         assert_eq!(
             validate_binding_token_for_request(&manager, &token, "acme"),
-            Ok(("acme".to_string(), "subscription-1".to_string()))
+            Ok(helios_subscriptions::WsBinding {
+                tenant_id: "acme".to_string(),
+                subscription_id: "subscription-1".to_string(),
+                requester: None,
+            })
         );
     }
 }
