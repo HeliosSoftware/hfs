@@ -35,6 +35,9 @@
 //! only to the endpoint it was minted for. A redirect of the metadata GET is
 //! followed hop by hop, and only to a URL that passes the same checks as the
 //! `oauthMetadataUrl` itself, the tenant mapping included.
+//!
+//! **Response size:** a metadata document or a token response larger than
+//! 1 MiB is not read past that size, and no token is obtained.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,6 +50,33 @@ use helios_persistence::tenant::TenantId;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::Value;
 use tokio::sync::Mutex;
+
+use crate::response_body::{ReadError, read_limited};
+
+/// Largest authorization server metadata document read, in bytes.
+const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+
+/// Largest token response read, in bytes.
+const MAX_TOKEN_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+/// Reads a 2xx response body of at most `limit` bytes as JSON. `what` names
+/// the body in the error.
+async fn read_json_body(
+    resp: reqwest::Response,
+    limit: u64,
+    what: &str,
+) -> Result<Value, FileTokenError> {
+    let body = read_limited(resp, limit).await.map_err(|e| {
+        FileTokenError::Unavailable(match e {
+            ReadError::TooLarge { limit } => {
+                format!("{what} is larger than the {limit}-byte limit")
+            }
+            ReadError::Transfer(e) => format!("{what} could not be read: {}", e.without_url()),
+        })
+    })?;
+    serde_json::from_slice(&body)
+        .map_err(|e| FileTokenError::Unavailable(format!("{what} is not JSON: {e}")))
+}
 
 /// Bounds on the metadata GET and the token POST, so a provider that accepts
 /// the connection and never answers cannot hold a submit worker slot.
@@ -423,8 +453,8 @@ impl std::fmt::Display for ProviderLocation {
 
 impl ProviderLocation {
     /// Parses `scheme://host[:port]` or `scheme://host[:port]/path`. A query
-    /// or fragment is refused, and so is a path with an encoded separator,
-    /// which no URL would be matched against.
+    /// or fragment is refused, and so is a path with an encoded separator, a
+    /// `;` or an encoded percent sign, which no URL would be matched against.
     fn parse(entry: &str) -> Result<Self, String> {
         let url =
             reqwest::Url::parse(entry).map_err(|_| format!("'{entry}' is not an absolute URL"))?;
@@ -443,6 +473,11 @@ impl ProviderLocation {
                 "'{entry}' has a percent-encoded slash or backslash in its path"
             ));
         }
+        if has_path_parameter_or_encoded_percent(path) {
+            return Err(format!(
+                "'{entry}' has a ';' or a percent-encoded percent sign (%25) in its path"
+            ));
+        }
         Ok(Self {
             origin: url.origin().ascii_serialization(),
             path: path.to_string(),
@@ -451,9 +486,10 @@ impl ProviderLocation {
 
     /// Whether `url` is at this location: the same origin and, when a path
     /// prefix is configured, a path equal to it or below it by whole
-    /// segments. A path with a percent-encoded slash or backslash is never
-    /// below a prefix, since the server it is sent to may read it as another
-    /// path.
+    /// segments. A path with a percent-encoded slash or backslash, a `;` or
+    /// a percent-encoded percent sign is never below a prefix, since the
+    /// server it is sent to may read it as another path (#3770). An
+    /// origin-only location covers such a path like any other.
     fn covers(&self, url: &reqwest::Url) -> bool {
         if url.origin().ascii_serialization() != self.origin {
             return false;
@@ -463,6 +499,7 @@ impl ProviderLocation {
         }
         let path = url.path();
         !has_encoded_separator(path)
+            && !has_path_parameter_or_encoded_percent(path)
             && path
                 .strip_prefix(self.path.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -516,6 +553,13 @@ fn parse_location_bindings<S: AsRef<str>>(
         }
     }
     Ok(bindings)
+}
+
+/// Whether a URL path carries a `;` or a percent-encoded percent sign
+/// (`%25`). A server that strips path parameters reads `..;/` as `../`,
+/// and one that decodes twice reads `%252f` as `/`.
+fn has_path_parameter_or_encoded_percent(path: &str) -> bool {
+    path.contains(';') || path.contains("%25")
 }
 
 /// Whether a redirect leads to a host no earlier hop of the request visited
@@ -944,10 +988,8 @@ impl JwtClientCredentialsTokenProvider {
                 resp.status()
             )));
         }
-        let meta: Value = resp
-            .json()
-            .await
-            .map_err(|e| unavailable(format!("metadata at {shown} is not JSON: {e}")))?;
+        let meta =
+            read_json_body(resp, MAX_METADATA_BYTES, &format!("metadata at {shown}")).await?;
         meta.get("token_endpoint")
             .and_then(|v| v.as_str())
             .map(String::from)
@@ -1009,10 +1051,12 @@ impl JwtClientCredentialsTokenProvider {
                 resp.status()
             )));
         }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| unavailable(format!("token response from {shown} is not JSON: {e}")))?;
+        let body = read_json_body(
+            resp,
+            MAX_TOKEN_RESPONSE_BYTES,
+            &format!("token response from {shown}"),
+        )
+        .await?;
         let token = body
             .get("access_token")
             .and_then(|v| v.as_str())
@@ -1510,6 +1554,136 @@ gMMPIjEueYREkCGj6cILnLaP5hAey+Q7JjRgVO6Xqf0u2uCO6yn8UTU=\n\
         assert_eq!(target.received_requests().await.unwrap().len(), 1);
     }
 
+    fn loopback_provider() -> Arc<JwtClientCredentialsTokenProvider> {
+        JwtClientCredentialsTokenProvider::new_with(
+            "cid",
+            TEST_ES384_PEM,
+            "ES384",
+            TrustedProviders::default().allowing_private_networks(true),
+            ProviderTenants::default(),
+            ProviderClients::default(),
+            ClientTimeouts::default(),
+        )
+        .unwrap()
+    }
+
+    fn unavailable<T: std::fmt::Debug>(result: Result<T, FileTokenError>) -> String {
+        match result {
+            Err(FileTokenError::Unavailable(reason)) => reason,
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+    #[tokio::test]
+    async fn metadata_declared_above_the_limit_is_not_read() {
+        use crate::response_body::test_support::padded;
+
+        let limit = MAX_METADATA_BYTES as usize;
+        let metadata = serde_json::json!({"token_endpoint": "https://auth.example.org/token"});
+        let provider = loopback_provider();
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_raw(padded(&metadata, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+            let url = format!("{}/.well-known/smart-configuration", server.uri());
+
+            let result = provider
+                .discover_token_endpoint(&TenantId::new("t"), &url)
+                .await;
+
+            if accepted {
+                assert_eq!(result.as_deref(), Ok("https://auth.example.org/token"));
+            } else {
+                let reason = unavailable(result);
+                assert!(
+                    reason.contains(&format!("larger than the {limit}-byte limit")),
+                    "{reason}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_metadata_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+
+        let reason = unavailable(
+            loopback_provider()
+                .discover_token_endpoint(&TenantId::new("t"), &format!("{uri}/metadata"))
+                .await,
+        );
+
+        assert!(
+            reason.contains(&format!("larger than the {MAX_METADATA_BYTES}-byte limit")),
+            "{reason}"
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn token_response_declared_above_the_limit_is_not_read() {
+        use crate::response_body::test_support::padded;
+
+        let limit = MAX_TOKEN_RESPONSE_BYTES as usize;
+        let tokens = serde_json::json!({"access_token": "tok-abc", "expires_in": 300});
+        let provider = loopback_provider();
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_raw(padded(&tokens, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+            let url = format!("{}/token", server.uri());
+
+            let result = provider.request_token(&url, "system/*.rs").await;
+
+            if accepted {
+                assert_eq!(result.unwrap().0, "tok-abc");
+            } else {
+                let reason = unavailable(result);
+                assert!(
+                    reason.contains(&format!("larger than the {limit}-byte limit")),
+                    "{reason}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_token_response_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+
+        let reason = unavailable(
+            loopback_provider()
+                .request_token(&format!("{uri}/token"), "system/*.rs")
+                .await,
+        );
+
+        assert!(
+            reason.contains(&format!(
+                "larger than the {MAX_TOKEN_RESPONSE_BYTES}-byte limit"
+            )),
+            "{reason}"
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
     #[tokio::test]
     async fn without_a_list_the_oauth_client_does_not_reach_a_private_address() {
         let server = wiremock::MockServer::start().await;
@@ -1960,6 +2134,57 @@ CbOPbIKiVSNWN6XfYk/ZDEU=
     }
 
     #[test]
+    fn provider_tenants_refuse_path_parameters_and_encoded_percents_below_a_prefix() {
+        let bound = ProviderTenants::parse(["https://ehr.example/org-a=tx"]).unwrap();
+        for url in [
+            "https://ehr.example/org-a/..;/org-b/manifest.json",
+            "https://ehr.example/org-a/..;x=y/org-b/manifest.json",
+            "https://ehr.example/org-a/%2e%2e;/org-b/manifest.json",
+            "https://ehr.example/org-a/%2E%2e;x=y/org-b/manifest.json",
+            "https://ehr.example/org-a/bulk;v=1/manifest.json",
+            "https://ehr.example/org-a/manifest.json;jsessionid=abc",
+            "https://ehr.example/org-a;x=y/manifest.json",
+            "https://ehr.example/org-a/%252e%252e%252forg-b/manifest.json",
+            "https://ehr.example/org-a/%252E%252e%252Forg-b/manifest.json",
+            "https://ehr.example/org-a/%252e%252e/org-b/manifest.json",
+            "https://ehr.example/org-a/..%252forg-b/manifest.json",
+            "https://ehr.example/org-a/..%252Forg-b/manifest.json",
+            "https://ehr.example/org-a/..%255corg-b/manifest.json",
+            "https://ehr.example/org-a/100%25/manifest.json",
+            "https://ehr.example/org-a/%25",
+        ] {
+            assert!(!bound.permits(url, "tx"), "{url}");
+            assert!(bound.refusal(url, "tx").is_some(), "{url}");
+        }
+
+        for url in [
+            "https://ehr.example/org-a",
+            "https://ehr.example/org-a/bulk/Patient.ndjson",
+            "https://ehr.example/org-a/my%20file.ndjson",
+            "https://ehr.example/org-a/caf%C3%A9/Patient.ndjson",
+            "https://ehr.example/org-a/a%3Ab/Patient.ndjson",
+            "https://ehr.example/org-a/manifest.json?a=1;b=2",
+            "https://ehr.example/org-a/manifest.json?next=%252Fx&pct=100%25",
+            "https://ehr.example/org-a/manifest.json#a;b%25",
+        ] {
+            assert!(bound.permits(url, "tx"), "{url}");
+        }
+    }
+
+    #[test]
+    fn provider_tenants_origin_only_entries_cover_path_parameters_and_encoded_percents() {
+        let bound = ProviderTenants::parse(["https://ehr.example=tx"]).unwrap();
+        for url in [
+            "https://ehr.example/bulk/manifest.json;jsessionid=abc",
+            "https://ehr.example/org-a/..;/org-b/manifest.json",
+            "https://ehr.example/org-a/%252e%252e%252forg-b/manifest.json",
+            "https://ehr.example/100%25/manifest.json",
+        ] {
+            assert!(bound.permits(url, "tx"), "{url}");
+        }
+    }
+
+    #[test]
     fn provider_tenants_merge_entries_for_one_location() {
         let bound = ProviderTenants::parse([
             "https://ehr.example/org-a=tx",
@@ -1981,6 +2206,11 @@ CbOPbIKiVSNWN6XfYk/ZDEU=
             ("https://p.example/fhir?a=t1", "has a query or fragment"),
             ("https://p.example/fhir#frag=t1", "has a query or fragment"),
             ("https://p.example/a%2Fb=t1", "percent-encoded slash"),
+            ("https://p.example/a;v=1=t1", "has a ';'"),
+            (
+                "https://p.example/a%252fb=t1",
+                "percent-encoded percent sign",
+            ),
             ("p.example=t1", "is not an absolute URL"),
             ("data:text/plain,hi=t1", "has no host"),
         ] {

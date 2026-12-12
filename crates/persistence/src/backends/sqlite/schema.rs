@@ -10,7 +10,7 @@ use crate::core::bulk_submit_legacy::{
 use crate::error::StorageResult;
 
 /// Current schema version.
-pub const SCHEMA_VERSION: i32 = 50;
+pub const SCHEMA_VERSION: i32 = 51;
 
 /// The `search_index` value indexes. `idx_search_token`, `idx_search_quantity`
 /// and `idx_search_composite_cov` end in (or carry) `resource_key`, so the
@@ -758,6 +758,7 @@ fn migrate_schema(conn: &Connection, from_version: i32, log_steps: bool) -> Stor
             47 => migrate_v47_to_v48(conn)?,
             48 => migrate_v48_to_v49(conn)?,
             49 => migrate_v49_to_v50(conn)?,
+            50 => migrate_v50_to_v51(conn)?,
             _ => {
                 return Err(crate::error::StorageError::Backend(
                     crate::error::BackendError::Internal {
@@ -2726,6 +2727,14 @@ fn migrate_v49_to_v50(conn: &Connection) -> StorageResult<()> {
         .map_err(|e| migration_err(format!("v50 add attempts: {e}")))?;
     }
     Ok(())
+}
+
+/// Migrate from schema version 50 to version 51 (#3021): `subscription_authority`,
+/// the authority of each Subscription's last writer, kept outside the resource
+/// so no client write can change it.
+fn migrate_v50_to_v51(conn: &Connection) -> StorageResult<()> {
+    super::subscription_authority::create_table(conn)
+        .map_err(|e| migration_err(format!("v51 subscription authority: {e}")))
 }
 
 /// Migrate from schema version 48 to version 49 (#2602): the upper bound of
@@ -6479,6 +6488,32 @@ mod tests {
         assert_eq!(get_schema_version(&migrated).unwrap(), SCHEMA_VERSION);
         assert!(
             !table_columns(&migrated, "login_sessions")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// #3021: the v51 subscription-authority table exists on a fresh database
+    /// and on one migrated from v50.
+    #[test]
+    fn test_v51_adds_subscription_authority() {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_schema(&conn).unwrap();
+        let columns = table_columns(&conn, "subscription_authority").unwrap();
+        for expected in ["tenant_id", "subscription_id", "data", "recorded_at"] {
+            assert!(columns.iter().any(|c| c == expected), "missing {expected}");
+        }
+
+        let migrated = Connection::open_in_memory().unwrap();
+        initialize_schema(&migrated).unwrap();
+        migrated
+            .execute_batch("DROP TABLE subscription_authority;")
+            .unwrap();
+        force_schema_version(&migrated, 50).unwrap();
+        initialize_schema(&migrated).unwrap();
+        assert_eq!(get_schema_version(&migrated).unwrap(), SCHEMA_VERSION);
+        assert!(
+            !table_columns(&migrated, "subscription_authority")
                 .unwrap()
                 .is_empty()
         );

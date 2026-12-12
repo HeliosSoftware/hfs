@@ -326,6 +326,7 @@ async fn with_authentication_on_the_bearer_decides_not_the_origin() {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let app = helios_rest::create_app_with_auth(
         backend(),

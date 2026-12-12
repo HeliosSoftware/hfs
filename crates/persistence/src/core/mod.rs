@@ -123,6 +123,7 @@ pub mod search;
 pub mod sof_runner;
 pub mod sof_terminology;
 pub mod storage;
+pub mod subscription_authority;
 pub mod tenant_discovery;
 pub mod transaction;
 pub mod user_settings;
@@ -196,7 +197,8 @@ pub use preconditions::{
     EntityTag, EntityTagPrecondition, MalformedPrecondition, bundle_if_match_gate,
     bundle_if_none_exist_gate, bundle_read_result, conditional_if_match_gate,
     delete_under_precondition, if_match_field_satisfied, multiple_matches_entry,
-    not_supported_entry, precondition_failed_entry,
+    not_supported_entry, precondition_failed_entry, update_create_refusal,
+    update_create_refused_diagnostics, update_create_refused_entry,
 };
 pub use search::{
     FullSearchProvider, INCLUDE_TRUNCATION_OUTCOME_ID, IncludeProvider, MAX_ITERATE_INCLUDED,
@@ -215,6 +217,7 @@ pub use storage::{
     ConditionalUpdateResult, DailyResourceCount, PatchFormat, PurgableStorage, ResourceCountDelta,
     ResourceStorage, TenantRecord, WriteMarker, bucket_floor, restore_cas_miss,
 };
+pub use subscription_authority::{SubscriptionAuthority, SubscriptionAuthorityStore};
 pub use tenant_discovery::{
     CountBasis, DiscoveredTenant, DiscoveryCoverage, DiscoveryCursor, DiscoveryRequest,
     PresenceBasis, TenantDataEvidence, TenantDiscovery,

@@ -10,6 +10,7 @@ crates/hts-ui/e2e/
 ├── boot.mjs                 spawns the `hts` binary against a throwaway SQLite DB
 ├── playwright.config.ts     one project (chromium) + one nojs project
 ├── package.json             pins @playwright/test + @axe-core/playwright
+├── fixtures.ts              `test` for every spec: fails a test whose page logs a CSP violation
 ├── tests/
 │   ├── dashboard.spec.ts    Phase 1 blocker smoke — page loads, nav present
 │   ├── code-systems.spec.ts Slice B — browser + detail + workbench (ex-cs-*)

@@ -9,8 +9,8 @@ At startup, `hfs` logs a warning for each `HFS_*` variable that is set but that 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_SERVER_PORT` | `8080` | Server port |
-| `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind |
-| `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `HFS_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included), and then `localhost`, loopback addresses and the host of `HFS_BASE_URL` are allowed; any other bind is not checked. Loopback names and the `HFS_BASE_URL` host stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HFS, set `HFS_BASE_URL` or list the name here. |
+| `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind. With authentication off (`HFS_AUTH_ENABLED`), any other address than loopback is logged as a warning at startup: any peer that can reach the listener can read and write every tenant's resources |
+| `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. A request with more than one `Host` header is refused with `400`, whatever this is set to. Empty: checked only when `HFS_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included), and then `localhost`, loopback addresses and the host of `HFS_BASE_URL` are allowed; any other bind is not checked. Loopback names and the `HFS_BASE_URL` host stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HFS, set `HFS_BASE_URL` or list the name here. |
 | `HFS_LOG_LEVEL` | `info` | Log level: `error`, `warn`, `info`, `debug`, `trace` |
 | `HFS_BASE_URL` | `http://localhost:8080` | Public HTTP(S) base for Location headers and Bundle links |
 | `HFS_DATA_DIR` | `./data` | Path to FHIR data directory (search parameters) |
@@ -31,7 +31,7 @@ public address explicitly behind a proxy. Request `Host`, `Forwarded`, and
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_MAX_BODY_SIZE` | `134217728` | Max request body size (bytes; applies to the decompressed body for compressed requests). The 128 MiB default covers the largest per-patient Synthea Bundle (#1662); a batch or transaction body is parsed whole in memory, so lower it on small hosts. A bundle that size takes minutes to process (the largest, 27,056 entries, took about 2 minutes on a release build with SQLite), and `HFS_REQUEST_TIMEOUT` can answer 408 before it finishes: raise that too when posting large bundles. |
-| `HFS_REQUEST_TIMEOUT` | `30` | Request timeout (seconds) |
+| `HFS_REQUEST_TIMEOUT` | `30` | Request timeout (seconds). A streamed `$sql-run` (ViewDefinition subject) body that is not complete this long after the request started is aborted |
 | `HFS_DEFAULT_PAGE_SIZE` | `20` | Default search result page size |
 | `HFS_MAX_PAGE_SIZE` | `1000` | Maximum search result page size |
 | `HFS_EVERYTHING_MAX_UNPAGED` | `10000` | Ceiling on `match` entries for an unpaged `Patient/$everything`; when reached the response is paged and carries a `next` link. |
@@ -93,7 +93,7 @@ are compressed when the client sends `Accept-Encoding`.
 | `HFS_TENANT_STRICT_VALIDATION` | `false` | Error if URL and header tenant disagree |
 | `HFS_TENANT_REQUIRE_PROVISIONED` | `false` | Reject (`404`) a request for a tenant that was not provisioned through the admin API (backends that keep a tenant registry). While this and authentication are both off, a caller chooses its tenant, so per-tenant caps do not bound it: only the shared `HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS`, `HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS` and `HFS_EXPORT_MAX_JOBS_ANONYMOUS` budgets do, and startup logs a warning saying so |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim carrying the tenant id when authentication is enabled |
-| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Never serve a token without the tenant claim from the default tenant: a user token is refused `401`; a token whose scopes are all `system/` scopes keeps the cross-tenant admin API and is refused `403` on tenant-scoped routes |
 
 ## Behavior
 
@@ -104,6 +104,7 @@ are compressed when the client sends `Accept-Encoding`.
 | `HFS_RETURN_GONE` | `true` | Return 410 Gone for deleted resources (vs 404) |
 | `HFS_ENABLE_VERSIONING` | `true` | Enable ETag versioning |
 | `HFS_REQUIRE_IF_MATCH` | `false` | Require `If-Match` header for updates and deletes |
+| `HFS_UPDATE_CREATE` | `true` | Whether a `PUT` may create a resource under the id the client chose (update as create): `true` (every resource type), `false` (none), `only:Patient,Group` (the listed types) or `except:Patient,Group` (every type but those). Where it is off, a `PUT` that finds no current resource to update answers `405 Method Not Allowed`, a deleted resource is not restored by a `PUT`, `/metadata` reports `updateCreate: false` for the type, and `POST` is the way to create it. Applies to `PUT [type]/[id]`, to a conditional `PUT` whose body names an id, and to `PUT` entries of batch and transaction Bundles; `$bulk-submit` loads keep the ids of their source |
 
 ## Natural-Language Search
 
@@ -117,7 +118,7 @@ sent to the model (never patient data), cost, and abuse prevention.
 | `HFS_NL_SEARCH_ENABLED` | `true` | Master switch. `false` removes the feature: no endpoint, no UI, no mention |
 | `HFS_NL_SEARCH_API_KEY` | *(unset)* | LLM provider API key. Unset → the UI advertises the feature and how to enable it, but it does not function |
 | `HFS_NL_SEARCH_MODEL` | `claude-opus-4-8` | Model used for translation |
-| `HFS_NL_SEARCH_BASE_URL` | `https://api.anthropic.com` | Provider endpoint (proxy or self-hosted). No redirect from it is followed: a `3xx` answer fails the translation |
+| `HFS_NL_SEARCH_BASE_URL` | `https://api.anthropic.com` | Provider endpoint (proxy or self-hosted). No redirect from it is followed: a `3xx` answer fails the translation. An answer over 4 MiB is not read past that size and fails the translation |
 | `HFS_NL_SEARCH_RATE_LIMIT` | `10` | Requests per window, per caller |
 | `HFS_NL_SEARCH_RATE_WINDOW_SECS` | `60` | Rate-limit window (seconds) |
 | `HFS_NL_SEARCH_DAILY_LIMIT` | `200` | Requests per caller per UTC day |
@@ -126,4 +127,4 @@ sent to the model (never patient data), cost, and abuse prevention.
 | `HFS_RATE_LIMIT_IPV6_PREFIX` | `64` | Prefix length (0–128) an unauthenticated IPv6 client is rate limited by, for natural-language search and bulk-submit status polls; IPv4 clients are limited per address |
 | `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` | `48` | Shorter prefix length (0–128) an unauthenticated IPv6 client is also rate limited by, together with every other client in it; not applied unless shorter than `HFS_RATE_LIMIT_IPV6_PREFIX` |
 | `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` | `16` | Multiple of the per-client limits (per window and per day) that all clients in one wide network have together; `0` disables the wider limit |
-| `HFS_TRUSTED_PROXIES` | (unset) | Comma-separated CIDR blocks or addresses of the reverse proxies in front of the server. Only a connection from one of them has its `X-Forwarded-For` read, and the per-address rate limits (`$nl-search`, bulk-submit status polls) then count the right-most address in it that is not itself a trusted proxy. Unset, the header is never read, so behind a proxy every anonymous client shares the proxy's bucket |
+| `HFS_TRUSTED_PROXIES` | (unset) | Comma-separated CIDR blocks or addresses of the reverse proxies in front of the server. Only a connection from one of them has its `X-Forwarded-For` read, and the per-address rate limits (`$nl-search`, bulk-submit status polls) and the bound on failed-authentication log lines and AuditEvents then count the right-most address in it that is not itself a trusted proxy. Unset, the header is never read, so behind a proxy every anonymous client shares the proxy's bucket |

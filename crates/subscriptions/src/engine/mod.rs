@@ -5,6 +5,7 @@
 //! after resource writes, with synchronous lifecycle changes and bounded DATA
 //! ingress feeding independent subscription queues.
 
+mod authority;
 mod dispatch;
 pub mod retry;
 pub use dispatch::DispatchSnapshot;
@@ -14,7 +15,7 @@ use std::sync::{Arc, RwLock};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use helios_persistence::core::ResourceStorage;
+use helios_persistence::core::{ResourceStorage, SubscriptionAuthorityStore};
 use helios_persistence::error::StorageError;
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 use tokio::sync::Semaphore;
@@ -26,6 +27,7 @@ use crate::channels::rest_hook::RestHookChannel;
 use crate::channels::websocket::WebSocketChannel;
 use crate::channels::ws_manager::WebSocketManager;
 use crate::channels::ws_token::WsBindingTokenManager;
+use crate::channels::ws_unbound::{UnboundWsRefusal, UnboundWsSlot, UnboundWsSlots};
 use crate::channels::{ChannelDispatcher, DispatchResult};
 use crate::config::SubscriptionConfig;
 use crate::evaluator::EventEvaluator;
@@ -57,8 +59,8 @@ struct EngineCore {
     ws_manager: Arc<WebSocketManager>,
     ws_channel: Arc<WebSocketChannel>,
     ws_token_manager: Arc<WsBindingTokenManager>,
-    /// One permit per WebSocket connection that may be waiting to bind.
-    ws_unbound_slots: Arc<Semaphore>,
+    /// The slots of the WebSocket connections that are waiting to bind.
+    ws_unbound_slots: UnboundWsSlots,
     email_channel: Option<Arc<EmailChannel>>,
     messaging_channel: Option<Arc<MessagingChannel>>,
     config: SubscriptionConfig,
@@ -72,6 +74,9 @@ struct EngineCore {
     /// a subscriber outage) cannot drain the primary backend's connection pool
     /// and take reads down with it.
     status_write_slots: Arc<Semaphore>,
+    /// Where the authority of each Subscription's last writer is recorded
+    /// (#3021). `None` leaves every Subscription unrecorded.
+    authority_store: RwLock<Option<Arc<dyn SubscriptionAuthorityStore>>>,
     /// Rolling per-subscription delivery counters (#586) — the operator page's
     /// last-24-hours figures. In-memory, like the rest of the engine's state.
     delivery_stats: Arc<crate::delivery_stats::DeliveryStats>,
@@ -153,6 +158,7 @@ impl SubscriptionEngine {
         );
         let ws_manager = Arc::new(
             WebSocketManager::new()
+                .with_queue_capacity(config.ws_client_queue_capacity)
                 .with_max_queued_bytes(config.ws_max_queued_bytes)
                 .with_max_queued_bytes_per_tenant(
                     config
@@ -164,7 +170,10 @@ impl SubscriptionEngine {
         );
         let ws_channel = Arc::new(WebSocketChannel::new(Arc::clone(&ws_manager)));
         let ws_token_manager = Arc::new(WsBindingTokenManager::new(config.ws_token_lifetime_secs));
-        let ws_unbound_slots = Arc::new(Semaphore::new(config.ws_max_unbound_connections));
+        let ws_unbound_slots = UnboundWsSlots::new(
+            config.ws_max_unbound_connections,
+            config.ws_unbound_connection_share(),
+        );
         let email_channel = match &config.smtp {
             Some(settings) => match EmailChannel::new(settings.clone()) {
                 Ok(ch) => Some(Arc::new(ch)),
@@ -209,6 +218,7 @@ impl SubscriptionEngine {
             public_base_url_for_tenant,
             status_store: RwLock::new(None),
             status_write_slots,
+            authority_store: RwLock::new(None),
             delivery_stats: Arc::new(crate::delivery_stats::DeliveryStats::new()),
         });
         Self { core, scheduler }
@@ -238,6 +248,26 @@ impl SubscriptionEngine {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(storage);
         self
+    }
+
+    /// Attaches the store that records the authority of each Subscription's
+    /// last writer (#3021). The server writes a record on every authenticated
+    /// Subscription write. The engine reads it before each notification, to
+    /// require a Search grant on the notification's focus type (#3443), and
+    /// before each handshake when [`SubscriptionConfig::max_authority_age`]
+    /// is set; it removes it when the Subscription is deleted or purged.
+    pub fn with_authority_store(self, store: Arc<dyn SubscriptionAuthorityStore>) -> Self {
+        *self
+            .core
+            .authority_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(store);
+        self
+    }
+
+    /// The store attached with [`Self::with_authority_store`], if any.
+    pub fn authority_store(&self) -> Option<Arc<dyn SubscriptionAuthorityStore>> {
+        self.core.authority_store()
     }
 
     /// Whether server-driven status transitions are written back to storage.
@@ -272,9 +302,21 @@ impl SubscriptionEngine {
         &self.core.manager
     }
 
+    /// Returns the configuration the engine runs with, invalid limits already
+    /// replaced.
+    pub fn config(&self) -> &SubscriptionConfig {
+        &self.core.config
+    }
+
     /// Returns a reference to the WebSocket manager.
     pub fn ws_manager(&self) -> &Arc<WebSocketManager> {
         &self.core.ws_manager
+    }
+
+    /// Longest a bound WebSocket stream may live
+    /// (`HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS`).
+    pub fn ws_max_stream_lifetime(&self) -> std::time::Duration {
+        self.core.config.ws_max_stream_lifetime
     }
 
     /// Returns a reference to the WebSocket binding token manager.
@@ -288,15 +330,20 @@ impl SubscriptionEngine {
         &self.core.ws_token_manager
     }
 
-    /// Reserves a slot for a WebSocket connection that has not bound yet, or
-    /// returns `None` when
-    /// [`SubscriptionConfig::ws_max_unbound_connections`] connections are
-    /// already waiting to bind. The slot is held until the returned permit is
-    /// dropped.
-    pub fn try_reserve_unbound_ws_connection(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        Arc::clone(&self.core.ws_unbound_slots)
-            .try_acquire_owned()
-            .ok()
+    /// Reserves a slot for a WebSocket connection that has not bound yet.
+    ///
+    /// `peer` is an opaque key for where the connection comes from, and
+    /// `tenant` the tenant it is counted against, if any. The slot is refused
+    /// when [`SubscriptionConfig::ws_max_unbound_connections`] connections are
+    /// already waiting to bind, or when the peer or the tenant already holds
+    /// [`SubscriptionConfig::ws_unbound_connection_share`] of them. It is held
+    /// until the returned value is dropped.
+    pub fn try_reserve_unbound_ws_connection(
+        &self,
+        peer: &str,
+        tenant: Option<&str>,
+    ) -> Result<UnboundWsSlot, UnboundWsRefusal> {
+        self.core.ws_unbound_slots.try_reserve(peer, tenant)
     }
 
     /// Called after a resource write has been committed.
@@ -411,6 +458,7 @@ impl SubscriptionEngine {
             event_type: ResourceEventType::Delete,
             resource: None,
             previous_resource: None,
+            timestamp: chrono::Utc::now(),
         };
         let _ = self.handle_control(view);
         // After the deregistration, so a delivery that was still in flight
@@ -441,6 +489,7 @@ impl SubscriptionEngine {
             },
             resource: notice.resource.as_ref(),
             previous_resource: notice.previous.as_ref(),
+            timestamp: write.at,
         };
         if let Some(activation) = self.handle_control(view) {
             if let Some(snapshot) = activation {
@@ -518,6 +567,7 @@ struct EventView<'a> {
     event_type: ResourceEventType,
     resource: Option<&'a serde_json::Value>,
     previous_resource: Option<&'a serde_json::Value>,
+    timestamp: chrono::DateTime<chrono::Utc>,
 }
 impl<'a> From<&'a ResourceEvent> for EventView<'a> {
     fn from(event: &'a ResourceEvent) -> Self {
@@ -530,6 +580,7 @@ impl<'a> From<&'a ResourceEvent> for EventView<'a> {
             event_type: event.event_type,
             resource: event.resource.as_ref(),
             previous_resource: event.previous_resource.as_ref(),
+            timestamp: event.timestamp,
         }
     }
 }
@@ -583,6 +634,7 @@ impl EngineCore {
                 self,
                 snapshot,
                 bundle,
+                event.resource_type.clone(),
                 event_number,
                 resident,
                 completion.as_ref().cloned(),
@@ -608,6 +660,7 @@ impl EngineCore {
                 let removed = self.manager.deregister(&tenant_id, subscription_id);
                 self.ws_manager
                     .remove_all_clients(&tenant_id, subscription_id);
+                self.forget_authority(&tenant_id, subscription_id, event.timestamp);
                 info!(
                     tenant_id,
                     subscription_id, removed, "Subscription deregistered"
@@ -1001,6 +1054,10 @@ impl EngineCore {
         let sub_id = &subscription.id;
         let handshake_max_attempts = self.config.handshake_max_attempts.max(1);
 
+        if !self.authority_admits(snapshot, None, scheduler).await {
+            return;
+        }
+
         // Build handshake notification.
         let public_base_url = (self.public_base_url_for_tenant)(&subscription.tenant_id);
         let handshake_bundle = match notification::build_handshake(subscription, &public_base_url) {
@@ -1200,18 +1257,25 @@ impl EngineCore {
         }
     }
 
-    /// Dispatch a notification with retry logic.
+    /// Dispatch a notification with retry logic. `focus_type` is the resource
+    /// type of the notification's focus, judged against the writer's recorded
+    /// authority (#3443).
     async fn dispatch_with_retry(
         &self,
         snapshot: &SubscriptionSnapshot,
         bundle: &serde_json::Value,
         notification_type: &'static str,
         event_number: Option<u64>,
+        focus_type: Option<&str>,
         scheduler: &Arc<SchedulerState>,
     ) {
         let subscription = &snapshot.subscription;
         let tenant_id = &subscription.tenant_id;
         let sub_id = &subscription.id;
+
+        if !self.authority_admits(snapshot, focus_type, scheduler).await {
+            return;
+        }
 
         let dispatcher: &dyn ChannelDispatcher = match subscription.channel.channel_type {
             ChannelType::RestHook => self.rest_hook_channel.as_ref(),

@@ -88,7 +88,7 @@ and `RELEASING.md` for the full refresh workflow.
 | `HTS_SERVER_PORT` | `8090` | Server port |
 | `HTS_SERVER_HOST` | `127.0.0.1` | Host to bind. A non-loopback bind logs a startup warning unless `HTS_API_TOKEN` is set |
 | `HTS_API_TOKEN` | none | Shared bearer token. When set, resource create/update/delete, `POST /import` and `POST /ui/hts/import` need `Authorization: Bearer <token>` (else `401`); reads and read operations stay open. Unset or empty: all open |
-| `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind |
+| `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names on a loopback bind, no check on any other bind |
 | `HTS_DATABASE_URL` | `./data/hts.db` | SQLite file path or PostgreSQL connection URL |
 | `HTS_BOOTSTRAP_DIR` | none | Directory of terminology files imported on startup — set to `./crates/hts/terminology-data` for the bundled seed set |
 | `HTS_LOG_LEVEL` | `info` | Log level: error, warn, info, debug, trace |

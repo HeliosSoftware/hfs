@@ -256,6 +256,17 @@ pub enum RestError {
         resource_type: String,
     },
 
+    /// A `PUT` found no current resource to update and the deployment does
+    /// not let clients assign ids for the type (`HFS_UPDATE_CREATE`, #3611).
+    ///
+    /// HTTP 405, the status FHIR names for it: "the resource did not exist
+    /// prior to the update, and the server does not allow client defined ids"
+    /// (<https://hl7.org/fhir/R5/http.html#update>).
+    UpdateCreateNotAllowed {
+        /// What the `PUT` addressed: `Type/id`, or `Type?criteria`.
+        target: String,
+    },
+
     /// Conflict — e.g. duplicate submission or invalid state transition (HTTP 409).
     Conflict {
         /// Error message.
@@ -480,6 +491,9 @@ impl fmt::Display for RestError {
             } => {
                 write!(f, "Method {} not allowed on {}", method, resource_type)
             }
+            RestError::UpdateCreateNotAllowed { target } => {
+                f.write_str(&helios_persistence::core::update_create_refused_diagnostics(target))
+            }
             RestError::Conflict { message } => {
                 write!(f, "Conflict: {}", message)
             }
@@ -659,6 +673,11 @@ impl RestError {
                 StatusCode::METHOD_NOT_ALLOWED,
                 "not-supported",
                 format!("Method {} not allowed on {}", method, resource_type),
+            ),
+            RestError::UpdateCreateNotAllowed { target } => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "not-supported",
+                helios_persistence::core::update_create_refused_diagnostics(target),
             ),
             RestError::Conflict { message } => (StatusCode::CONFLICT, "conflict", message.clone()),
             RestError::TooManyRequests { message, .. } => {
@@ -1240,6 +1259,11 @@ impl From<TransactionError> for RestError {
             TransactionError::PreconditionFailed { index, message } => {
                 RestError::PreconditionFailed {
                     message: format!("Bundle entry {}: {}", index, message),
+                }
+            }
+            TransactionError::UpdateCreateRefused { index, target } => {
+                RestError::UpdateCreateNotAllowed {
+                    target: format!("{target} (Bundle entry {index})"),
                 }
             }
             TransactionError::PatchEntry {

@@ -431,24 +431,59 @@ where
             .await
             .map_err(|e| lock_error("failed to acquire write resource locks", e));
     }
-    advisory_xact_lock(
-        client,
-        TENANT_GATE_NAMESPACE,
-        gate,
-        true,
-        "failed to acquire shared write gate lock",
+    // Zero or one resource key: the shared gate, then the key, as cached
+    // prepared statements sent back to back on the wire (see
+    // `pipelined_gate_and_key`), so a single-resource CRUD write pays one
+    // round trip for its locks instead of four.
+    let gate_sql = "SELECT pg_advisory_xact_lock_shared($1, $2)";
+    let gate_stmt = client
+        .prepare_cached(gate_sql)
+        .await
+        .map_err(|e| lock_error("failed to acquire shared write gate lock", e))?;
+    let Some(&key) = keys.first() else {
+        client
+            .query_one(&gate_stmt, &[&TENANT_GATE_NAMESPACE, &gate])
+            .await
+            .map_err(|e| lock_error("failed to acquire shared write gate lock", e))?;
+        return Ok(());
+    };
+    let key_stmt = client
+        .prepare_cached("SELECT pg_advisory_xact_lock($1, $2)")
+        .await
+        .map_err(|e| lock_error("failed to acquire write resource lock", e))?;
+    pipelined_gate_and_key(client, &gate_stmt, gate, &key_stmt, key).await
+}
+
+/// Takes the shared tenant gate and then one exclusive resource key in a
+/// single round trip.
+///
+/// Both statements are already prepared, so each request is one
+/// Bind/Execute/Sync written to the connection's request channel the first
+/// time its future is polled — nothing is awaited before the send.
+/// `futures::future::join` polls its first future before its second, so the
+/// gate request is queued first, and tokio-postgres writes requests to the
+/// socket in queue order. PostgreSQL executes the messages of one connection
+/// strictly in order: the key statement is not even read until the gate
+/// statement has finished, i.e. until the gate is held (or the gate statement
+/// failed). The lock order is therefore exactly the old await-then-await one.
+///
+/// If the gate statement fails, the transaction is aborted and the key
+/// statement fails with `25P02` without taking anything; the gate error is the
+/// one reported, as before.
+async fn pipelined_gate_and_key(
+    client: &impl GenericClient,
+    gate_stmt: &tokio_postgres::Statement,
+    gate: i32,
+    key_stmt: &tokio_postgres::Statement,
+    key: i32,
+) -> StorageResult<()> {
+    let (gate_result, key_result) = futures::future::join(
+        client.query_one(gate_stmt, &[&TENANT_GATE_NAMESPACE, &gate]),
+        client.query_one(key_stmt, &[&RESOURCE_LOCK_NAMESPACE, &key]),
     )
-    .await?;
-    if keys.len() == 1 {
-        advisory_xact_lock(
-            client,
-            RESOURCE_LOCK_NAMESPACE,
-            keys[0],
-            false,
-            "failed to acquire write resource lock",
-        )
-        .await?;
-    }
+    .await;
+    gate_result.map_err(|e| lock_error("failed to acquire shared write gate lock", e))?;
+    key_result.map_err(|e| lock_error("failed to acquire write resource lock", e))?;
     Ok(())
 }
 

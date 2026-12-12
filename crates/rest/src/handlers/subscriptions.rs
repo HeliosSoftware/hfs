@@ -23,7 +23,7 @@ use helios_persistence::core::ResourceStorage;
 use serde_json::json;
 
 use crate::error::{RestError, RestResult};
-use crate::extractors::TenantExtractor;
+use crate::extractors::{TenantExtractor, UserKey};
 use crate::handlers::subscription_authority;
 use crate::state::AppState;
 
@@ -290,6 +290,9 @@ where
 /// Returns a `Parameters` resource containing a short-lived token, expiration,
 /// and the WebSocket URL for binding. The caller needs the Search grant on
 /// every resource type the subscription's topic names, or the answer is `403`.
+/// The token is issued to the calling principal, whose unused tokens and bound
+/// clients count against its own allowance on the subscription. With
+/// authentication disabled every caller shares one allowance.
 ///
 /// # HTTP Request
 ///
@@ -299,6 +302,7 @@ pub async fn get_ws_binding_token_handler<S>(
     Path(id): Path<String>,
     principal: Option<Extension<Principal>>,
     tenant: TenantExtractor,
+    user: UserKey,
 ) -> RestResult<Response>
 where
     S: ResourceStorage + Send + Sync,
@@ -338,11 +342,14 @@ where
 
     // Generate binding token.
     let tokens = engine.ws_token_manager();
-    let Some((token, expiration)) = tokens.generate_token(tenant.tenant_id(), &id) else {
+    let Some((token, expiration)) =
+        tokens.generate_token_for(tenant.tenant_id(), &id, Some(user.as_str()))
+    else {
         return Err(RestError::TooManyRequests {
             message: format!(
-                "this subscription already has {} unused binding tokens; use one or let it \
-                 expire",
+                "too many unused binding tokens for this subscription (at most {} per caller \
+                 and {} in all); use one or let it expire",
+                helios_subscriptions::channels::ws_token::MAX_PENDING_TOKENS_PER_REQUESTER,
                 helios_subscriptions::channels::ws_token::MAX_PENDING_TOKENS_PER_SUBSCRIPTION
             ),
             retry_after_secs: Some(tokens.token_lifetime_secs().max(1) as u64),

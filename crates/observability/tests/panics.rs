@@ -92,10 +92,32 @@ impl Captured {
     }
 }
 
+/// Makes `tracing` weigh every dispatcher, not only the calling thread's, when
+/// it decides whether a callsite is enabled.
+///
+/// While at most one dispatcher exists, `tracing` registers a new callsite
+/// against the default dispatcher of whichever thread hits it first. A test
+/// with no subscriber that reaches the panic log first caches it as disabled,
+/// and a capturing test running alongside then sees no panic line at all (the
+/// Extended CI beta run of 2026-12-12). Two dispatchers, created and kept once
+/// per process, keep that shortcut off; each dispatcher created after them
+/// rebuilds every callsite's interest.
+fn keep_two_dispatchers_registered() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for _ in 0..2 {
+            std::mem::forget(tracing::Dispatch::new(
+                tracing::subscriber::NoSubscriber::default(),
+            ));
+        }
+    });
+}
+
 /// Routes this thread's `ERROR` events into the returned buffer for as long as
 /// the guard lives. The tests run on a current-thread runtime, so the
 /// middleware logs on this thread.
 fn capture_errors() -> (Captured, tracing::subscriber::DefaultGuard) {
+    keep_two_dispatchers_registered();
     let captured = Captured::default();
     let writer = captured.clone();
     let subscriber = tracing_subscriber::fmt()

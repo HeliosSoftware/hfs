@@ -48,6 +48,7 @@ use crate::reference_collector::{
     resolves_in_bundle, unversioned,
 };
 use crate::remote_resolver::{RemoteResolveConfig, is_blocked_address};
+use crate::response_body::{ReadError, read_limited};
 use crate::{ExternalResource, SofBundle, parse_json_to_fhir_resource_pub};
 
 /// A reusable remote-resolution engine for one run (a Bundle or an NDJSON stream).
@@ -321,7 +322,9 @@ fn host_is_allowed(reference: &str, allowed_hosts: &HashSet<String>) -> bool {
         .unwrap_or(false)
 }
 
-/// Fetches a single reference, enforcing auth, status, and size limits.
+/// Fetches a single reference, enforcing auth, status, and size limits. A body
+/// larger than `max_response_bytes` is not read past that size, with or
+/// without a `Content-Length`.
 async fn fetch_one(
     client: &reqwest::Client,
     reference: &str,
@@ -350,26 +353,77 @@ async fn fetch_one(
         return None;
     }
 
-    if response
-        .content_length()
-        .is_some_and(|len| len as usize > config.max_response_bytes)
-    {
-        tracing::warn!(
-            reference,
-            "remote resolve: response exceeds size cap (Content-Length)"
-        );
-        return None;
-    }
-
-    let bytes = response.bytes().await.ok()?;
-    if bytes.len() > config.max_response_bytes {
-        tracing::warn!(
-            reference,
-            len = bytes.len(),
-            "remote resolve: response exceeds size cap"
-        );
-        return None;
-    }
+    let limit = config.max_response_bytes as u64;
+    let bytes = match read_limited(response, limit).await {
+        Ok(bytes) => bytes,
+        Err(ReadError::TooLarge { limit }) => {
+            tracing::warn!(
+                reference,
+                limit,
+                "remote resolve: response exceeds size cap (SOF_RESOLVE_MAX_RESPONSE_BYTES)"
+            );
+            return None;
+        }
+        Err(ReadError::Transfer(err)) => {
+            tracing::debug!(reference, error = %err, "remote resolve: reading the response failed");
+            return None;
+        }
+    };
 
     serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::response_body::test_support::{chunked_body_server, padded};
+
+    fn config(max_response_bytes: usize) -> RemoteResolveConfig {
+        RemoteResolveConfig {
+            enabled: true,
+            max_response_bytes,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_declared_above_the_cap_is_not_resolved() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const CAP: usize = 4096;
+        let patient = serde_json::json!({"resourceType": "Patient", "id": "p1"});
+        let client = reqwest::Client::new();
+        for (length, accepted) in [(CAP, true), (CAP + 1, false)] {
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(padded(&patient, length), "application/fhir+json"),
+                )
+                .mount(&server)
+                .await;
+            let reference = format!("{}/Patient/p1", server.uri());
+
+            let fetched = fetch_one(&client, &reference, &config(CAP)).await;
+
+            if accepted {
+                assert_eq!(fetched, Some(patient.clone()));
+            } else {
+                assert_eq!(fetched, None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_is_dropped_once_it_passes_the_cap() {
+        const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+        let reference = format!("{uri}/Patient/p1");
+
+        let fetched = fetch_one(&reqwest::Client::new(), &reference, &config(64 * 1024)).await;
+
+        assert_eq!(fetched, None);
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
 }

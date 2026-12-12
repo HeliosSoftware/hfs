@@ -5,8 +5,7 @@
 //! server, or a client that went away). [`request_blocking`] ties the two
 //! together: it marks the blocking thread with a flag that is raised when the
 //! awaiting future is dropped. Work on that thread reads the flag with
-//! [`cancelled`], [`check`] or [`check_every`] and ends early once it is
-//! raised.
+//! [`cancelled`] or [`check`] and ends early once it is raised.
 //!
 //! Work that is not started through [`request_blocking`] (startup, imports,
 //! background threads) has no flag and is never stopped.
@@ -21,9 +20,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::task::{AbortHandle, JoinError};
 
 use crate::error::HtsError;
-
-/// Items a loop that runs no statement handles between two looks at the flag.
-pub(crate) const CHECK_ITEMS: usize = 256;
 
 thread_local! {
     static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
@@ -56,8 +52,11 @@ pub(crate) fn cancelled() -> bool {
 /// Fails once the request this thread is working for has been dropped.
 ///
 /// For loops that issue many short statements, each of which may finish
-/// before the progress handler is consulted, and ahead of a shielded cache
-/// fill. Nobody waits for the error: it only ends the abandoned work.
+/// before the progress handler is consulted, ahead of a shielded cache fill,
+/// and on every row of a loop that computes over rows already read, such as
+/// matching a `regex` filter: no statement runs there that could be
+/// interrupted, and reading the flag costs little next to one match (#3779).
+/// Nobody waits for the error: it only ends the abandoned work.
 pub(crate) fn check() -> Result<(), HtsError> {
     if cancelled() {
         return Err(HtsError::TooCostly(
@@ -65,19 +64,6 @@ pub(crate) fn check() -> Result<(), HtsError> {
         ));
     }
     Ok(())
-}
-
-/// [`check`] on every [`CHECK_ITEMS`]th item of a loop, the first included.
-///
-/// For loops that compute over rows already read, such as matching a `regex`
-/// filter, where no statement runs that could be interrupted. `index` is the
-/// zero-based position of the item about to be handled.
-pub(crate) fn check_every(index: usize) -> Result<(), HtsError> {
-    if index.is_multiple_of(CHECK_ITEMS) {
-        check()
-    } else {
-        Ok(())
-    }
 }
 
 /// Suspends cancellation on this thread until the returned guard is dropped.
@@ -94,6 +80,14 @@ pub(crate) fn shield() -> Restore {
 #[cfg(test)]
 pub(crate) fn abandoned_for_test() -> Restore {
     swap(Some(Arc::new(AtomicBool::new(true))))
+}
+
+/// Marks this thread as working for a request that is still awaited, and
+/// returns the flag that abandons it when set.
+#[cfg(test)]
+pub(crate) fn awaited_for_test() -> (Restore, Arc<AtomicBool>) {
+    let flag = Arc::new(AtomicBool::new(false));
+    (swap(Some(Arc::clone(&flag))), flag)
 }
 
 struct CancelOnDrop {
@@ -113,8 +107,7 @@ impl Drop for CancelOnDrop {
 /// Dropping the returned future before it completes raises the flag of that
 /// thread: a SQLite statement `work` is running on a pooled connection is
 /// interrupted, the ones it starts afterwards fail, and a loop that calls
-/// [`check`] or [`check_every`] ends. Work that has not started yet is not
-/// run at all.
+/// [`check`] ends. Work that has not started yet is not run at all.
 pub(crate) async fn request_blocking<F, T>(work: F) -> Result<T, JoinError>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -151,21 +144,28 @@ mod tests {
         assert!(!after);
     }
 
+    /// A loop that checks on every item stops at the first item after the
+    /// flag is raised, wherever in the loop that happens (#3779).
     #[test]
-    fn check_every_looks_at_the_flag_on_the_first_item_and_then_at_each_interval() {
-        for index in [0, 1, CHECK_ITEMS - 1, CHECK_ITEMS, CHECK_ITEMS + 1] {
-            assert!(check_every(index).is_ok(), "no flag, index {index}");
-        }
-
-        let _abandoned = abandoned_for_test();
-        for index in [0, CHECK_ITEMS, 2 * CHECK_ITEMS] {
-            assert!(
-                matches!(check_every(index), Err(HtsError::TooCostly(_))),
-                "index {index}"
-            );
-        }
-        for index in [1, CHECK_ITEMS - 1, CHECK_ITEMS + 1] {
-            assert!(check_every(index).is_ok(), "index {index}");
+    fn check_fails_on_the_first_item_after_the_flag_is_raised() {
+        for raised_after in [0usize, 1, 2, 255, 256, 257] {
+            let (_scope, flag) = awaited_for_test();
+            let mut handled = 0usize;
+            let outcome: Result<(), HtsError> = (0..1000usize).try_for_each(|index| {
+                check()?;
+                handled += 1;
+                if index + 1 == raised_after {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            });
+            if raised_after == 0 {
+                assert!(outcome.is_ok());
+                assert_eq!(handled, 1000);
+            } else {
+                assert!(matches!(outcome, Err(HtsError::TooCostly(_))));
+                assert_eq!(handled, raised_after);
+            }
         }
     }
 
@@ -175,7 +175,7 @@ mod tests {
         let started = std::time::Instant::now();
         let mut index = 0usize;
         while started.elapsed() < limit {
-            check_every(index)?;
+            check()?;
             index = std::hint::black_box(index + 1);
         }
         Ok(())

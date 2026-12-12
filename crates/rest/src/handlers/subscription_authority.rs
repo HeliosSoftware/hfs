@@ -155,6 +155,93 @@ where
     Ok(())
 }
 
+/// Records `principal` as the writer of Subscription `subscription_id` (#3021):
+/// who they are and what their token granted, in the store the engine reads
+/// before each handshake and notification. Called once the write committed
+/// and before it is reported, so the engine never acts on the write before
+/// its record is in place.
+///
+/// Nothing is recorded for another resource type, without a principal
+/// (authentication disabled), or without the engine or its store. A failure
+/// is logged and does not fail the request: the Subscription is already
+/// stored.
+#[cfg(feature = "subscriptions")]
+pub(crate) async fn record_writer<S>(
+    state: &AppState<S>,
+    tenant: &helios_persistence::tenant::TenantContext,
+    resource_type: &str,
+    subscription_id: &str,
+    principal: Option<&Principal>,
+) where
+    S: helios_persistence::core::ResourceStorage,
+{
+    if resource_type != "Subscription" {
+        return;
+    }
+    let Some(principal) = principal else {
+        return;
+    };
+    let Some(store) = state
+        .subscription_engine()
+        .and_then(|engine| engine.authority_store())
+    else {
+        return;
+    };
+    if let Err(error) = store
+        .record(tenant, subscription_id, &writer_authority(principal))
+        .await
+    {
+        tracing::error!(
+            tenant_id = %tenant.tenant_id(),
+            subscription_id,
+            %error,
+            "Failed to record the authority of the Subscription's writer"
+        );
+    }
+}
+
+#[cfg(not(feature = "subscriptions"))]
+pub(crate) async fn record_writer<S>(
+    _state: &AppState<S>,
+    _tenant: &helios_persistence::tenant::TenantContext,
+    _resource_type: &str,
+    _subscription_id: &str,
+    _principal: Option<&Principal>,
+) where
+    S: helios_persistence::core::ResourceStorage,
+{
+}
+
+/// The record of `principal` as a Subscription's writer: its identity, the
+/// OAuth client its token was issued to, the scopes that grant Search, and
+/// the token's expiry.
+#[cfg(feature = "subscriptions")]
+fn writer_authority(principal: &Principal) -> helios_persistence::core::SubscriptionAuthority {
+    use helios_auth::SmartPermissions;
+
+    let client_id = ["client_id", "azp"].into_iter().find_map(|claim| {
+        principal
+            .custom_claims
+            .get(claim)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    helios_persistence::core::SubscriptionAuthority {
+        subject: principal.subject.clone(),
+        issuer: principal.issuer.clone(),
+        client_id,
+        scopes: principal
+            .scopes
+            .scopes()
+            .iter()
+            .filter(|scope| scope.permissions.contains(SmartPermissions::SEARCH))
+            .map(ToString::to_string)
+            .collect(),
+        expires_at: Some(principal.expires_at),
+        recorded_at: chrono::Utc::now(),
+    }
+}
+
 /// Judges a read of what the registered Subscription on `topic_url` delivers
 /// (its event history or its websocket stream) by `principal`'s Search grant
 /// on every resource type the topic names, as [`admit_write`] judges the
@@ -416,6 +503,29 @@ mod tests {
         assert!(manager.deregister("t1", "sub-1"));
         admit_subscription_count(&manager, "t1", &stored_subscription(None))
             .expect("a deleted Subscription frees its slot");
+    }
+
+    #[test]
+    fn the_record_keeps_the_writer_and_the_scopes_that_grant_search() {
+        let mut principal = principal("user/Encounter.rs user/Observation.c openid");
+        principal
+            .custom_claims
+            .insert("azp".to_string(), serde_json::json!("app"));
+        let record = writer_authority(&principal);
+        assert_eq!(record.subject, "sub");
+        assert_eq!(record.issuer, "https://idp.example.com");
+        assert_eq!(record.client_id.as_deref(), Some("app"));
+        assert_eq!(record.expires_at, Some(principal.expires_at));
+        assert_eq!(record.scopes.len(), 1, "{:?}", record.scopes);
+        assert!(record.scopes[0].starts_with("user/Encounter."));
+
+        principal
+            .custom_claims
+            .insert("client_id".to_string(), serde_json::json!("cli"));
+        assert_eq!(
+            writer_authority(&principal).client_id.as_deref(),
+            Some("cli")
+        );
     }
 
     #[test]

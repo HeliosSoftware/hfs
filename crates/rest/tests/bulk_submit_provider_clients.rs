@@ -243,6 +243,7 @@ fn harness(provider: &MockProvider, provider_clients: Vec<String>) -> Harness {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let app = routes
         .layer(axum::middleware::from_fn_with_state(

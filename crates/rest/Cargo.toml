@@ -79,9 +79,17 @@ async-trait = "0.1"
 
 # Web framework
 axum = { version = "0.8", features = ["json", "query", "matched-path", "ws"] }
-# Names the size-limit error of axum's WebSocket, so an over-limit message is
-# answered with close code 1009. Must stay the version axum is built on.
+# The subscription bind route sends large notifications as fragmented frames,
+# which axum's WebSocket cannot, so it runs tokio-tungstenite on the upgraded
+# connection. Must stay the versions axum is built on.
 tungstenite = "0.29"
+# The router axum matches paths with: the authorization layer resolves a
+# request to its declared route through it (#3464). Must stay the version
+# axum is built on.
+matchit = "0.8.4"
+tokio-tungstenite = { version = "0.29", default-features = false }
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.5", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "timeout", "request-id", "compression-full", "decompression-full", "set-header"] }
 http = "1.0"
