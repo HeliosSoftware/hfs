@@ -115,7 +115,7 @@
 //! |----------|---------|-------------|
 //! | `HFS_SERVER_PORT` | 8080 | Server port |
 //! | `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
-//! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
+//! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 //! | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body size (bytes; measured after decompression for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds); `/ui` routes answer within it plus 5 seconds |
@@ -171,6 +171,7 @@ pub mod patient_compartment;
 pub(crate) mod public_url;
 pub(crate) mod rate_limit;
 pub(crate) mod reference_integrity;
+mod response_body;
 pub mod responses;
 pub mod routing;
 pub mod state;
@@ -1028,6 +1029,10 @@ where
                 ws_send_timeout: subscription_duration_ms_from_env(
                     "HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS",
                     default_sub_config.ws_send_timeout,
+                ),
+                ws_delivery_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS",
+                    default_sub_config.ws_delivery_timeout,
                 ),
                 ..default_sub_config
             };

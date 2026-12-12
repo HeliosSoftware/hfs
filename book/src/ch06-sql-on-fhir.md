@@ -150,7 +150,7 @@ This is **off by default** and gated by a strict allowlist. Enable it with the
 | `SOF_RESOLVE_TIMEOUT_MS` | `5000` | Per-request timeout. |
 | `SOF_RESOLVE_MAX_FETCHES` | `256` | Hard cap on fetches per run. |
 | `SOF_RESOLVE_MAX_DEPTH` | `1` | Rounds of chained-reference following. |
-| `SOF_RESOLVE_MAX_RESPONSE_BYTES` | `5000000` | Response size cap. |
+| `SOF_RESOLVE_MAX_RESPONSE_BYTES` | `5000000` | Response size cap. A larger response is not read past this size, with or without a `Content-Length`, and the reference stays unresolved. |
 | `SOF_RESOLVE_CONCURRENCY` | `8` | Max concurrent fetches. |
 | `SOF_RESOLVE_AUTH` | *(none)* | Optional per-host bearer tokens, `host=token,host2=token2`. |
 | `SOF_RESOLVE_ALLOW_PRIVATE_ADDRESSES` | `false` | Permit allowlisted hostnames to resolve to private/internal addresses (RFC1918 / IPv6-ULA), e.g. an internal load balancer. Loopback and link-local stay blocked. |
@@ -379,6 +379,7 @@ curl -X POST http://localhost:8080/\$sql-run \
 |----------|---------|-------------|
 | `SOF_SERVER_PORT` | `8080` | Server port |
 | `SOF_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `SOF_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `SOF_CORS_ORIGINS` is `*` |
 | `SOF_SERVER_API_TOKEN` | (none) | Shared bearer token. When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>` and answers 401 without it. Unset or empty, every route is open. |
 | `SOF_LOG_LEVEL` | `info` | Log level |
 | `SOF_MAX_BODY_SIZE` | `10485760` | Max request body (bytes; applies to the decompressed body for compressed requests) |
@@ -458,7 +459,7 @@ OperationOutcome whose message names the limit.
 
 | Limit | Value | Runners | What is counted |
 |-------|-------|---------|-----------------|
-| Crossed iterations | 8 | All: SQLite, PostgreSQL, MongoDB, the in-process engine (S3, `sof-cli`, `sof-server`, `pysof`) | The `forEach`, `forEachOrNull` and `repeat` clauses each row takes one element from. Sibling clauses add up, because each multiplies the rows of the others. A clause with iterations nested in it counts as those iterations, and a `unionAll` counts as its widest branch. |
+| Crossed iterations | 8 | All: SQLite, PostgreSQL, MongoDB, the in-process engine (S3, `sof-cli`, `sof-server`, `pysof`) | The `forEach`, `forEachOrNull` and `repeat` clauses each row takes one element from. Sibling clauses add up, because each multiplies the rows of the others. A clause with iterations nested in it counts as those iterations, unless a nested path does not navigate from its parent element (see below); then it counts in addition to its parent. A `unionAll` counts as its widest branch. |
 | `unionAll` alternatives | 64 | SQLite, PostgreSQL, MongoDB | The `unionAll` branches after every nested `unionAll` is distributed to the top of the view; sibling unions multiply. |
 
 For example, a view with one `forEach` each over a Patient's `name`,
@@ -466,6 +467,16 @@ For example, a view with one `forEach` each over a Patient's `name`,
 SQL-on-FHIR specification's `ConditionFlat` example; a `forEach: "contact"`
 with a nested `forEach: "telecom"` crosses one. The count does not see the
 data: a few crossed iterations over large arrays are still expensive.
+
+A nested iteration counts as one with its parent only when its path navigates
+from the parent element. Paths made of member steps, `$this`, indexers,
+`as`/`is` and the functions `where`, `ofType`, `extension`, `first`, `last`,
+`tail`, `skip`, `take`, `single` and `distinct` do. Any other nested path
+counts as one more crossed iteration, because it can return the same elements
+for every parent element: a path that starts from `%resource`,
+`%rootResource`, `%context` or a constant, a literal collection such as
+`(1 | 2)`, a union, or another function. A `forEach: "contact"` with a nested
+`forEach: "%resource.telecom"` crosses two.
 
 ---
 

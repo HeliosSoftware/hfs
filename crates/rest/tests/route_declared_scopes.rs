@@ -97,6 +97,7 @@ fn url_tenant_server() -> TestServer {
         tenant_url_routing: true,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let config = ServerConfig {
         multitenancy: MultitenancyConfig {
