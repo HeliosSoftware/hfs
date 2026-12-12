@@ -105,7 +105,12 @@ lint does not model them.
 `MAX_CROSSED_ITERATIONS` (8) iterations: sibling `forEach`/`forEachOrNull`/
 `repeat` clauses, counted by `helios_sof::crossed_iterations` (nested
 iterations count as their innermost ones, a `unionAll` as its widest branch)
-(#3130). The in-DB compiler's `build_plan` (`helios-persistence`) calls the
+(#3130). A nested iteration counts in addition to its parent when its path
+is not a plain navigation from the parent element: anything but member
+steps, `$this`, indexers, `as`/`is` and the functions in
+`NAVIGATION_FUNCTIONS` (`where`, `ofType`, `extension`, `first`, ...). So
+`%resource.name`, a literal collection or a union nested in a `forEach`
+multiplies like a sibling (#3777). The in-DB compiler's `build_plan` (`helios-persistence`) calls the
 same `check_crossed_iterations`, so SQLite, PostgreSQL, MongoDB and the
 in-process engine refuse the same views with the same `InvalidViewDefinition`
 message (`422`). Raising the limit means changing that one constant; the
