@@ -105,6 +105,16 @@ handler sets its own value. The browser sends the full `Referer` to `/ui`
 itself, which the version and tenant switchers read to return to the submitting
 page, and none to another origin.
 
+The reads a script makes with `fetch` (FHIR reads, `/_user/settings`, UI
+fragments) pass `cache: "no-store"` (#3765). FHIR responses are served with
+`Cache-Control: no-cache`, and the browser stores them under the URL alone: the
+tenant goes in the `X-Tenant-ID` request header and is not part of the cache
+key, nor is the session. On Back the browser could otherwise answer such a read
+from its cache with rows that are stale or belong to another tenant. A new
+`fetch` without a write method must carry the option;
+`script_reads_skip_the_http_cache` in `tests/router_http.rs` fails if one does
+not.
+
 To update htmx, replace `assets/htmx.min.js` with the new pinned release and
 note the version bump in the commit.
 

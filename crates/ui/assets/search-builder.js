@@ -34,6 +34,8 @@
 
   var SETTINGS = "/_user/settings";
   /* The effective tenant, stamped by the server (#344); FHIR calls carry it. */
+  /* FHIR and settings reads skip the HTTP cache: its key has neither the
+     tenant nor the session (#3765). */
   var TENANT = (document.querySelector('meta[name="hfs-tenant"]') || {}).content || "";
   function fhirHeaders() {
     var h = { Accept: "application/fhir+json" };
@@ -69,6 +71,7 @@
     return fetch(SETTINGS, {
       headers: { Accept: "application/json" },
       credentials: "same-origin",
+      cache: "no-store",
     }).then(function (response) {
       if (response.status === 501) throw { unavailable: true };
       if (!response.ok) throw new Error("settings fetch failed");
@@ -281,7 +284,7 @@
     if (paramCatalogPromises[type]) return paramCatalogPromises[type];
     paramCatalogPromises[type] = fetch(
       "/ui/resources/params?type=" + encodeURIComponent(type),
-      { credentials: "same-origin" },
+      { credentials: "same-origin", cache: "no-store" },
     )
       .then(function (response) {
         return response.ok ? response.text() : null;
@@ -3258,6 +3261,7 @@
       fetch(isRead ? path : withTotal(path), {
         headers: fhirHeaders(),
         credentials: "same-origin",
+        cache: "no-store",
         signal: search.controller.signal,
       })
         .then(function (response) {

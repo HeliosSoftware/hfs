@@ -272,7 +272,7 @@
             encodeURIComponent(input.dataset.vsUrl) +
             "&filter=" +
             encodeURIComponent(input.value),
-          { credentials: "same-origin" },
+          { credentials: "same-origin", cache: "no-store" },
         )
           .then(function (r) {
             return r.status === 200 ? r.json() : null;
