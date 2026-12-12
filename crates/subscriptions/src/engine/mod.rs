@@ -252,9 +252,10 @@ impl SubscriptionEngine {
 
     /// Attaches the store that records the authority of each Subscription's
     /// last writer (#3021). The server writes a record on every authenticated
-    /// Subscription write; the engine reads it before each handshake and
-    /// notification when [`SubscriptionConfig::max_authority_age`] is set,
-    /// and removes it when the Subscription is deleted or purged.
+    /// Subscription write. The engine reads it before each notification, to
+    /// require a Search grant on the notification's focus type (#3443), and
+    /// before each handshake when [`SubscriptionConfig::max_authority_age`]
+    /// is set; it removes it when the Subscription is deleted or purged.
     pub fn with_authority_store(self, store: Arc<dyn SubscriptionAuthorityStore>) -> Self {
         *self
             .core
@@ -633,6 +634,7 @@ impl EngineCore {
                 self,
                 snapshot,
                 bundle,
+                event.resource_type.clone(),
                 event_number,
                 resident,
                 completion.as_ref().cloned(),
@@ -1052,7 +1054,7 @@ impl EngineCore {
         let sub_id = &subscription.id;
         let handshake_max_attempts = self.config.handshake_max_attempts.max(1);
 
-        if !self.authority_admits(snapshot, scheduler).await {
+        if !self.authority_admits(snapshot, None, scheduler).await {
             return;
         }
 
@@ -1255,20 +1257,23 @@ impl EngineCore {
         }
     }
 
-    /// Dispatch a notification with retry logic.
+    /// Dispatch a notification with retry logic. `focus_type` is the resource
+    /// type of the notification's focus, judged against the writer's recorded
+    /// authority (#3443).
     async fn dispatch_with_retry(
         &self,
         snapshot: &SubscriptionSnapshot,
         bundle: &serde_json::Value,
         notification_type: &'static str,
         event_number: Option<u64>,
+        focus_type: Option<&str>,
         scheduler: &Arc<SchedulerState>,
     ) {
         let subscription = &snapshot.subscription;
         let tenant_id = &subscription.tenant_id;
         let sub_id = &subscription.id;
 
-        if !self.authority_admits(snapshot, scheduler).await {
+        if !self.authority_admits(snapshot, focus_type, scheduler).await {
             return;
         }
 
