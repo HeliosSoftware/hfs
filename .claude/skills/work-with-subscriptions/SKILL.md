@@ -88,7 +88,7 @@ Things to know when working here:
 ## Writer authority (issue #3021)
 
 - Every authenticated Subscription create/update (direct, conditional, batch and transaction) calls `handlers::subscription_authority::record_writer` in `helios-rest` after the commit and **before** `write_event::report`, so the engine never acts on a write before its record exists. Add the call to any new Subscription write path.
-- The record (`SubscriptionAuthority`: subject, issuer, client id, Search scopes, token `exp`, `recorded_at`) lives in a per-backend side store, `ResourceStorage::subscription_authority_store()` (SQLite `subscription_authority` v51, PostgreSQL v58, MongoDB collection, S3 objects; composites delegate to the primary). The contract suite is `crates/persistence/tests/common/subscription_authority_suite.rs`.
+- The record (`SubscriptionAuthority`: subject, issuer, client id, Search scopes, token `exp`, `recorded_at`) lives in a per-backend side store, `ResourceStorage::subscription_authority_store()` (SQLite `subscription_authority` v51, PostgreSQL v59, MongoDB collection, S3 objects; composites delegate to the primary). The contract suite is `crates/persistence/tests/common/subscription_authority_suite.rs`.
 - The engine reads it in `engine/authority.rs` (`authority_admits`) before each handshake and notification, only when `max_authority_age` is set, and turns a lapsed Subscription `off` through `transition_status`. It removes the record on a delete notice or purge (`forget_authority`, bounded by the event time).
 
 ## Client-written `active` (issue #3022)
