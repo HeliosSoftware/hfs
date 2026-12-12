@@ -98,6 +98,14 @@ A `system/` or `user/` scope grants the operation on every resource of the type 
 
 History follows SMART App Launch 2.2 (#2980): `r` covers read, vread and instance history; `s` covers type and system search and type and system history. A token holding only `r` on a type can therefore read and vread its resources and walk one resource's history, but cannot list the type through `GET [type]/_history`, just as it cannot through `GET [type]`. System history spans every type, so it needs a wildcard-type scope carrying `s` (`system/*.s`, `user/*.rs`, …). A batch or transaction `GET` entry is judged as the direct request is. HFS parses SMART v2 scopes only; a v1 scope such as `patient/Patient.read` grants nothing. Until #2980 type and system history were authorized with `r`: a history-sync client that holds only `.r` (or `*.r`) needs its grant widened to `.rs` (or `*.rs`).
 
+`PATCH` is authorized with `u`, and `u` is not a grant to read. A token that holds `u` without `r` on the type can patch, and the answer tells it nothing about what the resource holds:
+
+- The patched resource is not returned; the answer is the `Prefer: return=minimal` one (#3280).
+- A patch that tests stored content (a JSON Patch `test` operation, a FHIRPath Patch `where()` predicate) or relocates it (a JSON Patch `copy` or `move` operation) is refused with `403` (#3280, #3600).
+- With `HFS_VALIDATION_MODE=enforce`, the `422` for a patched resource that fails validation keeps the `severity`, `code` and `expression` of each issue. The text of each issue is replaced by a fixed sentence, because the validator's text can quote stored values (#3743).
+
+This applies to `PATCH [type]/[id]`, `PATCH [type]?[criteria]` and the `PATCH` entries of a batch or transaction. An `r` grant from a `patient/` scope counts on `PATCH [type]/[id]` for a resource in the launch patient's compartment; on the conditional form and in a Bundle only an `r` grant outside `patient/` counts.
+
 ### Asynchronous job routes
 
 The poll, result, download and cancel routes of an asynchronous job are not resource operations, and the middleware does not judge them as such: `/export-status/{job}`, `/export-file/{job}/{part}` (`$export`), `/export/{job}/status`, `/export/{job}/result`, `/export/{job}/{file}` (`$sql-export`), `/bulk-submit-status/{token}` and `/bulk-submit-file/{token}/{part}` (`$bulk-submit`). Each handler authorizes the caller itself (#2660):
