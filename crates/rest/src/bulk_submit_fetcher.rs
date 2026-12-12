@@ -94,7 +94,7 @@ use tokio::io::AsyncBufRead;
 use tokio::sync::Semaphore;
 use tokio_util::io::StreamReader;
 
-use crate::bulk_submit_oauth::TrustedProviders;
+use crate::bulk_submit_oauth::{MAX_REDIRECTS, TrustedProviders, redirect_target};
 use crate::jwe::{self, DecryptionKeys, PrivateKey};
 
 /// The default `fileEncryptionKey.coding` code (submit spec: "If omitted,
@@ -391,6 +391,12 @@ pub struct HttpSubmitInputFetcher {
     /// `Range` resume needs, and `HEAD` size probes, which must see the
     /// identity `Content-Length`.
     stream_client: reqwest::Client,
+    /// [`Self::client`] and [`Self::stream_client`] following no redirect,
+    /// for a request that carries a token: its redirects are followed by
+    /// [`FileRequest::send_as`], which asks the token source again for each
+    /// same-origin hop (#3733).
+    token_client: reqwest::Client,
+    token_stream_client: reqwest::Client,
     /// Optional token source for `requiresAccessToken=true` provider files.
     token_provider: Option<Arc<dyn FileTokenProvider>>,
     /// Read scope requested for the outbound file-retrieval token (e.g. `system/*.rs`).
@@ -419,14 +425,21 @@ pub struct HttpSubmitInputFetcher {
     encrypted_memory_wait_timeout: Duration,
 }
 
+/// The clients of a fetcher: decoding and non-decoding, each following
+/// redirects or not.
+struct Clients {
+    client: reqwest::Client,
+    stream_client: reqwest::Client,
+    token_client: reqwest::Client,
+    token_stream_client: reqwest::Client,
+}
+
 /// Builds the decoding and the non-decoding client with the same timeouts,
 /// on [`TrustedProviders::client_builder`]: with trusted providers listed a
 /// redirect is followed only to a listed origin, and without them neither a
-/// redirect nor a resolved name reaches a private address.
-fn build_clients(
-    read_timeout: Duration,
-    trusted_providers: &TrustedProviders,
-) -> (reqwest::Client, reqwest::Client) {
+/// redirect nor a resolved name reaches a private address. Each has a twin
+/// that follows no redirect, for requests that carry a token.
+fn build_clients(read_timeout: Duration, trusted_providers: &TrustedProviders) -> Clients {
     let base = || {
         trusted_providers
             .client_builder()
@@ -441,17 +454,38 @@ fn build_clients(
         .no_gzip()
         .build()
         .expect("bulk-submit HTTP client configuration is valid");
-    (client, stream_client)
+    let token_client = base()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("bulk-submit HTTP client configuration is valid");
+    let token_stream_client = base()
+        .no_gzip()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("bulk-submit HTTP client configuration is valid");
+    Clients {
+        client,
+        stream_client,
+        token_client,
+        token_stream_client,
+    }
 }
 
 impl HttpSubmitInputFetcher {
     /// Creates a fetcher with the given optional outbound token provider and scope.
     pub fn new(token_provider: Option<Arc<dyn FileTokenProvider>>, outbound_scope: String) -> Self {
         let trusted_providers = TrustedProviders::default();
-        let (client, stream_client) = build_clients(DEFAULT_FETCH_READ_TIMEOUT, &trusted_providers);
+        let Clients {
+            client,
+            stream_client,
+            token_client,
+            token_stream_client,
+        } = build_clients(DEFAULT_FETCH_READ_TIMEOUT, &trusted_providers);
         Self {
             client,
             stream_client,
+            token_client,
+            token_stream_client,
             token_provider,
             outbound_scope,
             decryption_keys: Vec::new(),
@@ -480,9 +514,11 @@ impl HttpSubmitInputFetcher {
     }
 
     fn rebuild_clients(&mut self) {
-        let (client, stream_client) = build_clients(self.read_timeout, &self.trusted_providers);
-        self.client = client;
-        self.stream_client = stream_client;
+        let clients = build_clients(self.read_timeout, &self.trusted_providers);
+        self.client = clients.client;
+        self.stream_client = clients.stream_client;
+        self.token_client = clients.token_client;
+        self.token_stream_client = clients.token_stream_client;
     }
 
     /// Shortens the retry schedule so tests do not sleep for seconds.
@@ -670,10 +706,11 @@ impl HttpSubmitInputFetcher {
 
     /// Everything needed to (re-)issue the GET for one input file, owned so a
     /// resuming body stream can outlive the `open_file_stream` call.
+    /// `streaming` picks the non-decoding clients.
     #[allow(clippy::too_many_arguments)]
     fn file_request(
         &self,
-        client: &reqwest::Client,
+        streaming: bool,
         tenant: &TenantId,
         owner: Option<&str>,
         url: &str,
@@ -681,8 +718,14 @@ impl HttpSubmitInputFetcher {
         with_token: bool,
         oauth_metadata_urls: &[String],
     ) -> FileRequest {
+        let (client, token_client) = if streaming {
+            (&self.stream_client, &self.token_stream_client)
+        } else {
+            (&self.client, &self.token_client)
+        };
         FileRequest {
             client: client.clone(),
+            token_client: token_client.clone(),
             token_provider: self.token_provider.clone(),
             outbound_scope: self.outbound_scope.clone(),
             tenant: tenant.clone(),
@@ -706,6 +749,7 @@ impl HttpSubmitInputFetcher {
     }
 
     /// Builds a request with provider headers and (optionally) a bearer token.
+    #[cfg(test)]
     async fn build_get(
         &self,
         tenant: &TenantId,
@@ -716,7 +760,7 @@ impl HttpSubmitInputFetcher {
         oauth_metadata_urls: &[String],
     ) -> StorageResult<reqwest::RequestBuilder> {
         self.file_request(
-            &self.client,
+            false,
             tenant,
             owner,
             url,
@@ -1126,7 +1170,7 @@ impl HttpSubmitInputFetcher {
             // has been read and the tag verified. Encrypted files are therefore
             // necessarily buffered; unencrypted ones stream.
             let request = self.file_request(
-                &self.client,
+                false,
                 tenant,
                 owner,
                 url,
@@ -1143,7 +1187,7 @@ impl HttpSubmitInputFetcher {
         }
 
         let request = self.file_request(
-            &self.stream_client,
+            true,
             tenant,
             owner,
             url,
@@ -1356,6 +1400,9 @@ const ACCEPT_IDENTITY: &str = "identity";
 #[derive(Clone)]
 struct FileRequest {
     client: reqwest::Client,
+    /// `client` following no redirect: the one a request with a token is
+    /// sent on (see [`Self::send_as`]).
+    token_client: reqwest::Client,
     token_provider: Option<Arc<dyn FileTokenProvider>>,
     outbound_scope: String,
     /// The tenant the submission belongs to, the one a token is obtained for.
@@ -1379,20 +1426,42 @@ struct FileRequest {
 impl FileRequest {
     /// Builds the GET with provider headers and (optionally) a fresh bearer
     /// token — a resume hours into a transfer must not reuse an expired one.
+    /// Sent as built, it follows redirects on the client's policy; with a
+    /// token, [`Self::send_as`] follows them itself instead.
+    #[cfg(test)]
     async fn get(
         &self,
         accept_encoding: &str,
         extra_headers: &[(header::HeaderName, String)],
     ) -> StorageResult<reqwest::RequestBuilder> {
-        let shown = &self.shown_url;
-        let mut rb = self
-            .client
-            .get(&self.url)
+        self.get_at(
+            &self.client,
+            &self.url,
+            self.with_token,
+            accept_encoding,
+            extra_headers,
+        )
+        .await
+    }
+
+    /// [`Self::get`] for `url` (the request's URL or a hop of a redirect) on
+    /// `client`, with a token obtained for `url` when `with_token`.
+    async fn get_at(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        with_token: bool,
+        accept_encoding: &str,
+        extra_headers: &[(header::HeaderName, String)],
+    ) -> StorageResult<reqwest::RequestBuilder> {
+        let shown = redact_url(url);
+        let mut rb = client
+            .get(url)
             .header(header::ACCEPT_ENCODING, accept_encoding);
         for (name, value) in extra_headers {
             rb = rb.header(name.clone(), value.as_str());
         }
-        if self.with_token {
+        if with_token {
             let Some(provider) = &self.token_provider else {
                 return Err(HttpSubmitInputFetcher::err(format!(
                     "{shown} requires an access token but no outbound auth is configured"
@@ -1404,7 +1473,7 @@ impl FileRequest {
                     self.owner.as_deref(),
                     &self.oauth_metadata_urls,
                     &self.outbound_scope,
-                    &self.url,
+                    url,
                 )
                 .await
                 .map_err(|e| {
@@ -1414,7 +1483,7 @@ impl FileRequest {
                     // request to the submitter's metadata URL.
                     let text = match e {
                         FileTokenError::Unavailable(_) => {
-                            submitter_text(self.detail_to_submitter, shown, detail)
+                            submitter_text(self.detail_to_submitter, &shown, detail)
                         }
                         FileTokenError::UntrustedProvider { .. }
                         | FileTokenError::UntrustedDestination { .. }
@@ -1438,41 +1507,98 @@ impl FileRequest {
         Ok(rb)
     }
 
-    /// Sends the GET. A transport failure is [`Retry::Transient`]; a request
-    /// that cannot even be built (no token) is [`Retry::Fatal`], and so is a
-    /// host that resolved only to refused addresses or, with a proxy set, to
-    /// any (see [`refuse_inward_name`], which runs once the request is
-    /// built). That last failure reads, to the submitter, like any other
-    /// transport failure: which name resolved inward stays in the server log.
+    /// Sends the GET (see [`Self::send_as`]).
     async fn send(
         &self,
         accept_encoding: &str,
         extra_headers: &[(header::HeaderName, String)],
     ) -> Result<reqwest::Response, Retry> {
-        let rb = self
-            .get(accept_encoding, extra_headers)
+        self.send_as("file GET", accept_encoding, extra_headers)
             .await
-            .map_err(|e| Retry::Fatal(e.to_string()))?;
-        refuse_inward_name(
-            &self.trusted_providers,
-            self.detail_to_submitter,
-            &self.url,
-            &self.shown_url,
-        )
-        .await
-        .map_err(Retry::Fatal)?;
-        rb.send().await.map_err(|e| {
-            let message = format!("file GET {} failed: {}", self.shown_url, error_chain(&e));
-            if crate::bulk_submit_egress::is_blocked_resolution(&e) {
-                Retry::Fatal(submitter_text(
-                    self.detail_to_submitter,
-                    &self.shown_url,
-                    message,
-                ))
+    }
+
+    /// Sends the GET; `what` names it in a failure. A transport failure is
+    /// [`Retry::Transient`]; a request that cannot even be built (no token)
+    /// is [`Retry::Fatal`], and so is a host that resolved only to refused
+    /// addresses or, with a proxy set, to any (see [`refuse_inward_name`],
+    /// which runs once the request is built). That last failure reads, to
+    /// the submitter, like any other transport failure: which name resolved
+    /// inward stays in the server log.
+    ///
+    /// Without a token the client follows redirects on its own policy. With
+    /// one, a redirect is followed here, at most [`MAX_REDIRECTS`] times
+    /// (#3733): each hop is checked like a hop the policy follows, a hop on
+    /// the same origin is sent with a token obtained again for the hop's URL,
+    /// so the token source's rules (the tenant's provider locations, the
+    /// token's destinations) apply to every URL that receives it, and a hop
+    /// to another origin is sent without a token, as the client would send
+    /// it, on the client that follows the rest of the chain on its own.
+    async fn send_as(
+        &self,
+        what: &str,
+        accept_encoding: &str,
+        extra_headers: &[(header::HeaderName, String)],
+    ) -> Result<reqwest::Response, Retry> {
+        let fatal = |e: StorageError| Retry::Fatal(e.to_string());
+        let mut url = self.url.clone();
+        let mut shown = self.shown_url.clone();
+        let mut with_token = self.with_token;
+        let mut hops = 0;
+        loop {
+            let client = if with_token {
+                &self.token_client
             } else {
-                Retry::Transient(message)
+                &self.client
+            };
+            let rb = self
+                .get_at(client, &url, with_token, accept_encoding, extra_headers)
+                .await
+                .map_err(fatal)?;
+            refuse_inward_name(
+                &self.trusted_providers,
+                self.detail_to_submitter,
+                &url,
+                &shown,
+            )
+            .await
+            .map_err(Retry::Fatal)?;
+            let resp = rb.send().await.map_err(|e| {
+                let message = format!("{what} {} failed: {}", self.shown_url, error_chain(&e));
+                if crate::bulk_submit_egress::is_blocked_resolution(&e) {
+                    Retry::Fatal(submitter_text(
+                        self.detail_to_submitter,
+                        &self.shown_url,
+                        message,
+                    ))
+                } else {
+                    Retry::Transient(message)
+                }
+            })?;
+            if !with_token {
+                return Ok(resp);
             }
-        })
+            let Some(next) = redirect_target(&resp) else {
+                return Ok(resp);
+            };
+            if hops >= MAX_REDIRECTS {
+                return Err(Retry::Fatal(format!(
+                    "{what} {} was redirected more than {MAX_REDIRECTS} times",
+                    self.shown_url
+                )));
+            }
+            hops += 1;
+            if let Some(reason) = self.trusted_providers.hop_refusal(next.as_str()) {
+                return Err(Retry::Fatal(format!(
+                    "{what} {} was {reason}",
+                    self.shown_url
+                )));
+            }
+            let same_origin =
+                reqwest::Url::parse(&url).is_ok_and(|current| current.origin() == next.origin());
+            with_token = same_origin;
+            url = next.to_string();
+            shown = redact_url(&url);
+        }
     }
 }
 
@@ -1926,8 +2052,9 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         let with_token = self.token_provider.is_some() && !oauth_metadata_urls.is_empty();
         self.check_source(url)?;
         let shown = redact_url(url);
-        let rb = self
-            .build_get(
+        let resp = self
+            .file_request(
+                false,
                 tenant,
                 owner,
                 url,
@@ -1935,21 +2062,12 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
                 with_token,
                 oauth_metadata_urls,
             )
-            .await?;
-        refuse_inward_name(
-            &self.trusted_providers,
-            self.detail_to_submitter(),
-            url,
-            &shown,
-        )
-        .await
-        .map_err(Self::err)?;
-        let resp = rb.send().await.map_err(|e| {
-            self.failure(
-                &shown,
-                format!("manifest GET {shown} failed: {}", error_chain(&e)),
-            )
-        })?;
+            .send_as("manifest GET", ACCEPT_GZIP, &[])
+            .await
+            .map_err(|e| match e {
+                Retry::Transient(message) => self.failure(&shown, message),
+                Retry::Fatal(message) => Self::err(message),
+            })?;
         if !resp.status().is_success() {
             return Err(self.failure(
                 &shown,
@@ -2080,7 +2198,15 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         // Identity encoding on purpose: a gzip Content-Length would be the
         // compressed size, and the ingestion counts decompressed bytes. The
         // non-decoding client sends no `Accept-Encoding` of its own.
-        let mut rb = self.stream_client.head(url);
+        // With a token the probe follows no redirect: a redirected HEAD is
+        // not a success, so the size is unknown, and the token never reaches
+        // a hop it was not obtained for (#3733).
+        let client = if requires_access_token {
+            &self.token_stream_client
+        } else {
+            &self.stream_client
+        };
+        let mut rb = client.head(url);
         if requires_access_token {
             let Some(provider) = &self.token_provider else {
                 return Ok(None);
@@ -3721,7 +3847,7 @@ mod tests {
     ) -> ResumableBody {
         let fetcher = fetcher();
         let request = fetcher.file_request(
-            &fetcher.stream_client,
+            true,
             &tenant(),
             None,
             "http://provider.example/f.ndjson?sig=secret",

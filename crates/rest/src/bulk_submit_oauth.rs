@@ -158,7 +158,7 @@ const DESTINATION_ONLY: &str = "is at an origin HFS_BULK_SUBMIT_TRUSTED_PROVIDER
      an authorization server";
 
 /// Redirect hops followed, as reqwest's default policy allows.
-const MAX_REDIRECTS: usize = 10;
+pub(crate) const MAX_REDIRECTS: usize = 10;
 
 /// Reduces a configured entry to its origin. The entry must be an absolute
 /// URL with a host and nothing after it: a path, query or fragment is
@@ -410,6 +410,22 @@ impl TrustedProviders {
                 Some(reason) => attempt.error(format!("redirected to a URL that {reason}")),
             }
         })
+    }
+
+    /// Why a redirect to `url` may not be followed, or `None` when it may:
+    /// the rule [`Self::redirect_policy`] applies to each hop, worded as it
+    /// words it, for a caller that follows redirects itself. The check that
+    /// a new host name resolves inward is left to the caller, which can
+    /// await it.
+    pub(crate) fn hop_refusal(&self, url: &str) -> Option<String> {
+        match self.refusal(url) {
+            None => None,
+            Some(_) if !self.is_empty() => Some(
+                "redirected to an origin not listed in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS"
+                    .to_string(),
+            ),
+            Some(reason) => Some(format!("redirected to a URL that {reason}")),
+        }
     }
 
     /// [`Self::require`], and with a proxy set a name that resolves to any
@@ -891,7 +907,7 @@ fn send_failure(what: &str, shown: &str, error: &reqwest::Error) -> String {
 /// against the URL that was requested, when the status is one a client
 /// follows (301, 302, 303, 307 or 308). `None` for any other response and
 /// for a redirect without a usable `Location`.
-fn redirect_target(resp: &reqwest::Response) -> Option<reqwest::Url> {
+pub(crate) fn redirect_target(resp: &reqwest::Response) -> Option<reqwest::Url> {
     if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
         return None;
     }
