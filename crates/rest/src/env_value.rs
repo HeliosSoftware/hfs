@@ -86,6 +86,8 @@ const SUBSCRIPTION_U64: &[&str] = &[
     "HFS_SUBSCRIPTION_HANDSHAKE_RETRY_MAX_MS",
     "HFS_SUBSCRIPTION_STATUS_WRITE_TIMEOUT_MS",
     "HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS",
+    "HFS_SUBSCRIPTION_WS_BIND_TIMEOUT_MS",
+    "HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS",
 ];
 
 const SUBSCRIPTION_SMTP_PORT: &str = "HFS_SUBSCRIPTION_SMTP_PORT";
@@ -210,6 +212,8 @@ mod tests {
             ("HFS_SUBSCRIPTION_SMTP_PORT", " 587 "),
             ("HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS", ""),
             ("HFS_SUBSCRIPTION_STATUS_WRITE_TIMEOUT_MS", "2500"),
+            ("HFS_SUBSCRIPTION_WS_BIND_TIMEOUT_MS", "2000"),
+            ("HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS", " 60000 "),
         ]));
         assert!(errors.is_empty(), "{errors:?}");
     }
@@ -232,6 +236,8 @@ mod tests {
             ("HFS_SUBSCRIPTION_HANDSHAKE_RETRY_MAX_MS", "x"),
             ("HFS_SUBSCRIPTION_STATUS_WRITE_TIMEOUT_MS", "5000ms"),
             ("HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS", "thirty"),
+            ("HFS_SUBSCRIPTION_WS_BIND_TIMEOUT_MS", "10s"),
+            ("HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS", "abc"),
             ("HFS_SUBSCRIPTION_SMTP_PORT", "smtp"),
         ];
         let errors = subscription_env_value_errors(lookup_in(&vars));

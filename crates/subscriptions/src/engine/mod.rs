@@ -153,6 +153,7 @@ impl SubscriptionEngine {
         );
         let ws_manager = Arc::new(
             WebSocketManager::new()
+                .with_queue_capacity(config.ws_client_queue_capacity)
                 .with_max_queued_bytes(config.ws_max_queued_bytes)
                 .with_max_queued_bytes_per_tenant(
                     config
@@ -270,6 +271,12 @@ impl SubscriptionEngine {
     /// Returns a reference to the subscription manager.
     pub fn manager(&self) -> &Arc<SubscriptionManager> {
         &self.core.manager
+    }
+
+    /// Returns the configuration the engine runs with, invalid limits already
+    /// replaced.
+    pub fn config(&self) -> &SubscriptionConfig {
+        &self.core.config
     }
 
     /// Returns a reference to the WebSocket manager.
