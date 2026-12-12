@@ -65,6 +65,8 @@ pub fn aggregate_function(
     let mut agg_context = context.create_child_context();
     agg_context.current_index = None;
 
+    let held = crate::work_budget::held_bytes();
+
     // Iterate through the items
     for (_idx, item) in items_to_aggregate.iter().enumerate().skip(start_idx) {
         // Set the special $total accumulator for this iteration.
@@ -77,6 +79,9 @@ pub fn aggregate_function(
         // Evaluate the aggregator expression. The `current_item` (Some(item)) sets the focus for $this.
         // The `agg_context` (passed as `context` to `evaluate`) provides $total via `current_aggregate_total`.
         let result = evaluate(aggregator_expr, &agg_context, Some(item))?;
+
+        // The total this result replaces is no longer held.
+        crate::work_budget::hold_result(held, &result)?;
 
         // Update the total
         total = result;

@@ -433,6 +433,7 @@ fn section(
     bounds: Bounds,
 ) -> Result<Vec<EvaluationResult>, EvaluationError> {
     let mut result = Vec::new();
+    let mut result_bytes = 0u64;
     for item in items(base) {
         let Some(composition) = composition_of(item) else {
             continue;
@@ -445,6 +446,12 @@ fn section(
             .collect();
         if bounds.within(found.len()) {
             refuse_oversized_collection("section", result.len().saturating_add(found.len()))?;
+            for found_section in &found {
+                crate::work_budget::reserve(
+                    &mut result_bytes,
+                    std::slice::from_ref(*found_section),
+                )?;
+            }
             result.extend(found.into_iter().cloned());
         }
     }
@@ -459,6 +466,7 @@ fn entry(
 ) -> Result<Vec<EvaluationResult>, EvaluationError> {
     let mut resolver = Resolver::new(doc);
     let mut result = Vec::new();
+    let mut result_bytes = 0u64;
     for item in items(base) {
         let Some(entries) = resolver.section_entries(item) else {
             continue;
@@ -471,6 +479,7 @@ fn entry(
         }
         if bounds.within(found.len()) {
             refuse_oversized_collection("entry", result.len().saturating_add(found.len()))?;
+            crate::work_budget::reserve(&mut result_bytes, &found)?;
             result.extend(found);
         }
     }

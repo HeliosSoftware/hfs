@@ -67,6 +67,7 @@ pub enum EvaluationError {
     SemanticError(String),              // Semantic validation errors
     TerminologyError(String),           // Terminology server/config failures
     TerminologyCallLimit(String),       // FHIRPATH_TERMINOLOGY_MAX_CALLS exhausted
+    DeadlineExceeded(String),           // Ran past the deadline its caller set
     Other(String),                      // Generic errors
 }
 ```
