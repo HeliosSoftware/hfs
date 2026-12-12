@@ -1151,6 +1151,7 @@ mod sof_peek_tests {
             tenant_url_routing: false,
             sessions: None,
             public_base_url: "http://localhost:8080".to_string(),
+            trusted_proxies: Default::default(),
         });
         let audit = Arc::new(AuditMiddlewareState {
             sink: Arc::new(sink.clone()),
@@ -1892,6 +1893,7 @@ mod sof_peek_tests {
             tenant_url_routing: false,
             sessions: None,
             public_base_url: "http://localhost:8080".to_string(),
+            trusted_proxies: Default::default(),
         });
         let audit = Arc::new(AuditMiddlewareState {
             sink: Arc::new(sink.clone()),
@@ -2708,6 +2710,7 @@ mod sof_peek_tests {
             tenant_url_routing: false,
             sessions: None,
             public_base_url: "http://localhost:8080".to_string(),
+            trusted_proxies: Default::default(),
         });
         let audit = Arc::new(AuditMiddlewareState {
             sink: Arc::new(sink.clone()),
@@ -3302,6 +3305,7 @@ mod sof_peek_tests {
             tenant_url_routing: false,
             sessions: None,
             public_base_url: "http://localhost:8080".to_string(),
+            trusted_proxies: Default::default(),
         });
         let audit = Arc::new(AuditMiddlewareState {
             sink: Arc::new(sink),
@@ -3695,6 +3699,7 @@ mod sof_peek_tests {
             tenant_url_routing: false,
             sessions: None,
             public_base_url: "http://localhost:8080".to_string(),
+            trusted_proxies: Default::default(),
         });
         let audit = Arc::new(AuditMiddlewareState {
             sink: Arc::new(sink.clone()),
@@ -4274,6 +4279,7 @@ mod sof_peek_tests {
             tenant_url_routing: false,
             sessions: None,
             public_base_url: "http://localhost:8080".to_string(),
+            trusted_proxies: Default::default(),
         });
         let mut config = ServerConfig::for_testing();
         config.request_timeout = 30;
