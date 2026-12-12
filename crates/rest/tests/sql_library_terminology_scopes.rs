@@ -79,6 +79,7 @@ fn server(terminology: &MockServer) -> (TestServer, tempfile::TempDir) {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let mut config = ServerConfig::for_testing();
     config.terminology_server = Some(terminology.uri());

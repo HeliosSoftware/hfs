@@ -54,7 +54,8 @@
 
 use std::fmt;
 
-use super::transaction::BundleEntryResult;
+use super::transaction::{BundleEntry, BundleEntryResult, BundleMethod};
+use crate::error::TransactionError;
 use crate::types::StoredResource;
 
 /// A single parsed entity-tag.
@@ -639,6 +640,59 @@ pub fn not_supported_entry(diagnostics: &str) -> BundleEntryResult {
             }]
         }),
     )
+}
+
+/// What a refused update-as-create says, for the single-resource endpoints and
+/// for bundle entries alike (#3611).
+///
+/// `target` is what the `PUT` addressed: `Type/id`, or `Type?criteria`. One
+/// wording covers an id never stored, a deleted resource and criteria that
+/// matched nothing, so the refusal does not say which of the three it was.
+pub fn update_create_refused_diagnostics(target: &str) -> String {
+    format!(
+        "PUT {target} found no current resource to update, and this server does not create \
+         one under a client-assigned id for this resource type (update-as-create is disabled). \
+         Create the resource with POST, which assigns its id."
+    )
+}
+
+/// Builds the `405 not-supported` bundle entry result an
+/// [`update_only`](BundleEntry::update_only) `PUT` entry is answered with when
+/// there is no current resource for it to update (#3611).
+///
+/// `405` is the status FHIR names for it: "the resource did not exist prior to
+/// the update, and the server does not allow client defined ids"
+/// (<https://hl7.org/fhir/R5/http.html#update>).
+pub fn update_create_refused_entry(target: &str) -> BundleEntryResult {
+    BundleEntryResult::error(
+        405,
+        serde_json::json!({
+            "resourceType": "OperationOutcome",
+            "issue": [{
+                "severity": "error",
+                "code": "not-supported",
+                "diagnostics": update_create_refused_diagnostics(target),
+            }]
+        }),
+    )
+}
+
+/// The typed error a transaction rolls back with when an
+/// [`update_only`](BundleEntry::update_only) entry was refused, so the REST
+/// layer can answer `405` rather than the generic `400` of an entry failure.
+///
+/// `None` for every other entry result.
+pub fn update_create_refusal(
+    index: usize,
+    entry: &BundleEntry,
+    result: &BundleEntryResult,
+) -> Option<TransactionError> {
+    (entry.update_only && entry.method == BundleMethod::Put && result.status == 405).then(|| {
+        TransactionError::UpdateCreateRefused {
+            index,
+            target: entry.url.clone(),
+        }
+    })
 }
 
 #[cfg(test)]

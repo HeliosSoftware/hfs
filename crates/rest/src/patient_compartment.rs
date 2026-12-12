@@ -27,7 +27,7 @@
 //! What a confined request may not do at all (system or type history, other
 //! patients' compartments, conditional writes, operations the handlers cannot
 //! confine) is refused by the middleware before any handler runs; see
-//! `middleware::auth::patient_compartment_path_check`.
+//! `middleware::auth::patient_compartment_check`.
 //!
 //! [`confine_query`]: PatientCompartment::confine_query
 //! [`assert_member`]: PatientCompartment::assert_member
@@ -253,7 +253,7 @@ impl PatientCompartment {
     /// compartment filter.
     ///
     /// The middleware admits only the launch patient's own compartment
-    /// (`patient_compartment_path_check`); a confined request naming any other
+    /// (`patient_compartment_check`); a confined request naming any other
     /// compartment is refused here too, rather than trusted. The path's
     /// filter confines every member type but one: the Patient compartment
     /// lists Patient through `link`, so `GET /Patient/{launch}/Patient` would

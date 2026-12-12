@@ -93,6 +93,7 @@ fn server(sessions: Option<Arc<SessionStore>>) -> TestServer {
         tenant_url_routing: false,
         sessions,
         public_base_url: "https://hfs.example.com".to_string(),
+        trusted_proxies: Default::default(),
     });
     let app = Router::new()
         .route(
