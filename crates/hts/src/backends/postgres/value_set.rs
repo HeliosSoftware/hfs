@@ -3460,20 +3460,13 @@ fn check_regex_filter_len(value: &str) -> Result<(), HtsError> {
 /// The value is compiled by the `regex` crate, as the SQLite backend does:
 /// it has no backreferences or lookaround and matches in time linear in the
 /// input. A value that is too long is refused with
-/// [`HtsError::InvalidRequest`]; an empty value, or one the `regex` crate
-/// does not accept, is refused with [`HtsError::VsInvalid`].
+/// [`HtsError::InvalidRequest`]; an empty value, one the `regex` crate does
+/// not accept, or one whose compiled program is over
+/// [`REGEX_SIZE_LIMIT`](crate::backends::regex_filter::REGEX_SIZE_LIMIT) is
+/// refused with [`HtsError::VsInvalid`].
 fn compile_regex_filter(value: &str) -> Result<regex::Regex, HtsError> {
     check_regex_filter_len(value)?;
-    if value.is_empty() {
-        return Err(HtsError::VsInvalid(
-            "ValueSet compose filter with op='regex' has an empty value".to_string(),
-        ));
-    }
-    regex::Regex::new(&format!("\\A(?:{value})\\z")).map_err(|e| {
-        HtsError::VsInvalid(format!(
-            "ValueSet compose filter has an invalid regular expression '{value}': {e}"
-        ))
-    })
+    crate::backends::regex_filter::compile(value)
 }
 
 /// What a `regex` compose filter is matched against.
@@ -3499,19 +3492,25 @@ impl RegexFilterTarget {
     /// Whether a concept row passes the filter. `property_value` is the
     /// value of the named property and is only read for
     /// [`RegexFilterTarget::Property`].
+    ///
+    /// Fails for a value longer than
+    /// [`MAX_REGEX_MATCH_LEN`](crate::backends::regex_filter::MAX_REGEX_MATCH_LEN).
     fn matches(
         self,
         regex: &regex::Regex,
         code: &str,
         display: Option<&str>,
         property_value: Option<&str>,
-    ) -> bool {
+    ) -> Result<bool, HtsError> {
         let candidate = match self {
             Self::Code => Some(code),
             Self::Display => display,
             Self::Property => property_value,
         };
-        candidate.is_some_and(|c| regex.is_match(c))
+        match candidate {
+            Some(value) => crate::backends::regex_filter::is_match(regex, value),
+            None => Ok(false),
+        }
     }
 }
 
@@ -3522,16 +3521,17 @@ const REGEX_ROW_BATCH: usize = 4096;
 /// pass a `regex` filter, in row order.
 ///
 /// Runs on a blocking thread and fails once the request that thread is
-/// working for has been dropped.
+/// working for has been dropped: the flag is read before every row. Fails
+/// for a value over the length limit, as [`RegexFilterTarget::matches`] does.
 fn match_regex_rows<'a>(
     rows: impl Iterator<Item = (&'a str, Option<&'a str>, Option<&'a str>)>,
     regex: &regex::Regex,
     target: RegexFilterTarget,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
     let mut out: Vec<(String, Option<String>)> = Vec::new();
-    for (index, (code, display, property_value)) in rows.enumerate() {
-        crate::backends::request_scope::check_every(index)?;
-        if target.matches(regex, code, display, property_value) {
+    for (code, display, property_value) in rows {
+        crate::backends::request_scope::check()?;
+        if target.matches(regex, code, display, property_value)? {
             out.push((code.to_string(), display.map(str::to_string)));
         }
     }
@@ -3627,19 +3627,69 @@ mod regex_filter_tests {
     fn each_target_matches_its_own_column() {
         let regex = compile_regex_filter("A[0-9]+").unwrap();
 
+        let matches =
+            |target: RegexFilterTarget, code: &str, display: Option<&str>, value: Option<&str>| {
+                target.matches(&regex, code, display, value).unwrap()
+            };
+
         let code = RegexFilterTarget::Code;
-        assert!(code.matches(&regex, "A12", Some("other"), None));
-        assert!(!code.matches(&regex, "B12", Some("A12"), Some("A12")));
+        assert!(matches(code, "A12", Some("other"), None));
+        assert!(!matches(code, "B12", Some("A12"), Some("A12")));
 
         let display = RegexFilterTarget::Display;
-        assert!(display.matches(&regex, "B12", Some("A12"), None));
-        assert!(!display.matches(&regex, "A12", Some("other"), Some("A12")));
-        assert!(!display.matches(&regex, "A12", None, Some("A12")));
+        assert!(matches(display, "B12", Some("A12"), None));
+        assert!(!matches(display, "A12", Some("other"), Some("A12")));
+        assert!(!matches(display, "A12", None, Some("A12")));
 
         let property = RegexFilterTarget::Property;
-        assert!(property.matches(&regex, "B12", None, Some("A12")));
-        assert!(!property.matches(&regex, "A12", Some("A12"), Some("other")));
-        assert!(!property.matches(&regex, "A12", Some("A12"), None));
+        assert!(matches(property, "B12", None, Some("A12")));
+        assert!(!matches(property, "A12", Some("A12"), Some("other")));
+        assert!(!matches(property, "A12", Some("A12"), None));
+    }
+
+    /// A pattern whose compiled program is over the size limit is refused
+    /// before any row is read (#3779).
+    #[test]
+    fn a_pattern_over_the_compiled_size_limit_is_refused_as_vs_invalid() {
+        match compile_regex_filter(r"(?:\w{1,10}){1,10}") {
+            Err(HtsError::VsInvalid(message)) => {
+                assert!(message.contains("compiles to more than"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Only the value the filter is matched against is held to the length
+    /// limit, and a longer one fails the request (#3779).
+    #[test]
+    fn a_value_over_the_length_limit_is_refused_for_its_own_target_only() {
+        let regex = compile_regex_filter("a+").unwrap();
+        let long = "a".repeat(crate::backends::regex_filter::MAX_REGEX_MATCH_LEN + 1);
+        let long = long.as_str();
+
+        let code = RegexFilterTarget::Code;
+        assert!(code.matches(&regex, "aa", Some(long), Some(long)).unwrap());
+        assert!(matches!(
+            code.matches(&regex, long, None, None),
+            Err(HtsError::TooCostly(_))
+        ));
+        assert!(matches!(
+            RegexFilterTarget::Display.matches(&regex, "aa", Some(long), None),
+            Err(HtsError::TooCostly(_))
+        ));
+        assert!(matches!(
+            RegexFilterTarget::Property.matches(&regex, "aa", None, Some(long)),
+            Err(HtsError::TooCostly(_))
+        ));
+
+        let rows: Vec<(String, Option<String>, Option<String>)> = vec![
+            ("aa".to_string(), None, None),
+            (long.to_string(), None, None),
+        ];
+        assert!(matches!(
+            matched(&rows, &regex, code),
+            Err(HtsError::TooCostly(_))
+        ));
     }
 
     /// One row per index: every third code matches `A[0-9]+`, and so does the
@@ -3676,7 +3726,7 @@ mod regex_filter_tests {
     #[test]
     fn matching_rows_in_batches_keeps_the_rows_a_single_pass_keeps() {
         let regex = compile_regex_filter("A[0-9]+").unwrap();
-        let rows = rows(3 * crate::backends::request_scope::CHECK_ITEMS + 7);
+        let rows = rows(775);
 
         for target in [
             RegexFilterTarget::Code,
@@ -3686,7 +3736,9 @@ mod regex_filter_tests {
             let expected: Vec<(String, Option<String>)> = rows
                 .iter()
                 .filter(|(code, display, value)| {
-                    target.matches(&regex, code, display.as_deref(), value.as_deref())
+                    target
+                        .matches(&regex, code, display.as_deref(), value.as_deref())
+                        .unwrap()
                 })
                 .map(|(code, display, _)| (code.clone(), display.clone()))
                 .collect();
@@ -3716,6 +3768,32 @@ mod regex_filter_tests {
             matched(&rows, &regex, RegexFilterTarget::Code),
             Err(HtsError::TooCostly(_))
         ));
+    }
+
+    /// A request dropped while its rows are being matched ends the loop at
+    /// the next row, not at a later interval (#3779).
+    #[test]
+    fn matching_stops_at_the_first_row_after_the_request_is_dropped() {
+        use std::sync::atomic::Ordering;
+
+        let regex = compile_regex_filter("A[0-9]+").unwrap();
+        let rows = rows(10);
+        let (_scope, flag) = crate::backends::request_scope::awaited_for_test();
+
+        let mut read = 0usize;
+        let outcome = match_regex_rows(
+            rows.iter().enumerate().map(|(i, (code, display, value))| {
+                read += 1;
+                if i == 3 {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                (code.as_str(), display.as_deref(), value.as_deref())
+            }),
+            &regex,
+            RegexFilterTarget::Code,
+        );
+        assert!(matches!(outcome, Err(HtsError::TooCostly(_))));
+        assert_eq!(read, 4);
     }
 
     /// A request dropped while a batch is being matched ends the matching on

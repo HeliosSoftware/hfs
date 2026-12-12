@@ -332,7 +332,7 @@ endpoints.
 | `HFS_TENANT_STRICT_VALIDATION` | `false` | Error if URL and header tenant disagree |
 | `HFS_TENANT_REQUIRE_PROVISIONED` | `false` | Reject (`404`) a request for a tenant that was not provisioned through the admin API (backends that keep a tenant registry). While this and authentication are both off, a caller chooses its tenant, so per-tenant caps do not bound it: only the shared `HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS`, `HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS` and `HFS_EXPORT_MAX_JOBS_ANONYMOUS` budgets do, and startup logs a warning saying so |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim carrying the tenant id when authentication is enabled (`helios-auth`); `HFS_JWT_TENANT_CLAIM` is refused at startup |
-| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt (`helios-auth`) |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Never serve a token without the tenant claim from the default tenant: a user token is refused `401`; a token whose scopes are all `system/` scopes keeps the cross-tenant admin API and is refused `403` on tenant-scoped routes (`helios-auth`) |
 
 ```bash
 # Via header, default
@@ -351,6 +351,7 @@ curl http://localhost:8080/clinic-a/Patient
 | `HFS_RETURN_GONE` | `true` | Return 410 Gone for deleted resources instead of 404 |
 | `HFS_ENABLE_VERSIONING` | `true` | Enable ETag versioning |
 | `HFS_REQUIRE_IF_MATCH` | `false` | Require If-Match header for updates and deletes |
+| `HFS_UPDATE_CREATE` | `true` | Whether a `PUT` may create a resource under the id the client chose (update as create): `true` (every resource type), `false` (none), `only:Patient,Group` (the listed types) or `except:Patient,Group` (every type but those). Where it is off, a `PUT` that finds no current resource to update answers `405 Method Not Allowed`, a deleted resource is not restored by a `PUT`, `/metadata` reports `updateCreate: false` for the type, and `POST` is the way to create it. Applies to `PUT [type]/[id]`, to a conditional `PUT` whose body names an id, and to `PUT` entries of batch and transaction Bundles; `$bulk-submit` loads keep the ids of their source |
 
 ## Resource Validation
 
@@ -365,9 +366,9 @@ StructureDefinitions (per tenant) become validatable profiles on write.
 | `HFS_VALIDATION_META_PROFILES` | `true` | Validate against `meta.profile` claims |
 | `HFS_VALIDATION_UNKNOWN_PROFILE` | `warn` | Unresolvable profiles: `warn`, `error`, or `ignore` |
 | `HFS_VALIDATION_CONSTRAINTS` | `true` | Evaluate FHIRPath invariants |
-| `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | `10000` | Time one resource's FHIRPath invariants may take; the ones not reached are reported as one error (`0` = no limit) |
+| `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | `10000` | Time one resource's FHIRPath invariants may take; it also ends an invariant that is running, and the ones not reached or not finished are reported as one error (`0` = no limit) |
 | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | `dom-6` | Comma-separated constraint ids to skip |
-| `HFS_VALIDATION_TERMINOLOGY` | `off` | Required-binding checks: `off` or `remote` (`ValueSet/$validate-code` against `HFS_TERMINOLOGY_SERVER`). A redirect to another scheme, host or port is not followed: the check fails with the `3xx` status, like any other failed call (#3639) |
+| `HFS_VALIDATION_TERMINOLOGY` | `off` | Required-binding checks: `off` or `remote` (`ValueSet/$validate-code` against `HFS_TERMINOLOGY_SERVER`; an answer over 1 MiB, or over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is smaller, fails the check). A redirect to another scheme, host or port is not followed: the check fails with the `3xx` status, like any other failed call (#3639) |
 | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | `3000` | Per-check terminology timeout |
 | `HFS_VALIDATION_TERMINOLOGY_FAIL` | `open` | Terminology outage posture: `open` (warn) or `closed` (error) |
 | `HFS_VALIDATION_STORED_PROFILES` | `true` | Maintain per-tenant profile registries from stored StructureDefinitions |

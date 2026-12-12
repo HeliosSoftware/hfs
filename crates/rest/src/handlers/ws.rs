@@ -25,10 +25,13 @@
 //! [`CLOSE_TIMEOUT`], so a peer that is not reading gets a dropped connection
 //! instead.
 //!
-//! A bound stream ends when the bearer token that authorized the upgrade
-//! expires: the connection is closed with code 1008 and the reason
-//! `credential-expired`, and the client binds again with a current token.
-//! Without authentication there is no token and no such deadline.
+//! A bound stream has a deadline, fixed when it is bound: the sooner of the
+//! expiry of the bearer token that authorized the upgrade and the longest
+//! lifetime a stream may have (`HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS`,
+//! #3556). At the deadline the connection is closed with code 1008 and the
+//! reason `credential-expired` or `stream-lifetime-exceeded`, and the client
+//! binds again. Without authentication there is no token, and the longest
+//! lifetime alone is the deadline.
 //!
 //! Connections that have not bound yet are limited in number
 //! (`HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS`): an upgrade past the limit
@@ -69,9 +72,6 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Code and reason of the close frame that ends a connection.
 type Closing = (u16, &'static str);
 
-/// The token that authorized the upgrade expired.
-const CREDENTIAL_EXPIRED: Closing = (1008, "credential-expired");
-
 /// The client did not keep up with its notifications.
 const CLIENT_TOO_SLOW: Closing = (1008, "client-too-slow");
 
@@ -111,8 +111,9 @@ static CLOSED_CONNECTIONS: ClosedConnections = ClosedConnections::new();
 /// The client connects to `/ws/subscriptions/bind` and then sends
 /// `bind-with-token <binding-token>` as the first message.
 ///
-/// The stream lives no longer than the bearer token of the upgrade request:
-/// it is closed when that token expires.
+/// The stream lives no longer than the bearer token of the upgrade request
+/// or the longest lifetime a stream may have: it is closed at the sooner of
+/// the two.
 pub async fn ws_bind_handler<S>(
     State(state): State<AppState<S>>,
     tenant: TenantExtractor,
@@ -186,8 +187,9 @@ fn validate_binding_token_for_request(
 ///
 /// Waits for a `bind-with-token` message, sends a handshake notification,
 /// then streams events from the subscription engine until disconnect or until
-/// `credential_expires_at`, the expiry of the token that authorized the
-/// upgrade.
+/// the stream's deadline: the sooner of `credential_expires_at`, the expiry
+/// of the token that authorized the upgrade, and the engine's longest stream
+/// lifetime counted from the bind.
 ///
 /// `unbound` is the connection's slot among those waiting to bind. It is
 /// given back once the bind message has arrived or the wait for it has ended.
@@ -241,21 +243,27 @@ async fn handle_ws_connection(
         }
     };
 
-    if credential_expires_at.is_some_and(|expires_at| expires_at <= Utc::now()) {
+    let bound_at = Utc::now();
+    if credential_expires_at.is_some_and(|expires_at| expires_at <= bound_at) {
         warn!(
             subscription_id = %subscription_id,
             "WebSocket bind refused: the token that authorized the upgrade has expired"
         );
-        close(&mut socket, CREDENTIAL_EXPIRED).await;
+        close(&mut socket, StreamEnd::CredentialExpired.closing()).await;
         return;
     }
+    let deadline = stream_deadline(
+        bound_at,
+        credential_expires_at,
+        engine.ws_max_stream_lifetime(),
+    );
 
     // Register this client with the WebSocket manager. A bind past a client
     // limit is closed with a reason naming the limit it reached.
     let (client_id, mut rx) = match engine.ws_manager().register_client_until(
         &tenant_id,
         &subscription_id,
-        credential_expires_at,
+        Some(deadline.at),
     ) {
         Ok(client) => client,
         Err(refused) => {
@@ -288,7 +296,7 @@ async fn handle_ws_connection(
                         client_id = %client_id,
                         "Failed to send handshake, client disconnected or not reading"
                     );
-                    drop(rx);
+                    rx.discard_queue();
                     ws_manager.remove_client(&tenant_id, &subscription_id, &client_id);
                     if failure == SendFailure::Stalled {
                         close(&mut socket, CLIENT_TOO_SLOW).await;
@@ -306,22 +314,24 @@ async fn handle_ws_connection(
         }
     }
 
-    let credential_expired = credential_expiry(credential_expires_at);
-    tokio::pin!(credential_expired);
+    let deadline_reached = tokio::time::sleep(time_until(deadline.at));
+    tokio::pin!(deadline_reached);
 
     // Stream notifications. WebSocket is unidirectional (server → client),
     // but we monitor the socket for close frames / disconnects. The loop ends
     // with the close frame the client is owed, if any.
     let closing = loop {
         tokio::select! {
-            // The token that authorized the upgrade expired.
-            () = &mut credential_expired => {
+            // The token that authorized the upgrade expired, or the stream
+            // has lived as long as one may.
+            () = &mut deadline_reached => {
                 warn!(
                     client_id = %client_id,
                     subscription_id = %subscription_id,
-                    "The token that bound this WebSocket client expired; closing"
+                    reason = deadline.end.close_reason(),
+                    "This WebSocket client reached the deadline of its stream; closing"
                 );
-                break Some(CREDENTIAL_EXPIRED);
+                break Some(deadline.end.closing());
             }
             // Notification from the subscription engine.
             notification = rx.recv_queued() => {
@@ -336,10 +346,10 @@ async fn handle_ws_connection(
                             client_id = %client_id,
                             "WebSocket client was released by the subscription engine; closing without delivering its backlog"
                         );
-                        break release_closing(rx.was_too_slow(), credential_expires_at);
+                        break release_closing(rx.was_too_slow(), deadline);
                     }
                     Some(notification) => {
-                        let Some(deadline) = send_deadline(
+                        let Some(send_limit) = send_deadline(
                             notification.queued_at.elapsed(),
                             send_timeout,
                             delivery_timeout,
@@ -347,13 +357,13 @@ async fn handle_ws_connection(
                             warn!(
                                 client_id = %client_id,
                                 subscription_id = %subscription_id,
-                                deadline_ms = delivery_timeout.as_millis() as u64,
-                                "A notification was not delivered to the client within the deadline after it was queued; closing"
+                                delivery_timeout_ms = delivery_timeout.as_millis() as u64,
+                                "A notification was not delivered to the client within the delivery timeout after it was queued; closing"
                             );
                             break Some(CLIENT_TOO_SLOW);
                         };
                         match Utf8Bytes::try_from(notification.payload) {
-                            Ok(msg) => match send_within_deadline(&mut socket, msg, deadline).await {
+                            Ok(msg) => match send_within_deadline(&mut socket, msg, send_limit.duration).await {
                                 Ok(()) => {}
                                 Err(SendFailure::Disconnected) => {
                                     debug!(
@@ -365,7 +375,10 @@ async fn handle_ws_connection(
                                 Err(SendFailure::Stalled) => {
                                     warn!(
                                         client_id = %client_id,
-                                        deadline_ms = deadline.as_millis() as u64,
+                                        deadline_ms = send_limit.duration.as_millis() as u64,
+                                        limit = send_limit.limit.name(),
+                                        send_timeout_ms = send_timeout.as_millis() as u64,
+                                        delivery_timeout_ms = delivery_timeout.as_millis() as u64,
                                         "Client did not accept a notification within the deadline; closing"
                                     );
                                     break Some(CLIENT_TOO_SLOW);
@@ -388,7 +401,7 @@ async fn handle_ws_connection(
                             client_id = %client_id,
                             "Notification channel closed"
                         );
-                        break release_closing(rx.was_too_slow(), credential_expires_at);
+                        break release_closing(rx.was_too_slow(), deadline);
                     }
                 }
             }
@@ -429,8 +442,10 @@ async fn handle_ws_connection(
     };
 
     // Cleanup: free the queued notifications and remove this client from the
-    // manager before the close frame, which may wait on the peer.
-    drop(rx);
+    // manager before the close frame, which may wait on the peer. The
+    // receiver itself is kept until the connection is done: it is this
+    // client's place in the bound-client limits.
+    rx.discard_queue();
     ws_manager.remove_client(&tenant_id, &subscription_id, &client_id);
     if let Some(closing) = closing {
         close(&mut socket, closing).await;
@@ -448,6 +463,32 @@ enum SendFailure {
     Stalled,
 }
 
+/// Which limit bounds the send of one notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendLimit {
+    /// `HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS`.
+    SendTimeout,
+    /// What is left of `HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS`.
+    DeliveryTimeout,
+}
+
+impl SendLimit {
+    /// The name logged when a send runs out of time.
+    fn name(self) -> &'static str {
+        match self {
+            Self::SendTimeout => "send-timeout",
+            Self::DeliveryTimeout => "delivery-timeout",
+        }
+    }
+}
+
+/// How long one send may take, and which limit set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SendDeadline {
+    duration: Duration,
+    limit: SendLimit,
+}
+
 /// How long the send of a notification that was queued `waited` ago may take:
 /// the send timeout, or what is left of the delivery timeout if that is less.
 /// `None` once nothing is left of it.
@@ -458,9 +499,21 @@ fn send_deadline(
     waited: Duration,
     send_timeout: Duration,
     delivery_timeout: Duration,
-) -> Option<Duration> {
+) -> Option<SendDeadline> {
     let remaining = delivery_timeout.saturating_sub(waited);
-    (!remaining.is_zero()).then(|| remaining.min(send_timeout))
+    if remaining.is_zero() {
+        None
+    } else if remaining < send_timeout {
+        Some(SendDeadline {
+            duration: remaining,
+            limit: SendLimit::DeliveryTimeout,
+        })
+    } else {
+        Some(SendDeadline {
+            duration: send_timeout,
+            limit: SendLimit::SendTimeout,
+        })
+    }
 }
 
 /// Sends one text frame, giving up after `deadline`: a peer that stops reading
@@ -479,12 +532,9 @@ async fn send_within_deadline(
 
 /// The close frame owed to a client the subscription engine released: none
 /// when the subscription went away.
-fn release_closing(
-    too_slow: bool,
-    credential_expires_at: Option<DateTime<Utc>>,
-) -> Option<Closing> {
-    if credential_expires_at.is_some_and(|expires_at| expires_at <= Utc::now()) {
-        Some(CREDENTIAL_EXPIRED)
+fn release_closing(too_slow: bool, deadline: StreamDeadline) -> Option<Closing> {
+    if deadline.at <= Utc::now() {
+        Some(deadline.end.closing())
     } else if too_slow {
         Some(CLIENT_TOO_SLOW)
     } else {
@@ -497,12 +547,58 @@ fn time_until(expires_at: DateTime<Utc>) -> Duration {
     (expires_at - Utc::now()).to_std().unwrap_or(Duration::ZERO)
 }
 
-/// Completes when the credential that authorized a bind expires. Never
-/// completes for a bind without one.
-async fn credential_expiry(expires_at: Option<DateTime<Utc>>) {
-    match expires_at {
-        Some(expires_at) => tokio::time::sleep(time_until(expires_at)).await,
-        None => std::future::pending().await,
+/// Why a bound stream ends at its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamEnd {
+    /// The token that authorized the upgrade expired.
+    CredentialExpired,
+    /// The stream lived as long as one may.
+    LifetimeExceeded,
+}
+
+impl StreamEnd {
+    /// The reason sent in the `1008` close frame that ends the stream.
+    fn close_reason(self) -> &'static str {
+        match self {
+            Self::CredentialExpired => "credential-expired",
+            Self::LifetimeExceeded => "stream-lifetime-exceeded",
+        }
+    }
+
+    /// The close frame that ends the stream.
+    fn closing(self) -> Closing {
+        (1008, self.close_reason())
+    }
+}
+
+/// When a bound stream ends, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamDeadline {
+    at: DateTime<Utc>,
+    end: StreamEnd,
+}
+
+/// The deadline of a stream bound at `bound_at`: the sooner of
+/// `credential_expires_at` and `bound_at + max_lifetime`. A bind without a
+/// credential has the lifetime alone.
+fn stream_deadline(
+    bound_at: DateTime<Utc>,
+    credential_expires_at: Option<DateTime<Utc>>,
+    max_lifetime: Duration,
+) -> StreamDeadline {
+    let lifetime_ends_at = chrono::Duration::from_std(max_lifetime)
+        .ok()
+        .and_then(|lifetime| bound_at.checked_add_signed(lifetime))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    match credential_expires_at {
+        Some(expires_at) if expires_at <= lifetime_ends_at => StreamDeadline {
+            at: expires_at,
+            end: StreamEnd::CredentialExpired,
+        },
+        _ => StreamDeadline {
+            at: lifetime_ends_at,
+            end: StreamEnd::LifetimeExceeded,
+        },
     }
 }
 
@@ -582,36 +678,31 @@ mod tests {
     use chrono::Utc;
 
     use super::{
-        BindingTokenRejection, CLIENT_TOO_SLOW, CREDENTIAL_EXPIRED, ClosedConnections,
-        TRIM_AFTER_CLOSED_CONNECTIONS, credential_expiry, parse_bind_with_token_message,
-        release_closing, send_deadline, time_until, validate_binding_token_for_request,
+        BindingTokenRejection, CLIENT_TOO_SLOW, ClosedConnections, SendDeadline, SendLimit,
+        StreamDeadline, StreamEnd, TRIM_AFTER_CLOSED_CONNECTIONS, parse_bind_with_token_message,
+        release_closing, send_deadline, stream_deadline, time_until,
+        validate_binding_token_for_request,
     };
-
-    #[test]
-    fn a_released_client_is_told_why_unless_its_subscription_went_away() {
-        let past = Some(Utc::now() - chrono::Duration::seconds(1));
-        let future = Some(Utc::now() + chrono::Duration::seconds(60));
-        for valid in [None, future] {
-            assert_eq!(release_closing(true, valid), Some(CLIENT_TOO_SLOW));
-            assert_eq!(release_closing(false, valid), None);
-        }
-        for too_slow in [true, false] {
-            assert_eq!(release_closing(too_slow, past), Some(CREDENTIAL_EXPIRED));
-        }
-    }
 
     #[test]
     fn a_send_is_bounded_by_both_the_send_and_the_delivery_timeout() {
         let send = Duration::from_secs(30);
         let delivery = Duration::from_secs(120);
-        assert_eq!(send_deadline(Duration::ZERO, send, delivery), Some(send));
+        let by_send = Some(SendDeadline {
+            duration: send,
+            limit: SendLimit::SendTimeout,
+        });
+        assert_eq!(send_deadline(Duration::ZERO, send, delivery), by_send);
         assert_eq!(
             send_deadline(Duration::from_secs(90), send, delivery),
-            Some(send)
+            by_send
         );
         assert_eq!(
             send_deadline(Duration::from_secs(119), send, delivery),
-            Some(Duration::from_secs(1)),
+            Some(SendDeadline {
+                duration: Duration::from_secs(1),
+                limit: SendLimit::DeliveryTimeout,
+            }),
             "what is left of the delivery timeout"
         );
         for overdue in [120, 121, 7200] {
@@ -619,6 +710,24 @@ mod tests {
                 send_deadline(Duration::from_secs(overdue), send, delivery),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn a_released_client_is_told_why_unless_its_subscription_went_away() {
+        let now = Utc::now();
+        let at = |at, end| StreamDeadline { at, end };
+        let ahead = now + chrono::Duration::seconds(60);
+        let behind = now - chrono::Duration::seconds(1);
+        for end in [StreamEnd::CredentialExpired, StreamEnd::LifetimeExceeded] {
+            assert_eq!(release_closing(true, at(ahead, end)), Some(CLIENT_TOO_SLOW));
+            assert_eq!(release_closing(false, at(ahead, end)), None);
+            for too_slow in [true, false] {
+                assert_eq!(
+                    release_closing(too_slow, at(behind, end)),
+                    Some((1008, end.close_reason()))
+                );
+            }
         }
     }
 
@@ -632,25 +741,95 @@ mod tests {
         assert!(remaining > Duration::from_secs(50) && remaining <= Duration::from_secs(60));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn credential_expiry_completes_at_the_expiry_and_never_without_one() {
-        let in_a_minute = Some(Utc::now() + chrono::Duration::seconds(60));
-        assert!(
-            tokio::time::timeout(Duration::from_secs(30), credential_expiry(in_a_minute))
-                .await
-                .is_err(),
-            "the stream is still authorized half way to the expiry"
+    #[test]
+    fn a_token_that_outlives_the_longest_lifetime_ends_the_stream_at_that_lifetime() {
+        let bound_at = Utc::now();
+        assert_eq!(
+            stream_deadline(
+                bound_at,
+                Some(bound_at + chrono::Duration::hours(48)),
+                Duration::from_secs(86_400),
+            ),
+            StreamDeadline {
+                at: bound_at + chrono::Duration::hours(24),
+                end: StreamEnd::LifetimeExceeded,
+            }
         );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(61), credential_expiry(in_a_minute))
-                .await
-                .is_ok()
+        assert_eq!(
+            stream_deadline(
+                bound_at,
+                Some(bound_at + chrono::Duration::seconds(1)),
+                Duration::from_millis(250),
+            ),
+            StreamDeadline {
+                at: bound_at + chrono::Duration::milliseconds(250),
+                end: StreamEnd::LifetimeExceeded,
+            }
         );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(86_400), credential_expiry(None))
-                .await
-                .is_err(),
-            "a bind without a credential has no deadline"
+    }
+
+    #[test]
+    fn a_token_that_expires_within_the_longest_lifetime_ends_the_stream_at_its_expiry() {
+        let bound_at = Utc::now();
+        let expires_at = bound_at + chrono::Duration::minutes(5);
+        assert_eq!(
+            stream_deadline(bound_at, Some(expires_at), Duration::from_secs(86_400)),
+            StreamDeadline {
+                at: expires_at,
+                end: StreamEnd::CredentialExpired,
+            }
+        );
+        let at_the_lifetime = bound_at + chrono::Duration::hours(24);
+        assert_eq!(
+            stream_deadline(bound_at, Some(at_the_lifetime), Duration::from_secs(86_400)),
+            StreamDeadline {
+                at: at_the_lifetime,
+                end: StreamEnd::CredentialExpired,
+            }
+        );
+    }
+
+    #[test]
+    fn a_bind_without_a_credential_ends_at_the_longest_lifetime() {
+        let bound_at = Utc::now();
+        assert_eq!(
+            stream_deadline(bound_at, None, Duration::from_secs(86_400)),
+            StreamDeadline {
+                at: bound_at + chrono::Duration::hours(24),
+                end: StreamEnd::LifetimeExceeded,
+            }
+        );
+    }
+
+    #[test]
+    fn a_lifetime_past_the_calendar_still_gives_a_deadline() {
+        let bound_at = Utc::now();
+        let expires_at = bound_at + chrono::Duration::hours(1);
+        assert_eq!(
+            stream_deadline(bound_at, None, Duration::MAX),
+            StreamDeadline {
+                at: chrono::DateTime::<Utc>::MAX_UTC,
+                end: StreamEnd::LifetimeExceeded,
+            }
+        );
+        assert_eq!(
+            stream_deadline(bound_at, Some(expires_at), Duration::MAX),
+            StreamDeadline {
+                at: expires_at,
+                end: StreamEnd::CredentialExpired,
+            }
+        );
+    }
+
+    #[test]
+    fn each_stream_end_has_a_close_reason_of_its_own() {
+        assert_eq!(
+            StreamEnd::CredentialExpired.close_reason(),
+            "credential-expired"
+        );
+        assert_eq!(
+            StreamEnd::LifetimeExceeded.close_reason(),
+            "stream-lifetime-exceeded"
         );
     }
 

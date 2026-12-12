@@ -84,7 +84,9 @@ pub struct AuthConfig {
     /// (`HFS_AUTH_REQUIRE_TENANT_CLAIM`, default `false`), instead of letting
     /// the request fall back to the default tenant. A token whose resource
     /// and operation scopes are all `system/` scopes is exempt
-    /// ([`ScopeSet::is_system_only`](crate::ScopeSet::is_system_only)).
+    /// ([`ScopeSet::is_system_only`](crate::ScopeSet::is_system_only)) from
+    /// that refusal only: the REST layer keeps it off the default tenant too,
+    /// refusing it on tenant-scoped routes.
     pub require_tenant_claim: bool,
 }
 

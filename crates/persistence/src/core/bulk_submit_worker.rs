@@ -1295,6 +1295,15 @@ pub struct DefaultSubmitWorker<Js: ?Sized, Fetcher: ?Sized, Os: ?Sized> {
     /// (`HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`). Once it is spent the
     /// remaining files are not fetched.
     failed_fetch_budget: Duration,
+    /// Most files one manifest may list, `output` and `deleted` together
+    /// (`HFS_BULK_SUBMIT_MAX_MANIFEST_FILES`). A manifest listing more
+    /// fails before any of its files is fetched.
+    max_manifest_files: u64,
+    /// Wall-clock ceiling on one run of a manifest, from the start of the run
+    /// (`HFS_BULK_SUBMIT_MAX_MANIFEST_SECS`). `None`, the default, is no
+    /// ceiling. Past it the file being read is stopped and the remaining
+    /// files are not fetched.
+    max_manifest_time: Option<Duration>,
     /// Longest NDJSON line buffered before parsing
     /// (`HFS_BULK_SUBMIT_MAX_LINE_BYTES`). `None` keeps the engine's default.
     max_line_bytes: Option<u64>,
@@ -1379,6 +1388,7 @@ struct OwnedFileRunContext {
     error_records: tokio::sync::Mutex<Vec<SubmitFileRecord>>,
     file_failures: std::sync::Mutex<Vec<(String, String)>>,
     fetch_budget: FailedFetchBudget,
+    deadline: RunDeadline,
     lease_control: LeaseControl,
 }
 
@@ -1447,6 +1457,177 @@ impl FailedFetchBudget {
                 self.budget.as_secs()
             )),
         }
+    }
+}
+
+/// The error of a run that reached its wall-clock ceiling. It is shown to the
+/// submitter.
+fn run_ceiling_message(ceiling: Duration) -> String {
+    format!(
+        "the run of this manifest reached its {} s ceiling (HFS_BULK_SUBMIT_MAX_MANIFEST_SECS)",
+        ceiling.as_secs()
+    )
+}
+
+/// The wall-clock ceiling on one run of a manifest
+/// (`HFS_BULK_SUBMIT_MAX_MANIFEST_SECS`), counted from the start of the run
+/// (#3529).
+///
+/// The minimum stream rate bounds how slowly an origin may send, not for how
+/// long: a body that never ends, or a manifest of many slow files, holds the
+/// worker for as long as the origin likes. Past the ceiling the request in
+/// flight is stopped ([`Self::reached`], [`Self::bound`]) and the files not
+/// yet started are not fetched ([`Self::refusal`]). Without a ceiling nothing
+/// here ever stops a run.
+struct RunDeadline {
+    limit: Option<(tokio::time::Instant, Duration)>,
+    skipped: AtomicU64,
+}
+
+impl RunDeadline {
+    /// A ceiling of `ceiling` on a run that starts now. A ceiling too long
+    /// to represent is no ceiling.
+    fn starting_now(ceiling: Option<Duration>) -> Self {
+        Self {
+            limit: ceiling.and_then(|ceiling| {
+                tokio::time::Instant::now()
+                    .checked_add(ceiling)
+                    .map(|at| (at, ceiling))
+            }),
+            skipped: AtomicU64::new(0),
+        }
+    }
+
+    /// Resolves, with the error to report, once the ceiling has passed.
+    /// Never resolves without a ceiling.
+    async fn reached(&self) -> String {
+        match self.limit {
+            Some((at, ceiling)) => {
+                tokio::time::sleep_until(at).await;
+                run_ceiling_message(ceiling)
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Why the next file is not fetched, once the ceiling has passed. Each
+    /// refusal is counted for [`Self::skipped_note`].
+    fn refusal(&self) -> Option<String> {
+        let (at, ceiling) = self.limit?;
+        if tokio::time::Instant::now() < at {
+            return None;
+        }
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+        Some(format!("not fetched: {}", run_ceiling_message(ceiling)))
+    }
+
+    /// The sentence the manifest's terminal message carries when files were
+    /// left unfetched.
+    fn skipped_note(&self) -> Option<String> {
+        let (_, ceiling) = self.limit?;
+        match self.skipped.load(Ordering::Relaxed) {
+            0 => None,
+            skipped => Some(format!(
+                "{skipped} file(s) were not fetched: {}",
+                run_ceiling_message(ceiling)
+            )),
+        }
+    }
+
+    /// Makes `reader` fail with a read error once the ceiling has passed,
+    /// whether the stream is stalled or still producing bytes.
+    fn bound(
+        &self,
+        reader: Box<dyn tokio::io::AsyncBufRead + Send + Unpin>,
+    ) -> Box<dyn tokio::io::AsyncBufRead + Send + Unpin> {
+        match self.limit {
+            Some((at, ceiling)) => Box::new(DeadlineReader {
+                inner: reader,
+                at,
+                ceiling,
+                timer: Box::pin(tokio::time::sleep_until(at)),
+            }),
+            None => reader,
+        }
+    }
+}
+
+/// An [`AsyncBufRead`](tokio::io::AsyncBufRead) that ends in a read error
+/// once a [`RunDeadline`] has passed.
+///
+/// The ingest sees the same thing as when an origin drops the connection:
+/// the batches already read are written, and the file fails as one that
+/// could not be read to its end. No write is cancelled.
+struct DeadlineReader {
+    inner: Box<dyn tokio::io::AsyncBufRead + Send + Unpin>,
+    at: tokio::time::Instant,
+    ceiling: Duration,
+    /// Wakes a read that is waiting on the origin when the ceiling passes.
+    timer: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl DeadlineReader {
+    fn passed(&self) -> bool {
+        tokio::time::Instant::now() >= self.at
+    }
+
+    fn error(&self) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            run_ceiling_message(self.ceiling),
+        )
+    }
+}
+
+impl tokio::io::AsyncRead for DeadlineReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.passed() {
+            return std::task::Poll::Ready(Err(this.error()));
+        }
+        match std::pin::Pin::new(&mut this.inner).poll_read(cx, buf) {
+            std::task::Poll::Pending => {
+                if this.timer.as_mut().poll(cx).is_ready() {
+                    std::task::Poll::Ready(Err(this.error()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            ready => ready,
+        }
+    }
+}
+
+impl tokio::io::AsyncBufRead for DeadlineReader {
+    fn poll_fill_buf(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<&[u8]>> {
+        let this = self.get_mut();
+        if this.passed() {
+            return std::task::Poll::Ready(Err(this.error()));
+        }
+        match std::pin::Pin::new(&mut this.inner).poll_fill_buf(cx) {
+            std::task::Poll::Pending => {
+                if this.timer.as_mut().poll(cx).is_ready() {
+                    std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        run_ceiling_message(this.ceiling),
+                    )))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            ready => ready,
+        }
+    }
+
+    fn consume(self: std::pin::Pin<&mut Self>, amt: usize) {
+        std::pin::Pin::new(&mut self.get_mut().inner).consume(amt);
     }
 }
 
@@ -1970,6 +2151,18 @@ pub const DEFAULT_MANIFEST_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
 /// Default for [`DefaultSubmitWorker::with_failed_fetch_budget`].
 pub const DEFAULT_FAILED_FETCH_BUDGET: Duration = Duration::from_secs(1800);
 
+/// Default for [`DefaultSubmitWorker::with_max_manifest_files`].
+pub const DEFAULT_MAX_MANIFEST_FILES: u64 = 10_000;
+
+/// The error of a manifest that lists more files than the cap allows. It is
+/// shown to the submitter.
+fn manifest_file_cap_message(listed: u64, max: u64) -> String {
+    format!(
+        "manifest lists {listed} files (output + deleted), more than the {max} allowed \
+         (HFS_BULK_SUBMIT_MAX_MANIFEST_FILES)"
+    )
+}
+
 /// Default for [`DefaultSubmitWorker::with_sizing_timeout`].
 pub const DEFAULT_SIZING_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -2033,6 +2226,8 @@ where
             sizing_timeout: DEFAULT_SIZING_TIMEOUT,
             max_attempts: DEFAULT_MAX_MANIFEST_ATTEMPTS,
             failed_fetch_budget: DEFAULT_FAILED_FETCH_BUDGET,
+            max_manifest_files: DEFAULT_MAX_MANIFEST_FILES,
+            max_manifest_time: None,
             max_line_bytes: None,
             batch_writers: None,
             skip_unchanged: false,
@@ -2085,6 +2280,39 @@ where
     /// charged, whatever their size.
     pub fn with_failed_fetch_budget(mut self, budget: Duration) -> Self {
         self.failed_fetch_budget = budget;
+        self
+    }
+
+    /// Sets the most files one manifest may list, `output` and `deleted`
+    /// together (`HFS_BULK_SUBMIT_MAX_MANIFEST_FILES`). Values below 1 are
+    /// treated as 1.
+    ///
+    /// A manifest listing more fails with one error artifact naming the
+    /// setting, before any of its files is sized or fetched (#3570). Each
+    /// file that fails or is skipped writes its own error artifact and
+    /// progress update, so this is also the most of those one manifest can
+    /// cause.
+    pub fn with_max_manifest_files(mut self, max_manifest_files: u64) -> Self {
+        self.max_manifest_files = max_manifest_files.max(1);
+        self
+    }
+
+    /// Sets the wall-clock ceiling on one run of a manifest, counted from the
+    /// start of the run (`HFS_BULK_SUBMIT_MAX_MANIFEST_SECS`). `None`, the
+    /// default, sets no ceiling.
+    ///
+    /// The minimum stream rate bounds how slowly an origin may send, not for
+    /// how long, so an origin sending just above it holds the worker for as
+    /// long as it likes (#3529). Past the ceiling the request in flight is
+    /// stopped: a file being read fails as one that could not be read to its
+    /// end, after the batches already read from it are written. The files
+    /// not yet started are not fetched: each is recorded as a failed file
+    /// whose error names the setting. The manifest ends `failed` and is not
+    /// run again. What it stored stays stored, and its search sync, receipts
+    /// and error artifacts are still written, which the ceiling does not
+    /// bound.
+    pub fn with_max_manifest_time(mut self, ceiling: Option<Duration>) -> Self {
+        self.max_manifest_time = ceiling;
         self
     }
 
@@ -2228,6 +2456,7 @@ where
 
     /// The body of [`Self::run_job`], without its panic guard.
     async fn run_job_unguarded(&self, lease: ManifestLease) -> StorageResult<()> {
+        let deadline = RunDeadline::starting_now(self.max_manifest_time);
         let view = match self.jobs.get_manifest_for_worker(&lease).await {
             Ok(v) => v,
             Err(LeaseError::LeaseLost { .. }) => {
@@ -2328,6 +2557,12 @@ where
                 warn_lease_lost(&lease, "fetching the manifest");
                 return Ok(());
             }
+            message = deadline.reached() => {
+                Err(StorageError::BulkSubmit(BulkSubmitError::InputStream {
+                    message,
+                    source: None,
+                }))
+            }
             fetched = tokio::time::timeout(
                 self.manifest_fetch_timeout,
                 self.fetcher.fetch_manifest(
@@ -2362,6 +2597,23 @@ where
                     .await;
             }
         };
+
+        let listed_files = u64::try_from(manifest.output.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(manifest.deleted.len()).unwrap_or(u64::MAX));
+        if listed_files > self.max_manifest_files {
+            let message = manifest_file_cap_message(listed_files, self.max_manifest_files);
+            tracing::warn!(
+                submission = %lease.submission_id,
+                manifest = %lease.manifest_id,
+                files = listed_files,
+                max = self.max_manifest_files,
+                "bulk-submit manifest lists more files than HFS_BULK_SUBMIT_MAX_MANIFEST_FILES allows; none is fetched"
+            );
+            return self
+                .fail_before_ingest(&lease, keeper, &manifest_url, &message, message.clone())
+                .await;
+        }
 
         // Apply the pre-coordinated `import` directives the Data Provider sent at
         // kickoff. `metadata` carries no processing semantics of its own — it is
@@ -2518,9 +2770,14 @@ where
                 })
                 .buffer_unordered(self.file_concurrency.max(1));
             let mut over_budget = false;
+            let mut past_ceiling = false;
             let lost = tokio::select! {
                 biased;
                 _ = keeper.lost() => true,
+                _ = deadline.reached() => {
+                    past_ceiling = true;
+                    false
+                }
                 drained = tokio::time::timeout(self.sizing_timeout, async {
                     while sizing.next().await.is_some() {}
                 }) => {
@@ -2532,6 +2789,9 @@ where
             if lost {
                 warn_lease_lost(&lease, "sizing the output files");
                 return Ok(());
+            }
+            if past_ceiling {
+                all_known.store(false, Ordering::Relaxed);
             }
             if over_budget {
                 all_known.store(false, Ordering::Relaxed);
@@ -2595,6 +2855,7 @@ where
             error_records: tokio::sync::Mutex::new(Vec::new()),
             file_failures: std::sync::Mutex::new(Vec::new()),
             fetch_budget: FailedFetchBudget::new(self.failed_fetch_budget),
+            deadline,
             lease_control,
         });
         // The share of `failed_at` that is *file*-level: a file that never
@@ -2695,7 +2956,11 @@ where
                 self.wind_down(&lease, keeper).await;
                 return Ok(());
             }
-            if let Some(reason) = file_run.fetch_budget.refusal() {
+            if let Some(reason) = file_run
+                .deadline
+                .refusal()
+                .or_else(|| file_run.fetch_budget.refusal())
+            {
                 let url = redact_url(&file.url);
                 let deleted_error = self
                     .write_manifest_error(
@@ -2710,21 +2975,31 @@ where
                 continue;
             }
             let fetch_started = tokio::time::Instant::now();
-            match self
-                .fetcher
-                .open_file_stream(
+            let opened = tokio::select! {
+                biased;
+                message = file_run.deadline.reached() => {
+                    Err(StorageError::BulkSubmit(BulkSubmitError::InputStream {
+                        message,
+                        source: None,
+                    }))
+                }
+                opened = self.fetcher.open_file_stream(
                     lease.tenant.tenant_id(),
                     &file.url,
                     &view.file_request_headers,
                     manifest.requires_access_token,
                     &view.oauth_metadata_urls,
                     view.file_encryption_key.as_ref(),
-                )
-                .await
-            {
+                ) => opened,
+            };
+            match opened {
                 Ok((reader, _)) => {
                     if let Err(e) = self
-                        .process_deleted_stream(&lease, reader, &mut deleted_refs)
+                        .process_deleted_stream(
+                            &lease,
+                            file_run.deadline.bound(reader),
+                            &mut deleted_refs,
+                        )
                         .await
                     {
                         file_run.fetch_budget.charge(fetch_started.elapsed());
@@ -2897,6 +3172,10 @@ where
         );
         let terminal = match manifest_failure_message(&file_failures, input_file_count(&manifest)) {
             Some(error_message) => {
+                let error_message = match file_run.deadline.skipped_note() {
+                    Some(note) => format!("{error_message}. {note}"),
+                    None => error_message,
+                };
                 let error_message = match file_run.fetch_budget.skipped_note() {
                     Some(note) => format!("{error_message}. {note}"),
                     None => error_message,
@@ -3851,7 +4130,11 @@ where
         }
         return Ok(());
     }
-    if let Some(reason) = run.fetch_budget.refusal() {
+    if let Some(reason) = run
+        .deadline
+        .refusal()
+        .or_else(|| run.fetch_budget.refusal())
+    {
         let url = redact_url(&context.file.url);
         tracing::debug!(
             submission = %run.lease.submission_id,
@@ -3878,17 +4161,24 @@ where
         return Ok(());
     }
     let fetch_started = tokio::time::Instant::now();
-    let (inner, file_bytes_total) = match fetcher
-        .open_file_stream(
+    let opened = tokio::select! {
+        biased;
+        message = run.deadline.reached() => {
+            Err(StorageError::BulkSubmit(BulkSubmitError::InputStream {
+                message,
+                source: None,
+            }))
+        }
+        opened = fetcher.open_file_stream(
             run.lease.tenant.tenant_id(),
             &context.file.url,
             &run.request_headers,
             run.requires_access_token,
             &run.oauth_metadata_urls,
             run.encryption_key.as_ref(),
-        )
-        .await
-    {
+        ) => opened,
+    };
+    let (inner, file_bytes_total) = match opened {
         Ok(stream) => stream,
         Err(e) => {
             run.fetch_budget.charge(fetch_started.elapsed());
@@ -3932,7 +4222,7 @@ where
         }
     }
     let stream: Box<dyn tokio::io::AsyncBufRead + Send + Unpin> = Box::new(CountingReader {
-        inner,
+        inner: run.deadline.bound(inner),
         consumed: Arc::clone(&run.progress.consumed),
     });
     let resume_after_line = run
@@ -5411,6 +5701,197 @@ mod tests {
         );
     }
 
+    /// Serves a fixed manifest and counts every request for one of its files.
+    struct CountingFetcher {
+        manifest: RemoteManifest,
+        files: std::collections::HashMap<String, Vec<u8>>,
+        opens: AtomicU64,
+        size_probes: AtomicU64,
+    }
+
+    #[async_trait]
+    impl SubmitInputFetcher for CountingFetcher {
+        async fn fetch_manifest(
+            &self,
+            _tenant: &crate::tenant::TenantId,
+            _url: &str,
+            _headers: &[(String, String)],
+            _oauth: &[String],
+            _encryption_key: Option<&Value>,
+        ) -> StorageResult<RemoteManifest> {
+            Ok(self.manifest.clone())
+        }
+
+        async fn open_file_stream(
+            &self,
+            _tenant: &crate::tenant::TenantId,
+            url: &str,
+            _headers: &[(String, String)],
+            _requires_access_token: bool,
+            _oauth: &[String],
+            _encryption_key: Option<&Value>,
+        ) -> StorageResult<(Box<dyn tokio::io::AsyncBufRead + Send + Unpin>, Option<u64>)> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            let data = self.files.get(url).cloned().unwrap_or_default();
+            Ok((
+                Box::new(tokio::io::BufReader::new(std::io::Cursor::new(data))),
+                None,
+            ))
+        }
+
+        async fn file_size(
+            &self,
+            _tenant: &crate::tenant::TenantId,
+            _url: &str,
+            _headers: &[(String, String)],
+            _requires_access_token: bool,
+            _oauth: &[String],
+        ) -> StorageResult<Option<u64>> {
+            self.size_probes.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+    }
+
+    /// A manifest of `output_files` Patient files and `deleted_files` empty
+    /// `deleted` files, run by a worker allowing `max_manifest_files`.
+    async fn run_manifest_against_the_file_cap(
+        output_files: usize,
+        deleted_files: usize,
+        max_manifest_files: u64,
+    ) -> (
+        Arc<SqliteBackend>,
+        tempfile::TempDir,
+        TenantContext,
+        SubmissionId,
+        Arc<CountingFetcher>,
+    ) {
+        let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+        backend.init_schema().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let tenant = tenant();
+        let sub = SubmissionId::generate("manifest-file-cap");
+        backend
+            .create_submission(&tenant, &sub, None)
+            .await
+            .unwrap();
+        backend
+            .add_manifest(&tenant, &sub, Some("http://provider/many.json"), None)
+            .await
+            .unwrap();
+        let lease = backend
+            .claim_next_manifest(
+                &WorkerId::new("manifest-file-cap"),
+                StdDuration::from_secs(60),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let output = stalling_files("output", output_files, Some("Patient"));
+        let files = output
+            .iter()
+            .enumerate()
+            .map(|(i, file)| {
+                (
+                    file.url.clone(),
+                    patient_lines(&format!("cap-{i}"), 1).into_bytes(),
+                )
+            })
+            .collect();
+        let fetcher = Arc::new(CountingFetcher {
+            manifest: RemoteManifest {
+                requires_access_token: false,
+                output,
+                deleted: stalling_files("deleted", deleted_files, None),
+            },
+            files,
+            opens: AtomicU64::new(0),
+            size_probes: AtomicU64::new(0),
+        });
+        let worker = DefaultSubmitWorker::new(
+            backend.clone(),
+            fetcher.clone(),
+            Arc::new(LocalFsOutputStore::new(
+                tmp.path().to_path_buf(),
+                "http://localhost",
+            )),
+            WorkerId::new("manifest-file-cap"),
+        )
+        .with_max_manifest_files(max_manifest_files);
+        worker.run_job(lease).await.unwrap();
+        (backend, tmp, tenant, sub, fetcher)
+    }
+
+    /// #3570: a manifest listing more `output` and `deleted` files than
+    /// `HFS_BULK_SUBMIT_MAX_MANIFEST_FILES` allows fails with one error naming
+    /// the setting, and none of its files is sized or fetched.
+    #[tokio::test]
+    async fn a_manifest_listing_more_files_than_the_cap_fails_with_one_error() {
+        let (backend, tmp, tenant, sub, fetcher) = run_manifest_against_the_file_cap(4, 1, 4).await;
+
+        assert_eq!(fetcher.opens.load(Ordering::Relaxed), 0);
+        assert_eq!(fetcher.size_probes.load(Ordering::Relaxed), 0);
+        assert_eq!(backend.count(&tenant, Some("Patient")).await.unwrap(), 0);
+
+        let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+        assert_eq!(manifests[0].status, ManifestStatus::Failed);
+        let message: Option<String> = backend
+            .get_connection()
+            .unwrap()
+            .query_row(
+                "SELECT publication_error_message FROM bulk_manifests
+                 WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3",
+                params![
+                    tenant.tenant_id().as_str(),
+                    sub.submitter,
+                    sub.submission_id
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let message = message.unwrap_or_default();
+        assert!(
+            message.contains("manifest lists 5 files")
+                && message.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES"),
+            "{message}"
+        );
+
+        let files = backend.list_submit_files(&tenant, &sub).await.unwrap();
+        assert_eq!(files.len(), 1, "one artifact, the error: {files:?}");
+        assert_eq!(files[0].file_type, "error");
+        let job_id = submission_output_job_id(&sub);
+        let lines = read_submit_file_lines(
+            tmp.path(),
+            tenant.tenant_id().as_str(),
+            job_id.as_str(),
+            &files[0],
+        );
+        assert_eq!(lines.len(), 1);
+        let oo: Value = serde_json::from_str(&lines[0]).unwrap();
+        let diagnostics = oo["issue"][0]["diagnostics"].as_str().unwrap();
+        assert!(
+            diagnostics.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES"),
+            "{oo}"
+        );
+    }
+
+    /// #3570: a manifest listing exactly as many files as the cap allows is
+    /// ingested as usual.
+    #[tokio::test]
+    async fn a_manifest_listing_as_many_files_as_the_cap_is_ingested() {
+        let (backend, _tmp, tenant, sub, fetcher) =
+            run_manifest_against_the_file_cap(3, 1, 4).await;
+
+        assert_eq!(fetcher.opens.load(Ordering::Relaxed), 4);
+        let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+        assert_eq!(manifests[0].status, ManifestStatus::Completed);
+        assert_eq!(backend.count(&tenant, Some("Patient")).await.unwrap(), 3);
+        let files = backend.list_submit_files(&tenant, &sub).await.unwrap();
+        assert!(
+            files.iter().all(|f| f.file_type != "error"),
+            "no error artifact: {files:?}"
+        );
+    }
+
     /// The tail of a [`StallingFetcher`] stream: nothing arrives for a while,
     /// then the stream ends, in a read error or at a clean end of file.
     struct StallThenEnd {
@@ -5664,6 +6145,307 @@ mod tests {
         assert_eq!(
             backend.count(&tenant, Some("Patient")).await.unwrap(),
             OUTPUT_FILES as u64
+        );
+    }
+
+    #[test]
+    fn a_run_without_a_ceiling_is_never_refused_and_one_past_it_always_is() {
+        let unset = RunDeadline::starting_now(None);
+        assert_eq!(unset.refusal(), None);
+        assert_eq!(unset.skipped_note(), None);
+
+        let ahead = RunDeadline::starting_now(Some(StdDuration::from_secs(3600)));
+        assert_eq!(ahead.refusal(), None);
+        assert_eq!(ahead.skipped_note(), None);
+
+        let unrepresentable = RunDeadline::starting_now(Some(StdDuration::MAX));
+        assert_eq!(unrepresentable.refusal(), None);
+
+        let passed = RunDeadline::starting_now(Some(StdDuration::ZERO));
+        let reason = passed.refusal().expect("the ceiling has passed");
+        assert!(
+            reason.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS"),
+            "{reason}"
+        );
+        assert!(passed.refusal().is_some());
+        let note = passed.skipped_note().expect("two files were refused");
+        assert!(note.starts_with("2 file(s) were not fetched"), "{note}");
+        assert!(note.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS"), "{note}");
+    }
+
+    /// A body that never ends: one empty line every few milliseconds, which
+    /// no idle timeout sees as a stall.
+    struct TrickleForever {
+        pause: std::pin::Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl tokio::io::AsyncRead for TrickleForever {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::ready!(self.pause.as_mut().poll(cx));
+            self.pause
+                .as_mut()
+                .reset(tokio::time::Instant::now() + StdDuration::from_millis(20));
+            buf.put_slice(b"\n");
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A file store whose every file is a [`TrickleForever`] body.
+    struct NeverEndingFetcher {
+        manifest: RemoteManifest,
+        opened: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SubmitInputFetcher for NeverEndingFetcher {
+        async fn fetch_manifest(
+            &self,
+            _tenant: &crate::tenant::TenantId,
+            _url: &str,
+            _headers: &[(String, String)],
+            _oauth: &[String],
+            _encryption_key: Option<&Value>,
+        ) -> StorageResult<RemoteManifest> {
+            Ok(self.manifest.clone())
+        }
+
+        async fn open_file_stream(
+            &self,
+            _tenant: &crate::tenant::TenantId,
+            url: &str,
+            _headers: &[(String, String)],
+            _requires_access_token: bool,
+            _oauth: &[String],
+            _encryption_key: Option<&Value>,
+        ) -> StorageResult<(Box<dyn tokio::io::AsyncBufRead + Send + Unpin>, Option<u64>)> {
+            self.opened.lock().unwrap().push(url.to_string());
+            Ok((
+                Box::new(tokio::io::BufReader::new(TrickleForever {
+                    pause: Box::pin(tokio::time::sleep(StdDuration::from_millis(20))),
+                })),
+                None,
+            ))
+        }
+    }
+
+    /// #3529: a file whose body keeps arriving and never ends is stopped at
+    /// the manifest's wall-clock ceiling, whichever of `output` or `deleted`
+    /// lists it. The manifest fails with an error naming the setting.
+    #[tokio::test]
+    async fn a_file_that_never_ends_is_stopped_at_the_manifest_ceiling() {
+        for (output_files, deleted_files) in [(1_usize, 0_usize), (0, 1)] {
+            let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+            backend.init_schema().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let tenant = tenant();
+            let sub = SubmissionId::generate("never-ending-file");
+            backend
+                .create_submission(&tenant, &sub, None)
+                .await
+                .unwrap();
+            backend
+                .add_manifest(&tenant, &sub, Some("http://provider/endless.json"), None)
+                .await
+                .unwrap();
+            let lease = backend
+                .claim_next_manifest(
+                    &WorkerId::new("never-ending-file"),
+                    StdDuration::from_secs(60),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let fetcher = Arc::new(NeverEndingFetcher {
+                manifest: RemoteManifest {
+                    requires_access_token: false,
+                    output: stalling_files("output", output_files, Some("Patient")),
+                    deleted: stalling_files("deleted", deleted_files, None),
+                },
+                opened: std::sync::Mutex::new(Vec::new()),
+            });
+            let worker = DefaultSubmitWorker::new(
+                backend.clone(),
+                fetcher.clone(),
+                Arc::new(LocalFsOutputStore::new(
+                    tmp.path().to_path_buf(),
+                    "http://localhost",
+                )),
+                WorkerId::new("never-ending-file"),
+            )
+            .with_max_manifest_time(Some(StdDuration::from_millis(300)));
+
+            let started = std::time::Instant::now();
+            tokio::time::timeout(StdDuration::from_secs(60), worker.run_job(lease))
+                .await
+                .expect("the run is bounded by the ceiling, not by this test")
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= StdDuration::from_millis(300),
+                "the run took {elapsed:?}"
+            );
+            assert!(
+                elapsed < StdDuration::from_secs(20),
+                "the run took {elapsed:?}"
+            );
+
+            assert_eq!(fetcher.opened.lock().unwrap().len(), 1);
+            let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+            assert_eq!(manifests[0].status, ManifestStatus::Failed);
+            let message = publication_error_message(&backend, &tenant, &sub).unwrap_or_default();
+            assert!(
+                message.contains("1 of 1 input file(s)")
+                    && message.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS"),
+                "{message}"
+            );
+            let files = backend.list_submit_files(&tenant, &sub).await.unwrap();
+            let errors: Vec<_> = files.iter().filter(|f| f.file_type == "error").collect();
+            assert_eq!(errors.len(), 1, "{files:?}");
+            let job_id = submission_output_job_id(&sub);
+            let lines = read_submit_file_lines(
+                tmp.path(),
+                tenant.tenant_id().as_str(),
+                job_id.as_str(),
+                errors[0],
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS")),
+                "{lines:?}"
+            );
+        }
+    }
+
+    const SLOW_OUTPUT_FILES: usize = 6;
+    const SLOW_DELETED_FILES: usize = 1;
+
+    /// Runs a manifest of [`SLOW_OUTPUT_FILES`] one-Patient files and
+    /// [`SLOW_DELETED_FILES`] `deleted` file, each of which stalls 400 ms
+    /// before its clean end, under `ceiling`.
+    async fn run_slow_manifest_under_a_ceiling(
+        ceiling: Option<StdDuration>,
+    ) -> (
+        Arc<SqliteBackend>,
+        TenantContext,
+        SubmissionId,
+        Arc<StallingFetcher>,
+    ) {
+        let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+        backend.init_schema().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let tenant = tenant();
+        let sub = SubmissionId::generate("manifest-ceiling");
+        backend
+            .create_submission(&tenant, &sub, None)
+            .await
+            .unwrap();
+        backend
+            .add_manifest(&tenant, &sub, Some("http://provider/slow.json"), None)
+            .await
+            .unwrap();
+        let lease = backend
+            .claim_next_manifest(
+                &WorkerId::new("manifest-ceiling"),
+                StdDuration::from_secs(60),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let output = stalling_files("output", SLOW_OUTPUT_FILES, Some("Patient"));
+        let files = output
+            .iter()
+            .enumerate()
+            .map(|(i, file)| {
+                (
+                    file.url.clone(),
+                    patient_lines(&format!("ceiling-{i}"), 1).into_bytes(),
+                )
+            })
+            .collect();
+        let fetcher = Arc::new(StallingFetcher {
+            manifest: RemoteManifest {
+                requires_access_token: false,
+                output,
+                deleted: stalling_files("deleted", SLOW_DELETED_FILES, None),
+            },
+            files,
+            stall: StdDuration::from_millis(400),
+            fail: false,
+            opened: std::sync::Mutex::new(Vec::new()),
+        });
+        let worker = DefaultSubmitWorker::new(
+            backend.clone(),
+            fetcher.clone(),
+            Arc::new(LocalFsOutputStore::new(
+                tmp.path().to_path_buf(),
+                "http://localhost",
+            )),
+            WorkerId::new("manifest-ceiling"),
+        )
+        .with_max_manifest_time(ceiling);
+        tokio::time::timeout(StdDuration::from_secs(60), worker.run_job(lease))
+            .await
+            .expect("the run ends on its own")
+            .unwrap();
+        (backend, tenant, sub, fetcher)
+    }
+
+    /// #3529: a manifest of several slow files stops at the ceiling. The
+    /// files not yet started are not opened, the manifest fails naming the
+    /// setting, and what the earlier files stored stays stored.
+    #[tokio::test]
+    async fn a_manifest_of_slow_files_stops_at_the_ceiling_and_opens_no_more() {
+        let (backend, tenant, sub, fetcher) =
+            run_slow_manifest_under_a_ceiling(Some(StdDuration::from_millis(1500))).await;
+
+        let total = SLOW_OUTPUT_FILES + SLOW_DELETED_FILES;
+        let opened = fetcher.opened.lock().unwrap().len();
+        assert!(
+            (1..=4).contains(&opened),
+            "three 400 ms files fit under the 1.5 s ceiling and a fourth starts; \
+             {opened} files were fetched"
+        );
+
+        let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+        assert_eq!(manifests[0].status, ManifestStatus::Failed);
+        let message = publication_error_message(&backend, &tenant, &sub).unwrap_or_default();
+        assert!(
+            message.contains(&format!("{} file(s) were not fetched", total - opened))
+                && message.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET"),
+            "{message}"
+        );
+
+        let stored = backend.count(&tenant, Some("Patient")).await.unwrap();
+        assert!(
+            (1..=opened as u64).contains(&stored),
+            "{stored} Patients stored from {opened} opened files"
+        );
+    }
+
+    /// #3529: the ceiling is opt-in. Without one the same slow manifest is
+    /// read to its end and completes.
+    #[tokio::test]
+    async fn a_manifest_of_slow_files_completes_when_no_ceiling_is_set() {
+        let (backend, tenant, sub, fetcher) = run_slow_manifest_under_a_ceiling(None).await;
+
+        assert_eq!(
+            fetcher.opened.lock().unwrap().len(),
+            SLOW_OUTPUT_FILES + SLOW_DELETED_FILES
+        );
+        let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+        assert_eq!(manifests[0].status, ManifestStatus::Completed);
+        assert_eq!(
+            backend.count(&tenant, Some("Patient")).await.unwrap(),
+            SLOW_OUTPUT_FILES as u64
         );
     }
 
@@ -6776,6 +7558,7 @@ mod tests {
             error_records: tokio::sync::Mutex::new(Vec::new()),
             file_failures: std::sync::Mutex::new(Vec::new()),
             fetch_budget: FailedFetchBudget::new(DEFAULT_FAILED_FETCH_BUDGET),
+            deadline: RunDeadline::starting_now(None),
             lease_control: control.clone(),
         });
         SchedulerInput { files, run }

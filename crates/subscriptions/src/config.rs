@@ -125,6 +125,11 @@ pub struct SubscriptionConfig {
     /// [`Self::ws_max_clients`].
     pub ws_max_clients_per_tenant: Option<usize>,
 
+    /// Longest a bound WebSocket stream may live. The stream is closed at
+    /// the sooner of this and the expiry of the credential that authorized
+    /// the bind, and the client binds again. Zero is replaced by the default.
+    pub ws_max_stream_lifetime: Duration,
+
     /// Maximum WebSocket connections that may be waiting to send their bind
     /// message at once. A connection holds a slot from the upgrade request
     /// until its bind message arrives or it closes; further upgrades are
@@ -206,6 +211,9 @@ pub struct SubscriptionConfig {
     pub max_subscriptions_per_tenant: usize,
 }
 
+/// Default of [`SubscriptionConfig::ws_max_stream_lifetime`]: 24 hours.
+pub const DEFAULT_WS_MAX_STREAM_LIFETIME: Duration = Duration::from_secs(86_400);
+
 /// FHIR Messaging channel configuration.
 #[derive(Debug, Clone)]
 pub struct MessagingSettings {
@@ -258,6 +266,7 @@ impl Default for SubscriptionConfig {
             ws_max_queued_bytes_per_tenant: None,
             ws_max_clients: None,
             ws_max_clients_per_tenant: None,
+            ws_max_stream_lifetime: DEFAULT_WS_MAX_STREAM_LIFETIME,
             ws_max_unbound_connections: 256,
             ws_bind_timeout: Duration::from_secs(10),
             ws_send_timeout: Duration::from_secs(30),
@@ -506,6 +515,14 @@ impl SubscriptionConfig {
                 *limit = None;
             }
         }
+        if self.ws_max_stream_lifetime.is_zero() {
+            tracing::warn!(
+                setting = "ws_max_stream_lifetime",
+                effective_secs = DEFAULT_WS_MAX_STREAM_LIFETIME.as_secs(),
+                "Invalid WebSocket stream lifetime; using default"
+            );
+            self.ws_max_stream_lifetime = DEFAULT_WS_MAX_STREAM_LIFETIME;
+        }
         self
     }
 }
@@ -746,6 +763,24 @@ mod tests {
         .normalize_dispatch_limits();
         assert_eq!(config.ws_max_clients, Some(500));
         assert_eq!(config.ws_max_clients_per_tenant, Some(50));
+    }
+
+    #[test]
+    fn the_websocket_stream_lifetime_defaults_to_a_day_and_zero_uses_the_default() {
+        let config = SubscriptionConfig::default().normalize_dispatch_limits();
+        assert_eq!(config.ws_max_stream_lifetime, Duration::from_secs(86_400));
+        let config = SubscriptionConfig {
+            ws_max_stream_lifetime: Duration::ZERO,
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(config.ws_max_stream_lifetime, Duration::from_secs(86_400));
+        let config = SubscriptionConfig {
+            ws_max_stream_lifetime: Duration::from_millis(500),
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(config.ws_max_stream_lifetime, Duration::from_millis(500));
     }
 
     #[test]
