@@ -531,6 +531,7 @@ impl SqliteTerminologyBackend {
             .map_err(|e| {
                 HtsError::StorageError(format!("Failed to create SQLite database file: {e}"))
             })?;
+        helios_persistence::backends::sqlite::warn_wide_db_files(std::path::Path::new(db_path));
         rusqlite::Connection::open(db_path)
             .and_then(|c| c.execute_batch("PRAGMA journal_mode=WAL;"))
             .map_err(|e| {
@@ -1378,5 +1379,31 @@ mod tests {
         if wal.exists() {
             assert_eq!(mode_of(&wal), 0o600);
         }
+    }
+
+    /// #3746: an existing database that other accounts can read is reported
+    /// for the startup warning and keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_wide_database_file_is_reported_and_keeps_its_mode() {
+        use helios_persistence::backends::sqlite::wide_db_files;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hts_wide.db");
+        std::fs::File::create(&db_path).unwrap();
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(wide_db_files(&db_path).len(), 1);
+
+        let _backend = SqliteTerminologyBackend::new(db_path.to_str().unwrap())
+            .expect("file-based backend should initialise");
+
+        let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        let wide = wide_db_files(&db_path);
+        assert!(
+            wide.iter().any(|f| f.path == db_path && f.mode == 0o644),
+            "{wide:?}"
+        );
     }
 }

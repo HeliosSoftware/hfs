@@ -1,12 +1,12 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../fixtures";
 import AxeBuilder from "@axe-core/playwright";
 
 // Tier 1 of the a11y strategy, mirrored from `crates/ui/e2e/tests/a11y.spec.ts`:
 // WCAG 2.2 AA is the spec, axe-core the harness. Contrast and target-size
 // verdicts differ per theme, so every route is scanned in both light and dark.
 //
-// Unlike the HFS suite this one has no `pages/fixtures` helper — the HTS specs
-// drive the bare `@playwright/test` fixtures — so the theme seed that
+// Unlike the HFS suite this one has no page objects — `../fixtures` adds only
+// the Content-Security-Policy check to `page` — so the theme seed that
 // `chrome.seedTheme()` provides there is inlined here as `seedTheme()`.
 const WCAG = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const THEMES = ["light", "dark"] as const;

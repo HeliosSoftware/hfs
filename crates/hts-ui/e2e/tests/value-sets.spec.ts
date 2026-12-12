@@ -1,4 +1,4 @@
-﻿import { expect, test } from "@playwright/test";
+﻿import { expect, test } from "../fixtures";
 
 // Phase 2 Slice C: ValueSet browser + detail with embedded `$expand`
 // workbench. Mirrors code-systems.spec.ts: walks the browser filter form,

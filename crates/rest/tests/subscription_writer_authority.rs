@@ -254,6 +254,7 @@ async fn harness(authenticated: bool) -> Harness {
             tenant_url_routing: false,
             sessions: None,
             public_base_url: "http://localhost:8080".to_string(),
+            trusted_proxies: Default::default(),
         });
         app.layer(axum::middleware::from_fn_with_state(
             auth.clone(),

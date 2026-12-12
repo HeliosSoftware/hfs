@@ -35,6 +35,25 @@ use sha2::{Digest, Sha256};
 
 use crate::config::redact_url;
 use crate::error::AuthError;
+use crate::response_body::{ReadError, read_limited, read_prefix};
+
+/// Largest OpenID Connect discovery document read, in bytes.
+const MAX_DISCOVERY_BYTES: u64 = 1024 * 1024;
+
+/// Largest 2xx token endpoint response read, in bytes.
+const MAX_TOKEN_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+/// How much of a non-2xx token endpoint response is read, in bytes. The rest
+/// is not read.
+const MAX_TOKEN_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Longest the login client waits for a connection to the IdP, TLS handshake
+/// included.
+const LOGIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest one discovery or token endpoint call may take, from connecting to
+/// the last byte of the response body. The same as the JWKS fetch.
+const LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Name of the cookie carrying the session id when the cookie is not
 /// `Secure` (plain-HTTP local development).
@@ -396,9 +415,13 @@ pub struct SessionStore {
 impl SessionStore {
     /// Creates an empty, in-process store for `config`.
     pub fn new(config: LoginConfig) -> Self {
+        Self::with_client(config, no_redirect_client())
+    }
+
+    fn with_client(config: LoginConfig, http: reqwest::Client) -> Self {
         Self {
             config,
-            http: no_redirect_client(),
+            http,
             pending: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             persistence: RwLock::new(None),
@@ -846,8 +869,9 @@ impl SessionStore {
                 AuthError::InternalError(format!("token endpoint unreachable: {}", e.without_url()))
             })?;
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
+            let body = read_prefix(response, MAX_TOKEN_ERROR_BODY_BYTES).await;
+            let body = String::from_utf8_lossy(&body).into_owned();
             let oauth_error = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
                 v.get("error_description")
                     .or_else(|| v.get("error"))
@@ -869,7 +893,24 @@ impl SessionStore {
                 "token endpoint answered {status}: {detail}"
             )));
         }
-        serde_json::from_str(&body).map_err(|e| {
+        let body = read_limited(response, MAX_TOKEN_RESPONSE_BYTES)
+            .await
+            .map_err(|e| match e {
+                ReadError::TooLarge { limit } => AuthError::ValidationError(format!(
+                    "token endpoint sent a response larger than the {limit}-byte limit"
+                )),
+                // The request timeout covers the body: a response that does
+                // not finish in time is an endpoint out of reach (#3820).
+                ReadError::Transfer(e) if e.is_timeout() => AuthError::InternalError(format!(
+                    "token endpoint unreachable: the response did not finish in time: {}",
+                    e.without_url()
+                )),
+                ReadError::Transfer(e) => AuthError::ValidationError(format!(
+                    "token endpoint sent an unreadable response: {}",
+                    e.without_url()
+                )),
+            })?;
+        serde_json::from_slice(&body).map_err(|e| {
             AuthError::ValidationError(format!("token endpoint sent an unreadable response: {e}"))
         })
     }
@@ -1146,6 +1187,9 @@ impl std::fmt::Debug for SessionStore {
 /// only clears HFS's cookie and the IdP's own SSO session signs the user
 /// straight back in on the next page.
 ///
+/// A document larger than 1 MiB is not read past that size and counts as one
+/// that cannot be fetched.
+///
 /// When the document cannot be fetched but authorize + token are explicit,
 /// login is still possible, so that degrades to a warning with no end-session
 /// endpoint rather than a startup failure; with nothing explicit there is
@@ -1167,7 +1211,7 @@ pub async fn discover_endpoints(
         "{}/.well-known/openid-configuration",
         issuer.trim_end_matches('/')
     );
-    let doc = match fetch_discovery(&url).await {
+    let doc = match fetch_discovery(&no_redirect_client(), &url).await {
         Ok(doc) => doc,
         Err(err) => {
             if let (Some(auth), Some(token)) = (&authorization_endpoint, &token_endpoint) {
@@ -1200,15 +1244,24 @@ pub async fn discover_endpoints(
 
 /// The HTTP client of the login flow. It follows no redirect: the discovery
 /// document and the tokens are read only from the configured URLs, and the
-/// client secret and authorization code are sent only there.
+/// client secret and authorization code are sent only there. A call that does
+/// not connect within [`LOGIN_CONNECT_TIMEOUT`], or is not complete, body
+/// included, within [`LOGIN_REQUEST_TIMEOUT`], fails (#3820).
 fn no_redirect_client() -> reqwest::Client {
+    login_client(LOGIN_CONNECT_TIMEOUT, LOGIN_REQUEST_TIMEOUT)
+}
+
+/// [`no_redirect_client`] with the given connect and whole-request timeouts.
+fn login_client(connect: Duration, request: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect)
+        .timeout(request)
         .build()
         .expect("failed to build the login HTTP client")
 }
 
-async fn fetch_discovery(url: &str) -> Result<Value, AuthError> {
+async fn fetch_discovery(client: &reqwest::Client, url: &str) -> Result<Value, AuthError> {
     // The URL is printed redacted, and stripped from reqwest's own error
     // text, which would otherwise repeat it whole (#2149).
     let shown = redact_url(url);
@@ -1218,7 +1271,7 @@ async fn fetch_discovery(url: &str) -> Result<Value, AuthError> {
             e.without_url()
         ))
     };
-    let response = no_redirect_client()
+    let response = client
         .get(url)
         .send()
         .await
@@ -1232,12 +1285,21 @@ async fn fetch_discovery(url: &str) -> Result<Value, AuthError> {
             response.status()
         )));
     }
-    response.json().await.map_err(|e| {
-        AuthError::InternalError(format!(
-            "OIDC discovery at {shown} unreadable: {}",
-            e.without_url()
-        ))
-    })
+    let body = read_limited(response, MAX_DISCOVERY_BYTES)
+        .await
+        .map_err(|e| {
+            AuthError::InternalError(match e {
+                ReadError::TooLarge { limit } => format!(
+                    "OIDC discovery at {shown} unreadable: the document is larger than the \
+                     {limit}-byte limit"
+                ),
+                ReadError::Transfer(e) => {
+                    format!("OIDC discovery at {shown} unreadable: {}", e.without_url())
+                }
+            })
+        })?;
+    serde_json::from_slice(&body)
+        .map_err(|e| AuthError::InternalError(format!("OIDC discovery at {shown} unreadable: {e}")))
 }
 
 /// The value of `cookie_name` in a request's `Cookie` header(s), when the
@@ -1772,13 +1834,17 @@ mod token_endpoint_tests {
     use super::*;
 
     fn config_for(server: &MockServer) -> LoginConfig {
+        config_at(&server.uri())
+    }
+
+    fn config_at(base: &str) -> LoginConfig {
         LoginConfig {
             client_id: "hfs-web".to_string(),
             client_secret: None,
             redirect_uri: "http://localhost:8080/ui/callback".to_string(),
             scopes: "openid profile email".to_string(),
-            authorization_endpoint: format!("{}/auth", server.uri()),
-            token_endpoint: format!("{}/token", server.uri()),
+            authorization_endpoint: format!("{base}/auth"),
+            token_endpoint: format!("{base}/token"),
             end_session_endpoint: None,
             cookie_secure: true,
         }
@@ -2101,6 +2167,181 @@ mod token_endpoint_tests {
         }
     }
 
+    const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+    fn grant() -> [(&'static str, String); 1] {
+        [("grant_type", "authorization_code".to_string())]
+    }
+
+    #[tokio::test]
+    async fn a_token_response_declared_above_the_limit_fails_the_exchange() {
+        use crate::response_body::test_support::padded;
+
+        let limit = MAX_TOKEN_RESPONSE_BYTES as usize;
+        let tokens = json!({"access_token": "at-1", "expires_in": 300});
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(padded(&tokens, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+            let store = SessionStore::new(config_for(&server));
+
+            let result = store.post_token(&grant()).await;
+
+            if accepted {
+                assert_eq!(result.unwrap().access_token, "at-1");
+            } else {
+                let err = result.unwrap_err();
+                assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+                assert!(
+                    err.to_string()
+                        .contains(&format!("larger than the {limit}-byte limit")),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_token_response_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+        let store = SessionStore::new(config_at(&uri));
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+
+        let err = store
+            .complete(&pending_id, &state, "the-code")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+        assert!(
+            err.to_string().contains(&format!(
+                "larger than the {MAX_TOKEN_RESPONSE_BYTES}-byte limit"
+            )),
+            "{err}"
+        );
+        assert!(store.is_empty());
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn only_the_start_of_a_token_error_body_is_read() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) =
+            chunked_body_server("503 Service Unavailable", STREAMED_BODY_BYTES).await;
+        let store = SessionStore::new(config_at(&uri));
+
+        let err = store.post_token(&grant()).await.unwrap_err();
+
+        assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+        assert!(err.to_string().contains("503"), "{err}");
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn an_oauth_error_within_the_read_limit_is_still_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "invalid_grant",
+                "error_description": "Code not valid",
+                "padding": "x".repeat(MAX_TOKEN_ERROR_BODY_BYTES / 2)
+            })))
+            .mount(&server)
+            .await;
+        let store = SessionStore::new(config_for(&server));
+
+        let err = store.post_token(&grant()).await.unwrap_err();
+
+        assert!(err.to_string().contains("Code not valid"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_discovery_document_declared_above_the_limit_fails_discovery() {
+        use crate::response_body::test_support::padded;
+
+        let limit = MAX_DISCOVERY_BYTES as usize;
+        let document = json!({
+            "authorization_endpoint": "https://idp/auth",
+            "token_endpoint": "https://idp/token"
+        });
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/.well-known/openid-configuration"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(padded(&document, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+
+            let result = discover_endpoints(&server.uri(), None, None, None).await;
+
+            if accepted {
+                let (auth, token, end) = result.unwrap();
+                assert_eq!(auth, "https://idp/auth");
+                assert_eq!(token, "https://idp/token");
+                assert!(end.is_none());
+            } else {
+                let err = result.unwrap_err();
+                assert!(matches!(err, AuthError::InternalError(_)), "{err}");
+                assert!(
+                    err.to_string()
+                        .contains(&format!("larger than the {limit}-byte limit")),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_discovery_document_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+
+        let err = discover_endpoints(&uri, None, None, None)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AuthError::InternalError(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains(&format!("larger than the {MAX_DISCOVERY_BYTES}-byte limit")),
+            "{err}"
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+
+        // With explicit endpoints the oversized document only costs the
+        // end-session endpoint.
+        let (uri, _served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+        let (auth, token, end) = discover_endpoints(
+            &uri,
+            Some("https://explicit/auth".to_string()),
+            Some("https://explicit/token".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(auth, "https://explicit/auth");
+        assert_eq!(token, "https://explicit/token");
+        assert!(end.is_none());
+    }
+
     #[tokio::test]
     async fn a_discovery_redirect_is_not_followed() {
         for status in [302u16, 307] {
@@ -2124,6 +2365,131 @@ mod token_endpoint_tests {
                 0,
                 "a {status} reached the redirect target"
             );
+        }
+    }
+
+    /// The whole-request timeout the stalled-endpoint tests run with.
+    const SHORT_TIMEOUT: Duration = Duration::from_millis(300);
+
+    /// How long a stalled-endpoint test waits before it counts the call as
+    /// unbounded.
+    const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    /// A response head and the first byte of a chunked JSON body.
+    const HEAD_THEN_ONE_BYTE: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                      Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n";
+
+    fn short_timeout_client() -> reqwest::Client {
+        login_client(SHORT_TIMEOUT, SHORT_TIMEOUT)
+    }
+
+    /// Serves one connection: reads the request head, writes `answer`, then
+    /// keeps the connection open and writes nothing more. Returns the base
+    /// URL.
+    async fn stalling_server(answer: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match socket.read(&mut buffer).await {
+                    Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                    _ => return,
+                }
+            }
+            if socket.write_all(answer.as_bytes()).await.is_err() {
+                return;
+            }
+            while matches!(socket.read(&mut buffer).await, Ok(read) if read > 0) {}
+        });
+        uri
+    }
+
+    fn assert_token_endpoint_unreachable(err: &AuthError) {
+        let AuthError::InternalError(detail) = err else {
+            panic!("expected an internal error, got {err}");
+        };
+        assert!(detail.starts_with("token endpoint unreachable"), "{detail}");
+        assert!(!detail.contains("127.0.0.1"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_token_endpoint_that_never_answers_fails_the_exchange_as_unreachable() {
+        let uri = stalling_server("").await;
+        let store = SessionStore::with_client(config_at(&uri), short_timeout_client());
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+
+        let err = tokio::time::timeout(
+            TEST_DEADLINE,
+            store.complete(&pending_id, &state, "the-code"),
+        )
+        .await
+        .expect("the code exchange is bounded in time")
+        .unwrap_err();
+
+        assert_token_endpoint_unreachable(&err);
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_token_response_whose_body_stalls_fails_the_exchange_as_unreachable() {
+        let uri = stalling_server(HEAD_THEN_ONE_BYTE).await;
+        let store = SessionStore::with_client(config_at(&uri), short_timeout_client());
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+
+        let err = tokio::time::timeout(
+            TEST_DEADLINE,
+            store.complete(&pending_id, &state, "the-code"),
+        )
+        .await
+        .expect("the code exchange is bounded in time")
+        .unwrap_err();
+
+        assert_token_endpoint_unreachable(&err);
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_against_a_stalled_token_endpoint_ends_in_bounded_time() {
+        for answer in ["", HEAD_THEN_ONE_BYTE] {
+            let uri = stalling_server(answer).await;
+            let store = SessionStore::with_client(config_at(&uri), short_timeout_client());
+            let mut session = seeded("stalled");
+            session.access_expires_at = Instant::now();
+            store.insert(session);
+
+            let outcome = tokio::time::timeout(TEST_DEADLINE, store.access_token("stalled"))
+                .await
+                .expect("the refresh is bounded in time");
+
+            assert!(matches!(outcome, AccessOutcome::NoSession), "{outcome:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discovery_endpoint_that_stalls_fails_discovery_as_unreachable() {
+        for answer in ["", HEAD_THEN_ONE_BYTE] {
+            let uri = stalling_server(answer).await;
+            let url = format!("{uri}/.well-known/openid-configuration");
+
+            let err = tokio::time::timeout(
+                TEST_DEADLINE,
+                fetch_discovery(&short_timeout_client(), &url),
+            )
+            .await
+            .expect("discovery is bounded in time")
+            .unwrap_err();
+
+            let AuthError::InternalError(detail) = &err else {
+                panic!("expected an internal error, got {err}");
+            };
+            assert!(detail.starts_with("OIDC discovery at "), "{detail}");
         }
     }
 }

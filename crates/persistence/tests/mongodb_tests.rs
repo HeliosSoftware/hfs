@@ -1123,6 +1123,7 @@ async fn mongodb_repeated_type_composite_legacy_rows_require_reindex() {
         if_none_match: None,
         if_none_exist: Some(format!("code-value-concept={value}")),
         full_url: None,
+        update_only: false,
     };
     let error = backend
         .process_transaction(
@@ -3109,6 +3110,7 @@ async fn mongodb_integration_transaction_bundle_create_and_resolve_references() 
             if_none_exist: None,
             full_url: Some("urn:uuid:new-patient".to_string()),
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -3124,6 +3126,7 @@ async fn mongodb_integration_transaction_bundle_create_and_resolve_references() 
             if_none_exist: None,
             full_url: Some("urn:uuid:new-observation".to_string()),
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -3220,6 +3223,7 @@ async fn mongodb_integration_transaction_bundle_mixed_operations_and_idempotent_
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -3234,6 +3238,7 @@ async fn mongodb_integration_transaction_bundle_mixed_operations_and_idempotent_
             if_none_exist: None,
             full_url: Some("urn:uuid:new-created".to_string()),
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Put,
@@ -3248,6 +3253,7 @@ async fn mongodb_integration_transaction_bundle_mixed_operations_and_idempotent_
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -3298,6 +3304,7 @@ async fn mongodb_integration_transaction_bundle_mixed_operations_and_idempotent_
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }];
 
     let Some(idempotent_result) = process_transaction_or_skip(
@@ -3359,6 +3366,7 @@ async fn mongodb_integration_transaction_if_none_exist_match_resolves_urn_refere
             if_none_exist: Some("identifier=http://example.org/mrn|MRN-URN-1".to_string()),
             full_url: Some("urn:uuid:patient".to_string()),
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -3374,6 +3382,7 @@ async fn mongodb_integration_transaction_if_none_exist_match_resolves_urn_refere
             if_none_exist: None,
             full_url: Some("urn:uuid:observation".to_string()),
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -3431,6 +3440,7 @@ async fn mongodb_integration_transaction_bundle_conditional_headers() {
         if_none_exist: Some("identifier=http://example.org/mrn|MRN-TX-COND-1".to_string()),
         full_url: Some("urn:uuid:conditional-create".to_string()),
         criteria: None,
+        update_only: false,
     }];
 
     let Some(first_create) = process_transaction_or_skip(
@@ -3492,6 +3502,7 @@ async fn mongodb_integration_transaction_bundle_conditional_headers() {
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }];
 
     let Some(good_if_match_result) = process_transaction_or_skip(
@@ -3519,6 +3530,7 @@ async fn mongodb_integration_transaction_bundle_conditional_headers() {
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }];
 
     match backend
@@ -3594,6 +3606,7 @@ async fn mongodb_integration_transaction_bundle_rolls_back_on_failure() {
             if_none_exist: None,
             full_url: Some("urn:uuid:rollback-created".to_string()),
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -3608,6 +3621,7 @@ async fn mongodb_integration_transaction_bundle_rolls_back_on_failure() {
             if_none_exist: None,
             full_url: Some("urn:uuid:rollback-fail".to_string()),
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -5004,6 +5018,7 @@ async fn mongodb_integration_transaction_bundle_indexes_and_clears_contained_row
         if_none_match: None,
         if_none_exist: None,
         full_url: None,
+        update_only: false,
     }];
 
     let Some(create_result) = process_transaction_or_skip(
@@ -5046,6 +5061,7 @@ async fn mongodb_integration_transaction_bundle_indexes_and_clears_contained_row
         if_none_match: None,
         if_none_exist: None,
         full_url: None,
+        update_only: false,
     }];
 
     let Some(delete_result) = process_transaction_or_skip(
@@ -18936,6 +18952,14 @@ mongodb_conditional_url_test!(
     conditional_put_creates_when_nothing_matches
 );
 mongodb_conditional_url_test!(
+    mongodb_integration_update_only_conditional_put_is_refused_when_nothing_matches,
+    update_only_conditional_put_is_refused_when_nothing_matches
+);
+mongodb_conditional_url_test!(
+    mongodb_integration_update_only_put_updates_but_never_creates_or_restores,
+    update_only_put_updates_but_never_creates_or_restores
+);
+mongodb_conditional_url_test!(
     mongodb_integration_conditional_put_with_several_matches_rolls_back,
     conditional_put_with_several_matches_rolls_back
 );
@@ -19201,6 +19225,7 @@ async fn mongodb_integration_if_none_exist_multi_param_and_semantics() {
         ),
         full_url: Some("urn:uuid:active-patient".to_string()),
         criteria: None,
+        update_only: false,
     };
 
     let Some(result) = process_transaction_or_skip(
@@ -19247,6 +19272,7 @@ async fn mongodb_integration_if_none_exist_same_transaction_read_your_writes() {
         if_none_exist: Some("identifier=http://example.org/mrn|MRN-RYW-1".to_string()),
         full_url: Some(full_url.to_string()),
         criteria: None,
+        update_only: false,
     };
 
     let Some(result) = process_transaction_or_skip(
@@ -19315,6 +19341,7 @@ async fn mongodb_integration_if_none_exist_multiple_matches_rolls_back() {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -19328,6 +19355,7 @@ async fn mongodb_integration_if_none_exist_multiple_matches_rolls_back() {
             if_none_exist: Some("identifier=http://example.org/mrn|MRN-AMB-1".to_string()),
             full_url: Some("urn:uuid:ambiguous".to_string()),
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -19405,6 +19433,7 @@ async fn mongodb_integration_if_none_exist_offloaded_search_uses_resource_scan()
         if_none_exist: Some("identifier=http://example.org/mrn|MRN-OFFL-1".to_string()),
         full_url: Some("urn:uuid:offloaded".to_string()),
         criteria: None,
+        update_only: false,
     };
 
     let Some(result) = process_transaction_or_skip(
@@ -19470,6 +19499,7 @@ async fn mongodb_integration_if_none_exist_of_only_result_parameters_is_refused(
                     if_none_exist: None,
                     full_url: None,
                     criteria: None,
+                    update_only: false,
                 },
                 BundleEntry {
                     method: BundleMethod::Post,
@@ -19480,6 +19510,7 @@ async fn mongodb_integration_if_none_exist_of_only_result_parameters_is_refused(
                     if_none_exist: Some(criteria.to_string()),
                     full_url: None,
                     criteria: None,
+                    update_only: false,
                 },
             ];
             let context = format!("offloaded={offloaded} ifNoneExist={criteria}");
@@ -19539,6 +19570,7 @@ async fn mongodb_integration_if_none_exist_broad_param_beyond_probe_limit() {
                 if_none_exist: None,
                 full_url: Some(format!("urn:uuid:noise-{i}")),
                 criteria: None,
+                update_only: false,
             })
             .collect();
         let Some(result) = process_transaction_or_skip(
@@ -19570,6 +19602,7 @@ async fn mongodb_integration_if_none_exist_broad_param_beyond_probe_limit() {
         if_none_exist: None,
         full_url: Some("urn:uuid:target-broad".to_string()),
         criteria: None,
+        update_only: false,
     };
     let Some(target_result) = process_transaction_or_skip(
         &backend,
@@ -19602,6 +19635,7 @@ async fn mongodb_integration_if_none_exist_broad_param_beyond_probe_limit() {
         if_none_exist: Some("identifier=http://example.org/mrn|TARGET-BROAD-1".to_string()),
         full_url: Some("urn:uuid:ine-broad".to_string()),
         criteria: None,
+        update_only: false,
     };
     let Some(ine_result) = process_transaction_or_skip(
         &backend,
@@ -19666,6 +19700,7 @@ async fn mongodb_integration_search_paged_intersection_correctness() {
                 if_none_match: None,
                 if_none_exist: None,
                 full_url: Some(format!("urn:uuid:male-{i}")),
+                update_only: false,
             })
             .collect();
         let Some(r) = process_transaction_or_skip(
@@ -19701,6 +19736,7 @@ async fn mongodb_integration_search_paged_intersection_correctness() {
                 if_none_match: None,
                 if_none_exist: None,
                 full_url: Some(format!("urn:uuid:female-{i}")),
+                update_only: false,
             })
             .collect();
         let Some(r) = process_transaction_or_skip(
@@ -21772,6 +21808,7 @@ async fn mongodb_integration_composite_if_none_exist_resolves_or_creates() {
         if_none_match: None,
         if_none_exist: Some("code-value-quantity=http://loinc.org|8302-2$gt160".to_string()),
         full_url: Some("urn:uuid:should-not-be-created".to_string()),
+        update_only: false,
     }];
     let Some(match_result) = process_transaction_or_skip(
         &backend,
@@ -21813,6 +21850,7 @@ async fn mongodb_integration_composite_if_none_exist_resolves_or_creates() {
         if_none_match: None,
         if_none_exist: Some("code-value-quantity=http://loinc.org|8302-2$gt300".to_string()),
         full_url: Some("urn:uuid:should-be-created".to_string()),
+        update_only: false,
     }];
     let Some(create_result) = process_transaction_or_skip(
         &backend,
@@ -22157,6 +22195,7 @@ async fn mongodb_integration_composite_multi_batch_driver_paging() {
                 if_none_match: None,
                 if_none_exist: None,
                 full_url: Some(format!("urn:uuid:matching-{i}")),
+                update_only: false,
             })
             .collect();
         let Some(r) = process_transaction_or_skip(
@@ -22196,6 +22235,7 @@ async fn mongodb_integration_composite_multi_batch_driver_paging() {
                 if_none_match: None,
                 if_none_exist: None,
                 full_url: Some(format!("urn:uuid:non-matching-{i}")),
+                update_only: false,
             })
             .collect();
         let Some(r) = process_transaction_or_skip(
@@ -22286,6 +22326,7 @@ fn i1394r1_create_entry(family: &str, identifier_value: &str, criteria: &str) ->
         if_none_match: None,
         if_none_exist: Some(criteria.to_string()),
         full_url: Some(format!("urn:uuid:i1394r1-{family}")),
+        update_only: false,
     }
 }
 
@@ -22790,6 +22831,7 @@ async fn i1394r1_offloaded_if_none_exist_read_your_writes_matches() {
         if_none_match: None,
         if_none_exist: None,
         full_url: Some("urn:uuid:i1394r1-ryw-first".to_string()),
+        update_only: false,
     };
     let conditional = i1394r1_create_entry("Second", "MRN-OTHER", "identifier=MRN-NEW-1");
 

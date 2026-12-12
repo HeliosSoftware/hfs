@@ -1,7 +1,7 @@
 //! PostgreSQL implementation of the [`SubscriptionAuthorityStore`] (#3021).
 //!
 //! One row per (tenant, Subscription id) in `subscription_authority`, created
-//! by the v58 migration: the record as JSONB, and a native `recorded_at` for
+//! by the v59 migration: the record as JSONB, and a native `recorded_at` for
 //! the bounded removal. Every operation is a single statement.
 
 use async_trait::async_trait;
@@ -13,7 +13,7 @@ use crate::core::subscription_authority::{SubscriptionAuthority, SubscriptionAut
 use crate::error::{QueryErrorExt, StorageResult};
 use crate::tenant::TenantContext;
 
-/// The v57 -> v58 migration body.
+/// The v58 -> v59 migration body.
 pub(super) const CREATE_TABLE_SQL: &str = "
     CREATE TABLE IF NOT EXISTS subscription_authority (
         tenant_id TEXT NOT NULL,

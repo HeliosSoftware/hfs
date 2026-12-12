@@ -96,6 +96,7 @@ fn server() -> TestServer {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let app = helios_rest::create_app_with_auth(
         backend,
@@ -175,7 +176,7 @@ async fn a_grant_on_another_type_reaches_no_registered_subscription() {
             .await;
         assert_eq!(
             other.status_code(),
-            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
             "{op} under another type: {}",
             other.text()
         );

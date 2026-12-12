@@ -27,6 +27,7 @@ use crate::channels::rest_hook::RestHookChannel;
 use crate::channels::websocket::WebSocketChannel;
 use crate::channels::ws_manager::WebSocketManager;
 use crate::channels::ws_token::WsBindingTokenManager;
+use crate::channels::ws_unbound::{UnboundWsRefusal, UnboundWsSlot, UnboundWsSlots};
 use crate::channels::{ChannelDispatcher, DispatchResult};
 use crate::config::SubscriptionConfig;
 use crate::evaluator::EventEvaluator;
@@ -58,8 +59,8 @@ struct EngineCore {
     ws_manager: Arc<WebSocketManager>,
     ws_channel: Arc<WebSocketChannel>,
     ws_token_manager: Arc<WsBindingTokenManager>,
-    /// One permit per WebSocket connection that may be waiting to bind.
-    ws_unbound_slots: Arc<Semaphore>,
+    /// The slots of the WebSocket connections that are waiting to bind.
+    ws_unbound_slots: UnboundWsSlots,
     email_channel: Option<Arc<EmailChannel>>,
     messaging_channel: Option<Arc<MessagingChannel>>,
     config: SubscriptionConfig,
@@ -157,6 +158,7 @@ impl SubscriptionEngine {
         );
         let ws_manager = Arc::new(
             WebSocketManager::new()
+                .with_queue_capacity(config.ws_client_queue_capacity)
                 .with_max_queued_bytes(config.ws_max_queued_bytes)
                 .with_max_queued_bytes_per_tenant(
                     config
@@ -168,7 +170,10 @@ impl SubscriptionEngine {
         );
         let ws_channel = Arc::new(WebSocketChannel::new(Arc::clone(&ws_manager)));
         let ws_token_manager = Arc::new(WsBindingTokenManager::new(config.ws_token_lifetime_secs));
-        let ws_unbound_slots = Arc::new(Semaphore::new(config.ws_max_unbound_connections));
+        let ws_unbound_slots = UnboundWsSlots::new(
+            config.ws_max_unbound_connections,
+            config.ws_unbound_connection_share(),
+        );
         let email_channel = match &config.smtp {
             Some(settings) => match EmailChannel::new(settings.clone()) {
                 Ok(ch) => Some(Arc::new(ch)),
@@ -297,9 +302,21 @@ impl SubscriptionEngine {
         &self.core.manager
     }
 
+    /// Returns the configuration the engine runs with, invalid limits already
+    /// replaced.
+    pub fn config(&self) -> &SubscriptionConfig {
+        &self.core.config
+    }
+
     /// Returns a reference to the WebSocket manager.
     pub fn ws_manager(&self) -> &Arc<WebSocketManager> {
         &self.core.ws_manager
+    }
+
+    /// Longest a bound WebSocket stream may live
+    /// (`HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS`).
+    pub fn ws_max_stream_lifetime(&self) -> std::time::Duration {
+        self.core.config.ws_max_stream_lifetime
     }
 
     /// Returns a reference to the WebSocket binding token manager.
@@ -313,15 +330,20 @@ impl SubscriptionEngine {
         &self.core.ws_token_manager
     }
 
-    /// Reserves a slot for a WebSocket connection that has not bound yet, or
-    /// returns `None` when
-    /// [`SubscriptionConfig::ws_max_unbound_connections`] connections are
-    /// already waiting to bind. The slot is held until the returned permit is
-    /// dropped.
-    pub fn try_reserve_unbound_ws_connection(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        Arc::clone(&self.core.ws_unbound_slots)
-            .try_acquire_owned()
-            .ok()
+    /// Reserves a slot for a WebSocket connection that has not bound yet.
+    ///
+    /// `peer` is an opaque key for where the connection comes from, and
+    /// `tenant` the tenant it is counted against, if any. The slot is refused
+    /// when [`SubscriptionConfig::ws_max_unbound_connections`] connections are
+    /// already waiting to bind, or when the peer or the tenant already holds
+    /// [`SubscriptionConfig::ws_unbound_connection_share`] of them. It is held
+    /// until the returned value is dropped.
+    pub fn try_reserve_unbound_ws_connection(
+        &self,
+        peer: &str,
+        tenant: Option<&str>,
+    ) -> Result<UnboundWsSlot, UnboundWsRefusal> {
+        self.core.ws_unbound_slots.try_reserve(peer, tenant)
     }
 
     /// Called after a resource write has been committed.

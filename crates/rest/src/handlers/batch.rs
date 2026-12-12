@@ -112,6 +112,9 @@ struct RestPatchValidator<'a> {
     validation: &'a crate::validation::ValidationService,
     default_fhir_version: FhirVersion,
     authority: &'a (dyn Fn(&str, &Value) -> RestResult<()> + Send + Sync),
+    /// The caller, whose `read` grant on the patched type decides whether a
+    /// validation failure keeps its issue text (see `StoredContentGrant`).
+    principal: Option<&'a Principal>,
     /// The authority refusal of the entry that failed the transaction, kept
     /// so the bundle answers with it rather than with the `422` a rejected
     /// candidate is given.
@@ -157,6 +160,8 @@ impl PatchCandidateValidator for RestPatchValidator<'_> {
         resource_type: &str,
         candidate: &Value,
     ) -> Result<(), Value> {
+        let read = StoredContentGrant::of(self.principal, resource_type);
+        let invalid = |error: RestError| read.unseen_validation_refusal(error).client_outcome().1;
         self.validation
             .check_write(
                 tenant.tenant_id().as_str(),
@@ -165,9 +170,9 @@ impl PatchCandidateValidator for RestPatchValidator<'_> {
                 candidate,
             )
             .await
-            .map_err(|error| error.client_outcome().1)?;
+            .map_err(invalid)?;
         super::sof::reject_unknown_view_definition_resource(resource_type, candidate)
-            .map_err(|error| error.client_outcome().1)?;
+            .map_err(invalid)?;
         if super::subscription_authority::is_judged(resource_type)
             && let Err(refusal) = (self.authority)(resource_type, candidate)
         {
@@ -690,6 +695,26 @@ where
                         }
                     }
                 }
+                // A PUT of a type whose ids only the server assigns may update
+                // and never create (`HFS_UPDATE_CREATE`, #3611). The executor
+                // enforces it, on the row it reads inside the transaction; this
+                // only tells it which entries. A conditional PUT carrying no id
+                // is exempt, as on `PUT [type]?[criteria]`: with no match the
+                // server assigns the id, which is a plain create.
+                if matches!(bundle_entry.method, BundleMethod::Put)
+                    && let Ok((resource_type, _)) = parse_request_url(&bundle_entry.url)
+                {
+                    bundle_entry.update_only = match &bundle_entry.resource {
+                        Some(resource) if bundle_entry.criteria.is_some() => {
+                            !super::update::conditional_update_may_create(
+                                state,
+                                &resource_type,
+                                resource,
+                            )
+                        }
+                        _ => !state.allows_update_create(&resource_type),
+                    };
+                }
 
                 // Enforce per-entry scope authorization for transactions.
                 // Transactions are atomic so any denied entry rejects the whole bundle.
@@ -1082,6 +1107,7 @@ where
         validation: state.validation(),
         default_fhir_version: state.config().default_fhir_version,
         authority: &patch_authority,
+        principal,
         authority_refusal: std::sync::Mutex::new(None),
         references: introduced_references.as_ref(),
     };
@@ -2008,6 +2034,8 @@ where
                     return entry_failure(e);
                 }
 
+                let upsert =
+                    super::update::conditional_update_may_create(state, &resource_type, &resource);
                 return match state
                     .storage()
                     .conditional_update(
@@ -2015,7 +2043,7 @@ where
                         &resource_type,
                         resource,
                         criteria,
-                        true,
+                        upsert,
                         fhir_version,
                         &if_match,
                     )
@@ -2071,12 +2099,13 @@ where
                         record_stored_profile(state, tenant, fhir_version, &stored);
                         BundleEntryResult::created(stored)
                     }
-                    // Unreachable with upsert, kept so the match stays
-                    // exhaustive over the trait's contract.
-                    Ok(ConditionalUpdateResult::NoMatch) => entry_failure(RestError::NotFound {
-                        resource_type: resource_type.clone(),
-                        id: "conditional".to_string(),
-                    }),
+                    // Only reached without upsert: the body named an id
+                    // this deployment does not let a client assign (#3611).
+                    Ok(ConditionalUpdateResult::NoMatch) => {
+                        entry_failure(RestError::UpdateCreateNotAllowed {
+                            target: format!("{resource_type}?{criteria}"),
+                        })
+                    }
                     Ok(ConditionalUpdateResult::MultipleMatches(count)) => {
                         entry_failure(RestError::MultipleMatches {
                             operation: "update".to_string(),
@@ -2162,6 +2191,22 @@ where
                     .update(tenant.context(), &held.current, resource)
                     .await
                     .map(|stored| (stored, false)),
+                // Only the server assigns ids for this type (#3611): the
+                // entry may replace a current resource and nothing else.
+                None if !state.allows_update_create(&resource_type) => {
+                    match super::update::update_existing_only(
+                        state,
+                        tenant.context(),
+                        &resource_type,
+                        &id,
+                        resource,
+                    )
+                    .await
+                    {
+                        Ok(stored) => Ok((stored, false)),
+                        Err(refused) => return entry_failure(refused),
+                    }
+                }
                 None => {
                     state
                         .storage()
@@ -2485,6 +2530,7 @@ where
         validation: state.validation(),
         default_fhir_version: state.config().default_fhir_version,
         authority: &judged_above,
+        principal,
         authority_refusal: std::sync::Mutex::new(None),
         references: None,
     };
@@ -4498,6 +4544,7 @@ fn parse_bundle_entry(mut entry: Value) -> Result<(BundleEntry, Option<String>),
             if_none_exist,
             full_url: None, // Will be set later
             criteria: None,
+            update_only: false,
         },
         full_url,
     ))
@@ -4787,6 +4834,12 @@ fn with_client_entry_indices(
                 message,
             }
         }
+        TransactionError::UpdateCreateRefused { index, target } => {
+            TransactionError::UpdateCreateRefused {
+                index: client_index(index),
+                target,
+            }
+        }
         // Names two entries, and both are positions in the executor's list.
         TransactionError::OverlappingIdentity {
             index,
@@ -5035,6 +5088,17 @@ fn transaction_error_response_parts(err: &TransactionError) -> (StatusCode, &'st
             StatusCode::PRECONDITION_FAILED,
             "conflict",
             format!("Transaction failed at entry {}: {}", index, message),
+        ),
+        // 405 + `not-supported`, as `PUT [type]/[id]` answers the same refusal
+        // outside a Bundle (#3611).
+        TransactionError::UpdateCreateRefused { index, target } => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            "not-supported",
+            format!(
+                "Transaction failed at entry {}: {}",
+                index,
+                helios_persistence::core::update_create_refused_diagnostics(target)
+            ),
         ),
         TransactionError::InvalidTransaction => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6253,6 +6317,7 @@ mod tests {
             if_none_exist: None,
             criteria: None,
             full_url: None,
+            update_only: false,
         };
         let err = TransactionError::CommitOutcomeUnknown {
             reason: "raw driver detail".to_string(),
@@ -8928,6 +8993,7 @@ mod tests {
             validation: &validation,
             default_fhir_version: FhirVersion::default(),
             authority: &refuse,
+            principal: None,
             authority_refusal: std::sync::Mutex::new(None),
             references: None,
         };
@@ -8972,6 +9038,7 @@ mod tests {
             validation: &validation,
             default_fhir_version: FhirVersion::default(),
             authority: &admit,
+            principal: None,
             authority_refusal: std::sync::Mutex::new(None),
             references: None,
         };
@@ -8995,6 +9062,7 @@ mod tests {
             validation: &validation,
             default_fhir_version: FhirVersion::default(),
             authority: &refuse,
+            principal: None,
             authority_refusal: std::sync::Mutex::new(None),
             references: None,
         };

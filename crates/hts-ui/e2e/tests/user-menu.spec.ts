@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../fixtures";
 import {
   assertLanguageRoundTrip,
   assertMenuShape,
@@ -22,7 +22,7 @@ import {
 //
 // HTS has no `pages/` layer of its own (see the note in `a11y.spec.ts`), so
 // there is no page object to hang this on; the shared module is imported
-// directly, exactly as the bare `@playwright/test` fixtures are.
+// directly.
 
 const HTS_MENU: MenuContext = {
   // The one genuine per-product difference: HFS persists the choice in
