@@ -232,7 +232,7 @@ AWS_REGION=us-east-1 \
 |---|---|---|
 | `HFS_STORAGE_BACKEND` | `sqlite` | Backend mode: `sqlite`, `sqlite-elasticsearch`, `postgres`, `postgres-elasticsearch`, `mongodb`, `mongodb-elasticsearch`, `s3`, or `s3-elasticsearch` |
 | `HFS_SERVER_PORT` | `8080` | Server port |
-| `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind. With authentication off (`HFS_AUTH_ENABLED`), any other address than loopback is logged as a warning at startup: any peer that can reach the listener can read and write every tenant's resources |
 | `HFS_BASE_URL` | `http://localhost:8080` | Public HTTP(S) base used in `Location` headers and Bundle links |
 | `HFS_DATABASE_URL` | `fhir.db` | Database URL (SQLite path or PostgreSQL connection string) |
 | `HFS_DATA_DIR` | `./data` | Directory containing FHIR data files (search parameters) |
@@ -256,7 +256,7 @@ removes trailing slashes at startup. HFS does not derive this value from
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_MAX_BODY_SIZE` | `134217728` | Max request body size (bytes; applies to the decompressed body for compressed requests). The 128 MiB default covers the largest per-patient Synthea Bundle (#1662); a batch or transaction body is parsed whole in memory, so lower it on small hosts. A bundle that size takes minutes to process (the largest, 27,056 entries, took about 2 minutes on a release build with SQLite), and `HFS_REQUEST_TIMEOUT` can answer 408 before it finishes: raise that too when posting large bundles. |
-| `HFS_REQUEST_TIMEOUT` | `30` | Request timeout (seconds). A streamed `$sql-run` (ViewDefinition subject) body is also ended when the client takes nothing of it for this long. A client that reads steadily but slowly is ended as well, because the limit is on how long the server waits to hand over the next part of the body: measured on loopback at the default, a reader at 30 kB/s was ended and one at 60 kB/s was not. Raise this value for slow consumers |
+| `HFS_REQUEST_TIMEOUT` | `30` | Request timeout (seconds). A streamed `$sql-run` (ViewDefinition subject) body that is not complete this long after the request started is ended as an aborted chunked transfer, so the limit covers the whole streamed run; use `$sql-export` for results that take longer. The body is also ended when the client takes nothing of it for this long. A client that reads steadily but slowly is ended as well, because the limit is on how long the server waits to hand over the next part of the body: measured on loopback at the default, a reader at 30 kB/s was ended and one at 60 kB/s was not. Raise this value for slow consumers |
 | `HFS_DEFAULT_PAGE_SIZE` | `20` | Default search result page size |
 | `HFS_MAX_PAGE_SIZE` | `1000` | Maximum search result page size |
 | `HFS_EVERYTHING_MAX_UNPAGED` | `10000` | Ceiling on `match` entries for an unpaged `Patient/$everything`; when reached the response is paged and carries a `next` link. |
@@ -264,6 +264,7 @@ removes trailing slashes at startup. HFS does not derive this value from
 | `HFS_ENABLE_VERSIONING` | `true` | Enable ETag versioning |
 | `HFS_RETURN_GONE` | `true` | Return `410 Gone` for deleted resources (vs `404`) |
 | `HFS_REQUIRE_IF_MATCH` | `false` | Require `If-Match` header for updates |
+| `HFS_UPDATE_CREATE` | `true` | Whether a `PUT` may create a resource under the id the client chose (update as create): `true` (every resource type), `false` (none), `only:Patient,Group` (the listed types) or `except:Patient,Group` (every type but those). Where it is off, a `PUT` that finds no current resource to update answers `405 Method Not Allowed`, a deleted resource is not restored by a `PUT`, `/metadata` reports `updateCreate: false` for the type, and `POST` is the way to create it. Applies to `PUT [type]/[id]`, to a conditional `PUT` whose body names an id, and to `PUT` entries of batch and transaction Bundles; `$bulk-submit` loads keep the ids of their source |
 
 Request bodies may be sent compressed (`Content-Encoding: gzip`, `deflate`,
 `br`, or `zstd`); unsupported encodings are rejected with `415`. Responses are
@@ -287,7 +288,7 @@ compressed when the client sends `Accept-Encoding`.
 | `HFS_TENANT_STRICT_VALIDATION` | `false` | Error if URL and header tenant disagree |
 | `HFS_TENANT_REQUIRE_PROVISIONED` | `false` | Reject (`404`) a request for a tenant that was not provisioned through the admin API (backends that keep a tenant registry). While this and authentication are both off, a caller chooses its tenant, so per-tenant caps do not bound it: only the shared `HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS`, `HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS` and `HFS_EXPORT_MAX_JOBS_ANONYMOUS` budgets do, and startup logs a warning saying so |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim carrying the tenant id when authentication is enabled (see [crates/auth/README.md](crates/auth/README.md#tenant-resolution)) |
-| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt (see [crates/auth/README.md](crates/auth/README.md#requiring-the-tenant-claim)) |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Never serve a token without the tenant claim from the default tenant: a user token is refused `401`; a token whose scopes are all `system/` scopes keeps the cross-tenant admin API and is refused `403` on tenant-scoped routes (see [crates/auth/README.md](crates/auth/README.md#requiring-the-tenant-claim)) |
 | `HFS_SEARCH_PARAM_CACHE_MAX_TENANTS` | `1024` | How many per-tenant SearchParameter registries stay cached at once; the oldest insertion is evicted past it and rebuilt on its next access. Every distinct tenant id a request names costs one base-registry clone until the hourly refresh, so set it to at least the number of active tenants, and set `HFS_TENANT_REQUIRE_PROVISIONED=true` so unknown ids never reach the cache |
 
 **Terminology**
@@ -444,7 +445,7 @@ JWT/bearer auth (`HFS_AUTH_*`, e.g. `HFS_AUTH_ENABLED`, `HFS_AUTH_JWKS_URL`, `HF
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_AUDIT_BACKEND` | `none` | [Audit backend](crates/audit/README.md#audit-sinks): `none`, `file`, `database`, or `cloudwatch`. Any other value fails startup rather than leaving audit logging off |
-| `HFS_AUDIT_FILE_PATH` | *(none)* | Required when `HFS_AUDIT_BACKEND=file`; NDJSON file path for persisted `AuditEvent` logs. On Unix the file is created `0600` and missing parent directories `0700`; existing ones keep their mode, so a log shipper that reads the file as another user needs the file or directory pre-created with the mode it wants. |
+| `HFS_AUDIT_FILE_PATH` | *(none)* | Required when `HFS_AUDIT_BACKEND=file`; NDJSON file path for persisted `AuditEvent` logs. On Unix the file is created `0600` and missing parent directories `0700`; existing ones keep their mode, so a log shipper that reads the file as another user needs the file or directory pre-created with the mode it wants. When an existing file is accessible to group or others, the server logs one warning at startup with the path and the mode and leaves the mode unchanged; run `chmod 600` on a log left by an older version unless another account must read it. |
 | `HFS_AUDIT_DATABASE_URL` | *(none)* | Optional dedicated audit database URL/path (SQLite/PostgreSQL/MongoDB families) |
 | `HFS_AUDIT_MONGODB_DATABASE` | *(none)* | Optional dedicated MongoDB database name for audit events |
 | `HFS_AUDIT_S3_BUCKET` | *(none)* | Optional dedicated S3 bucket for audit events |

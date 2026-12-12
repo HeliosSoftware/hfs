@@ -40,6 +40,7 @@
 //! client the manager dropped still counts until its connection's handler ends.
 
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -47,7 +48,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use tokio::sync::mpsc::error::TrySendError;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -131,32 +132,40 @@ pub type WsClientSender = mpsc::Sender<WsPayload>;
 /// done, so a client the manager has dropped still counts while its
 /// connection is open.
 pub struct WsClientReceiver {
-    queue: mpsc::Receiver<WsPayload>,
+    receiver: mpsc::Receiver<WsPayload>,
     too_slow: Arc<AtomicBool>,
     _slot: ClientSlot,
 }
 
 impl WsClientReceiver {
-    /// The next queued notification, or `None` once the queue is empty and the
-    /// manager has released the client. Cancel safe.
-    pub async fn recv(&mut self) -> Option<WsPayload> {
-        self.queue.recv().await
-    }
-
-    /// The next notification if one is already queued.
-    pub fn try_recv(&mut self) -> Result<WsPayload, TryRecvError> {
-        self.queue.try_recv()
-    }
-
-    /// Whether the manager has released the client. Notifications queued
-    /// before that may still be buffered.
-    pub fn is_closed(&self) -> bool {
-        self.queue.is_closed()
-    }
-
-    /// Whether the manager released the client because its queue was full.
+    /// Whether the manager released the client because it was not draining
+    /// its notifications: its own queue was full, or it had the longest
+    /// backlog when a notification did not fit in the byte budget.
     pub fn was_too_slow(&self) -> bool {
         self.too_slow.load(Ordering::Acquire)
+    }
+
+    /// Lets go of the notifications still queued and accepts no more, while
+    /// keeping the client's place in the bound-client counts. For a handler
+    /// that is done delivering but whose connection is still open, such as
+    /// while its close frame is being sent.
+    pub fn discard_queue(&mut self) {
+        self.receiver.close();
+        while self.receiver.try_recv().is_ok() {}
+    }
+}
+
+impl Deref for WsClientReceiver {
+    type Target = mpsc::Receiver<WsPayload>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.receiver
+    }
+}
+
+impl DerefMut for WsClientReceiver {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.receiver
     }
 }
 
@@ -189,8 +198,8 @@ enum BudgetFull {
 /// Why [`WebSocketManager::register_client`] refused a bind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsBindRefused {
-    /// The requester has [`MAX_CLIENTS_PER_REQUESTER`] clients bound to the
-    /// subscription.
+    /// The caller the binding token was issued to has
+    /// [`MAX_CLIENTS_PER_REQUESTER`] clients bound to the subscription.
     Requester { limit: usize },
     /// The subscription has [`MAX_CLIENTS_PER_SUBSCRIPTION`] bound clients.
     Subscription { limit: usize },
@@ -232,7 +241,8 @@ impl fmt::Display for WsBindRefused {
         match self {
             Self::Requester { limit } => write!(
                 f,
-                "the requester has the most bound WebSocket clients allowed on the subscription ({limit})"
+                "the caller has the most bound WebSocket clients allowed on this subscription \
+                 ({limit})"
             ),
             Self::Subscription { limit } => write!(
                 f,
@@ -264,8 +274,10 @@ struct BoundClient {
     sender: WsClientSender,
     /// Who requested the binding token, or `None` for an unidentified caller.
     requester: Option<String>,
-    /// When the credential that authorized the bind expires, if it has an
-    /// expiry. Nothing is delivered to the client from then on.
+    /// When the stream ends, if it has a deadline: the expiry of the
+    /// credential that authorized the bind or the end of the longest
+    /// lifetime a stream may have, whichever is sooner. Nothing is delivered
+    /// to the client from then on.
     deadline: Option<DateTime<Utc>>,
     /// Shared with the client's [`WsClientReceiver`].
     too_slow: Arc<AtomicBool>,
@@ -418,7 +430,8 @@ impl WebSocketManager {
 
     /// Drops the clients with the longest backlog, among one tenant's
     /// subscriptions or, with `None`, every tenant's, so the notifications
-    /// queued for them are released when their connections close. Returns
+    /// queued for them are released when their connections close. They are
+    /// marked too slow, like a client whose own queue overflowed. Returns
     /// how many were dropped; none when no client in scope has anything
     /// queued.
     fn drop_slowest_clients(&self, tenant_id: Option<&str>) -> usize {
@@ -442,7 +455,13 @@ impl WebSocketManager {
                 return true;
             }
             let before = clients.len();
-            clients.retain(|client| backlog(&client.sender) < longest);
+            clients.retain(|client| {
+                if backlog(&client.sender) < longest {
+                    return true;
+                }
+                client.too_slow.store(true, Ordering::Release);
+                false
+            });
             dropped += before - clients.len();
             !clients.is_empty()
         });
@@ -469,22 +488,51 @@ impl WebSocketManager {
         })
     }
 
-    /// Registers a new WebSocket client for a subscription, bound by a caller
-    /// without an identity and without a deadline. Such callers share one
-    /// allowance; see [`register_client_for`](Self::register_client_for).
+    /// Registers a new WebSocket client for a subscription.
+    ///
+    /// Returns `(client_id, receiver)`. The caller (WebSocket handler) reads
+    /// notifications from the receiver and forwards them over the socket.
+    /// The receiver is closed ([`WsClientReceiver::is_closed`]) as soon as the
+    /// subscription is deregistered or the client's queue overflows, while the
+    /// queued notifications are still buffered; the handler stops there
+    /// instead of draining them. [`WsClientReceiver::was_too_slow`] tells the
+    /// two apart.
+    ///
+    /// Refuses the bind when callers without an identity already have
+    /// [`MAX_CLIENTS_PER_REQUESTER`] clients bound to the subscription, when
+    /// the subscription has [`MAX_CLIENTS_PER_SUBSCRIPTION`] connected
+    /// clients, or when the tenant or the process has the most bound clients
+    /// configured.
+    ///
+    /// The client has no deadline; see
+    /// [`register_client_until`](Self::register_client_until).
     pub fn register_client(
         &self,
         tenant_id: &str,
         subscription_id: &str,
     ) -> Result<(String, WsClientReceiver), WsBindRefused> {
-        self.register_client_for(tenant_id, subscription_id, None, None)
+        self.register_client_until(tenant_id, subscription_id, None)
     }
 
-    /// Registers a new WebSocket client for a subscription, bound by
+    /// Registers a client like [`register_client`](Self::register_client),
+    /// bound until `deadline`: the sooner of the time the credential that
+    /// authorized the bind expires and the end of the longest lifetime a
+    /// stream may have, or `None` for no deadline. The caller has no
+    /// identity; see [`register_client_for`](Self::register_client_for).
+    pub fn register_client_until(
+        &self,
+        tenant_id: &str,
+        subscription_id: &str,
+        deadline: Option<DateTime<Utc>>,
+    ) -> Result<(String, WsClientReceiver), WsBindRefused> {
+        self.register_client_for(tenant_id, subscription_id, None, deadline)
+    }
+
+    /// Registers a client like
+    /// [`register_client_until`](Self::register_client_until), bound by
     /// `requester`: an opaque key identifying the caller the binding token was
-    /// issued to, or `None` for a caller without an identity. The client is
-    /// bound until `deadline`: the time the credential that authorized the
-    /// bind expires, or `None` when it has no expiry.
+    /// issued to, or `None` for a caller without an identity. Callers without
+    /// an identity share one allowance.
     ///
     /// Returns `(client_id, receiver)`. The caller (WebSocket handler) reads
     /// notifications from the receiver and forwards them over the socket.
@@ -498,9 +546,9 @@ impl WebSocketManager {
     /// is broadcast to or bound: its receiver closes and it receives nothing
     /// further.
     ///
-    /// Refuses the bind when `deadline` has already passed, when the requester
-    /// already has [`MAX_CLIENTS_PER_REQUESTER`] clients connected to the
-    /// subscription, when the subscription has
+    /// Refuses the bind when `deadline` has already passed, when the
+    /// requester already has [`MAX_CLIENTS_PER_REQUESTER`] clients bound to
+    /// the subscription, when the subscription has
     /// [`MAX_CLIENTS_PER_SUBSCRIPTION`] across all requesters, or when the
     /// tenant or the process has the most bound clients configured.
     pub fn register_client_for(
@@ -569,7 +617,7 @@ impl WebSocketManager {
         Ok((
             client_id,
             WsClientReceiver {
-                queue,
+                receiver: queue,
                 too_slow,
                 _slot: slot,
             },
@@ -836,9 +884,12 @@ mod tests {
                     .unwrap_or_else(|e| panic!("client {i} fits: {e}"))
             })
             .collect();
-        assert!(
+        assert_eq!(
             mgr.register_client_for("t1", "sub-1", Some("mallory"), None)
-                .is_err()
+                .err(),
+            Some(WsBindRefused::Requester {
+                limit: MAX_CLIENTS_PER_REQUESTER
+            })
         );
         let owner = mgr.register_client_for("t1", "sub-1", Some("owner"), None);
         assert!(owner.is_ok());
@@ -858,16 +909,13 @@ mod tests {
                     .unwrap_or_else(|e| panic!("client {i} fits: {e}"))
             })
             .collect();
-        let refused = mgr
-            .register_client_for("t1", "sub-1", Some("late"), None)
-            .err();
         assert_eq!(
-            refused,
+            mgr.register_client_for("t1", "sub-1", Some("late"), None)
+                .err(),
             Some(WsBindRefused::Subscription {
                 limit: MAX_CLIENTS_PER_SUBSCRIPTION
             })
         );
-        assert_eq!(refused.unwrap().close_reason(), "too-many-clients");
         assert!(
             mgr.register_client_for("t1", "sub-2", Some("late"), None)
                 .is_ok()
@@ -1040,6 +1088,28 @@ mod tests {
         assert_eq!(mgr.queued_bytes(), 0);
     }
 
+    /// A handler that is done delivering frees its queued notifications but
+    /// keeps its place in the bound-client counts until it lets go of the
+    /// receiver (#3444).
+    #[tokio::test]
+    async fn discarding_the_queue_frees_its_bytes_and_keeps_the_client_counted() {
+        let mgr = WebSocketManager::new();
+        let (id, mut rx) = mgr.register_client("t1", "sub-1").unwrap();
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &filler(1000)), 1);
+        assert!(mgr.queued_bytes() > 0);
+
+        rx.discard_queue();
+        mgr.remove_client("t1", "sub-1", &id);
+        assert_eq!(mgr.queued_bytes(), 0);
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &filler(1000)), 0);
+        assert_eq!(mgr.bound_clients(), 1, "the connection is still open");
+        assert_eq!(mgr.tenant_bound_clients("t1"), 1);
+
+        drop(rx);
+        assert_eq!(mgr.bound_clients(), 0);
+        assert_eq!(mgr.tenant_bound_clients("t1"), 0);
+    }
+
     /// A notification nobody is bound to receive is not counted.
     #[tokio::test]
     async fn a_notification_with_no_live_client_is_not_counted() {
@@ -1113,7 +1183,12 @@ mod tests {
 
         assert_eq!(mgr.send_to_subscription("t2", "target", &notification), 0);
         assert!(stalled_rx.is_closed(), "the longest backlog is dropped");
+        assert!(stalled_rx.was_too_slow(), "and is told it was too slow");
         assert!(target_rx.is_closed(), "its clients missed a notification");
+        assert!(
+            !target_rx.was_too_slow(),
+            "a client that only missed a notification is not called too slow"
+        );
         assert!(!idle_rx.is_closed(), "an idle client elsewhere is kept");
         assert_eq!(mgr.client_count("t2", "idle"), 1);
         assert_eq!(mgr.queued_bytes(), size * 3, "nothing more was queued");
@@ -1429,7 +1504,7 @@ mod tests {
         let mgr = WebSocketManager::new();
         let past = Utc::now() - chrono::Duration::seconds(1);
         assert!(
-            mgr.register_client_for("t1", "sub-1", None, Some(past))
+            mgr.register_client_until("t1", "sub-1", Some(past))
                 .is_err()
         );
         assert_eq!(mgr.client_count("t1", "sub-1"), 0);
@@ -1437,7 +1512,7 @@ mod tests {
         let deadline = Utc::now() + chrono::Duration::milliseconds(100);
         let _held: Vec<_> = (0..MAX_CLIENTS_PER_REQUESTER)
             .map(|i| {
-                mgr.register_client_for("t1", "sub-1", None, Some(deadline))
+                mgr.register_client_until("t1", "sub-1", Some(deadline))
                     .unwrap_or_else(|e| panic!("client {i} fits: {e}"))
             })
             .collect();

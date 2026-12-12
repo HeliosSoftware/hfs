@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
+use super::native::sqlite_function_allowed;
 use super::{BoundParam, SqlQueryError};
 use crate::SofError;
 use crate::column_types::{AnsiType, ColumnTypeInfo, default_for_fhir_type, resolve_columns};
@@ -401,6 +402,23 @@ pub const MAX_SQL_LIKE_PATTERN_BYTES: i32 = 1024;
 /// SQLite's "too many terms in compound SELECT" error.
 pub const MAX_SQL_COMPOUND_SELECT_TERMS: i32 = 128;
 
+/// Most bytes of values the rows read from one SQL Query statement may hold
+/// (#3768). [`MAX_SQL_VALUE_BYTES`] bounds one value; this bounds their sum
+/// over every row and column of the result, which is buffered whole in
+/// [`QueryResult`]. Text counts its bytes, a BLOB the bytes of its base64
+/// form, a number 8 bytes, NULL nothing.
+///
+/// It is twice [`MAX_SQL_VALUE_BYTES`], so one value at that cap still fits,
+/// and about 2,700 bytes a row at the default `HFS_SOF_SQLQUERY_MAX_ROWS`
+/// (100,000). A value is counted before it is copied out of SQLite, so a
+/// result past the budget fails with [`SqlQueryError::ResultTooLarge`]
+/// without the value that passed it being read.
+///
+/// It is not one of [`CALLER_SQL_LIMITS`]: SQLite has no per-connection
+/// memory limit, so what a statement holds inside SQLite while it runs (a
+/// sort, a materialised subquery) is bounded only by the row and time limits.
+pub const MAX_SQL_RESULT_BYTES: usize = 256 * 1024 * 1024;
+
 const CALLER_SQL_LIMIT_COUNT: usize = 4;
 
 /// The SQLite run-time limits a connection has while it runs caller SQL, with
@@ -647,7 +665,9 @@ impl InMemorySqlEngine {
     /// Run a SELECT with named bindings and a row cap.
     ///
     /// The SQL is prepared and stepped under a SQLite authorizer that allows
-    /// only reads (SELECT, column reads, function calls, recursive CTEs).
+    /// only reads (SELECT, column reads, recursive CTEs and calls to the
+    /// functions [`sqlite_function_allowed`] accepts; a call to any other
+    /// function is refused with [`SqlQueryError::NotSelect`] naming it).
     /// DML, DDL, PRAGMA, ATTACH/DETACH and transaction control, including an
     /// INSERT/UPDATE behind a `WITH` prefix, are refused with
     /// [`SqlQueryError::NotSelect`] before they run (#1799). VACUUM, which has
@@ -670,8 +690,8 @@ impl InMemorySqlEngine {
         let refused: Arc<OnceLock<Refusal>> = Arc::default();
         let record = Arc::clone(&refused);
         let read_only = move |ctx: AuthContext<'_>| match ctx.action {
-            AuthAction::Function { function_name } if is_refused_function(function_name) => {
-                let _ = record.set(Refusal::Function(REFUSED_FUNCTION));
+            AuthAction::Function { function_name } if !sqlite_function_allowed(function_name) => {
+                let _ = record.set(Refusal::Function(function_name.to_ascii_lowercase()));
                 Authorization::Deny
             }
             AuthAction::Select
@@ -742,11 +762,35 @@ impl InMemorySqlEngine {
 /// #353) lets a server silently cap a result at a server-defined maximum.
 /// Caller-supplied `_limit` is also a silent cap, enforced by the handler.
 ///
+/// A result whose values pass [`MAX_SQL_RESULT_BYTES`] is an error,
+/// [`SqlQueryError::ResultTooLarge`]: cutting it would return part of a row.
+///
 /// Shared by the embedded engine and by the SQLite backend, which runs a SQL
 /// Query in the primary database with the same value mapping.
 pub fn read_query_result(
     stmt: &mut rusqlite::Statement<'_>,
     max_rows: usize,
+) -> Result<QueryResult, SqlQueryError> {
+    read_query_result_within(stmt, max_rows, MAX_SQL_RESULT_BYTES)
+}
+
+/// What one value of a result adds to the byte count that
+/// [`MAX_SQL_RESULT_BYTES`] bounds: the size it has once buffered.
+fn buffered_bytes(value: rusqlite::types::ValueRef<'_>) -> usize {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => 0,
+        ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+        ValueRef::Text(text) => text.len(),
+        ValueRef::Blob(blob) => blob.len().div_ceil(3).saturating_mul(4),
+    }
+}
+
+/// [`read_query_result`] with the byte budget of the result as an argument.
+fn read_query_result_within(
+    stmt: &mut rusqlite::Statement<'_>,
+    max_rows: usize,
+    max_bytes: usize,
 ) -> Result<QueryResult, SqlQueryError> {
     let columns: Vec<String> = stmt.column_names().map(String::from).collect();
     // Pre-seed with String to be overwritten per row.
@@ -755,6 +799,7 @@ pub fn read_query_result(
         .map(|_| ColumnFhirType::String("string".to_string()))
         .collect();
     let mut rows_out: Vec<Vec<Option<Value>>> = Vec::new();
+    let mut result_bytes = 0usize;
 
     let mut rows_iter = stmt.raw_query();
     while let Some(row) = rows_iter.next()? {
@@ -763,6 +808,10 @@ pub fn read_query_result(
         }
         let mut row_vals: Vec<Option<Value>> = Vec::with_capacity(columns.len());
         for (i, _) in columns.iter().enumerate() {
+            result_bytes = result_bytes.saturating_add(buffered_bytes(row.get_ref(i)?));
+            if result_bytes > max_bytes {
+                return Err(SqlQueryError::ResultTooLarge { max_bytes });
+            }
             let v: rusqlite::types::Value = row.get(i)?;
             let (json_val, inferred) = sqlite_value_to_json(v);
             if matches!(column_types[i], ColumnFhirType::String(_))
@@ -805,17 +854,7 @@ enum Refusal {
     /// A statement that is not a read, by its keyword.
     Statement(&'static str),
     /// A function a read may not call, by its name.
-    Function(&'static str),
-}
-
-/// The SQL function a query may not call. `fts3_tokenizer(name)` returns the
-/// address of a tokenizer module inside the server process, and with a second
-/// argument registers one at a caller-given address; neither belongs in a
-/// read-only query.
-const REFUSED_FUNCTION: &str = "fts3_tokenizer";
-
-fn is_refused_function(name: &str) -> bool {
-    name.eq_ignore_ascii_case(REFUSED_FUNCTION)
+    Function(String),
 }
 
 fn not_select(keyword: &str) -> SqlQueryError {
@@ -950,6 +989,87 @@ mod tests {
             result.rows,
             vec![vec![Some(json!(1_000_000)), Some(json!(1_000_000))]]
         );
+    }
+
+    fn rows_of(rows: usize, value: &str) -> String {
+        format!(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT {rows}) \
+             SELECT {value} FROM c"
+        )
+    }
+
+    /// #3768: 12 rows with one value of about 100 MB each end at the result
+    /// budget instead of being buffered.
+    #[test]
+    fn a_result_past_the_byte_budget_fails_the_statement() {
+        let mut engine = InMemorySqlEngine::open().unwrap();
+        let sql = rows_of(12, "printf('%.*c', 100000000, 'x') AS v");
+        let err = match engine.execute_select(&sql, &[], 1000) {
+            Ok(result) => panic!("expected a refusal, got {} rows", result.rows.len()),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err,
+                SqlQueryError::ResultTooLarge {
+                    max_bytes: MAX_SQL_RESULT_BYTES
+                }
+            ),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains(&MAX_SQL_RESULT_BYTES.to_string()),
+            "{err}"
+        );
+        let result = engine.execute_select("SELECT 1 AS n", &[], 10).unwrap();
+        assert_eq!(result.rows, vec![vec![Some(json!(1))]]);
+    }
+
+    #[test]
+    fn a_result_inside_the_byte_budget_is_returned() {
+        let mut engine = InMemorySqlEngine::open().unwrap();
+        let result = engine
+            .execute_select(&rows_of(12, "printf('%.*c', 1000000, 'x') AS v"), &[], 1000)
+            .unwrap();
+        assert_eq!(result.rows.len(), 12);
+    }
+
+    /// The budget counts text by its bytes, a BLOB by its base64 form, a
+    /// number as 8 bytes and NULL as nothing, over every row and column.
+    #[test]
+    fn the_byte_budget_counts_what_the_result_buffers() {
+        let conn = Connection::open_in_memory().unwrap();
+        let read = |sql: &str, max_bytes: usize| {
+            let mut stmt = conn.prepare(sql).unwrap();
+            read_query_result_within(&mut stmt, 1000, max_bytes).map(|result| result.rows.len())
+        };
+        for (sql, bytes) in [
+            (rows_of(10, "'abcde' AS v"), 50),
+            (rows_of(10, "x AS n, 1.5 AS r, NULL AS z"), 160),
+            ("SELECT zeroblob(4) AS b".to_string(), 8),
+            (
+                "SELECT 'abc' AS a, 'de' AS b, zeroblob(3) AS c".to_string(),
+                9,
+            ),
+        ] {
+            assert!(read(&sql, bytes).is_ok(), "{sql} fits {bytes} bytes");
+            let under = bytes - 1;
+            let err = read(&sql, under).expect_err("one byte under what the result holds");
+            assert!(
+                matches!(err, SqlQueryError::ResultTooLarge { max_bytes } if max_bytes == under),
+                "{sql}: {err}"
+            );
+        }
+        assert_eq!(read(&rows_of(10, "'abcde' AS v"), 50).unwrap(), 10);
+    }
+
+    /// Rows past `max_rows` are not read, so they do not count.
+    #[test]
+    fn rows_past_the_row_limit_do_not_count_toward_the_byte_budget() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut stmt = conn.prepare(&rows_of(10, "'abcde' AS v")).unwrap();
+        let result = read_query_result_within(&mut stmt, 2, 10).unwrap();
+        assert_eq!(result.rows.len(), 2);
     }
 
     /// One statement past each lowered limit of [`CALLER_SQL_LIMITS`], named
@@ -1812,6 +1932,104 @@ mod tests {
             "{err:?}"
         );
         assert!(!target.exists());
+    }
+
+    /// A function is callable only when it is on the server's list: the ones
+    /// that name the build, report on the connection or belong to the
+    /// full-text and R-tree modules are refused by name, whatever their case
+    /// and wherever in the statement they are called.
+    #[test]
+    fn execute_select_refuses_functions_outside_the_list() {
+        let mut engine = InMemorySqlEngine::open().unwrap();
+        engine
+            .create_table("t", &schema(&[("n", ColumnFhirType::Integer)]))
+            .unwrap();
+        for (sql, name) in [
+            ("SELECT sqlite_version()", "sqlite_version"),
+            ("SELECT SQLITE_VERSION()", "sqlite_version"),
+            ("SELECT sqlite_source_id()", "sqlite_source_id"),
+            (
+                "SELECT sqlite_compileoption_get(0)",
+                "sqlite_compileoption_get",
+            ),
+            (
+                "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
+                "sqlite_compileoption_used",
+            ),
+            ("SELECT changes()", "changes"),
+            ("SELECT total_changes()", "total_changes"),
+            ("SELECT last_insert_rowid()", "last_insert_rowid"),
+            (
+                "SELECT n FROM t ORDER BY sqlite_version()",
+                "sqlite_version",
+            ),
+            (
+                "SELECT COUNT(*) FILTER (WHERE sqlite_version() IS NULL) FROM t",
+                "sqlite_version",
+            ),
+            (
+                "WITH c AS (SELECT sqlite_version() AS v) SELECT v FROM c",
+                "sqlite_version",
+            ),
+        ] {
+            match engine.execute_select(sql, &[], 10) {
+                Err(SqlQueryError::NotSelect(message)) => assert_eq!(
+                    message,
+                    format!("the SQL function {name}() is not permitted"),
+                    "{sql}"
+                ),
+                Err(other) => panic!("{sql}: expected NotSelect, got {other}"),
+                Ok(_) => panic!("{sql}: expected NotSelect, but the query ran"),
+            }
+        }
+        // A function SQLite does not have is still SQLite's own error.
+        assert!(matches!(
+            engine.execute_select("SELECT a_function_added_later(1)", &[], 10),
+            Err(SqlQueryError::Sqlite(_))
+        ));
+    }
+
+    /// Guards against a function list that is too short: the scalar,
+    /// aggregate, window, date and JSON functions, and the operators SQLite
+    /// runs as functions, must still run.
+    #[tokio::test]
+    async fn execute_select_still_runs_the_listed_functions() {
+        let engine = InMemorySqlEngine::open().unwrap();
+        let s = schema(&[
+            ("n", ColumnFhirType::Integer),
+            ("code", ColumnFhirType::String("string".to_string())),
+        ]);
+        engine.create_table("t", &s).unwrap();
+        let rows = stream::iter((1..=3).map(|i| Ok(json!({"n": i, "code": format!("c-{i}")}))));
+        let (mut engine, _) = engine
+            .insert_rows("t", &s, Box::pin(rows), 100)
+            .await
+            .unwrap();
+
+        for sql in [
+            "SELECT lower(code), upper(code), length(code), substr(code, 1, 1), trim(code), \
+             replace(code, '-', ''), instr(code, '-'), printf('%03d', n), quote(code), hex(code) FROM t",
+            "SELECT COUNT(*), sum(n), total(n), avg(n), min(n), max(n), group_concat(code, ','), \
+             round(avg(n), 1) FROM t",
+            "SELECT row_number() OVER (ORDER BY n), rank() OVER (ORDER BY n), lag(n) OVER (ORDER BY n), \
+             first_value(n) OVER (ORDER BY n), sum(n) OVER () FROM t",
+            "SELECT date('2024-01-02'), datetime('2024-01-02T03:04:05'), strftime('%Y', '2024-01-02'), \
+             julianday('2024-01-02'), CURRENT_TIMESTAMP, CURRENT_DATE, CURRENT_TIME",
+            "SELECT coalesce(n, 0), ifnull(n, 0), nullif(n, 0), iif(n > 1, 'a', 'b'), typeof(n), \
+             abs(n), CAST(n AS TEXT), max(n, 2), min(n, 2), random() IS NOT NULL FROM t",
+            "SELECT json_extract('{\"a\": [1, 2]}', '$.a[0]'), json_array_length('[1, 2]'), \
+             json_type('[1]'), json_valid('[1]'), json_object('n', n), json_array(n, code), \
+             json_quote(code), '{\"a\": 1}' -> '$.a', '{\"a\": 1}' ->> '$.a' FROM t",
+            "SELECT json_group_array(n), json_group_object(code, n) FROM t",
+            "SELECT j.value FROM json_each('[1, 2]') AS j",
+            "SELECT k.fullkey FROM json_tree('{\"a\": [1]}') AS k",
+            "SELECT n FROM t WHERE code LIKE 'c-%' AND code GLOB 'c-*' AND code LIKE 'c!-%' ESCAPE '!'",
+        ] {
+            let result = engine
+                .execute_select(sql, &[], 10)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(!result.rows.is_empty(), "{sql}");
+        }
     }
 
     /// Pins that a trailing write never runs (rusqlite drops the tail).

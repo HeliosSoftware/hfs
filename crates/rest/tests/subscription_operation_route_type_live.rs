@@ -175,7 +175,7 @@ async fn a_grant_on_another_type_reaches_no_registered_subscription() {
             .await;
         assert_eq!(
             other.status_code(),
-            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
             "{op} under another type: {}",
             other.text()
         );

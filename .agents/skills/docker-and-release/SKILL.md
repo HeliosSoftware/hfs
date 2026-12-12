@@ -56,7 +56,7 @@ Container assumptions:
 - No shell: exec-form `ENTRYPOINT ["/app/server"]`, no `HEALTHCHECK` (probe `/health` from the orchestrator). For a shell, build with the `cc-debian13:debug` base and `--entrypoint sh`.
 - Runtime user is numeric `USER 1000:1000` (no named user).
 - Default exposed port is `8080` (overridable via `EXPOSE_PORT`).
-- Server host variables are set to `0.0.0.0` inside the container: `HFS_SERVER_HOST`, `SOF_SERVER_HOST`, `FHIRPATH_SERVER_HOST`, and `HTS_SERVER_HOST`.
+- Server host variables are set to `0.0.0.0` inside the container: `HFS_SERVER_HOST`, `SOF_SERVER_HOST`, `FHIRPATH_SERVER_HOST`, and `HTS_SERVER_HOST`. `hfs` logs a warning at startup on that bind while `HFS_AUTH_ENABLED` is off.
 - `HFS_DATABASE_URL` defaults to `:memory:`. `/data` (a `VOLUME`) is the only writable directory, so the image sets `HTS_DATABASE_URL=/data/hts.db`, `HFS_BULK_EXPORT_OUTPUT_DIR=/data/bulk-export`, `HFS_BULK_SUBMIT_OUTPUT_DIR=/data/bulk-submit` and `HFS_EXPORT_DIR=/data/exports`. `HFS_DATA_DIR` stays `/app/data` (shipped search parameters).
 - Only the `hfs` image ships `data/` (the search-parameter definitions); CI gates this behind `include_data`. Without it the server falls back to a handful of embedded search parameters.
 

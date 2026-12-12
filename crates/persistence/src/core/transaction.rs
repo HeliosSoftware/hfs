@@ -535,6 +535,22 @@ pub struct BundleEntry {
     /// through its instance parser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub criteria: Option<Vec<SearchParameter>>,
+    /// A `PUT` entry that may update but never create (#3611); `false` for
+    /// every other entry.
+    ///
+    /// Set by the caller when the deployment does not accept client-assigned
+    /// ids for the entry's resource type. An entry that finds a current
+    /// resource updates it as usual. One that finds none — the id was never
+    /// stored, the resource is deleted, or the criteria matched nothing — is
+    /// refused with [`update_create_refused_entry`](crate::core::update_create_refused_entry)
+    /// instead of being created or restored, and the transaction rolls back
+    /// with [`TransactionError::UpdateCreateRefused`].
+    ///
+    /// The decision is the executor's because only it sees the row inside the
+    /// transaction: a check made before the transaction opens can be overtaken
+    /// by a delete, by this bundle's own or anyone else's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_only: bool,
 }
 
 /// HTTP method for bundle entries.
