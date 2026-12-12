@@ -33,6 +33,7 @@ impl FileTokenProvider for WithholdingProvider {
     async fn token(
         &self,
         _tenant: &TenantId,
+        _owner: Option<&str>,
         _oauth_metadata_urls: &[String],
         _scope: &str,
         destination: &str,
@@ -98,6 +99,7 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
     fetcher
         .fetch_manifest(
             &tenant,
+            None,
             "http://provider.invalid/manifest.json",
             &[],
             &[],
@@ -110,7 +112,14 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
     // A name that resolves to loopback is refused before the proxy sees it,
     // and the submitter is not told why.
     let error = fetcher
-        .fetch_manifest(&tenant, "http://localhost:1/manifest.json", &[], &[], None)
+        .fetch_manifest(
+            &tenant,
+            None,
+            "http://localhost:1/manifest.json",
+            &[],
+            &[],
+            None,
+        )
         .await
         .expect_err("a name that resolves inward is refused")
         .to_string();
@@ -118,13 +127,27 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
     assert!(error.contains("the reason is in the server log"), "{error}");
     // The submitter wrote a literal address, so that refusal says why.
     let error = fetcher
-        .fetch_manifest(&tenant, "http://127.0.0.1:1/manifest.json", &[], &[], None)
+        .fetch_manifest(
+            &tenant,
+            None,
+            "http://127.0.0.1:1/manifest.json",
+            &[],
+            &[],
+            None,
+        )
         .await
         .expect_err("a literal loopback address is refused")
         .to_string();
     assert!(error.contains("is not a permitted destination"), "{error}");
     let size = fetcher
-        .file_size(&tenant, "http://localhost:1/file.ndjson", &[], false, &[])
+        .file_size(
+            &tenant,
+            None,
+            "http://localhost:1/file.ndjson",
+            &[],
+            false,
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(size, None);
@@ -134,6 +157,7 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
     fetcher
         .fetch_manifest(
             &tenant,
+            None,
             "http://provider.invalid/redirect.json",
             &[("X-Case".to_string(), "redirect".to_string())],
             &[],
@@ -158,6 +182,7 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
         let manifest = fetcher
             .fetch_manifest(
                 &tenant,
+                None,
                 &format!("http://{host}:1/manifest.json?sig=secret123"),
                 &unreachable,
                 &[],
@@ -169,6 +194,7 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
         let file = match fetcher
             .open_file_stream(
                 &tenant,
+                None,
                 &format!("http://{host}:1/file.ndjson?sig=secret123"),
                 &unreachable,
                 false,
@@ -198,6 +224,7 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
         let error = match fetcher
             .open_file_stream(
                 &tenant,
+                None,
                 &format!("http://{host}:1/file.ndjson?sig=secret123"),
                 &unreachable,
                 false,
@@ -230,6 +257,7 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
         let manifest = with_tokens
             .fetch_manifest(
                 &tenant,
+                None,
                 &format!("http://{host}:1/manifest.json?sig=secret123"),
                 &unreachable,
                 &metadata,
@@ -241,6 +269,7 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
         let file = match with_tokens
             .open_file_stream(
                 &tenant,
+                None,
                 &format!("http://{host}:1/file.ndjson?sig=secret123"),
                 &unreachable,
                 true,

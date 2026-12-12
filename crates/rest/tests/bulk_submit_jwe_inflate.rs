@@ -93,6 +93,7 @@ async fn open(f: &HttpSubmitInputFetcher, addr: SocketAddr) -> Result<usize, Str
     match f
         .open_file_stream(
             &tenant(),
+            None,
             &format!("http://{addr}/f1.ndjson"),
             &[],
             false,
@@ -137,6 +138,7 @@ async fn manifest_bomb_is_refused_at_the_manifest_ceiling() {
     let got = fetcher(&addr, 64 * 1024, 1024 * 1024)
         .fetch_manifest(
             &tenant(),
+            None,
             &format!("http://{addr}/manifest.json"),
             &[],
             &[],
