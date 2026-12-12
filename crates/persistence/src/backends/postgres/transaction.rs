@@ -95,10 +95,11 @@ pub struct PostgresTransaction {
     index_layout: super::schema::IndexLayout,
     /// The FHIR version writes in this transaction are stamped with.
     fhir_version: FhirVersion,
-    /// Resource types whose resources were updated in this transaction while
-    /// indexing is deferred, each with the earliest `last_updated` among them.
-    /// Written to `search_index_dirty` as one row per type at commit, not one
-    /// per updated resource. A rollback to a savepoint leaves an entry in
+    /// Resource types whose resources were created or updated in this
+    /// transaction while indexing is deferred, each with the earliest
+    /// `last_updated` among them. Written to `search_index_dirty` as one row
+    /// per type at commit, not one per updated resource or per batch of
+    /// creates. A rollback to a savepoint leaves an entry in
     /// place: a marker for a type that ends up unchanged is cleared by the
     /// same rebuild and costs one row.
     deferred_dirty: HashMap<String, DateTime<Utc>>,
@@ -561,9 +562,9 @@ impl PostgresTransaction {
             .ok_or_else(|| StorageError::Transaction(TransactionError::InvalidTransaction))
     }
 
-    /// Writes the `search_index_dirty` rows of the updates this transaction
-    /// made with indexing deferred: one per resource type, carrying the
-    /// earliest `last_updated`, in the same transaction as the updates.
+    /// Writes the `search_index_dirty` rows of the creates and updates this
+    /// transaction made with indexing deferred: one per resource type,
+    /// carrying the earliest `last_updated`, in the same transaction.
     async fn flush_deferred_dirty(&mut self) -> StorageResult<()> {
         if self.deferred_dirty.is_empty() {
             return Ok(());
@@ -1131,6 +1132,21 @@ impl PostgresTransaction {
             }));
         }
 
+        if self.defer_search_indexing && !self.search_offloaded {
+            // One ledger row per type at commit, as for deferred updates: a
+            // transaction sends its creates in several batches, and a row
+            // per type for each batch adds up over a bulk load.
+            for created in &pending {
+                match self.deferred_dirty.get_mut(&created.resource_type) {
+                    Some(earliest) => *earliest = (*earliest).min(created.last_updated),
+                    None => {
+                        self.deferred_dirty
+                            .insert(created.resource_type.clone(), created.last_updated);
+                    }
+                }
+            }
+        }
+
         {
             let client = self.client()?;
             let tenant_id = self.tenant.tenant_id().as_str();
@@ -1147,22 +1163,7 @@ impl PostgresTransaction {
                             .await?;
                         }
                     }
-                } else if self.defer_search_indexing {
-                    let mut min_by_type: HashMap<&str, DateTime<Utc>> = HashMap::new();
-                    for created in &pending {
-                        min_by_type
-                            .entry(created.resource_type.as_str())
-                            .and_modify(|ts| {
-                                if created.last_updated < *ts {
-                                    *ts = created.last_updated;
-                                }
-                            })
-                            .or_insert(created.last_updated);
-                    }
-                    for (rt, min_ts) in min_by_type {
-                        mark_search_index_dirty_pg(client, tenant_id, rt, Some(min_ts)).await?;
-                    }
-                } else {
+                } else if !self.defer_search_indexing {
                     let mut incomplete_types: HashSet<&str> = HashSet::new();
                     for created in &pending {
                         if created.extraction_incomplete

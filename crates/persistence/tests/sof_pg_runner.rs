@@ -5925,9 +5925,9 @@ mod total_order_acceptance {
                 .await
                 .expect("seed patient");
         }
-        let ledger = || {
+        let ledger_of = |name: &str| {
             let admin = &admin;
-            let name = name.clone();
+            let name = name.to_string();
             async move {
                 admin
                     .query(
@@ -5952,6 +5952,7 @@ mod total_order_acceptance {
                     .collect::<Vec<_>>()
             }
         };
+        let ledger = || ledger_of(&name);
         assert!(ledger().await.is_empty(), "indexed writes leave no row");
 
         // One transaction with indexing deferred updates all 35 resources.
@@ -6024,6 +6025,42 @@ mod total_order_acceptance {
         Box::new(tx).rollback().await.expect("rollback");
         assert_eq!(ledger().await.len(), 2);
         assert!(ledger().await.iter().all(|(_, rows, _)| *rows == 1));
+
+        // Creates follow the same rule. A transaction sends them to the
+        // database in batches; 300 of one type take several, and still leave
+        // one row for the type.
+        let created_name = format!("pg-deferred-creates-{}", uuid::Uuid::new_v4());
+        let created_tenant = TenantContext::new(
+            TenantId::new(&created_name),
+            TenantPermissions::full_access(),
+        );
+        let mut tx = backend
+            .begin_transaction(
+                &created_tenant,
+                TransactionOptions::new().defer_search_indexing(true),
+            )
+            .await
+            .expect("begin deferred tx");
+        for i in 0..300 {
+            tx.create("Observation", observation(i, "final"))
+                .await
+                .expect("deferred create");
+        }
+        for i in 0..3 {
+            tx.create("Patient", patient(i, "female"))
+                .await
+                .expect("deferred create");
+        }
+        Box::new(tx).commit().await.expect("commit deferred tx");
+        assert_eq!(
+            ledger_of(&created_name).await,
+            vec![
+                ("Observation".to_string(), 1, true),
+                ("Patient".to_string(), 1, true)
+            ],
+            "303 deferred creates must leave one row per resource type, no later than the \
+             earliest create"
+        );
     }
 
     /// A search-offloaded write skips the local index and says so in
