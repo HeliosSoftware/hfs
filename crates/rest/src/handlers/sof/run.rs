@@ -594,22 +594,21 @@ where
     Ok(response)
 }
 
-/// Adds `Prefer` to `Vary` without duplicating an existing `Prefer` entry.
+/// Adds `Prefer` to `Vary` unless a `Vary` line already names it (or is `*`,
+/// which covers every header). The existing lines are kept as they are.
 /// [`sql_run_handler`] calls it on every response while peek is enabled.
 fn append_vary_prefer(headers: &mut HeaderMap) {
-    if let Some(existing) = headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
-        if existing
-            .split(',')
-            .any(|part| part.trim().eq_ignore_ascii_case("prefer"))
-        {
-            return;
-        }
-        let merged = format!("{existing}, Prefer");
-        if let Ok(val) = HeaderValue::from_str(&merged) {
-            headers.insert(header::VARY, val);
-        }
-    } else {
-        headers.insert(header::VARY, HeaderValue::from_static("Prefer"));
+    let covered = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|part| {
+            let part = part.trim();
+            part == "*" || part.eq_ignore_ascii_case("prefer")
+        });
+    if !covered {
+        headers.append(header::VARY, HeaderValue::from_static("Prefer"));
     }
 }
 
@@ -2386,6 +2385,42 @@ mod tests {
 
     fn row_stream(rows: Vec<Result<Value, SofError>>) -> RowStream {
         Box::pin(futures::stream::iter(rows))
+    }
+
+    #[test]
+    fn vary_prefer_is_added_once_and_keeps_every_existing_line() {
+        let lines = |headers: &HeaderMap| -> Vec<String> {
+            headers
+                .get_all(header::VARY)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        };
+
+        let mut headers = HeaderMap::new();
+        append_vary_prefer(&mut headers);
+        append_vary_prefer(&mut headers);
+        assert_eq!(lines(&headers), ["Prefer"]);
+
+        // Two lines, neither naming Prefer: both stay, and Prefer is added.
+        let mut headers = HeaderMap::new();
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+        headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        append_vary_prefer(&mut headers);
+        assert_eq!(lines(&headers), ["Origin", "Accept-Encoding", "Prefer"]);
+
+        // Prefer named on a later line, in another case: nothing is added.
+        let mut headers = HeaderMap::new();
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+        headers.append(header::VARY, HeaderValue::from_static("Accept, prefer"));
+        append_vary_prefer(&mut headers);
+        assert_eq!(lines(&headers), ["Origin", "Accept, prefer"]);
+
+        // `*` already covers every request header.
+        let mut headers = HeaderMap::new();
+        headers.append(header::VARY, HeaderValue::from_static("*"));
+        append_vary_prefer(&mut headers);
+        assert_eq!(lines(&headers), ["*"]);
     }
 
     #[tokio::test]
