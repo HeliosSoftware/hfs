@@ -912,6 +912,13 @@ const MAX_CONTAINS_VARIANTS: usize = 16;
 /// kept.
 const MAX_CONTAINS_TESTS: usize = 32;
 
+/// Longest literal a guard of [`non_string_guards`] carries as a JSON number.
+/// A guard is cast to `jsonb`, and PostgreSQL refuses a number of more than
+/// 131,072 digits before the decimal point or 16,383 after it ("value
+/// overflows numeric format"), where the `EXISTS` form only compares text.
+/// This is far below both limits; a longer literal keeps the `EXISTS` form.
+const MAX_NUMBER_GUARD_LITERAL_LEN: usize = 1_000;
+
 /// Whether a stored JSON number or boolean can print (`->>`) as `literal`.
 ///
 /// PostgreSQL prints a JSONB number as an optional `-`, digits without a
@@ -939,6 +946,9 @@ fn is_json_number_or_boolean_text(literal: &str) -> bool {
 /// other leaves of that kind are left out of the guard, because each may be
 /// stored as a string or as a number independently. The remaining leaves can
 /// only equal a string, and stay.
+///
+/// `None` when a guard cannot be written: one of those leaves is longer than
+/// [`MAX_NUMBER_GUARD_LITERAL_LEN`].
 fn non_string_guards(variants: &[serde_json::Value]) -> Option<Vec<String>> {
     use serde_json::Value;
 
@@ -988,6 +998,12 @@ fn non_string_guards(variants: &[serde_json::Value]) -> Option<Vec<String>> {
     for variant in variants {
         let mut leaves = Vec::new();
         collect(variant, &mut Vec::new(), &mut leaves);
+        if leaves
+            .iter()
+            .any(|(_, literal)| literal.len() > MAX_NUMBER_GUARD_LITERAL_LEN)
+        {
+            return None;
+        }
         for (kept, (_, literal)) in leaves.iter().enumerate() {
             let mut guard = variant.clone();
             for (idx, (other, _)) in leaves.iter().enumerate() {
@@ -1023,8 +1039,9 @@ fn non_string_guards(variants: &[serde_json::Value]) -> Option<Vec<String>> {
 /// - when `!env.version_pinned`, every other compiled FHIR version that defines
 ///   the root field agrees on the step cardinalities and string-primitive leaf
 ///   fields;
-/// - no literal is the text of a JSON object or array, the shapes to cover
-///   stay within [`MAX_CONTAINS_VARIANTS`], and with their guards within
+/// - no literal is the text of a JSON object or array, or of a JSON number
+///   longer than [`MAX_NUMBER_GUARD_LITERAL_LEN`]; the shapes to cover stay
+///   within [`MAX_CONTAINS_VARIANTS`], and with their guards within
 ///   [`MAX_CONTAINS_TESTS`].
 ///
 /// The schema decides only whether the test is worth emitting and which shape

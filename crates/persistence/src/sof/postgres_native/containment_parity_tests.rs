@@ -185,11 +185,38 @@ fn observation(id: &str, rng: &mut Rng) -> String {
     ])
 }
 
+/// Number-like literals around the bound past which the containment form is
+/// not used, and past what PostgreSQL's `numeric` holds: the last digit count
+/// that still gets a number guard, the first that does not, a fraction of
+/// 16,384 digits and an integer of 131,073.
+fn long_number_literals() -> [(&'static str, String); 4] {
+    [
+        ("digits-1000", "7".repeat(1_000)),
+        ("digits-1001", "7".repeat(1_001)),
+        ("fraction-16384", format!("0.{}", "0".repeat(16_384))),
+        ("integer-131073", "7".repeat(131_073)),
+    ]
+}
+
 /// Documents with a fixed id, for the shapes the tests name.
 fn named_documents() -> Vec<String> {
     let doc =
         |id: &str, rest: &str| format!(r#"{{"resourceType":"Observation","id":"{id}",{rest}}}"#);
-    vec![
+    let mut long = Vec::new();
+    for (name, literal) in long_number_literals() {
+        long.push(doc(
+            &format!("{name}-as-a-string"),
+            &format!(r#""code":{{"coding":[{{"code":"{literal}"}}]}}"#),
+        ));
+        // The two longest cannot be stored as a number at all.
+        if literal.len() <= 1_001 {
+            long.push(doc(
+                &format!("{name}-as-a-number"),
+                &format!(r#""code":{{"coding":[{{"code":{literal}}}]}}"#),
+            ));
+        }
+    }
+    let mut docs = vec![
         // What the FHIR schema declares.
         doc(
             "conformant",
@@ -225,7 +252,9 @@ fn named_documents() -> Vec<String> {
             "split-over-two-codings",
             r#""code":{"coding":[{"system":"http://loinc.org"},{"code":"8462-4"}]}"#,
         ),
-    ]
+    ];
+    docs.extend(long);
+    docs
 }
 
 async fn seed(client: &tokio_postgres::Client) -> usize {
@@ -424,6 +453,48 @@ async fn assert_containment_matches_exists(tag: &str) {
                 per_component.iter().take(3).collect::<Vec<_>>()
             );
         }
+    }
+
+    // Number-like literals too long for a number guard. At the bound the
+    // containment form is still used and agrees with the EXISTS form.
+    let literals = long_number_literals();
+    let criterion = |literal: &str| format!("code.coding.where(code = '{literal}').exists()");
+    let (name, literal) = &literals[0];
+    let at_bound = same_rows_in_both_forms(&client, tag, &where_view(&criterion(literal))).await;
+    for stored in ["string", "number"] {
+        assert!(
+            has_id(&at_bound, &format!("{name}-as-a-{stored}")),
+            "PG {tag}: {name} stored as a {stored} must match"
+        );
+    }
+    assert_eq!(at_bound.len(), 2, "PG {tag}: {name}: {at_bound:?}");
+    // Past it the query keeps the EXISTS form, so it has no number to cast:
+    // a guard with these digits fails with "value overflows numeric format".
+    for (name, literal) in &literals[1..] {
+        let sql = compile_view_definition_dialect(
+            &where_view(&criterion(literal)),
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+        )
+        .expect("compile the view")
+        .sql;
+        assert!(
+            !sql.contains("@>") && sql.contains("EXISTS (SELECT 1"),
+            "PG {tag}: {name} must keep the EXISTS form"
+        );
+        let matched = rows(&client, &sql).await;
+        let stored: &[&str] = if literal.len() <= 1_001 {
+            &["string", "number"]
+        } else {
+            &["string"]
+        };
+        for stored_as in stored {
+            assert!(
+                has_id(&matched, &format!("{name}-as-a-{stored_as}")),
+                "PG {tag}: {name} stored as a {stored_as} must match"
+            );
+        }
+        assert_eq!(matched.len(), stored.len(), "PG {tag}: {name}");
     }
 }
 

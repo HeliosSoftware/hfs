@@ -931,6 +931,49 @@ mod tests {
     /// stored number or boolean under `->>`, which no `@>` pattern can
     /// express. The containment test then adds the `EXISTS` form for the rows
     /// that hold such a value.
+    /// A guard is cast to `jsonb`, and PostgreSQL refuses a number it cannot
+    /// hold. A number-like literal past the bound keeps the `EXISTS` form,
+    /// which only compares text.
+    #[test]
+    fn test_pg_containment_is_not_used_for_number_literals_past_the_guard_bound() {
+        let view = |code: &str| {
+            json!({
+                "resourceType": "ViewDefinition",
+                "resource": "Observation",
+                "status": "active",
+                "where": [{"path": format!("code.coding.where(code = '{code}').exists()")}],
+                "select": [{"column": [{"path": "id", "name": "id"}]}]
+            })
+        };
+        let at_bound = "7".repeat(1_000);
+        let q = compile_pg(view(&at_bound)).unwrap();
+        assert!(
+            q.sql.contains(&format!(
+                r#"@> '{{"coding":[{{"code":{at_bound}}}]}}'::jsonb"#
+            )),
+            "{}",
+            q.sql
+        );
+        for code in [
+            "7".repeat(1_001),
+            format!("-{}", "7".repeat(1_000)),
+            format!("0.{}", "0".repeat(16_384)),
+            "7".repeat(131_073),
+        ] {
+            let q = compile_pg(view(&code)).unwrap();
+            assert!(!q.sql.contains("@>"), "{} digits", code.len());
+            assert!(
+                q.sql.contains("EXISTS (SELECT 1 FROM "),
+                "{} digits",
+                code.len()
+            );
+        }
+        // A long literal no number prints like needs no guard and keeps the
+        // containment form.
+        let q = compile_pg(view(&format!("{}-4", "7".repeat(2_000)))).unwrap();
+        assert!(q.sql.contains("@>") && !q.sql.contains("EXISTS (SELECT 1"));
+    }
+
     #[test]
     fn test_pg_containment_keeps_exists_for_literals_that_read_as_json_numbers() {
         let view = |code: &str| {
