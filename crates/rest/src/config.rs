@@ -43,7 +43,7 @@
 //! | `HFS_VALIDATION_META_PROFILES` | true | Validate against `meta.profile` claims |
 //! | `HFS_VALIDATION_UNKNOWN_PROFILE` | warn | Unresolvable profiles: warn, error, or ignore |
 //! | `HFS_VALIDATION_CONSTRAINTS` | true | Evaluate FHIRPath invariants |
-//! | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | 10000 | Time one resource's FHIRPath invariants may take; the ones not reached are reported as one error (0 = no limit) |
+//! | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | 10000 | Time one resource's FHIRPath invariants may take; it also ends an invariant that is running, and the ones not reached or not finished are reported as one error (0 = no limit) |
 //! | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | dom-6 | Comma-separated constraint ids to skip |
 //! | `HFS_VALIDATION_TERMINOLOGY` | embedded | Required-binding checks: embedded (offline FHIR core value sets), remote (`$validate-code` against `HFS_TERMINOLOGY_SERVER`; an answer over 1 MiB, or over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is smaller, fails the check), or off |
 //! | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | 3000 | Per-check terminology timeout |
@@ -819,9 +819,11 @@ pub struct ValidationConfig {
     /// Evaluate FHIRPath invariant constraints.
     pub constraints: bool,
     /// How long one resource's FHIRPath invariants may take, in
-    /// milliseconds; `0` is no limit. Invariants not reached in that time
-    /// are reported as a single error issue, so under `enforce` a resource
-    /// that runs out the budget is rejected, not stored unchecked.
+    /// milliseconds; `0` is no limit. The budget also ends an invariant
+    /// that is running when it runs out. Invariants not reached or not
+    /// finished in that time are reported as a single error issue, so under
+    /// `enforce` a resource that runs out the budget is rejected, not
+    /// stored unchecked.
     pub constraint_budget_ms: u64,
     /// Constraint ids never evaluated (comma-separated in the env var).
     pub suppress_constraints: Vec<String>,
@@ -1166,6 +1168,16 @@ pub struct BulkSubmitConfig {
     /// also bounds those per manifest. Set with
     /// `HFS_BULK_SUBMIT_MAX_MANIFEST_FILES`.
     pub max_manifest_files: u64,
+    /// Wall-clock ceiling, in seconds, on one run of a manifest, counted
+    /// from the moment a worker starts the run. `None`, the default, sets no
+    /// ceiling. The minimum stream rate below bounds how slowly an origin
+    /// may send, not for how long, so an origin sending just above it holds
+    /// a worker for as long as it likes; this bounds that time. Past it the
+    /// file being read is stopped, the remaining files are not fetched and
+    /// the manifest fails with an error naming this setting; it is not run
+    /// again. What it stored stays stored. Set with
+    /// `HFS_BULK_SUBMIT_MAX_MANIFEST_SECS`.
+    pub max_manifest_secs: Option<u64>,
     /// Ceiling, in decoded bytes, on a Bulk Export manifest the worker
     /// fetches; the manifest is read whole. Set with
     /// `HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES`.
@@ -1344,6 +1356,7 @@ impl fmt::Debug for BulkSubmitConfig {
             encrypted_file_fetch_timeout_secs,
             failed_fetch_budget_secs,
             max_manifest_files,
+            max_manifest_secs,
             max_manifest_bytes,
             max_encrypted_file_bytes,
             min_stream_bytes_per_sec,
@@ -1410,6 +1423,7 @@ impl fmt::Debug for BulkSubmitConfig {
             )
             .field("failed_fetch_budget_secs", failed_fetch_budget_secs)
             .field("max_manifest_files", max_manifest_files)
+            .field("max_manifest_secs", max_manifest_secs)
             .field("max_manifest_bytes", max_manifest_bytes)
             .field("max_encrypted_file_bytes", max_encrypted_file_bytes)
             .field("min_stream_bytes_per_sec", min_stream_bytes_per_sec)
@@ -1490,6 +1504,7 @@ impl Default for BulkSubmitConfig {
                 helios_persistence::core::bulk_submit_worker::DEFAULT_FAILED_FETCH_BUDGET.as_secs(),
             max_manifest_files:
                 helios_persistence::core::bulk_submit_worker::DEFAULT_MAX_MANIFEST_FILES,
+            max_manifest_secs: None,
             max_manifest_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_MANIFEST_BYTES,
             max_encrypted_file_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_ENCRYPTED_FILE_BYTES,
             min_stream_bytes_per_sec: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_BYTES_PER_SEC,
@@ -1718,6 +1733,12 @@ impl BulkSubmitConfig {
                 d.failed_fetch_budget_secs,
             ),
             max_manifest_files: env.u64("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES", d.max_manifest_files),
+            max_manifest_secs: env.parsed(
+                "HFS_BULK_SUBMIT_MAX_MANIFEST_SECS",
+                d.max_manifest_secs,
+                "a non-negative integer",
+                |raw| raw.parse().ok().map(Some),
+            ),
             max_manifest_bytes: env.u64("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES", d.max_manifest_bytes),
             max_encrypted_file_bytes: env.u64(
                 "HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES",
@@ -1904,6 +1925,12 @@ impl BulkSubmitConfig {
         if self.max_manifest_files == 0 {
             errors.push("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES must be >= 1".to_string());
         }
+        if self.max_manifest_secs == Some(0) {
+            errors.push(
+                "HFS_BULK_SUBMIT_MAX_MANIFEST_SECS must be > 0; leave it unset for no ceiling"
+                    .to_string(),
+            );
+        }
         if self.max_manifest_bytes == 0 {
             errors.push("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES must be > 0".to_string());
         }
@@ -2048,8 +2075,10 @@ pub struct ServerConfig {
     /// Request timeout in seconds.
     ///
     /// It bounds the time to the response head. A `$sql-run` (ViewDefinition
-    /// subject) that streams its result is also ended when the client takes
-    /// nothing of the body for this long. A client that reads steadily but
+    /// subject) that streams its result is ended, as an aborted body, when
+    /// the body is not complete this long after the request started, so the
+    /// limit covers the whole streamed run. It is also ended when the client
+    /// takes nothing of the body for this long. A client that reads steadily but
     /// slowly is ended as well: the limit is on how long the server waits to
     /// hand over the next part of the body (on loopback at the default, a
     /// reader at 30 kB/s was ended and one at 60 kB/s was not).
@@ -5750,6 +5779,48 @@ mod tests {
         assert!(
             errs.iter()
                 .any(|e| e.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn test_bulk_submit_config_max_manifest_secs_is_off_unless_set_and_rejects_zero() {
+        let cfg = BulkSubmitConfig::default();
+        assert_eq!(cfg.max_manifest_secs, None);
+        assert!(cfg.validate().is_ok());
+
+        let unset = BulkSubmitConfig::read_env(
+            &mut EnvSettings::from_pairs(std::iter::empty::<(&str, &str)>()),
+            BulkSubmitConfig::default(),
+        );
+        assert_eq!(unset.max_manifest_secs, None);
+
+        let mut env = EnvSettings::from_pairs([("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS", "7200")]);
+        let set = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
+        assert_eq!(set.max_manifest_secs, Some(7200));
+        assert!(set.validate().is_ok());
+        assert!(env.into_errors().is_empty());
+
+        let mut env = EnvSettings::from_pairs([("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS", "2h")]);
+        let unreadable = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
+        assert_eq!(unreadable.max_manifest_secs, None);
+        let errors = env.into_errors();
+        assert!(
+            errors.iter().any(|e| {
+                e.contains(
+                    r#"HFS_BULK_SUBMIT_MAX_MANIFEST_SECS="2h" is not a non-negative integer"#,
+                )
+            }),
+            "{errors:?}"
+        );
+
+        let mut env = EnvSettings::from_pairs([("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS", "0")]);
+        let zero = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
+        assert_eq!(zero.max_manifest_secs, Some(0));
+        let errs = zero.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_SECS")),
             "{errs:?}"
         );
     }

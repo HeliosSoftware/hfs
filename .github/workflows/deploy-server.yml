@@ -102,6 +102,13 @@ jobs:
           # (#3708). Only the hts leg receives it, and like the key above it goes
           # to a root-only EnvironmentFile, never into the unit file.
           HTS_API_TOKEN: ${{ inputs.server == 'hts' && secrets.HTS_API_TOKEN || '' }}
+          # Shared bearer tokens for sof-server and fhirpath-server (#3710), each
+          # given to its own leg only and written to a root-only EnvironmentFile.
+          # Both are optional. A browser client that calls the server directly
+          # cannot hold a token, so leave a secret unset for a server such a
+          # client uses.
+          SOF_SERVER_API_TOKEN: ${{ inputs.server == 'sof-server' && secrets.SOF_SERVER_API_TOKEN || '' }}
+          FHIRPATH_SERVER_API_TOKEN: ${{ inputs.server == 'fhirpath-server' && secrets.FHIRPATH_SERVER_API_TOKEN || '' }}
         run: |
           # Define SSH command with proper options (runner's own key is trusted by targets)
           SSH_CMD="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p $DEPLOY_PORT $DEPLOY_USER@$DEPLOY_HOST"
@@ -177,11 +184,24 @@ jobs:
           if [ "$SERVER_NAME" = "fhirpath-server" ]; then
             SERVICE_DESCRIPTION="FHIRPath Server"
             SERVICE_EXEC_START="/opt/$SERVER_NAME/$SERVER_NAME --host 0.0.0.0"
-            SERVICE_ENV="Environment=\"FHIRPATH_SERVER_HOST=0.0.0.0\"\nEnvironment=\"FHIRPATH_TERMINOLOGY_SERVER=${TERMINOLOGY_SERVER_URL}\""
+            SERVICE_ENV="Environment=\"FHIRPATH_SERVER_HOST=0.0.0.0\"\nEnvironment=\"FHIRPATH_TERMINOLOGY_SERVER=${TERMINOLOGY_SERVER_URL}\"\nEnvironmentFile=-/etc/fhirpath-server/fhirpath-server.env"
+
+            # With the secret set every route but /health and /metrics needs the
+            # token. With it unset the file is left alone and, with no token at
+            # all, the server answers any caller and logs a warning at startup.
+            if [ -n "$FHIRPATH_SERVER_API_TOKEN" ]; then
+              write_env_secret fhirpath-server FHIRPATH_SERVER_API_TOKEN "$FHIRPATH_SERVER_API_TOKEN"
+            fi
           elif [ "$SERVER_NAME" = "sof-server" ]; then
             SERVICE_DESCRIPTION="SQL-on-FHIR Server"
             SERVICE_EXEC_START="/opt/$SERVER_NAME/$SERVER_NAME --host 0.0.0.0"
-            SERVICE_ENV="Environment=\"SOF_SERVER_HOST=0.0.0.0\"\nEnvironment=\"SOF_TERMINOLOGY_SERVER=${TERMINOLOGY_SERVER_URL}\""
+            SERVICE_ENV="Environment=\"SOF_SERVER_HOST=0.0.0.0\"\nEnvironment=\"SOF_TERMINOLOGY_SERVER=${TERMINOLOGY_SERVER_URL}\"\nEnvironmentFile=-/etc/sof-server/sof-server.env"
+
+            # As for fhirpath-server above. sof-server reads what
+            # SOF_SERVER_SOURCE_PREFIXES lists with the server's own credentials.
+            if [ -n "$SOF_SERVER_API_TOKEN" ]; then
+              write_env_secret sof-server SOF_SERVER_API_TOKEN "$SOF_SERVER_API_TOKEN"
+            fi
           elif [ "$SERVER_NAME" = "hfs" ]; then
             SERVICE_DESCRIPTION="Helios FHIR Server"
             SERVICE_EXEC_START="/opt/$SERVER_NAME/$SERVER_NAME --host 0.0.0.0"

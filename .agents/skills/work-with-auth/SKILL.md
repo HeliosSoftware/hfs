@@ -14,7 +14,7 @@ Use this when working in `helios-auth` or HFS auth behavior. The crate validates
 - Enforces SMART v2 scopes (e.g. `system/Patient.rs`) via `SmartScopePolicy` / `ScopeSet` / `SmartPermissions`. v1 scopes (`.read`, `.write`) are not parsed and grant nothing.
 - Maps interactions to permissions as SMART App Launch 2.2 does (#2980): `r` = read, vread, instance history; `s` = search, type history (`GET [type]/_history`), system history (`GET /_history`, judged on the all-resource type `*`, so only a wildcard such as `system/*.s` grants it). The middleware's `extract_operation` (`crates/rest/src/middleware/auth.rs`) classifies direct requests; `entry_operation` / `entry_scope_type` (`crates/rest/src/handlers/batch.rs`) classify Bundle `GET` entries the same way. Tests: `crates/rest/tests/history_scopes.rs`, `system_level_operation_scopes.rs`.
 - Derives the tenant from a JWT claim (`HFS_AUTH_TENANT_CLAIM`, default `tenant_id`).
-- A token without the claim is served from `HFS_DEFAULT_TENANT` (`403` if the request names another tenant); `TenantExtractor` logs that at `debug` and counts it in `auth_tenant_claim_fallback_total` (`helios_observability::auth_metrics`). `HFS_AUTH_REQUIRE_TENANT_CLAIM=true` makes `JwksBearerAuthProvider` refuse such a token with `401` (`Missing required tenant claim '<name>'`) unless `ScopeSet::is_system_only()` holds: at least one `system/` scope and no `user/` or `patient/` scope (#2704).
+- A token without the claim is served from `HFS_DEFAULT_TENANT` (`403` if the request names another tenant); `TenantExtractor` logs that at `debug` and counts it in `auth_tenant_claim_fallback_total` (`helios_observability::auth_metrics`). `HFS_AUTH_REQUIRE_TENANT_CLAIM=true` makes `JwksBearerAuthProvider` refuse such a token with `401` (`Missing required tenant claim '<name>'`) unless `ScopeSet::is_system_only()` holds: at least one `system/` scope and no `user/` or `patient/` scope (#2704). With the setting on, the claimless branch of `TenantExtractor::resolve` (`crates/rest/src/extractors/tenant.rs`) refuses that system-only token with `403` (`Authenticated token is missing the required tenant claim`) on every tenant-scoped route instead of serving the default tenant, so it only reaches routes that resolve no tenant: `/admin/tenants`, `/console/metrics/tenants`, `/console/metrics/traffic` (#3560). The one exception is the web UI conformance self-call (`is_ui_conformance_self_call`): bearer equal to `HFS_OUTBOUND_BEARER_TOKEN`, method `GET`, path `/metadata`, `/SearchParameter` or `/CompartmentDefinition`; the counter then counts only those. Tests: `crates/rest/tests/require_tenant_claim.rs` and the `required_claim_*` unit tests in the extractor.
 - Parses the SMART launch context (`patient`/`encounter`/`fhirUser`; claim names via `HFS_AUTH_PATIENT_CLAIM` / `HFS_AUTH_ENCOUNTER_CLAIM` / `HFS_AUTH_FHIR_USER_CLAIM`) onto `Principal::launch_context`. Type-level `Patient/$everything` narrows to the `patient` context.
 - Confines a `patient/` scope to the launch patient's compartment (#1618): `SmartScopePolicy::check` returns `AccessScope::PatientCompartment` for a grant that rests on a `patient/` scope (`403` when the token has no usable `patient` claim — never widened to `user/`); `authz_middleware` stores it in the request extensions and refuses paths that cannot be confined (history, conditional writes, other compartments, most `$`-operations); handlers read it through `helios_rest::patient_compartment::PatientCompartment` to filter searches (compartment filter, Patient pinned by `_id` also on `/Patient/{launch}/Patient` and `/*`, includes dropped) and to judge instance payloads with `PatientCompartmentMatcher`. `Patient/$export` is pinned to the launch patient; bundles confine `GET` entries and refuse writes. Every hop of a chained or `_has` search is judged like a direct search on its type (`helios_rest::chain_access::ChainAccess`, a `ChainHopGuard` passed in `ChainResolveOptions`, #2501): no Search scope is `403`, a `patient/`-only grant is confined. See the auth README "Patient scopes".
 - Serves `/.well-known/smart-configuration` (SMART discovery), populated from the `HFS_SMART_*` endpoints.
@@ -30,7 +30,7 @@ Use this when working in `helios-auth` or HFS auth behavior. The crate validates
 | `HFS_AUTH_AUDIENCE` | none | Expected `aud` |
 | `HFS_AUTH_ALGORITHMS` | `RS256,RS384,ES256,ES384` | Allowed signing algorithms |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim used to resolve the tenant |
-| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Never serve a token without the tenant claim from the default tenant: a user token is refused `401`; a token whose scopes are all `system/` scopes keeps the cross-tenant admin API and is refused `403` on tenant-scoped routes |
 | `HFS_AUTH_PATIENT_CLAIM` | `patient` | JWT claim carrying the SMART `patient` launch context |
 | `HFS_AUTH_ENCOUNTER_CLAIM` | `encounter` | JWT claim carrying the SMART `encounter` launch context |
 | `HFS_AUTH_FHIR_USER_CLAIM` | `fhirUser` | JWT claim carrying the SMART `fhirUser` |
@@ -88,7 +88,12 @@ handler-authorized in `crates/rest/src/routing/requirements.rs`, so the auth
 middleware runs no scope check for them and their handlers enforce the above —
 `POST /Patient/$purge` would otherwise be checked as a *Create* on Patient.
 That table declares what every FHIR route requires, and the router refuses to
-register a route it does not declare. Handler-authorized is a **per-route
+register a route it does not declare. A scope-checked route also declares its
+`PatientAccess`: what a grant resting on a `patient/` scope may do with it
+(confined by the handler, the launch patient only, or refused). The auth
+middleware reads that declaration and the segments the route binds
+(`patient_compartment_check`), so adding such a route without the decision
+does not compile (#3788). Handler-authorized is a **per-route
 declaration**, not a blanket rule for `$`-paths:
 SQL-on-FHIR operations have no handler-level scope check, so exempting every
 `$`-path from middleware classification would leave them entirely unauthorized.

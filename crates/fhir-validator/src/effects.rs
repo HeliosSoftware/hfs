@@ -22,7 +22,8 @@
 //!   FHIRPath result counts as a pass, per
 //!   FHIR invariant semantics (the reference validator treats empty as a
 //!   failure — a known bug there). Constraints an evaluator did not reach
-//!   within its time budget are one error issue for the resource.
+//!   or did not finish within its time budget are one error issue for the
+//!   resource.
 //! - bindings: only `strength: required` is enforced. The coded shape is
 //!   the element's declared type when known, else inferred from the value
 //!   (`code` string / Coding / CodeableConcept, mirroring the reference).
@@ -125,9 +126,10 @@ pub enum ConstraintOutcome {
     /// constraint ran. Surfaced once, as an error: a resource whose
     /// invariants were never checked must not pass as valid.
     ResourceNotLoaded(String),
-    /// The evaluator stopped before reaching this constraint: its time
-    /// budget for the resource ran out. All such constraints are reported
-    /// together as one error, for the same reason as `ResourceNotLoaded`.
+    /// The evaluator stopped before reaching this constraint, or while
+    /// evaluating it: its time budget for the resource ran out. All such
+    /// constraints are reported together as one error, for the same reason
+    /// as `ResourceNotLoaded`.
     BudgetExhausted(String),
 }
 
