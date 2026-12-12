@@ -254,6 +254,26 @@ Server-side handlers in `crates/ui/src/hts/*.rs` should either:
    pattern (no proxy, short timeout, degrade to 204) when a bespoke shape is
    needed.
 
+Every such handler asks HTS with the server's own credentials, so nothing
+downstream judges the caller: the handler must. Read
+`terminology_access::current()`
+([crates/ui/src/terminology_access.rs](../../crates/ui/src/terminology_access.rs))
+before the outbound call, and make the call only for a kind the caller may
+search: `value_set` for ValueSet content, `concept_map` for ConceptMap
+content. The value is set once per request by `scope_request_authorization`
+in `crates/ui/src/lib.rs`, which wraps every `/ui` route except the assets:
+
+- Authentication off: both kinds.
+- Authentication on, no browser sign-in (bearer-only posture): neither.
+- Signed-in session: a kind needs an unrestricted Search grant on it
+  (`user/ValueSet.rs`, `user/*.rs`, `system/*.rs`). A `patient/` scope or a
+  grant without search gives nothing. A session whose token or tenant claim
+  the FHIR API refuses gets neither, whatever its scopes.
+
+`/ui/editor/expand` answers `204` without the ValueSet grant and sends no
+request to HTS (#3773). The SQL Library *Reads from* lookup applies the same
+rule (#3075).
+
 For `$batch-validate-code` and `$closure` there is **no existing client
 anywhere in HFS**. New UI code must add a fresh reqwest call — mirror the
 `editor::expand` shape and gate it behind `WebState.terminology.is_some()`.
@@ -318,7 +338,7 @@ partials, not a shared toast. For HTS:
 |---|---|---|
 | `GET /ui/editor` | `editor::page` | Full-page editor shell |
 | `POST /ui/editor/render` | `editor::render_body` | Editor body fragment: applies one structural mutation to the posted document, revalidates against embedded core packs, and re-renders |
-| `GET /ui/editor/expand` | `editor::expand` | Server-side `$expand` proxy; JSON `{codes:[…]}`; 204 on failure |
+| `GET /ui/editor/expand` | `editor::expand` | Server-side `$expand` proxy; JSON `{codes:[…]}`; 204 when no terminology server is configured, when the caller may not search `ValueSet`, or on failure |
 
 Everything else in [ui-design-map.md](ui-design-map.md) is greenfield.
 
@@ -389,6 +409,8 @@ Before requesting review on any `/ui/hts/*` change:
       `$closure`, and `$batch-validate-code` (they do **not** read
       `Accept-Language` uniformly)
 - [ ] Tenant + locale propagated to HTS via header or explicit param
+- [ ] Every server-side HTS call is made only for a kind
+      `terminology_access::current()` grants the caller (§6.2)
 - [ ] Structured Coding / CodeableConcept inputs use POST; only bare
       `system|code` uses GET
 - [ ] Expansion pagination uses `count`/`offset`; tree mode ignores paging;
