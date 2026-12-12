@@ -57,7 +57,7 @@ every variant helios-fhir is built with (#2051).
 | `/ui/resources` | GET | Resources workspace — type rail, search, edit modal |
 | `/ui/editor` | GET | Standalone schema-driven resource editor |
 | `/ui/editor/render` | POST | Applies every structural mutation and re-renders; the document rides with the request |
-| `/ui/editor/expand` | GET | ValueSet expansion proxy to `HFS_TERMINOLOGY_SERVER` |
+| `/ui/editor/expand` | GET | ValueSet expansion proxy to `HFS_TERMINOLOGY_SERVER`. Answers `204` with no terminology server, and for a caller who may not search `ValueSet` (#3773) |
 | `/ui/queries` | GET | Saved queries + visual search builder |
 | `/ui/queries/params` | GET | Per-type search-parameter catalog (datalist) |
 | `/ui/search` | GET | Natural-language search — **only registered when NL search is enabled** |
@@ -247,7 +247,7 @@ The UI reads no configuration of its own; `hfs` passes it in at `mount()`.
 | Variable | Effect on the UI |
 |---|---|
 | `HFS_DATA_DIR` | Spec bundle behind the SearchParameter / CompartmentDefinition viewers |
-| `HFS_TERMINOLOGY_SERVER` | Backs `/ui/editor/expand` (binding lookups in the editor) |
+| `HFS_TERMINOLOGY_SERVER` | Backs `/ui/editor/expand` (binding lookups in the editor). The UI asks it with the server's own credentials, so each lookup is made only for a caller who may search the kind (`terminology_access::current()`): everyone with authentication off, nobody in the bearer-only posture, and a signed-in session with an unrestricted Search grant on `ValueSet` (or `ConceptMap`, for the SQL Library lookup). Without the grant `/ui/editor/expand` answers `204` and the bound field stays a plain input (#3773) |
 | `HFS_NL_SEARCH_ENABLED` | Registers `/ui/search` and the NL toggle |
 | `HFS_NL_SEARCH_API_KEY` | Whether NL search is configured vs. showing its setup state |
 | `HFS_NL_SEARCH_MODEL` | Shown in the setup state |
@@ -362,6 +362,11 @@ across every storage backend.
 - Assets are served with `Cache-Control: no-cache` plus a content ETag: unchanged
   assets 304, rebuilt ones always re-fetch. Don't "fix" a stale asset with a
   cache-busting query string.
+- Every `fetch` in `assets/*.js` that reads (no `method`, or `method: "GET"`)
+  must pass `cache: "no-store"` (#3765): the tenant is a request header, so the
+  browser's cache key has neither the tenant nor the session, and Back could
+  show another tenant's rows. `script_reads_skip_the_http_cache` in
+  `tests/router_http.rs` enforces it.
 - `AutoVaryLayer` emits `Vary: HX-Request` so a cache never serves a fragment for
   a hard navigation. A new handler that reads `HX-Request` gets this for free by
   being on this router — don't hand-roll the header.

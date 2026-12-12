@@ -201,6 +201,7 @@ mod parquet_zip;
 pub mod reference_collector;
 pub mod remote_fetch;
 pub mod remote_resolver;
+mod response_body;
 pub mod run_limits;
 pub mod sqlquery;
 pub mod traits;
@@ -220,7 +221,10 @@ pub use remote_resolver::{
     AllowedBaseUrl, DenyReason, FetchDecision, RemoteResolveConfig, is_blocked_address,
     is_disallowed_ip, parse_allowed_base_urls,
 };
-pub use run_limits::{MAX_REPEAT_NODES_PER_RUN, RunLimits, run_blocking, with_run_limits};
+pub use run_limits::{
+    MAX_REPEAT_NODES_PER_RUN, MAX_ROW_COMBINATIONS_PER_RESOURCE, RunLimits, run_blocking,
+    with_run_limits,
+};
 pub use sqlquery::{
     BINDABLE_PARAMETER_TYPES, BoundParam, ColumnFhirType, DependsOnView, InMemorySqlEngine,
     LibraryParameter, NativeDialect, Placeholder, QueryResult, ScanError, ScanResult,
@@ -3455,14 +3459,18 @@ where
     collect_all_columns(selects, all_columns)?;
 
     // Second pass: generate all row combinations
-    let mut row_combinations = vec![RowCombination {
-        values: vec![None; all_columns.len()],
-    }];
+    let columns: &[String] = all_columns;
+    let row_combinations = run_limits::resource_scope(|| {
+        let mut row_combinations = vec![RowCombination {
+            values: vec![None; columns.len()],
+        }];
 
-    for select in selects {
-        row_combinations =
-            expand_select_combinations(context, select, &row_combinations, all_columns, variables)?;
-    }
+        for select in selects {
+            row_combinations =
+                expand_select_combinations(context, select, &row_combinations, columns, variables)?;
+        }
+        Ok::<_, SofError>(row_combinations)
+    })?;
 
     // Convert to ProcessedRow format
     Ok(row_combinations
@@ -3556,7 +3564,7 @@ where
     let mut new_combinations = Vec::new();
 
     for existing_combo in existing_combinations {
-        run_limits::check_cancelled()?;
+        run_limits::charge_row_combination()?;
         let mut new_combo = existing_combo.clone();
 
         // Add values from this select's columns
@@ -3684,7 +3692,7 @@ where
             let item_vars = vars_with_row_index(variables, 0);
             let mut new_combinations = Vec::new();
             for existing_combo in existing_combinations {
-                run_limits::check_cancelled()?;
+                run_limits::charge_row_combination()?;
                 let mut new_combo = existing_combo.clone();
 
                 if let Some(columns) = select.column() {
@@ -3733,7 +3741,7 @@ where
         let item_vars = vars_with_row_index(variables, idx);
 
         for existing_combo in existing_combinations {
-            run_limits::check_cancelled()?;
+            run_limits::charge_row_combination()?;
             let mut new_combo = existing_combo.clone();
 
             // Evaluate columns in the context of the iteration item
@@ -3787,7 +3795,7 @@ where
             // For each iteration item, we need to start with the combinations that have
             // the correct column values for this forEach scope
             for existing_combo in existing_combinations {
-                run_limits::check_cancelled()?;
+                run_limits::charge_row_combination()?;
                 // Find the combination that corresponds to this iteration item
                 // by looking at the values we set for columns in this forEach scope
                 let mut base_combo = existing_combo.clone();
@@ -3857,7 +3865,7 @@ where
 
             // For each iteration item, process all unionAll selects
             for existing_combo in existing_combinations {
-                run_limits::check_cancelled()?;
+                run_limits::charge_row_combination()?;
                 let mut base_combo = existing_combo.clone();
 
                 // Update the base combination with column values for this iteration item
@@ -3970,37 +3978,158 @@ pub const MAX_CROSSED_ITERATIONS: usize = 8;
 
 /// Number of iterations each output row of `selects` crosses: the
 /// `forEach`, `forEachOrNull` and `repeat` clauses a row takes one element
-/// from, none of them nested in another.
+/// from and that multiply each other's rows.
 ///
 /// Sibling clauses add up. An iterating clause counts once, or as the
 /// iterations nested in it when there are any, since those already run once
-/// per element of it. A `unionAll` counts as its widest branch, because its
-/// branches add rows rather than multiply them.
+/// per element of it. That holds only for a nested clause whose paths
+/// navigate from the element it is nested in: member steps, `$this`,
+/// indexers, `as`/`is` and `where`, `ofType`, `extension`, `first`, `last`,
+/// `tail`, `skip`, `take`, `single` and `distinct`, with no union or other
+/// operator. A nested clause with any other path, such as `%resource.name` or
+/// `(1 | 2)`, yields the same elements for every element of its parent, so it
+/// multiplies the parent's rows and counts in addition to it (#3777). A
+/// `unionAll` counts as its widest branch, because its branches add rows
+/// rather than multiply them.
 pub fn crossed_iterations(selects: &[serde_json::Value]) -> usize {
-    selects
-        .iter()
-        .map(clause_crossed_iterations)
-        .fold(0, usize::saturating_add)
+    CrossedIterations::of_siblings(selects.iter().map(clause_crossed_iterations)).rows
 }
 
-fn clause_crossed_iterations(clause: &serde_json::Value) -> usize {
+/// The iterations a group of clauses crosses, on its own and inside an
+/// iterating clause.
+#[derive(Clone, Copy)]
+struct CrossedIterations {
+    /// Iterations each row crosses.
+    rows: usize,
+    /// The count once an iterating clause encloses the group: `rows` when
+    /// one of the iterations navigates from that clause's element and so
+    /// stands for it, one more when none does.
+    enclosed: usize,
+}
+
+impl CrossedIterations {
+    fn of_siblings(siblings: impl Iterator<Item = Self>) -> Self {
+        let mut rows = 0usize;
+        let mut stands_for_parent = false;
+        for sibling in siblings {
+            rows = rows.saturating_add(sibling.rows);
+            stands_for_parent |= sibling.enclosed == sibling.rows;
+        }
+        let enclosed = if stands_for_parent {
+            rows
+        } else {
+            rows.saturating_add(1)
+        };
+        Self { rows, enclosed }
+    }
+
+    fn widest(self, other: Self) -> Self {
+        Self {
+            rows: self.rows.max(other.rows),
+            enclosed: self.enclosed.max(other.enclosed),
+        }
+    }
+}
+
+fn clause_crossed_iterations(clause: &serde_json::Value) -> CrossedIterations {
     let Some(clause) = clause.as_object() else {
-        return 0;
+        return CrossedIterations::of_siblings(std::iter::empty());
     };
     let nested = clause
         .get("select")
         .and_then(serde_json::Value::as_array)
-        .map_or(0, |selects| crossed_iterations(selects.as_slice()));
+        .into_iter()
+        .flatten()
+        .map(clause_crossed_iterations);
     let widest_branch = clause
         .get("unionAll")
         .and_then(serde_json::Value::as_array)
-        .and_then(|branches| branches.iter().map(clause_crossed_iterations).max())
-        .unwrap_or(0);
-    let inner = nested.saturating_add(widest_branch);
-    let iterates = ["forEach", "forEachOrNull", "repeat"]
-        .iter()
-        .any(|key| clause.get(*key).is_some_and(|value| !value.is_null()));
-    if iterates { inner.max(1) } else { inner }
+        .and_then(|branches| {
+            branches
+                .iter()
+                .map(clause_crossed_iterations)
+                .reduce(CrossedIterations::widest)
+        });
+    let inner = CrossedIterations::of_siblings(nested.chain(widest_branch));
+
+    let mut iterates = false;
+    let mut navigates = true;
+    for key in ["forEach", "forEachOrNull", "repeat"] {
+        let Some(value) = clause.get(key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        iterates = true;
+        navigates &= match value {
+            serde_json::Value::String(path) => is_plain_navigation(path),
+            serde_json::Value::Array(paths) => paths
+                .iter()
+                .all(|path| path.as_str().is_some_and(is_plain_navigation)),
+            _ => false,
+        };
+    }
+    if !iterates {
+        return inner;
+    }
+    let rows = inner.enclosed;
+    let enclosed = if navigates {
+        rows
+    } else {
+        rows.saturating_add(1)
+    };
+    CrossedIterations { rows, enclosed }
+}
+
+/// Functions that return items of their focus, or extensions of them,
+/// whatever their arguments are.
+const NAVIGATION_FUNCTIONS: [&str; 11] = [
+    "where",
+    "ofType",
+    "as",
+    "extension",
+    "first",
+    "last",
+    "tail",
+    "skip",
+    "take",
+    "single",
+    "distinct",
+];
+
+/// Whether an iteration path is known to navigate from the element it is
+/// evaluated on. A path that does not parse is not.
+fn is_plain_navigation(path: &str) -> bool {
+    helios_fhirpath::parse_expression(path)
+        .is_ok_and(|expression| navigates_from_focus(&expression))
+}
+
+/// Whether `expression` only steps from its focus to the focus itself or to
+/// elements under it: member steps, `$this`, indexers, `as`/`is` and the
+/// [`NAVIGATION_FUNCTIONS`]. Everything else is taken not to: an environment
+/// variable (`%resource`, `%rootResource`, `%context` and constants all
+/// ignore the focus), a literal, a union or other operator, and any other
+/// function.
+fn navigates_from_focus(expression: &helios_fhirpath::parser::Expression) -> bool {
+    use helios_fhirpath::parser::{Expression, Term};
+    match expression {
+        Expression::Term(Term::Invocation(step)) => is_navigation_step(step),
+        Expression::Term(Term::Parenthesized(inner)) => navigates_from_focus(inner),
+        Expression::Invocation(base, step) => {
+            navigates_from_focus(base) && is_navigation_step(step)
+        }
+        Expression::Indexer(base, _) | Expression::Type(base, _, _) => navigates_from_focus(base),
+        _ => false,
+    }
+}
+
+fn is_navigation_step(step: &helios_fhirpath::parser::Invocation) -> bool {
+    use helios_fhirpath::parser::Invocation;
+    match step {
+        // The parser may hand a `%name` variable over as a member.
+        Invocation::Member(name) => !name.starts_with('%'),
+        Invocation::This => true,
+        Invocation::Function(name, _) => NAVIGATION_FUNCTIONS.contains(&name.as_str()),
+        Invocation::Index | Invocation::Total => false,
+    }
 }
 
 /// Refuses `selects` with [`SofError::InvalidViewDefinition`] when its rows
@@ -4014,7 +4143,8 @@ pub fn check_crossed_iterations(selects: &[serde_json::Value]) -> Result<(), Sof
         return Err(SofError::InvalidViewDefinition(format!(
             "each row of this view crosses {count} iterations, more than the limit of \
              {MAX_CROSSED_ITERATIONS}: sibling forEach, forEachOrNull and repeat clauses \
-             multiply each other's rows"
+             multiply each other's rows, and so does a nested one whose path does not \
+             navigate from its parent element"
         )));
     }
     Ok(())
@@ -4108,7 +4238,7 @@ where
     // Process each existing combination, emitting one row per traversed node (cross product).
     for existing_combo in existing_combinations {
         for (idx, node) in nodes.iter().enumerate() {
-            run_limits::check_cancelled()?;
+            run_limits::charge_row_combination()?;
             // Each traversed node gets its own `%rowIndex` (its position in the flattened list).
             let item_vars = vars_with_row_index(variables, idx);
             let node_context = create_iteration_context(node, &item_vars, context);
@@ -5155,6 +5285,155 @@ mod tests {
             "select": [{ "column": [{ "name": "id", "path": "id" }] }]
         }));
         assert!(validate_view_definition(&vd).is_ok());
+    }
+
+    /// A nested iteration whose path ignores the element it is nested in
+    /// multiplies its parent's rows, so it counts in addition to the parent
+    /// (#3777).
+    #[test]
+    fn crossed_iterations_counts_nested_paths_that_ignore_their_parent() {
+        use serde_json::json;
+        let column = json!([{ "name": "c", "path": "id" }]);
+        let nest = |paths: &[&str]| {
+            paths.iter().rev().fold(
+                json!({ "column": column.clone() }),
+                |inner, path| json!({ "forEach": path, "select": [inner] }),
+            )
+        };
+        let cases = [
+            (json!([nest(&["%resource.name"])]), 1),
+            (json!([nest(&["name", "%resource.name"])]), 2),
+            (json!([nest(&["name", "%rootResource.name"])]), 2),
+            (json!([nest(&["name", "%context.name"])]), 2),
+            (json!([nest(&["name", "(1 | 2 | 3)"])]), 2),
+            (json!([nest(&["name", "given | %resource.telecom"])]), 2),
+            (json!([nest(&["name", "iif(true, %resource.name)"])]), 2),
+            (json!([nest(&["name", "given.select(%resource.name)"])]), 2),
+            (json!([nest(&["name", "%resource.name", "given"])]), 2),
+            (json!([nest(&["name", "given", "%resource.telecom"])]), 2),
+            (json!([nest(&["name", "%resource.name", "(1 | 2)"])]), 3),
+            (json!([nest(&["%resource.name"; 9])]), 9),
+            (json!([nest(&["(1 | 2)"; 9])]), 9),
+            (
+                json!([{ "forEachOrNull": "name", "select": [
+                    { "forEachOrNull": "%resource.telecom", "column": column.clone() }
+                ] }]),
+                2,
+            ),
+            (
+                json!([{ "forEach": "name", "select": [
+                    { "repeat": ["%resource.contact"], "column": column.clone() }
+                ] }]),
+                2,
+            ),
+            (
+                json!([{ "forEach": "contact", "select": [
+                    { "forEach": "telecom", "column": column.clone() },
+                    { "forEach": "%resource.name", "column": column.clone() }
+                ] }]),
+                2,
+            ),
+            (
+                json!([{ "forEach": "contact", "select": [
+                    { "forEach": "%resource.telecom", "column": column.clone() },
+                    { "forEach": "%resource.name", "column": column.clone() }
+                ] }]),
+                3,
+            ),
+            (
+                json!([{ "forEach": "contact", "unionAll": [
+                    { "forEach": "telecom", "column": column.clone() },
+                    { "forEach": "%resource.name", "column": column.clone() }
+                ] }]),
+                2,
+            ),
+            (
+                json!([{ "forEach": "contact", "select": [
+                    { "select": [{ "forEach": "%resource.name", "column": column.clone() }] }
+                ] }]),
+                2,
+            ),
+        ];
+        for (selects, expected) in cases {
+            let selects = selects.as_array().expect("cases are select arrays").clone();
+            assert_eq!(crossed_iterations(&selects), expected, "{selects:?}");
+        }
+    }
+
+    /// Nested iterations whose paths navigate from their parent element
+    /// count as one, however deep they nest (#3777).
+    #[test]
+    fn crossed_iterations_counts_nested_navigation_as_one() {
+        use serde_json::json;
+        let column = json!([{ "name": "c", "path": "id" }]);
+        let paths = [
+            "name",
+            "name.given",
+            "$this",
+            "$this.name",
+            "telecom.where(system='phone')",
+            "name.where(use = %name_use)",
+            "name.where(use = 'official').first()",
+            "name.where(use = 'official' or use = 'nickname')[1]",
+            "where(%resource.active)",
+            "extension('http://example.org/a')",
+            "extension('http://example.org/a').extension('b')",
+            "ofType(Quantity)",
+            "value.ofType(Quantity)",
+            "value as Quantity",
+            "component.where(code.coding.exists(system='http://loinc.org')).first()",
+            "name[0]",
+            "contained.ofType(Patient).name",
+        ];
+        let nested = paths.iter().rev().fold(
+            json!({ "column": column.clone() }),
+            |inner, path| json!({ "forEachOrNull": path, "select": [inner] }),
+        );
+        assert_eq!(crossed_iterations(&[nested]), 1);
+        for path in paths {
+            let selects = [json!({ "forEach": "contact", "select": [
+                { "forEach": path, "column": column.clone() },
+                { "repeat": ["item", "answer.item"], "column": column.clone() }
+            ] })];
+            assert_eq!(crossed_iterations(&selects), 2, "{path}");
+            let selects = [json!({ "repeat": ["item"], "select": [
+                { "forEach": path, "select": [
+                    { "repeat": ["extension"], "column": column.clone() }
+                ] }
+            ] })];
+            assert_eq!(crossed_iterations(&selects), 1, "{path}");
+        }
+    }
+
+    /// Nine nested levels that each restart from the resource are refused
+    /// like nine sibling iterations (#3777).
+    #[cfg(feature = "R4")]
+    #[test]
+    fn validate_view_definition_refuses_nested_iterations_that_ignore_their_parent() {
+        let view = |levels: usize, path: &str| {
+            let select = (0..levels).fold(
+                serde_json::json!({ "column": [{ "name": "family", "path": "family" }] }),
+                |inner, _| serde_json::json!({ "forEach": path, "select": [inner] }),
+            );
+            view_definition_from_json(serde_json::json!({
+                "status": "active",
+                "resource": "Patient",
+                "select": [select]
+            }))
+        };
+        assert!(validate_view_definition(&view(MAX_CROSSED_ITERATIONS + 1, "name")).is_ok());
+        assert!(validate_view_definition(&view(MAX_CROSSED_ITERATIONS, "%resource.name")).is_ok());
+        let message = invalid_view_definition_message(
+            validate_view_definition(&view(MAX_CROSSED_ITERATIONS + 1, "%resource.name"))
+                .expect_err("one iteration over the limit must fail"),
+        );
+        assert!(
+            message.contains(&format!(
+                "crosses {} iterations, more than the limit of {MAX_CROSSED_ITERATIONS}",
+                MAX_CROSSED_ITERATIONS + 1
+            )),
+            "got: {message}"
+        );
     }
 
     /// Sibling iterations add up, nested ones count as the deepest

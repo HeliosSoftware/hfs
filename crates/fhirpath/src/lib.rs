@@ -323,7 +323,9 @@ pub use evaluator::{EvaluationContext, UnresolvedIdentifierPolicy};
 pub use functions::{FunctionCategory, FunctionInfo, builtin_functions};
 pub use helios_fhirpath_support::{EvaluationError, EvaluationResult};
 pub use terminology_functions::TerminologySession;
-pub use work_budget::DEFAULT_MAX_EVALUATION_STEPS;
+pub use work_budget::{
+    DEFAULT_MAX_EVALUATION_BYTES, DEFAULT_MAX_EVALUATION_STEPS, with_evaluation_deadline,
+};
 
 /// Why [`evaluate_expression_typed`] failed. Its `Display` text is exactly the `String`
 /// [`evaluate_expression`] returns.

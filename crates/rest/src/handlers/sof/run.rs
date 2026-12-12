@@ -170,6 +170,7 @@ pub async fn sql_run_handler<S>(
 where
     S: SearchProvider + Send + Sync + 'static,
 {
+    let started = tokio::time::Instant::now();
     let body_value = body.map(|j| j.0);
     let principal = principal.map(|axum::Extension(p)| p);
 
@@ -279,6 +280,7 @@ where
         SubjectKind::ViewDefinition => {
             let params = merge_params(query_params, &body_params);
             let reader_idle_limit = std::time::Duration::from_secs(state.config().request_timeout);
+            let deadline = started.checked_add(reader_idle_limit);
             execute_view(
                 state,
                 params,
@@ -290,7 +292,7 @@ where
                 principal.as_ref(),
             )
             .await
-            .map(|response| end_stalled_stream(response, reader_idle_limit))
+            .map(|response| end_stalled_stream(response, reader_idle_limit, deadline))
         }
         SubjectKind::SqlQuery | SubjectKind::SqlView => {
             let library_query = SqlQueryRunQuery {
@@ -1164,7 +1166,13 @@ async fn streaming_ndjson_response(
                     if !send_ndjson_chunk(&tx, &mut pending).await {
                         return;
                     }
-                    stream.next().await
+                    // A statement can work for a long time between two rows:
+                    // stop as soon as the client is gone, so the row stream
+                    // is dropped and the runner ends the statement (#3778).
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        next = stream.next() => next,
+                    }
                 }
             };
             let Some(row) = next else { break };
@@ -1383,44 +1391,80 @@ fn channel_body_response(
 #[derive(Clone, Copy)]
 struct RowStreamBody;
 
-/// Ends a row-streamed response once its client has taken nothing for `idle`.
+/// Ends a row-streamed response once its client has taken nothing for `idle`,
+/// or once `deadline` has passed (#3778).
 ///
 /// The request timeout stops at the response head. Past it, a runner that
 /// reads from a pooled connection (SQLite, PostgreSQL) keeps that connection
 /// for as long as the body is being read, so a client that stops reading, or
-/// reads a trickle, would hold it without limit.
+/// reads a trickle, would hold it without limit, and so would a statement
+/// that keeps working after its first rows.
 ///
 /// The body is forwarded chunk by chunk through a one-chunk channel. When a
-/// chunk waits in it longer than `idle` the original body is dropped, which
-/// closes the row stream and returns the connection, and the response body
-/// ends with an error: the chunked transfer is aborted instead of looking
-/// complete. Waiting for the runner's next rows is not counted, and a
-/// response without the [`RowStreamBody`] mark is returned unchanged.
+/// chunk waits in it longer than `idle`, or `deadline` passes while the body
+/// is still open, the original body is dropped, which closes the row stream
+/// and returns the connection, and the response body ends with an error: the
+/// chunked transfer is aborted instead of looking complete. Waiting for the
+/// runner's next rows is not counted against `idle`, only against `deadline`.
+/// `deadline` is the request's time limit counted from the start of the
+/// handler; `None` sets no deadline. A response without the [`RowStreamBody`]
+/// mark is returned unchanged.
 ///
-/// This is not only an idle limit. The HTTP side takes the next chunk when
+/// `idle` is not only an idle limit. The HTTP side takes the next chunk when
 /// the socket accepts more, which can be long after the client's last read,
 /// so a client that reads steadily but slowly is ended too (on loopback with
 /// a 30 s limit, a reader at 30 kB/s was ended and one at 60 kB/s was not).
-fn end_stalled_stream(response: Response, idle: std::time::Duration) -> Response {
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn end_stalled_stream(
+    response: Response,
+    idle: std::time::Duration,
+    deadline: Option<tokio::time::Instant>,
+) -> Response {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    const READER_STALLED: u8 = 1;
+    const DEADLINE_PASSED: u8 = 2;
 
     if response.extensions().get::<RowStreamBody>().is_none() {
         return response;
     }
     let (parts, body) = response.into_parts();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
-    let stalled = std::sync::Arc::new(AtomicBool::new(false));
-    let stalled_flag = stalled.clone();
+    let ended = std::sync::Arc::new(AtomicU8::new(0));
+    let ended_flag = ended.clone();
     tokio::spawn(async move {
         let mut chunks = body.into_data_stream();
+        let expired = async move {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(expired);
+        let past_deadline = || {
+            warn!("ending a streamed SQL-on-FHIR response: the request's time limit has passed");
+            ended_flag.store(DEADLINE_PASSED, Ordering::Release);
+        };
         loop {
             let chunk = tokio::select! {
+                biased;
                 _ = tx.closed() => return,
+                _ = &mut expired => {
+                    past_deadline();
+                    return;
+                }
                 chunk = chunks.next() => chunk,
             };
             let Some(chunk) = chunk else { return };
             let chunk = chunk.map_err(std::io::Error::other);
-            match tokio::time::timeout(idle, tx.send(chunk)).await {
+            let sent = tokio::select! {
+                biased;
+                _ = &mut expired => {
+                    past_deadline();
+                    return;
+                }
+                sent = tokio::time::timeout(idle, tx.send(chunk)) => sent,
+            };
+            match sent {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return,
                 Err(_) => {
@@ -1428,23 +1472,28 @@ fn end_stalled_stream(response: Response, idle: std::time::Duration) -> Response
                         idle_secs = idle.as_secs(),
                         "ending a streamed SQL-on-FHIR response: the client is not reading it"
                     );
-                    stalled_flag.store(true, Ordering::Release);
+                    ended_flag.store(READER_STALLED, Ordering::Release);
                     return;
                 }
             }
         }
     });
-    let body_stream = futures::stream::unfold((rx, stalled), |(mut rx, stalled)| async move {
+    let body_stream = futures::stream::unfold((rx, ended), |(mut rx, ended)| async move {
         match rx.recv().await {
-            Some(chunk) => Some((chunk, (rx, stalled))),
-            None if stalled.swap(false, Ordering::AcqRel) => Some((
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "the response was not read in time",
-                )),
-                (rx, stalled),
-            )),
-            None => None,
+            Some(chunk) => Some((chunk, (rx, ended))),
+            None => {
+                let message = match ended.swap(0, Ordering::AcqRel) {
+                    READER_STALLED => "the response was not read in time",
+                    DEADLINE_PASSED => {
+                        "the response was not complete within the request's time limit"
+                    }
+                    _ => return None,
+                };
+                Some((
+                    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, message)),
+                    (rx, ended),
+                ))
+            }
         }
     })
     .fuse();
@@ -2737,6 +2786,43 @@ mod tests {
         settle().await;
     }
 
+    /// The runner sent its first row and then works without yielding another:
+    /// only watching the body channel tells the streamer the client left.
+    #[tokio::test]
+    async fn streaming_ndjson_client_disconnect_drops_a_silent_row_stream() {
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let stream: RowStream = Box::pin(futures::stream::unfold(0usize, move |i| {
+            let _keep = &flag;
+            async move {
+                if i > 0 {
+                    std::future::pending::<()>().await;
+                }
+                Some((Ok(json!({ "a": 1 })), i + 1))
+            }
+        }));
+        let response = streaming_ndjson_response(stream, None).await.unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"{\"a\":1}\n");
+        drop(body);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "row stream still alive after the client disconnected"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     #[tokio::test]
     async fn drain_stream_errors_on_row_error() {
         let stream = row_stream(vec![Ok(json!({ "a": 1 })), Err(SofError::Cancelled)]);
@@ -3027,9 +3113,78 @@ mod stalled_stream_tests {
     }
 
     fn streamed(depth: usize) -> (tokio::sync::mpsc::Sender<Chunk>, Response) {
+        streamed_until(depth, None)
+    }
+
+    /// As [`streamed`], with the request's time limit `limit` from now.
+    fn streamed_until(
+        depth: usize,
+        limit: Option<Duration>,
+    ) -> (tokio::sync::mpsc::Sender<Chunk>, Response) {
         let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(depth);
         let response = channel_body_response(rx, "application/x-ndjson", None);
-        (tx, end_stalled_stream(response, IDLE))
+        let deadline = limit.map(|limit| tokio::time::Instant::now() + limit);
+        (tx, end_stalled_stream(response, IDLE, deadline))
+    }
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// The producer goes silent after its first chunk and the client keeps
+    /// waiting: the body is ended at the deadline and the row stream closed.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_still_open_at_the_deadline_is_ended_and_the_row_stream_is_dropped() {
+        let (tx, response) = streamed_until(4, Some(LIMIT));
+        let mut body = response.into_body().into_data_stream();
+        tx.send(chunk("one")).await.unwrap();
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"one");
+
+        let started = tokio::time::Instant::now();
+        let end = body.next().await.unwrap();
+        assert_eq!(
+            end.expect_err("the body must end as an aborted one")
+                .to_string(),
+            "the response was not complete within the request's time limit"
+        );
+        assert!(started.elapsed() >= LIMIT);
+        assert!(started.elapsed() < LIMIT + Duration::from_secs(1));
+        assert!(body.next().await.is_none());
+        tokio::time::timeout(Duration::from_secs(1), tx.closed())
+            .await
+            .expect("the producer side must see the stream closed at the deadline");
+    }
+
+    /// A reader that keeps up does not extend the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_is_being_read_is_ended_at_the_deadline_too() {
+        let (tx, response) = streamed_until(4, Some(LIMIT));
+        let mut body = response.into_body().into_data_stream();
+        tokio::spawn(async move {
+            while tx.send(chunk("row")).await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let mut aborted = false;
+        while let Some(item) = body.next().await {
+            if item.is_err() {
+                aborted = true;
+            }
+        }
+        assert!(aborted, "the body must end as an aborted one");
+        assert!(started.elapsed() <= LIMIT + Duration::from_secs(1));
+        assert!(started.elapsed() >= LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_ends_before_the_deadline_ends_cleanly() {
+        let (tx, response) = streamed_until(4, Some(LIMIT));
+        let mut body = response.into_body().into_data_stream();
+        tx.send(chunk("one")).await.unwrap();
+        drop(tx);
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"one");
+        assert!(body.next().await.is_none(), "the body must end cleanly");
     }
 
     #[tokio::test(start_paused = true)]
@@ -3095,7 +3250,7 @@ mod stalled_stream_tests {
     #[tokio::test]
     async fn a_response_that_is_not_row_streamed_is_returned_unchanged() {
         let response = Response::new(axum::body::Body::from("a,b"));
-        let response = end_stalled_stream(response, IDLE);
+        let response = end_stalled_stream(response, IDLE, None);
         assert!(response.extensions().get::<RowStreamBody>().is_none());
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await

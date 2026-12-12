@@ -6,6 +6,8 @@
 //! concrete HTTP implementation (built on `reqwest`) lives in the `helios-rest`
 //! crate to keep `helios-persistence` free of an HTTP-client dependency.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
@@ -204,6 +206,10 @@ pub trait FileTokenProvider: Send + Sync {
     ) -> Result<String, FileTokenError>;
 }
 
+/// What [`SubmitInputFetcher::open_file_stream`] yields: the reader over the
+/// file and its total size in bytes when the source advertises one.
+pub type OpenedFile = (Box<dyn AsyncBufRead + Send + Unpin>, Option<u64>);
+
 /// Fetches the remote manifest and streams the NDJSON files it references.
 #[async_trait]
 pub trait SubmitInputFetcher: Send + Sync {
@@ -248,6 +254,36 @@ pub trait SubmitInputFetcher: Send + Sync {
         oauth_metadata_urls: &[String],
         encryption_key: Option<&Value>,
     ) -> StorageResult<(Box<dyn AsyncBufRead + Send + Unpin>, Option<u64>)>;
+
+    /// [`Self::open_file_stream`], together with the part of the call spent
+    /// queued for a resource the process shares between submissions (the
+    /// encrypted-file memory budget of the HTTP fetcher), whether the open
+    /// succeeded or not. The worker leaves that time out of what a failed
+    /// open costs the manifest (#3796). The default reports no such time.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_file_stream_timed(
+        &self,
+        tenant: &TenantId,
+        owner: Option<&str>,
+        url: &str,
+        request_headers: &[(String, String)],
+        requires_access_token: bool,
+        oauth_metadata_urls: &[String],
+        encryption_key: Option<&Value>,
+    ) -> (StorageResult<OpenedFile>, Duration) {
+        let opened = self
+            .open_file_stream(
+                tenant,
+                owner,
+                url,
+                request_headers,
+                requires_access_token,
+                oauth_metadata_urls,
+                encryption_key,
+            )
+            .await;
+        (opened, Duration::ZERO)
+    }
 
     /// Returns the advertised size in bytes of the file at `url` without
     /// opening its body, or `None` when the source cannot cheaply say (no

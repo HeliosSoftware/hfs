@@ -578,6 +578,10 @@ pub enum EvaluationError {
     /// The terminology call budget (`FHIRPATH_TERMINOLOGY_MAX_CALLS`) is used up. Also a
     /// terminology error: see [`EvaluationError::is_terminology_error`].
     TerminologyCallLimit(String),
+    /// The evaluation was still running when the deadline its caller set for it had passed.
+    ///
+    /// Displays with the `Invalid Operation:` prefix, like the step limit of an evaluation.
+    DeadlineExceeded(String),
     /// Generic error for cases not covered by specific variants.
     ///
     /// Used for internal errors, edge cases, or temporary error conditions
@@ -619,7 +623,9 @@ impl std::fmt::Display for EvaluationError {
             }
             EvaluationError::SemanticError(msg) => write!(f, "Semantic Error: {}", msg),
             EvaluationError::UnsupportedFunction(msg) => write!(f, "Unsupported Function: {}", msg),
-            EvaluationError::TerminologyError(msg) | EvaluationError::TerminologyCallLimit(msg) => {
+            EvaluationError::TerminologyError(msg)
+            | EvaluationError::TerminologyCallLimit(msg)
+            | EvaluationError::DeadlineExceeded(msg) => {
                 write!(f, "Invalid Operation: {}", msg)
             }
             EvaluationError::Other(msg) => write!(f, "Evaluation Error: {}", msg),
@@ -639,6 +645,11 @@ impl EvaluationError {
     /// True when the terminology call budget (`FHIRPATH_TERMINOLOGY_MAX_CALLS`) is used up.
     pub fn is_terminology_call_limit(&self) -> bool {
         matches!(self, Self::TerminologyCallLimit(_))
+    }
+
+    /// True when the evaluation ran past the deadline its caller set for it.
+    pub fn is_deadline_exceeded(&self) -> bool {
+        matches!(self, Self::DeadlineExceeded(_))
     }
 }
 
@@ -1738,5 +1749,13 @@ mod evaluation_error_tests {
         assert!(c.is_terminology_error() && c.is_terminology_call_limit());
         let o = EvaluationError::InvalidOperation("x".into());
         assert!(!o.is_terminology_error() && !o.is_terminology_call_limit());
+    }
+
+    #[test]
+    fn the_deadline_variant_displays_and_classifies() {
+        let d = EvaluationError::DeadlineExceeded("x".into());
+        assert_eq!(d.to_string(), "Invalid Operation: x");
+        assert!(d.is_deadline_exceeded() && !d.is_terminology_error());
+        assert!(!EvaluationError::InvalidOperation("x".into()).is_deadline_exceeded());
     }
 }

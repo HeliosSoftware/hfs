@@ -1135,9 +1135,11 @@ pub fn evaluate(
     current_item: Option<&EvaluationResult>,
 ) -> Result<EvaluationResult, EvaluationError> {
     let _step = crate::work_budget::enter()?;
+    let held = crate::work_budget::held_bytes();
     let result = evaluate_unbudgeted(expr, context, current_item)?;
     refuse_oversized_collection(operation_name(expr), collection_item_count(&result))?;
     crate::work_budget::charge_result(&result)?;
+    crate::work_budget::hold_result(held, &result)?;
     Ok(result)
 }
 
@@ -1797,8 +1799,10 @@ fn evaluate_with_context(
     current_item: Option<&EvaluationResult>,
 ) -> Result<(EvaluationResult, EvaluationContext), EvaluationError> {
     crate::work_budget::charge(1)?;
+    let held = crate::work_budget::held_bytes();
     let (result, context) = evaluate_with_context_unbudgeted(expr, context, current_item)?;
     crate::work_budget::charge_result(&result)?;
+    crate::work_budget::hold_result(held, &result)?;
     Ok((result, context))
 }
 
@@ -3250,9 +3254,11 @@ fn evaluate_exists_with_criteria(
         return Ok(EvaluationResult::boolean(false)); // Exists is false for empty collection
     }
 
+    let held = crate::work_budget::held_bytes();
     for item in items_to_check {
         // Evaluate the criteria expression with the current item as $this, propagate error
         let criteria_result = evaluate(criteria_expr, context, Some(&item))?;
+        crate::work_budget::release_to(held);
         // exists returns true if the criteria evaluates to true for *any* item
         if criteria_result.to_boolean() {
             return Ok(EvaluationResult::boolean(true)); // Ensure this return is Ok()
@@ -3284,6 +3290,7 @@ fn evaluate_where(
     // Create a child context for the where scope
     let mut child_context = context.create_child_context();
 
+    let held = crate::work_budget::held_bytes();
     for (index, item) in items_to_filter.iter().enumerate() {
         // Set the current index for $index variable
         child_context.current_index = Some(index);
@@ -3291,6 +3298,7 @@ fn evaluate_where(
         // Evaluate criteria with child context
         // Variables defined inside the criteria are scoped to this where
         let criteria_result = evaluate(criteria_expr, &child_context, Some(item))?;
+        crate::work_budget::release_to(held);
         // Check if criteria is boolean, otherwise error per spec
         match criteria_result {
             EvaluationResult::Boolean(true, _, _) => filtered_items.push(item.clone()),
@@ -3367,6 +3375,7 @@ fn evaluate_where_with_context(
     // Create a child context for the where scope
     let mut child_context = context.create_child_context();
 
+    let held = crate::work_budget::held_bytes();
     for (index, item) in items_to_filter.iter().enumerate() {
         // Set the current index for $index variable
         child_context.current_index = Some(index);
@@ -3374,6 +3383,7 @@ fn evaluate_where_with_context(
         // Evaluate criteria with child context
         let (criteria_result, _updated_child) =
             evaluate_with_context(criteria_expr, child_context.clone(), Some(item))?;
+        crate::work_budget::release_to(held);
         // Note: For now we don't merge contexts from each iteration
         // This is a limitation but matches the current where() behavior
 
@@ -3681,9 +3691,11 @@ fn evaluate_all_with_criteria(
         return Ok(EvaluationResult::boolean(true));
     }
 
+    let held = crate::work_budget::held_bytes();
     for item in items_to_check {
         // Evaluate the criteria expression with the current item as $this, propagate error
         let criteria_result = evaluate(criteria_expr, context, Some(&item))?;
+        crate::work_budget::release_to(held);
         // Check if criteria is boolean, otherwise error
         match criteria_result {
             EvaluationResult::Boolean(false, _, _) | EvaluationResult::Empty => {
@@ -3864,6 +3876,9 @@ fn refuse_oversized_string(
 /// process (#3494). Unlike [`MAX_STRING_BYTES`] this applies to every
 /// collection, one read from the data included: navigating a collection that
 /// an expression has grown multiplies it by what each item holds in the data.
+///
+/// It bounds the number of items, not their size. The memory budget of
+/// [`crate::work_budget`] bounds the bytes an evaluation holds (#3797).
 pub(crate) const MAX_COLLECTION_ITEMS: usize = 1_000_000;
 
 fn collection_too_large(operation: &str) -> EvaluationError {
@@ -7001,6 +7016,7 @@ fn call_function_unchecked(
         "descendants" => {
             // Returns a collection with all descendant nodes of all items in the input collection
             let mut all_descendants: Vec<EvaluationResult> = Vec::new();
+            let mut descendant_bytes = 0u64;
             let mut current_level = match invocation_base {
                 EvaluationResult::Collection { items, .. } => items.clone(),
                 EvaluationResult::Empty => vec![],
@@ -7021,6 +7037,7 @@ fn call_function_unchecked(
                                 "descendants",
                                 all_descendants.len().saturating_add(children_items.len()),
                             )?;
+                            crate::work_budget::reserve(&mut descendant_bytes, &children_items)?;
                             all_descendants.extend(children_items.clone());
                             next_level.extend(children_items);
                             // overall_descendants_unordered = true; // Not needed
@@ -7029,6 +7046,10 @@ fn call_function_unchecked(
                             refuse_oversized_collection(
                                 "descendants",
                                 all_descendants.len().saturating_add(1),
+                            )?;
+                            crate::work_budget::reserve(
+                                &mut descendant_bytes,
+                                std::slice::from_ref(&child),
                             )?;
                             all_descendants.push(child.clone());
                             next_level.push(child);

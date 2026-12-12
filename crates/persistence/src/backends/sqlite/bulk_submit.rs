@@ -2217,15 +2217,14 @@ impl BulkSubmitRollbackProvider for SqliteBackend {
     }
 }
 
-#[async_trait]
-impl SubmitClaimStrategy for SqliteBackend {
-    async fn claim_next_manifest(
-        &self,
+impl SqliteBackend {
+    /// The claim of [`SubmitClaimStrategy::claim_next_manifest`] on one
+    /// connection.
+    fn claim_next_manifest_on(
+        conn: &rusqlite::Connection,
         worker_id: &WorkerId,
         lease_duration: StdDuration,
     ) -> StorageResult<Option<ManifestLease>> {
-        let _guard = SUBMIT_CLAIM_LOCK.lock().await;
-        let conn = self.get_connection()?;
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let lease_expiry = now
@@ -2351,6 +2350,25 @@ impl SubmitClaimStrategy for SqliteBackend {
             fencing_token: new_token as u64,
             attempt: u32::try_from(attempt).unwrap_or(u32::MAX),
         }))
+    }
+}
+
+#[async_trait]
+impl SubmitClaimStrategy for SqliteBackend {
+    async fn claim_next_manifest(
+        &self,
+        worker_id: &WorkerId,
+        lease_duration: StdDuration,
+    ) -> StorageResult<Option<ManifestLease>> {
+        let _guard = SUBMIT_CLAIM_LOCK.lock().await;
+        let worker_id = worker_id.clone();
+        // The worker loop polls again, so a busy pool is an empty poll (#3775).
+        let claimed = self
+            .run_background(OnDrop::Finish, move |conn: &rusqlite::Connection| {
+                SqliteBackend::claim_next_manifest_on(conn, &worker_id, lease_duration)
+            })
+            .await?;
+        Ok(claimed.flatten())
     }
 
     async fn heartbeat(&self, lease: &ManifestLease) -> Result<DateTime<Utc>, LeaseError> {
@@ -3500,10 +3518,14 @@ impl SubmitWorkerStorage for SqliteBackend {
         // processing; it starts from those manifests, not from the
         // submissions, so that completed submissions kept until the TTL sweep
         // are not each looked up on every kick-off.
-        let conn = self.get_connection()?;
-        let count: i64 = conn
-            .query_row(
-                "SELECT
+        //
+        // The dashboard's background loop reads this too, so the wait for a
+        // pooled connection is on a blocking thread (#3775).
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        self.run_read(move |conn: &rusqlite::Connection| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT
                   (SELECT COUNT(*) FROM bulk_submissions s
                    WHERE s.tenant_id = ?1 AND s.status = 'in-progress'
                      AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
@@ -3524,11 +3546,13 @@ impl SubmitWorkerStorage for SqliteBackend {
                          AND s.submitter = m.submitter
                          AND s.submission_id = m.submission_id
                          AND s.status = 'complete') AS queued_on_complete)",
-                params![tenant.tenant_id().as_str()],
-                |r| r.get(0),
-            )
-            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
-        Ok(count.max(0) as u64)
+                    params![tenant_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+            Ok(count.max(0) as u64)
+        })
+        .await
     }
 
     async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {

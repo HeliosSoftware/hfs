@@ -412,6 +412,13 @@ jobs:
               # (HFS_BATCH_MAX_CONCURRENCY caps it at 16), so the width differs
               # per leg and each entry pays its own wait_for.
               export HFS_ELASTICSEARCH_REFRESH_INTERVAL=200ms
+              # Elasticsearch shares the self-hosted Docker host with every
+              # other CI run, and while that host is busy a write's
+              # wait_for can stall for tens of seconds. A transaction
+              # Bundle then ran into the default 30s and was answered 408
+              # (#3915). The Inferno ES legs raised this for the same reason
+              # (#2734). The specs keep their own, shorter budgets.
+              export HFS_REQUEST_TIMEOUT=120
               ;;
           esac
 

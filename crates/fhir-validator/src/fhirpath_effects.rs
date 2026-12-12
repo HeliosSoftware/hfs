@@ -43,7 +43,8 @@
 //!
 //! An evaluator may carry a time budget for one resource's constraints
 //! ([`FhirPathConstraintEvaluator::with_time_budget`]); constraints it does
-//! not reach are reported as not evaluated, never as passed.
+//! not reach, and the one it was evaluating when the budget ran out, are
+//! reported as not evaluated, never as passed or failed.
 //!
 //! Known limitation (documented in the plan): helios-fhirpath resolves
 //! `%resource`/`%rootResource` to the root resource, so constraints that
@@ -144,9 +145,12 @@ impl FhirPathConstraintEvaluator {
     /// default, is no bound). The clock starts when the resource is handed
     /// over and is read before each constraint: once it is past `budget`
     /// the remaining constraints are not evaluated and come back as
-    /// [`ConstraintOutcome::BudgetExhausted`]. A constraint that has started
-    /// runs to its end, so the bound is on how many are evaluated and not
-    /// on a single expensive expression.
+    /// [`ConstraintOutcome::BudgetExhausted`]. The end of the budget is also
+    /// the deadline of each FHIRPath evaluation
+    /// (`helios_fhirpath::with_evaluation_deadline`), so a constraint that
+    /// is running when the budget ends is stopped (#3764) and comes back the
+    /// same way. The evaluator reads the clock as it charges steps: one long
+    /// step, and loading the resource, can run past the budget.
     pub fn with_time_budget(mut self, budget: Option<Duration>) -> Self {
         self.time_budget = budget;
         self
@@ -177,23 +181,44 @@ impl ConstraintEvaluator for FhirPathConstraintEvaluator {
         };
         let context = EvaluationContext::new(vec![typed]);
 
+        // An overflowing deadline is no deadline: the budget is still read
+        // between constraints.
+        let deadline = self
+            .time_budget
+            .and_then(|budget| started.checked_add(budget));
         let mut outcomes = Vec::with_capacity(constraints.len());
-        for (done, c) in constraints.iter().enumerate() {
-            if let Some(budget) = self.time_budget
-                && started.elapsed() >= budget
-            {
-                let detail = format!(
+        let mut cut_off = None;
+        helios_fhirpath::with_evaluation_deadline(deadline, || {
+            for c in constraints {
+                if let Some(budget) = self.time_budget
+                    && started.elapsed() >= budget
+                {
+                    cut_off = Some(String::new());
+                    break;
+                }
+                match self.evaluate_one(c.path, c.expression, &context) {
+                    ConstraintOutcome::BudgetExhausted(detail) => {
+                        cut_off = Some(detail);
+                        break;
+                    }
+                    outcome => outcomes.push(outcome),
+                }
+            }
+        });
+        if let Some(evaluator_detail) = cut_off {
+            // Without a budget of its own the evaluator was stopped by a
+            // deadline its caller set.
+            let detail = match self.time_budget {
+                Some(budget) => format!(
                     "the time budget for one resource's constraints ({} ms) ran out",
                     budget.as_millis()
-                );
-                outcomes.extend(
-                    constraints[done..]
-                        .iter()
-                        .map(|_| ConstraintOutcome::BudgetExhausted(detail.clone())),
-                );
-                break;
-            }
-            outcomes.push(self.evaluate_one(c.path, c.expression, &context));
+                ),
+                None => evaluator_detail,
+            };
+            outcomes.resize(
+                constraints.len(),
+                ConstraintOutcome::BudgetExhausted(detail),
+            );
         }
         outcomes
     }
@@ -253,16 +278,19 @@ impl FhirPathConstraintEvaluator {
                 };
             match node_outcome {
                 ConstraintOutcome::Failed => return ConstraintOutcome::Failed,
+                // Past the deadline no further node can be evaluated.
+                ConstraintOutcome::BudgetExhausted(detail) => {
+                    return ConstraintOutcome::BudgetExhausted(detail);
+                }
                 ConstraintOutcome::Passed => {}
                 ConstraintOutcome::EvaluationFailed(detail) => {
                     if !matches!(outcome, ConstraintOutcome::EvaluationFailed(_)) {
                         outcome = ConstraintOutcome::EvaluationFailed(detail);
                     }
                 }
-                // Neither `coerce` nor `evaluation_error` produces the last two.
+                // Neither `coerce` nor `evaluation_error` produces the last one.
                 ConstraintOutcome::NotEvaluable(detail)
-                | ConstraintOutcome::ResourceNotLoaded(detail)
-                | ConstraintOutcome::BudgetExhausted(detail) => {
+                | ConstraintOutcome::ResourceNotLoaded(detail) => {
                     if outcome == ConstraintOutcome::Passed {
                         outcome = ConstraintOutcome::NotEvaluable(detail);
                     }
@@ -387,7 +415,13 @@ fn evaluate_focus<'a>(
         .map_err(|e| ConstraintOutcome::NotEvaluable(format!("parse error: {e}")))?;
     helios_fhirpath::evaluator::evaluate(&ast, context, from)
         .map(Focus::Owned)
-        .map_err(|e| ConstraintOutcome::NotEvaluable(format!("evaluation error: {e}")))
+        .map_err(|e| {
+            if e.is_deadline_exceeded() {
+                ConstraintOutcome::BudgetExhausted(e.to_string())
+            } else {
+                ConstraintOutcome::NotEvaluable(format!("evaluation error: {e}"))
+            }
+        })
 }
 
 /// Whether FHIRPath would read `name`, as the first step of a path on the
@@ -485,8 +519,12 @@ const DEFECTIVE_AS_PUBLISHED: &[&str] = &[
 /// expression is not evaluable. Every other error is one the resource's data
 /// can cause (a function that needs a singleton over a repeated element,
 /// arithmetic past its range, a division by zero) and is an evaluation
-/// failure.
+/// failure. An evaluation stopped at its deadline says nothing about the
+/// constraint: the budget ran out.
 fn evaluation_error(error: &EvaluationError) -> ConstraintOutcome {
+    if error.is_deadline_exceeded() {
+        return ConstraintOutcome::BudgetExhausted(error.to_string());
+    }
     let detail = format!("evaluation error: {error}");
     let independent_of_data = matches!(
         error,
@@ -1159,6 +1197,74 @@ mod evaluation_tests {
                 "got {outcome:?}"
             );
         }
+    }
+
+    /// About 99 * 99 * 99 inner iterations on any resource: seconds of work.
+    const LONG_RUNNING: &str = "1.repeat(iif($this < 100, $this + 1, {})).select(\
+        1.repeat(iif($this < 100, $this + 1, {})).select(\
+        1.repeat(iif($this < 100, $this + 1, {})).count()).count()).count() > 0";
+
+    /// The budget ends an evaluation that is running (#3764): the constraint
+    /// is reported like the ones never started, not as failed.
+    #[test]
+    fn a_constraint_that_outlasts_the_time_budget_is_not_evaluated() {
+        use std::time::{Duration, Instant};
+
+        for path in ["Patient", "Patient.contact.0"] {
+            let constraints = [
+                DeferredConstraint {
+                    path,
+                    id: "test-1",
+                    expression: LONG_RUNNING,
+                },
+                DeferredConstraint {
+                    path,
+                    id: "test-2",
+                    expression: "true",
+                },
+            ];
+            let started = Instant::now();
+            let outcomes = FhirPathConstraintEvaluator::new()
+                .with_time_budget(Some(Duration::from_millis(20)))
+                .evaluate_all(&patient(), FhirVersion::R4, &constraints);
+            let took = started.elapsed();
+
+            assert_eq!(outcomes.len(), 2, "{path}");
+            for outcome in outcomes {
+                assert!(
+                    matches!(&outcome, ConstraintOutcome::BudgetExhausted(detail) if detail.contains("(20 ms) ran out")),
+                    "{path}: got {outcome:?}"
+                );
+            }
+            assert!(
+                took < Duration::from_secs(30),
+                "{path}: ended after {took:?}"
+            );
+        }
+    }
+
+    /// A deadline the caller set stops an evaluator that has no budget of
+    /// its own, and is gone when the evaluator is called outside it.
+    #[test]
+    fn a_deadline_set_by_the_caller_stops_the_constraints() {
+        let constraint = DeferredConstraint {
+            path: "Patient",
+            id: "test-1",
+            expression: "true",
+        };
+        let evaluate = || {
+            FhirPathConstraintEvaluator::new()
+                .evaluate_all(&patient(), FhirVersion::R4, &[constraint])
+                .remove(0)
+        };
+
+        let stopped =
+            helios_fhirpath::with_evaluation_deadline(Some(std::time::Instant::now()), evaluate);
+        assert!(
+            matches!(&stopped, ConstraintOutcome::BudgetExhausted(detail) if detail.contains("deadline")),
+            "got {stopped:?}"
+        );
+        assert_eq!(evaluate(), ConstraintOutcome::Passed);
     }
 
     #[test]

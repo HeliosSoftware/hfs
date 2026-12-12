@@ -187,6 +187,7 @@ async fn server_excluding(excluded: &[&str]) -> (TestServer, CollectorSink) {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let audit = Arc::new(AuditMiddlewareState {
         sink: Arc::new(sink.clone()),

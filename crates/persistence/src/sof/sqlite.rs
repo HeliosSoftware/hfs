@@ -937,6 +937,46 @@ mod tests {
         assert_eq!(one, 1, "the returned connection runs statements normally");
     }
 
+    /// The same once the statement has delivered rows: its first row is read,
+    /// then it works without yielding another (an aggregate over an endless
+    /// recursion) and the receiver goes away (#3778).
+    #[tokio::test]
+    async fn a_statement_abandoned_after_its_first_row_is_interrupted() {
+        let pool = group_test_pool();
+        let (tx, mut rx) = row_batch_channel();
+        let producer = tokio::task::spawn_blocking({
+            let pool = pool.clone();
+            move || {
+                stream_sqlite_rows(
+                    &pool,
+                    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c)                      SELECT 1 AS n UNION ALL SELECT count(*) FROM c",
+                    Vec::new(),
+                    &["n".to_string()],
+                    &[ColumnDecode::Integer],
+                    None,
+                    None,
+                    tx,
+                )
+            }
+        });
+        let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the first row is delivered while the statement works");
+        assert!(
+            matches!(&first, Some(Ok(rows)) if rows.len() == 1),
+            "{first:?}"
+        );
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(10), producer)
+            .await
+            .expect("the abandoned statement is interrupted")
+            .unwrap();
+
+        let conn = pool.get().unwrap();
+        let one: i64 = conn.query_row("SELECT 1", [], |row| row.get(0)).unwrap();
+        assert_eq!(one, 1, "the returned connection runs statements normally");
+    }
+
     /// With a budget, a statement still running when it passes is interrupted
     /// and reported as a timeout, as the PostgreSQL runner reports a statement
     /// the server cancelled (#2577).

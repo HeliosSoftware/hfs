@@ -98,6 +98,18 @@ A `system/` or `user/` scope grants the operation on every resource of the type 
 
 History follows SMART App Launch 2.2 (#2980): `r` covers read, vread and instance history; `s` covers type and system search and type and system history. A token holding only `r` on a type can therefore read and vread its resources and walk one resource's history, but cannot list the type through `GET [type]/_history`, just as it cannot through `GET [type]`. System history spans every type, so it needs a wildcard-type scope carrying `s` (`system/*.s`, `user/*.rs`, …). A batch or transaction `GET` entry is judged as the direct request is. HFS parses SMART v2 scopes only; a v1 scope such as `patient/Patient.read` grants nothing. Until #2980 type and system history were authorized with `r`: a history-sync client that holds only `.r` (or `*.r`) needs its grant widened to `.rs` (or `*.rs`).
 
+`PATCH` is authorized with `u`, and `u` is not a grant to read. A token that holds `u` without `r` on the type can patch, and the answer tells it nothing about what the resource holds:
+
+- The patched resource is not returned; the answer is the `Prefer: return=minimal` one (#3280).
+- A patch that tests stored content (a JSON Patch `test` operation, a FHIRPath Patch `where()` predicate) or relocates it (a JSON Patch `copy` or `move` operation) is refused with `403` (#3280, #3600).
+- With `HFS_VALIDATION_MODE=enforce`, the `422` for a patched resource that fails validation keeps the `severity`, `code` and `expression` of each issue. The text of each issue is replaced by a fixed sentence, because the validator's text can quote stored values (#3743).
+
+This applies to `PATCH [type]/[id]`, `PATCH [type]?[criteria]` and the `PATCH` entries of a batch or transaction. An `r` grant from a `patient/` scope counts on `PATCH [type]/[id]` for a resource in the launch patient's compartment; on the conditional form and in a Bundle only an `r` grant outside `patient/` counts.
+
+`$meta-add` and `$meta-delete` are authorized with `u` too, and validate the stored resource with its changed `meta`. Their `422` is answered the same way: without an `r` grant that covers the resource, each issue keeps its `severity`, `code` and `expression`, and its text is the fixed sentence (#3883). The withheld text is logged at `debug` on the server.
+
+What stays visible is whether a write was accepted, and the `expression` of a failed check. A token with `u` and no `r` can add a `meta.profile` claim (by `PATCH` or `$meta-add`) for a profile that fixes an element to a value, and tell from `200` or `422` whether the stored element holds that value. This is accepted as part of enforcing validation on update: a client granted update without read is rare, and a deployment that needs to keep such a client from learning stored values should not enforce validation for it (#3884).
+
 ### Asynchronous job routes
 
 The poll, result, download and cancel routes of an asynchronous job are not resource operations, and the middleware does not judge them as such: `/export-status/{job}`, `/export-file/{job}/{part}` (`$export`), `/export/{job}/status`, `/export/{job}/result`, `/export/{job}/{file}` (`$sql-export`), `/bulk-submit-status/{token}` and `/bulk-submit-file/{token}/{part}` (`$bulk-submit`). Each handler authorizes the caller itself (#2660):
@@ -117,11 +129,11 @@ All configuration is via environment variables. Auth is a runtime toggle — no 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_AUTH_ENABLED` | `false` | Master switch for authentication. Accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; the server refuses to start on any other value |
-| `HFS_AUTH_JWKS_URL` | *(required)* | JWKS endpoint URL. HFS follows no redirect from it: a `3xx` answer fails the key fetch |
+| `HFS_AUTH_JWKS_URL` | *(required)* | JWKS endpoint URL. HFS follows no redirect from it: a `3xx` answer fails the key fetch. A key set over 1 MiB fails the key fetch too; the keys from the last good fetch stay in use |
 | `HFS_AUTH_ISSUER` | *(none)* | Expected JWT `iss` claim |
 | `HFS_AUTH_AUDIENCE` | *(none)* | Expected JWT `aud` claim (**recommended for production** — prevents accepting tokens intended for other services) |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim name for tenant ID |
-| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt (see [Tenant Resolution](#tenant-resolution)) |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Never serve a token without the tenant claim from the default tenant: a user token is refused `401`; a token whose scopes are all `system/` scopes keeps the cross-tenant admin API and is refused `403` on tenant-scoped routes (see [Tenant Resolution](#tenant-resolution)) |
 | `HFS_AUTH_PATIENT_CLAIM` | `patient` | JWT claim carrying the SMART `patient` launch context |
 | `HFS_AUTH_ENCOUNTER_CLAIM` | `encounter` | JWT claim carrying the SMART `encounter` launch context |
 | `HFS_AUTH_FHIR_USER_CLAIM` | `fhirUser` | JWT claim carrying the SMART `fhirUser` |
@@ -146,7 +158,7 @@ These populate the `GET /.well-known/smart-configuration` response:
 | `HFS_SMART_MANAGEMENT_ENDPOINT` | Token management endpoint |
 | `HFS_SMART_REGISTRATION_ENDPOINT` | Dynamic client registration endpoint |
 | `HFS_SMART_REVOCATION_ENDPOINT` | Token revocation endpoint |
-| `HFS_SMART_END_SESSION_ENDPOINT` | OIDC end-session (RP-initiated logout) endpoint; used by the web UI's Sign out. Discovered from the issuer when unset |
+| `HFS_SMART_END_SESSION_ENDPOINT` | OIDC end-session (RP-initiated logout) endpoint; used by the web UI's Sign out. Discovered from the issuer when unset. A discovery document over 1 MiB is not read past that size and counts as unavailable |
 
 **Two different key sets.** The `jwks_uri` in `/.well-known/smart-configuration` (`HFS_SMART_JWKS_URL`, else `HFS_AUTH_JWKS_URL`) is the identity provider's key set: HFS uses it to validate the bearer tokens coming *in*. `/.well-known/bulk-submit-jwks.json` is HFS's own key set, served by `helios-rest` and used by other servers to verify the client assertions HFS signs and sends *out* for bulk submit (see the Bulk Submit section of the `helios-rest` README).
 
@@ -191,7 +203,7 @@ and deleted submissions for an anonymous caller.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_UI_LOGIN_CLIENT_ID` | unset | OAuth client id registered at the IdP for the UI (e.g. `hfs-web`). Setting it enables the login and the session gate on every `/ui` page |
+| `HFS_UI_LOGIN_CLIENT_ID` | unset | OAuth client id registered at the IdP for the UI (e.g. `hfs-web`). Setting it enables the login and the session gate on every `/ui` page. A token response from the IdP over 1 MiB is not read past that size and fails the login |
 | `HFS_UI_LOGIN_CLIENT_SECRET` | unset | Only for a confidential client; a public PKCE client leaves it unset |
 | `HFS_UI_LOGIN_REDIRECT_URI` | `{HFS_BASE_URL}/ui/callback` | The `redirect_uri` registered at the IdP |
 | `HFS_UI_LOGIN_SCOPES` | `openid profile email` | Scopes requested at authorization |
@@ -220,6 +232,15 @@ The authorize and token endpoints come from `HFS_SMART_AUTHORIZE_ENDPOINT` /
 `.well-known/openid-configuration` at startup. HFS follows no redirect from
 the discovery document or the token endpoint: a `3xx` answer fails the
 discovery or the login.
+
+Each discovery or token endpoint call has a fixed time limit: 5 seconds to
+connect, and 10 seconds for the whole call, response body included (the same
+total as the JWKS fetch). There is no setting for it. A call that passes the
+limit fails like a call to an endpoint that is out of reach: discovery fails
+at startup (or, with explicit authorize and token endpoints, only the
+end-session endpoint stays unknown), `/ui/callback` answers `502` with a
+fixed sentence while the detail goes to the server log, and a session whose
+token refresh times out is dropped, so the user signs in again.
 
 **Where sessions live.** The session store keeps sessions in process and, on
 a storage backend that implements `SessionPersistence`, also in the primary
@@ -626,9 +647,11 @@ Each request served from the default tenant this way is logged at `debug` with t
 
 ### Requiring the tenant claim
 
-`HFS_AUTH_REQUIRE_TENANT_CLAIM=true` (default `false`; it accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`, and the server refuses to start on any other value) removes that fallback for user tokens. A token with no tenant claim, or with the claim as `null`, is refused with `401` and an OperationOutcome that names the configured claim (`Missing required tenant claim 'tenant_id'`). The check is part of token validation, so it applies to every authenticated route, including the web UI's signed-in sessions.
+`HFS_AUTH_REQUIRE_TENANT_CLAIM=true` (default `false`; it accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`, and the server refuses to start on any other value) removes that fallback. A user token with no tenant claim, or with the claim as `null`, is refused with `401` and an OperationOutcome that names the configured claim (`Missing required tenant claim 'tenant_id'`). The check is part of token validation, so it applies to every authenticated route, including the web UI's signed-in sessions.
 
-Backend-service tokens are exempt: a token that holds at least one `system/` scope and no `user/` or `patient/` scope is accepted without the claim. Scopes outside the three SMART contexts (`openid`, `offline_access`) do not count either way. That keeps the claimless tokens the server relies on working: the web UI's conformance self-calls (`HFS_OUTBOUND_BEARER_TOKEN`) and the cross-tenant admin API, which only takes a `system/*` token with no tenant claim. An exempt token is treated as any claimless token is with the setting off: it is served from `HFS_DEFAULT_TENANT`, and a request naming another tenant is refused with `403`.
+Backend-service tokens pass token validation without the claim: a token that holds at least one `system/` scope and no `user/` or `patient/` scope. Scopes outside the three SMART contexts (`openid`, `offline_access`) do not count either way. Such a token is for the routes that resolve no tenant, the cross-tenant admin API (`/admin/tenants`, `/console/metrics/tenants`, `/console/metrics/traffic`), which only takes a `system/*` token with no tenant claim. It is not served from `HFS_DEFAULT_TENANT`: every tenant-scoped route (the FHIR API, `$export`, `$bulk-submit`, the tenant-scoped `/console/metrics` endpoints) refuses it with `403` and the OperationOutcome `Authenticated token is missing the required tenant claim`, whether or not the request names a tenant in `X-Tenant-ID` or the URL. A backend service that reads or writes tenant data needs a token that carries the claim.
+
+One claimless request is still served from the default tenant: the web UI's conformance self-call. It is recognised by all of the following: the bearer is the configured `HFS_OUTBOUND_BEARER_TOKEN`, the method is `GET`, and the path is `/metadata`, `/SearchParameter` or `/CompartmentDefinition`. The same token on any other route is refused like any other claimless token. With the setting on, `auth_tenant_claim_fallback_total` counts only these self-calls; a refused request is not counted.
 
 Leave the setting off in a single-tenant deployment whose user tokens carry no tenant claim. The startup log line prints the setting as `require_tenant_claim`.
 

@@ -3,6 +3,11 @@
 //! the reason `credential-expired` when that token expires, and delivers
 //! nothing to it afterwards.
 //!
+//! It lives no longer than the longest lifetime a stream may have either
+//! (`HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS`, #3556): whichever comes
+//! first ends it, and the longest lifetime ends it with the reason
+//! `stream-lifetime-exceeded`, also with authentication disabled.
+//!
 //! The routes are served without the authentication middleware; a layer puts
 //! the `Principal` that middleware would have produced into the request
 //! extensions.
@@ -40,6 +45,10 @@ fn credential_expired() -> Closed {
     Some((1008, "credential-expired".to_string()))
 }
 
+fn stream_lifetime_exceeded() -> Closed {
+    Some((1008, "stream-lifetime-exceeded".to_string()))
+}
+
 /// A principal whose token expires `expires_in` from now (already expired
 /// when negative).
 fn principal(expires_in: chrono::Duration) -> Principal {
@@ -55,10 +64,21 @@ fn principal(expires_in: chrono::Duration) -> Principal {
 /// request carries `principal`, as it would behind the authentication
 /// middleware; `None` serves them as with authentication disabled.
 async fn serve(principal: Option<Principal>) -> (std::net::SocketAddr, Arc<SubscriptionEngine>) {
+    let default_lifetime = SubscriptionConfig::default().ws_max_stream_lifetime;
+    serve_with_stream_lifetime(principal, default_lifetime).await
+}
+
+/// Like [`serve`], with `max_stream_lifetime` as the longest a bound stream
+/// may live.
+async fn serve_with_stream_lifetime(
+    principal: Option<Principal>,
+    max_stream_lifetime: Duration,
+) -> (std::net::SocketAddr, Arc<SubscriptionEngine>) {
     let backend = Arc::new(SqliteBackend::in_memory().expect("in-memory sqlite"));
     backend.init_schema().expect("init schema");
     let config = SubscriptionConfig {
         supported_channel_types: vec!["websocket".to_string()],
+        ws_max_stream_lifetime: max_stream_lifetime,
         ..Default::default()
     };
     let engine = Arc::new(SubscriptionEngine::new(
@@ -285,4 +305,65 @@ async fn a_stream_stays_open_while_its_token_is_valid_or_there_is_none() {
             1
         );
     }
+}
+
+#[tokio::test]
+async fn a_stream_whose_token_outlives_the_longest_lifetime_is_closed_at_that_lifetime() {
+    let (addr, engine) = serve_with_stream_lifetime(
+        Some(principal(chrono::Duration::hours(1))),
+        Duration::from_millis(700),
+    )
+    .await;
+    let token = binding_token(&engine).await;
+    let mut socket = connect(addr).await;
+
+    bind(&mut socket, &token).await;
+    assert_eq!(
+        engine.ws_manager().client_count(TENANT_ID, SUBSCRIPTION_ID),
+        1
+    );
+
+    assert_eq!(closed(&mut socket).await, stream_lifetime_exceeded());
+    no_client_is_bound(&engine).await;
+    assert_eq!(
+        engine.ws_manager().send_to_subscription(
+            TENANT_ID,
+            SUBSCRIPTION_ID,
+            &json!({"resourceType": "Bundle"})
+        ),
+        0,
+        "nothing is delivered for the bind past its lifetime"
+    );
+}
+
+#[tokio::test]
+async fn a_token_that_expires_before_the_longest_lifetime_closes_the_stream_as_expired() {
+    let (addr, engine) = serve_with_stream_lifetime(
+        Some(principal(chrono::Duration::seconds(2))),
+        Duration::from_secs(30),
+    )
+    .await;
+    let token = binding_token(&engine).await;
+    let mut socket = connect(addr).await;
+
+    bind(&mut socket, &token).await;
+
+    assert_eq!(closed(&mut socket).await, credential_expired());
+    no_client_is_bound(&engine).await;
+}
+
+#[tokio::test]
+async fn a_stream_bound_without_a_token_is_closed_at_the_longest_lifetime() {
+    let (addr, engine) = serve_with_stream_lifetime(None, Duration::from_millis(700)).await;
+    let token = binding_token(&engine).await;
+    let mut socket = connect(addr).await;
+
+    bind(&mut socket, &token).await;
+    assert_eq!(
+        engine.ws_manager().client_count(TENANT_ID, SUBSCRIPTION_ID),
+        1
+    );
+
+    assert_eq!(closed(&mut socket).await, stream_lifetime_exceeded());
+    no_client_is_bound(&engine).await;
 }

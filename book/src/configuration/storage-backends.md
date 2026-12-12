@@ -23,7 +23,7 @@ The Helios FHIR Server supports several storage backend configurations. Set `HFS
 HFS_DATABASE_URL=./my-fhir.db ./hfs
 ```
 
-On Unix, a SQLite database file the server creates is owner-only (`0600`), and SQLite gives its `-wal` and `-shm` files the same mode; a directory the server creates to hold a database is `0700`. An existing database file or directory keeps its mode, so when upgrading an existing deployment run `chmod 600` on the database and its `-wal` and `-shm` files yourself.
+On Unix, a SQLite database file the server creates is owner-only (`0600`), and SQLite gives its `-wal` and `-shm` files the same mode; a directory the server creates to hold a database is `0700`. The same holds when the database is named by a symbolic link whose target does not exist yet, or by a `file:` URI; a URI with `mode=ro` or `mode=rw` creates nothing. An existing database file or directory keeps its mode, so when upgrading an existing deployment run `chmod 600` on the database and its `-wal` and `-shm` files yourself. When one of those files is readable or writable by group or others, the server logs one warning at startup with the path and the mode, and leaves the mode as it is; if another account reads the file on purpose, ignore the warning. The bulk-export job store `bulk_export.db` is the exception: an existing one is tightened to `0600` at every start.
 
 ### SQLite + Elasticsearch
 

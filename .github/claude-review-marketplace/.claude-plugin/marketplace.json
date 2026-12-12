@@ -1,0 +1,20 @@
+{
+  "name": "hfs-ci",
+  "owner": {
+    "name": "Helios Software"
+  },
+  "description": "The plugins the HFS review workflow installs, each fixed to a commit.",
+  "plugins": [
+    {
+      "name": "code-review",
+      "description": "Automated code review for pull requests.",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/anthropics/claude-plugins-official.git",
+        "path": "plugins/code-review",
+        "ref": "main",
+        "sha": "9780cf407f5593727b668bae95a0c4ae2e0de1ae"
+      }
+    }
+  ]
+}

@@ -2895,6 +2895,13 @@ impl ResourceStorage for MongoBackend {
         ))
     }
 
+    fn subscription_authority_store(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::core::subscription_authority::SubscriptionAuthorityStore>>
+    {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+
     fn sof_runner(&self) -> Option<std::sync::Arc<dyn crate::core::sof_runner::SofRunner>> {
         use crate::sof::in_process::{InProcessSofRunner, ResourceScan};
         use crate::sof::mongodb::MongoInDbRunner;
@@ -3844,6 +3851,8 @@ impl ResourceStorage for MongoBackend {
             .or_query_error("purge delete (secondary_sync_failures)")?;
         // SQL query terminology relations are tenant-keyed documents (#2185).
         self.purge_tenant_sof_terminology(id).await?;
+        // The recorded authority of the tenant's Subscription writers (#3021).
+        self.purge_tenant_subscription_authority(id).await?;
         // The tenant's `tuple_code` completeness markers (`search_layout`).
         self.purge_composite_tuple_markers(&db, id).await?;
         // Per-user settings are keyed by user, not tenant, so the deletes above
@@ -7283,6 +7292,10 @@ impl MongoBackend {
                                 status: entry_result.status,
                                 outcome: entry_result.outcome.clone().unwrap_or_default(),
                             });
+                        } else if let Some(refusal) =
+                            crate::core::update_create_refusal(idx, entry, &entry_result)
+                        {
+                            patch_error = Some(refusal);
                         }
                         error_info = Some((
                             idx,
@@ -7603,6 +7616,11 @@ impl MongoBackend {
                             )
                             .await?,
                         ),
+                        // Nothing matched, so this would create: refused
+                        // when the entry may only update (#3611).
+                        None if entry.update_only => {
+                            crate::core::update_create_refused_entry(&entry.url)
+                        }
                         None => {
                             BundleEntryResult::created(self.create_resource_in_bundle_transaction(
                                 index,
@@ -7648,6 +7666,15 @@ impl MongoBackend {
                         if let Some(failure) = bundle_if_match_gate(entry.if_match.as_deref(), None)
                         {
                             return Ok(failure);
+                        }
+
+                        // No current resource, so this would create or
+                        // restore: refused when the entry may only update
+                        // (#3611).
+                        if entry.update_only {
+                            return Ok(crate::core::update_create_refused_entry(&format!(
+                                "{resource_type}/{id}"
+                            )));
                         }
 
                         let mut resource_with_id = resource;

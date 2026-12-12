@@ -7,8 +7,8 @@
 //! obtains or attaches a token. A location no entry lists is not restricted.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -83,11 +83,15 @@ impl AuthProvider for StubProvider {
 
 /// A Data Provider on one origin: its authorization server under `/oauth`
 /// and its data under `/org-a`. Counts the token requests and the manifest
-/// requests it answers.
+/// requests it answers, and records the path of every request. Under
+/// `/org-b`, a manifest lists a file under `/org-a` spelled with a
+/// percent-encoded letter, which a server that decodes paths serves as the
+/// `/org-a` file.
 struct MockProvider {
     base: String,
     token_hits: Arc<AtomicUsize>,
     manifest_hits: Arc<AtomicUsize>,
+    paths: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockProvider {
@@ -104,7 +108,23 @@ impl MockProvider {
             "output": [{"type": "Patient", "url": format!("{base}/org-a/Patient.ndjson")}],
             "error": []
         });
+        let org_b_manifest = json!({
+            "transactionTime": "2026-01-01T00:00:00Z",
+            "request": format!("{base}/org-b/$export"),
+            "requiresAccessToken": true,
+            "output": [{"type": "Patient", "url": format!("{base}/org-%61/Patient.ndjson")}],
+            "error": []
+        });
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let recorded = paths.clone();
         let app = Router::new()
+            .route(
+                "/org-b/manifest.json",
+                get(move || {
+                    let manifest = org_b_manifest.clone();
+                    async move { Json(manifest) }
+                }),
+            )
             .route(
                 "/oauth/.well-known/smart-configuration",
                 get(move || {
@@ -141,7 +161,16 @@ impl MockProvider {
                         "{\"resourceType\":\"Patient\",\"id\":\"org-a-p1\"}\n",
                     )
                 }),
-            );
+            )
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().path().to_string());
+                    next.run(request)
+                },
+            ));
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -149,7 +178,22 @@ impl MockProvider {
             base,
             token_hits,
             manifest_hits,
+            paths,
         }
+    }
+
+    /// The paths requested under `/org-a`, however they were spelled.
+    fn org_a_requests(&self) -> Vec<String> {
+        self.paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| {
+                let path = path.to_ascii_lowercase();
+                path.starts_with("/org-a") || path.starts_with("/org-%61")
+            })
+            .cloned()
+            .collect()
     }
 
     fn metadata_url(&self) -> String {
@@ -243,6 +287,7 @@ fn harness(provider: &MockProvider, provider_clients: Vec<String>) -> Harness {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let app = routes
         .layer(axum::middleware::from_fn_with_state(
@@ -509,4 +554,98 @@ async fn the_token_source_refuses_an_unlisted_or_missing_owner() {
         )
         .await;
     assert_eq!(unrestricted.as_deref(), Ok("tok"));
+}
+
+/// A `manifestUrl` under the restricted `/org-a`, spelled so that it does
+/// not start with `/org-a` as written but a lenient server (one that
+/// decodes percent-encoding, merges slashes, ignores case or strips `;`
+/// parameters) serves it from `/org-a`, is refused at the kick-off like the
+/// plain spelling. The tenant mapping covers the whole origin, so the client
+/// list alone decides.
+#[tokio::test]
+async fn an_unlisted_client_is_refused_for_every_spelling_of_a_restricted_path() {
+    let provider = MockProvider::spawn().await;
+    let harness = harness(&provider, provider.org_a_for("sub-provider-a"));
+
+    for (i, data_path) in [
+        "/org-%61",
+        "/org%2Da",
+        "//org-a",
+        "/ORG-A",
+        "/Org-A/",
+        "/org-a;v=1",
+        "/org-b%2F..%2Forg-a",
+        "/org-b%252F..%252Forg-a",
+        "/x/%2e%2e/org-a",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = kickoff(
+            &harness,
+            &provider,
+            PROVIDER_B,
+            &format!("spelled-{i}"),
+            data_path,
+        )
+        .await;
+        assert_eq!(
+            refused.status_code(),
+            StatusCode::FORBIDDEN,
+            "{data_path}: {}",
+            refused.text()
+        );
+        assert!(
+            refused.text().contains("HFS_BULK_SUBMIT_PROVIDER_CLIENTS"),
+            "{data_path}: {}",
+            refused.text()
+        );
+    }
+    assert_eq!(provider.token_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.manifest_hits.load(Ordering::SeqCst), 0);
+    assert!(
+        provider.org_a_requests().is_empty(),
+        "{:?}",
+        provider.org_a_requests()
+    );
+
+    let listed = kickoff(
+        &harness,
+        &provider,
+        PROVIDER_A,
+        "spelled-listed",
+        "/org-%61",
+    )
+    .await;
+    assert_eq!(listed.status_code(), StatusCode::OK, "{}", listed.text());
+}
+
+/// An unlisted client's own manifest, at an unrestricted location, that
+/// lists a file under the restricted `/org-a` with one letter
+/// percent-encoded: the worker obtains no token for that file and does not
+/// request it, and the manifest fails.
+#[tokio::test]
+async fn the_worker_refuses_a_file_at_a_restricted_path_spelled_another_way() {
+    let provider = MockProvider::spawn().await;
+    let clients = provider.org_a_for("sub-provider-a");
+    let harness = harness(&provider, clients.clone());
+
+    let accepted = kickoff(&harness, &provider, PROVIDER_B, "own-manifest", "/org-b").await;
+    assert_eq!(
+        accepted.status_code(),
+        StatusCode::OK,
+        "{}",
+        accepted.text()
+    );
+
+    drain(&harness, fetcher(&provider, &clients)).await;
+    assert_eq!(
+        manifest_statuses(&harness, "own-manifest").await,
+        [ManifestStatus::Failed]
+    );
+    assert!(
+        provider.org_a_requests().is_empty(),
+        "nothing under /org-a is requested: {:?}",
+        provider.org_a_requests()
+    );
 }

@@ -34,6 +34,13 @@ fixture carries no bearer token, so the reset there always comes back
 outright. All of that is silently swallowed; only navigation failures a test
 actually depends on should ever fail it.
 
+The same `page` fixture fails a test in teardown when its page logged a
+Content-Security-Policy violation (#3679, `pages/csp.ts`). A browser only logs
+a blocked script, handler or load; the control then does nothing. Messages
+from another origin's document, such as the identity provider's login page,
+are ignored. `crates/hts-ui/e2e/fixtures.ts` applies the same check to the HTS
+suite.
+
 | Path | What it covers |
 |------|----------------|
 | `tests/a11y.spec.ts` | axe-core WCAG 2.2 AA over every full page, light × dark, plus three targeted states on the ViewDefinition editor (#821): the completion popup, the lint hover tooltip, and the lint panel, each open, in both themes |
@@ -46,6 +53,7 @@ actually depends on should ever fail it.
 | `tests/editor-controls.spec.ts` | fold/expand, add-node (+filter), remove, `value[x]` choice, ad-hoc extension, standalone `/ui/editor` |
 | `tests/history.spec.ts` | version rail, from/to selects, the **show-metadata diff checkbox**, deep-link, not-found |
 | `tests/compartments.spec.ts` | rail + tabs, the membership tester's four outcomes (member/self/not-member/fan-out), the stored `last` restore through the nav, standalone-editor deletion with refreshed definitions and seed restoration, and one Delete confirmation/request after repeated boosted navigation, including cancel/Escape/backdrop and the native fallback (#1771) |
+| `tests/back-navigation.spec.ts` | Back shows current data (#3765): after a delete the result list has the server's current rows, and after a tenant switch it has the selected tenant's rows; after Back no script `fetch` is answered from the disk cache (#3886, read through CDP). The second test provisions a tenant, deregisters it at the end so later specs see a single-tenant sidebar, and skips if there is no tenant store |
 | `tests/search-builder.spec.ts` | Shared builder in Search mode: run → results, pagination, conditions, per-type parameter catalog, existing Saved/Recent loading in Search and Resources, and settings-unavailable behavior |
 | `tests/nl-search.spec.ts` | NL mode toggle; translation lands a query and never runs it; refusal; example chips (stubbed `/$nl-search`) |
 | `tests/search-parameters.spec.ts` | registry table, htmx rail filter (list and recents), facet narrowing, row → detail |
