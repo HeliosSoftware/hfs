@@ -38,7 +38,7 @@ Use this when working in `helios-subscriptions`, the FHIR topic-based Subscripti
 | `HFS_SUBSCRIPTION_WS_MAX_CLIENTS` | Bound WebSocket clients across the server (default: no limit) |
 | `HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT` | Bound WebSocket clients per tenant (default: no limit beyond the server's) |
 | `HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS` | Longest a bound WebSocket stream lives, in seconds (default `86400`); closed with `1008 stream-lifetime-exceeded` |
-| `HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS` | WebSocket connections that may be waiting to bind at once (default `256`); further upgrades get `503` with `Retry-After` |
+| `HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS` | WebSocket connections that may be waiting to bind at once (default `256`); further upgrades get `503` with `Retry-After`. One peer address (per `HFS_TRUSTED_PROXIES` / `HFS_RATE_LIMIT_IPV6_PREFIX`) holds at most half of them, and so does one tenant when authentication is on (`channels/ws_unbound.rs`) |
 | `HFS_SUBSCRIPTION_WS_BIND_TIMEOUT_MS` | How long a WebSocket connection may take to bind (default `10000`) |
 | `HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS` | How long a bound WebSocket client may take to accept one frame (default `30000`) |
 | `HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS` | How long after it was queued a notification may still be undelivered to a bound WebSocket client (default `120000`) |

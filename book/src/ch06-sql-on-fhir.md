@@ -478,6 +478,26 @@ for every parent element: a path that starts from `%resource`,
 `(1 | 2)`, a union, or another function. A `forEach: "contact"` with a nested
 `forEach: "%resource.telecom"` crosses two.
 
+### Rows per resource
+
+The in-process engine also limits what the data can do to a view that passes
+these checks. It builds at most 1,000,000 row combinations for one resource.
+Crossed iterations multiply: five sibling `forEach` clauses over 30 elements
+each would give 24,300,000 rows for a single resource. A resource that passes
+the limit fails the run with an invalid-ViewDefinition error that names the
+limit; `$sql-run` answers `422`. The count includes the intermediate
+combinations the engine builds while it expands the selects, so a resource
+reaches the limit with somewhat fewer final rows.
+
+The limit applies where the server runs the engine: views over stored data on
+S3, and runs over resources carried in the request. It also applies in
+`sof-server`. SQLite, PostgreSQL and MongoDB evaluate stored views in the
+database and do not apply it, and neither do `sof-cli` and `pysof`.
+
+A run of the in-process engine stops when its request times out or its client
+disconnects. On S3 this holds inside one batch of resources too, so an
+expensive view does not keep a core busy after its request was answered.
+
 ---
 
 ## SQL Query and SQL View Subjects

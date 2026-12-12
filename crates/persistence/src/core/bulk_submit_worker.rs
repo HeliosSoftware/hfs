@@ -1401,7 +1401,9 @@ struct OwnedFileRunContext {
 /// start of its fetch to the failure (#3572). A file read to its end is never
 /// charged, so a manifest whose files arrive is never stopped by it however
 /// long they take. Fetches that overlap each charge their own time, so the
-/// run ends no later than a sequential one would.
+/// run ends no later than a sequential one would. The part of an open that
+/// the fetcher reports as queued behind other submissions
+/// ([`SubmitInputFetcher::open_file_stream_timed`]) is not charged (#3796).
 struct FailedFetchBudget {
     budget: Duration,
     spent_millis: AtomicU64,
@@ -2277,7 +2279,8 @@ where
     /// the budget the files not yet started are not fetched: each is recorded
     /// as a failed file whose error names the setting. The manifest was
     /// already going to end `failed`. Files read to their end are never
-    /// charged, whatever their size.
+    /// charged, whatever their size, and neither is the time an open spent
+    /// queued for the encrypted-file memory budget (#3796).
     pub fn with_failed_fetch_budget(mut self, budget: Duration) -> Self {
         self.failed_fetch_budget = budget;
         self
@@ -2975,15 +2978,18 @@ where
                 continue;
             }
             let fetch_started = tokio::time::Instant::now();
-            let opened = tokio::select! {
+            let (opened, queued) = tokio::select! {
                 biased;
                 message = file_run.deadline.reached() => {
-                    Err(StorageError::BulkSubmit(BulkSubmitError::InputStream {
-                        message,
-                        source: None,
-                    }))
+                    (
+                        Err(StorageError::BulkSubmit(BulkSubmitError::InputStream {
+                            message,
+                            source: None,
+                        })),
+                        Duration::ZERO,
+                    )
                 }
-                opened = self.fetcher.open_file_stream(
+                opened = self.fetcher.open_file_stream_timed(
                     lease.tenant.tenant_id(),
                     &file.url,
                     &view.file_request_headers,
@@ -3002,7 +3008,9 @@ where
                         )
                         .await
                     {
-                        file_run.fetch_budget.charge(fetch_started.elapsed());
+                        file_run
+                            .fetch_budget
+                            .charge(fetch_started.elapsed().saturating_sub(queued));
                         let cause = error_chain(&e);
                         let url = redact_url(&file.url);
                         tracing::warn!(
@@ -3025,7 +3033,9 @@ where
                     }
                 }
                 Err(e) => {
-                    file_run.fetch_budget.charge(fetch_started.elapsed());
+                    file_run
+                        .fetch_budget
+                        .charge(fetch_started.elapsed().saturating_sub(queued));
                     let cause = error_chain(&e);
                     let url = redact_url(&file.url);
                     tracing::warn!(
@@ -4161,15 +4171,18 @@ where
         return Ok(());
     }
     let fetch_started = tokio::time::Instant::now();
-    let opened = tokio::select! {
+    let (opened, queued) = tokio::select! {
         biased;
         message = run.deadline.reached() => {
-            Err(StorageError::BulkSubmit(BulkSubmitError::InputStream {
-                message,
-                source: None,
-            }))
+            (
+                Err(StorageError::BulkSubmit(BulkSubmitError::InputStream {
+                    message,
+                    source: None,
+                })),
+                Duration::ZERO,
+            )
         }
-        opened = fetcher.open_file_stream(
+        opened = fetcher.open_file_stream_timed(
             run.lease.tenant.tenant_id(),
             &context.file.url,
             &run.request_headers,
@@ -4181,7 +4194,8 @@ where
     let (inner, file_bytes_total) = match opened {
         Ok(stream) => stream,
         Err(e) => {
-            run.fetch_budget.charge(fetch_started.elapsed());
+            run.fetch_budget
+                .charge(fetch_started.elapsed().saturating_sub(queued));
             let cause = error_chain(&e);
             let url = redact_url(&context.file.url);
             tracing::warn!(
@@ -4286,7 +4300,8 @@ where
                 e,
                 StorageError::BulkSubmit(BulkSubmitError::InputStream { .. })
             ) {
-                run.fetch_budget.charge(fetch_started.elapsed());
+                run.fetch_budget
+                    .charge(fetch_started.elapsed().saturating_sub(queued));
             }
             let detail = error_chain(&e);
             let cause = ingest_failure_cause(&e, &detail);
@@ -5890,6 +5905,151 @@ mod tests {
             files.iter().all(|f| f.file_type != "error"),
             "no error artifact: {files:?}"
         );
+    }
+
+    /// #3796: the time a failed open spent queued for memory that other
+    /// submissions hold is not charged to the failed-fetch budget, so the
+    /// files after it are still fetched.
+    #[tokio::test]
+    async fn time_queued_behind_other_submissions_is_not_charged_to_the_failed_fetch_budget() {
+        const OUTPUT_FILES: usize = 5;
+        const DELETED_FILES: usize = 1;
+        const QUEUED: StdDuration = StdDuration::from_millis(300);
+
+        struct QueuedThenFailing {
+            opened: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl SubmitInputFetcher for QueuedThenFailing {
+            async fn fetch_manifest(
+                &self,
+                _tenant: &crate::tenant::TenantId,
+                _url: &str,
+                _headers: &[(String, String)],
+                _oauth: &[String],
+                _encryption_key: Option<&Value>,
+            ) -> StorageResult<RemoteManifest> {
+                let files = |kind: &str, count: usize, resource_type: Option<&str>| {
+                    (0..count)
+                        .map(|i| RemoteFile {
+                            resource_type: resource_type.map(str::to_string),
+                            url: format!("http://provider/{kind}-{i}.ndjson"),
+                            count: None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                Ok(RemoteManifest {
+                    requires_access_token: false,
+                    output: files("output", OUTPUT_FILES, Some("Patient")),
+                    deleted: files("deleted", DELETED_FILES, None),
+                })
+            }
+
+            async fn open_file_stream(
+                &self,
+                _tenant: &crate::tenant::TenantId,
+                url: &str,
+                _headers: &[(String, String)],
+                _requires_access_token: bool,
+                _oauth: &[String],
+                _encryption_key: Option<&Value>,
+            ) -> StorageResult<(Box<dyn tokio::io::AsyncBufRead + Send + Unpin>, Option<u64>)>
+            {
+                self.opened.lock().unwrap().push(url.to_string());
+                Err(StorageError::BulkSubmit(BulkSubmitError::InputStream {
+                    message: "waited for memory that other encrypted files hold".to_string(),
+                    source: None,
+                }))
+            }
+
+            async fn open_file_stream_timed(
+                &self,
+                tenant: &crate::tenant::TenantId,
+                url: &str,
+                headers: &[(String, String)],
+                requires_access_token: bool,
+                oauth: &[String],
+                encryption_key: Option<&Value>,
+            ) -> (
+                StorageResult<crate::core::bulk_submit_input::OpenedFile>,
+                StdDuration,
+            ) {
+                tokio::time::sleep(QUEUED).await;
+                let opened = self
+                    .open_file_stream(
+                        tenant,
+                        url,
+                        headers,
+                        requires_access_token,
+                        oauth,
+                        encryption_key,
+                    )
+                    .await;
+                (opened, QUEUED)
+            }
+        }
+
+        let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+        backend.init_schema().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let tenant = tenant();
+        let sub = SubmissionId::generate("queued-not-charged");
+        backend
+            .create_submission(&tenant, &sub, None)
+            .await
+            .unwrap();
+        backend
+            .add_manifest(&tenant, &sub, Some("http://provider/queued.json"), None)
+            .await
+            .unwrap();
+        let lease = backend
+            .claim_next_manifest(
+                &WorkerId::new("queued-not-charged"),
+                StdDuration::from_secs(60),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let fetcher = Arc::new(QueuedThenFailing {
+            opened: std::sync::Mutex::new(Vec::new()),
+        });
+        let worker = DefaultSubmitWorker::new(
+            backend.clone(),
+            fetcher.clone(),
+            Arc::new(LocalFsOutputStore::new(
+                tmp.path().to_path_buf(),
+                "http://localhost",
+            )),
+            WorkerId::new("queued-not-charged"),
+        )
+        .with_failed_fetch_budget(StdDuration::from_secs(1));
+
+        worker.run_job(lease).await.unwrap();
+
+        assert_eq!(
+            fetcher.opened.lock().unwrap().len(),
+            OUTPUT_FILES + DELETED_FILES,
+            "six opens that each queued 300 ms do not use the 1 s budget"
+        );
+        let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+        assert_eq!(manifests[0].status, ManifestStatus::Failed);
+        let message: Option<String> = backend
+            .get_connection()
+            .unwrap()
+            .query_row(
+                "SELECT publication_error_message FROM bulk_manifests
+                 WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3",
+                params![
+                    tenant.tenant_id().as_str(),
+                    sub.submitter,
+                    sub.submission_id
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let message = message.unwrap_or_default();
+        assert!(!message.contains("were not fetched"), "{message}");
     }
 
     /// The tail of a [`StallingFetcher`] stream: nothing arrives for a while,

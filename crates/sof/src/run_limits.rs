@@ -1,20 +1,21 @@
-//! Cancellation and a work budget for one in-process ViewDefinition run.
+//! Cancellation and work budgets for one in-process ViewDefinition run.
 //!
 //! The engine is synchronous and fans out over resources with rayon, so a
 //! server that awaits it needs a way to stop it when the request is abandoned,
-//! and a bound on the traversal work one request can cause however many
-//! resources it carries. [`RunLimits`] holds both. It is installed for the
-//! duration of a call with [`with_run_limits`]; the engine carries it onto its
-//! rayon workers and consults it per resource, per select, per `repeat` node
-//! and per row combination a select expands. A run with no limits installed (the CLI, library callers) is not
-//! affected.
+//! a bound on the traversal work one request can cause however many resources
+//! it carries, and a bound on the rows one resource can expand to.
+//! [`RunLimits`] holds all three. It is installed for the duration of a call
+//! with [`with_run_limits`]; the engine carries it onto its rayon workers and
+//! consults it per resource, per select, per `repeat` node and per row
+//! combination a select expands. A run with no limits installed (the CLI,
+//! library callers) is not affected.
 //!
 //! [`run_blocking`] is the server entry point: it moves the engine call off
 //! the async worker, so a request timeout can answer, and cancels the run when
 //! the awaiting future is dropped.
 
 use crate::SofError;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -24,13 +25,26 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// this bounds their sum.
 pub const MAX_REPEAT_NODES_PER_RUN: usize = 1_000_000;
 
+/// Most row combinations the selects of a view may build for one resource
+/// when the run is under [`RunLimits::default`] (#3776).
+///
+/// Sibling `forEach`, `forEachOrNull` and `repeat` clauses multiply each
+/// other's rows, so a few of them over large arrays expand one resource to
+/// more rows than memory holds.
+/// [`MAX_CROSSED_ITERATIONS`](crate::MAX_CROSSED_ITERATIONS) bounds how many
+/// clauses multiply; this bounds the product. Every combination the engine
+/// builds is counted, also those a later select replaces, so a resource
+/// reaches the limit with somewhat fewer final rows.
+pub const MAX_ROW_COMBINATIONS_PER_RESOURCE: usize = 1_000_000;
+
 /// Cancellation flag and `repeat` node budget shared by every resource of one
-/// run.
+/// run, and the row combination budget of each of its resources.
 #[derive(Debug)]
 pub struct RunLimits {
     cancelled: AtomicBool,
     repeat_nodes: AtomicUsize,
     max_repeat_nodes: usize,
+    max_row_combinations: usize,
 }
 
 impl Default for RunLimits {
@@ -40,13 +54,23 @@ impl Default for RunLimits {
 }
 
 impl RunLimits {
-    /// Limits with a `repeat` node budget of `max_repeat_nodes` for the run.
+    /// Limits with a `repeat` node budget of `max_repeat_nodes` for the run
+    /// and [`MAX_ROW_COMBINATIONS_PER_RESOURCE`] row combinations per
+    /// resource.
     pub fn with_max_repeat_nodes(max_repeat_nodes: usize) -> Self {
         Self {
             cancelled: AtomicBool::new(false),
             repeat_nodes: AtomicUsize::new(0),
             max_repeat_nodes,
+            max_row_combinations: MAX_ROW_COMBINATIONS_PER_RESOURCE,
         }
+    }
+
+    /// These limits with a budget of `max_row_combinations` row combinations
+    /// for each resource of the run.
+    pub fn with_max_row_combinations(mut self, max_row_combinations: usize) -> Self {
+        self.max_row_combinations = max_row_combinations;
+        self
     }
 
     /// Asks the run to stop. The engine returns [`SofError::Cancelled`] at its
@@ -84,6 +108,23 @@ impl RunLimits {
         }
         Ok(())
     }
+
+    fn charge_row_combination(&self) -> Result<(), SofError> {
+        self.check_cancelled()?;
+        let used = RESOURCE_ROW_COMBINATIONS.with(|used| {
+            let next = used.get().saturating_add(1);
+            used.set(next);
+            next
+        });
+        if used > self.max_row_combinations {
+            return Err(SofError::InvalidViewDefinition(format!(
+                "one resource expands to more than {} row combinations: sibling forEach, \
+                 forEachOrNull and repeat clauses multiply each other's rows",
+                self.max_row_combinations
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Cancels its [`RunLimits`] when dropped.
@@ -105,6 +146,8 @@ impl Drop for CancelOnDrop {
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<RunLimits>>> = const { RefCell::new(None) };
+    /// Row combinations charged to the resource this thread is expanding.
+    static RESOURCE_ROW_COMBINATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
 struct Restore(Option<Arc<RunLimits>>);
@@ -152,6 +195,31 @@ pub(crate) fn charge_repeat_node() -> Result<(), SofError> {
     })
 }
 
+struct RestoreRowCombinations(usize);
+
+impl Drop for RestoreRowCombinations {
+    fn drop(&mut self) {
+        RESOURCE_ROW_COMBINATIONS.with(|used| used.set(self.0));
+    }
+}
+
+/// Runs `f`, the expansion of one resource, with a fresh row combination
+/// count on this thread, restoring the count that was there before when `f`
+/// returns or unwinds.
+pub(crate) fn resource_scope<T>(f: impl FnOnce() -> T) -> T {
+    let _restore = RestoreRowCombinations(RESOURCE_ROW_COMBINATIONS.with(|used| used.replace(0)));
+    f()
+}
+
+/// Charges one row combination to the resource this thread is expanding.
+/// Fails when the run was cancelled or the resource's budget is spent.
+pub(crate) fn charge_row_combination() -> Result<(), SofError> {
+    CURRENT.with(|current| match current.borrow().as_ref() {
+        Some(limits) => limits.charge_row_combination(),
+        None => Ok(()),
+    })
+}
+
 /// Runs a synchronous engine call on the blocking pool under default
 /// [`RunLimits`] and awaits it.
 ///
@@ -193,6 +261,48 @@ mod tests {
         assert!(current().is_none());
         assert!(check_cancelled().is_ok());
         assert!(charge_repeat_node().is_ok());
+        resource_scope(|| {
+            for _ in 0..10 {
+                assert!(charge_row_combination().is_ok());
+            }
+        });
+    }
+
+    #[test]
+    fn row_combinations_are_counted_per_resource() {
+        let limits = Arc::new(RunLimits::default().with_max_row_combinations(3));
+        with_run_limits(limits, || {
+            for _ in 0..2 {
+                resource_scope(|| {
+                    for _ in 0..3 {
+                        charge_row_combination().expect("within budget");
+                    }
+                    match charge_row_combination() {
+                        Err(SofError::InvalidViewDefinition(message)) => assert!(
+                            message.contains("more than 3 row combinations"),
+                            "{message}"
+                        ),
+                        other => panic!("expected the budget to refuse, got {other:?}"),
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn resource_scope_restores_the_enclosing_count() {
+        let limits = Arc::new(RunLimits::default().with_max_row_combinations(2));
+        with_run_limits(limits, || {
+            resource_scope(|| {
+                charge_row_combination().expect("first");
+                resource_scope(|| {
+                    charge_row_combination().expect("inner first");
+                    charge_row_combination().expect("inner second");
+                });
+                charge_row_combination().expect("second");
+                assert!(charge_row_combination().is_err());
+            });
+        });
     }
 
     #[test]
@@ -223,6 +333,7 @@ mod tests {
             limits.cancel();
             assert!(matches!(check_cancelled(), Err(SofError::Cancelled)));
             assert!(matches!(charge_repeat_node(), Err(SofError::Cancelled)));
+            assert!(matches!(charge_row_combination(), Err(SofError::Cancelled)));
         });
     }
 
