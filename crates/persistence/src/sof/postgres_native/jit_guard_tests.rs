@@ -417,6 +417,7 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         &tenant,
         base_join.clone(),
         prefilter.clone(),
+        false,
     )
     .await
     .expect("explain full join");
@@ -452,6 +453,7 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         &tenant,
         parallel_join,
         prefilter.clone(),
+        false,
     )
     .await
     .expect("explain parallel join");
@@ -487,6 +489,7 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         &tenant,
         prefilter_branch_join.clone(),
         prefilter.clone(),
+        false,
     )
     .await
     .expect("explain prefilter-branch join");
@@ -515,6 +518,7 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         &tenant,
         prefilter_branch_join,
         prefilter.clone(),
+        false,
     )
     .await
     .expect("run prefilter-branch join");
@@ -542,6 +546,7 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         &tenant,
         sql_view_join,
         prefilter.clone(),
+        false,
     )
     .await
     .expect("explain sql-view join");
@@ -582,7 +587,7 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         ("patient-filtered", patient_join),
         ("group-filtered", group_join),
     ] {
-        let plan = explain_sql_query(&pool, fhir_version, &tenant, q, prefilter.clone())
+        let plan = explain_sql_query(&pool, fhir_version, &tenant, q, prefilter.clone(), false)
             .await
             .unwrap_or_else(|e| panic!("PG {tag} explain {label}: {e}"));
         assert!(
@@ -596,7 +601,16 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
     let mut failing_join = base_join;
     failing_join.sql =
         "SELECT 1 / 0 AS boom FROM enc e JOIN obs o ON o.enc_ref = 'Encounter/' || e.id".into();
-    let Err(err) = run_sql_query(&pool, None, fhir_version, &tenant, failing_join, prefilter).await
+    let Err(err) = run_sql_query(
+        &pool,
+        None,
+        fhir_version,
+        &tenant,
+        failing_join,
+        prefilter,
+        false,
+    )
+    .await
     else {
         panic!("PG {tag}: division by zero must fail");
     };
