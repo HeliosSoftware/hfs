@@ -471,6 +471,7 @@ fn eval_validators(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value) {
                 errors::msg_pattern_value(pattern, data),
             );
         }
+        super::bounds::validate_bounds(ctx, schema, data);
         if let Some(constraints) = &schema.constraints {
             let path = ctx.path.render_dotted();
             for (id, c) in constraints {
@@ -914,6 +915,9 @@ fn merge_extension_schema(entry: &FhirSchema, resolved: Option<&FhirSchema>) -> 
         choice_of,
         fixed,
         pattern,
+        max_length,
+        min_value,
+        max_value,
         binding,
         constraints,
         refers,

@@ -106,7 +106,8 @@ pub(crate) struct Ed {
     pub constraint: Vec<EdConstraint>,
     #[serde(rename = "sliceIsConstraining")]
     pub slice_is_constraining: Option<bool>,
-    /// Everything else — scanned for `fixed[x]` / `pattern[x]`.
+    /// Everything else — scanned for `fixed[x]` / `pattern[x]` /
+    /// `minValue[x]` / `maxValue[x]` / `maxLength`.
     #[serde(flatten)]
     pub rest: serde_json::Map<String, Value>,
 }

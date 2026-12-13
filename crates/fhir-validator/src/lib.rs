@@ -65,6 +65,10 @@
 //!   names its target type (`Type/id`, an absolute URL ending in one, or
 //!   `Reference.type`). `canonical` targets, and whether the target exists
 //!   or conforms to a target *profile*, are not checked.
+//! - `minValue[x]` / `maxValue[x]` report only when the order is certain.
+//!   Dates of different precision that agree as far as both go, date-times in
+//!   different time zones, and Quantities with a `comparator` or another unit
+//!   than the bound are not compared (`engine/bounds.rs`).
 //! - `extensible`-strength bindings are never checked (only `required`,
 //!   per the FHIR Schema spec); a warning mode may come later.
 //! - Constraint evaluation resolves `%resource`/`%rootResource` (and
