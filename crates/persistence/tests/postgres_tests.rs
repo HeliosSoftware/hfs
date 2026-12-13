@@ -3374,6 +3374,321 @@ mod postgres_integration {
     }
 
     #[tokio::test]
+    async fn postgres_reindex_updated_since_multistream_incremental_50pct() {
+        use chrono::TimeZone;
+        use helios_persistence::search::{
+            ReindexOperation, ReindexRequest, ReindexSource, ReindexStatus,
+        };
+
+        let (backend, dbname) = isolated_reindex_backend_with_max_connections(16).await;
+        let backend = std::sync::Arc::new(backend.with_reindex_concurrency(4));
+        let client = reindex_test_client_for(&dbname).await;
+        let t_old = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let since = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).unwrap();
+
+        let t_s1 = create_tenant("since-ms-s1");
+        let t_s4 = create_tenant("since-ms-s4");
+        for tenant in [&t_s1, &t_s4] {
+            for i in 0..100i64 {
+                let old_id = format!("old-{i:03}");
+                backend
+                    .create(
+                        tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": old_id, "name": [{"family": format!("Old{i}")}]}),
+                        FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap();
+                let new_id = format!("new-{i:03}");
+                backend
+                    .create(
+                        tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": new_id, "name": [{"family": format!("New{i}")}]}),
+                        FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let tid = tenant.tenant_id().as_str();
+            client
+                .execute("DELETE FROM search_index WHERE tenant_id = $1", &[&tid])
+                .await
+                .unwrap();
+            client
+                .execute("DELETE FROM resource_fts WHERE tenant_id = $1", &[&tid])
+                .await
+                .unwrap();
+            for i in 0..100i64 {
+                let old_ts = t_old + chrono::Duration::seconds(i);
+                // Introduce timestamp ties every 5 rows to exercise keyset boundary ties.
+                let new_ts = since + chrono::Duration::seconds((i / 5) * 5);
+                client
+                    .execute(
+                        "UPDATE resources SET last_updated = $1 WHERE tenant_id = $2 AND resource_type = 'Patient' AND id = $3",
+                        &[&old_ts, &tid, &format!("old-{i:03}")],
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .execute(
+                        "UPDATE resources SET last_updated = $1 WHERE tenant_id = $2 AND resource_type = 'Patient' AND id = $3",
+                        &[&new_ts, &tid, &format!("new-{i:03}")],
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // Verify O(1) whole-type probe, default vs opt-in prefetch, and exact disjointness of stream_partitions.
+        let since_view = backend.clone().with_updated_since(since).unwrap();
+        assert!(
+            !since_view.may_prefetch_page("any"),
+            "default time-scoped Postgres view must preserve base's no-prefetch behavior"
+        );
+        assert!(
+            since_view.may_prefetch_time_scoped_page("any"),
+            "opt-in time-scoped parallel Postgres view must allow prefetch"
+        );
+        assert_eq!(
+            since_view
+                .covers_all_since(&t_s4, "Patient", since)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        let partitions = since_view
+            .stream_partitions(&t_s4, "Patient", 4, 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            partitions.len(),
+            4,
+            "expected 4 disjoint time-window streams"
+        );
+        let mut seen = Vec::new();
+        for part in &partitions {
+            let mut cursor = None;
+            loop {
+                let page = part
+                    .fetch_resources_page_capped(
+                        &t_s4,
+                        "Patient",
+                        cursor.as_deref(),
+                        10,
+                        32 * 1024 * 1024,
+                    )
+                    .await
+                    .unwrap();
+                seen.extend(page.resources.iter().map(|r| r.id().to_string()));
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+        }
+        seen.sort();
+        let expected: Vec<String> = (0..100).map(|i| format!("new-{i:03}")).collect();
+        assert_eq!(
+            seen, expected,
+            "4 time-window streams must cover [since, +inf) exactly once"
+        );
+
+        // Run full ReindexOperation with default parity (streams=1, no parallel opt-in)
+        // vs opt-in time_scoped_parallel streams=4 and verify identical index state.
+        let op_default =
+            ReindexOperation::new(backend.clone(), backend.tenant_registries().clone());
+        assert!(!op_default.time_scoped_parallel());
+        let op_parallel =
+            ReindexOperation::new(backend.clone(), backend.tenant_registries().clone())
+                .with_time_scoped_parallel(true);
+        for (op, tenant, streams) in [(&op_default, &t_s1, 4u32), (&op_parallel, &t_s4, 4u32)] {
+            let job = op
+                .start(
+                    tenant.clone(),
+                    ReindexRequest::for_types(["Patient"])
+                        .with_updated_since(Some(since))
+                        .with_batch_size(10)
+                        .with_batch_bytes(32 * 1024 * 1024)
+                        .with_streams(streams),
+                    None,
+                )
+                .await
+                .unwrap();
+            let progress = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                loop {
+                    let p = op.get_progress(&job).await.unwrap();
+                    if p.status.is_finished() {
+                        break p;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("time-scoped reindex timed out");
+            assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
+            assert!(progress.errors.is_empty());
+            assert_eq!(progress.processed_resources, 100);
+        }
+
+        let count_tbl = |table: &'static str, tid: String| {
+            let c = &client;
+            async move {
+                c.query_one(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE tenant_id = $1"),
+                    &[&tid],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+            }
+        };
+        let s1_si = count_tbl("search_index", t_s1.tenant_id().as_str().to_string()).await;
+        let s4_si = count_tbl("search_index", t_s4.tenant_id().as_str().to_string()).await;
+        let s1_fts = count_tbl("resource_fts", t_s1.tenant_id().as_str().to_string()).await;
+        let s4_fts = count_tbl("resource_fts", t_s4.tenant_id().as_str().to_string()).await;
+        assert!(
+            s1_si > 0 && s1_fts == 100,
+            "expected populated search_index and resource_fts (s1_si={s1_si}, s1_fts={s1_fts})"
+        );
+        assert_eq!(s4_si, s1_si, "search_index counts must match streams=1");
+        assert_eq!(s4_fts, s1_fts, "resource_fts counts must match streams=1");
+        let old_indexed: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM search_index WHERE tenant_id = $1 AND resource_id LIKE 'old-%'",
+                &[&t_s4.tenant_id().as_str()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            old_indexed, 0,
+            "older resources before since must remain untouched"
+        );
+
+        drop(client);
+        drop(backend);
+        reindex_test_client()
+            .await
+            .batch_execute(&format!("DROP DATABASE {dbname} WITH (FORCE)"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_reindex_updated_since_multistream_outliers_and_whole_type() {
+        use chrono::TimeZone;
+        use helios_persistence::search::{
+            ReindexOperation, ReindexRequest, ReindexSource, ReindexStatus,
+        };
+
+        let (backend, dbname) = isolated_reindex_backend_with_max_connections(16).await;
+        let backend = std::sync::Arc::new(backend.with_reindex_concurrency(4));
+        let client = reindex_test_client_for(&dbname).await;
+        let since = chrono::Utc.with_ymd_and_hms(2026, 2, 1, 0, 0, 0).unwrap();
+        let tenant = create_tenant("since-ms-outliers");
+        let tid = tenant.tenant_id().as_str();
+
+        // 5 leading outlier rows at +1..5s, then 120 dense rows at +600..720s.
+        for i in 0..125i64 {
+            let id = format!("p-{i:03}");
+            backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({"resourceType": "Patient", "id": id, "name": [{"family": format!("Fam{i}")}]}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        client
+            .execute("DELETE FROM search_index WHERE tenant_id = $1", &[&tid])
+            .await
+            .unwrap();
+        client
+            .execute("DELETE FROM resource_fts WHERE tenant_id = $1", &[&tid])
+            .await
+            .unwrap();
+        for i in 0..125i64 {
+            let ts = if i < 5 {
+                since + chrono::Duration::seconds(i + 1)
+            } else {
+                since + chrono::Duration::seconds(600 + (i - 5))
+            };
+            client
+                .execute(
+                    "UPDATE resources SET last_updated = $1 WHERE tenant_id = $2 AND resource_type = 'Patient' AND id = $3",
+                    &[&ts, &tid, &format!("p-{i:03}")],
+                )
+                .await
+                .unwrap();
+        }
+
+        let since_view = backend.clone().with_updated_since(since).unwrap();
+        assert_eq!(
+            since_view
+                .covers_all_since(&tenant, "Patient", since)
+                .await
+                .unwrap(),
+            Some(true),
+            "every row is >= since"
+        );
+        let partitions = since_view
+            .stream_partitions(&tenant, "Patient", 4, 20)
+            .await
+            .unwrap();
+        assert_eq!(partitions.len(), 4);
+        let mut counts_per_stream = Vec::new();
+        for part in &partitions {
+            counts_per_stream.push(part.count_resources(&tenant, "Patient").await.unwrap());
+        }
+        assert!(
+            counts_per_stream.iter().all(|&c| c > 0),
+            "leading outliers must not leave streams empty: {counts_per_stream:?}"
+        );
+        assert_eq!(counts_per_stream.iter().sum::<u64>(), 125);
+
+        let op = ReindexOperation::new(backend.clone(), backend.tenant_registries().clone())
+            .with_time_scoped_parallel(true);
+        let job = op
+            .start(
+                tenant.clone(),
+                ReindexRequest::for_types(["Patient"])
+                    .with_updated_since(Some(since))
+                    .with_batch_size(10)
+                    .with_batch_bytes(32 * 1024 * 1024)
+                    .with_streams(4),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let p = op.get_progress(&job).await.unwrap();
+                if p.status.is_finished() {
+                    break p;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("outlier multistream reindex timed out");
+        assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
+        assert!(progress.errors.is_empty());
+        assert_eq!(progress.processed_resources, 125);
+
+        drop(client);
+        drop(backend);
+        reindex_test_client()
+            .await
+            .batch_execute(&format!("DROP DATABASE {dbname} WITH (FORCE)"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn postgres_reindex_id_range_bounds_counts_and_pages() {
         let backend = std::sync::Arc::new(create_backend().await);
         super::id_range::assert_ranged_source_bounds_counts_and_pages(backend).await;

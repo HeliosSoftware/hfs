@@ -353,6 +353,19 @@ pub trait ReindexSource: Send + Sync {
         false
     }
 
+    /// [`Self::may_prefetch_page`] for an operation that opted into
+    /// time-scoped parallelism (`HFS_REINDEX_TIME_SCOPED_PARALLEL`): the
+    /// driver asks this method instead, and only then.
+    ///
+    /// The default gives the same answer, so a source prefetches alike with
+    /// and without the opt-in. A source overrides it to allow prefetch only
+    /// under the opt-in: PostgreSQL's time-scoped view does, and leaves its
+    /// `may_prefetch_page` at `false`. MongoDB's time-scoped view, whose
+    /// `may_prefetch_page` already allows a whole-type window, does not.
+    fn may_prefetch_time_scoped_page(&self, cursor: &str) -> bool {
+        self.may_prefetch_page(cursor)
+    }
+
     /// Fetches the page at `cursor` ahead of time, while the driver is still
     /// writing the page whose `next_cursor` it is (#1403). The driver calls
     /// it only for a cursor that [`Self::may_prefetch_page`] accepted.
@@ -471,6 +484,41 @@ pub trait ReindexSource: Send + Sync {
             capability: "time-scoped reindex".to_string(),
         }
         .into())
+    }
+
+    /// Splits `resource_type` into up to `streams` disjoint sub-sources that
+    /// partition every live resource this source would yield for
+    /// `resource_type`, each runnable concurrently on its own page stream.
+    ///
+    /// An empty vector tells the driver to fall back to
+    /// [`Self::id_range_boundaries`] (or a single stream when that is also
+    /// empty). Sources that page in `last_updated` order — such as time-scoped
+    /// views — override this to partition by disjoint half-open timestamp
+    /// windows, preserving sequential heap locality while enabling multi-stream
+    /// parallelism.
+    async fn stream_partitions(
+        self: Arc<Self>,
+        tenant: &TenantContext,
+        resource_type: &str,
+        streams: usize,
+        min_per_stream: u64,
+    ) -> StorageResult<Vec<Arc<dyn ReindexSource>>> {
+        let _ = (tenant, resource_type, streams, min_per_stream);
+        Ok(Vec::new())
+    }
+
+    /// Reports whether every live resource of `resource_type` has
+    /// `last_updated >= since`, enabling O(1) detection of whole-type coverage
+    /// on time-scoped runs (e.g., an initial corpus load). Returns `Ok(None)`
+    /// when the source does not expose a cheap time-index probe.
+    async fn covers_all_since(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        since: DateTime<Utc>,
+    ) -> StorageResult<Option<bool>> {
+        let _ = (tenant, resource_type, since);
+        Ok(None)
     }
 }
 
@@ -1945,6 +1993,14 @@ pub struct ReindexOperation {
     /// (`HFS_REINDEX_ESTIMATE_TOTAL`). Off by default: every run then counts,
     /// and its total is exact from the start.
     estimate_total: bool,
+    /// Opt-in (`HFS_REINDEX_TIME_SCOPED_PARALLEL`, default `false`): allow
+    /// time-scoped (`updated_since`) runs to use multi-stream splitting
+    /// (`stream_partitions`) and the page prefetching of
+    /// `may_prefetch_time_scoped_page`. When off, time-scoped runs stay on one
+    /// stream and prefetch only where `may_prefetch_page` allows, so their
+    /// connections, memory and write order are what they were without the
+    /// setting.
+    time_scoped_parallel: bool,
 }
 
 impl ReindexOperation {
@@ -1984,7 +2040,24 @@ impl ReindexOperation {
             prefetch: true,
             default_batch_bytes: 0,
             estimate_total: false,
+            time_scoped_parallel: false,
         }
+    }
+
+    /// Opts into multi-stream splitting and page prefetching on time-scoped
+    /// (`updated_since`) runs (`HFS_REINDEX_TIME_SCOPED_PARALLEL`, default
+    /// `false`). When off, time-scoped runs stay on one stream and prefetch
+    /// only where [`ReindexSource::may_prefetch_page`] allows, within the
+    /// connection, memory and write-order bounds they had without the setting.
+    pub fn with_time_scoped_parallel(mut self, on: bool) -> Self {
+        self.time_scoped_parallel = on;
+        self
+    }
+
+    /// Whether time-scoped (`updated_since`) runs may use multi-stream
+    /// splitting and page prefetching (see [`Self::with_time_scoped_parallel`]).
+    pub fn time_scoped_parallel(&self) -> bool {
+        self.time_scoped_parallel
     }
 
     /// Lets a time-scoped (`updated_since`) run size its job from what its
@@ -2183,6 +2256,7 @@ impl ReindexOperation {
         let progress_interval = self.progress_interval;
         let prefetch = self.prefetch;
         let estimate_total = self.estimate_total;
+        let time_scoped_parallel = self.time_scoped_parallel;
         let job_id_clone = job_id.clone();
         let audit_tenant = tenant.tenant_id().as_str().to_string();
         let (task_exit_tx, task_exit_rx) = oneshot::channel();
@@ -2206,6 +2280,7 @@ impl ReindexOperation {
                 progress_interval,
                 prefetch,
                 estimate_total,
+                time_scoped_parallel,
             ))
             .catch_unwind()
             .await;
@@ -4063,15 +4138,20 @@ pub fn auto_reindex_streams() -> usize {
 
 /// The streams a run gets: the request's choice (or the automatic one),
 /// capped by every writer's [`ReindexTarget::max_streams`]; one for a run
-/// with an id range (already one range), named resources (fetched by id) or
-/// an `updated_since` floor. A time-scoped run is a manifest's worth of
-/// resources, not a tenant's, so one stream is enough; it also keeps the
-/// since views (which narrow by `last_updated`, not by id) out of
-/// [`ReindexSource::with_id_range`], which they do not compose with.
-fn resolve_streams(request: &ReindexRequest, writers: &[Arc<dyn ReindexTarget>]) -> usize {
+/// with an id range (already one range), named resources (fetched by id), or
+/// an `updated_since` floor unless `time_scoped_parallel` is opted into.
+/// When `time_scoped_parallel` is on, time-scoped runs participate in
+/// multi-stream splitting through [`ReindexSource::stream_partitions`]; a
+/// source that cannot split falls back cleanly to a single stream inside
+/// [`stream_sources`].
+fn resolve_streams(
+    request: &ReindexRequest,
+    writers: &[Arc<dyn ReindexTarget>],
+    time_scoped_parallel: bool,
+) -> usize {
     if request.id_range().is_some()
         || request.resource_ids.is_some()
-        || request.updated_since.is_some()
+        || (request.updated_since.is_some() && !time_scoped_parallel)
     {
         return 1;
     }
@@ -4091,7 +4171,10 @@ fn resolve_streams(request: &ReindexRequest, writers: &[Arc<dyn ReindexTarget>])
 /// Turns a source's split points into the id ranges of a type's streams:
 /// `[None, b₁)`, `[b₁, b₂)`, …, `[bₙ, None)` over the first `streams − 1`
 /// distinct, non-empty boundaries in byte order. Empty when there are none.
-fn id_ranges_from_boundaries(boundaries: Vec<String>, streams: usize) -> Vec<ReindexIdRange> {
+pub(crate) fn id_ranges_from_boundaries(
+    boundaries: Vec<String>,
+    streams: usize,
+) -> Vec<ReindexIdRange> {
     let mut bounds: Vec<String> = boundaries
         .into_iter()
         .filter(|bound| !bound.is_empty())
@@ -4143,6 +4226,10 @@ struct RunShared {
     /// The manager's prefetch policy (`HFS_REINDEX_PREFETCH`, #1250); the
     /// source still decides per cursor.
     prefetch: bool,
+    /// Opt-in (`HFS_REINDEX_TIME_SCOPED_PARALLEL`, default `false`): allow
+    /// sources that gate time-scoped page prefetch behind this flag to overlap
+    /// page fetches with writes.
+    time_scoped_parallel: bool,
     /// A metadata-only run's options (#2008); `None` for a rebuild.
     metadata: Option<MetadataOnly>,
     /// A `clearExisting` run that rebuilds (#2278): pages drop the entries a
@@ -4280,7 +4367,11 @@ async fn run_page_stream(
         // allow it.
         if shared.prefetch
             && let Some(next) = page.next_cursor.as_deref()
-            && source.may_prefetch_page(next)
+            && if shared.time_scoped_parallel {
+                source.may_prefetch_time_scoped_page(next)
+            } else {
+                source.may_prefetch_page(next)
+            }
         {
             prefetched = Some(PrefetchedPage::spawn(
                 source.clone(),
@@ -4465,10 +4556,11 @@ async fn run_named_batches(
     Ok(())
 }
 
-/// The sources of a type's streams: the whole type on one, or an id-range
-/// view per stream when the source offers split points for it. A source
-/// that cannot split (an error, or a refused ranged view) costs the type
-/// its parallelism, never its rebuild.
+/// The sources of a type's streams: the source's own [`ReindexSource::stream_partitions`]
+/// (such as disjoint timestamp windows for time-scoped views), else id-range
+/// views when the source offers split points for it, else the whole type on one
+/// stream. A source that cannot split (an error, or a refused ranged view)
+/// costs the type its parallelism, never its rebuild.
 async fn stream_sources(
     shared: &RunShared,
     source: &Arc<dyn ReindexSource>,
@@ -4479,6 +4571,24 @@ async fn stream_sources(
         return vec![source.clone()];
     }
     let min_per_stream = u64::from(shared.page_limit.max(1)) * MIN_PAGES_PER_STREAM;
+    match source
+        .clone()
+        .stream_partitions(&shared.tenant, resource_type, streams, min_per_stream)
+        .await
+    {
+        Ok(partitions) if partitions.len() >= 2 => return partitions,
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(
+                tenant = %shared.tenant_label,
+                job_id = %shared.job_id,
+                resource_type,
+                error = %error,
+                "reindex could not partition the type across streams; rebuilding it on one stream"
+            );
+            return vec![source.clone()];
+        }
+    }
     let boundaries = match source
         .id_range_boundaries(&shared.tenant, resource_type, streams, min_per_stream)
         .await
@@ -4516,6 +4626,25 @@ async fn stream_sources(
         }
     }
     sources
+}
+
+/// Whether every live resource of each of `types` was stored at or after
+/// `since`, so that a run with that time floor still walks the types whole.
+/// One probe per type, stopping at the first type that is not covered. A
+/// source that cannot tell, or whose probe fails, counts as not covered.
+async fn window_covers_types(
+    source: &Arc<dyn ReindexSource>,
+    tenant: &TenantContext,
+    types: &[String],
+    since: DateTime<Utc>,
+) -> bool {
+    for resource_type in types {
+        let covered = source.covers_all_since(tenant, resource_type, since).await;
+        if !matches!(covered, Ok(Some(true))) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Rebuilds one type on its streams, each over one of `sources`. One stream
@@ -4599,6 +4728,7 @@ async fn run_reindex(
     progress_interval: Duration,
     prefetch: bool,
     estimate_total: bool,
+    time_scoped_parallel: bool,
 ) {
     let run_started = Instant::now();
     let perf_run = crate::perf::enabled().then(|| (Instant::now(), crate::perf::snapshot()));
@@ -4650,15 +4780,13 @@ async fn run_reindex(
     // Determine resource types to process, remembering whether the request
     // named them so that clearing stays within that scope.
     let type_scoped = request.resource_types.is_some();
-    // Whether the run rebuilds every resource of its types (see
-    // `ReindexTarget::reindex_run_completed`). `bulkIndexRebuild` and
-    // `clearExisting` rebuild every resource like any other run. A run scoped
-    // by `updatedSince` rebuilds only its window, not the whole type.
-    let rebuilds_whole_types = request.search_param_urls.is_none()
+    // Whether the run pages every resource of its types, unless a time floor
+    // narrows it: `bulkIndexRebuild` and `clearExisting` rebuild every
+    // resource like any other run.
+    let pages_whole_types = request.search_param_urls.is_none()
         && request.resource_ids.is_none()
         && request.id_start.is_none()
         && request.id_end.is_none()
-        && request.updated_since.is_none()
         && !request.clear_only
         && !request.metadata_only;
     // A metadata-only run writes through the writers that keep metadata, and
@@ -4728,6 +4856,21 @@ async fn run_reindex(
     } else {
         &resource_types
     };
+
+    // Whether the run rebuilds every resource of its types (see
+    // `ReindexTarget::reindex_run_completed`). A run scoped by `updatedSince`
+    // rebuilds only its window unless `time_scoped_parallel` is opted into and
+    // nothing in its types is older than the floor. Without the opt-in no
+    // `covers_all_since` probe runs and no run is promoted to whole types.
+    let rebuilds_whole_types = pages_whole_types
+        && match request.updated_since {
+            None => true,
+            Some(since) => {
+                time_scoped_parallel
+                    && !paged_types.is_empty()
+                    && window_covers_types(&source, &tenant, paged_types, since).await
+            }
+        };
 
     // Count total resources. The counts only size the job's progress, but
     // every type's count must land before the first page for the log and
@@ -4821,7 +4964,7 @@ async fn run_reindex(
         paged_types.len(),
         progress_interval,
     );
-    let streams = resolve_streams(&request, &writers);
+    let streams = resolve_streams(&request, &writers, time_scoped_parallel);
     log_job_started(
         &tenant_label,
         &job_id,
@@ -4921,6 +5064,7 @@ async fn run_reindex(
         batch_bytes: request.batch_bytes,
         page_yield: writers.iter().any(|writer| writer.wants_page_yield()),
         prefetch,
+        time_scoped_parallel,
         metadata,
         clear_existing: request.clear_existing && !request.clear_only,
         total_is_estimated,
@@ -11470,29 +11614,37 @@ mod tests {
         };
         let types = ReindexRequest::for_types(["Patient"]);
         assert_eq!(
-            resolve_streams(&types, &caps(&[usize::MAX, 8])),
+            resolve_streams(&types, &caps(&[usize::MAX, 8]), false),
             auto_reindex_streams(),
             "auto is the machine's choice when no writer caps it lower"
         );
-        assert_eq!(resolve_streams(&types, &caps(&[1, 8])), 1);
+        assert_eq!(resolve_streams(&types, &caps(&[1, 8]), false), 1);
         assert_eq!(
-            resolve_streams(&types.clone().with_streams(3), &caps(&[8])),
+            resolve_streams(&types.clone().with_streams(3), &caps(&[8]), false),
             3
         );
         assert_eq!(
-            resolve_streams(&types.clone().with_streams(50), &caps(&[8])),
+            resolve_streams(&types.clone().with_streams(50), &caps(&[8]), false),
             8
         );
-        assert_eq!(resolve_streams(&types.clone().with_streams(4), &[]), 1);
         assert_eq!(
-            resolve_streams(&patient_range(Some("4"), None).with_streams(4), &caps(&[8])),
+            resolve_streams(&types.clone().with_streams(4), &[], false),
+            1
+        );
+        assert_eq!(
+            resolve_streams(
+                &patient_range(Some("4"), None).with_streams(4),
+                &caps(&[8]),
+                false
+            ),
             1,
             "a ranged request is already one range"
         );
         assert_eq!(
             resolve_streams(
                 &ReindexRequest::for_resources([ResourceRef::new("Patient", "p1")]).with_streams(4),
-                &caps(&[8])
+                &caps(&[8]),
+                false
             ),
             1,
             "named resources are fetched by id on one stream"
@@ -11502,10 +11654,22 @@ mod tests {
                 &ReindexRequest::for_types(["Patient"])
                     .with_streams(4)
                     .with_updated_since(Some(chrono::Utc::now())),
-                &caps(&[8])
+                &caps(&[8]),
+                false
             ),
             1,
-            "a time-scoped run is one manifest's worth and its since view has no id ranges"
+            "default parity: time-scoped runs stay single-stream when time_scoped_parallel is off"
+        );
+        assert_eq!(
+            resolve_streams(
+                &ReindexRequest::for_types(["Patient"])
+                    .with_streams(4)
+                    .with_updated_since(Some(chrono::Utc::now())),
+                &caps(&[8]),
+                true
+            ),
+            4,
+            "opt-in time_scoped_parallel honours streams via stream_partitions"
         );
         assert!((1..=MAX_AUTO_REINDEX_STREAMS).contains(&auto_reindex_streams()));
     }
@@ -12739,6 +12903,299 @@ mod tests {
         await_jobs_finished(&op).await;
         assert_eq!(source.count_calls(), 1);
         assert_eq!(source.estimate_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn default_time_scoped_run_preserves_base_prefetch_and_skips_covers_all_probe() {
+        struct PrefetchAndPartitionSpy {
+            inner: Arc<dyn ReindexSource>,
+            base_prefetch: bool,
+            opt_in_prefetch: bool,
+            prefetch_calls: Arc<std::sync::atomic::AtomicUsize>,
+            partition_calls: Arc<std::sync::atomic::AtomicUsize>,
+            covers_all_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ReindexSource for PrefetchAndPartitionSpy {
+            async fn list_resource_types(
+                &self,
+                tenant: &TenantContext,
+            ) -> StorageResult<Vec<String>> {
+                self.inner.list_resource_types(tenant).await
+            }
+
+            async fn count_resources(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+            ) -> StorageResult<u64> {
+                self.inner.count_resources(tenant, resource_type).await
+            }
+
+            async fn fetch_resources_page(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                cursor: Option<&str>,
+                limit: u32,
+            ) -> StorageResult<ResourcePage> {
+                self.inner
+                    .fetch_resources_page(tenant, resource_type, cursor, limit)
+                    .await
+            }
+
+            fn may_prefetch_page(&self, _cursor: &str) -> bool {
+                self.base_prefetch
+            }
+
+            fn may_prefetch_time_scoped_page(&self, _cursor: &str) -> bool {
+                self.base_prefetch || self.opt_in_prefetch
+            }
+
+            async fn covers_all_since(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _since: DateTime<Utc>,
+            ) -> StorageResult<Option<bool>> {
+                self.covers_all_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(true))
+            }
+
+            async fn fetch_resources_page_ahead(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                cursor: &str,
+                limit: u32,
+                max_bytes: u64,
+            ) -> StorageResult<Option<ResourcePage>> {
+                self.prefetch_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner
+                    .fetch_resources_page_capped(
+                        tenant,
+                        resource_type,
+                        Some(cursor),
+                        limit,
+                        max_bytes,
+                    )
+                    .await
+                    .map(Some)
+            }
+
+            async fn stream_partitions(
+                self: Arc<Self>,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _streams: usize,
+                _min_per_stream: u64,
+            ) -> StorageResult<Vec<Arc<dyn ReindexSource>>> {
+                self.partition_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+
+            fn with_updated_since(
+                self: Arc<Self>,
+                since: DateTime<Utc>,
+            ) -> StorageResult<Arc<dyn ReindexSource>> {
+                Ok(Arc::new(Self {
+                    inner: self.inner.clone().with_updated_since(since)?,
+                    base_prefetch: self.base_prefetch,
+                    opt_in_prefetch: self.opt_in_prefetch,
+                    prefetch_calls: self.prefetch_calls.clone(),
+                    partition_calls: self.partition_calls.clone(),
+                    covers_all_calls: self.covers_all_calls.clone(),
+                }))
+            }
+        }
+
+        struct CompletionSpyTarget {
+            inner: RecordingTarget,
+            completed_calls: Arc<std::sync::atomic::AtomicUsize>,
+            max_streams: usize,
+        }
+
+        #[async_trait]
+        impl ReindexTarget for CompletionSpyTarget {
+            async fn delete_search_entries(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                resource_id: &str,
+            ) -> StorageResult<u64> {
+                self.inner
+                    .delete_search_entries(tenant, resource_type, resource_id)
+                    .await
+            }
+
+            async fn clear_search_index(&self, tenant: &TenantContext) -> StorageResult<u64> {
+                self.inner.clear_search_index(tenant).await
+            }
+
+            async fn clear_search_index_for_types(
+                &self,
+                tenant: &TenantContext,
+                resource_types: Option<&[String]>,
+            ) -> StorageResult<u64> {
+                self.inner
+                    .clear_search_index_for_types(tenant, resource_types)
+                    .await
+            }
+
+            async fn write_search_entries(
+                &self,
+                tenant: &TenantContext,
+                resource: &StoredResource,
+            ) -> StorageResult<usize> {
+                self.inner.write_search_entries(tenant, resource).await
+            }
+
+            fn max_streams(&self) -> usize {
+                self.max_streams
+            }
+
+            async fn reindex_run_completed(
+                &self,
+                _tenant: &TenantContext,
+                _coverage: ReindexCoverage<'_>,
+            ) {
+                self.completed_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Without the opt-in, a PostgreSQL-like source (`may_prefetch_page == false`,
+        //    `may_prefetch_time_scoped_page == true`): zero prefetch, zero
+        //    `stream_partitions`, zero `covers_all_since` probes, and zero
+        //    whole-type `reindex_run_completed` notifications.
+        let pg_prefetch = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pg_partitions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pg_covers_all = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pg_completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pg_spy = Arc::new(PrefetchAndPartitionSpy {
+            inner: Arc::new(SinceSource::new(10)),
+            base_prefetch: false,
+            opt_in_prefetch: true,
+            prefetch_calls: pg_prefetch.clone(),
+            partition_calls: pg_partitions.clone(),
+            covers_all_calls: pg_covers_all.clone(),
+        });
+        let pg_target = Arc::new(CompletionSpyTarget {
+            inner: RecordingTarget::default(),
+            completed_calls: pg_completed.clone(),
+            max_streams: 4,
+        });
+        let op = Arc::new(ReindexOperation::with_parts(
+            pg_spy,
+            vec![pg_target.clone() as Arc<dyn ReindexTarget>],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        ));
+        assert!(!op.time_scoped_parallel());
+        let job = op
+            .start(
+                named_tenant("since-default-pg"),
+                window_request(3).with_streams(4),
+                None,
+            )
+            .await
+            .unwrap();
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.processed_resources, 7);
+        assert_eq!(pg_prefetch.load(Ordering::SeqCst), 0);
+        assert_eq!(pg_partitions.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            pg_covers_all.load(Ordering::SeqCst),
+            0,
+            "default time-scoped run must not probe covers_all_since"
+        );
+        assert_eq!(
+            pg_completed.load(Ordering::SeqCst),
+            0,
+            "default time-scoped run must not fire whole-type reindex_run_completed"
+        );
+        assert_eq!(
+            *pg_target.inner.written.lock(),
+            ["p3", "p4", "p5", "p6", "p7", "p8", "p9"]
+        );
+
+        // 2. Without the opt-in, a MongoDB-like source (`may_prefetch_page == true`):
+        //    prefetch still runs, while `covers_all_since` and
+        //    `stream_partitions` stay gated off.
+        let mongo_prefetch = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mongo_partitions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mongo_covers_all = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mongo_spy = Arc::new(PrefetchAndPartitionSpy {
+            inner: Arc::new(SinceSource::new(10)),
+            base_prefetch: true,
+            opt_in_prefetch: true,
+            prefetch_calls: mongo_prefetch.clone(),
+            partition_calls: mongo_partitions.clone(),
+            covers_all_calls: mongo_covers_all.clone(),
+        });
+        let op_mongo = recording_operation(mongo_spy, Arc::new(RecordingTarget::default()));
+        let job_mongo = op_mongo
+            .start(
+                named_tenant("since-default-mongo"),
+                window_request(3).with_streams(4),
+                None,
+            )
+            .await
+            .unwrap();
+        let done_mongo = await_finished(&op_mongo, &job_mongo).await;
+        assert_eq!(
+            done_mongo.status,
+            ReindexStatus::Completed,
+            "{done_mongo:?}"
+        );
+        assert!(
+            mongo_prefetch.load(Ordering::SeqCst) > 0,
+            "sources that prefetched on base (e.g. MongoDB whole-type since) must still prefetch by default"
+        );
+        assert_eq!(mongo_partitions.load(Ordering::SeqCst), 0);
+        assert_eq!(mongo_covers_all.load(Ordering::SeqCst), 0);
+
+        // 3. Opting into time_scoped_parallel enables PG prefetch, stream_partitions,
+        //    covers_all_since probe, and whole-type completion notification.
+        let opt_prefetch = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opt_partitions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opt_covers_all = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opt_completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opt_spy = Arc::new(PrefetchAndPartitionSpy {
+            inner: Arc::new(SinceSource::new(10)),
+            base_prefetch: false,
+            opt_in_prefetch: true,
+            prefetch_calls: opt_prefetch.clone(),
+            partition_calls: opt_partitions.clone(),
+            covers_all_calls: opt_covers_all.clone(),
+        });
+        let opt_target = Arc::new(CompletionSpyTarget {
+            inner: RecordingTarget::default(),
+            completed_calls: opt_completed.clone(),
+            max_streams: 4,
+        });
+        let op_par = Arc::new(
+            ReindexOperation::with_parts(
+                opt_spy,
+                vec![opt_target as Arc<dyn ReindexTarget>],
+                Arc::new(crate::search::TenantSearchRegistries::base_only()),
+            )
+            .with_time_scoped_parallel(true),
+        );
+        let job2 = op_par
+            .start(
+                named_tenant("since-optin-par"),
+                window_request(3).with_streams(4),
+                None,
+            )
+            .await
+            .unwrap();
+        let done2 = await_finished(&op_par, &job2).await;
+        assert_eq!(done2.status, ReindexStatus::Completed, "{done2:?}");
+        assert!(opt_prefetch.load(Ordering::SeqCst) > 0);
+        assert!(opt_partitions.load(Ordering::SeqCst) > 0);
+        assert!(opt_covers_all.load(Ordering::SeqCst) > 0);
+        assert_eq!(opt_completed.load(Ordering::SeqCst), 1);
     }
 
     async fn await_jobs_finished(op: &ReindexOperation) {

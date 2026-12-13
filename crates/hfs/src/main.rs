@@ -3431,7 +3431,9 @@ fn wire_reindex(
     op: ReindexOperation,
     audit_state: Option<&Arc<AuditMiddlewareState>>,
 ) -> Arc<ReindexOperation> {
-    let op = op.with_estimate_total(reindex_env_flag("HFS_REINDEX_ESTIMATE_TOTAL"));
+    let op = op
+        .with_estimate_total(reindex_env_flag("HFS_REINDEX_ESTIMATE_TOTAL"))
+        .with_time_scoped_parallel(reindex_env_flag("HFS_REINDEX_TIME_SCOPED_PARALLEL"));
     let op = match audit_state {
         Some(state) => op.with_audit(
             Arc::clone(&state.sink),
