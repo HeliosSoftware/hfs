@@ -5045,6 +5045,53 @@ mod total_order_acceptance {
                 vec![Some(json!("obs-rare-2"))],
             ]
         );
+        // Plain view without `where`: native_query extracts the single-table
+        // selective code filter directly in PostgreSQL dialect without mutating
+        // `view.where`, still planning `ANY (...)` via `search_index`.
+        let w5_plain_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "code_code", "path": "code.coding.first().code", "type": "code"}
+            ]}]
+        });
+        #[cfg(feature = "test-utils")]
+        {
+            let plan_plain_applied = backend
+                .explain_sql_query(
+                    FhirVersion::R4,
+                    &tenant,
+                    make_w5_query(
+                        w5_plain_view.clone(),
+                        "SELECT id FROM obs WHERE code_code = '5905-5'",
+                    ),
+                )
+                .await
+                .expect("explain plain single-table prefiltered");
+            assert!(
+                plan_plain_applied.to_string().contains("ANY ("),
+                "expected search_index prefilter ANY(...) on unmutated single-table view: {plan_plain_applied}"
+            );
+        }
+        let w5_plain_res = runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(
+                    w5_plain_view,
+                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
+                ),
+            )
+            .await
+            .expect("w5 plain query");
+        assert_eq!(
+            w5_plain_res.rows,
+            vec![
+                vec![Some(json!("obs-rare-1"))],
+                vec![Some(json!("obs-rare-2"))],
+            ]
+        );
         // Zero-match code still returns exact aggregate count = 0.
         let none_view = json!({
             "resourceType": "ViewDefinition",

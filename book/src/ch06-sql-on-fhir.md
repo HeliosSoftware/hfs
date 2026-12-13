@@ -666,8 +666,12 @@ and resource type. Otherwise the run reads every resource of the type and logs
 the `search_index_dirty` table: after a `$reindex` with `clearOnly`, while
 indexing is deferred or offloaded to a secondary, after a change to a
 SearchParameter, and for a resource whose index entries could not all be
-extracted. A `$reindex` that covers the affected resources and finishes
-without errors removes the record.
+extracted. A malformed Coding in `code` or `vaccineCode` can also leave the
+index incomplete. For example, a view can read a numeric `"code": 123` as
+text, and SQLite can read fields of a Coding or CodeableConcept stored as a
+JSON string. Token indexing skips those codes. Queries scan that resource
+type for the tenant until the malformed resources are corrected or removed
+and a `$reindex` that covers them finishes without errors.
 
 A database written by a release that did not keep this record cannot tell the
 server what happened to its index before the upgrade. The first start of a

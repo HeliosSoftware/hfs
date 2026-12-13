@@ -45,6 +45,8 @@ use sqlparser::ast::{
 use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
 
+use super::native::NativeDialect;
+
 /// A literal a predicate compares a column with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Literal {
@@ -86,7 +88,29 @@ pub fn pushable_predicates(sql: &str, table: &str) -> Option<Vec<Predicate>> {
     let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
         .or_else(|_| Parser::parse_sql(&PostgreSqlDialect {}, sql))
         .ok()?;
-    let [Statement::Query(query)] = statements.as_slice() else {
+    pushable_predicates_from_statements(&statements, table)
+}
+
+/// Like [`pushable_predicates`], but parses `sql` strictly in the running
+/// database's `dialect`.
+///
+/// SQLite and PostgreSQL disagree on valid SQL text — PostgreSQL nests block
+/// comments and supports `$$`-quoted strings — so a predicate seen only by
+/// the other dialect's parser would filter out rows the statement returns.
+pub fn pushable_predicates_for_dialect(
+    sql: &str,
+    table: &str,
+    dialect: NativeDialect,
+) -> Option<Vec<Predicate>> {
+    let statements = Parser::parse_sql(dialect.parser_dialect().as_ref(), sql).ok()?;
+    pushable_predicates_from_statements(&statements, table)
+}
+
+fn pushable_predicates_from_statements(
+    statements: &[Statement],
+    table: &str,
+) -> Option<Vec<Predicate>> {
+    let [Statement::Query(query)] = statements else {
         return None;
     };
     // A subquery anywhere in the statement could read the same table under
@@ -555,14 +579,60 @@ pub fn push_down_view_definition(view: &Value, predicates: &[Predicate]) -> Opti
 /// prefiltering on native SQL backends. Multi-valued `code.coding.code` is
 /// intentionally excluded because scalar SQL equality does not match FHIRPath
 /// collection equality when `coding` has multiple entries.
+fn selective_code_path_param(path: &str) -> Option<(&'static str, &'static str)> {
+    match path {
+        "code.coding.first().code" | "code.code" => Some(("code", "code")),
+        "vaccineCode.coding.first().code" | "vaccineCode.code" => {
+            Some(("vaccineCode", "vaccine-code"))
+        }
+        _ => None,
+    }
+}
+
 fn is_selective_code_path(path: &str) -> bool {
-    matches!(
-        path,
-        "code.coding.first().code"
-            | "code.code"
-            | "vaccineCode.coding.first().code"
-            | "vaccineCode.code"
-    )
+    selective_code_path_param(path).is_some()
+}
+
+/// Extracts a selective clinical concept code equality (`code` or
+/// `vaccineCode`) from a single-table SQL `WHERE` clause parsed strictly in
+/// `dialect`, without modifying `view`.
+///
+/// Returns `(field_name, param_name, code)` for the first matching typed
+/// top-level string-family column whose navigation path is eligible for
+/// `search_index` prefiltering.
+pub fn single_table_selective_code_filter(
+    view: &Value,
+    sql: &str,
+    table: &str,
+    dialect: NativeDialect,
+) -> Option<(&'static str, &'static str, String)> {
+    let predicates = pushable_predicates_for_dialect(sql, table, dialect)?;
+    let columns = top_level_columns(view);
+    for pred in predicates {
+        let Predicate::Eq {
+            column,
+            literal: Literal::Str(code),
+        } = pred
+        else {
+            continue;
+        };
+        if code.is_empty() {
+            continue;
+        }
+        let Some((_, col)) = columns.iter().find(|(name, _)| *name == column) else {
+            continue;
+        };
+        if col.exact_name != column {
+            continue;
+        }
+        if col.type_code.as_deref().and_then(type_family) != Some(TypeFamily::Str) {
+            continue;
+        }
+        if let Some((field_name, param_name)) = selective_code_path_param(&col.path) {
+            return Some((field_name, param_name, code));
+        }
+    }
+    None
 }
 
 /// Like [`push_down_view_definition`], but pushes **only** non-empty string
@@ -995,6 +1065,78 @@ mod tests {
                 ]
             )
             .is_none()
+        );
+    }
+
+    /// PostgreSQL nests block comments and quotes strings with `$$`; SQLite
+    /// does neither. Parsing in the running database's dialect prevents
+    /// phantom predicates from dropping rows that PostgreSQL returns.
+    #[test]
+    fn pushable_predicates_for_dialect_honors_postgres_comments_and_dollar_quotes() {
+        let nested_comment =
+            "SELECT id FROM obs WHERE /* /* */ code = 'A' AND -- */\n true ORDER BY id";
+        let dollar_string =
+            "SELECT id FROM obs WHERE id <> $$ AND code = 'A' AND id <> $$ ORDER BY id";
+
+        for sql in [nested_comment, dollar_string] {
+            assert_eq!(
+                pushable_predicates_for_dialect(sql, "obs", NativeDialect::Postgres),
+                None,
+                "PostgreSQL must not see a predicate inside comment or $$ string: {sql}"
+            );
+            assert_eq!(
+                single_table_selective_code_filter(&view(), sql, "obs", NativeDialect::Postgres),
+                None,
+                "single-table code extractor must return None in Postgres dialect: {sql}"
+            );
+        }
+
+        // SQLite closes the block comment at the first `*/`, so there the
+        // `code = 'A'` predicate is real.
+        assert_eq!(
+            pushable_predicates_for_dialect(nested_comment, "obs", NativeDialect::Sqlite),
+            Some(vec![eq("code", Literal::Str("A".into()))])
+        );
+
+        // PostgreSQL-specific syntax parses under NativeDialect::Postgres.
+        let pg_only = "SELECT DISTINCT ON (id) id::text, code FROM obs WHERE code = '5905-5'";
+        assert_eq!(
+            single_table_selective_code_filter(&view(), pg_only, "obs", NativeDialect::Postgres),
+            Some(("code", "code", "5905-5".to_string()))
+        );
+        // SQLite bracket-quoted identifiers parse under NativeDialect::Sqlite only.
+        let sqlite_only = "SELECT id FROM obs WHERE [code] = '5905-5'";
+        assert_eq!(
+            single_table_selective_code_filter(&view(), sqlite_only, "obs", NativeDialect::Sqlite),
+            Some(("code", "code", "5905-5".to_string()))
+        );
+        assert_eq!(
+            single_table_selective_code_filter(
+                &view(),
+                sqlite_only,
+                "obs",
+                NativeDialect::Postgres
+            ),
+            None
+        );
+
+        // Untyped column is refused to preserve typed-column single-table parity.
+        let untyped = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "code", "path": "code.coding.first().code"}
+            ]}]
+        });
+        assert_eq!(
+            single_table_selective_code_filter(
+                &untyped,
+                "SELECT id FROM obs WHERE code = '5905-5'",
+                "obs",
+                NativeDialect::Postgres
+            ),
+            None
         );
     }
 }

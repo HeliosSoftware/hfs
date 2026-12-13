@@ -283,8 +283,11 @@ struct Composer<'a> {
     dialect: SqlDialect,
     fhir_version: FhirVersion,
     tenant_id: &'a str,
+    subject_sql: &'a str,
     filters: ViewFilters,
     peek: bool,
+    export: bool,
+    has_sql_view: bool,
     timeout_secs: u64,
     ctes: Vec<String>,
     params: Vec<NativeParam>,
@@ -343,8 +346,25 @@ impl Composer<'_> {
             ));
             return Ok(());
         };
+        let allow_sql_extract = !self.peek
+            && !self.export
+            && !self.has_sql_view
+            && relation.slice.is_none()
+            && relation.labels.len() == 1;
         let prefilter_ids = if allow_prefilter && resolved_filters.slice.is_none() {
-            match plan.token_prefilter_candidate() {
+            let candidate = plan.token_prefilter_candidate().or_else(|| {
+                allow_sql_extract
+                    .then(|| {
+                        super::prefilter::extract_single_table_sql_code_prefilter(
+                            view,
+                            self.subject_sql,
+                            &relation.labels[0],
+                            native_dialect(self.dialect),
+                        )
+                    })
+                    .flatten()
+            });
+            match candidate {
                 Some(cand) => resolve_prefilter(cand).await?,
                 None => None,
             }
@@ -600,6 +620,47 @@ pub(super) fn is_full_sql_query(query: &NativeSqlQuery) -> bool {
     !query.peek && !query.export && query.relations.iter().all(|r| r.slice.is_none())
 }
 
+/// Returns `true` when `query` may apply a selective `search_index` prefilter
+/// on at least one dependency ViewDefinition — either from the view's own
+/// `where` array or from a single-table SQL `WHERE` predicate parsed in
+/// `dialect`.
+///
+/// Queries that do not match stay on the plain read-only transaction path with
+/// zero extra round trips.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(super) fn query_may_prefilter(dialect: SqlDialect, query: &NativeSqlQuery) -> bool {
+    if query.peek {
+        return false;
+    }
+    let allow_sql_extract = !query.export
+        && !query
+            .relations
+            .iter()
+            .any(|r| matches!(r.source, NativeRelationSource::Sql(_)));
+    query.relations.iter().any(|rel| {
+        if rel.slice.is_some() {
+            return false;
+        }
+        let NativeRelationSource::View(v) = &rel.source else {
+            return false;
+        };
+        let has_where = v
+            .get("where")
+            .and_then(Value::as_array)
+            .is_some_and(|w| !w.is_empty());
+        has_where
+            || (allow_sql_extract
+                && rel.labels.len() == 1
+                && super::prefilter::extract_single_table_sql_code_prefilter(
+                    v,
+                    &query.sql,
+                    &rel.labels[0],
+                    native_dialect(dialect),
+                )
+                .is_some())
+    })
+}
+
 /// Like [`compose`], invoking `resolve_prefilter` for each non-peek,
 /// non-sliced dependency ViewDefinition that carries a selective clinical token
 /// equality candidate.
@@ -638,16 +699,23 @@ where
             }
         }
     }
+    let has_sql_view = query
+        .relations
+        .iter()
+        .any(|r| matches!(r.source, NativeRelationSource::Sql(_)));
     let mut composer = Composer {
         dialect,
         fhir_version,
         tenant_id,
+        subject_sql: &query.sql,
         // `_limit` caps the query's result, never a dependency.
         filters: ViewFilters {
             limit: None,
             ..query.filters.clone()
         },
         peek: query.peek,
+        export: query.export,
+        has_sql_view,
         timeout_secs: query.timeout.as_secs(),
         ctes: Vec::new(),
         params: Vec::new(),
