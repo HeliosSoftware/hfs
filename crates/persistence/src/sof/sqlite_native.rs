@@ -39,11 +39,13 @@ use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use tracing::{debug, trace};
 
-use crate::core::sof_runner::{NativeRelationSource, NativeSqlQuery, PeekOrder, SofError};
+use crate::core::sof_runner::{NativeSqlQuery, PeekOrder, SofError};
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
-use super::native_query::{ComposedQuery, NativeParam, compose, compose_with_prefilter};
+use super::native_query::{
+    ComposeOptions, ComposedQuery, NativeParam, compose, compose_with_options, query_may_prefilter,
+};
 use super::prefilter::{PrefilterContext, PrefilterOutcome, resolve_sqlite_prefilter};
 use super::sqlite::{
     SqliteParam, acquire_sqlite_conn, load_group_documents, load_group_documents_with_deadline,
@@ -63,22 +65,6 @@ impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }
-}
-
-/// Returns true when `query` has at least one non-sliced ViewDefinition with a
-/// non-empty `where` array (the only shape that can yield a selective token
-/// prefilter candidate).
-fn has_non_sliced_view_where(query: &NativeSqlQuery) -> bool {
-    query.relations.iter().any(|rel| {
-        rel.slice.is_none()
-            && matches!(
-                &rel.source,
-                NativeRelationSource::View(v)
-                    if v.get("where")
-                        .and_then(serde_json::Value::as_array)
-                        .is_some_and(|w| !w.is_empty())
-            )
-    })
 }
 
 /// RAII guard for a `BEGIN DEFERRED` SQLite read transaction. Dereferences to
@@ -145,7 +131,7 @@ pub(super) async fn run_sql_query(
     let requested_version = query.filters.fhir_version;
     let stored_version = requested_version.map(|v| v.as_mime_param());
 
-    if !peek && has_non_sliced_view_where(&query) {
+    if query_may_prefilter(SqlDialect::Sqlite, &query, prefilter.multitable_prefilter) {
         let pool = pool.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
@@ -186,11 +172,14 @@ pub(super) async fn run_sql_query(
                         ))
                     })?;
                 let conn_ref: &rusqlite::Connection = guard.0;
-                futures::executor::block_on(compose_with_prefilter(
+                futures::executor::block_on(compose_with_options(
                     SqlDialect::Sqlite,
                     fhir_version,
                     &tenant_id,
                     &query,
+                    ComposeOptions {
+                        multitable_prefilter: prefilter.multitable_prefilter,
+                    },
                     |refs| {
                         std::future::ready(query_group_documents_on_conn(
                             conn_ref,

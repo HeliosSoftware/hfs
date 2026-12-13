@@ -18,6 +18,12 @@
 //!   `col IS NOT NULL` (either operand order; `t.col` with the table's own
 //!   name or alias). Any other conjunct is left to the SQL. An `OR` at the
 //!   top level pushes nothing.
+//! - [`selective_code_filter_from_sql`] extracts selective clinical code
+//!   (`code` / `vaccineCode`) filters (`=` and bounded `IN`) from multi-table,
+//!   CTE, `UNION`, and subquery statements where the dependency label is
+//!   referenced **exactly once** in a non-nullable, unconditionally filtered
+//!   position, without mutating the ViewDefinition's `where` clause so a
+//!   `search_index` prefilter fallback keeps the exact unprefiltered SQL.
 //! - [`push_down_view_definition`] turns a predicate into FHIRPath only for a
 //!   column declared at the top level of the view (not under `forEach`,
 //!   `forEachOrNull`, `unionAll`, `repeat` or a nested `select`), with a
@@ -36,14 +42,21 @@
 //! that value, and a view with `where` entries already keeps them.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use serde_json::{Map, Value, json};
 use sqlparser::ast::{
-    BinaryOperator, Expr, Ident, ObjectName, Query, SetExpr, Statement, TableFactor,
-    Value as SqlValue,
+    BinaryOperator, Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, Query, Select,
+    SetExpr, Statement, TableFactor, Value as SqlValue, Visit, Visitor, visit_expressions,
+    visit_relations,
 };
 use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
+
+use super::native::NativeDialect;
+
+/// Maximum number of deduplicated literals accepted in a pushed `IN (...)` list.
+const MAX_IN_LIST_LITERALS: usize = 32;
 
 /// A literal a predicate compares a column with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +140,7 @@ pub fn pushable_predicates(sql: &str, table: &str) -> Option<Vec<Predicate>> {
     collect_conjuncts(selection, &mut conjuncts);
     let predicates: Vec<Predicate> = conjuncts
         .into_iter()
-        .filter_map(|expr| predicate_of(expr, &qualifiers))
+        .filter_map(|expr| predicate_of(expr, &qualifiers, true))
         .collect();
     if predicates.is_empty() {
         None
@@ -138,7 +151,7 @@ pub fn pushable_predicates(sql: &str, table: &str) -> Option<Vec<Predicate>> {
 
 /// `query` as the one `SELECT` it is, or `None` when it has a CTE or a set
 /// operation.
-fn single_table_select(query: &Query) -> Option<&sqlparser::ast::Select> {
+fn single_table_select(query: &Query) -> Option<&Select> {
     if query.with.is_some() {
         return None;
     }
@@ -151,8 +164,6 @@ fn single_table_select(query: &Query) -> Option<&sqlparser::ast::Select> {
 /// True when `query` contains another query anywhere: a subquery in the
 /// projection, `WHERE`, `HAVING`, a derived table, an `IN (SELECT …)`.
 fn has_nested_query(query: &Query) -> bool {
-    use sqlparser::ast::{Visit, Visitor};
-    use std::ops::ControlFlow;
     struct Counter(usize);
     impl Visitor for Counter {
         type Break = ();
@@ -166,6 +177,361 @@ fn has_nested_query(query: &Query) -> bool {
         }
     }
     query.visit(&mut Counter(0)).is_break()
+}
+
+/// A non-empty string equality or bounded `IN (...)` list extracted for
+/// selective clinical code (`code` / `vaccineCode`) pushdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectiveCodePredicate {
+    Eq { column: String, value: String },
+    InList { column: String, values: Vec<String> },
+}
+
+impl SelectiveCodePredicate {
+    fn column(&self) -> &str {
+        match self {
+            SelectiveCodePredicate::Eq { column, .. }
+            | SelectiveCodePredicate::InList { column, .. } => column,
+        }
+    }
+}
+
+fn selective_code_predicates(
+    sql: &str,
+    table: &str,
+    dialect: NativeDialect,
+) -> Option<Vec<SelectiveCodePredicate>> {
+    // Read the SQL exactly as the database that runs it does. The two
+    // dialects disagree on valid text (PostgreSQL nests block comments and
+    // has `$$` strings), and a conjunct seen only by the other dialect's
+    // reading would filter rows the statement returns.
+    let statements = Parser::parse_sql(dialect.parser_dialect().as_ref(), sql).ok()?;
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return None;
+    };
+
+    // SQL can distinguish aliases that Unicode lowercasing merges (even
+    // `K` and `k`). Require ASCII identifiers on both sides of the match,
+    // including the table alias in match_direct_table. Literals are unrestricted.
+    if !sql.is_ascii()
+        && visit_expressions(query, |expr| match expr {
+            Expr::Identifier(id) if !id.value.is_ascii() => ControlFlow::Break(()),
+            Expr::CompoundIdentifier(ids) if ids.iter().any(|id| !id.value.is_ascii()) => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break()
+    {
+        return None;
+    }
+
+    // Never push if any CTE anywhere in the query shadows `table` (case-insensitively).
+    if has_shadowing_cte(query, table) {
+        return None;
+    }
+
+    // Require `table` to be referenced **exactly once** across the entire query
+    // AST (CTEs, UNION branches, joins, subqueries). Matching the final segment
+    // case-insensitively ensures schema-qualified or mixed-case second
+    // references (`public.obs`, `"Obs"`) can never slip past.
+    let mut total_refs = 0usize;
+    let _ = visit_relations(query, |name| {
+        if object_name_matches_any_case(name, table) {
+            total_refs += 1;
+            if total_refs > 1 {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    if total_refs != 1 {
+        return None;
+    }
+
+    let site = find_single_table_site(query, table, false)?;
+    let mut conjuncts = Vec::new();
+    if let Some(selection) = site.select.selection.as_ref() {
+        collect_conjuncts(selection, &mut conjuncts);
+    }
+    for join in site.visible_joins {
+        if let JoinOperator::Inner(JoinConstraint::On(on_expr)) = &join.join_operator {
+            collect_conjuncts(on_expr, &mut conjuncts);
+        }
+    }
+    let predicates: Vec<SelectiveCodePredicate> = conjuncts
+        .into_iter()
+        .filter_map(|expr| {
+            selective_code_predicate_of(expr, &site.qualifiers, site.allow_unqualified)
+        })
+        .collect();
+    if predicates.is_empty() {
+        None
+    } else {
+        Some(predicates)
+    }
+}
+
+struct PushSite<'a> {
+    select: &'a Select,
+    visible_joins: &'a [Join],
+    qualifiers: Vec<String>,
+    allow_unqualified: bool,
+}
+
+fn has_shadowing_cte(query: &Query, table: &str) -> bool {
+    struct CteFinder<'a> {
+        table: &'a str,
+        found: bool,
+    }
+    impl Visitor for CteFinder<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            if let Some(with) = &q.with
+                && with
+                    .cte_tables
+                    .iter()
+                    .any(|cte| cte.alias.name.value.eq_ignore_ascii_case(self.table))
+            {
+                self.found = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut finder = CteFinder {
+        table,
+        found: false,
+    };
+    let _ = query.visit(&mut finder);
+    finder.found
+}
+
+fn object_name_matches_any_case(name: &ObjectName, table: &str) -> bool {
+    name.0
+        .last()
+        .is_some_and(|ident| ident.value.eq_ignore_ascii_case(table))
+}
+
+fn exposed_alias_key(factor: &TableFactor) -> Option<String> {
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            if let Some(a) = alias {
+                Some(a.name.value.to_lowercase())
+            } else {
+                match name.0.as_slice() {
+                    [ident] => Some(ident.value.to_lowercase()),
+                    _ => None,
+                }
+            }
+        }
+        TableFactor::Derived { alias: Some(a), .. } => Some(a.name.value.to_lowercase()),
+        _ => None,
+    }
+}
+
+/// Locates the unique reference to `table` inside `query` when it sits at a
+/// non-nullable, unconditionally filtered `FROM` / `INNER JOIN` position.
+fn find_single_table_site<'a>(
+    query: &'a Query,
+    table: &str,
+    has_enclosing_scope: bool,
+) -> Option<PushSite<'a>> {
+    if let Some(with) = &query.with {
+        // Recursive CTEs are excluded for safety.
+        if with.recursive {
+            return None;
+        }
+        for cte in &with.cte_tables {
+            if cte.from.is_some() {
+                return None;
+            }
+            if let Some(site) = find_single_table_site(&cte.query, table, false) {
+                return Some(site);
+            }
+        }
+    }
+    find_site_in_set_expr(&query.body, table, has_enclosing_scope)
+}
+
+fn find_site_in_set_expr<'a>(
+    body: &'a SetExpr,
+    table: &str,
+    has_enclosing_scope: bool,
+) -> Option<PushSite<'a>> {
+    match body {
+        SetExpr::Select(select) => find_site_in_select(select, table, has_enclosing_scope),
+        SetExpr::SetOperation { left, right, .. } => {
+            find_site_in_set_expr(left, table, has_enclosing_scope)
+                .or_else(|| find_site_in_set_expr(right, table, has_enclosing_scope))
+        }
+        SetExpr::Query(q) => find_single_table_site(q, table, has_enclosing_scope),
+        _ => None,
+    }
+}
+
+fn find_site_in_select<'a>(
+    select: &'a Select,
+    table: &str,
+    has_enclosing_scope: bool,
+) -> Option<PushSite<'a>> {
+    // Check direct FROM / JOIN positions of this SELECT first.
+    let total_from_tables: usize = select.from.iter().map(|twj| 1 + twj.joins.len()).sum();
+    let mut alias_counts: HashMap<String, usize> = HashMap::new();
+    for twj in &select.from {
+        if let Some(k) = exposed_alias_key(&twj.relation) {
+            *alias_counts.entry(k).or_insert(0) += 1;
+        }
+        for join in &twj.joins {
+            if let Some(k) = exposed_alias_key(&join.relation) {
+                *alias_counts.entry(k).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // Skip direct extraction when any FROM item contains an unmodeled table
+    // factor (such as parenthesized `NestedJoin`, `UNNEST`, or table functions)
+    // so nested outer joins or unmodeled aliases cannot hide nullability or
+    // alias collisions.
+    let has_unmodeled_table_factor = select.from.iter().any(|twj| {
+        !matches!(
+            twj.relation,
+            TableFactor::Table { .. } | TableFactor::Derived { .. }
+        ) || twj.joins.iter().any(|j| {
+            !matches!(
+                j.relation,
+                TableFactor::Table { .. } | TableFactor::Derived { .. }
+            )
+        })
+    });
+
+    for twj in &select.from {
+        // Any RIGHT/FULL/non-standard join in this chain can null-pad the base
+        // relation or reorder nullability: skip direct extraction on this chain.
+        let has_right_or_full = twj.joins.iter().any(|j| {
+            !matches!(
+                j.join_operator,
+                JoinOperator::Inner(_) | JoinOperator::CrossJoin | JoinOperator::LeftOuter(_)
+            )
+        });
+        let has_left_outer = twj
+            .joins
+            .iter()
+            .any(|j| matches!(j.join_operator, JoinOperator::LeftOuter(_)));
+
+        if !has_unmodeled_table_factor && !has_right_or_full {
+            // The first table is kept whole by the LEFT JOINs after it, and a
+            // table joined INNER or CROSS is never the null-padded side.
+            let never_null_padded = std::iter::once((0, &twj.relation)).chain(
+                twj.joins
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, join)| {
+                        matches!(
+                            join.join_operator,
+                            JoinOperator::Inner(_) | JoinOperator::CrossJoin
+                        )
+                    })
+                    .map(|(index, join)| (index, &join.relation)),
+            );
+            for (first_visible, factor) in never_null_padded {
+                if let Some(qualifiers) = match_direct_table(factor, table, &alias_counts) {
+                    return Some(PushSite {
+                        select,
+                        // An earlier ON can reference an outer alias with the same
+                        // spelling. This factor enters scope at its own join.
+                        visible_joins: if !has_left_outer && select.from.len() == 1 {
+                            &twj.joins[first_visible..]
+                        } else {
+                            &[]
+                        },
+                        qualifiers,
+                        allow_unqualified: !has_enclosing_scope && total_from_tables == 1,
+                    });
+                }
+            }
+        }
+
+        // Recurse into non-lateral derived subqueries in FROM / JOINs (they
+        // cannot see outer FROM aliases).
+        if let TableFactor::Derived {
+            lateral: false,
+            subquery,
+            ..
+        } = &twj.relation
+            && let Some(site) = find_single_table_site(subquery, table, false)
+        {
+            return Some(site);
+        }
+        for join in &twj.joins {
+            if let TableFactor::Derived {
+                lateral: false,
+                subquery,
+                ..
+            } = &join.relation
+                && let Some(site) = find_single_table_site(subquery, table, false)
+            {
+                return Some(site);
+            }
+        }
+    }
+
+    // Recurse into subqueries inside WHERE (e.g. `EXISTS (SELECT 1 FROM table WHERE ...)`).
+    if let Some(selection) = &select.selection
+        && let Some(site) = find_site_in_expr(selection, table)
+    {
+        return Some(site);
+    }
+
+    None
+}
+
+fn find_site_in_expr<'a>(expr: &'a Expr, table: &str) -> Option<PushSite<'a>> {
+    match expr {
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => find_site_in_expr(inner, table),
+        Expr::BinaryOp { left, right, .. } => {
+            find_site_in_expr(left, table).or_else(|| find_site_in_expr(right, table))
+        }
+        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
+            find_single_table_site(subquery, table, true)
+        }
+        Expr::InSubquery { subquery, .. } => find_single_table_site(subquery, table, true),
+        _ => None,
+    }
+}
+
+fn match_direct_table(
+    factor: &TableFactor,
+    table: &str,
+    alias_counts: &HashMap<String, usize>,
+) -> Option<Vec<String>> {
+    let TableFactor::Table {
+        name, alias, args, ..
+    } = factor
+    else {
+        return None;
+    };
+    if args.is_some() || !object_name_is(name, table) {
+        return None;
+    }
+    // Positional column aliases (`FROM obs AS o(code_code, id)`) rebind column
+    // names by position, so `o.code_code` may refer to another ViewDefinition column.
+    if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+        return None;
+    }
+    // A column may be qualified by the table's alias (or its table name when
+    // unaliased). Quoted mixed-case qualifiers are skipped so we never conflate
+    // case-sensitive PostgreSQL identifiers with folded lowercase names.
+    let qualifier = match alias {
+        Some(a) if !a.name.value.is_ascii() => return None,
+        Some(a) => ident_value(&a.name)?,
+        None => ident_value(name.0.first()?)?,
+    };
+    // Never match if another relation in the same FROM exposes the same alias.
+    if alias_counts.get(&qualifier).copied().unwrap_or(0) > 1 {
+        return None;
+    }
+    Some(vec![qualifier])
 }
 
 fn object_name_is(name: &ObjectName, table: &str) -> bool {
@@ -198,20 +564,17 @@ fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 /// `expr` as a pushable predicate, when it is one.
-fn predicate_of(expr: &Expr, qualifiers: &[String]) -> Option<Predicate> {
+fn predicate_of(expr: &Expr, qualifiers: &[String], allow_unqualified: bool) -> Option<Predicate> {
     match expr {
-        Expr::Nested(inner) => predicate_of(inner, qualifiers),
+        Expr::Nested(inner) => predicate_of(inner, qualifiers, allow_unqualified),
         Expr::IsNull(inner) => Some(Predicate::IsNull {
-            column: column_of(inner, qualifiers)?,
+            column: column_of(inner, qualifiers, allow_unqualified)?,
         }),
         Expr::IsNotNull(inner) => Some(Predicate::IsNotNull {
-            column: column_of(inner, qualifiers)?,
+            column: column_of(inner, qualifiers, allow_unqualified)?,
         }),
         Expr::BinaryOp { left, op, right } => {
-            let (column, literal) = match (column_of(left, qualifiers), literal_of(right)) {
-                (Some(column), Some(literal)) => (column, literal),
-                _ => (column_of(right, qualifiers)?, literal_of(left)?),
-            };
+            let (column, literal) = column_and_literal(left, right, qualifiers, allow_unqualified)?;
             match op {
                 BinaryOperator::Eq => Some(Predicate::Eq { column, literal }),
                 BinaryOperator::NotEq => Some(Predicate::Ne { column, literal }),
@@ -222,13 +585,85 @@ fn predicate_of(expr: &Expr, qualifiers: &[String]) -> Option<Predicate> {
     }
 }
 
-/// The column `expr` names, lower-cased: a bare identifier, or one qualified
-/// by the table's name or alias. Returns `None` for quoted identifiers that
-/// contain uppercase characters so case-sensitive PostgreSQL names like
-/// `"Code"` are never folded onto `"code"`.
-fn column_of(expr: &Expr, qualifiers: &[String]) -> Option<String> {
+/// `expr` as a non-empty string equality or bounded `IN (...)` list for
+/// selective clinical code pushdown.
+fn selective_code_predicate_of(
+    expr: &Expr,
+    qualifiers: &[String],
+    allow_unqualified: bool,
+) -> Option<SelectiveCodePredicate> {
     match expr {
-        Expr::Identifier(ident) => ident_value(ident),
+        Expr::Nested(inner) => selective_code_predicate_of(inner, qualifiers, allow_unqualified),
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } => {
+            if list.is_empty() {
+                return None;
+            }
+            let column = column_of(expr, qualifiers, allow_unqualified)?;
+            let mut values: Vec<String> = Vec::with_capacity(list.len());
+            for item in list {
+                let value = code_value(literal_of(item)?)?;
+                if !values.contains(&value) {
+                    values.push(value);
+                }
+            }
+            if values.is_empty() || values.len() > MAX_IN_LIST_LITERALS {
+                return None;
+            }
+            Some(SelectiveCodePredicate::InList { column, values })
+        }
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            let (column, literal) = column_and_literal(left, right, qualifiers, allow_unqualified)?;
+            let value = code_value(literal)?;
+            Some(SelectiveCodePredicate::Eq { column, value })
+        }
+        _ => None,
+    }
+}
+
+/// The column and the literal of a comparison written either way round:
+/// `column op literal` or `literal op column`.
+fn column_and_literal(
+    left: &Expr,
+    right: &Expr,
+    qualifiers: &[String],
+    allow_unqualified: bool,
+) -> Option<(String, Literal)> {
+    match (
+        column_of(left, qualifiers, allow_unqualified),
+        literal_of(right),
+    ) {
+        (Some(column), Some(literal)) => Some((column, literal)),
+        _ => Some((
+            column_of(right, qualifiers, allow_unqualified)?,
+            literal_of(left)?,
+        )),
+    }
+}
+
+/// A code the `search_index` can be asked for: a non-empty string without
+/// control characters.
+fn code_value(literal: Literal) -> Option<String> {
+    match literal {
+        Literal::Str(text) if !text.is_empty() && !text.chars().any(char::is_control) => Some(text),
+        _ => None,
+    }
+}
+
+/// The column `expr` names, lower-cased: a bare identifier (only when
+/// `allow_unqualified` is true), or one qualified by the table's name or alias.
+/// Returns `None` for quoted identifiers that contain uppercase characters so
+/// case-sensitive PostgreSQL names like `"Code"` are never folded onto `"code"`.
+fn column_of(expr: &Expr, qualifiers: &[String], allow_unqualified: bool) -> Option<String> {
+    match expr {
+        Expr::Identifier(ident) if allow_unqualified => ident_value(ident),
         Expr::CompoundIdentifier(parts) => match parts.as_slice() {
             [qualifier, column]
                 if ident_value(qualifier).is_some_and(|q| qualifiers.contains(&q)) =>
@@ -237,7 +672,7 @@ fn column_of(expr: &Expr, qualifiers: &[String]) -> Option<String> {
             }
             _ => None,
         },
-        Expr::Nested(inner) => column_of(inner, qualifiers),
+        Expr::Nested(inner) => column_of(inner, qualifiers, allow_unqualified),
         _ => None,
     }
 }
@@ -535,6 +970,10 @@ pub fn push_down_view_definition(view: &Value, predicates: &[Predicate]) -> Opti
         };
         pushed.push(json!({ "path": expr }));
     }
+    append_where_entries(view, pushed)
+}
+
+fn append_where_entries(view: &Value, pushed: Vec<Value>) -> Option<Value> {
     if pushed.is_empty() {
         return None;
     }
@@ -543,26 +982,27 @@ pub fn push_down_view_definition(view: &Value, predicates: &[Predicate]) -> Opti
     let wheres = object
         .entry("where")
         .or_insert_with(|| Value::Array(Vec::new()));
-    match wheres.as_array_mut() {
-        Some(existing) => existing.extend(pushed),
-        None => return None,
-    }
+    wheres.as_array_mut()?.extend(pushed);
     Some(out)
 }
 
-/// Returns true when `path` directly extracts a scalar selective clinical
-/// token code (`code` or `vaccineCode`) eligible for `search_index`
-/// prefiltering on native SQL backends. Multi-valued `code.coding.code` is
-/// intentionally excluded because scalar SQL equality does not match FHIRPath
-/// collection equality when `coding` has multiple entries.
+/// Maps a scalar selective clinical token code path (`code` or `vaccineCode`)
+/// onto its root FHIR element name and standard SearchParameter code.
+/// Multi-valued `code.coding.code` is intentionally excluded because scalar
+/// SQL equality does not match FHIRPath collection equality when `coding` has
+/// multiple entries.
+fn selective_code_field_param(path: &str) -> Option<(&'static str, &'static str)> {
+    match path {
+        "code.coding.first().code" | "code.code" => Some(("code", "code")),
+        "vaccineCode.coding.first().code" | "vaccineCode.code" => {
+            Some(("vaccineCode", "vaccine-code"))
+        }
+        _ => None,
+    }
+}
+
 fn is_selective_code_path(path: &str) -> bool {
-    matches!(
-        path,
-        "code.coding.first().code"
-            | "code.code"
-            | "vaccineCode.coding.first().code"
-            | "vaccineCode.code"
-    )
+    selective_code_field_param(path).is_some()
 }
 
 /// Like [`push_down_view_definition`], but pushes **only** non-empty string
@@ -602,9 +1042,79 @@ pub fn push_down_selective_code_predicates(
     push_down_view_definition(view, &selective)
 }
 
+/// Extracts a selective clinical concept code candidate
+/// `(field_name, param_name, codes)` targeting `code` / `vaccineCode` for a
+/// dependency label `table` referenced **exactly once** in `sql` (including
+/// inside CTEs, `UNION` branches, non-nullable `FROM` / `INNER JOIN`
+/// positions, derived subqueries, and `WHERE` subqueries).
+///
+/// Unlike [`push_down_view_definition`], this does not mutate `view.where`:
+/// native SQL runners use the returned candidate only to probe `search_index`
+/// and inject `id = ANY(...)` when within the candidate cap. Whenever the
+/// prefilter falls back (`exceeded_cap`, `index_pending`, etc.) or `table` has
+/// no selective code predicate, `view` and its compiled SQL stay byte-identical
+/// to an unprefiltered run and the outer SQL enforces the full `WHERE`.
+///
+/// `sql` is parsed in `dialect`, the dialect of the database that runs it.
+#[doc(hidden)]
+pub fn selective_code_filter_from_sql(
+    view: &Value,
+    sql: &str,
+    table: &str,
+    dialect: NativeDialect,
+) -> Option<(&'static str, &'static str, Vec<String>)> {
+    let predicates = selective_code_predicates(sql, table, dialect)?;
+    let columns = top_level_columns(view);
+    let mut best: Option<(&'static str, &'static str, Vec<String>)> = None;
+    for predicate in predicates {
+        let Some((_, column)) = columns.iter().find(|(name, _)| name == predicate.column()) else {
+            continue;
+        };
+        if column.exact_name != predicate.column() {
+            continue;
+        }
+        let Some((field_name, param_name)) = selective_code_field_param(&column.path) else {
+            continue;
+        };
+        // Native SQL runners project both string-typed and untyped (`type`
+        // omitted) selective code columns as text (`#>>` on PostgreSQL,
+        // `json_extract` on SQLite), matching the SQL string comparison
+        // verbatim. Explicitly non-string declared types (e.g. `integer`,
+        // `boolean`) are still refused.
+        if column
+            .type_code
+            .as_deref()
+            .is_some_and(|ty| type_family(ty) != Some(TypeFamily::Str))
+        {
+            continue;
+        }
+        let codes = match predicate {
+            SelectiveCodePredicate::Eq { value, .. } => vec![value],
+            SelectiveCodePredicate::InList { values, .. } => values,
+        };
+        let replace = match &best {
+            None => true,
+            Some((_, _, prev)) => codes.len() < prev.len(),
+        };
+        if replace {
+            best = Some((field_name, param_name, codes));
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`selective_code_filter_from_sql`] for a statement PostgreSQL runs.
+    fn code_filter(
+        view: &Value,
+        sql: &str,
+        table: &str,
+    ) -> Option<(&'static str, &'static str, Vec<String>)> {
+        selective_code_filter_from_sql(view, sql, table, NativeDialect::Postgres)
+    }
 
     fn eq(column: &str, literal: Literal) -> Predicate {
         Predicate::Eq {
@@ -714,12 +1224,11 @@ mod tests {
             "SELECT id FROM obs WHERE status = 'final' AND id IN (SELECT id FROM other)",
             "WITH x AS (SELECT 1) SELECT id FROM obs WHERE status = 'final'",
             "SELECT id FROM obs WHERE status = 'final' UNION SELECT id FROM obs",
-            "SELECT id FROM other WHERE status = 'final'",
             "SELECT (SELECT count(*) FROM obs) FROM obs WHERE status = 'final'",
+            "SELECT id FROM other WHERE status = 'final'",
             "SELECT id FROM obs",
             "SELECT id FROM obs WHERE other.status = 'final'",
             "SELECT id FROM obs WHERE status = 'final' AND value = -1 AND v = 1e3",
-            "SELECT id FROM obs WHERE value = -1",
         ] {
             let predicates = pushable_predicates(sql, "obs");
             assert!(
@@ -735,6 +1244,181 @@ mod tests {
             ),
             Some(vec![eq("status", Literal::Str("final".into()))])
         );
+    }
+
+    #[test]
+    fn selective_code_respects_distinct_non_ascii_aliases() {
+        // Neither database folds these distinct aliases together.
+        for dialect in [NativeDialect::Postgres, NativeDialect::Sqlite] {
+            for (outer, inner) in [("ä", "Ä"), ("K", "k"), ("k", "K")] {
+                let sql = format!(
+                    "SELECT {outer}.id FROM cond {outer} WHERE EXISTS (\
+                     SELECT 1 FROM obs {inner} WHERE {outer}.code = 'A' AND {inner}.id = 'o06')"
+                );
+                assert_eq!(
+                    selective_code_filter_from_sql(&view(), &sql, "obs", dialect),
+                    None,
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selective_code_respects_join_visibility() {
+        // The first ON sees the outer o. The local o is introduced later,
+        // and the subquery may need a row with a completely different code.
+        let sql = "SELECT o.id FROM cond o WHERE EXISTS (\
+                   SELECT 1 FROM pat p JOIN pat q ON o.code = 'A' \
+                   CROSS JOIN obs o WHERE o.id = 'o06')";
+        assert_eq!(code_filter(&view(), sql, "obs"), None);
+
+        let sql = "SELECT p.id FROM pat p JOIN obs o ON o.code = 'A' \
+                   JOIN pat q ON q.id = p.id";
+        assert_eq!(
+            code_filter(&view(), sql, "obs"),
+            Some(("code", "code", vec!["A".into()]))
+        );
+    }
+
+    #[test]
+    fn selective_code_from_sql_refuses_unsafe_or_ambiguous_queries() {
+        for sql in [
+            // Top-level OR
+            "SELECT id FROM obs WHERE code = '5905-5' OR code = '89579-7'",
+            // Multi-reference label (UNION)
+            "SELECT id FROM obs WHERE code = '5905-5' UNION SELECT id FROM obs",
+            // Multi-reference label (self-join)
+            "SELECT a.id FROM obs a JOIN obs b ON a.id = b.id WHERE a.code = '5905-5'",
+            // Multi-reference label (subquery also reads obs)
+            "SELECT (SELECT count(*) FROM obs) FROM obs WHERE code = '5905-5'",
+            // Schema-qualified second reference
+            "SELECT a.id FROM obs a JOIN public.obs b ON a.id = b.id WHERE a.code = '5905-5'",
+            // Different table
+            "SELECT id FROM other WHERE code = '5905-5'",
+            // No WHERE
+            "SELECT id FROM obs",
+            // Wrong qualifier
+            "SELECT id FROM obs WHERE other.code = '5905-5'",
+            // LEFT JOIN nullable side must NEVER push
+            "SELECT p.id FROM pat p LEFT JOIN obs o ON o.pat = p.id WHERE o.code = '5905-5'",
+            // RIGHT JOIN base side can be null-padded: must NEVER push
+            "SELECT o.id FROM obs o RIGHT JOIN pat p ON p.id = o.pat WHERE o.code = '5905-5'",
+            // FULL JOIN must NEVER push
+            "SELECT o.id FROM obs o FULL JOIN pat p ON p.id = o.pat WHERE o.code = '5905-5'",
+            // Parenthesized nested join hides outer-join nullability: must NEVER push
+            "SELECT o.id FROM (pat p LEFT JOIN obs o ON o.pat = p.id) WHERE o.code = '5905-5'",
+            // Unqualified column in a multi-table join is ambiguous: must NEVER push
+            "SELECT obs.id FROM obs JOIN pat ON pat.id = obs.subject WHERE code = '5905-5'",
+            // CTE shadowing the dependency label name
+            "WITH obs AS (SELECT '5905-5' AS code) SELECT code FROM obs WHERE code = '5905-5'",
+            // LEFT JOIN ON filter on preserved side does NOT filter rows of obs
+            "SELECT o.id FROM obs o LEFT JOIN pat p ON p.id = o.pat AND o.code = '5905-5'",
+            // NOT IN is not pushed
+            "SELECT id FROM obs WHERE code NOT IN ('a', 'b')",
+            // IN list containing NULL is not pushed
+            "SELECT id FROM obs WHERE code IN ('a', NULL)",
+            // IN list containing empty string is not pushed
+            "SELECT id FROM obs WHERE code IN ('a', '')",
+            // Mixed types in IN list
+            "SELECT id FROM obs WHERE code IN ('a', 1)",
+            // Non-selective status filter only -> None (zero view.where added)
+            "SELECT o.id FROM obs o JOIN pat p ON p.id = o.subject WHERE o.status = 'final'",
+        ] {
+            assert!(code_filter(&view(), sql, "obs").is_none(), "{sql}");
+        }
+    }
+
+    /// PostgreSQL nests block comments and quotes a string with `$$`; SQLite
+    /// does neither. Read as SQLite, these two statements show a code filter
+    /// that PostgreSQL never applies, so a candidate taken from that reading
+    /// drops rows the statement returns.
+    #[test]
+    fn selective_code_from_sql_reads_the_sql_as_the_database_that_runs_it() {
+        let nested_comment = "SELECT o.id FROM obs o JOIN pat p ON p.id = o.pat \
+             WHERE /* /* */ o.code = '5905-5' AND -- */\n true";
+        let dollar_string = "SELECT o.id FROM obs o JOIN pat p ON p.id = o.pat \
+             WHERE o.id <> $$ AND o.code = '5905-5' AND o.id <> $$";
+        for sql in [nested_comment, dollar_string] {
+            assert!(code_filter(&view(), sql, "obs").is_none(), "{sql}");
+        }
+        // SQLite ends the comment at the first `*/`, so there the filter is real.
+        assert_eq!(
+            selective_code_filter_from_sql(&view(), nested_comment, "obs", NativeDialect::Sqlite),
+            Some(("code", "code", vec!["5905-5".into()]))
+        );
+    }
+
+    #[test]
+    fn selective_code_from_sql_extracts_single_reference_ctes_unions_inner_joins_and_in_lists() {
+        let diag_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "DiagnosticReport",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "code_code", "path": "code.coding.first().code", "type": "code"},
+                {"name": "status", "path": "status", "type": "code"}
+            ]}]
+        });
+        let obs_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "code_code", "path": "code.coding.first().code", "type": "code"},
+                {"name": "status", "path": "status", "type": "code"}
+            ]}]
+        });
+
+        // CTE with UNION ALL where each branch references a distinct label once.
+        let cte_union = "\
+            WITH final_events AS ( \
+                SELECT based_on, code_code FROM diag_reports \
+                WHERE code_code IN ('600-7', '580-1', '600-7') AND status IN ('final', 'amended') \
+                UNION ALL \
+                SELECT based_on, code_code FROM obs \
+                WHERE code_code = '89579-7' AND status = 'final' \
+            ) \
+            SELECT * FROM final_events";
+        assert_eq!(
+            code_filter(&diag_view, cte_union, "diag_reports"),
+            Some(("code", "code", vec!["600-7".into(), "580-1".into()]))
+        );
+        assert_eq!(
+            code_filter(&obs_view, cte_union, "obs"),
+            Some(("code", "code", vec!["89579-7".into()]))
+        );
+
+        // Single-reference table in an INNER JOIN inside a CTE (qualified WHERE).
+        let cte_join = "\
+            WITH idx AS ( \
+                SELECT e.id, o.val FROM obs_scored AS o \
+                JOIN encounters AS e ON o.enc_ref = 'Encounter/' || e.id \
+                WHERE o.code = '96574-9' AND e.class_code = 'IMP' \
+            ) SELECT * FROM idx";
+        assert_eq!(
+            code_filter(&view(), cte_join, "obs_scored"),
+            Some(("code", "code", vec!["96574-9".into()]))
+        );
+
+        // Preserved left side of a LEFT JOIN extracts WHERE predicates (not ON).
+        let left_preserved = "\
+            SELECT o.id FROM obs o LEFT JOIN pat p ON p.id = o.pat \
+            WHERE o.code = '5905-5'";
+        assert_eq!(
+            code_filter(&view(), left_preserved, "obs"),
+            Some(("code", "code", vec!["5905-5".into()]))
+        );
+
+        // IN list exceeding MAX_IN_LIST_LITERALS (32) is refused.
+        let big_list = (0..33)
+            .map(|i| format!("'c{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let big_in_sql = format!("SELECT id FROM obs WHERE code IN ({big_list})");
+        assert!(code_filter(&view(), &big_in_sql, "obs").is_none());
     }
 
     fn view() -> Value {
@@ -995,6 +1679,91 @@ mod tests {
                 ]
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn selective_code_from_sql_refuses_unmodeled_factors_mixed_case_table_and_control_chars() {
+        for (sql, label) in [
+            // Unmodeled table factor (UNNEST) in FROM refuses direct extraction.
+            (
+                "SELECT o.id FROM obs AS o CROSS JOIN UNNEST(ARRAY[1]) AS u(x) WHERE o.code = '600-7'",
+                "obs",
+            ),
+            // Quoted mixed-case unaliased table refuses lowercase folding.
+            (
+                "SELECT \"MyObs\".code FROM \"MyObs\" WHERE \"MyObs\".code = '600-7'",
+                "MyObs",
+            ),
+            // Control characters in code literals are refused.
+            ("SELECT id FROM obs WHERE code = '600\n7'", "obs"),
+            (
+                "SELECT id FROM obs WHERE code IN ('600-7', '580\r1')",
+                "obs",
+            ),
+        ] {
+            assert!(
+                code_filter(&view(), sql, label).is_none(),
+                "expected refusal for {sql}"
+            );
+        }
+
+        // Untyped (`type` omitted) selective code columns extract on native SQL
+        // queries (including multi-CTE VALUES + UNION ALL shapes), while an
+        // explicitly non-string declared type is still refused.
+        let untyped_dr = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "DiagnosticReport",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id"},
+                {"name": "code_coding_code", "path": "code.coding.first().code"},
+                {"name": "status", "path": "status"}
+            ]}]
+        });
+        let untyped_obs = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id"},
+                {"name": "code_coding_code", "path": "code.coding.first().code"},
+                {"name": "status", "path": "status"}
+            ]}]
+        });
+        let multi_cte_sql = "\
+            WITH pairs(test_code, label) AS (VALUES ('600-7', 'Blood'), ('580-1', 'Fungal'), ('89579-7', 'Troponin')), \
+                 final_events AS ( \
+                     SELECT id, code_coding_code FROM diagnostic_reports \
+                     WHERE code_coding_code IN ('600-7', '580-1') AND status IN ('final', 'amended') \
+                     UNION ALL \
+                     SELECT id, code_coding_code FROM observations \
+                     WHERE code_coding_code = '89579-7' AND status = 'final' \
+                 ) \
+            SELECT p.label, count(f.id) \
+            FROM pairs p \
+            LEFT JOIN final_events f ON f.code_coding_code = p.test_code \
+            GROUP BY 1";
+        assert_eq!(
+            code_filter(&untyped_dr, multi_cte_sql, "diagnostic_reports"),
+            Some(("code", "code", vec!["600-7".into(), "580-1".into()]))
+        );
+        assert_eq!(
+            code_filter(&untyped_obs, multi_cte_sql, "observations"),
+            Some(("code", "code", vec!["89579-7".into()]))
+        );
+
+        let wrong_type_obs = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "code_coding_code", "path": "code.coding.first().code", "type": "integer"}
+            ]}]
+        });
+        assert!(
+            code_filter(&wrong_type_obs, multi_cte_sql, "observations").is_none(),
+            "explicitly non-string declared type must be refused"
         );
     }
 }

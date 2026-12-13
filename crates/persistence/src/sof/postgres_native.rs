@@ -35,12 +35,15 @@ use tokio_postgres::types::{FromSql, ToSql, Type};
 use tracing::{debug, trace};
 
 use crate::backends::postgres::tls::PostgresTlsConnector;
-use crate::core::sof_runner::{NativeRelationSource, NativeSqlQuery, PeekOrder, SofError};
+use crate::core::sof_runner::{NativeSqlQuery, PeekOrder, SofError};
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
-use super::native_query::{NativeParam, compose, compose_with_prefilter, is_full_sql_query};
+use super::native_query::{
+    ComposeOptions, NativeParam, compose, compose_with_options, is_full_sql_query,
+    query_may_prefilter,
+};
 use super::postgres::{
     PgCancelGuard, PgParam, box_params, load_group_documents, load_group_documents_on_client,
 };
@@ -85,22 +88,6 @@ pub(super) fn wrap_peek_order(sql: &str, peek_order: PeekOrder, max_rows: usize)
     }
 }
 
-/// Returns true when `query` has at least one non-sliced ViewDefinition with a
-/// non-empty `where` array (the only shape that can yield a selective token
-/// prefilter candidate).
-fn has_non_sliced_view_where(query: &NativeSqlQuery) -> bool {
-    query.relations.iter().any(|rel| {
-        rel.slice.is_none()
-            && matches!(
-                &rel.source,
-                NativeRelationSource::View(v)
-                    if v.get("where")
-                        .and_then(Value::as_array)
-                        .is_some_and(|w| !w.is_empty())
-            )
-    })
-}
-
 /// Runs `query` for `tenant` as one read-only statement.
 pub(super) async fn run_sql_query(
     pool: &Pool,
@@ -119,7 +106,7 @@ pub(super) async fn run_sql_query(
     let stored_version = requested_version.map(|v| v.as_mime_param());
     let group_tenant = tenant_id.as_str();
 
-    if !peek && has_non_sliced_view_where(&query) {
+    if query_may_prefilter(SqlDialect::Postgres, &query, prefilter.multitable_prefilter) {
         let client = pool.get().await.map_err(|e| {
             SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
         })?;
@@ -148,11 +135,14 @@ pub(super) async fn run_sql_query(
             }
             return Err(query_error(&e, secs));
         }
-        let composed = match compose_with_prefilter(
+        let composed = match compose_with_options(
             SqlDialect::Postgres,
             fhir_version,
             &tenant_id,
             &query,
+            ComposeOptions {
+                multitable_prefilter: prefilter.multitable_prefilter,
+            },
             |refs| {
                 let tx: &tokio_postgres::Transaction<'_> = &tx;
                 async move {
@@ -299,7 +289,7 @@ pub(crate) async fn explain_sql_query(
     let stored_version = requested_version.map(|v| v.as_mime_param());
     let group_tenant = tenant_id.as_str();
 
-    if !query.peek && has_non_sliced_view_where(&query) {
+    if query_may_prefilter(SqlDialect::Postgres, &query, prefilter.multitable_prefilter) {
         let mut client = pool.get().await.map_err(|e| {
             SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
         })?;
@@ -310,11 +300,14 @@ pub(crate) async fn explain_sql_query(
             .start()
             .await
             .map_err(|e| query_error(&e, secs))?;
-        let composed = match compose_with_prefilter(
+        let composed = match compose_with_options(
             SqlDialect::Postgres,
             fhir_version,
             &tenant_id,
             &query,
+            ComposeOptions {
+                multitable_prefilter: prefilter.multitable_prefilter,
+            },
             |refs| {
                 let tx: &tokio_postgres::Transaction<'_> = &tx;
                 async move {
@@ -852,7 +845,9 @@ mod tests {
 
     #[test]
     fn nestloop_guard_applies_only_to_full_unfiltered_join_queries() {
-        use crate::core::sof_runner::{NativeRelation, ViewFilters, ViewSlice};
+        use crate::core::sof_runner::{
+            NativeRelation, NativeRelationSource, ViewFilters, ViewSlice,
+        };
         use serde_json::json;
 
         let base = NativeSqlQuery {

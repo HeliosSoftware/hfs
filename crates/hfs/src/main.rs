@@ -1370,6 +1370,7 @@ async fn create_postgres_backend(
     };
     backend_config.fhir_version = config.default_fhir_version;
     backend_config.data_dir = config.data_dir.clone();
+    backend_config.sof_multitable_prefilter = config.sof_multitable_prefilter;
     if let Some(message) = count_budget_race_warning(&backend_config, config.request_timeout) {
         warn!("{message}");
     }
@@ -1475,6 +1476,7 @@ fn create_sqlite_backend(config: &ServerConfig) -> anyhow::Result<SqliteBackend>
     let backend_config = SqliteBackendConfig {
         fhir_version: config.default_fhir_version,
         data_dir: config.data_dir.clone(),
+        sof_multitable_prefilter: config.sof_multitable_prefilter,
         ..Default::default()
     };
 

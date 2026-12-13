@@ -249,6 +249,10 @@ pub struct PgInDbRunner {
     /// `CancelRequest` connections when an executing statement is abandoned.
     /// `None` falls back to `tokio_postgres::NoTls` (plain test pools).
     tls_connector: Option<PostgresTlsConnector>,
+    /// Opt-in flag (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`) enabling
+    /// multi-table / `IN` / `OR` clinical code `search_index` prefiltering with
+    /// a 20,000-row candidate cap.
+    multitable_prefilter: bool,
 }
 
 impl PgInDbRunner {
@@ -269,7 +273,15 @@ impl PgInDbRunner {
             search_offloaded: false,
             registries: None,
             tls_connector: None,
+            multitable_prefilter: super::DEFAULT_SOF_MULTITABLE_PREFILTER,
         }
+    }
+
+    /// Configures whether extended multi-table / `IN` / `OR` clinical code
+    /// prefiltering is enabled (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`).
+    pub(crate) fn with_multitable_prefilter(mut self, enabled: bool) -> Self {
+        self.multitable_prefilter = enabled;
+        self
     }
 
     /// Configures the TLS connector used when opening out-of-band PostgreSQL
@@ -323,6 +335,7 @@ impl PgInDbRunner {
             search_offloaded: self.search_offloaded,
             export_mode: self.export_page_size.is_some(),
             registries: self.registries.clone(),
+            multitable_prefilter: self.multitable_prefilter,
         }
     }
 }
@@ -346,6 +359,7 @@ impl SofRunner for PgInDbRunner {
             search_offloaded: self.search_offloaded,
             registries: self.registries.clone(),
             tls_connector: self.tls_connector.clone(),
+            multitable_prefilter: self.multitable_prefilter,
         }))
     }
 
@@ -360,6 +374,7 @@ impl SofRunner for PgInDbRunner {
             search_offloaded: self.search_offloaded,
             registries: self.registries.clone(),
             tls_connector: self.tls_connector.clone(),
+            multitable_prefilter: self.multitable_prefilter,
         }))
     }
 
@@ -689,7 +704,7 @@ impl SofRunner for PgInDbRunner {
             return Ok(Box::pin(futures::stream::empty()));
         };
         let candidate = (!is_slice)
-            .then(|| plan.token_prefilter_candidate())
+            .then(|| plan.token_prefilter_candidate(self.multitable_prefilter))
             .flatten();
         let pool = self.pool.clone();
         let tls = self.tls_connector.clone();
@@ -790,7 +805,7 @@ impl SofRunner for PgInDbRunner {
         }
         let declared = declared_columns(&view_definition);
         let candidate = (self.export_page_size.is_none() && !is_slice)
-            .then(|| plan.token_prefilter_candidate())
+            .then(|| plan.token_prefilter_candidate(self.multitable_prefilter))
             .flatten();
         let pool = self.pool.clone();
         let tls = self.tls_connector.clone();

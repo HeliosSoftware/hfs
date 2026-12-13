@@ -356,6 +356,12 @@ pub struct PostgresConfig {
     /// When true, search indexing is offloaded to a secondary backend.
     #[serde(default)]
     pub search_offloaded: bool,
+
+    /// Opt-in flag (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`) enabling
+    /// extended multi-table / `IN` / `OR` clinical code `search_index`
+    /// prefiltering with a 20,000-row candidate cap.
+    #[serde(default = "default_sof_multitable_prefilter")]
+    pub sof_multitable_prefilter: bool,
 }
 
 /// `HFS_PG_SSL_MODE`: the minimum `sslmode` for every PostgreSQL connection
@@ -656,6 +662,10 @@ fn default_pool_wait_timeout_secs() -> u64 {
     10
 }
 
+fn default_sof_multitable_prefilter() -> bool {
+    crate::sof::DEFAULT_SOF_MULTITABLE_PREFILTER
+}
+
 impl Debug for PostgresConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Destructured without `..` so a new field fails to compile until it
@@ -685,6 +695,7 @@ impl Debug for PostgresConfig {
             fhir_version,
             data_dir,
             search_offloaded,
+            sof_multitable_prefilter,
         } = self;
         f.debug_struct("PostgresConfig")
             .field("host", host)
@@ -714,6 +725,7 @@ impl Debug for PostgresConfig {
             .field("fhir_version", fhir_version)
             .field("data_dir", data_dir)
             .field("search_offloaded", search_offloaded)
+            .field("sof_multitable_prefilter", sof_multitable_prefilter)
             .finish()
     }
 }
@@ -745,6 +757,7 @@ impl Default for PostgresConfig {
             fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_offloaded: false,
+            sof_multitable_prefilter: default_sof_multitable_prefilter(),
         }
     }
 }
@@ -2092,6 +2105,7 @@ impl PostgresBackend {
             search_offloaded: self.is_search_offloaded(),
             export_mode: false,
             registries: Some(Arc::clone(self.tenant_registries())),
+            multitable_prefilter: self.config.sof_multitable_prefilter,
         };
         crate::sof::postgres_native::explain_sql_query(
             &self.pool,

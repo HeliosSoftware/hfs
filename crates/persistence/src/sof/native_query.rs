@@ -283,8 +283,12 @@ struct Composer<'a> {
     dialect: SqlDialect,
     fhir_version: FhirVersion,
     tenant_id: &'a str,
+    subject_sql: &'a str,
     filters: ViewFilters,
     peek: bool,
+    export: bool,
+    has_sql_views: bool,
+    multitable_prefilter: bool,
     timeout_secs: u64,
     ctes: Vec<String>,
     params: Vec<NativeParam>,
@@ -344,7 +348,25 @@ impl Composer<'_> {
             return Ok(());
         };
         let prefilter_ids = if allow_prefilter && resolved_filters.slice.is_none() {
-            match plan.token_prefilter_candidate() {
+            let candidate = plan
+                .token_prefilter_candidate(self.multitable_prefilter)
+                .or_else(|| {
+                    if self.multitable_prefilter
+                        && !self.export
+                        && !self.has_sql_views
+                        && relation.labels.len() == 1
+                    {
+                        super::prefilter::extract_sql_code_prefilter(
+                            view,
+                            self.subject_sql,
+                            &relation.labels[0],
+                            native_dialect(self.dialect),
+                        )
+                    } else {
+                        None
+                    }
+                });
+            match candidate {
                 Some(cand) => resolve_prefilter(cand).await?,
                 None => None,
             }
@@ -600,14 +622,183 @@ pub(super) fn is_full_sql_query(query: &NativeSqlQuery) -> bool {
     !query.peek && !query.export && query.relations.iter().all(|r| r.slice.is_none())
 }
 
+/// Options controlling opt-in SQL Query composition behaviours.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ComposeOptions {
+    /// Opt-in flag (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`) enabling
+    /// multi-table / `IN` / `OR` clinical code `search_index` prefiltering.
+    pub(super) multitable_prefilter: bool,
+}
+
+/// Validates `query`'s SQL statements (subject SQL and any dependency SQL
+/// Views, plus reserved label and CTE-name rules) without touching the
+/// database.
+///
+/// Used under opt-in `HFS_SOF_MULTITABLE_PREFILTER` so a statement that the
+/// SQL validator will refuse with `400` never opens a prefilter transaction or
+/// runs any `search_index` probes.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+fn query_sql_passes_validation(dialect: SqlDialect, query: &NativeSqlQuery) -> bool {
+    let mut labels = HashSet::new();
+    for relation in &query.relations {
+        for label in &relation.labels {
+            for key in label_keys(dialect, label) {
+                let lower = key.to_lowercase();
+                if STORED_TABLES.contains(&lower.as_str())
+                    || lower.starts_with(RESERVED_RELATION_PREFIX)
+                {
+                    return false;
+                }
+                labels.insert(key);
+            }
+        }
+    }
+    let mut visible = HashSet::new();
+    for relation in &query.relations {
+        if let NativeRelationSource::Sql(sql) = &relation.source {
+            let Ok(prepared) = prepare_native_sql_with_options(
+                sql,
+                native_dialect(dialect),
+                &visible,
+                &[],
+                1,
+                NativeSqlOptions::default(),
+            ) else {
+                return false;
+            };
+            for name in &prepared.cte_names {
+                let lower = name.to_lowercase();
+                if labels.contains(name) || STORED_TABLES.contains(&lower.as_str()) {
+                    return false;
+                }
+            }
+        }
+        for label in &relation.labels {
+            for key in label_keys(dialect, label) {
+                visible.insert(key);
+            }
+        }
+    }
+    let Ok(subject) = prepare_native_sql_with_options(
+        &query.sql,
+        native_dialect(dialect),
+        &labels,
+        &query.bindings,
+        1,
+        NativeSqlOptions::default(),
+    ) else {
+        return false;
+    };
+    for name in &subject.cte_names {
+        let lower = name.to_lowercase();
+        if labels.contains(name) || STORED_TABLES.contains(&lower.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when `query` may trigger a `search_index` token prefilter
+/// during [`compose_with_options`]:
+/// - When `multitable_prefilter` is `false` (default), matches the base gate
+///   exactly: `!query.peek` and at least one non-sliced ViewDefinition has a
+///   non-empty `where` array.
+/// - When `multitable_prefilter` is `true`, validates `query`'s SQL first (so
+///   a statement refused with `400` runs zero probes) and also returns `true`
+///   when a non-export, SQL-view-free query has an extractable selective
+///   clinical code filter in `query.sql`.
+///
+/// Queries that do not match bypass the prefilter transaction path completely
+/// and execute with zero extra round trips.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(super) fn query_may_prefilter(
+    dialect: SqlDialect,
+    query: &NativeSqlQuery,
+    multitable_prefilter: bool,
+) -> bool {
+    if query.peek {
+        return false;
+    }
+    if !multitable_prefilter {
+        return query.relations.iter().any(|rel| {
+            rel.slice.is_none()
+                && matches!(
+                    &rel.source,
+                    NativeRelationSource::View(v)
+                        if v.get("where")
+                            .and_then(Value::as_array)
+                            .is_some_and(|w| !w.is_empty())
+                )
+        });
+    }
+    let allow_sql_extract = !query.export
+        && !query
+            .relations
+            .iter()
+            .any(|r| matches!(r.source, NativeRelationSource::Sql(_)));
+    let has_candidate = query.relations.iter().any(|rel| {
+        if rel.slice.is_some() {
+            return false;
+        }
+        let NativeRelationSource::View(v) = &rel.source else {
+            return false;
+        };
+        let has_where = v
+            .get("where")
+            .and_then(Value::as_array)
+            .is_some_and(|w| !w.is_empty());
+        has_where
+            || (allow_sql_extract
+                && rel.labels.len() == 1
+                && super::prefilter::extract_sql_code_prefilter(
+                    v,
+                    &query.sql,
+                    &rel.labels[0],
+                    native_dialect(dialect),
+                )
+                .is_some())
+    });
+    has_candidate && query_sql_passes_validation(dialect, query)
+}
+
 /// Like [`compose`], invoking `resolve_prefilter` for each non-peek,
 /// non-sliced dependency ViewDefinition that carries a selective clinical token
-/// equality candidate.
+/// equality candidate (using default [`ComposeOptions`], with opt-in
+/// multi-table prefiltering disabled).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn compose_with_prefilter<F, Fut, P, PFut>(
     dialect: SqlDialect,
     fhir_version: FhirVersion,
     tenant_id: &str,
     query: &NativeSqlQuery,
+    load_groups: F,
+    resolve_prefilter: P,
+) -> Result<ComposedQuery, SqlQueryError>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<Value>, SofError>>,
+    P: Fn(TokenPrefilterCandidate) -> PFut,
+    PFut: Future<Output = Result<Option<Vec<String>>, SqlQueryError>>,
+{
+    compose_with_options(
+        dialect,
+        fhir_version,
+        tenant_id,
+        query,
+        ComposeOptions::default(),
+        load_groups,
+        resolve_prefilter,
+    )
+    .await
+}
+
+/// Like [`compose_with_prefilter`], parameterized by [`ComposeOptions`].
+pub(super) async fn compose_with_options<F, Fut, P, PFut>(
+    dialect: SqlDialect,
+    fhir_version: FhirVersion,
+    tenant_id: &str,
+    query: &NativeSqlQuery,
+    options: ComposeOptions,
     load_groups: F,
     resolve_prefilter: P,
 ) -> Result<ComposedQuery, SqlQueryError>
@@ -638,16 +829,24 @@ where
             }
         }
     }
+    let has_sql_views = query
+        .relations
+        .iter()
+        .any(|r| matches!(r.source, NativeRelationSource::Sql(_)));
     let mut composer = Composer {
         dialect,
         fhir_version,
         tenant_id,
+        subject_sql: &query.sql,
         // `_limit` caps the query's result, never a dependency.
         filters: ViewFilters {
             limit: None,
             ..query.filters.clone()
         },
         peek: query.peek,
+        export: query.export,
+        has_sql_views,
+        multitable_prefilter: options.multitable_prefilter,
         timeout_secs: query.timeout.as_secs(),
         ctes: Vec::new(),
         params: Vec::new(),
@@ -1379,6 +1578,187 @@ mod tests {
         assert!(
             composed.has_join,
             "join inside dependency SqlView must propagate to ComposedQuery::has_join"
+        );
+    }
+
+    #[tokio::test]
+    async fn sql_code_prefilter_fallback_emits_byte_identical_sql_and_skips_non_code_queries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let enc_view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "status": "active",
+            "resource": "Encounter",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "class_code", "path": "class.code", "type": "code"}
+            ]}]
+        });
+        let obs_view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "status": "active",
+            "resource": "Observation",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "encounter_reference", "path": "encounter.reference"},
+                {"name": "code_coding_code", "path": "code.coding.first().code"}
+            ]}]
+        });
+        let mk_query = |sql: &str, export: bool| NativeSqlQuery {
+            relations: vec![
+                NativeRelation {
+                    name: "__sof_node_0".to_string(),
+                    display: "encounters".to_string(),
+                    labels: vec!["encounters".to_string()],
+                    source: NativeRelationSource::View(enc_view.clone()),
+                    slice: None,
+                },
+                NativeRelation {
+                    name: "__sof_node_1".to_string(),
+                    display: "observations".to_string(),
+                    labels: vec!["observations".to_string()],
+                    source: NativeRelationSource::View(obs_view.clone()),
+                    slice: None,
+                },
+            ],
+            sql: sql.to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export,
+        };
+
+        // 1. Multi-table query with selective code predicate:
+        //    - Default off (`multitable_prefilter = false`): never enters prefilter path or probes.
+        //    - Opt-in (`multitable_prefilter = true`): probe fires once, and returning `None`
+        //      (exceeded_cap fallback) emits the EXACT same SQL & params as `export = true`
+        //      (which skips probing entirely).
+        let code_sql = "SELECT e.class_code, count(*) AS n \
+                        FROM observations o JOIN encounters e ON o.encounter_reference = 'Encounter/' || e.id \
+                        WHERE o.code_coding_code = '96574-9' GROUP BY 1";
+        let code_q = mk_query(code_sql, false);
+        let export_code_q = mk_query(code_sql, true);
+        #[cfg(any(feature = "postgres", feature = "sqlite"))]
+        {
+            assert!(!query_may_prefilter(SqlDialect::Postgres, &code_q, false));
+            assert!(query_may_prefilter(SqlDialect::Postgres, &code_q, true));
+            assert!(!query_may_prefilter(
+                SqlDialect::Postgres,
+                &export_code_q,
+                true
+            ));
+        }
+        let default_probes = AtomicUsize::new(0);
+        let _ = compose_with_options(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &code_q,
+            ComposeOptions::default(),
+            |_| async { Ok(Vec::new()) },
+            |_| {
+                default_probes.fetch_add(1, Ordering::Relaxed);
+                async { Ok(None) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(default_probes.load(Ordering::Relaxed), 0);
+
+        let probes = AtomicUsize::new(0);
+        let fallback = compose_with_options(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &code_q,
+            ComposeOptions {
+                multitable_prefilter: true,
+            },
+            |_| async { Ok(Vec::new()) },
+            |cand| {
+                probes.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(cand.resource_type, "Observation");
+                assert_eq!(cand.codes, vec!["96574-9".to_string()]);
+                async { Ok(None) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+
+        let export_probes = AtomicUsize::new(0);
+        let export_q = compose_with_options(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &export_code_q,
+            ComposeOptions {
+                multitable_prefilter: true,
+            },
+            |_| async { Ok(Vec::new()) },
+            |_| {
+                export_probes.fetch_add(1, Ordering::Relaxed);
+                async { Ok(None) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(export_probes.load(Ordering::Relaxed), 0);
+        assert_eq!(fallback.sql, export_q.sql);
+        assert_eq!(fallback.params.len(), export_q.params.len());
+        assert!(
+            !fallback.sql.contains("ANY("),
+            "fallback must not inject ANY(): {}",
+            fallback.sql
+        );
+
+        // 2. Non-code multi-table query must NEVER enter the prefilter path or
+        //    invoke resolve_prefilter.
+        let non_code_sql = "SELECT e.class_code, count(*) AS n \
+                            FROM observations o JOIN encounters e ON o.encounter_reference = 'Encounter/' || e.id \
+                            WHERE e.class_code = 'IMP' GROUP BY 1";
+        let non_code_q = mk_query(non_code_sql, false);
+        #[cfg(any(feature = "postgres", feature = "sqlite"))]
+        assert!(!query_may_prefilter(
+            SqlDialect::Postgres,
+            &non_code_q,
+            true
+        ));
+        let non_code_probes = AtomicUsize::new(0);
+        let _ = compose_with_options(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &non_code_q,
+            ComposeOptions {
+                multitable_prefilter: true,
+            },
+            |_| async { Ok(Vec::new()) },
+            |_| {
+                non_code_probes.fetch_add(1, Ordering::Relaxed);
+                async { Ok(None) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(non_code_probes.load(Ordering::Relaxed), 0);
+
+        // 3. Under opt-in, a statement refused by the SQL validator (e.g.
+        //    forbidden function `current_setting`) must NOT enter the prefilter
+        //    path so zero DB probes run before returning 400.
+        let forbidden_q = mk_query(
+            "SELECT current_setting('server_version') AS v \
+             FROM observations o JOIN encounters e ON o.encounter_reference = 'Encounter/' || e.id \
+             WHERE o.code_coding_code = '96574-9'",
+            false,
+        );
+        #[cfg(any(feature = "postgres", feature = "sqlite"))]
+        assert!(
+            !query_may_prefilter(SqlDialect::Postgres, &forbidden_q, true),
+            "invalid/forbidden statement must bypass prefilter probes"
         );
     }
 }

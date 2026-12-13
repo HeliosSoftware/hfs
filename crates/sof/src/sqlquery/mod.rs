@@ -50,6 +50,7 @@ pub use projection::{
 };
 pub use pushdown::{
     Predicate, push_down_selective_code_predicates, push_down_view_definition, pushable_predicates,
+    selective_code_filter_from_sql,
 };
 pub use scan::{
     Placeholder, ScanError, ScanResult, SourcePosition, TableRef, scan_sql, undeclared_tables,

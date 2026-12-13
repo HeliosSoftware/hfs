@@ -5287,7 +5287,7 @@ mod total_order_acceptance {
             .await
             .expect("clear deferred index marker");
 
-        // 5. Common code exceeding PREFILTER_MAX_IDS (2,000) falls back with exceeded_cap.
+        // 5. Common code exceeding default PREFILTER_MAX_IDS (2,000) falls back with exceeded_cap.
         admin
             .execute(
                 "INSERT INTO search_index (tenant_id, resource_type, resource_id, param_name, value_token_code) \

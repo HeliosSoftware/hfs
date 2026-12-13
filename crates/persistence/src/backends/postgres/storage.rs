@@ -1718,7 +1718,8 @@ impl ResourceStorage for PostgresBackend {
                 .with_fhir_version(fhir_version)
                 .with_search_offloaded(self.is_search_offloaded())
                 .with_search_registries(std::sync::Arc::clone(self.tenant_registries()))
-                .with_tls_connector(self.tls_connector.clone()),
+                .with_tls_connector(self.tls_connector.clone())
+                .with_multitable_prefilter(self.config().sof_multitable_prefilter),
         ))
     }
 
