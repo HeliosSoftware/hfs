@@ -5791,6 +5791,70 @@ fn test_replace_matches_case_insensitive() {
     );
 }
 
+const OVERSIZED_REGEX_PATTERN: &str = "(?:[a-z]{1,200}){1,200}";
+
+fn assert_regex_over_limit(error: EvaluationError) {
+    match error {
+        EvaluationError::InvalidRegex(message) => {
+            assert!(
+                message.contains("compiles to more than"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected InvalidRegex, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_matches_refuses_a_pattern_over_the_compiled_size_limit() {
+    let context = EvaluationContext::new_empty_with_default_version();
+    let error = eval(
+        &format!("'ab'.matches('{OVERSIZED_REGEX_PATTERN}')"),
+        &context,
+    )
+    .expect_err("an oversized pattern must be refused");
+    assert_regex_over_limit(error);
+}
+
+#[test]
+fn test_matches_full_refuses_a_pattern_over_the_compiled_size_limit() {
+    let context = EvaluationContext::new_empty_with_default_version();
+    let error = eval(
+        &format!("'ab'.matchesFull('{OVERSIZED_REGEX_PATTERN}')"),
+        &context,
+    )
+    .expect_err("an oversized pattern must be refused");
+    assert_regex_over_limit(error);
+}
+
+#[test]
+fn test_replace_matches_refuses_a_pattern_over_the_compiled_size_limit() {
+    let context = EvaluationContext::new_empty_with_default_version();
+    let error = eval(
+        &format!("'ab'.replaceMatches('{OVERSIZED_REGEX_PATTERN}', 'x')"),
+        &context,
+    )
+    .expect_err("an oversized pattern must be refused");
+    assert_regex_over_limit(error);
+}
+
+#[test]
+fn test_ordinary_patterns_compile_within_the_size_limit() {
+    let context = EvaluationContext::new_empty_with_default_version();
+    assert_eq!(
+        eval("'A12'.matches('[A-Z][0-9]+')", &context).unwrap(),
+        EvaluationResult::boolean(true)
+    );
+    assert_eq!(
+        eval("'A12'.matchesFull('[A-Z][0-9]+')", &context).unwrap(),
+        EvaluationResult::boolean(true)
+    );
+    assert_eq!(
+        eval("'A12'.replaceMatches('[0-9]+', 'x')", &context).unwrap(),
+        EvaluationResult::string("Ax".to_string())
+    );
+}
+
 // =============================================================================
 // Phase 3: coalesce() Function
 // =============================================================================
