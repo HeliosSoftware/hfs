@@ -68,6 +68,7 @@ use helios_persistence::core::ResourceStorage;
 use helios_subscriptions::{UnboundWsRefusal, UnboundWsSlot};
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
 use tungstenite::Message;
@@ -629,11 +630,14 @@ fn text_frames(mut payload: Bytes) -> impl Iterator<Item = Frame> {
 /// Sends one text message, giving up after `deadline`: a peer that stops
 /// reading leaves `send` pending once the socket buffers are full. Each frame
 /// is flushed before the next is buffered.
-async fn send_within_deadline(
-    socket: &mut Socket,
+async fn send_within_deadline<S>(
+    socket: &mut WebSocketStream<S>,
     payload: Bytes,
     deadline: Duration,
-) -> Result<(), SendFailure> {
+) -> Result<(), SendFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let send = async {
         for frame in text_frames(payload) {
             socket.send(Message::Frame(frame)).await?;
@@ -768,7 +772,10 @@ fn parse_bind_with_token_message(message: &str) -> Option<&str> {
 }
 
 /// Sends a close frame, giving up after [`CLOSE_TIMEOUT`].
-async fn close(socket: &mut Socket, (code, reason): Closing) {
+async fn close<S>(socket: &mut WebSocketStream<S>, (code, reason): Closing)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let frame = Message::Close(Some(CloseFrame {
         code: CloseCode::from(code),
         reason: reason.into(),
@@ -792,15 +799,51 @@ mod tests {
 
     use bytes::Bytes;
     use chrono::Utc;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::Instant;
+    use tokio_tungstenite::WebSocketStream;
+    use tungstenite::protocol::Role;
     use tungstenite::protocol::frame::coding::{Data, OpCode};
 
     use super::{
-        BindingTokenRejection, CLIENT_TOO_SLOW, ClosedConnections, MAX_FRAME_PAYLOAD_BYTES,
-        SendDeadline, SendLimit, StreamDeadline, StreamEnd, TRIM_AFTER_CLOSED_CONNECTIONS,
-        UNKNOWN_PEER, parse_bind_with_token_message, release_closing, send_deadline,
-        stream_deadline, text_frames, time_until, unbound_slot_peer,
-        validate_binding_token_for_request,
+        BindingTokenRejection, CLIENT_TOO_SLOW, CLOSE_TIMEOUT, ClosedConnections,
+        MAX_FRAME_PAYLOAD_BYTES, SendDeadline, SendFailure, SendLimit, StreamDeadline, StreamEnd,
+        TRIM_AFTER_CLOSED_CONNECTIONS, UNKNOWN_PEER, close, parse_bind_with_token_message,
+        release_closing, send_deadline, send_within_deadline, stream_deadline, text_frames,
+        time_until, unbound_slot_peer, validate_binding_token_for_request,
     };
+
+    /// The in-memory connection holds a fixed number of bytes. A TCP connection
+    /// does not: the OS may enlarge its buffers and let the close frame out.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_frame_that_does_not_fit_is_given_up_after_the_close_timeout() {
+        const CAPACITY: usize = 1024;
+        let send_timeout = Duration::from_millis(500);
+        let (server, mut client) = tokio::io::duplex(CAPACITY);
+        let mut socket = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+
+        let payload = Bytes::from(vec![b'x'; MAX_FRAME_PAYLOAD_BYTES]);
+        let sent = send_within_deadline(&mut socket, payload, send_timeout).await;
+        assert!(matches!(sent, Err(SendFailure::Stalled)));
+
+        let started = Instant::now();
+        tokio::time::timeout(CLOSE_TIMEOUT * 2, close(&mut socket, CLIENT_TOO_SLOW))
+            .await
+            .expect("the close frame is given up");
+        assert!(started.elapsed() >= CLOSE_TIMEOUT, "the close frame waits");
+        drop(socket);
+
+        let mut received = Vec::new();
+        client
+            .read_to_end(&mut received)
+            .await
+            .expect("the connection ends");
+        assert_eq!(
+            received.len(),
+            CAPACITY,
+            "only what fitted before the stall arrives"
+        );
+    }
 
     #[test]
     fn an_unbound_slot_is_counted_under_the_address_or_its_ipv6_network() {
