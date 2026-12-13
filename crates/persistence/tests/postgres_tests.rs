@@ -34408,6 +34408,558 @@ mod postgres_integration {
         }
     }
 
+    /// One Patient per line, with the ids the caller lists.
+    fn patient_ndjson(ids: impl IntoIterator<Item = String>) -> Vec<u8> {
+        ids.into_iter()
+            .map(|id| format!("{{\"resourceType\":\"Patient\",\"id\":\"{id}\"}}\n"))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    /// Streams `body` as one pass over a Patient file of the manifest.
+    async fn stream_patient_file(
+        backend: &PostgresBackend,
+        tenant: &TenantContext,
+        submission: &helios_persistence::core::SubmissionId,
+        manifest_id: &str,
+        body: Vec<u8>,
+        options: &helios_persistence::core::BulkProcessingOptions,
+    ) -> helios_persistence::core::StreamProcessingResult {
+        use helios_persistence::core::StreamingBulkSubmitProvider;
+
+        backend
+            .process_ndjson_stream(
+                tenant,
+                submission,
+                manifest_id,
+                "Patient",
+                Box::new(tokio::io::BufReader::new(std::io::Cursor::new(body))),
+                options,
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Unfiltered keyset pagination in `get_entry_results_page` stays on
+    /// `bulk_entry_results_pkey` with zero sort even on an unanalyzed table
+    /// (where `idx_bulk_entry_results_outcome` used to hijack the plan), and
+    /// returns the exact same rows in the exact same order as the four-equality
+    /// query across sibling manifests, empty `file_url`, and `line_number = 0`.
+    #[tokio::test]
+    async fn postgres_bulk_submit_get_entry_results_page_uses_pkey_when_unanalyzed_and_matches_base_rows()
+     {
+        use helios_persistence::core::{BulkEntryOutcome, BulkSubmitProvider};
+
+        let (backend, dbname) = isolated_reindex_backend().await;
+        let tenant = create_tenant("bulk-submit-keyset-pkey");
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let client = reindex_test_client_for(&dbname).await;
+
+        let submission = helios_persistence::core::SubmissionId::new("sub-keyset", "s-1");
+        backend
+            .create_submission(&tenant, &submission, None)
+            .await
+            .unwrap();
+        // Create 3 sibling manifests (`m-0` < `m-1` < `m-2`) to prove the
+        // `(manifest_id, file_url, line_number) >= / > ... AND manifest_id <= $4`
+        // bound isolates `m-1` with zero bleed from neighbors.
+        for mid in ["m-0", "m-1", "m-2"] {
+            client
+                .execute(
+                    "INSERT INTO bulk_manifests
+                     (tenant_id, submitter, submission_id, manifest_id, status, added_at)
+                     VALUES ($1, $2, $3, $4, 'processing', NOW())",
+                    &[
+                        &tenant_id,
+                        &submission.submitter,
+                        &submission.submission_id,
+                        &mid,
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        // Populate `m-1` with multiple files including `""` and `line_number = 0`,
+        // plus rows in `m-0` and `m-2`. Do NOT ANALYZE: test the unanalyzed state.
+        client
+            .execute(
+                "INSERT INTO bulk_entry_results
+                 (tenant_id, submitter, submission_id, manifest_id, file_url, line_number,
+                  resource_type, resource_id, created, outcome, operation_outcome)
+                 VALUES
+                 ($1, $2, $3, 'm-0', 'http://example/z.ndjson', 99, 'Patient', 'p-m0', true, 'success', NULL),
+                 ($1, $2, $3, 'm-1', '', 0, 'Patient', 'p-empty-0', true, 'success', NULL),
+                 ($1, $2, $3, 'm-1', '', 1, 'Patient', 'p-empty-1', false, 'validation-error', '{\"resourceType\":\"OperationOutcome\"}'::jsonb),
+                 ($1, $2, $3, 'm-2', '', 0, 'Patient', 'p-m2', true, 'success', NULL)",
+                &[&tenant_id, &submission.submitter, &submission.submission_id],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO bulk_entry_results
+                 (tenant_id, submitter, submission_id, manifest_id, file_url, line_number,
+                  resource_type, resource_id, created, outcome, operation_outcome)
+                 SELECT $1, $2, $3, 'm-1',
+                        CASE WHEN g <= 10 THEN 'http://example/a.ndjson' ELSE 'http://example/b.ndjson' END,
+                        g, 'Patient', 'p-' || g, true,
+                        CASE WHEN g % 5 = 0 THEN 'processing-error' ELSE 'success' END,
+                        NULL
+                 FROM generate_series(1, 25) g",
+                &[&tenant_id, &submission.submitter, &submission.submission_id],
+            )
+            .await
+            .unwrap();
+
+        // Force pg_class stats to the unanalyzed state (`reltuples = -1`) and
+        // check EXPLAIN for both page 1 and a keyset continuation page.
+        for (label, sql) in [
+            (
+                "page1",
+                "EXPLAIN (COSTS OFF) SELECT file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome
+                 FROM bulk_entry_results
+                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                   AND (manifest_id, file_url, line_number) >= ($4, '', -2147483648)
+                   AND manifest_id <= $4
+                 ORDER BY manifest_id, file_url, line_number
+                 LIMIT 7",
+            ),
+            (
+                "keyset",
+                "EXPLAIN (COSTS OFF) SELECT file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome
+                 FROM bulk_entry_results
+                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                   AND (manifest_id, file_url, line_number) > ($4, 'http://example/a.ndjson', 5)
+                   AND manifest_id <= $4
+                 ORDER BY manifest_id, file_url, line_number
+                 LIMIT 7",
+            ),
+        ] {
+            let plan: String = client
+                .query(
+                    sql,
+                    &[&tenant_id, &submission.submitter, &submission.submission_id, &"m-1"],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.get::<_, String>(0))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                plan.contains("bulk_entry_results_pkey") && !plan.contains("idx_bulk_entry_results_outcome"),
+                "{label} must use bulk_entry_results_pkey without idx_bulk_entry_results_outcome:\n{plan}"
+            );
+            assert!(
+                !plan.contains("Sort"),
+                "{label} must not introduce a Sort node:\n{plan}"
+            );
+        }
+
+        // Walk all pages via `get_entry_results_page` and compare row-for-row
+        // with the reference four-equality query.
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = backend
+                .get_entry_results_page(&tenant, &submission, "m-1", None, 7, cursor.as_ref())
+                .await
+                .unwrap();
+            for entry in page.entries {
+                let id = entry.stored_identity.unwrap();
+                paged.push((
+                    id.file_url,
+                    id.line_number as i32,
+                    entry.result.resource_id,
+                    entry.result.outcome.to_string(),
+                ));
+            }
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let expected: Vec<(String, i32, Option<String>, String)> = client
+            .query(
+                "SELECT file_url, line_number, resource_id, outcome
+                 FROM bulk_entry_results
+                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3 AND manifest_id = 'm-1'
+                 ORDER BY file_url, line_number",
+                &[&tenant_id, &submission.submitter, &submission.submission_id],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .collect();
+        assert_eq!(paged.len(), 27);
+        assert_eq!(paged, expected);
+
+        // Filtered queries (`Some(outcome)`) also remain exact.
+        let errs = backend
+            .get_entry_results_page(
+                &tenant,
+                &submission,
+                "m-1",
+                Some(BulkEntryOutcome::ProcessingError),
+                100,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(errs.entries.len(), 5);
+    }
+
+    /// Default `all` mode preserves exact `COUNT(*)` semantics in
+    /// `get_entry_counts` (even when `bulk_manifests.total_entries` differs
+    /// from stored receipt rows, e.g. file content changing between passes or
+    /// repeated lines without `file_url`) and exact base behavior in
+    /// `mark_entries_unindexed` (no synthetic receipts for unmatched entries).
+    #[tokio::test]
+    async fn postgres_bulk_submit_default_all_mode_preserves_count_star_and_unindexed_parity() {
+        use helios_persistence::core::{
+            BulkProcessingOptions, BulkSubmitProvider, NdjsonEntry, UnindexedEntry,
+        };
+
+        let (backend, dbname) = isolated_reindex_backend().await;
+        let tenant = create_tenant("bulk-submit-default-parity");
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let client = reindex_test_client_for(&dbname).await;
+        let (submission, manifest) =
+            new_bulk_submit_manifest(&backend, &tenant, "default-parity").await;
+
+        // Repeated lines without `file_url`: two batches of lines 1..=10
+        // overwrite the same 10 receipt rows while `bulk_manifests.total_entries`
+        // accumulates to 20. Default `all` mode must report `COUNT(*)` = 10.
+        let opts = BulkProcessingOptions::new().with_defer_indexing(true);
+        for pass in 0..2 {
+            let entries: Vec<NdjsonEntry> = (1..=10)
+                .map(|i| {
+                    NdjsonEntry::new(
+                        i,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": format!("dp-{pass}-{i}")}),
+                    )
+                })
+                .collect();
+            backend
+                .process_entries(&tenant, &submission, &manifest.manifest_id, entries, &opts)
+                .await
+                .unwrap();
+        }
+        let counts = backend
+            .get_entry_counts(&tenant, &submission, &manifest.manifest_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            (counts.total, counts.success),
+            (10, 10),
+            "default all mode must report COUNT(*) = 10, not bulk_manifests.total_entries = 20"
+        );
+
+        // `mark_entries_unindexed` in default `all` mode must NOT synthesize a
+        // receipt when no existing row matches, returning 0.
+        let affected = backend
+            .mark_entries_unindexed(
+                &tenant,
+                &submission,
+                &manifest.manifest_id,
+                &[UnindexedEntry {
+                    resource_type: "Patient".to_string(),
+                    resource_id: "nonexistent-id".to_string(),
+                    operation_outcome: json!({"resourceType": "OperationOutcome", "issue": []}),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(affected, 0);
+        assert_bulk_submit_table_count(&client, "bulk_entry_results", &tenant_id, 10).await;
+    }
+
+    /// The `errors_only` receipt mode stores no `success` receipt and still
+    /// keeps the error receipts, reports exact entry counts, sends the deferred
+    /// reindex to its type- and time-scoped fallback
+    /// (`deferred_reindex_ledger_ids` returns `Ok(Some([]))` when empty and
+    /// `Ok(None)` on partial ledgers), and on a retry (#457) deletes the error
+    /// receipt of a line that now succeeds (including when no
+    /// `bulk_manifest_file_progress` row exists).
+    #[tokio::test]
+    async fn postgres_bulk_submit_errors_only_receipt_mode_preserves_errors_counts_and_reindex_fallback()
+     {
+        use helios_persistence::core::{
+            BulkEntryOutcome, BulkProcessingOptions, BulkSubmitProvider, BulkSubmitReceiptMode,
+            deferred_reindex_ledger_ids,
+        };
+
+        let (backend, dbname) = isolated_reindex_backend().await;
+        let backend = backend.with_bulk_submit_receipt_mode(BulkSubmitReceiptMode::ErrorsOnly);
+        let tenant = create_tenant("bulk-submit-errors-only");
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let client = reindex_test_client_for(&dbname).await;
+        let (submission, manifest) =
+            new_bulk_submit_manifest(&backend, &tenant, "errors-only").await;
+
+        let options = BulkProcessingOptions::new()
+            .with_batch_size(50)
+            .with_defer_indexing(true)
+            .with_file_url("https://provider.example/errors-only.ndjson")
+            .with_receipt_mode(BulkSubmitReceiptMode::ErrorsOnly);
+
+        // Two tombstones, `eo-0002` and `eo-0057`: ingesting lines 2 and 57
+        // yields real `ProcessingError` receipts with an `OperationOutcome`,
+        // and the other 98 lines succeed.
+        for bad_id in ["eo-0002", "eo-0057"] {
+            backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({"resourceType": "Patient", "id": bad_id}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+            backend.delete(&tenant, "Patient", bad_id).await.unwrap();
+        }
+
+        let streamed = stream_patient_file(
+            &backend,
+            &tenant,
+            &submission,
+            &manifest.manifest_id,
+            patient_ndjson((1..=100).map(|line| format!("eo-{line:04}"))),
+            &options,
+        )
+        .await;
+        assert_eq!(streamed.lines_processed, 100);
+
+        // Only the 2 error rows were persisted into bulk_entry_results (0 success rows).
+        assert_bulk_submit_table_count(&client, "bulk_entry_results", &tenant_id, 2).await;
+        let page = backend
+            .get_entry_results_page(&tenant, &submission, &manifest.manifest_id, None, 100, None)
+            .await
+            .unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].result.line_number, 2);
+        assert_eq!(page.entries[1].result.line_number, 57);
+        assert!(
+            page.entries
+                .iter()
+                .all(|e| e.result.outcome == BulkEntryOutcome::ProcessingError
+                    && e.result.operation_outcome.is_some())
+        );
+
+        // `get_entry_counts` still reports all 98 successes + 2 errors accurately.
+        let counts = backend
+            .get_entry_counts(&tenant, &submission, &manifest.manifest_id)
+            .await
+            .unwrap();
+        assert_eq!(counts.total, 100);
+        assert_eq!(counts.success, 98);
+        assert_eq!(counts.processing_error, 2);
+
+        // With 0 stored success receipts, the ledger returns `Ok(Some([]))`,
+        // so `fire_deferred_reindex` falls back to type- and time-scoped reindexing.
+        let ledger = deferred_reindex_ledger_ids(
+            &backend,
+            &tenant,
+            &submission,
+            &manifest.manifest_id,
+            50_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ledger,
+            Some(Vec::new()),
+            "errors_only with zero stored success receipts must return Ok(Some([])) for type/time fallback"
+        );
+
+        // If a partial subset of success receipts exists (e.g. a success with
+        // an OperationOutcome stored under errors_only while 97 others were
+        // omitted), `deferred_reindex_ledger_ids` must return `Ok(None)` so
+        // `fire_deferred_reindex` rebuilds the whole type/time window instead
+        // of only the partial subset.
+        client
+            .execute(
+                "INSERT INTO bulk_entry_results
+                     (tenant_id, submitter, submission_id, manifest_id, file_url, line_number,
+                      resource_type, resource_id, created, outcome, operation_outcome)
+                 VALUES ($1, $2, $3, $4, 'https://provider.example/errors-only.ndjson', 1,
+                         'Patient', 'eo-0001', TRUE, 'success', '{\"resourceType\":\"OperationOutcome\"}'::jsonb)",
+                &[
+                    &tenant_id,
+                    &submission.submitter.as_str(),
+                    &submission.submission_id.as_str(),
+                    &manifest.manifest_id,
+                ],
+            )
+            .await
+            .unwrap();
+        let partial_ledger = deferred_reindex_ledger_ids(
+            &backend,
+            &tenant,
+            &submission,
+            &manifest.manifest_id,
+            50_000,
+        )
+        .await
+        .unwrap();
+        assert!(
+            partial_ledger.is_none(),
+            "partial success ledger (< counts.success) must return Ok(None) for type/time fallback"
+        );
+        client
+            .execute(
+                "DELETE FROM bulk_entry_results WHERE tenant_id = $1 AND line_number = 1",
+                &[&tenant_id],
+            )
+            .await
+            .unwrap();
+
+        // A retry (#457) in which line 2 names a resource that is not a
+        // tombstone: its stale error receipt must go, and line 57's must stay.
+        let fixed = patient_ndjson((1..=100).map(|line| match line {
+            2 => "eo-0002-fixed".to_string(),
+            _ => format!("eo-{line:04}"),
+        }));
+        stream_patient_file(
+            &backend,
+            &tenant,
+            &submission,
+            &manifest.manifest_id,
+            fixed,
+            &options,
+        )
+        .await;
+        assert_bulk_submit_table_count(&client, "bulk_entry_results", &tenant_id, 1).await;
+        let remaining_errors = backend
+            .get_entry_results_page(&tenant, &submission, &manifest.manifest_id, None, 100, None)
+            .await
+            .unwrap();
+        assert_eq!(remaining_errors.entries.len(), 1);
+        assert_eq!(remaining_errors.entries[0].result.line_number, 57);
+    }
+
+    /// `mark_entries_unindexed` must produce identical counts and error
+    /// receipts in `all` mode (updating existing success receipts) and in
+    /// `errors_only` mode (upserting synthetic error receipts for entries whose
+    /// success receipts were omitted).
+    #[tokio::test]
+    async fn postgres_bulk_submit_mark_entries_unindexed_agrees_between_all_and_errors_only() {
+        use helios_persistence::core::{
+            BulkEntryOutcome, BulkProcessingOptions, BulkSubmitProvider, BulkSubmitReceiptMode,
+            UnindexedEntry,
+        };
+
+        let (base_backend, _dbname) = isolated_reindex_backend().await;
+        let oo = json!({
+            "resourceType": "OperationOutcome",
+            "issue": [{
+                "severity": "error",
+                "code": "incomplete",
+                "diagnostics": "Patient/unidx-2 could not be indexed in secondary search"
+            }]
+        });
+
+        let mut summary_by_mode = Vec::new();
+        for mode in [
+            BulkSubmitReceiptMode::All,
+            BulkSubmitReceiptMode::ErrorsOnly,
+        ] {
+            let backend = base_backend.clone().with_bulk_submit_receipt_mode(mode);
+            let tenant = create_tenant(&format!("bulk-unidx-{}", mode.as_str()));
+            let (submission, manifest) =
+                new_bulk_submit_manifest(&backend, &tenant, mode.as_str()).await;
+            let options = BulkProcessingOptions::new()
+                .with_batch_size(50)
+                .with_defer_indexing(true)
+                .with_file_url("https://provider.example/unidx.ndjson")
+                .with_receipt_mode(mode);
+            let lines = patient_ndjson((1..=3).map(|i| format!("unidx-{i}")));
+            stream_patient_file(
+                &backend,
+                &tenant,
+                &submission,
+                &manifest.manifest_id,
+                lines,
+                &options,
+            )
+            .await;
+
+            let marked = backend
+                .mark_entries_unindexed(
+                    &tenant,
+                    &submission,
+                    &manifest.manifest_id,
+                    &[UnindexedEntry {
+                        resource_type: "Patient".to_string(),
+                        resource_id: "unidx-2".to_string(),
+                        operation_outcome: oo.clone(),
+                    }],
+                )
+                .await
+                .unwrap();
+            assert_eq!(marked, 1, "mode={} must mark 1 unindexed entry", mode);
+
+            // Idempotent repeat call keeps counts and error receipt identical.
+            let marked_again = backend
+                .mark_entries_unindexed(
+                    &tenant,
+                    &submission,
+                    &manifest.manifest_id,
+                    &[UnindexedEntry {
+                        resource_type: "Patient".to_string(),
+                        resource_id: "unidx-2".to_string(),
+                        operation_outcome: oo.clone(),
+                    }],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                marked_again, 1,
+                "mode={} repeat call must be idempotent",
+                mode
+            );
+
+            let counts = backend
+                .get_entry_counts(&tenant, &submission, &manifest.manifest_id)
+                .await
+                .unwrap();
+            let err_page = backend
+                .get_entry_results_page(
+                    &tenant,
+                    &submission,
+                    &manifest.manifest_id,
+                    Some(BulkEntryOutcome::ProcessingError),
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(err_page.entries.len(), 1);
+            assert_eq!(
+                err_page.entries[0].result.resource_id.as_deref(),
+                Some("unidx-2")
+            );
+            assert_eq!(
+                err_page.entries[0].result.operation_outcome.as_ref(),
+                Some(&oo)
+            );
+            summary_by_mode.push((
+                counts.total,
+                counts.success,
+                counts.processing_error,
+                counts.validation_error,
+                counts.skipped,
+            ));
+        }
+        assert_eq!(summary_by_mode[0], (3, 2, 1, 0, 0));
+        assert_eq!(
+            summary_by_mode[0], summary_by_mode[1],
+            "all and errors_only must report identical entry counts after mark_entries_unindexed"
+        );
+    }
+
     /// Wraps a reader so that `token` is tripped the first time the ingest
     /// actually reads from the stream.
     struct CancelOnFirstRead<R> {

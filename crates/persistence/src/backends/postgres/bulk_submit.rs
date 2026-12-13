@@ -15,11 +15,11 @@ use crate::core::bulk_export::ExportJobId;
 use crate::core::bulk_export_worker::{LeaseError, WorkerId};
 use crate::core::bulk_submit::{
     BulkEntryOutcome, BulkEntryResult, BulkProcessingOptions, BulkSubmitProvider,
-    BulkSubmitRollbackProvider, ChangeType, EntryCountSummary, EntryResultContinuation,
-    EntryResultCursor, EntryResultPage, ImportMode, ManifestPhase, ManifestStatus, NdjsonEntry,
-    PagedEntryResult, StreamProcessingResult, StreamingBulkSubmitProvider, SubmissionChange,
-    SubmissionId, SubmissionManifest, SubmissionStatus, SubmissionSummary, UnindexedEntry,
-    invalid_entry_result_page,
+    BulkSubmitReceiptMode, BulkSubmitRollbackProvider, ChangeType, EntryCountSummary,
+    EntryResultContinuation, EntryResultCursor, EntryResultPage, ImportMode, ManifestPhase,
+    ManifestStatus, NdjsonEntry, PagedEntryResult, StreamProcessingResult,
+    StreamingBulkSubmitProvider, SubmissionChange, SubmissionId, SubmissionManifest,
+    SubmissionStatus, SubmissionSummary, UnindexedEntry, invalid_entry_result_page,
 };
 use crate::core::bulk_submit_publication::{
     ManifestPublicationResult, ManifestPublicationStatus, canonical_publication_files,
@@ -1078,13 +1078,14 @@ impl BulkSubmitProvider for PostgresBackend {
                         (result_offset + BOOKKEEPING_FLUSH_SIZE).min(mixed.results.len());
                     let change_end =
                         (change_offset + BOOKKEEPING_FLUSH_SIZE).min(mixed.changes.len());
-                    Self::flush_entry_rows_tx(
+                    self.flush_entry_rows_tx(
                         &txn,
                         submission_id,
                         manifest_id,
                         file_url,
                         &mixed.results[result_offset..result_end],
                         &mixed.changes[change_offset..change_end],
+                        options.receipt_mode,
                     )
                     .await?;
                     result_offset = result_end;
@@ -1339,33 +1340,63 @@ impl BulkSubmitProvider for PostgresBackend {
             }
         };
         let client = self.get_client().await?;
-        let mut sql = "SELECT file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome
-             FROM bulk_entry_results
-             WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3 AND manifest_id = $4".to_string();
         let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = vec![
             Box::new(tenant.tenant_id().as_str().to_string()),
             Box::new(submission_id.submitter.clone()),
             Box::new(submission_id.submission_id.clone()),
             Box::new(manifest_id.to_string()),
         ];
-        if let Some(outcome) = outcome_filter {
+        let sql = if let Some(outcome) = outcome_filter {
+            let mut sql = "SELECT file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome
+                 FROM bulk_entry_results
+                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3 AND manifest_id = $4"
+                .to_string();
             sql.push_str(&format!(" AND outcome = ${}", params.len() + 1));
             params.push(Box::new(outcome.to_string()));
-        }
-        if let Some((file, line)) = after {
+            if let Some((file, line)) = after {
+                sql.push_str(&format!(
+                    " AND (file_url, line_number) > (${}, ${})",
+                    params.len() + 1,
+                    params.len() + 2
+                ));
+                params.push(Box::new(file.to_string()));
+                params.push(Box::new(line));
+            }
             sql.push_str(&format!(
-                " AND (file_url, line_number) > (${}, ${})",
-                params.len() + 1,
-                params.len() + 2
+                " ORDER BY file_url, line_number LIMIT ${}",
+                params.len() + 1
             ));
-            params.push(Box::new(file.to_string()));
-            params.push(Box::new(line));
-        }
-        sql.push_str(&format!(
-            " ORDER BY file_url, line_number LIMIT ${}",
-            params.len() + 1
-        ));
-        params.push(Box::new(i64::from(limit)));
+            params.push(Box::new(i64::from(limit)));
+            sql
+        } else {
+            // Unfiltered keyset pagination (used by `write_result_artifacts` to
+            // walk every receipt of a manifest). When `bulk_entry_results` has
+            // not yet been analyzed (`reltuples = -1`), four plain equality
+            // predicates estimate 1 row, causing PostgreSQL to pick the
+            // smaller `idx_bulk_entry_results_outcome` + `Sort` (scanning and
+            // sorting the entire manifest on every 1,000-row page). Expressing
+            // the manifest + keyset bound as a 3-tuple row comparison paired
+            // with `manifest_id <= $4` and `ORDER BY manifest_id, file_url,
+            // line_number` selects the exact same rows in the exact same order
+            // while keeping the planner on `bulk_entry_results_pkey` with zero
+            // sort on both unanalyzed and analyzed tables.
+            let (op, cursor_file, cursor_line) = match after {
+                Some((file, line)) => (">", file.to_string(), line),
+                None => (">=", String::new(), i32::MIN),
+            };
+            params.push(Box::new(cursor_file));
+            params.push(Box::new(cursor_line));
+            params.push(Box::new(i64::from(limit)));
+            format!(
+                "SELECT file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome
+                 FROM bulk_entry_results
+                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                   AND (manifest_id, file_url, line_number) {op} ($4, $5, $6)
+                   AND manifest_id <= $4
+                 ORDER BY manifest_id, file_url, line_number
+                 LIMIT $7"
+            )
+        };
         let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
             .iter()
             .map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
@@ -1429,6 +1460,60 @@ impl BulkSubmitProvider for PostgresBackend {
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
 
+        if self.bulk_submit_receipt_mode == BulkSubmitReceiptMode::ErrorsOnly {
+            // In opt-in `errors_only` mode, plain success receipts are not
+            // stored; derive `success` from the manifest's entry counter minus
+            // stored non-success receipts.
+            let row = client
+                .query_one(
+                    "SELECT
+                        COALESCE(m.total_entries, 0)::BIGINT,
+                        COALESCE(r.validation_error, 0)::BIGINT,
+                        COALESCE(r.processing_error, 0)::BIGINT,
+                        COALESCE(r.skipped, 0)::BIGINT
+                     FROM (
+                         SELECT total_entries
+                         FROM bulk_manifests
+                         WHERE tenant_id = $1 AND submitter = $2
+                           AND submission_id = $3 AND manifest_id = $4
+                     ) m
+                     FULL OUTER JOIN (
+                         SELECT
+                             SUM(CASE WHEN outcome = 'validation-error' THEN 1 ELSE 0 END) AS validation_error,
+                             SUM(CASE WHEN outcome = 'processing-error' THEN 1 ELSE 0 END) AS processing_error,
+                             SUM(CASE WHEN outcome = 'skipped' THEN 1 ELSE 0 END) AS skipped
+                         FROM bulk_entry_results
+                         WHERE tenant_id = $1 AND submitter = $2
+                           AND submission_id = $3 AND manifest_id = $4
+                           AND outcome <> 'success'
+                     ) r ON TRUE",
+                    &[
+                        &tenant_id,
+                        &submission_id.submitter.as_str(),
+                        &submission_id.submission_id.as_str(),
+                        &manifest_id,
+                    ],
+                )
+                .await
+                .map_err(|e| internal_error(format!("Failed to count entries: {}", e)))?;
+
+            let manifest_total = row.get::<_, i64>(0).max(0) as u64;
+            let validation_error = row.get::<_, i64>(1).max(0) as u64;
+            let processing_error = row.get::<_, i64>(2).max(0) as u64;
+            let skipped = row.get::<_, i64>(3).max(0) as u64;
+            let non_success = validation_error + processing_error + skipped;
+            let total = manifest_total.max(non_success);
+            let success = total.saturating_sub(non_success);
+
+            return Ok(EntryCountSummary {
+                total,
+                success,
+                validation_error,
+                processing_error,
+                skipped,
+            });
+        }
+
         let row = client
             .query_one(
                 "SELECT
@@ -1487,34 +1572,146 @@ impl BulkSubmitProvider for PostgresBackend {
         // statement per entry was one pass per entry, measured at 4.8 s each
         // on a 19 M-row manifest, 56 h for 43 k rejected entries (#939).
         let mut affected = 0u64;
-        for slice in entries.chunks(UNINDEXED_MARK_SLICE) {
-            let resource_types: Vec<&str> =
-                slice.iter().map(|e| e.resource_type.as_str()).collect();
-            let resource_ids: Vec<&str> = slice.iter().map(|e| e.resource_id.as_str()).collect();
-            let outcomes: Vec<&serde_json::Value> =
-                slice.iter().map(|e| &e.operation_outcome).collect();
-            let rows = txn
-                .execute(
-                    "UPDATE bulk_entry_results AS r
-                     SET outcome = 'processing-error', operation_outcome = u.operation_outcome
-                     FROM unnest($5::text[], $6::text[], $7::jsonb[])
-                          AS u(resource_type, resource_id, operation_outcome)
-                     WHERE r.tenant_id = $1 AND r.submitter = $2 AND r.submission_id = $3
-                       AND r.manifest_id = $4
-                       AND r.resource_type = u.resource_type AND r.resource_id = u.resource_id",
-                    &[
-                        &tenant_id,
-                        &submission_id.submitter.as_str(),
-                        &submission_id.submission_id.as_str(),
-                        &manifest_id,
-                        &resource_types,
-                        &resource_ids,
-                        &outcomes,
-                    ],
-                )
-                .await
-                .map_err(|e| internal_error(format!("Failed to mark entries unindexed: {}", e)))?;
-            affected += rows;
+        if self.bulk_submit_receipt_mode == BulkSubmitReceiptMode::ErrorsOnly {
+            // In `errors_only` mode, plain success receipts are not stored, so
+            // entries without a matching receipt get a synthetic
+            // `processing-error` receipt keyed by `('unindexed:<type>/<id>', 0)`
+            // gated on the manifest having ingested entries.
+            for slice in entries.chunks(UNINDEXED_MARK_SLICE) {
+                let resource_types: Vec<&str> =
+                    slice.iter().map(|e| e.resource_type.as_str()).collect();
+                let resource_ids: Vec<&str> =
+                    slice.iter().map(|e| e.resource_id.as_str()).collect();
+                let outcomes: Vec<&serde_json::Value> =
+                    slice.iter().map(|e| &e.operation_outcome).collect();
+                let updated_rows = txn
+                    .query(
+                        "UPDATE bulk_entry_results AS r
+                         SET outcome = 'processing-error', operation_outcome = u.operation_outcome
+                         FROM unnest($5::text[], $6::text[], $7::jsonb[])
+                              AS u(resource_type, resource_id, operation_outcome)
+                         WHERE r.tenant_id = $1 AND r.submitter = $2 AND r.submission_id = $3
+                           AND r.manifest_id = $4
+                           AND r.resource_type = u.resource_type AND r.resource_id = u.resource_id
+                         RETURNING r.resource_type, r.resource_id",
+                        &[
+                            &tenant_id,
+                            &submission_id.submitter.as_str(),
+                            &submission_id.submission_id.as_str(),
+                            &manifest_id,
+                            &resource_types,
+                            &resource_ids,
+                            &outcomes,
+                        ],
+                    )
+                    .await
+                    .map_err(|e| {
+                        internal_error(format!("Failed to mark entries unindexed: {}", e))
+                    })?;
+                affected += updated_rows.len() as u64;
+
+                let mut matched: HashSet<(String, String)> =
+                    HashSet::with_capacity(updated_rows.len());
+                for row in updated_rows {
+                    matched.insert((row.get::<_, String>(0), row.get::<_, String>(1)));
+                }
+
+                let mut missing_urls: Vec<String> = Vec::new();
+                let mut missing_types: Vec<&str> = Vec::new();
+                let mut missing_ids: Vec<&str> = Vec::new();
+                let mut missing_outcomes: Vec<&serde_json::Value> = Vec::new();
+                let mut seen_missing: HashSet<(&str, &str)> = HashSet::new();
+                for entry in slice {
+                    let key = (entry.resource_type.as_str(), entry.resource_id.as_str());
+                    if !matched.contains(&(entry.resource_type.clone(), entry.resource_id.clone()))
+                        && seen_missing.insert(key)
+                    {
+                        missing_urls.push(format!(
+                            "unindexed:{}/{}",
+                            entry.resource_type, entry.resource_id
+                        ));
+                        missing_types.push(entry.resource_type.as_str());
+                        missing_ids.push(entry.resource_id.as_str());
+                        missing_outcomes.push(&entry.operation_outcome);
+                    }
+                }
+
+                if !missing_urls.is_empty() {
+                    let inserted = txn
+                        .execute(
+                            "INSERT INTO bulk_entry_results
+                             (tenant_id, submitter, submission_id, manifest_id, file_url,
+                              line_number, resource_type, resource_id, created, outcome,
+                              operation_outcome)
+                             SELECT $1, $2, $3, $4, u.file_url, 0, u.resource_type,
+                                    u.resource_id, NULL, 'processing-error', u.operation_outcome
+                             FROM unnest($5::text[], $6::text[], $7::text[], $8::jsonb[])
+                                  AS u(file_url, resource_type, resource_id, operation_outcome)
+                             WHERE EXISTS (
+                                 SELECT 1 FROM bulk_manifests m
+                                 WHERE m.tenant_id = $1 AND m.submitter = $2
+                                   AND m.submission_id = $3 AND m.manifest_id = $4
+                                   AND m.total_entries > 0
+                             )
+                             ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url, line_number)
+                             DO UPDATE SET resource_type = EXCLUDED.resource_type,
+                                           resource_id = EXCLUDED.resource_id,
+                                           outcome = EXCLUDED.outcome,
+                                           operation_outcome = EXCLUDED.operation_outcome",
+                            &[
+                                &tenant_id,
+                                &submission_id.submitter.as_str(),
+                                &submission_id.submission_id.as_str(),
+                                &manifest_id,
+                                &missing_urls,
+                                &missing_types,
+                                &missing_ids,
+                                &missing_outcomes,
+                            ],
+                        )
+                        .await
+                        .map_err(|e| {
+                            internal_error(format!(
+                                "Failed to record unindexed error receipts: {}",
+                                e
+                            ))
+                        })?;
+                    affected += inserted;
+                }
+            }
+        } else {
+            for slice in entries.chunks(UNINDEXED_MARK_SLICE) {
+                let resource_types: Vec<&str> =
+                    slice.iter().map(|e| e.resource_type.as_str()).collect();
+                let resource_ids: Vec<&str> =
+                    slice.iter().map(|e| e.resource_id.as_str()).collect();
+                let outcomes: Vec<&serde_json::Value> =
+                    slice.iter().map(|e| &e.operation_outcome).collect();
+                let rows = txn
+                    .execute(
+                        "UPDATE bulk_entry_results AS r
+                         SET outcome = 'processing-error', operation_outcome = u.operation_outcome
+                         FROM unnest($5::text[], $6::text[], $7::jsonb[])
+                              AS u(resource_type, resource_id, operation_outcome)
+                         WHERE r.tenant_id = $1 AND r.submitter = $2 AND r.submission_id = $3
+                           AND r.manifest_id = $4
+                           AND r.resource_type = u.resource_type AND r.resource_id = u.resource_id",
+                        &[
+                            &tenant_id,
+                            &submission_id.submitter.as_str(),
+                            &submission_id.submission_id.as_str(),
+                            &manifest_id,
+                            &resource_types,
+                            &resource_ids,
+                            &outcomes,
+                        ],
+                    )
+                    .await
+                    .map_err(|e| {
+                        internal_error(format!("Failed to mark entries unindexed: {}", e))
+                    })?;
+                affected += rows;
+            }
         }
 
         txn.commit()
@@ -1789,13 +1986,14 @@ impl PostgresBackend {
                 );
                 results.push(skip_result);
                 if results.len() - unflushed_result_start == BOOKKEEPING_FLUSH_SIZE {
-                    Self::flush_entry_rows_tx(
+                    self.flush_entry_rows_tx(
                         txn,
                         submission_id,
                         manifest_id,
                         file_url,
                         &results[unflushed_result_start..],
                         &pending_changes,
+                        options.receipt_mode,
                     )
                     .await?;
                     unflushed_result_start = results.len();
@@ -1825,13 +2023,14 @@ impl PostgresBackend {
                 committed_resources.push(stored);
             }
             if results.len() - unflushed_result_start == BOOKKEEPING_FLUSH_SIZE {
-                Self::flush_entry_rows_tx(
+                self.flush_entry_rows_tx(
                     txn,
                     submission_id,
                     manifest_id,
                     file_url,
                     &results[unflushed_result_start..],
                     &pending_changes,
+                    options.receipt_mode,
                 )
                 .await?;
                 unflushed_result_start = results.len();
@@ -1839,13 +2038,14 @@ impl PostgresBackend {
             }
         }
 
-        Self::flush_entry_rows_tx(
+        self.flush_entry_rows_tx(
             txn,
             submission_id,
             manifest_id,
             file_url,
             &results[unflushed_result_start..],
             &pending_changes,
+            options.receipt_mode,
         )
         .await?;
 
@@ -1984,13 +2184,16 @@ impl PostgresBackend {
 
     /// Flushes rollback records and per-line receipts on the batch transaction's
     /// client, so they commit (or vanish) with the entry writes.
+    #[allow(clippy::too_many_arguments)]
     async fn flush_entry_rows_tx(
+        &self,
         txn: &super::transaction::PostgresTransaction,
         submission_id: &SubmissionId,
         manifest_id: &str,
         file_url: &str,
         results: &[BulkEntryResult],
         changes: &[SubmissionChange],
+        receipt_mode: BulkSubmitReceiptMode,
     ) -> StorageResult<()> {
         use crate::core::Transaction;
 
@@ -2049,13 +2252,48 @@ impl PostgresBackend {
                 )
                 .await
         };
-        let line_numbers: Vec<i32> = results.iter().map(|r| r.line_number as i32).collect();
-        let result_types: Vec<String> = results.iter().map(|r| r.resource_type.clone()).collect();
+
+        let receipts: Vec<&BulkEntryResult> = match receipt_mode {
+            BulkSubmitReceiptMode::All => results.iter().collect(),
+            BulkSubmitReceiptMode::ErrorsOnly => results
+                .iter()
+                .filter(|r| !r.is_success() || r.operation_outcome.is_some())
+                .collect(),
+        };
+        let stale_error_lines: Vec<i32> = if receipt_mode == BulkSubmitReceiptMode::ErrorsOnly {
+            let clean_file = {
+                let guard = self
+                    .clean_errors_only_files
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.contains(&(
+                    tenant_id.clone(),
+                    submission_id.submitter.clone(),
+                    submission_id.submission_id.clone(),
+                    manifest_id.to_string(),
+                    file_url.to_string(),
+                ))
+            };
+            if clean_file {
+                Vec::new()
+            } else {
+                results
+                    .iter()
+                    .filter(|r| r.is_success() && r.operation_outcome.is_none())
+                    .map(|r| r.line_number as i32)
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let line_numbers: Vec<i32> = receipts.iter().map(|r| r.line_number as i32).collect();
+        let result_types: Vec<String> = receipts.iter().map(|r| r.resource_type.clone()).collect();
         let resource_ids: Vec<Option<String>> =
-            results.iter().map(|r| r.resource_id.clone()).collect();
-        let created: Vec<bool> = results.iter().map(|r| r.created).collect();
-        let outcome_codes: Vec<String> = results.iter().map(|r| r.outcome.to_string()).collect();
-        let outcome_json: Vec<Option<Value>> = results
+            receipts.iter().map(|r| r.resource_id.clone()).collect();
+        let created: Vec<bool> = receipts.iter().map(|r| r.created).collect();
+        let outcome_codes: Vec<String> = receipts.iter().map(|r| r.outcome.to_string()).collect();
+        let outcome_json: Vec<Option<Value>> = receipts
             .iter()
             .map(|r| r.operation_outcome.clone())
             .collect();
@@ -2072,45 +2310,81 @@ impl PostgresBackend {
             &outcome_codes,
             &outcome_json,
         ];
-        let store_receipt = super::cached::execute_cached(
-            client,
-            // Upsert: the worker re-fetches a whole file after a transient
-            // failure, and the retry must overwrite its own earlier rows
-            // instead of colliding with them (#457).
-            "WITH receipt_rows AS (
-                 SELECT $5::text AS file_url, rows.*
-                 FROM UNNEST(
-                     $6::integer[], $7::text[], $8::text[], $9::boolean[],
-                     $10::text[], $11::jsonb[]
-                 ) WITH ORDINALITY AS rows(
-                     line_number, resource_type, resource_id, created,
-                     outcome, operation_outcome, ordinal
+        let store_receipt = async {
+            if !stale_error_lines.is_empty() {
+                super::cached::execute_cached(
+                    client,
+                    "DELETE FROM bulk_entry_results
+                     WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                       AND manifest_id = $4 AND file_url = $5
+                       AND line_number = ANY($6::integer[])",
+                    &[
+                        &tenant_id,
+                        &submission_id.submitter.as_str(),
+                        &submission_id.submission_id.as_str(),
+                        &manifest_id,
+                        &file_url,
+                        &stale_error_lines,
+                    ],
+                )
+                .await?;
+            }
+            if receipts.is_empty() {
+                return Ok(0);
+            }
+            super::cached::execute_cached(
+                client,
+                // Upsert: the worker re-fetches a whole file after a transient
+                // failure, and the retry must overwrite its own earlier rows
+                // instead of colliding with them (#457).
+                "WITH receipt_rows AS (
+                     SELECT $5::text AS file_url, rows.*
+                     FROM UNNEST(
+                         $6::integer[], $7::text[], $8::text[], $9::boolean[],
+                         $10::text[], $11::jsonb[]
+                     ) WITH ORDINALITY AS rows(
+                         line_number, resource_type, resource_id, created,
+                         outcome, operation_outcome, ordinal
+                     )
+                 ), latest_receipts AS (
+                     SELECT DISTINCT ON (file_url, line_number)
+                         file_url, line_number, resource_type, resource_id,
+                         created, outcome, operation_outcome
+                     FROM receipt_rows
+                     ORDER BY file_url, line_number, ordinal DESC
                  )
-             ), latest_receipts AS (
-                 SELECT DISTINCT ON (file_url, line_number)
-                     file_url, line_number, resource_type, resource_id,
-                     created, outcome, operation_outcome
-                 FROM receipt_rows
-                 ORDER BY file_url, line_number, ordinal DESC
-             )
-             INSERT INTO bulk_entry_results
-             (tenant_id, submitter, submission_id, manifest_id, file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome)
-             SELECT $1, $2, $3, $4, file_url, line_number, resource_type,
-                    resource_id, created, outcome, operation_outcome
-             FROM latest_receipts
-             ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url, line_number)
-             DO UPDATE SET resource_type = EXCLUDED.resource_type,
-                           resource_id = EXCLUDED.resource_id,
-                           created = EXCLUDED.created,
-                           outcome = EXCLUDED.outcome,
-                           operation_outcome = EXCLUDED.operation_outcome",
-            &receipt_params,
-        );
+                 INSERT INTO bulk_entry_results
+                 (tenant_id, submitter, submission_id, manifest_id, file_url, line_number, resource_type, resource_id, created, outcome, operation_outcome)
+                 SELECT $1, $2, $3, $4, file_url, line_number, resource_type,
+                        resource_id, created, outcome, operation_outcome
+                 FROM latest_receipts
+                 ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url, line_number)
+                 DO UPDATE SET resource_type = EXCLUDED.resource_type,
+                               resource_id = EXCLUDED.resource_id,
+                               created = EXCLUDED.created,
+                               outcome = EXCLUDED.outcome,
+                               operation_outcome = EXCLUDED.operation_outcome",
+                &receipt_params,
+            )
+            .await
+        };
         let (change_res, receipt_res) = futures::future::join(record_change, store_receipt).await;
         change_res.map_err(|e| internal_error(format!("Failed to record change: {}", e)))?;
         receipt_res.map_err(|e| internal_error(format!("Failed to store entry result: {}", e)))?;
 
         Ok(())
+    }
+}
+
+struct CleanErrorsOnlyFileGuard {
+    files: super::backend::CleanErrorsOnlyFiles,
+    key: super::backend::CleanErrorsOnlyFileKey,
+}
+
+impl Drop for CleanErrorsOnlyFileGuard {
+    fn drop(&mut self) {
+        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
     }
 }
 
@@ -2125,6 +2399,59 @@ impl StreamingBulkSubmitProvider for PostgresBackend {
         reader: Box<dyn AsyncBufRead + Send + Unpin>,
         options: &BulkProcessingOptions,
     ) -> StorageResult<StreamProcessingResult> {
+        let _clean_guard = if options.receipt_mode == BulkSubmitReceiptMode::ErrorsOnly
+            && let Some(file_url) = options.file_url.as_deref()
+        {
+            let tenant_id = tenant.tenant_id().as_str();
+            let client = self.get_client().await?;
+            let has_prior_errors: bool = client
+                .query_one(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM bulk_entry_results
+                         WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                           AND manifest_id = $4 AND file_url = $5
+                           AND outcome <> 'success'
+                         LIMIT 1
+                     )",
+                    &[
+                        &tenant_id,
+                        &submission_id.submitter.as_str(),
+                        &submission_id.submission_id.as_str(),
+                        &manifest_id,
+                        &file_url,
+                    ],
+                )
+                .await
+                .map_err(|e| {
+                    internal_error(format!("Failed to probe prior error receipts: {}", e))
+                })?
+                .get(0);
+            if !has_prior_errors {
+                let key = (
+                    tenant_id.to_string(),
+                    submission_id.submitter.clone(),
+                    submission_id.submission_id.clone(),
+                    manifest_id.to_string(),
+                    file_url.to_string(),
+                );
+                {
+                    let mut guard = self
+                        .clean_errors_only_files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.insert(key.clone());
+                }
+                Some(CleanErrorsOnlyFileGuard {
+                    files: self.clean_errors_only_files.clone(),
+                    key,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // The shared pipelined driver: the next batch is parsed while this
         // one writes, and — up to `max_batch_writers` — several batches of
         // the file are in flight with their charge step kept in file order.

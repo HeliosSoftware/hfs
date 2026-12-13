@@ -120,6 +120,12 @@ struct OverlayFingerprint {
     row_version: Option<i64>,
 }
 
+/// Key `(tenant_id, submitter, submission_id, manifest_id, file_url)` for active
+/// `errors_only` streams verified to have zero prior error receipts.
+pub(super) type CleanErrorsOnlyFileKey = (String, String, String, String, String);
+pub(super) type CleanErrorsOnlyFiles =
+    Arc<std::sync::Mutex<std::collections::HashSet<CleanErrorsOnlyFileKey>>>;
+
 /// PostgreSQL backend for FHIR resource storage.
 ///
 /// Cheap to clone: a pool handle, shared registries and the config.
@@ -163,6 +169,13 @@ pub struct PostgresBackend {
     pub(super) patient_export_drop_retry_backoff: Duration,
     /// Base exponential backoff after an on-demand patient export index build failure.
     on_demand_failure_base_backoff: Duration,
+    /// Which per-entry receipts PostgreSQL bulk submit stores (`all` by
+    /// default; opt-in `errors_only` via `HFS_BULK_SUBMIT_RECEIPT_MODE`).
+    pub(super) bulk_submit_receipt_mode: crate::core::BulkSubmitReceiptMode,
+    /// Active `errors_only` file streams verified to have zero prior error
+    /// receipts when the stream began, avoiding per-batch `DELETE` queries on
+    /// first-attempt passes. Never touched in default `all` mode.
+    pub(super) clean_errors_only_files: CleanErrorsOnlyFiles,
     /// Whether the `resource_fts` table exists, resolved once.
     ///
     /// The FTS write path used to ask `information_schema.tables` on every
@@ -1176,6 +1189,10 @@ impl PostgresBackend {
             patient_export_drop_retry_backoff:
                 super::bulk_index_rebuild::DEFAULT_PATIENT_EXPORT_DROP_RETRY_BACKOFF,
             on_demand_failure_base_backoff: ON_DEMAND_BUILD_FAILURE_BASE_BACKOFF,
+            bulk_submit_receipt_mode: crate::core::BulkSubmitReceiptMode::All,
+            clean_errors_only_files: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
             fts_table_exists: Arc::new(std::sync::OnceLock::new()),
             reindex_admission: Arc::new(Semaphore::new(1)),
             reindex_width: 1,
@@ -1247,6 +1264,17 @@ impl PostgresBackend {
     pub(super) async fn on_demand_backoff_state(&self) -> (u32, bool) {
         let state = self.patient_export_on_demand_build.lock().await;
         (state.consecutive_failures, state.next_retry_at.is_some())
+    }
+
+    /// Selects the per-entry receipt persistence mode used by PostgreSQL bulk
+    /// submit (`HFS_BULK_SUBMIT_RECEIPT_MODE`). Defaults to
+    /// [`crate::core::BulkSubmitReceiptMode::All`].
+    pub fn with_bulk_submit_receipt_mode(
+        mut self,
+        mode: crate::core::BulkSubmitReceiptMode,
+    ) -> Self {
+        self.bulk_submit_receipt_mode = mode;
+        self
     }
 
     /// Selects the maximum number of concurrent reindex writers on this instance.
