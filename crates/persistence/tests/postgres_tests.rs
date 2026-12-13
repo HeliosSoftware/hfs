@@ -3272,6 +3272,107 @@ mod postgres_integration {
         super::updated_since::assert_since_view_bounds_counts_and_pages(backend).await;
     }
 
+    /// The time-scoped view answers `estimate_resources` from the planner,
+    /// and a `$reindex` with a floor and no estimate of its caller's, which
+    /// starts from that figure, completes with the exact size of its window.
+    #[tokio::test]
+    async fn postgres_reindex_updated_since_estimate_resources() {
+        use helios_persistence::search::{
+            ReindexOperation, ReindexRequest, ReindexSource, ReindexStatus, ReindexTarget,
+        };
+
+        let backend = std::sync::Arc::new(create_backend().await);
+        let tenant = create_tenant(&format!("pg-since-est-{}", uuid::Uuid::new_v4()));
+        let base = chrono::Utc::now() - chrono::Duration::hours(2);
+        let since = base + chrono::Duration::hours(1);
+
+        for i in 0..10 {
+            let id = format!("old-{i:02}");
+            backend
+                .create_or_update(
+                    &tenant,
+                    "Patient",
+                    &id,
+                    json!({"resourceType": "Patient", "id": id, "name": [{"family": "Old"}]}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        // Stamp the first ten an hour before the floor, so the window holds
+        // the ten written after them and nothing else.
+        let client = reindex_test_client().await;
+        client
+            .execute(
+                "UPDATE resources SET last_updated = $1
+                 WHERE tenant_id = $2 AND resource_type = 'Patient'",
+                &[&base, &tenant.tenant_id().as_str()],
+            )
+            .await
+            .unwrap();
+
+        for i in 0..10 {
+            let id = format!("new-{i:02}");
+            backend
+                .create_or_update(
+                    &tenant,
+                    "Patient",
+                    &id,
+                    json!({"resourceType": "Patient", "id": id, "name": [{"family": "New"}]}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        // The estimate is read from the table's statistics.
+        client.batch_execute("ANALYZE resources").await.unwrap();
+
+        let since_source = backend.clone().with_updated_since(since).unwrap();
+        let estimate = since_source
+            .estimate_resources(&tenant, "Patient")
+            .await
+            .expect("estimate_resources should succeed on PostgreSQL")
+            .expect("PostgreSQL time-scoped source supplies a planner estimate");
+        assert!(
+            estimate > 0,
+            "planner estimate should be positive: {estimate}"
+        );
+
+        // Whatever the planner estimated, the finished job reports the ten
+        // resources of the window as both processed and total.
+        let op = ReindexOperation::with_parts(
+            backend.clone() as std::sync::Arc<dyn ReindexSource>,
+            vec![backend.clone() as std::sync::Arc<dyn ReindexTarget>],
+            backend.tenant_registries().clone(),
+        )
+        .with_estimate_total(true);
+        let job_id = op
+            .start(
+                tenant.clone(),
+                ReindexRequest::for_types(["Patient"])
+                    .with_updated_since(Some(since))
+                    .with_batch_size(4),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let current = op.get_progress(&job_id).await.unwrap();
+                if current.status.is_finished() {
+                    break current;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("time-scoped reindex should complete");
+        assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
+        assert_eq!(progress.processed_resources, 10);
+        assert_eq!(progress.total_resources, 10);
+        assert_eq!(progress.percentage(), 100.0);
+    }
+
     #[tokio::test]
     async fn postgres_reindex_id_range_bounds_counts_and_pages() {
         let backend = std::sync::Arc::new(create_backend().await);

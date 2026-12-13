@@ -3403,6 +3403,21 @@ where
     }))
 }
 
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mongodb",
+    feature = "elasticsearch"
+))]
+fn reindex_env_flag(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
 /// Attaches the audit sink to a reindex driver and hands back a shared handle.
 /// Used by both the standalone and composite ops bundles; the S3-only build has
 /// no reindex target and so never calls it.
@@ -3416,6 +3431,7 @@ fn wire_reindex(
     op: ReindexOperation,
     audit_state: Option<&Arc<AuditMiddlewareState>>,
 ) -> Arc<ReindexOperation> {
+    let op = op.with_estimate_total(reindex_env_flag("HFS_REINDEX_ESTIMATE_TOTAL"));
     let op = match audit_state {
         Some(state) => op.with_audit(
             Arc::clone(&state.sink),

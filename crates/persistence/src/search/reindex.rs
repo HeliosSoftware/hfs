@@ -283,6 +283,30 @@ pub trait ReindexSource: Send + Sync {
         resource_type: &str,
     ) -> StorageResult<u64>;
 
+    /// Estimates how many resources of `resource_type` this source will walk,
+    /// when it can tell without reading them.
+    ///
+    /// Only an operation that opted into estimated totals asks
+    /// ([`ReindexOperation::with_estimate_total`]). Its time-scoped
+    /// (`updated_since`) runs then ask for one per type before their first
+    /// page, so the job reports a total from the start without waiting on
+    /// [`Self::count_resources`]: right after a large load an exact count of
+    /// the window can outlast the rebuild it announces. The figure only sizes
+    /// progress, and the run replaces it with what it processed when it
+    /// completes, so it may be off in either direction.
+    ///
+    /// `Ok(None)`, the default, says the source has no cheap estimate; the
+    /// driver then counts. An `Err` is logged and leaves the type's size
+    /// unknown (`0`); unlike a failed count, it does not fail the run.
+    async fn estimate_resources(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+    ) -> StorageResult<Option<u64>> {
+        let _ = (tenant, resource_type);
+        Ok(None)
+    }
+
     /// Fetches a page of resources for reindexing.
     ///
     /// `cursor` is an opaque, backend-defined continuation token from the
@@ -904,13 +928,15 @@ pub struct ReindexRequest {
     /// what that manifest wrote instead of its whole types, tenant-wide: a
     /// resource stamped earlier was indexed by its own write or by an
     /// earlier rebuild, so the index ends up identical and the run costs the
-    /// manifest's size rather than the tenant's. The source scopes its count
-    /// and every page by `last_updated` (SQLite and PostgreSQL already page
-    /// in that order; MongoDB starts its walk at a catch-up round floor). A
-    /// source without a time index refuses the request
-    /// ([`ReindexError::Unsupported`]); the automatic coordinator then falls
-    /// back to the whole types. Cannot be combined with clearing, named
-    /// resources, an id range or a bulk index rebuild.
+    /// manifest's size rather than the tenant's. The source scopes every
+    /// page by `last_updated` (SQLite and PostgreSQL already page in that
+    /// order; MongoDB starts its walk at a catch-up round floor), and its
+    /// count too, which sizes the job unless the operation opted into an
+    /// estimate ([`ReindexOperation::with_estimate_total`]). A source without a
+    /// time index refuses the request ([`ReindexError::Unsupported`]); the
+    /// automatic coordinator then falls back to the whole types. Cannot be
+    /// combined with clearing, named resources, an id range or a bulk index
+    /// rebuild.
     #[serde(default)]
     pub updated_since: Option<DateTime<Utc>>,
 }
@@ -1914,6 +1940,11 @@ pub struct ReindexOperation {
     /// Page byte cap for runs whose request sets none (`batch_bytes == 0`),
     /// which is every manual `$reindex`. 0 leaves such runs uncapped.
     default_batch_bytes: u64,
+    /// Whether a time-scoped run may size its job from its source's estimate
+    /// instead of counting before the first page
+    /// (`HFS_REINDEX_ESTIMATE_TOTAL`). Off by default: every run then counts,
+    /// and its total is exact from the start.
+    estimate_total: bool,
 }
 
 impl ReindexOperation {
@@ -1952,7 +1983,28 @@ impl ReindexOperation {
             progress_interval: REINDEX_PROGRESS_INTERVAL,
             prefetch: true,
             default_batch_bytes: 0,
+            estimate_total: false,
         }
+    }
+
+    /// Lets a time-scoped (`updated_since`) run size its job from what its
+    /// source estimates ([`ReindexSource::estimate_resources`]) instead of
+    /// counting its window before the first page
+    /// (`HFS_REINDEX_ESTIMATE_TOTAL`). The job's total is then approximate: it
+    /// rises with the run once more has been processed than was estimated,
+    /// and becomes what the run processed when it completes.
+    ///
+    /// Off by default: every run counts before its first page, so `total`
+    /// and `percentage` are exact from the start.
+    pub fn with_estimate_total(mut self, on: bool) -> Self {
+        self.estimate_total = on;
+        self
+    }
+
+    /// Whether time-scoped runs may size their job from an estimate (see
+    /// [`Self::with_estimate_total`]).
+    pub fn estimate_total(&self) -> bool {
+        self.estimate_total
     }
 
     /// Sets the page byte cap that applies to a run whose request carries no
@@ -2130,6 +2182,7 @@ impl ReindexOperation {
         let audit = self.audit.clone();
         let progress_interval = self.progress_interval;
         let prefetch = self.prefetch;
+        let estimate_total = self.estimate_total;
         let job_id_clone = job_id.clone();
         let audit_tenant = tenant.tenant_id().as_str().to_string();
         let (task_exit_tx, task_exit_rx) = oneshot::channel();
@@ -2152,6 +2205,7 @@ impl ReindexOperation {
                 cancel_rx,
                 progress_interval,
                 prefetch,
+                estimate_total,
             ))
             .catch_unwind()
             .await;
@@ -3147,6 +3201,7 @@ async fn write_resource_batch(
     resources: &[StoredResource],
     extra_processed: u64,
     metadata: Option<MetadataOnly>,
+    total_is_estimated: bool,
 ) -> BatchOutcome {
     if let Some(metadata) = metadata {
         return write_metadata_batch(
@@ -3159,6 +3214,7 @@ async fn write_resource_batch(
             resources,
             extra_processed,
             metadata,
+            total_is_estimated,
         )
         .await;
     }
@@ -3221,6 +3277,13 @@ async fn write_resource_batch(
     let mut jobs_guard = jobs.write();
     if let Some(progress) = jobs_guard.get_mut(job_id) {
         progress.processed_resources += resources.len() as u64 + extra_processed;
+        // A run sized by an estimate raises its total once it has processed
+        // more than that, so `percentage()` stays at or below 100 and a run
+        // that stops early never reports more processed than its total. A
+        // counted total is left as it is.
+        if total_is_estimated {
+            progress.total_resources = progress.total_resources.max(progress.processed_resources);
+        }
         progress.entries_created += entries;
         merge_parameter_tallies(
             &mut progress.parameter_warnings,
@@ -3254,6 +3317,7 @@ async fn write_metadata_batch(
     resources: &[StoredResource],
     extra_processed: u64,
     metadata: MetadataOnly,
+    total_is_estimated: bool,
 ) -> BatchOutcome {
     let mut batch = BatchOutcome {
         page_resources: resources.len(),
@@ -3302,6 +3366,9 @@ async fn write_metadata_batch(
     let mut jobs_guard = jobs.write();
     if let Some(progress) = jobs_guard.get_mut(job_id) {
         progress.processed_resources += resources.len() as u64 + extra_processed;
+        if total_is_estimated {
+            progress.total_resources = progress.total_resources.max(progress.processed_resources);
+        }
         progress.metadata_updated += updated;
         merge_parameter_tallies(
             &mut progress.parameter_warnings,
@@ -3647,7 +3714,8 @@ fn log_job_started(
 /// iteration begins. Field order: `tenant, job_id, resource_type, type_index,
 /// types, type_total, elapsed_ms, streams`. `type_index` is the type's 1-based
 /// position in the run's order; `type_total` is that type's resource count
-/// from the initial count (or the number of distinct named ids). `elapsed_ms`
+/// from the initial count or estimate (or the number of distinct named ids, or
+/// `0` when an estimate could not be obtained). `elapsed_ms`
 /// is the job clock (time since entry into `run_reindex`) at this line, never
 /// the type's own clock. `streams` is the page streams this type runs on:
 /// one, or the id ranges its source split it into. Fields are appended only,
@@ -4081,6 +4149,8 @@ struct RunShared {
     /// non-replacing writer would keep, and named batches drop the entries of
     /// ids the source no longer holds.
     clear_existing: bool,
+    /// Whether this run opted into estimated totals (`HFS_REINDEX_ESTIMATE_TOTAL=true`).
+    total_is_estimated: bool,
 }
 
 impl RunShared {
@@ -4265,6 +4335,7 @@ async fn run_page_stream(
             &page.resources,
             page.skipped.len() as u64,
             shared.metadata,
+            shared.total_is_estimated,
         )
         .await;
         let tracked = shared.track_failed_pages(&batch_outcome);
@@ -4373,6 +4444,7 @@ async fn run_named_batches(
             &resources,
             missing,
             shared.metadata,
+            shared.total_is_estimated,
         )
         .await;
         let tracked = shared.track_failed_pages(&batch_outcome);
@@ -4526,6 +4598,7 @@ async fn run_reindex(
     cancel_rx: watch::Receiver<bool>,
     progress_interval: Duration,
     prefetch: bool,
+    estimate_total: bool,
 ) {
     let run_started = Instant::now();
     let perf_run = crate::perf::enabled().then(|| (Instant::now(), crate::perf::snapshot()));
@@ -4663,28 +4736,60 @@ async fn run_reindex(
     // and the status shows the total growing as they land.
     let mut total_resources: u64 = 0;
     let mut type_totals: HashMap<String, u64> = HashMap::new();
+    // Whether the total is the source's estimate and not a count. An estimate
+    // gives way to what the run processed when the run completes (see the end
+    // of this function).
+    let mut total_is_estimated = false;
     if let Some(named) = &named_resources {
         total_resources = named.values().map(|ids| ids.len() as u64).sum();
         for (resource_type, ids) in named {
             type_totals.insert(resource_type.clone(), ids.len() as u64);
         }
-    } else {
+    } else if !paged_types.is_empty() {
         use futures::StreamExt;
+        // With estimated totals opted into, a time-scoped run asks its
+        // source for an estimate before it asks for a count; every other run
+        // only counts. The window is often what a bulk load just wrote, and
+        // on PostgreSQL an exact count of those rows visits the table for
+        // each of them until vacuum has marked their pages all-visible: the
+        // count alone can outlast the rebuild. A source with no cheap
+        // estimate answers `Ok(None)` and is counted.
+        let prefer_estimate = estimate_total && request.updated_since.is_some();
         let mut counts = futures::stream::iter(paged_types.iter().cloned())
             .map(|resource_type| {
                 let source = source.clone();
                 let tenant = tenant.clone();
+                let job_id = job_id.clone();
+                // Each type answers with its size and whether that size is
+                // an estimate.
                 async move {
+                    if prefer_estimate {
+                        match source.estimate_resources(&tenant, &resource_type).await {
+                            Ok(Some(estimate)) => return (resource_type, Ok((estimate, true))),
+                            Ok(None) => {}
+                            Err(e) => {
+                                tracing::warn!(
+                                    tenant = %tenant.tenant_id(),
+                                    job_id = %job_id,
+                                    resource_type = %resource_type,
+                                    error = %e,
+                                    "estimate_resources failed; continuing with unknown type total"
+                                );
+                                return (resource_type, Ok((0, true)));
+                            }
+                        }
+                    }
                     let count = source.count_resources(&tenant, &resource_type).await;
-                    (resource_type, count)
+                    (resource_type, count.map(|count| (count, false)))
                 }
             })
             .buffer_unordered(COUNT_CONCURRENCY);
-        while let Some((resource_type, count)) = counts.next().await {
-            match count {
-                Ok(count) => {
-                    total_resources += count;
+        while let Some((resource_type, result)) = counts.next().await {
+            match result {
+                Ok((count, estimated)) => {
+                    total_resources = total_resources.saturating_add(count);
                     type_totals.insert(resource_type, count);
+                    total_is_estimated |= estimated;
                     if let Some(progress) = jobs.write().get_mut(&job_id) {
                         progress.total_resources = total_resources;
                     }
@@ -4818,6 +4923,7 @@ async fn run_reindex(
         prefetch,
         metadata,
         clear_existing: request.clear_existing && !request.clear_only,
+        total_is_estimated,
     });
     let outcome: Result<(), RunExit> = async {
         // Process each resource type
@@ -5046,6 +5152,12 @@ async fn run_reindex(
         if let Some(progress) = jobs_guard.get_mut(&job_id)
             && progress.status.is_running()
         {
+            // An estimated total gives way to the exact one, now that the run
+            // knows it: until here the job may have shown a total it was never
+            // going to reach.
+            if total_is_estimated {
+                progress.total_resources = progress.processed_resources;
+            }
             progress.status = ReindexStatus::Completed;
             progress.completed_at = Some(chrono::Utc::now().to_rfc3339());
             progress.current_resource_type = None;
@@ -9360,13 +9472,27 @@ mod tests {
 
     fn recording_operation(
         source: Arc<dyn ReindexSource>,
-        target: Arc<RecordingTarget>,
+        target: Arc<dyn ReindexTarget>,
     ) -> Arc<ReindexOperation> {
         Arc::new(ReindexOperation::with_parts(
             source,
             vec![target],
             Arc::new(crate::search::TenantSearchRegistries::base_only()),
         ))
+    }
+
+    fn estimated_operation(
+        source: Arc<dyn ReindexSource>,
+        target: Arc<dyn ReindexTarget>,
+    ) -> Arc<ReindexOperation> {
+        Arc::new(
+            ReindexOperation::with_parts(
+                source,
+                vec![target],
+                Arc::new(crate::search::TenantSearchRegistries::base_only()),
+            )
+            .with_estimate_total(true),
+        )
     }
 
     async fn await_finished(op: &ReindexOperation, id: &str) -> ReindexProgress {
@@ -12042,6 +12168,577 @@ mod tests {
         backend.write_gate.add_permits(1);
         await_automatic_idle(&op).await;
         assert_eq!(ledger.await_cleared(3).await, vec!["m-1", "m-2", "m-3"]);
+    }
+
+    /// A source that records how often it is asked to count a type and how
+    /// often to estimate it — itself and every time-scoped view it hands
+    /// out, since a run with a floor reads through the view. It can also
+    /// fail every page fetch after a number of them.
+    struct CountingSource {
+        inner: Arc<dyn ReindexSource>,
+        count_calls: Arc<std::sync::atomic::AtomicUsize>,
+        estimate_calls: Arc<std::sync::atomic::AtomicUsize>,
+        /// What it answers an estimate with: `None` is a source that has no
+        /// cheap estimate.
+        estimate: Option<u64>,
+        /// When `true`, `estimate_resources` returns an error (e.g. a
+        /// statement timeout on the planner probe).
+        fail_estimate: bool,
+        /// How many page fetches succeed before every later one fails.
+        fail_after_pages: Option<usize>,
+        pages_served: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingSource {
+        /// Over a [`SinceSource`] of ten patients, `p0`..`p9`, answering every
+        /// estimate with `estimate`.
+        fn with_estimate(estimate: Option<u64>) -> Arc<Self> {
+            Self::build(estimate, false, None)
+        }
+
+        /// The same source, returning an error from every `estimate_resources`
+        /// call.
+        fn failing_estimate() -> Arc<Self> {
+            Self::build(None, true, None)
+        }
+
+        /// The same source, serving `pages` pages and failing the fetch of
+        /// every later one, with an optional source estimate.
+        fn failing_after_pages_with_estimate(pages: usize, estimate: Option<u64>) -> Arc<Self> {
+            Self::build(estimate, false, Some(pages))
+        }
+
+        fn build(
+            estimate: Option<u64>,
+            fail_estimate: bool,
+            fail_after_pages: Option<usize>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(SinceSource::new(10)),
+                count_calls: Arc::default(),
+                estimate_calls: Arc::default(),
+                estimate,
+                fail_estimate,
+                fail_after_pages,
+                pages_served: Arc::default(),
+            })
+        }
+
+        fn count_calls(&self) -> usize {
+            self.count_calls.load(Ordering::SeqCst)
+        }
+
+        fn estimate_calls(&self) -> usize {
+            self.estimate_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl ReindexSource for CountingSource {
+        async fn list_resource_types(&self, tenant: &TenantContext) -> StorageResult<Vec<String>> {
+            self.inner.list_resource_types(tenant).await
+        }
+
+        async fn count_resources(
+            &self,
+            tenant: &TenantContext,
+            resource_type: &str,
+        ) -> StorageResult<u64> {
+            self.count_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.count_resources(tenant, resource_type).await
+        }
+
+        async fn estimate_resources(
+            &self,
+            _tenant: &TenantContext,
+            _resource_type: &str,
+        ) -> StorageResult<Option<u64>> {
+            self.estimate_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_estimate {
+                return Err(crate::error::StorageError::Backend(
+                    crate::error::BackendError::Internal {
+                        backend_name: "test".to_string(),
+                        message: "injected estimate timeout".to_string(),
+                        source: None,
+                    },
+                ));
+            }
+            Ok(self.estimate)
+        }
+
+        async fn fetch_resources_page(
+            &self,
+            tenant: &TenantContext,
+            resource_type: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> StorageResult<ResourcePage> {
+            let page_no = self.pages_served.fetch_add(1, Ordering::SeqCst);
+            if self
+                .fail_after_pages
+                .is_some_and(|fail_at| page_no >= fail_at)
+            {
+                return Err(crate::error::StorageError::Backend(
+                    crate::error::BackendError::Internal {
+                        backend_name: "test".to_string(),
+                        message: "injected page fetch failure".to_string(),
+                        source: None,
+                    },
+                ));
+            }
+            self.inner
+                .fetch_resources_page(tenant, resource_type, cursor, limit)
+                .await
+        }
+
+        fn with_updated_since(
+            self: Arc<Self>,
+            since: DateTime<Utc>,
+        ) -> StorageResult<Arc<dyn ReindexSource>> {
+            Ok(Arc::new(Self {
+                inner: self.inner.clone().with_updated_since(since)?,
+                count_calls: self.count_calls.clone(),
+                estimate_calls: self.estimate_calls.clone(),
+                estimate: self.estimate,
+                fail_estimate: self.fail_estimate,
+                fail_after_pages: self.fail_after_pages,
+                pages_served: self.pages_served.clone(),
+            }))
+        }
+    }
+
+    /// A [`RecordingTarget`] that holds the write of one page (`pause_on_page`,
+    /// 0-based) until it is released, so a test can read the job's progress
+    /// while the run is in flight: it awaits `paused`, looks, and notifies
+    /// `release`.
+    struct GatedRecordingTarget {
+        inner: RecordingTarget,
+        pause_on_page: usize,
+        pages_seen: std::sync::atomic::AtomicUsize,
+        paused: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl GatedRecordingTarget {
+        fn new(pause_on_page: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: RecordingTarget::default(),
+                pause_on_page,
+                pages_seen: std::sync::atomic::AtomicUsize::new(0),
+                paused: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ReindexTarget for GatedRecordingTarget {
+        async fn delete_search_entries(
+            &self,
+            tenant: &TenantContext,
+            resource_type: &str,
+            resource_id: &str,
+        ) -> StorageResult<u64> {
+            self.inner
+                .delete_search_entries(tenant, resource_type, resource_id)
+                .await
+        }
+
+        async fn clear_search_index(&self, tenant: &TenantContext) -> StorageResult<u64> {
+            self.inner.clear_search_index(tenant).await
+        }
+
+        async fn clear_search_index_for_types(
+            &self,
+            tenant: &TenantContext,
+            resource_types: Option<&[String]>,
+        ) -> StorageResult<u64> {
+            self.inner
+                .clear_search_index_for_types(tenant, resource_types)
+                .await
+        }
+
+        async fn write_search_entries(
+            &self,
+            tenant: &TenantContext,
+            resource: &StoredResource,
+        ) -> StorageResult<usize> {
+            self.inner.write_search_entries(tenant, resource).await
+        }
+
+        async fn write_search_entries_page(
+            &self,
+            tenant: &TenantContext,
+            resources: &[StoredResource],
+        ) -> Vec<StorageResult<usize>> {
+            let page_no = self.pages_seen.fetch_add(1, Ordering::SeqCst);
+            if page_no == self.pause_on_page {
+                self.paused.notify_one();
+                self.release.notified().await;
+            }
+            self.inner
+                .write_search_entries_page(tenant, resources)
+                .await
+        }
+    }
+
+    /// A run over the patients stored from minute `from` on, two to a page.
+    fn window_request(from: u32) -> ReindexRequest {
+        ReindexRequest::for_types(["Patient"])
+            .with_updated_since(Some(at(from)))
+            .with_batch_size(2)
+    }
+
+    #[test]
+    fn percentage_is_unclamped_matching_base() {
+        // `ReindexProgress::percentage()` is the plain ratio, with no clamp.
+        // A run sized by an estimate keeps it at or below 100 by raising its
+        // own `total_resources`.
+        let mut progress = ReindexProgress::new("unclamped-test");
+        progress.total_resources = 1_000;
+        progress.processed_resources = 1_200;
+        assert_eq!(progress.percentage(), 120.0);
+        let params = progress.to_parameters();
+        let pct = params["parameter"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "percentage")
+            .and_then(|p| p["valueDecimal"].as_f64())
+            .unwrap();
+        assert_eq!(pct, 120.0);
+    }
+
+    #[tokio::test]
+    async fn an_underestimated_run_lifts_total_as_processed_passes_estimate_and_reconciles() {
+        // The window holds five resources and the source estimates two. Held on
+        // its third page, the run has processed four rows and lifted total to
+        // four so percentage stays <= 100 and dashboard sums never see
+        // processed > total.
+        let source = CountingSource::with_estimate(Some(2));
+        let target = GatedRecordingTarget::new(2);
+        let op = estimated_operation(source.clone(), target.clone());
+        let job = op
+            .start(named_tenant("est-under"), window_request(5), None)
+            .await
+            .unwrap();
+        target.paused.notified().await;
+        let mid = op.get_progress(&job).await.unwrap();
+        assert_eq!(mid.status, ReindexStatus::InProgress);
+        assert_eq!(mid.processed_resources, 4);
+        assert_eq!(
+            mid.total_resources, 4,
+            "opt-in estimated run must lift total when processed passes estimate"
+        );
+        assert_eq!(mid.percentage(), 100.0);
+        target.release.notify_one();
+
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.processed_resources, 5);
+        assert_eq!(
+            done.total_resources, 5,
+            "completed total must reconcile to actual processed resources"
+        );
+        assert_eq!(done.percentage(), 100.0);
+        assert_eq!(source.count_calls(), 0);
+        assert_eq!(source.estimate_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_overestimated_run_reports_estimate_and_reconciles_at_completion() {
+        // The window holds three resources and the source estimates twenty.
+        // Held on its second page, the run has processed two rows.
+        let source = CountingSource::with_estimate(Some(20));
+        let target = GatedRecordingTarget::new(1);
+        let op = estimated_operation(source.clone(), target.clone());
+        let job = op
+            .start(named_tenant("est-over"), window_request(7), None)
+            .await
+            .unwrap();
+        target.paused.notified().await;
+        let mid = op.get_progress(&job).await.unwrap();
+        assert_eq!(mid.status, ReindexStatus::InProgress);
+        assert_eq!(mid.total_resources, 20, "mid-run must report the estimate");
+        assert_eq!(mid.processed_resources, 2);
+        assert!((mid.percentage() - 10.0).abs() < 1e-6);
+        target.release.notify_one();
+
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.processed_resources, 3);
+        assert_eq!(
+            done.total_resources, 3,
+            "completed total must reconcile down to actual processed resources"
+        );
+        assert_eq!(done.percentage(), 100.0);
+        assert_eq!(source.count_calls(), 0);
+        assert_eq!(source.estimate_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_time_scoped_run_falls_back_to_count_when_source_has_no_estimator() {
+        let source = CountingSource::with_estimate(None);
+        let op = estimated_operation(source.clone(), Arc::new(RecordingTarget::default()));
+        let job = op
+            .start(named_tenant("src-no-est"), window_request(7), None)
+            .await
+            .unwrap();
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.total_resources, 3);
+        assert_eq!(done.processed_resources, 3);
+        assert_eq!(source.estimate_calls(), 1);
+        assert_eq!(source.count_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_time_scoped_run_survives_an_erroring_estimator() {
+        let source = CountingSource::failing_estimate();
+        let op = estimated_operation(source.clone(), Arc::new(RecordingTarget::default()));
+        let job = op
+            .start(named_tenant("src-err-est"), window_request(7), None)
+            .await
+            .unwrap();
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.processed_resources, 3);
+        assert_eq!(
+            done.total_resources, 3,
+            "an estimator error must not fail the run and must reconcile total on completion"
+        );
+        assert_eq!(source.estimate_calls(), 1);
+        assert_eq!(source.count_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_estimated_run_keeps_its_total_at_least_what_it_processed() {
+        // Cancelled on its third page, with four resources processed against a
+        // source estimate of one.
+        let source = CountingSource::with_estimate(Some(1));
+        let target = GatedRecordingTarget::new(2);
+        let op = estimated_operation(source.clone(), target.clone());
+        let (job, exit) = op
+            .start_tracked(named_tenant("est-cancel"), window_request(5), None)
+            .await
+            .unwrap();
+        target.paused.notified().await;
+        op.cancel(&job).await.unwrap();
+        target.release.notify_one();
+        let _ = exit.await;
+        let cancelled = op.get_progress(&job).await.unwrap();
+        assert_eq!(cancelled.status, ReindexStatus::Cancelled);
+        assert!(cancelled.processed_resources >= 4);
+        assert!(
+            cancelled.total_resources >= cancelled.processed_resources,
+            "cancelled estimated job must not report total < processed: {cancelled:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_estimated_run_keeps_its_total_at_least_what_it_processed() {
+        // Failed fetching its second page, with two resources processed against
+        // a source estimate of one.
+        let source = CountingSource::failing_after_pages_with_estimate(1, Some(1));
+        let op = estimated_operation(source, Arc::new(RecordingTarget::default()));
+        let (job, _exit) = op
+            .start_tracked(named_tenant("est-fail"), window_request(5), None)
+            .await
+            .unwrap();
+        let failed = await_finished(&op, &job).await;
+        assert_eq!(failed.status, ReindexStatus::Failed);
+        assert_eq!(failed.processed_resources, 2);
+        assert_eq!(
+            failed.total_resources, 2,
+            "failed estimated job must not report total < processed: {failed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_run_never_lifts_total_on_cancel_fail_or_late_write() {
+        // With `estimate_total == false`, a run whose `count_resources`
+        // returned less than it then processes (e.g. concurrent inserts after
+        // the upfront count) leaves `total_resources` alone on cancel, on
+        // failure and on late page writes.
+        struct UnderCountSource {
+            inner: SinceSource,
+            fail_after_pages: Option<usize>,
+            pages_served: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ReindexSource for UnderCountSource {
+            async fn list_resource_types(
+                &self,
+                tenant: &TenantContext,
+            ) -> StorageResult<Vec<String>> {
+                self.inner.list_resource_types(tenant).await
+            }
+
+            async fn count_resources(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+            ) -> StorageResult<u64> {
+                Ok(1)
+            }
+
+            async fn fetch_resources_page(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                cursor: Option<&str>,
+                limit: u32,
+            ) -> StorageResult<ResourcePage> {
+                let page_no = self.pages_served.fetch_add(1, Ordering::SeqCst);
+                if self.fail_after_pages.is_some_and(|n| page_no >= n) {
+                    return Err(crate::error::StorageError::Backend(
+                        crate::error::BackendError::Internal {
+                            backend_name: "test".to_string(),
+                            message: "injected page failure".to_string(),
+                            source: None,
+                        },
+                    ));
+                }
+                self.inner
+                    .fetch_resources_page(tenant, resource_type, cursor, limit)
+                    .await
+            }
+        }
+
+        // Failure path: total stays 1 even after processing 2 rows.
+        let fail_source = Arc::new(UnderCountSource {
+            inner: SinceSource::new(5),
+            fail_after_pages: Some(1),
+            pages_served: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let op = recording_operation(fail_source, Arc::new(RecordingTarget::default()));
+        let req = ReindexRequest::for_types(["Patient"]).with_batch_size(2);
+        let job = op
+            .start(named_tenant("default-no-lift-fail"), req.clone(), None)
+            .await
+            .unwrap();
+        let failed = await_finished(&op, &job).await;
+        assert_eq!(failed.status, ReindexStatus::Failed);
+        assert_eq!(failed.processed_resources, 2);
+        assert_eq!(
+            failed.total_resources, 1,
+            "default failed run must not lift total_resources"
+        );
+
+        // Cancel + late in-flight write path: total stays 1.
+        let cancel_source = Arc::new(UnderCountSource {
+            inner: SinceSource::new(5),
+            fail_after_pages: None,
+            pages_served: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let target = GatedRecordingTarget::new(1);
+        let op = recording_operation(cancel_source, target.clone());
+        let (job, exit) = op
+            .start_tracked(named_tenant("default-no-lift-cancel"), req, None)
+            .await
+            .unwrap();
+        target.paused.notified().await;
+        op.cancel(&job).await.unwrap();
+        target.release.notify_one();
+        let _ = exit.await;
+        let cancelled = op.get_progress(&job).await.unwrap();
+        assert_eq!(cancelled.status, ReindexStatus::Cancelled);
+        assert!(cancelled.processed_resources >= 2);
+        assert_eq!(
+            cancelled.total_resources, 1,
+            "default cancelled run must not lift total_resources"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_hook_sizes_a_time_scoped_rebuild_with_source_estimate_when_opted_in() {
+        let source = CountingSource::with_estimate(Some(10));
+        let target = GatedRecordingTarget::new(0);
+        let op = estimated_operation(source.clone(), target.clone());
+        let hook = ReindexOnFinish::new(op.clone());
+        hook.reindex_types_with_context(
+            &named_tenant("hook-est"),
+            vec!["Patient".to_string()],
+            since_context("m-est", Some(at(7))),
+        )
+        .await;
+        target.paused.notified().await;
+        let mid_jobs = op.list_jobs();
+        assert_eq!(mid_jobs.len(), 1);
+        assert_eq!(
+            mid_jobs[0].total_resources, 10,
+            "opt-in hook must report the source estimate while running"
+        );
+        target.release.notify_one();
+
+        await_automatic_idle(&op).await;
+        await_jobs_finished(&op).await;
+        assert_eq!(source.count_calls(), 0);
+        assert_eq!(source.estimate_calls(), 1);
+        let jobs = op.list_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].total_resources, 3);
+        assert_eq!(jobs[0].processed_resources, 3);
+        assert_eq!(*target.inner.written.lock(), ["p7", "p8", "p9"]);
+    }
+
+    #[tokio::test]
+    async fn default_time_scoped_run_uses_exact_count_not_source_estimate() {
+        // With `estimate_total` unset (false), a time-scoped run counts its
+        // resources up front and never calls `estimate_resources`.
+        let source = CountingSource::with_estimate(Some(17));
+        let target = GatedRecordingTarget::new(1);
+        let op = recording_operation(source.clone(), target.clone());
+        assert!(!op.estimate_total());
+        let job = op
+            .start(named_tenant("default-exact"), window_request(7), None)
+            .await
+            .unwrap();
+        target.paused.notified().await;
+        let mid = op.get_progress(&job).await.unwrap();
+        assert_eq!(mid.status, ReindexStatus::InProgress);
+        assert_eq!(
+            mid.total_resources, 3,
+            "default path must report the exact count from page 1"
+        );
+        assert_eq!(source.count_calls(), 1);
+        assert_eq!(source.estimate_calls(), 0);
+        target.release.notify_one();
+
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.total_resources, 3);
+        assert_eq!(done.processed_resources, 3);
+        assert_eq!(source.count_calls(), 1);
+        assert_eq!(source.estimate_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn default_hook_uses_exact_count_when_estimate_total_unset() {
+        let source = CountingSource::with_estimate(Some(17));
+        let target = GatedRecordingTarget::new(0);
+        let op = recording_operation(source.clone(), target.clone());
+        let hook = ReindexOnFinish::new(op.clone());
+        hook.reindex_types_with_context(
+            &named_tenant("hook-default-exact"),
+            vec!["Patient".to_string()],
+            since_context("m-default", Some(at(7))),
+        )
+        .await;
+        target.paused.notified().await;
+        let mid_jobs = op.list_jobs();
+        assert_eq!(mid_jobs.len(), 1);
+        assert_eq!(
+            mid_jobs[0].total_resources, 3,
+            "default hook must report the exact count"
+        );
+        target.release.notify_one();
+
+        await_automatic_idle(&op).await;
+        await_jobs_finished(&op).await;
+        assert_eq!(source.count_calls(), 1);
+        assert_eq!(source.estimate_calls(), 0);
     }
 
     async fn await_jobs_finished(op: &ReindexOperation) {

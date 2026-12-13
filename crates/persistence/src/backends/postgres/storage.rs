@@ -7455,6 +7455,45 @@ impl PostgresBackend {
         Ok(row.get::<_, i64>(0) as u64)
     }
 
+    /// The planner's estimate of what [`Self::count_reindex_since`] counts:
+    /// the rows it expects the same predicate to match, read from the plan
+    /// of an `EXPLAIN` that executes nothing. It comes from the table's
+    /// statistics, so it is as fresh as the last `ANALYZE`. Unlike the count
+    /// it keeps the session's statement timeout: there is no scan to wait
+    /// for. `None` when the plan carries no usable row count, which leaves
+    /// the caller to count.
+    async fn estimate_reindex_since(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        since: DateTime<Utc>,
+    ) -> StorageResult<Option<u64>> {
+        let client = self.get_client().await?;
+        // `SELECT 1` and not `COUNT(*)`: the plan of an aggregate estimates
+        // the one row it returns, not the rows it reads.
+        let row = client
+            .query_one(
+                "EXPLAIN (FORMAT JSON) SELECT 1 FROM resources
+                 WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+                   AND last_updated >= $3",
+                &[&tenant.tenant_id().as_str(), &resource_type, &since],
+            )
+            .await
+            .or_query_error("Failed to estimate resources")?;
+        // `[{"Plan": {"Plan Rows": <n>, ...}}]`: one statement, whose root
+        // node's row estimate is the statement's.
+        let explained: serde_json::Value = row.get(0);
+        let estimate = explained
+            .as_array()
+            .and_then(|statements| statements.first())
+            .and_then(|statement| statement.get("Plan"))
+            .and_then(|root| root.get("Plan Rows"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|rows| rows.is_finite() && *rows >= 0.0)
+            .map(|rows| rows.round() as u64);
+        Ok(estimate)
+    }
+
     /// One page of the time-scoped walk (#945 L3): the unranged
     /// `(last_updated, id)` walk, its cursor included, over rows stored at
     /// or after `since` only. A byte-capped page follows the unranged capped
@@ -7575,9 +7614,10 @@ impl PostgresBackend {
     }
 }
 
-/// A time-scoped view of a [`PostgresBackend`] (#945 L3): its count and
-/// pages read only rows whose `last_updated` is at or after `since`, in the
-/// unranged walk's own `(last_updated, id)` order with its own cursor.
+/// A time-scoped view of a [`PostgresBackend`] (#945 L3): its count, its
+/// estimate and its pages read only rows whose `last_updated` is at or after
+/// `since`, the pages in the unranged walk's own `(last_updated, id)` order
+/// with its own cursor.
 struct SincePostgresReindexSource {
     backend: Arc<PostgresBackend>,
     since: DateTime<Utc>,
@@ -7596,6 +7636,16 @@ impl ReindexSource for SincePostgresReindexSource {
     ) -> StorageResult<u64> {
         self.backend
             .count_reindex_since(tenant, resource_type, self.since)
+            .await
+    }
+
+    async fn estimate_resources(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+    ) -> StorageResult<Option<u64>> {
+        self.backend
+            .estimate_reindex_since(tenant, resource_type, self.since)
             .await
     }
 
