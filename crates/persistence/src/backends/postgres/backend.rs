@@ -356,6 +356,12 @@ pub struct PostgresConfig {
     /// When true, search indexing is offloaded to a secondary backend.
     #[serde(default)]
     pub search_offloaded: bool,
+
+    /// Whether full-mode PostgreSQL SELECT-subquery decorrelation is enabled
+    /// (wired from `ServerConfig::sof_pg_decorrelate` / `HFS_SOF_PG_DECORRELATE`,
+    /// default `false`).
+    #[serde(default = "default_sof_decorrelate")]
+    pub sof_decorrelate: bool,
 }
 
 /// `HFS_PG_SSL_MODE`: the minimum `sslmode` for every PostgreSQL connection
@@ -656,6 +662,10 @@ fn default_pool_wait_timeout_secs() -> u64 {
     10
 }
 
+fn default_sof_decorrelate() -> bool {
+    crate::sof::DEFAULT_SOF_PG_DECORRELATE
+}
+
 impl Debug for PostgresConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Destructured without `..` so a new field fails to compile until it
@@ -685,6 +695,7 @@ impl Debug for PostgresConfig {
             fhir_version,
             data_dir,
             search_offloaded,
+            sof_decorrelate,
         } = self;
         f.debug_struct("PostgresConfig")
             .field("host", host)
@@ -714,6 +725,7 @@ impl Debug for PostgresConfig {
             .field("fhir_version", fhir_version)
             .field("data_dir", data_dir)
             .field("search_offloaded", search_offloaded)
+            .field("sof_decorrelate", sof_decorrelate)
             .finish()
     }
 }
@@ -745,6 +757,7 @@ impl Default for PostgresConfig {
             fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_offloaded: false,
+            sof_decorrelate: default_sof_decorrelate(),
         }
     }
 }
@@ -2099,6 +2112,7 @@ impl PostgresBackend {
             tenant,
             query,
             prefilter,
+            self.config.sof_decorrelate,
         )
         .await
     }

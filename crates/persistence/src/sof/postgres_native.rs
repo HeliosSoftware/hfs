@@ -32,7 +32,7 @@ use helios_sof::sqlquery::{ColumnFhirType, QueryResult, SqlQueryError, SqlValue}
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::backends::postgres::tls::PostgresTlsConnector;
 use crate::core::sof_runner::{NativeRelationSource, NativeSqlQuery, PeekOrder, SofError};
@@ -40,11 +40,16 @@ use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
-use super::native_query::{NativeParam, compose, compose_with_prefilter, is_full_sql_query};
-use super::postgres::{
-    PgCancelGuard, PgParam, box_params, load_group_documents, load_group_documents_on_client,
+use super::native_query::{
+    ComposeOptions, ComposedQuery, NativeParam, compose_with_options, is_full_sql_query,
 };
-use super::prefilter::{PrefilterContext, PrefilterOutcome, resolve_pg_prefilter};
+use super::postgres::{
+    PgCancelGuard, PgParam, box_params, is_settled_db_error, load_group_documents,
+    load_group_documents_on_client,
+};
+use super::prefilter::{
+    PrefilterContext, PrefilterOutcome, TokenPrefilterCandidate, resolve_pg_prefilter,
+};
 
 /// Remaining whole milliseconds until `deadline`, or [`SqlQueryError::Timeout`]
 /// once the deadline has passed (or fewer than 1 ms remain, since PostgreSQL
@@ -101,7 +106,37 @@ fn has_non_sliced_view_where(query: &NativeSqlQuery) -> bool {
     })
 }
 
+/// The resource ids a token prefilter narrows `candidate` to, or `None` when
+/// the prefilter does not apply and the view is read whole.
+async fn resolve_prefilter_ids(
+    tx: &tokio_postgres::Transaction<'_>,
+    prefilter: &PrefilterContext,
+    tenant_id: &str,
+    requested_version: Option<FhirVersion>,
+    candidate: TokenPrefilterCandidate,
+    timeout_secs: u64,
+) -> Result<Option<Vec<String>>, SqlQueryError> {
+    match resolve_pg_prefilter(tx, prefilter, tenant_id, requested_version, &candidate).await {
+        Ok(PrefilterOutcome::Applied { ids }) => Ok(Some(ids)),
+        Ok(PrefilterOutcome::Fallback { .. }) => Ok(None),
+        Err(e) => Err(query_error(&e, timeout_secs)),
+    }
+}
+
+fn log_composed_query(tenant_id: &str, query: &NativeSqlQuery, sql: &str) {
+    debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
+    trace!(runner = "postgres-indb", sql = %sql, "composed SQL query");
+}
+
 /// Runs `query` for `tenant` as one read-only statement.
+///
+/// `decorrelate` (`HFS_SOF_PG_DECORRELATE`) opts a full-mode query into
+/// SELECT-subquery decorrelation. When it is `false`, or the rewrite left the
+/// statement alone, the statement is composed and executed exactly as written:
+/// no savepoint and no extra round trip. A statement the rewrite did change
+/// runs inside a savepoint, and if PostgreSQL rejects it with an SQL or data
+/// error the original SQL runs once in the same transaction, within the same
+/// time budget (see [`execute_attempt_in_savepoint`]).
 pub(super) async fn run_sql_query(
     pool: &Pool,
     tls: Option<&PostgresTlsConnector>,
@@ -109,6 +144,7 @@ pub(super) async fn run_sql_query(
     tenant: &TenantContext,
     query: NativeSqlQuery,
     prefilter: PrefilterContext,
+    decorrelate: bool,
 ) -> Result<QueryResult, SqlQueryError> {
     let peek = query.peek;
     let timeout = query.timeout;
@@ -124,7 +160,8 @@ pub(super) async fn run_sql_query(
             SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
         })?;
         let mut guard = PgCancelGuard::armed(client, tls.cloned());
-        let tx = guard
+        // `mut` only for the savepoint of a decorrelated statement.
+        let mut tx = guard
             .client_mut()
             .build_transaction()
             .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
@@ -148,35 +185,27 @@ pub(super) async fn run_sql_query(
             }
             return Err(query_error(&e, secs));
         }
-        let composed = match compose_with_prefilter(
+        let composed = match compose_with_options(
             SqlDialect::Postgres,
             fhir_version,
             &tenant_id,
             &query,
+            ComposeOptions { decorrelate },
             |refs| {
                 let tx: &tokio_postgres::Transaction<'_> = &tx;
                 async move {
                     load_group_documents_on_client(tx, group_tenant, stored_version, &refs).await
                 }
             },
-            |cand| {
-                let tx: &tokio_postgres::Transaction<'_> = &tx;
-                let prefilter = &prefilter;
-                async move {
-                    match resolve_pg_prefilter(
-                        tx,
-                        prefilter,
-                        group_tenant,
-                        requested_version,
-                        &cand,
-                    )
-                    .await
-                    {
-                        Ok(PrefilterOutcome::Applied { ids }) => Ok(Some(ids)),
-                        Ok(PrefilterOutcome::Fallback { .. }) => Ok(None),
-                        Err(e) => Err(query_error(&e, secs)),
-                    }
-                }
+            |candidate| {
+                resolve_prefilter_ids(
+                    &tx,
+                    &prefilter,
+                    group_tenant,
+                    requested_version,
+                    candidate,
+                    secs,
+                )
             },
         )
         .await
@@ -189,26 +218,79 @@ pub(super) async fn run_sql_query(
                 return Err(e);
             }
         };
-        if let Err(e) = apply_pg18_nestloop_guard(&tx, &query, composed.has_join).await {
-            if tx.rollback().await.is_ok() {
-                guard.disarm();
+        // `JIT_GUARD` is already set on this transaction, so only the
+        // nested-loop guard is still due.
+        let result = if composed.decorrelated {
+            log_composed_query(&tenant_id, &query, &composed.sql);
+            match execute_attempt_in_savepoint(
+                &mut tx,
+                composed,
+                &query,
+                Some(deadline),
+                false,
+                secs,
+                GuardKind::Pg18NestloopOnly,
+            )
+            .await
+            {
+                Ok(result) => Ok(result),
+                Err(AttemptError::Final(failure)) => Err(failure),
+                Err(AttemptError::FallbackEligible(pg_err)) => {
+                    log_decorrelate_fallback(&tenant_id, &pg_err);
+                    run_original_after_rollback(
+                        &tx,
+                        fhir_version,
+                        &tenant_id,
+                        &query,
+                        deadline,
+                        false,
+                        secs,
+                        GuardKind::Pg18NestloopOnly,
+                        |refs| {
+                            let tx: &tokio_postgres::Transaction<'_> = &tx;
+                            async move {
+                                load_group_documents_on_client(
+                                    tx,
+                                    group_tenant,
+                                    stored_version,
+                                    &refs,
+                                )
+                                .await
+                            }
+                        },
+                        |candidate| {
+                            resolve_prefilter_ids(
+                                &tx,
+                                &prefilter,
+                                group_tenant,
+                                requested_version,
+                                candidate,
+                                secs,
+                            )
+                        },
+                    )
+                    .await
+                }
             }
-            return Err(query_error(&e, secs));
-        }
-        debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
-        trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
-        let result = execute(
-            &tx,
-            &composed.sql,
-            composed.params,
-            query.max_rows,
-            timeout,
-            Some(deadline),
-            false,
-            secs,
-            query.peek_order,
-        )
-        .await;
+        } else {
+            async {
+                apply_pg18_nestloop_guard(&tx, &query, composed.has_join).await?;
+                log_composed_query(&tenant_id, &query, &composed.sql);
+                execute(
+                    &tx,
+                    &composed.sql,
+                    composed.params,
+                    query.max_rows,
+                    timeout,
+                    Some(deadline),
+                    false,
+                    secs,
+                    query.peek_order,
+                )
+                .await
+            }
+            .await
+        };
         if tx.rollback().await.is_ok() {
             guard.disarm();
         }
@@ -218,11 +300,12 @@ pub(super) async fn run_sql_query(
         });
     }
 
-    let composed = compose(
+    let composed = compose_with_options(
         SqlDialect::Postgres,
         fhir_version,
         &tenant_id,
         &query,
+        ComposeOptions { decorrelate },
         |refs| async move {
             let group_budget = match peek_deadline {
                 Some(deadline) => Some(
@@ -237,43 +320,84 @@ pub(super) async fn run_sql_query(
             };
             load_group_documents(pool, tls, group_tenant, stored_version, group_budget, &refs).await
         },
+        |_| async { Ok(None) },
     )
     .await?;
     if let Some(deadline) = peek_deadline {
         let _ = remaining_ms(deadline, secs)?;
     }
-    debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
-    trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
+    log_composed_query(&tenant_id, &query, &composed.sql);
 
     let client = pool.get().await.map_err(|e| {
         SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
     })?;
     let mut guard = PgCancelGuard::armed(client, tls.cloned());
-    let tx = guard
+    // `mut` only for the savepoint of a decorrelated statement.
+    let mut tx = guard
         .client_mut()
         .build_transaction()
         .read_only(true)
         .start()
         .await
         .map_err(|e| query_error(&e, secs))?;
-    if let Err(e) = apply_planner_guards(&tx, &query, composed.has_join).await {
-        if tx.rollback().await.is_ok() {
-            guard.disarm();
+    let result = if composed.decorrelated {
+        // The rewritten statement and its fallback share one time budget,
+        // counted from here.
+        let deadline = Instant::now() + timeout;
+        match execute_attempt_in_savepoint(
+            &mut tx,
+            composed,
+            &query,
+            Some(deadline),
+            query.peek,
+            secs,
+            GuardKind::Full,
+        )
+        .await
+        {
+            Ok(result) => Ok(result),
+            Err(AttemptError::Final(failure)) => Err(failure),
+            Err(AttemptError::FallbackEligible(pg_err)) => {
+                log_decorrelate_fallback(&tenant_id, &pg_err);
+                run_original_after_rollback(
+                    &tx,
+                    fhir_version,
+                    &tenant_id,
+                    &query,
+                    deadline,
+                    query.peek,
+                    secs,
+                    GuardKind::Full,
+                    |refs| {
+                        let tx: &tokio_postgres::Transaction<'_> = &tx;
+                        async move {
+                            load_group_documents_on_client(tx, group_tenant, stored_version, &refs)
+                                .await
+                        }
+                    },
+                    |_| async { Ok(None) },
+                )
+                .await
+            }
         }
-        return Err(query_error(&e, secs));
-    }
-    let result = execute(
-        &tx,
-        &composed.sql,
-        composed.params,
-        query.max_rows,
-        timeout,
-        peek_deadline,
-        query.peek,
-        secs,
-        query.peek_order,
-    )
-    .await;
+    } else {
+        async {
+            apply_planner_guards(&tx, &query, composed.has_join).await?;
+            execute(
+                &tx,
+                &composed.sql,
+                composed.params,
+                query.max_rows,
+                timeout,
+                peek_deadline,
+                query.peek,
+                secs,
+                query.peek_order,
+            )
+            .await
+        }
+        .await
+    };
     if tx.rollback().await.is_ok() {
         guard.disarm();
     }
@@ -292,6 +416,7 @@ pub(crate) async fn explain_sql_query(
     tenant: &TenantContext,
     query: NativeSqlQuery,
     prefilter: PrefilterContext,
+    decorrelate: bool,
 ) -> Result<Value, SqlQueryError> {
     let secs = query.timeout.as_secs();
     let tenant_id = tenant.tenant_id().to_string();
@@ -310,35 +435,27 @@ pub(crate) async fn explain_sql_query(
             .start()
             .await
             .map_err(|e| query_error(&e, secs))?;
-        let composed = match compose_with_prefilter(
+        let composed = match compose_with_options(
             SqlDialect::Postgres,
             fhir_version,
             &tenant_id,
             &query,
+            ComposeOptions { decorrelate },
             |refs| {
                 let tx: &tokio_postgres::Transaction<'_> = &tx;
                 async move {
                     load_group_documents_on_client(tx, group_tenant, stored_version, &refs).await
                 }
             },
-            |cand| {
-                let tx: &tokio_postgres::Transaction<'_> = &tx;
-                let prefilter = &prefilter;
-                async move {
-                    match resolve_pg_prefilter(
-                        tx,
-                        prefilter,
-                        group_tenant,
-                        requested_version,
-                        &cand,
-                    )
-                    .await
-                    {
-                        Ok(PrefilterOutcome::Applied { ids }) => Ok(Some(ids)),
-                        Ok(PrefilterOutcome::Fallback { .. }) => Ok(None),
-                        Err(e) => Err(query_error(&e, secs)),
-                    }
-                }
+            |candidate| {
+                resolve_prefilter_ids(
+                    &tx,
+                    &prefilter,
+                    group_tenant,
+                    requested_version,
+                    candidate,
+                    secs,
+                )
             },
         )
         .await
@@ -367,11 +484,12 @@ pub(crate) async fn explain_sql_query(
         return result.map_err(|e| query_error(&e, secs));
     }
 
-    let composed = compose(
+    let composed = compose_with_options(
         SqlDialect::Postgres,
         fhir_version,
         &tenant_id,
         &query,
+        ComposeOptions { decorrelate },
         |refs| async move {
             load_group_documents(
                 pool,
@@ -383,6 +501,7 @@ pub(crate) async fn explain_sql_query(
             )
             .await
         },
+        |_| async { Ok(None) },
     )
     .await?;
     let wrapped = wrap_peek_order(&composed.sql, query.peek_order, query.max_rows);
@@ -516,6 +635,7 @@ async fn apply_planner_guards_raw(
     tx.batch_execute(sql).await
 }
 
+#[derive(Debug)]
 enum Failure {
     Postgres(tokio_postgres::Error),
     Query(SqlQueryError),
@@ -525,6 +645,201 @@ impl From<tokio_postgres::Error> for Failure {
     fn from(e: tokio_postgres::Error) -> Self {
         Failure::Postgres(e)
     }
+}
+
+/// Which transaction-scoped planner settings a statement still needs before
+/// it runs.
+#[derive(Clone, Copy)]
+enum GuardKind {
+    /// The JIT thresholds and, when eligible, the PostgreSQL 18+ nested-loop
+    /// guard ([`apply_planner_guards`]).
+    Full,
+    /// Only the nested-loop guard: the transaction already set `JIT_GUARD`
+    /// when it started ([`apply_pg18_nestloop_guard`]).
+    Pg18NestloopOnly,
+}
+
+impl GuardKind {
+    async fn apply(
+        self,
+        tx: &tokio_postgres::Transaction<'_>,
+        query: &NativeSqlQuery,
+        composed_has_join: bool,
+    ) -> Result<(), tokio_postgres::Error> {
+        match self {
+            GuardKind::Full => apply_planner_guards(tx, query, composed_has_join).await,
+            GuardKind::Pg18NestloopOnly => {
+                apply_pg18_nestloop_guard(tx, query, composed_has_join).await
+            }
+        }
+    }
+}
+
+/// Why a decorrelated statement did not return a result.
+enum AttemptError {
+    /// Savepoint was rolled back cleanly after a fallback-eligible PostgreSQL
+    /// error; the caller should log and retry the original (non-decorrelated)
+    /// SQL once within the same transaction.
+    FallbackEligible(tokio_postgres::Error),
+    /// Non-retryable error (timeout, connection/shutdown error, query error).
+    Final(Failure),
+}
+
+/// Returns `true` when `e` is a settled PostgreSQL SQL/data error from a
+/// decorrelated statement that can safely be recovered by rolling back the
+/// savepoint and retrying the original SQL once.
+///
+/// Timeouts (`QUERY_CANCELED`), read-only violations, connection errors,
+/// shutdowns, and fatal errors are never retried.
+fn should_fallback_from_decorrelation(e: &tokio_postgres::Error) -> bool {
+    // An unsettled error leaves the session mid-statement or closed, where no
+    // `ROLLBACK TO SAVEPOINT` can run.
+    if !is_settled_db_error(e) {
+        return false;
+    }
+    let Some(db) = e.as_db_error() else {
+        return false;
+    };
+    is_decorrelate_fallback_sqlstate(db.code())
+}
+
+/// Whether `code` reports the statement's own SQL or data (the classes
+/// [`query_error`] maps to a database error, plus internal errors), which the
+/// rewrite may have caused and the original SQL may not hit.
+///
+/// A timeout is never retried: the original SQL is the slower plan, and the
+/// request's budget is already spent.
+fn is_decorrelate_fallback_sqlstate(code: &SqlState) -> bool {
+    if *code == SqlState::QUERY_CANCELED || *code == SqlState::READ_ONLY_SQL_TRANSACTION {
+        return false;
+    }
+    matches!(
+        &code.code()[..2],
+        "42" | "22" | "21" | "0A" | "54" | "2F" | "XX"
+    )
+}
+
+fn log_decorrelate_fallback(tenant_id: &str, pg_err: &tokio_postgres::Error) {
+    if let Some(db) = pg_err.as_db_error() {
+        warn!(
+            runner = "postgres-indb",
+            tenant = %tenant_id,
+            sqlstate = %db.code().code(),
+            error = %db.message(),
+            "decorrelated SQL query failed; retrying original SQL without decorrelation"
+        );
+    }
+}
+
+/// Runs a decorrelated statement inside `SAVEPOINT hfs_sof_dc`, so that an
+/// error it raises does not abort the surrounding read-only transaction.
+///
+/// The planner guards and the statement timeout are set inside the savepoint
+/// too: a rollback to it restores the settings the transaction had before the
+/// attempt. [`execute`] collects every row before it returns, so a failed
+/// attempt has delivered nothing by the time the caller falls back.
+#[allow(clippy::too_many_arguments)]
+async fn execute_attempt_in_savepoint(
+    tx: &mut tokio_postgres::Transaction<'_>,
+    composed: ComposedQuery,
+    query: &NativeSqlQuery,
+    deadline: Option<Instant>,
+    disable_parallel: bool,
+    timeout_secs: u64,
+    guards: GuardKind,
+) -> Result<QueryResult, AttemptError> {
+    let sp = tx
+        .savepoint("hfs_sof_dc")
+        .await
+        .map_err(|e| AttemptError::Final(Failure::Postgres(e)))?;
+    if let Err(e) = guards.apply(&sp, query, composed.has_join).await {
+        return Err(AttemptError::Final(Failure::Postgres(e)));
+    }
+    match execute(
+        &sp,
+        &composed.sql,
+        composed.params,
+        query.max_rows,
+        query.timeout,
+        deadline,
+        disable_parallel,
+        timeout_secs,
+        query.peek_order,
+    )
+    .await
+    {
+        Ok(qr) => {
+            sp.commit()
+                .await
+                .map_err(|e| AttemptError::Final(Failure::Postgres(e)))?;
+            Ok(qr)
+        }
+        Err(Failure::Postgres(pg_err)) if should_fallback_from_decorrelation(&pg_err) => {
+            sp.rollback()
+                .await
+                .map_err(|e| AttemptError::Final(Failure::Postgres(e)))?;
+            Err(AttemptError::FallbackEligible(pg_err))
+        }
+        Err(other) => Err(AttemptError::Final(other)),
+    }
+}
+
+/// Composes `query` again without decorrelation and runs it on `tx`, once the
+/// decorrelated attempt's savepoint has been rolled back.
+///
+/// The rollback undid the attempt's `SET LOCAL` settings, so `guards` are
+/// applied again. The statement gets what is left of `deadline`: the retry
+/// never extends the request's time budget, and with nothing left the request
+/// has timed out.
+#[allow(clippy::too_many_arguments)]
+async fn run_original_after_rollback<F, Fut, P, PFut>(
+    tx: &tokio_postgres::Transaction<'_>,
+    fhir_version: FhirVersion,
+    tenant_id: &str,
+    query: &NativeSqlQuery,
+    deadline: Instant,
+    disable_parallel: bool,
+    timeout_secs: u64,
+    guards: GuardKind,
+    load_groups: F,
+    resolve_prefilter: P,
+) -> Result<QueryResult, Failure>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<Value>, SofError>>,
+    P: Fn(TokenPrefilterCandidate) -> PFut,
+    PFut: Future<Output = Result<Option<Vec<String>>, SqlQueryError>>,
+{
+    let lookup_ms = remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?;
+    // `ROLLBACK TO SAVEPOINT` reverted the decorrelated attempt's
+    // `SET LOCAL statement_timeout`, so re-apply the remaining request budget
+    // before re-composition runs any group-document or prefilter lookups on `tx`.
+    tx.batch_execute(&format!("SET LOCAL statement_timeout = {lookup_ms}"))
+        .await?;
+    let original = compose_with_options(
+        SqlDialect::Postgres,
+        fhir_version,
+        tenant_id,
+        query,
+        ComposeOptions { decorrelate: false },
+        load_groups,
+        resolve_prefilter,
+    )
+    .await
+    .map_err(Failure::Query)?;
+    guards.apply(tx, query, original.has_join).await?;
+    execute(
+        tx,
+        &original.sql,
+        original.params,
+        query.max_rows,
+        query.timeout,
+        Some(deadline),
+        disable_parallel,
+        timeout_secs,
+        query.peek_order,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -908,6 +1223,40 @@ mod tests {
         let mut group = base.clone();
         group.filters.group = vec!["Group/1".into()];
         assert!(!should_disable_nestloop(&group, true));
+    }
+
+    #[test]
+    fn decorrelate_fallback_sqlstate_retries_sql_and_data_errors_only() {
+        for retryable in [
+            SqlState::SYNTAX_ERROR,
+            SqlState::UNDEFINED_COLUMN,
+            SqlState::AMBIGUOUS_COLUMN,
+            SqlState::DIVISION_BY_ZERO,
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            SqlState::CARDINALITY_VIOLATION,
+            SqlState::FEATURE_NOT_SUPPORTED,
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            SqlState::INTERNAL_ERROR,
+        ] {
+            assert!(
+                is_decorrelate_fallback_sqlstate(&retryable),
+                "expected {retryable:?} to trigger decorrelation fallback"
+            );
+        }
+        for non_retryable in [
+            SqlState::QUERY_CANCELED,
+            SqlState::READ_ONLY_SQL_TRANSACTION,
+            SqlState::ADMIN_SHUTDOWN,
+            SqlState::CRASH_SHUTDOWN,
+            SqlState::CONNECTION_FAILURE,
+            SqlState::DISK_FULL,
+            SqlState::OUT_OF_MEMORY,
+        ] {
+            assert!(
+                !is_decorrelate_fallback_sqlstate(&non_retryable),
+                "expected {non_retryable:?} NOT to trigger decorrelation fallback"
+            );
+        }
     }
 }
 
