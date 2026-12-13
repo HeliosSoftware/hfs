@@ -176,6 +176,19 @@ pub struct PostgresBackend {
     /// receipts when the stream began, avoiding per-batch `DELETE` queries on
     /// first-attempt passes. Never touched in default `all` mode.
     pub(super) clean_errors_only_files: CleanErrorsOnlyFiles,
+    /// Whether PostgreSQL bulk submit records per-entry rollback rows in
+    /// `bulk_submission_changes` (`HFS_BULK_SUBMIT_RECORD_CHANGES`, default `true`).
+    pub(super) bulk_submit_record_changes: bool,
+    /// Chunked expiry commits an intermediate status and needs matching readers.
+    pub(super) bulk_submit_chunked_purge: bool,
+    /// Skipping already-blank change rows also skips their locks and triggers.
+    pub(super) skip_null_purge_updates: bool,
+    /// Set once the lazy opt-in `bulk_submissions_untracked_changes` table is
+    /// known to exist in this database. Never set or created in default mode.
+    pub(super) untracked_changes_table_ready: Arc<AtomicBool>,
+    /// Serializes lazy creation of `bulk_submissions_untracked_changes` within
+    /// this process when `HFS_BULK_SUBMIT_RECORD_CHANGES=false`.
+    pub(super) untracked_changes_ddl_lock: Arc<tokio::sync::Mutex<()>>,
     /// Whether the `resource_fts` table exists, resolved once.
     ///
     /// The FTS write path used to ask `information_schema.tables` on every
@@ -1193,6 +1206,11 @@ impl PostgresBackend {
             clean_errors_only_files: Arc::new(std::sync::Mutex::new(
                 std::collections::HashSet::new(),
             )),
+            bulk_submit_record_changes: true,
+            bulk_submit_chunked_purge: false,
+            skip_null_purge_updates: false,
+            untracked_changes_table_ready: Arc::new(AtomicBool::new(false)),
+            untracked_changes_ddl_lock: Arc::new(tokio::sync::Mutex::new(())),
             fts_table_exists: Arc::new(std::sync::OnceLock::new()),
             reindex_admission: Arc::new(Semaphore::new(1)),
             reindex_width: 1,
@@ -1274,6 +1292,26 @@ impl PostgresBackend {
         mode: crate::core::BulkSubmitReceiptMode,
     ) -> Self {
         self.bulk_submit_receipt_mode = mode;
+        self
+    }
+
+    /// Selects whether PostgreSQL bulk submit records per-entry rollback rows in
+    /// `bulk_submission_changes` (`HFS_BULK_SUBMIT_RECORD_CHANGES`). Defaults
+    /// to `true`.
+    pub fn with_bulk_submit_record_changes(mut self, record_changes: bool) -> Self {
+        self.bulk_submit_record_changes = record_changes;
+        self
+    }
+
+    /// Opt into non-atomic submission expiry on all readers and writers.
+    pub fn with_bulk_submit_chunked_purge(mut self, enabled: bool) -> Self {
+        self.bulk_submit_chunked_purge = enabled;
+        self
+    }
+
+    /// Opt into skipping already-blank change rows during resource erasure.
+    pub fn with_skip_null_purge_updates(mut self, enabled: bool) -> Self {
+        self.skip_null_purge_updates = enabled;
         self
     }
 

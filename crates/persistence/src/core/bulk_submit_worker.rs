@@ -1357,6 +1357,9 @@ pub struct DefaultSubmitWorker<Js: ?Sized, Fetcher: ?Sized, Os: ?Sized> {
     skip_unchanged: bool,
     /// Which per-entry receipts are stored (`HFS_BULK_SUBMIT_RECEIPT_MODE`).
     receipt_mode: crate::core::BulkSubmitReceiptMode,
+    /// Whether per-entry rollback change records are recorded
+    /// (`HFS_BULK_SUBMIT_RECORD_CHANGES`).
+    record_changes: bool,
     /// Tripped on graceful shutdown; see [`Self::with_shutdown`].
     shutdown: tokio_util::sync::CancellationToken,
 }
@@ -2279,6 +2282,7 @@ where
             batch_writers: None,
             skip_unchanged: false,
             receipt_mode: crate::core::BulkSubmitReceiptMode::default(),
+            record_changes: true,
             shutdown: tokio_util::sync::CancellationToken::new(),
         }
     }
@@ -2429,6 +2433,13 @@ where
     /// (`HFS_BULK_SUBMIT_RECEIPT_MODE`).
     pub fn with_receipt_mode(mut self, receipt_mode: crate::core::BulkSubmitReceiptMode) -> Self {
         self.receipt_mode = receipt_mode;
+        self
+    }
+
+    /// Sets whether per-entry rollback change records are recorded
+    /// (`HFS_BULK_SUBMIT_RECORD_CHANGES`).
+    pub fn with_record_changes(mut self, record_changes: bool) -> Self {
+        self.record_changes = record_changes;
         self
     }
 
@@ -2710,6 +2721,7 @@ where
             .with_defer_indexing(self.defer_indexing)
             .with_skip_unchanged(self.skip_unchanged)
             .with_receipt_mode(self.receipt_mode)
+            .with_record_changes(self.record_changes)
             .with_byte_progress(progress.clone())
             .with_cancel(cancel.clone());
         let opts = match self.batch_size {

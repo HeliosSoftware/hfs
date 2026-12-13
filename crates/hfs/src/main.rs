@@ -1376,7 +1376,10 @@ async fn create_postgres_backend(
 
     Ok(PostgresBackend::new(backend_config)
         .await?
-        .with_bulk_submit_receipt_mode(config.bulk_submit.parsed_receipt_mode()))
+        .with_bulk_submit_receipt_mode(config.bulk_submit.parsed_receipt_mode())
+        .with_bulk_submit_record_changes(config.bulk_submit.record_changes)
+        .with_bulk_submit_chunked_purge(config.bulk_submit.chunked_purge)
+        .with_skip_null_purge_updates(config.bulk_submit.skip_null_purge_updates))
 }
 
 /// Maps a PostgreSQL pool snapshot onto the `/metrics` pool gauges (#1907).
@@ -4187,6 +4190,12 @@ fn spawn_submit_workers(
     if receipt_mode != helios_persistence::core::BulkSubmitReceiptMode::All {
         info!(receipt_mode = %receipt_mode, "Bulk submit receipt persistence mode configured");
     }
+    let record_changes = cfg.record_changes;
+    if !record_changes {
+        info!(
+            "Bulk submit rollback change recording disabled (HFS_BULK_SUBMIT_RECORD_CHANGES=false)"
+        );
+    }
     // #945 L3: the rebuild after a manifest covers what the manifest wrote,
     // not its types tenant-wide.
     let reindex_scoping = helios_persistence::core::DeferredReindexScoping {
@@ -4271,6 +4280,7 @@ fn spawn_submit_workers(
                     .with_max_line_bytes(max_line_bytes)
                     .with_skip_unchanged(skip_unchanged)
                     .with_receipt_mode(receipt_mode)
+                    .with_record_changes(record_changes)
                     .with_shutdown(shutdown.clone());
             if file_scheduling.independent_tasks {
                 worker = worker.with_independent_file_tasks();

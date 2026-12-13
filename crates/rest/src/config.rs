@@ -1337,6 +1337,14 @@ pub struct BulkSubmitConfig {
     /// Per-entry receipt persistence mode (`HFS_BULK_SUBMIT_RECEIPT_MODE`):
     /// `"all"` (default) or `"errors_only"`.
     pub receipt_mode: String,
+    /// Whether PostgreSQL bulk submit records per-entry rollback entries in
+    /// `bulk_submission_changes` (`HFS_BULK_SUBMIT_RECORD_CHANGES`). Defaults
+    /// to `true`.
+    pub record_changes: bool,
+    /// Whether PostgreSQL resource purges skip already-blank change rows.
+    pub skip_null_purge_updates: bool,
+    /// Whether PostgreSQL expires submissions in separately committed chunks.
+    pub chunked_purge: bool,
 }
 
 /// Prints the keys as `[redacted]` (#2149). Destructures every field, so a
@@ -1405,6 +1413,9 @@ impl fmt::Debug for BulkSubmitConfig {
             poll_rate_limit,
             poll_rate_window_secs,
             receipt_mode,
+            record_changes,
+            skip_null_purge_updates,
+            chunked_purge,
         } = self;
         f.debug_struct("BulkSubmitConfig")
             .field("enabled", enabled)
@@ -1486,6 +1497,9 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("poll_rate_limit", poll_rate_limit)
             .field("poll_rate_window_secs", poll_rate_window_secs)
             .field("receipt_mode", receipt_mode)
+            .field("record_changes", record_changes)
+            .field("skip_null_purge_updates", skip_null_purge_updates)
+            .field("chunked_purge", chunked_purge)
             .finish()
     }
 }
@@ -1561,6 +1575,9 @@ impl Default for BulkSubmitConfig {
             poll_rate_limit: 10,
             poll_rate_window_secs: 60,
             receipt_mode: "all".to_string(),
+            record_changes: true,
+            skip_null_purge_updates: false,
+            chunked_purge: false,
         }
     }
 }
@@ -1878,6 +1895,12 @@ impl BulkSubmitConfig {
             receipt_mode: env
                 .string("HFS_BULK_SUBMIT_RECEIPT_MODE")
                 .unwrap_or(d.receipt_mode),
+            record_changes: env.flag("HFS_BULK_SUBMIT_RECORD_CHANGES", d.record_changes),
+            skip_null_purge_updates: env.flag(
+                "HFS_BULK_SUBMIT_SKIP_NULL_PURGE_UPDATES",
+                d.skip_null_purge_updates,
+            ),
+            chunked_purge: env.flag("HFS_BULK_SUBMIT_CHUNKED_PURGE", d.chunked_purge),
         }
     }
 
@@ -5423,6 +5446,30 @@ mod tests {
         };
         let errs = cfg.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("RECEIPT_MODE")));
+    }
+
+    #[test]
+    fn test_bulk_submit_config_record_changes_default_and_env() {
+        let default = BulkSubmitConfig::default();
+        assert!(default.record_changes);
+
+        assert!(!default.chunked_purge);
+        assert!(!default.skip_null_purge_updates);
+        let mut env = EnvSettings::from_pairs([
+            ("HFS_BULK_SUBMIT_RECORD_CHANGES", "false"),
+            ("HFS_BULK_SUBMIT_CHUNKED_PURGE", "true"),
+            ("HFS_BULK_SUBMIT_SKIP_NULL_PURGE_UPDATES", "true"),
+        ]);
+        let cfg = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
+        assert!(!cfg.record_changes);
+        assert!(cfg.chunked_purge);
+        assert!(cfg.skip_null_purge_updates);
+        assert!(cfg.validate().is_ok());
+
+        let mut env_unset = EnvSettings::from_pairs([] as [(&str, &str); 0]);
+        assert!(
+            BulkSubmitConfig::read_env(&mut env_unset, BulkSubmitConfig::default()).record_changes
+        );
     }
 
     #[test]

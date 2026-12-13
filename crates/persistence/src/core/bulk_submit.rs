@@ -1078,6 +1078,15 @@ pub struct BulkProcessingOptions {
     /// reads it; the others store every receipt.
     #[serde(default)]
     pub receipt_mode: BulkSubmitReceiptMode,
+    /// Whether per-entry rollback change records are inserted into
+    /// `bulk_submission_changes` (`HFS_BULK_SUBMIT_RECORD_CHANGES`). Defaults
+    /// to `true`. Only the PostgreSQL backend reads it; when `false`, no change
+    /// rows are stored and rollback APIs reject the submission with a conflict.
+    #[serde(
+        default = "default_record_changes",
+        skip_serializing_if = "record_changes_enabled"
+    )]
+    pub record_changes: bool,
 }
 
 fn default_submit_batch_size() -> u32 {
@@ -1147,6 +1156,14 @@ fn default_allow_updates() -> bool {
     true
 }
 
+fn record_changes_enabled(enabled: &bool) -> bool {
+    *enabled
+}
+
+fn default_record_changes() -> bool {
+    true
+}
+
 impl Default for BulkProcessingOptions {
     fn default() -> Self {
         Self::new()
@@ -1172,12 +1189,20 @@ impl BulkProcessingOptions {
             batch_writers: default_batch_writers(),
             max_line_bytes: default_max_line_bytes(),
             receipt_mode: BulkSubmitReceiptMode::default(),
+            record_changes: default_record_changes(),
         }
     }
 
     /// Sets which per-entry receipts are stored (see [`Self::receipt_mode`]).
     pub fn with_receipt_mode(mut self, receipt_mode: BulkSubmitReceiptMode) -> Self {
         self.receipt_mode = receipt_mode;
+        self
+    }
+
+    /// Sets whether per-entry rollback change records are recorded (see
+    /// [`Self::record_changes`]).
+    pub fn with_record_changes(mut self, record_changes: bool) -> Self {
+        self.record_changes = record_changes;
         self
     }
 
@@ -2270,6 +2295,58 @@ mod tests {
         // Absent directive → replace (the pre-existing behavior).
         assert_eq!(ImportMode::default(), ImportMode::Replace);
         assert_eq!(ImportMode::Merge.as_str(), "merge");
+    }
+
+    #[test]
+    fn change_ids_share_the_process_uuid_sequence() {
+        for _ in 0..1_000 {
+            let before = Uuid::now_v7();
+            let change = SubmissionChange::create("m", "Patient", "p", "1");
+            let after = Uuid::now_v7();
+            let id = Uuid::parse_str(&change.change_id).unwrap();
+            assert!(before < id && id < after);
+        }
+    }
+
+    #[test]
+    fn default_processing_options_preserve_the_serialized_contract() {
+        let value = serde_json::to_value(BulkProcessingOptions::new()).unwrap();
+        assert!(value.get("record_changes").is_none());
+    }
+
+    #[test]
+    fn test_submission_change_ids_are_strictly_monotonic() {
+        let ids: Vec<String> = (0..5_000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    SubmissionChange::create("m1", "Patient", format!("p-{i}"), "1").change_id
+                } else {
+                    SubmissionChange::update(
+                        "m1",
+                        "Patient",
+                        format!("p-{i}"),
+                        "1",
+                        "2",
+                        serde_json::json!({"resourceType": "Patient"}),
+                    )
+                    .change_id
+                }
+            })
+            .collect();
+        for pair in ids.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "change_id must be strictly monotonic: {} >= {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(BulkProcessingOptions::new().record_changes);
+        assert!(
+            !BulkProcessingOptions::new()
+                .with_record_changes(false)
+                .record_changes
+        );
     }
 
     #[test]
