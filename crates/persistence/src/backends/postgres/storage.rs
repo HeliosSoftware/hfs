@@ -893,7 +893,9 @@ mod reindex_groups_tests {
         let lookahead_param = capped_params.len();
         capped_params.push(&limit);
         capped_params.push(&cap);
-        let capped_sql = reindex_id_range_capped_page_sql(&capped_bounds, lookahead_param);
+        let capped_sql = reindex_id_range_capped_page_sql(&capped_bounds, lookahead_param, false);
+        let capped_stored_sql =
+            reindex_id_range_capped_page_sql(&capped_bounds, lookahead_param, true);
 
         let mut count_params = base();
         let count_bounds = reindex_id_range_sql(&range, None, &mut count_params);
@@ -907,6 +909,7 @@ mod reindex_groups_tests {
             for (name, sql, params, sorts) in [
                 ("page", &page_sql, &page_params, false),
                 ("capped", &capped_sql, &capped_params, true),
+                ("capped_stored", &capped_stored_sql, &capped_params, true),
                 ("count", &count_sql, &count_params, false),
             ] {
                 let plan: Vec<String> = client
@@ -962,15 +965,16 @@ mod reindex_groups_tests {
 
     /// Right after a bulk load the statistics describe only the first type
     /// loaded (autoanalyze ran mid-load), so the next type is estimated at
-    /// about one row. The capped pages must still read their sizes and rows
-    /// by primary key: with joins the planner turned an under-estimated page
-    /// into a sequential scan of `resources` per page (a hash of the whole
-    /// type, or a nested loop walking the whole type once per key, past the
-    /// statement timeout at 100k per type).
+    /// about one row. Every capped page must still be one bounded index scan
+    /// that never reads `resources` a second time: when a page joined its
+    /// keys to their rows, the planner turned an under-estimated page into a
+    /// sequential scan of `resources` per page (a hash of the whole type, or
+    /// a nested loop walking the whole type once per key, past the statement
+    /// timeout at 100k per type).
     /// A database of its own, so no other test's ANALYZE refreshes the
     /// statistics under it.
     #[tokio::test]
-    async fn reindex_pages_probe_by_key_on_stale_statistics() {
+    async fn reindex_capped_pages_are_single_index_scans_on_stale_statistics() {
         let admin = backend(2).await;
         let dbname = format!("stale_stats_{}", uuid::Uuid::new_v4().simple());
         admin
@@ -1033,6 +1037,17 @@ mod reindex_groups_tests {
                 .expect("cursor row");
             (row.get(0), row.get(1))
         };
+        // The time-scoped statements' floor is the type's first row, so their
+        // window is the whole type and every page below is a full one.
+        let since_ts: DateTime<Utc> = client
+            .query_one(
+                "SELECT min(last_updated) FROM resources
+                 WHERE tenant_id = 'stale' AND resource_type = 'Observation'",
+                &[],
+            )
+            .await
+            .expect("since row")
+            .get(0);
         let cursor_id = cursor_id.as_str();
         let (lookahead, limit, cap) = (1001i64, 1000i64, "33554432".to_string());
         let range = ReindexIdRange {
@@ -1045,7 +1060,8 @@ mod reindex_groups_tests {
         ranged_params.push(&lookahead);
         let lookahead_param = ranged_params.len();
         ranged_params.extend([&limit as &(dyn tokio_postgres::types::ToSql + Sync), &cap]);
-        let ranged_sql = reindex_id_range_capped_page_sql(&bounds, lookahead_param);
+        let ranged_sql = reindex_id_range_capped_page_sql(&bounds, lookahead_param, false);
+        let ranged_stored_sql = reindex_id_range_capped_page_sql(&bounds, lookahead_param, true);
         let continuation_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
             &tenant_id,
             &resource_type,
@@ -1057,6 +1073,24 @@ mod reindex_groups_tests {
         ];
         let initial_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
             vec![&tenant_id, &resource_type, &lookahead, &limit, &cap];
+        let since_initial_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &since_ts,
+            &lookahead,
+            &limit,
+            &cap,
+        ];
+        let since_continuation_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &cursor_ts,
+            &cursor_id,
+            &since_ts,
+            &lookahead,
+            &limit,
+            &cap,
+        ];
         for mode in ["force_custom_plan", "force_generic_plan"] {
             client
                 .batch_execute(&format!("SET plan_cache_mode = {mode}"))
@@ -1064,11 +1098,42 @@ mod reindex_groups_tests {
                 .expect("plan cache mode");
             for (name, sql, params) in [
                 ("ranged", ranged_sql.as_str(), &ranged_params),
+                ("ranged_stored", ranged_stored_sql.as_str(), &ranged_params),
                 ("initial", REINDEX_CAPPED_INITIAL_SQL, &initial_params),
+                (
+                    "initial_stored",
+                    REINDEX_CAPPED_INITIAL_STORED_SQL,
+                    &initial_params,
+                ),
                 (
                     "continuation",
                     REINDEX_CAPPED_CONTINUATION_SQL,
                     &continuation_params,
+                ),
+                (
+                    "continuation_stored",
+                    REINDEX_CAPPED_CONTINUATION_STORED_SQL,
+                    &continuation_params,
+                ),
+                (
+                    "since_initial",
+                    REINDEX_SINCE_CAPPED_INITIAL_SQL,
+                    &since_initial_params,
+                ),
+                (
+                    "since_initial_stored",
+                    REINDEX_SINCE_CAPPED_INITIAL_STORED_SQL,
+                    &since_initial_params,
+                ),
+                (
+                    "since_continuation",
+                    REINDEX_SINCE_CAPPED_CONTINUATION_SQL,
+                    &since_continuation_params,
+                ),
+                (
+                    "since_continuation_stored",
+                    REINDEX_SINCE_CAPPED_CONTINUATION_STORED_SQL,
+                    &since_continuation_params,
                 ),
             ] {
                 let plan: Vec<String> = client
@@ -1083,23 +1148,12 @@ mod reindex_groups_tests {
                     !text.contains("Seq Scan on resources"),
                     "{mode} {name}: a page on stale statistics scans the whole table\n{text}"
                 );
-                // Every primary-key read is a probe for one key, never a walk
-                // of the type's whole key prefix with the id as a join filter
-                // (the plan that timed out: 1,000 keys x 100k rows).
-                for (at, _) in plan
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, line)| line.contains("using resources_pkey on resources"))
-                {
-                    let cond = plan[at + 1..]
-                        .iter()
-                        .find(|line| line.trim_start().starts_with("Index Cond:"))
-                        .unwrap_or_else(|| panic!("{mode} {name}: no index condition\n{text}"));
-                    assert!(
-                        cond.contains("(id = "),
-                        "{mode} {name}: a primary-key read is not a probe by id\n{text}"
-                    );
-                }
+                // One scan fetches the page: nothing reads `resources` again
+                // by primary key, for a row's size or for its body.
+                assert!(
+                    !text.contains("resources_pkey"),
+                    "{mode} {name}: a capped page reads resources again by primary key\n{text}"
+                );
                 let rows = client.query(sql, params).await.expect("page");
                 assert!(rows.len() >= 999, "{mode} {name}: a full page");
             }
@@ -1232,10 +1286,13 @@ mod reindex_groups_tests {
                     .map(|row| row.get(0))
                     .collect();
                 let text = plan.join("\n");
-                // The keys walk must seek on a (tenant_id, [resource_type,]
+                // The page walk must seek on a (tenant_id, [resource_type,]
                 // last_updated, …) index: `idx_resources_search`, or the
                 // planner's alternative `idx_resources_updated` on a small
-                // table. Either way the floor must be an index bound.
+                // table. On the time-scoped statements the `since` floor alone
+                // already puts a `last_updated >=` bound in `Index Cond:`, so
+                // for them `removed <= 1` below is what proves the seek starts
+                // at the cursor's timestamp and does not walk up from `since`.
                 let scan = plan
                     .iter()
                     .position(|line| {
@@ -1269,7 +1326,11 @@ mod reindex_groups_tests {
                 );
                 assert!(
                     !text.contains("Seq Scan on resources"),
-                    "{mode} {name}: the page's size lookup scans the whole table\n{text}"
+                    "{mode} {name}: the page scans the whole table\n{text}"
+                );
+                assert!(
+                    !text.contains("resources_pkey"),
+                    "{mode} {name}: the page reads resources again by primary key\n{text}"
                 );
                 let rows = client.query(sql, params).await.expect("page");
                 assert_eq!(
@@ -6505,59 +6566,96 @@ pub(super) fn parse_resource_url(url: &str) -> StorageResult<(String, String)> {
 /// Maximum number of distinct resource IDs bound in one reindex lookup.
 const REINDEX_IDS_QUERY_SIZE: usize = 1000;
 
-// Size only the count-limited keys, then fetch bodies only for the admitted
-// prefix. MATERIALIZED keeps the count-limited keys and the ranked window
-// result fixed before the byte filter; without the ranked fence PostgreSQL 16
-// can return a row whose ordinal exceeds the count limit. The lookahead key
-// makes end-of-type exact.
-// Every capped page reads its keys' sizes, and then its rows, through
-// per-key primary-key probes (a scalar subquery, and a `LATERAL … LIMIT 1`
-// the planner cannot flatten) rather than joins. With joins the planner was
-// free to pick the join order and method from the statistics, and right
-// after a bulk load those are stale: autoanalyze ran while only the first
-// type was loaded, so a later type is estimated at ~1 row and the page
-// became a hash of the whole type (1.25 s per page on the 72k mix) or a
-// nested loop over a sequential scan (past the 30 s statement timeout at
-// 100k resources per type). The probes are plan-independent; the key is the
-// primary key, so within the statement's snapshot each probe returns
-// exactly the joined row.
-const REINDEX_CAPPED_INITIAL_SQL: &str = r#"
-/* hfs_reindex_capped_initial */
-WITH keys AS MATERIALIZED (
-    SELECT id, last_updated FROM resources
-    WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
-    ORDER BY last_updated ASC, id ASC LIMIT $3
-),
-sizes AS MATERIALIZED (
-    SELECT k.id, k.last_updated, (
-        SELECT octet_length(r.data::text)::bigint FROM resources r
-        WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = k.id
-    ) AS content_bytes
-    FROM keys k
-),
-ranked AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes,
-           row_number() OVER (ORDER BY last_updated, id) AS ordinal,
+/// Defines one byte-capped page statement under both of its size measures,
+/// from a single copy of its text: `$head`, the size expression, `$tail`.
+/// `$decoded` sizes a row by `octet_length(data::text)`; `$stored` sizes it
+/// by `pg_column_size(data)` and carries `$marker` with a `_stored` suffix,
+/// so the two stay apart in `pg_stat_statements`.
+macro_rules! capped_page_sql {
+    (
+        $(#[$attr:meta])*
+        $decoded:ident,
+        $stored:ident,
+        $marker:literal,
+        $head:literal,
+        $tail:literal $(,)?
+    ) => {
+        $(#[$attr])*
+        const $decoded: &str = concat!(
+            "\n/* ",
+            $marker,
+            " */\n",
+            $head,
+            "octet_length(data::text)::bigint",
+            $tail
+        );
+        const $stored: &str = concat!(
+            "\n/* ",
+            $marker,
+            "_stored */\n",
+            $head,
+            "pg_column_size(data)::bigint",
+            $tail
+        );
+    };
+}
+
+// A byte-capped page is one scan of `resources`. `page` reads the lookahead
+// window, `limit + 1` rows in keyset order, bodies included; `ranked` numbers
+// those rows and keeps a running total of their sizes; the outer query
+// returns the prefix that fits the count limit and the byte cap. The first
+// row is always admitted, so a row larger than the cap still advances the
+// walk. `has_more` is true when the window holds a row the page did not
+// admit, and the lookahead row makes that exact at the end of the type.
+//
+// By default a row's size is `octet_length(data::text)`: the decoded JSON text
+// byte length, matching SQLite/MongoDB and preserving the decoded-memory bound
+// of `HFS_REINDEX_BATCH_BYTES`. When `HFS_PG_REINDEX_STORED_BYTES_CAP=true` is
+// opted into, the `*_STORED_SQL` variants instead size rows by
+// `pg_column_size(data)` (stored bytes after TOAST compression), reading only
+// the value header / 18-byte TOAST pointer so unadmitted wide rows are never
+// detoasted.
+//
+// Neither variant ever joins back to `resources`, so the planner has no join
+// order or method to choose. That matters right after a bulk load, when the
+// statistics are stale: autoanalyze ran while only the first type was loaded,
+// so a later type is estimated at about one row, and a page that joined its
+// keys to their rows became a hash of the whole type or a nested loop over a
+// sequential scan.
+//
+// MATERIALIZED fixes the ranked window before the count and byte filter;
+// without that fence PostgreSQL 16 can return a row whose ordinal exceeds the
+// count limit.
+capped_page_sql!(
+    REINDEX_CAPPED_INITIAL_SQL,
+    REINDEX_CAPPED_INITIAL_STORED_SQL,
+    "hfs_reindex_capped_initial",
+    r#"WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+           row_number() OVER (ORDER BY last_updated ASC, id ASC) AS ordinal,
            sum(content_bytes) OVER (
-               ORDER BY last_updated, id ROWS UNBOUNDED PRECEDING
+               ORDER BY last_updated ASC, id ASC ROWS UNBOUNDED PRECEDING
            ) AS running_bytes
-    FROM sizes
-),
-admitted AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes FROM ranked
-    WHERE ordinal <= $4 AND (ordinal = 1 OR running_bytes <= $5::text::numeric)
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               "#,
+    r#" AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+        ORDER BY last_updated ASC, id ASC LIMIT $3
+    ) page
 )
-SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version,
-       a.content_bytes,
-       (SELECT count(*) FROM sizes) > (SELECT count(*) FROM admitted) AS has_more
-FROM admitted a
-CROSS JOIN LATERAL (
-    SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version FROM resources r
-    WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = a.id
-    LIMIT 1
-) r
-ORDER BY a.last_updated ASC, a.id ASC
-"#;
+SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > $4
+              OR (ordinal > 1 AND running_bytes > $5::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= $4 AND (ordinal = 1 OR running_bytes <= $5::text::numeric)
+ORDER BY ordinal ASC
+"#
+);
 
 // The keyset continuation carries a redundant `last_updated >= $3` next to
 // the `(last_updated, id)` tuple comparison: the planner turns the simple
@@ -6565,45 +6663,38 @@ ORDER BY a.last_updated ASC, a.id ASC
 // alone stays a filter, so without it every page re-walks the slice from its
 // start and discards everything before the cursor (page p costs O(p); a
 // 7.3 M type walks ~N²/2000 entries over its rebuild). Same rows either way.
-const REINDEX_CAPPED_CONTINUATION_SQL: &str = r#"
-/* hfs_reindex_capped_continuation */
-WITH keys AS MATERIALIZED (
-    SELECT id, last_updated FROM resources
-    WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
-      AND last_updated >= $3
-      AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
-    ORDER BY last_updated ASC, id ASC LIMIT $5
-),
-sizes AS MATERIALIZED (
-    SELECT k.id, k.last_updated, (
-        SELECT octet_length(r.data::text)::bigint FROM resources r
-        WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = k.id
-    ) AS content_bytes
-    FROM keys k
-),
-ranked AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes,
-           row_number() OVER (ORDER BY last_updated, id) AS ordinal,
+capped_page_sql!(
+    REINDEX_CAPPED_CONTINUATION_SQL,
+    REINDEX_CAPPED_CONTINUATION_STORED_SQL,
+    "hfs_reindex_capped_continuation",
+    r#"WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+           row_number() OVER (ORDER BY last_updated ASC, id ASC) AS ordinal,
            sum(content_bytes) OVER (
-               ORDER BY last_updated, id ROWS UNBOUNDED PRECEDING
+               ORDER BY last_updated ASC, id ASC ROWS UNBOUNDED PRECEDING
            ) AS running_bytes
-    FROM sizes
-),
-admitted AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes FROM ranked
-    WHERE ordinal <= $6 AND (ordinal = 1 OR running_bytes <= $7::text::numeric)
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               "#,
+    r#" AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+          AND last_updated >= $3
+          AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
+        ORDER BY last_updated ASC, id ASC LIMIT $5
+    ) page
 )
-SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version,
-       a.content_bytes,
-       (SELECT count(*) FROM sizes) > (SELECT count(*) FROM admitted) AS has_more
-FROM admitted a
-CROSS JOIN LATERAL (
-    SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version FROM resources r
-    WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = a.id
-    LIMIT 1
-) r
-ORDER BY a.last_updated ASC, a.id ASC
-"#;
+SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > $6
+              OR (ordinal > 1 AND running_bytes > $7::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= $6 AND (ordinal = 1 OR running_bytes <= $7::text::numeric)
+ORDER BY ordinal ASC
+"#
+);
 
 /// The uncapped keyset continuation, with the same redundant
 /// `last_updated >= $3` index bound as [`REINDEX_CAPPED_CONTINUATION_SQL`].
@@ -6650,89 +6741,75 @@ WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
 ORDER BY last_updated ASC, id ASC LIMIT $6
 "#;
 
-// Same per-key primary-key probes as REINDEX_CAPPED_*_SQL (plan-independent
-// on the stale statistics right after a bulk load), plus the floor.
-const REINDEX_SINCE_CAPPED_INITIAL_SQL: &str = r#"
-/* hfs_reindex_since_capped_initial */
-WITH keys AS MATERIALIZED (
-    SELECT id, last_updated FROM resources
-    WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
-      AND last_updated >= $3
-    ORDER BY last_updated ASC, id ASC LIMIT $4
-),
-sizes AS MATERIALIZED (
-    SELECT k.id, k.last_updated, (
-        SELECT octet_length(r.data::text)::bigint FROM resources r
-        WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = k.id
-    ) AS content_bytes
-    FROM keys k
-),
-ranked AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes,
-           row_number() OVER (ORDER BY last_updated, id) AS ordinal,
+// The single-scan capped page of REINDEX_CAPPED_*_SQL (same size measure, same
+// admission rule), plus the `since` floor.
+capped_page_sql!(
+    REINDEX_SINCE_CAPPED_INITIAL_SQL,
+    REINDEX_SINCE_CAPPED_INITIAL_STORED_SQL,
+    "hfs_reindex_since_capped_initial",
+    r#"WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+           row_number() OVER (ORDER BY last_updated ASC, id ASC) AS ordinal,
            sum(content_bytes) OVER (
-               ORDER BY last_updated, id ROWS UNBOUNDED PRECEDING
+               ORDER BY last_updated ASC, id ASC ROWS UNBOUNDED PRECEDING
            ) AS running_bytes
-    FROM sizes
-),
-admitted AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes FROM ranked
-    WHERE ordinal <= $5 AND (ordinal = 1 OR running_bytes <= $6::text::numeric)
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               "#,
+    r#" AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+          AND last_updated >= $3
+        ORDER BY last_updated ASC, id ASC LIMIT $4
+    ) page
 )
-SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version,
-       a.content_bytes,
-       (SELECT count(*) FROM sizes) > (SELECT count(*) FROM admitted) AS has_more
-FROM admitted a
-CROSS JOIN LATERAL (
-    SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version FROM resources r
-    WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = a.id
-    LIMIT 1
-) r
-ORDER BY a.last_updated ASC, a.id ASC
-"#;
+SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > $5
+              OR (ordinal > 1 AND running_bytes > $6::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= $5 AND (ordinal = 1 OR running_bytes <= $6::text::numeric)
+ORDER BY ordinal ASC
+"#
+);
 
-/// The capped time-scoped continuation: its `keys` walk carries the two
-/// `last_updated` bounds of [`REINDEX_SINCE_CONTINUATION_SQL`].
-const REINDEX_SINCE_CAPPED_CONTINUATION_SQL: &str = r#"
-/* hfs_reindex_since_capped_continuation */
-WITH keys AS MATERIALIZED (
-    SELECT id, last_updated FROM resources
-    WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
-      AND last_updated >= $5
-      AND last_updated >= $3
-      AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
-    ORDER BY last_updated ASC, id ASC LIMIT $6
-),
-sizes AS MATERIALIZED (
-    SELECT k.id, k.last_updated, (
-        SELECT octet_length(r.data::text)::bigint FROM resources r
-        WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = k.id
-    ) AS content_bytes
-    FROM keys k
-),
-ranked AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes,
-           row_number() OVER (ORDER BY last_updated, id) AS ordinal,
+capped_page_sql!(
+    /// The capped time-scoped continuation: its `page` walk carries the two
+    /// `last_updated` bounds of [`REINDEX_SINCE_CONTINUATION_SQL`].
+    REINDEX_SINCE_CAPPED_CONTINUATION_SQL,
+    REINDEX_SINCE_CAPPED_CONTINUATION_STORED_SQL,
+    "hfs_reindex_since_capped_continuation",
+    r#"WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+           row_number() OVER (ORDER BY last_updated ASC, id ASC) AS ordinal,
            sum(content_bytes) OVER (
-               ORDER BY last_updated, id ROWS UNBOUNDED PRECEDING
+               ORDER BY last_updated ASC, id ASC ROWS UNBOUNDED PRECEDING
            ) AS running_bytes
-    FROM sizes
-),
-admitted AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes FROM ranked
-    WHERE ordinal <= $7 AND (ordinal = 1 OR running_bytes <= $8::text::numeric)
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               "#,
+    r#" AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+          AND last_updated >= $5
+          AND last_updated >= $3
+          AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
+        ORDER BY last_updated ASC, id ASC LIMIT $6
+    ) page
 )
-SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version,
-       a.content_bytes,
-       (SELECT count(*) FROM sizes) > (SELECT count(*) FROM admitted) AS has_more
-FROM admitted a
-CROSS JOIN LATERAL (
-    SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version FROM resources r
-    WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = a.id
-    LIMIT 1
-) r
-ORDER BY a.last_updated ASC, a.id ASC
-"#;
+SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > $7
+              OR (ordinal > 1 AND running_bytes > $8::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= $7 AND (ordinal = 1 OR running_bytes <= $8::text::numeric)
+ORDER BY ordinal ASC
+"#
+);
 
 /// The `(last_updated, id)` keyset cursor of the unranged and time-scoped
 /// walks, `"<rfc3339>|<id>"`. A token with any other component count
@@ -7059,9 +7136,14 @@ impl ReindexSource for PostgresBackend {
         let count_limit = i64::from(limit);
         let byte_cap = max_bytes.to_string();
         let rows = if let (Some(ts), Some(id)) = (&cursor_ts, &cursor_id) {
+            let sql = if self.reindex_stored_bytes_cap {
+                REINDEX_CAPPED_CONTINUATION_STORED_SQL
+            } else {
+                REINDEX_CAPPED_CONTINUATION_SQL
+            };
             query_cached(
                 &client,
-                REINDEX_CAPPED_CONTINUATION_SQL,
+                sql,
                 &[
                     &tenant_id,
                     &resource_type,
@@ -7074,9 +7156,14 @@ impl ReindexSource for PostgresBackend {
             )
             .await
         } else {
+            let sql = if self.reindex_stored_bytes_cap {
+                REINDEX_CAPPED_INITIAL_STORED_SQL
+            } else {
+                REINDEX_CAPPED_INITIAL_SQL
+            };
             query_cached(
                 &client,
-                REINDEX_CAPPED_INITIAL_SQL,
+                sql,
                 &[
                     &tenant_id,
                     &resource_type,
@@ -7187,7 +7274,11 @@ impl PostgresBackend {
             let lookahead_param = params.len();
             params.push(&count_limit);
             params.push(&byte_cap);
-            reindex_id_range_capped_page_sql(&bounds, lookahead_param)
+            reindex_id_range_capped_page_sql(
+                &bounds,
+                lookahead_param,
+                self.reindex_stored_bytes_cap,
+            )
         };
 
         let client = self.get_client().await?;
@@ -7282,44 +7373,50 @@ fn reindex_id_range_page_sql(bounds: &str, limit_param: usize) -> String {
 /// the unranged capped page's statement in id order. Binds the lookahead
 /// (`limit + 1`) at `${lookahead_param}`, then the page size and the byte cap
 /// in the two parameters after it.
-fn reindex_id_range_capped_page_sql(bounds: &str, lookahead_param: usize) -> String {
+fn reindex_id_range_capped_page_sql(
+    bounds: &str,
+    lookahead_param: usize,
+    stored_bytes_cap: bool,
+) -> String {
     let count_param = lookahead_param + 1;
     let cap_param = lookahead_param + 2;
+    let (marker, size_expr) = if stored_bytes_cap {
+        (
+            "hfs_reindex_id_range_capped_stored",
+            "pg_column_size(data)::bigint",
+        )
+    } else {
+        (
+            "hfs_reindex_id_range_capped",
+            "octet_length(data::text)::bigint",
+        )
+    };
     format!(
-        r#"/* hfs_reindex_id_range_capped */
-WITH keys AS MATERIALIZED (
-    SELECT id FROM resources
-    WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE{bounds}
-    ORDER BY id COLLATE "C" LIMIT ${lookahead_param}
-),
-sizes AS MATERIALIZED (
-    SELECT k.id, (
-        SELECT octet_length(r.data::text)::bigint FROM resources r
-        WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = k.id
-    ) AS content_bytes
-    FROM keys k
-),
-ranked AS MATERIALIZED (
-    SELECT id,
+        r#"/* {marker} */
+WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version,
            row_number() OVER (ORDER BY id COLLATE "C") AS ordinal,
            sum(content_bytes) OVER (
                ORDER BY id COLLATE "C" ROWS UNBOUNDED PRECEDING
            ) AS running_bytes
-    FROM sizes
-),
-admitted AS MATERIALIZED (
-    SELECT id FROM ranked
-    WHERE ordinal <= ${count_param} AND (ordinal = 1 OR running_bytes <= ${cap_param}::text::numeric)
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               {size_expr} AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE{bounds}
+        ORDER BY id COLLATE "C" LIMIT ${lookahead_param}
+    ) page
 )
-SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version,
-       (SELECT count(*) FROM sizes) > (SELECT count(*) FROM admitted) AS has_more
-FROM admitted a
-CROSS JOIN LATERAL (
-    SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version FROM resources r
-    WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = a.id
-    LIMIT 1
-) r
-ORDER BY a.id COLLATE "C"
+SELECT id, version_id, data, last_updated, fhir_version,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > ${count_param}
+              OR (ordinal > 1 AND running_bytes > ${cap_param}::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= ${count_param}
+  AND (ordinal = 1 OR running_bytes <= ${cap_param}::text::numeric)
+ORDER BY ordinal ASC
 "#
     )
 }
@@ -7410,9 +7507,14 @@ impl PostgresBackend {
                 .await
             }
             (None, _) => {
+                let sql = if self.reindex_stored_bytes_cap {
+                    REINDEX_SINCE_CAPPED_INITIAL_STORED_SQL
+                } else {
+                    REINDEX_SINCE_CAPPED_INITIAL_SQL
+                };
                 query_cached(
                     &client,
-                    REINDEX_SINCE_CAPPED_INITIAL_SQL,
+                    sql,
                     &[
                         &tenant_id,
                         &resource_type,
@@ -7425,9 +7527,14 @@ impl PostgresBackend {
                 .await
             }
             (Some((ts, id)), _) => {
+                let sql = if self.reindex_stored_bytes_cap {
+                    REINDEX_SINCE_CAPPED_CONTINUATION_STORED_SQL
+                } else {
+                    REINDEX_SINCE_CAPPED_CONTINUATION_SQL
+                };
                 query_cached(
                     &client,
-                    REINDEX_SINCE_CAPPED_CONTINUATION_SQL,
+                    sql,
                     &[
                         &tenant_id,
                         &resource_type,

@@ -68,6 +68,22 @@ fn overlay_fingerprint_ttl_from_env() -> Duration {
         .unwrap_or(DEFAULT_OVERLAY_FINGERPRINT_TTL)
 }
 
+/// Whether byte-capped reindex page fetches size rows by stored (compressed)
+/// bytes (`pg_column_size(data)`) instead of decoded JSON text bytes
+/// (`octet_length(data::text)`). Default `false` (decoded bytes, matching
+/// SQLite/MongoDB and preserving `HFS_REINDEX_BATCH_BYTES` decoded-memory
+/// bounds). Opt in with `HFS_PG_REINDEX_STORED_BYTES_CAP=true`.
+fn reindex_stored_bytes_cap_from_env() -> bool {
+    std::env::var("HFS_PG_REINDEX_STORED_BYTES_CAP")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
 /// How fresh the overlay a write extracts with must be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayFreshness {
@@ -137,6 +153,10 @@ pub struct PostgresBackend {
     stored_by_tenant: StoredByTenant,
     /// How long a validated overlay is trusted without a fingerprint probe.
     overlay_fingerprint_ttl: Duration,
+    /// Opt-in (`HFS_PG_REINDEX_STORED_BYTES_CAP`, default `false`): size
+    /// byte-capped reindex pages by `pg_column_size(data)` (compressed stored
+    /// bytes) instead of `octet_length(data::text)` (decoded JSON text bytes).
+    pub(super) reindex_stored_bytes_cap: bool,
     /// `search_index` layout, read from the marker once the schema is initialized.
     /// Unset until then, which reads as [`IndexLayout::Legacy`] — the form that
     /// is correct against either layout.
@@ -1030,6 +1050,7 @@ impl PostgresBackend {
             registries,
             stored_by_tenant,
             overlay_fingerprint_ttl: overlay_fingerprint_ttl_from_env(),
+            reindex_stored_bytes_cap: reindex_stored_bytes_cap_from_env(),
             index_layout: Arc::new(std::sync::OnceLock::new()),
             patient_export_index_ready: Arc::new(AtomicBool::new(false)),
             fts_table_exists: Arc::new(std::sync::OnceLock::new()),
@@ -1059,6 +1080,15 @@ impl PostgresBackend {
     #[doc(hidden)]
     pub fn with_overlay_fingerprint_ttl(mut self, ttl: Duration) -> Self {
         self.overlay_fingerprint_ttl = ttl;
+        self
+    }
+
+    /// Selects whether byte-capped reindex page fetches measure rows by
+    /// `pg_column_size(data)` (stored/compressed bytes) instead of the default
+    /// `octet_length(data::text)` (decoded JSON text bytes). See
+    /// `HFS_PG_REINDEX_STORED_BYTES_CAP`.
+    pub fn with_reindex_stored_bytes_cap(mut self, enabled: bool) -> Self {
+        self.reindex_stored_bytes_cap = enabled;
         self
     }
 
