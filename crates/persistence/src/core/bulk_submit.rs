@@ -1073,10 +1073,57 @@ pub struct BulkProcessingOptions {
     /// memory one provider-served line can take in the server process.
     #[serde(default = "default_max_line_bytes")]
     pub max_line_bytes: u64,
+    /// Which per-entry receipts are stored (`HFS_BULK_SUBMIT_RECEIPT_MODE`).
+    /// Defaults to [`BulkSubmitReceiptMode::All`]. Only the PostgreSQL backend
+    /// reads it; the others store every receipt.
+    #[serde(default)]
+    pub receipt_mode: BulkSubmitReceiptMode,
 }
 
 fn default_submit_batch_size() -> u32 {
     100
+}
+
+/// Which per-entry receipts a bulk submission stores
+/// (`HFS_BULK_SUBMIT_RECEIPT_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkSubmitReceiptMode {
+    /// A receipt for every entry: success, error and skipped.
+    #[default]
+    All,
+    /// A receipt only for an entry that did not succeed, or that carries an
+    /// `OperationOutcome`. The manifest's and the files' counters still count
+    /// every entry, so the totals stay exact; what is no longer stored is
+    /// which resources succeeded.
+    ErrorsOnly,
+}
+
+impl BulkSubmitReceiptMode {
+    /// Parses `HFS_BULK_SUBMIT_RECEIPT_MODE`: `all` or `errors_only` (also
+    /// spelled `errors-only`), in any case and with surrounding whitespace.
+    /// `None` for anything else.
+    pub fn from_env_value(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "errors_only" | "errors-only" => Some(Self::ErrorsOnly),
+            _ => None,
+        }
+    }
+
+    /// The value `HFS_BULK_SUBMIT_RECEIPT_MODE` takes for this mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::ErrorsOnly => "errors_only",
+        }
+    }
+}
+
+impl std::fmt::Display for BulkSubmitReceiptMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Longest NDJSON line the ingest buffers before parsing it
@@ -1124,7 +1171,14 @@ impl BulkProcessingOptions {
             resume_after_line: 0,
             batch_writers: default_batch_writers(),
             max_line_bytes: default_max_line_bytes(),
+            receipt_mode: BulkSubmitReceiptMode::default(),
         }
+    }
+
+    /// Sets which per-entry receipts are stored (see [`Self::receipt_mode`]).
+    pub fn with_receipt_mode(mut self, receipt_mode: BulkSubmitReceiptMode) -> Self {
+        self.receipt_mode = receipt_mode;
+        self
     }
 
     /// Sets the longest NDJSON line the stream buffers (see
@@ -2216,6 +2270,35 @@ mod tests {
         // Absent directive → replace (the pre-existing behavior).
         assert_eq!(ImportMode::default(), ImportMode::Replace);
         assert_eq!(ImportMode::Merge.as_str(), "merge");
+    }
+
+    #[test]
+    fn test_receipt_mode_parse_and_default() {
+        assert_eq!(BulkSubmitReceiptMode::default(), BulkSubmitReceiptMode::All);
+        assert_eq!(
+            BulkProcessingOptions::new().receipt_mode,
+            BulkSubmitReceiptMode::All
+        );
+        for (raw, mode) in [
+            ("all", BulkSubmitReceiptMode::All),
+            ("errors_only", BulkSubmitReceiptMode::ErrorsOnly),
+            ("errors-only", BulkSubmitReceiptMode::ErrorsOnly),
+            (" Errors_Only ", BulkSubmitReceiptMode::ErrorsOnly),
+        ] {
+            assert_eq!(BulkSubmitReceiptMode::from_env_value(raw), Some(mode));
+        }
+        assert_eq!(BulkSubmitReceiptMode::from_env_value("errors"), None);
+        assert_eq!(BulkSubmitReceiptMode::from_env_value(""), None);
+        // The canonical spelling parses back to the mode it names.
+        for mode in [
+            BulkSubmitReceiptMode::All,
+            BulkSubmitReceiptMode::ErrorsOnly,
+        ] {
+            assert_eq!(
+                BulkSubmitReceiptMode::from_env_value(&mode.to_string()),
+                Some(mode)
+            );
+        }
     }
 
     #[test]

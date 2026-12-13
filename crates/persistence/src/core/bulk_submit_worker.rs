@@ -1058,7 +1058,8 @@ const LEDGER_PAGE: u32 = 1000;
 /// The resources a manifest wrote, from its receipts (#945 L3): every
 /// `success` entry's `(type, id)`, deduplicated and sorted. `Ok(None)` when
 /// the manifest has more than `ids_max` entries (or `ids_max` is `0`), so
-/// the caller scopes the rebuild by time instead of holding every id. An
+/// the caller scopes the rebuild by time instead of holding every id, and
+/// when the counts report successes that no receipt names. An
 /// entry that was skipped as unchanged is a `success` too and is included:
 /// it costs one needless rebuild of a resource that was already indexed,
 /// never a missed one.
@@ -1082,6 +1083,7 @@ where
         return Ok(None);
     }
     let mut resources = std::collections::BTreeSet::new();
+    let mut success_receipts_seen: u64 = 0;
     let mut continuation = None;
     loop {
         let page = jobs
@@ -1095,6 +1097,7 @@ where
             )
             .await?;
         for entry in page.entries {
+            success_receipts_seen = success_receipts_seen.saturating_add(1);
             if let Some(id) = entry.result.resource_id {
                 resources.insert(crate::search::ResourceRef::new(
                     entry.result.resource_type,
@@ -1111,6 +1114,16 @@ where
             Some(next) => continuation = Some(next),
             None => break,
         }
+    }
+    // Preserve the empty-ledger return value (`Ok(Some([]))`, which falls back
+    // to type/time scoping and logs the standard info line) when no resource
+    // ids were found. When SOME success receipts were stored (e.g. a success
+    // carrying an `OperationOutcome` under `errors_only`, or a mode switch
+    // mid-manifest) but fewer than `counts.success`, the ledger is incomplete
+    // and must return `Ok(None)` so the caller rebuilds by type and time
+    // instead of reindexing only the partial subset.
+    if !resources.is_empty() && success_receipts_seen < counts.success {
+        return Ok(None);
     }
     Ok(Some(resources.into_iter().collect()))
 }
@@ -1342,6 +1355,8 @@ pub struct DefaultSubmitWorker<Js: ?Sized, Fetcher: ?Sized, Os: ?Sized> {
     /// Leave content-identical resources untouched instead of writing a new
     /// version (`HFS_BULK_SUBMIT_SKIP_UNCHANGED`, #1127).
     skip_unchanged: bool,
+    /// Which per-entry receipts are stored (`HFS_BULK_SUBMIT_RECEIPT_MODE`).
+    receipt_mode: crate::core::BulkSubmitReceiptMode,
     /// Tripped on graceful shutdown; see [`Self::with_shutdown`].
     shutdown: tokio_util::sync::CancellationToken,
 }
@@ -2263,6 +2278,7 @@ where
             max_line_bytes: None,
             batch_writers: None,
             skip_unchanged: false,
+            receipt_mode: crate::core::BulkSubmitReceiptMode::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
         }
     }
@@ -2406,6 +2422,13 @@ where
     /// (`HFS_BULK_SUBMIT_SKIP_UNCHANGED`, #1127). Off by default.
     pub fn with_skip_unchanged(mut self, skip_unchanged: bool) -> Self {
         self.skip_unchanged = skip_unchanged;
+        self
+    }
+
+    /// Sets which per-entry receipts are stored
+    /// (`HFS_BULK_SUBMIT_RECEIPT_MODE`).
+    pub fn with_receipt_mode(mut self, receipt_mode: crate::core::BulkSubmitReceiptMode) -> Self {
+        self.receipt_mode = receipt_mode;
         self
     }
 
@@ -2686,6 +2709,7 @@ where
             .with_import_mode(import_mode)
             .with_defer_indexing(self.defer_indexing)
             .with_skip_unchanged(self.skip_unchanged)
+            .with_receipt_mode(self.receipt_mode)
             .with_byte_progress(progress.clone())
             .with_cancel(cancel.clone());
         let opts = match self.batch_size {
