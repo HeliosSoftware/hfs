@@ -100,27 +100,27 @@ pub fn low_boundary_function(
         }
         EvaluationResult::DateTime(datetime_str, _, _) => {
             // For datetimes, return the earliest possible datetime given the precision
-            calculate_datetime_low_boundary(datetime_str, precision_param)
+            calculate_datetime_boundary(datetime_str, precision_param, false)
         }
         EvaluationResult::Time(time_str, _, _) => {
             // For times, return the earliest possible time given the precision
-            calculate_time_low_boundary(time_str, precision_param)
+            calculate_time_boundary(time_str, precision_param, false)
         }
         EvaluationResult::String(s, type_info, _) => {
             // Handle FHIR primitive values that are represented as strings
             if let Some(ti) = type_info {
                 match ti.name.to_lowercase().as_str() {
                     "date" => calculate_date_low_boundary(s, precision_param),
-                    "datetime" => calculate_datetime_low_boundary(s, precision_param),
-                    "time" => calculate_time_low_boundary(s, precision_param),
+                    "datetime" => calculate_datetime_boundary(s, precision_param, false),
+                    "time" => calculate_time_boundary(s, precision_param, false),
                     _ => {
                         // Fallback to pattern matching if type info doesn't match
                         if looks_like_date(s) {
                             calculate_date_low_boundary(s, precision_param)
                         } else if looks_like_datetime(s) {
-                            calculate_datetime_low_boundary(s, precision_param)
+                            calculate_datetime_boundary(s, precision_param, false)
                         } else if looks_like_time(s) {
-                            calculate_time_low_boundary(s, precision_param)
+                            calculate_time_boundary(s, precision_param, false)
                         } else {
                             EvaluationResult::Empty
                         }
@@ -131,9 +131,9 @@ pub fn low_boundary_function(
                 if looks_like_date(s) {
                     calculate_date_low_boundary(s, precision_param)
                 } else if looks_like_datetime(s) {
-                    calculate_datetime_low_boundary(s, precision_param)
+                    calculate_datetime_boundary(s, precision_param, false)
                 } else if looks_like_time(s) {
-                    calculate_time_low_boundary(s, precision_param)
+                    calculate_time_boundary(s, precision_param, false)
                 } else {
                     EvaluationResult::Empty
                 }
@@ -236,27 +236,27 @@ pub fn high_boundary_function(
         }
         EvaluationResult::DateTime(datetime_str, _, _) => {
             // For datetimes, return the latest possible datetime given the precision
-            calculate_datetime_high_boundary(datetime_str, precision_param)
+            calculate_datetime_boundary(datetime_str, precision_param, true)
         }
         EvaluationResult::Time(time_str, _, _) => {
             // For times, return the latest possible time given the precision
-            calculate_time_high_boundary(time_str, precision_param)
+            calculate_time_boundary(time_str, precision_param, true)
         }
         EvaluationResult::String(s, type_info, _) => {
             // Handle FHIR primitive values that are represented as strings
             if let Some(ti) = type_info {
                 match ti.name.to_lowercase().as_str() {
                     "date" => calculate_date_high_boundary(s, precision_param),
-                    "datetime" => calculate_datetime_high_boundary(s, precision_param),
-                    "time" => calculate_time_high_boundary(s, precision_param),
+                    "datetime" => calculate_datetime_boundary(s, precision_param, true),
+                    "time" => calculate_time_boundary(s, precision_param, true),
                     _ => {
                         // Fallback to pattern matching if type info doesn't match
                         if looks_like_date(s) {
                             calculate_date_high_boundary(s, precision_param)
                         } else if looks_like_datetime(s) {
-                            calculate_datetime_high_boundary(s, precision_param)
+                            calculate_datetime_boundary(s, precision_param, true)
                         } else if looks_like_time(s) {
-                            calculate_time_high_boundary(s, precision_param)
+                            calculate_time_boundary(s, precision_param, true)
                         } else {
                             EvaluationResult::Empty
                         }
@@ -267,9 +267,9 @@ pub fn high_boundary_function(
                 if looks_like_date(s) {
                     calculate_date_high_boundary(s, precision_param)
                 } else if looks_like_datetime(s) {
-                    calculate_datetime_high_boundary(s, precision_param)
+                    calculate_datetime_boundary(s, precision_param, true)
                 } else if looks_like_time(s) {
-                    calculate_time_high_boundary(s, precision_param)
+                    calculate_time_boundary(s, precision_param, true)
                 } else {
                     EvaluationResult::Empty
                 }
@@ -650,203 +650,143 @@ fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
     }
 }
 
-/// Calculates the low boundary for a datetime value based on its precision
-fn calculate_datetime_low_boundary(
-    datetime_str: &str,
-    precision_param: Option<u32>,
-) -> EvaluationResult {
-    // Default precision for datetime is 17
-    let precision = precision_param.unwrap_or(17);
-
-    // Parse the datetime to understand its components
-    if let Some(t_pos) = datetime_str.find('T') {
-        let date_part = &datetime_str[..t_pos];
-
-        // If precision is 8 or less, return just the date part
-        if precision <= 8 {
-            return EvaluationResult::datetime(format!("@{}", date_part));
-        }
-
-        let time_part = &datetime_str[t_pos + 1..];
-
-        // Get timezone info if present
-        let (time_only, timezone) = extract_timezone(time_part);
-
-        // Normalize time_only if it's just HH format (e.g., "08" -> "08:00")
-        let normalized_time = if time_only.len() == 2 {
-            format!("{}:00", time_only)
-        } else {
-            time_only.to_string()
-        };
-
-        // Determine precision based on time format and precision parameter
-        let low_time = if precision >= 17 {
-            // Full precision - add milliseconds
-            match normalized_time.len() {
-                5 => format!("{}:00.000", normalized_time), // HH:MM -> HH:MM:00.000
-                8 => format!("{}.000", normalized_time),    // HH:MM:SS -> HH:MM:SS.000
-                _ => normalized_time.to_string(),           // Already has milliseconds
-            }
-        } else {
-            // Limited precision handling
-            normalized_time.to_string()
-        };
-
-        // Use the timezone from input if present, otherwise use +14:00 for low boundary
-        let final_timezone = if !timezone.is_empty() {
-            timezone
-        } else {
-            "+14:00"
-        };
-
-        let result_str = format!("@{}T{}{}", date_part, low_time, final_timezone);
-        EvaluationResult::datetime(result_str)
-    } else {
-        // No time part, treat as date-only but convert to datetime with earliest timezone
-        let low_date = match calculate_date_low_boundary(datetime_str, None) {
-            EvaluationResult::Date(d, _, _) => d,
-            _ => datetime_str.to_string(),
-        };
-        EvaluationResult::datetime(format!("@{}T00:00:00.000+14:00", low_date))
+/// Fills a partial time (`HH`, `HH:MM`, `HH:MM:SS` or `HH:MM:SS.f…`) out to
+/// milliseconds with the lowest or highest digits it leaves open. Fraction digits
+/// beyond milliseconds are kept.
+///
+/// Returns `None` if `time` is not written in one of those forms.
+fn complete_time(time: &str, high: bool) -> Option<String> {
+    let valid = matches!(time.len(), 2 | 5 | 8 | 10..)
+        && time.bytes().enumerate().all(|(i, b)| match i {
+            2 | 5 => b == b':',
+            8 => b == b'.',
+            _ => b.is_ascii_digit(),
+        });
+    if !valid {
+        return None;
     }
+    let fill = if high { "23:59:59.999" } else { "00:00:00.000" };
+    Some(format!("{}{}", time, fill.get(time.len()..).unwrap_or("")))
 }
 
-/// Calculates the high boundary for a datetime value based on its precision
-fn calculate_datetime_high_boundary(
-    datetime_str: &str,
-    precision_param: Option<u32>,
-) -> EvaluationResult {
-    // Default precision for datetime is 17
-    let precision = precision_param.unwrap_or(17);
-
-    // Parse the datetime to understand its components
-    if let Some(t_pos) = datetime_str.find('T') {
-        let date_part = &datetime_str[..t_pos];
-        let time_part = &datetime_str[t_pos + 1..];
-
-        // Get timezone info if present
-        let (time_only, timezone) = extract_timezone(time_part);
-
-        // Normalize time_only if it's just HH format (e.g., "08" -> "08:00")
-        let normalized_time = if time_only.len() == 2 {
-            format!("{}:00", time_only)
-        } else {
-            time_only.to_string()
-        };
-
-        // Determine precision based on time format and precision parameter
-        let high_time = if precision >= 17 {
-            // Full precision - add milliseconds
-            match normalized_time.len() {
-                5 => format!("{}:59.999", normalized_time), // HH:MM -> HH:MM:59.999
-                8 => format!("{}.999", normalized_time),    // HH:MM:SS -> HH:MM:SS.999
-                _ => normalized_time.to_string(),           // Already has milliseconds
-            }
-        } else {
-            // Limited precision handling
-            normalized_time.to_string()
-        };
-
-        // Use the timezone from input if present, otherwise use -12:00 for high boundary
-        let final_timezone = if !timezone.is_empty() {
-            timezone
-        } else {
-            "-12:00"
-        };
-
-        let result_str = format!("@{}T{}{}", date_part, high_time, final_timezone);
-        EvaluationResult::datetime(result_str)
-    } else {
-        // No time part, treat as date-only but convert to datetime with latest timezone
-        let high_date = match calculate_date_high_boundary(datetime_str, None) {
-            EvaluationResult::Date(d, _, _) => d,
-            _ => datetime_str.to_string(),
-        };
-        EvaluationResult::datetime(format!("@{}T23:59:59.999-12:00", high_date))
-    }
+/// Cuts a completed time down to `precision` digits: 2 for hours, 4 for minutes,
+/// 6 for seconds, 7 to 9 for fractions of a second. A precision between two
+/// components gives the coarser one, and one above 9 is treated as 9.
+///
+/// Returns `None` below 2, where not even the hour fits.
+fn truncate_time(time: &str, precision: u32) -> Option<&str> {
+    let end = match precision {
+        0 | 1 => return None,
+        2 | 3 => 2,
+        4 | 5 => 5,
+        6 => 8,
+        7 => 10,
+        8 => 11,
+        _ => 12,
+    };
+    time.get(..end)
 }
 
-/// Extracts timezone information from a time string
+/// Calculates the low or high boundary for a datetime value.
+///
+/// `precision_param` counts digits: 4 for the year, 6 month, 8 day, 10 hour,
+/// 12 minute, 14 second, 17 millisecond (the default). The value is filled out to
+/// milliseconds first and then cut to that precision, so asking for less than the
+/// input has truncates it. The timezone is only part of a result that has a time.
+fn calculate_datetime_boundary(
+    datetime_str: &str,
+    precision_param: Option<u32>,
+    high: bool,
+) -> EvaluationResult {
+    datetime_boundary(datetime_str, precision_param, high)
+        .map(EvaluationResult::datetime)
+        .unwrap_or(EvaluationResult::Empty)
+}
+
+fn datetime_boundary(
+    datetime_str: &str,
+    precision_param: Option<u32>,
+    high: bool,
+) -> Option<String> {
+    let datetime_str = datetime_str.strip_prefix('@').unwrap_or(datetime_str);
+    let (date_part, time_part) = datetime_str.split_once('T').unwrap_or((datetime_str, ""));
+    if !looks_like_date(date_part) {
+        return None;
+    }
+
+    let (time_only, timezone) = extract_timezone(time_part);
+    let (date, time) = if time_only.is_empty() {
+        // Date only: the whole days from the first to the last one it covers
+        let date = if high {
+            calculate_date_high_boundary(date_part, None)
+        } else {
+            calculate_date_low_boundary(date_part, None)
+        };
+        let EvaluationResult::Date(date, _, _) = date else {
+            return None;
+        };
+        let time = if high { "23:59:59.999" } else { "00:00:00.000" };
+        (date, time.to_string())
+    } else if time_only.len() == 2 {
+        // A bare hour is not a legal FHIR dateTime, so it is read as HH:00
+        // (tests-fhir-r5.xml HighBoundaryDateTimeMillisecond1)
+        let time = complete_time(&format!("{time_only}:00"), high)?;
+        (date_part.to_string(), time)
+    } else {
+        (date_part.to_string(), complete_time(time_only, high)?)
+    };
+
+    let time = match precision_param {
+        None => time.as_str(),
+        Some(0..=3) => return None,
+        Some(4 | 5) => return Some(format!("@{}", date.get(..4)?)),
+        Some(6 | 7) => return Some(format!("@{}", date.get(..7)?)),
+        Some(8 | 9) => return Some(format!("@{date}")),
+        Some(precision) => truncate_time(&time, precision - 8)?,
+    };
+
+    // Without a timezone, the value may be in any of them: the earliest instant is
+    // at +14:00 and the latest at -12:00
+    let timezone = match (timezone, high) {
+        ("", false) => "+14:00",
+        ("", true) => "-12:00",
+        (timezone, _) => timezone,
+    };
+    Some(format!("@{date}T{time}{timezone}"))
+}
+
+/// Splits a time string into the time and its timezone (`Z`, `+HH:MM`, `-HH:MM`,
+/// or empty if there is none)
 fn extract_timezone(time_str: &str) -> (&str, &str) {
-    // Look for timezone indicators: Z, +HH:MM, -HH:MM
-    if let Some(stripped) = time_str.strip_suffix('Z') {
-        (stripped, "Z")
-    } else if let Some(plus_pos) = time_str.rfind('+') {
-        (&time_str[..plus_pos], &time_str[plus_pos..])
-    } else if let Some(minus_pos) = time_str.rfind('-') {
-        // Make sure this is actually a timezone offset, not part of the date
-        if minus_pos > 2 {
-            // Avoid confusion with time like "12:34-05:00"
-            (&time_str[..minus_pos], &time_str[minus_pos..])
-        } else {
-            (time_str, "")
-        }
-    } else {
-        (time_str, "")
+    match time_str.find(['Z', '+', '-']) {
+        Some(pos) => time_str.split_at(pos),
+        None => (time_str, ""),
     }
 }
 
-/// Calculates the low boundary for a time value based on its precision
-fn calculate_time_low_boundary(time_str: &str, precision_param: Option<u32>) -> EvaluationResult {
-    // Default precision for time is 9
-    let _precision = precision_param.unwrap_or(9);
+/// Calculates the low or high boundary for a time value.
+///
+/// `precision_param` counts digits: 2 for the hour, 4 minute, 6 second,
+/// 9 millisecond (the default). As for datetimes, the value is filled out to
+/// milliseconds and then cut to that precision.
+fn calculate_time_boundary(
+    time_str: &str,
+    precision_param: Option<u32>,
+    high: bool,
+) -> EvaluationResult {
+    let time_str = time_str.strip_prefix('@').unwrap_or(time_str);
+    let time_str = time_str.strip_prefix('T').unwrap_or(time_str);
 
-    // Strip @ prefix if present
-    let time_str = time_str
-        .strip_prefix('@')
-        .unwrap_or(time_str)
-        .strip_prefix('T')
-        .unwrap_or(time_str);
-
-    match time_str.len() {
-        2 => {
-            // HH format - return start of hour (00:00.000)
-            EvaluationResult::time(format!("@T{}:00:00.000", time_str))
-        }
-        5 => {
-            // HH:MM format - return start of minute (00.000)
-            EvaluationResult::time(format!("@T{}:00.000", time_str))
-        }
-        8 => {
-            // HH:MM:SS format - return start of second (.000)
-            EvaluationResult::time(format!("@T{}.000", time_str))
-        }
-        _ => {
-            // Already precise or unknown format
-            EvaluationResult::time(format!("@T{}", time_str))
-        }
-    }
-}
-
-/// Calculates the high boundary for a time value based on its precision
-fn calculate_time_high_boundary(time_str: &str, precision_param: Option<u32>) -> EvaluationResult {
-    // Default precision for time is 9
-    let _precision = precision_param.unwrap_or(9);
-
-    // Strip @ prefix if present
-    let time_str = time_str
-        .strip_prefix('@')
-        .unwrap_or(time_str)
-        .strip_prefix('T')
-        .unwrap_or(time_str);
-
-    match time_str.len() {
-        2 => {
-            // HH format - return end of hour (59:59.999)
-            EvaluationResult::time(format!("@T{}:59:59.999", time_str))
-        }
-        5 => {
-            // HH:MM format - return end of minute (59.999)
-            EvaluationResult::time(format!("@T{}:59.999", time_str))
-        }
-        8 => {
-            // HH:MM:SS format - return end of second (.999)
-            EvaluationResult::time(format!("@T{}.999", time_str))
-        }
-        _ => {
-            // Already precise or unknown format
-            EvaluationResult::time(format!("@T{}", time_str))
-        }
+    let Some(time) = complete_time(time_str, high) else {
+        return EvaluationResult::Empty;
+    };
+    let time = match precision_param {
+        None => Some(time.as_str()),
+        Some(precision) => truncate_time(&time, precision),
+    };
+    match time {
+        Some(time) => EvaluationResult::time(format!("@T{time}")),
+        None => EvaluationResult::Empty,
     }
 }
 
@@ -965,6 +905,135 @@ mod tests {
         let time_val = EvaluationResult::time("12:34".to_string());
         let result = high_boundary_function(&time_val, &[]).unwrap();
         assert_eq!(result, EvaluationResult::time("@T12:34:59.999".to_string()));
+    }
+
+    /// Renders `value.lowBoundary(precision)` / `highBoundary(precision)`;
+    /// `None` is an empty result.
+    fn temporal(value: &EvaluationResult, precision: Option<i64>, high: bool) -> Option<String> {
+        let args: Vec<EvaluationResult> = precision
+            .map(EvaluationResult::integer)
+            .into_iter()
+            .collect();
+        let result = if high {
+            high_boundary_function(value, &args)
+        } else {
+            low_boundary_function(value, &args)
+        };
+        match result.unwrap() {
+            EvaluationResult::Time(s, _, _) | EvaluationResult::DateTime(s, _, _) => Some(s),
+            EvaluationResult::Empty => None,
+            other => panic!("expected a time, a dateTime or empty, got {other:?}"),
+        }
+    }
+
+    /// The result has exactly the requested precision, whether that is finer or
+    /// coarser than the input (#3925). Upstream covers these in tests-fhir-r5.xml
+    /// Low/HighBoundaryTimeHour, TimeMinute and TimeSecond.
+    #[test]
+    fn test_time_boundary_has_requested_precision() {
+        for (value, precision, low, high) in [
+            ("10:30", Some(2), Some("@T10"), Some("@T10")),
+            ("10:30:15", Some(4), Some("@T10:30"), Some("@T10:30")),
+            ("10", Some(4), Some("@T10:00"), Some("@T10:59")),
+            ("10:30", Some(6), Some("@T10:30:00"), Some("@T10:30:59")),
+            (
+                "10:30",
+                Some(9),
+                Some("@T10:30:00.000"),
+                Some("@T10:30:59.999"),
+            ),
+            (
+                "10:30:15.1",
+                Some(9),
+                Some("@T10:30:15.100"),
+                Some("@T10:30:15.199"),
+            ),
+            (
+                "10:30:15.123456",
+                None,
+                Some("@T10:30:15.123456"),
+                Some("@T10:30:15.123456"),
+            ),
+            ("10:30", Some(1), None, None),
+        ] {
+            let time = EvaluationResult::time(value.to_string());
+            assert_eq!(temporal(&time, precision, false).as_deref(), low, "{value}");
+            assert_eq!(temporal(&time, precision, true).as_deref(), high, "{value}");
+        }
+    }
+
+    /// As above for dateTime (Low/HighBoundaryDateTimeSecond): the timezone follows
+    /// the time, and is dropped with it.
+    #[test]
+    fn test_datetime_boundary_has_requested_precision() {
+        for (value, precision, low, high) in [
+            (
+                "2014-01-01T08:05+08:00",
+                14,
+                Some("@2014-01-01T08:05:00+08:00"),
+                Some("@2014-01-01T08:05:59+08:00"),
+            ),
+            (
+                "2014-01-01T08:05:30.5Z",
+                12,
+                Some("@2014-01-01T08:05Z"),
+                Some("@2014-01-01T08:05Z"),
+            ),
+            (
+                "2014-01-01T08:05",
+                10,
+                Some("@2014-01-01T08+14:00"),
+                Some("@2014-01-01T08-12:00"),
+            ),
+            // A negative offset right after the hour
+            (
+                "2014-01-01T08-05:00",
+                14,
+                Some("@2014-01-01T08:00:00-05:00"),
+                Some("@2014-01-01T08:00:59-05:00"),
+            ),
+            (
+                "2014-03-05T08:05Z",
+                8,
+                Some("@2014-03-05"),
+                Some("@2014-03-05"),
+            ),
+            ("2014-03-05T08:05Z", 6, Some("@2014-03"), Some("@2014-03")),
+            ("2014-03-05T08:05Z", 4, Some("@2014"), Some("@2014")),
+            ("2014-03-05T08:05Z", 3, None, None),
+            // No time part
+            ("2014", 6, Some("@2014-01"), Some("@2014-12")),
+            ("2014-02", 8, Some("@2014-02-01"), Some("@2014-02-28")),
+            (
+                "2014-02",
+                14,
+                Some("@2014-02-01T00:00:00+14:00"),
+                Some("@2014-02-28T23:59:59-12:00"),
+            ),
+        ] {
+            let datetime = EvaluationResult::datetime(value.to_string());
+            let p = Some(precision);
+            assert_eq!(temporal(&datetime, p, false).as_deref(), low, "{value}");
+            assert_eq!(temporal(&datetime, p, true).as_deref(), high, "{value}");
+        }
+    }
+
+    /// A string is tried as a dateTime when it has a `T` in it, so text that is not
+    /// one must give empty rather than a slice of it (or a panic inside a character).
+    #[test]
+    fn test_boundary_of_text_is_empty() {
+        for text in [
+            "Test",
+            "T\u{e9}",
+            "2014-01-01T\u{e9}\u{e9}:",
+            "1:2.\u{e9}\u{e9}\u{e9}",
+        ] {
+            let value = EvaluationResult::string(text.to_string());
+            for precision in [None, Some(4), Some(10), Some(17)] {
+                assert_eq!(temporal(&value, precision, false), None, "{text}");
+                assert_eq!(temporal(&value, precision, true), None, "{text}");
+            }
+        }
     }
 
     #[test]
