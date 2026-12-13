@@ -1057,7 +1057,13 @@ pub struct BulkSubmitConfig {
     /// holds the write lock for as long as it takes. Meant for the initial
     /// load of a large corpus on a server that is not serving traffic; `false`
     /// by default. Ignored when search is offloaded to a secondary. Set with
-    /// `HFS_BULK_SUBMIT_BULK_INDEX_REBUILD`.
+    /// `HFS_BULK_SUBMIT_BULK_INDEX_REBUILD`. On PostgreSQL, also setting
+    /// `HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE=true` and
+    /// `HFS_PG_BULK_INDEX_REBUILD_FTS=true` extends bulk rebuild to
+    /// whole-store time-scoped deferred runs and defers `resource_fts` GIN
+    /// indexes; raising PostgreSQL `max_wal_size` (8–16 GB) and
+    /// `checkpoint_timeout` (30 min) is recommended during bulk rebuilds to
+    /// avoid forced checkpoint stalls.
     pub bulk_index_rebuild: bool,
     /// Safety margin, in seconds, subtracted from a manifest's registration
     /// time to get the `last_updated` floor its deferred rebuild starts at

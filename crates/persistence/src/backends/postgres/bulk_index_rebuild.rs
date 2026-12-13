@@ -3,9 +3,13 @@
 //!
 //! A run that asks for it drops the `search_index` value indexes before its
 //! pages and builds them once, sorted, when it ends, instead of maintaining
-//! ~20 b-trees row by row. What stays:
+//! ~20 b-trees row by row. With `HFS_PG_BULK_INDEX_REBUILD_FTS` set it does
+//! the same for the two `resource_fts` GIN indexes (`idx_fts_content`,
+//! `idx_fts_narrative`); without it `resource_fts` keeps every index. What
+//! stays either way:
 //!
-//! * every unique / primary-key / constraint index (`ON CONFLICT` targets);
+//! * every unique / primary-key / constraint index (`ON CONFLICT` targets,
+//!   `idx_fts_lookup` on `resource_fts` among them);
 //! * `idx_search_resource` (tenant_id, resource_type, resource_id), which
 //!   the writer's per-resource `DELETE` seeks — without it every reindex
 //!   group would scan the table.
@@ -62,7 +66,8 @@ fn internal_error(message: String) -> StorageError {
 
 /// Advisory-lock namespace of the bulk index rebuild session lock ("HFSI").
 const BULK_REBUILD_LOCK_NAMESPACE: i32 = 0x4846_5349;
-/// The one key in [`BULK_REBUILD_LOCK_NAMESPACE`]: the whole `search_index`.
+/// The one key in [`BULK_REBUILD_LOCK_NAMESPACE`]: the whole `search_index`
+/// and `resource_fts` deferred-index window.
 const BULK_REBUILD_LOCK_KEY: i32 = 1;
 
 /// The index the reindex writer's per-resource `DELETE` needs; never dropped.
@@ -74,11 +79,23 @@ const DEFERRED_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS search_index_deferr
     dropped_at TIMESTAMPTZ NOT NULL DEFAULT now()
 )";
 
-/// Droppable indexes of `search_index`: not unique, not primary, not backing
-/// a constraint, not the per-resource lookup index.
-const DROPPABLE_INDEXES_SQL: &str = "SELECT c.relname::text, pg_get_indexdef(c.oid)
+/// Droppable indexes of `search_index` (default bulk index rebuild mode): not
+/// unique, not primary, not backing a constraint, not `idx_search_resource`.
+const DROPPABLE_SEARCH_INDEXES_SQL: &str = "SELECT c.relname::text, pg_get_indexdef(c.oid)
     FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
     WHERE i.indrelid = to_regclass('search_index')
+      AND NOT i.indisunique AND NOT i.indisprimary
+      AND c.relname <> $1
+      AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = c.oid)
+    ORDER BY c.relname";
+
+/// Droppable indexes of `search_index` and `resource_fts` (opt-in via
+/// `HFS_PG_BULK_INDEX_REBUILD_FTS=true`): keeps `idx_search_resource` and
+/// `idx_fts_lookup` (UNIQUE); drops the `search_index` value b-trees plus
+/// `idx_fts_content` and `idx_fts_narrative`.
+const DROPPABLE_SEARCH_AND_FTS_INDEXES_SQL: &str = "SELECT c.relname::text, pg_get_indexdef(c.oid)
+    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE i.indrelid IN (to_regclass('search_index'), to_regclass('resource_fts'))
       AND NOT i.indisunique AND NOT i.indisprimary
       AND c.relname <> $1
       AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = c.oid)
@@ -103,6 +120,13 @@ pub(crate) struct BulkIndexRebuildState {
 }
 
 pub(crate) type BulkIndexRebuild = Arc<tokio::sync::Mutex<BulkIndexRebuildState>>;
+
+/// Whether a `pg_get_indexdef` string targets `resource_fts`.
+pub(crate) fn is_fts_index_definition(definition: &str) -> bool {
+    definition.contains(" ON public.resource_fts ")
+        || definition.contains(" ON resource_fts ")
+        || definition.contains(".resource_fts ")
+}
 
 /// `maintenance_work_mem` for the builds: `HFS_PG_BULK_INDEX_MAINTENANCE_WORK_MEM`
 /// when it is a plain size (`512MB`, `2GB`, `65536kB`, digits only = kB), the
@@ -167,11 +191,13 @@ impl PostgresBackend {
             .get(0))
     }
 
-    /// Records and drops the droppable `search_index` indexes in one
-    /// transaction; returns how many were dropped.
+    /// Records and drops the droppable `search_index` (and, when opted in via
+    /// `include_fts`, `resource_fts` GIN) indexes in one transaction; returns
+    /// `(dropped_count, included_fts)`.
     async fn drop_search_value_indexes(
         session: &mut deadpool_postgres::ClientWrapper,
-    ) -> StorageResult<usize> {
+        include_fts: bool,
+    ) -> StorageResult<(usize, bool)> {
         let transaction = session
             .transaction()
             .await
@@ -180,13 +206,20 @@ impl PostgresBackend {
             .batch_execute(DEFERRED_TABLE_DDL)
             .await
             .map_err(|e| internal_error(format!("bulk index rebuild bookkeeping: {e}")))?;
+        let query_sql = if include_fts {
+            DROPPABLE_SEARCH_AND_FTS_INDEXES_SQL
+        } else {
+            DROPPABLE_SEARCH_INDEXES_SQL
+        };
         let indexes = transaction
-            .query(DROPPABLE_INDEXES_SQL, &[&KEPT_LOOKUP_INDEX])
+            .query(query_sql, &[&KEPT_LOOKUP_INDEX])
             .await
             .map_err(|e| internal_error(format!("bulk index rebuild: list indexes: {e}")))?;
+        let mut dropped_fts = false;
         for row in &indexes {
             let name: String = row.get(0);
             let definition: String = row.get(1);
+            dropped_fts |= is_fts_index_definition(&definition);
             transaction
                 .execute(
                     "INSERT INTO search_index_deferred_indexes (index_name, definition)
@@ -208,14 +241,14 @@ impl PostgresBackend {
             .commit()
             .await
             .map_err(|e| internal_error(format!("bulk index rebuild: commit drop: {e}")))?;
-        Ok(indexes.len())
+        Ok((indexes.len(), dropped_fts))
     }
 
     /// Builds every index recorded in `search_index_deferred_indexes`, up to
     /// `HFS_PG_BULK_INDEX_BUILD_CONCURRENCY` at once, each in a transaction
-    /// that also deletes its bookkeeping row. Returns how many were built.
-    /// The caller holds the exclusive bulk-rebuild lock.
-    pub(crate) async fn rebuild_deferred_search_indexes(&self) -> StorageResult<usize> {
+    /// that also deletes its bookkeeping row. Returns `(built_count,
+    /// included_fts)`. The caller holds the exclusive bulk-rebuild lock.
+    pub(crate) async fn rebuild_deferred_search_indexes(&self) -> StorageResult<(usize, bool)> {
         let client = self.get_client().await?;
         let exists: bool = client
             .query_one(
@@ -226,7 +259,7 @@ impl PostgresBackend {
             .map_err(|e| internal_error(format!("bulk index rebuild: {e}")))?
             .get(0);
         if !exists {
-            return Ok(0);
+            return Ok((0, false));
         }
         let pending: Vec<(String, String)> = client
             .query(
@@ -241,8 +274,11 @@ impl PostgresBackend {
             .collect();
         drop(client);
         if pending.is_empty() {
-            return Ok(0);
+            return Ok((0, false));
         }
+        let includes_fts = pending
+            .iter()
+            .any(|(_, definition)| is_fts_index_definition(definition));
         let work_mem = build_maintenance_work_mem(
             std::env::var("HFS_PG_BULK_INDEX_MAINTENANCE_WORK_MEM")
                 .ok()
@@ -314,7 +350,7 @@ impl PostgresBackend {
                 );
                 Err(error)
             }
-            None => Ok(built),
+            None => Ok((built, includes_fts)),
         }
     }
 
@@ -328,8 +364,17 @@ impl PostgresBackend {
         }
         let started = std::time::Instant::now();
         let result = self.rebuild_deferred_search_indexes().await;
-        if let Ok(built) = &result {
-            if *built > 0 {
+        if let Ok((built, includes_fts)) = &result
+            && *built > 0
+        {
+            if *includes_fts {
+                tracing::warn!(
+                    built,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "bulk index rebuild: rebuilt search_index and resource_fts indexes left \
+                     dropped by an interrupted run"
+                );
+            } else {
                 tracing::warn!(
                     built,
                     elapsed_ms = started.elapsed().as_millis() as u64,
@@ -340,7 +385,7 @@ impl PostgresBackend {
         }
         // Dropping the session closes the connection and releases the lock.
         drop(session);
-        result
+        result.map(|(built, _)| built)
     }
 
     /// `ReindexTarget::begin_bulk_index_rebuild` for PostgreSQL.
@@ -356,7 +401,8 @@ impl PostgresBackend {
         let mut session = self.bulk_rebuild_session().await?;
         if Self::try_exclusive_bulk_rebuild_lock(&*session).await? {
             let started = std::time::Instant::now();
-            let dropped = Self::drop_search_value_indexes(&mut session).await?;
+            let (dropped, dropped_fts) =
+                Self::drop_search_value_indexes(&mut session, self.bulk_index_rebuild_fts).await?;
             session
                 .batch_execute(&format!(
                     "{}; {}",
@@ -365,11 +411,19 @@ impl PostgresBackend {
                 ))
                 .await
                 .map_err(|e| internal_error(format!("bulk index rebuild lock: {e}")))?;
-            tracing::info!(
-                dropped,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "bulk index rebuild: search_index value indexes dropped for the run"
-            );
+            if dropped_fts {
+                tracing::info!(
+                    dropped,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "bulk index rebuild: search_index and resource_fts indexes dropped for the run"
+                );
+            } else {
+                tracing::info!(
+                    dropped,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "bulk index rebuild: search_index value indexes dropped for the run"
+                );
+            }
         } else {
             session
                 .batch_execute(&lock_sql("pg_advisory_lock_shared"))
@@ -409,12 +463,20 @@ impl PostgresBackend {
         }
         let started = std::time::Instant::now();
         let result = self.rebuild_deferred_search_indexes().await;
-        if let Ok(built) = &result {
-            tracing::info!(
-                built,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "bulk index rebuild: search_index value indexes rebuilt"
-            );
+        if let Ok((built, rebuilt_fts)) = &result {
+            if *rebuilt_fts {
+                tracing::info!(
+                    built,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "bulk index rebuild: search_index and resource_fts indexes rebuilt"
+                );
+            } else {
+                tracing::info!(
+                    built,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "bulk index rebuild: search_index value indexes rebuilt"
+                );
+            }
         }
         drop(session);
         result.map(|_| ())
@@ -424,6 +486,19 @@ impl PostgresBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fts_index_definition_detection_is_accurate() {
+        assert!(is_fts_index_definition(
+            "CREATE INDEX idx_fts_content ON public.resource_fts USING gin (content_tsvector)"
+        ));
+        assert!(is_fts_index_definition(
+            "CREATE INDEX idx_fts_narrative ON resource_fts USING gin (narrative_tsvector)"
+        ));
+        assert!(!is_fts_index_definition(
+            "CREATE INDEX idx_search_date ON public.search_index USING btree (tenant_id)"
+        ));
+    }
 
     #[test]
     fn maintenance_work_mem_accepts_plain_sizes_only() {
