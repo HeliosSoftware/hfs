@@ -41343,4 +41343,1157 @@ mod postgres_integration {
             );
         }
     }
+
+    #[tokio::test]
+    async fn postgres_integration_fast_type_counts_default_parity_and_exactness() {
+        use helios_persistence::core::{
+            PurgableStorage, ResourceStorage, SearchProvider, Transaction, TransactionOptions,
+            TransactionProvider,
+        };
+        use helios_persistence::search::ReindexSource;
+        use helios_persistence::types::SearchQuery;
+        use std::collections::BTreeMap;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+
+        let rtc_table_exists = async || -> bool {
+            client
+                .query_one(
+                    "SELECT to_regclass('resource_type_counts') IS NOT NULL
+                         OR to_regclass('resource_type_count_deltas') IS NOT NULL",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        };
+        let rtc_trigger_count = async || -> i64 {
+            client
+                .query_one(
+                    "SELECT COUNT(*)::bigint FROM pg_trigger
+                     WHERE tgrelid = 'resources'::regclass
+                       AND NOT tgisinternal
+                       AND tgname LIKE 'trg_hfs_rtc_%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        };
+
+        // 1. Default parity: HFS_PG_FAST_TYPE_COUNTS unset creates zero tables and zero triggers.
+        assert!(
+            !rtc_table_exists().await,
+            "default init must not create resource_type_counts"
+        );
+        assert_eq!(
+            rtc_trigger_count().await,
+            0,
+            "default init must install zero triggers on resources"
+        );
+
+        // Audit-only init ignores fast_type_counts even when opted in.
+        let opt_in = default_backend.clone().with_fast_type_counts(true);
+        opt_in
+            .init_schema_without_patient_export_index()
+            .await
+            .expect("audit-only init succeeds");
+        assert!(!rtc_table_exists().await);
+        assert_eq!(rtc_trigger_count().await, 0);
+
+        // Seed pre-existing rows (including a soft-deleted row) BEFORE enabling opt-in.
+        let t1 = create_tenant("rtc-tenant-1");
+        let t2 = create_tenant("rtc-tenant-2");
+        for i in 0..5 {
+            default_backend
+                .create_or_update(
+                    &t1,
+                    "Patient",
+                    &format!("pre-p-{i}"),
+                    json!({"resourceType": "Patient", "id": format!("pre-p-{i}")}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        default_backend
+            .delete(&t1, "Patient", "pre-p-4")
+            .await
+            .unwrap();
+        for i in 0..3 {
+            default_backend
+                .create_or_update(
+                    &t1,
+                    "Observation",
+                    &format!("pre-o-{i}"),
+                    json!({"resourceType": "Observation", "id": format!("pre-o-{i}"), "status": "final", "code": {"text": "x"}}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        default_backend
+            .create_or_update(
+                &t2,
+                "Patient",
+                "t2-p-0",
+                json!({"resourceType": "Patient", "id": "t2-p-0"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        // Helper asserting every fast count method matches exact `resources` COUNT(*).
+        let assert_exact_parity = async |backend: &PostgresBackend| {
+            let exact_rows = client
+                .query(
+                    "SELECT tenant_id, resource_type, COUNT(*)::bigint
+                     FROM resources WHERE is_deleted = FALSE
+                     GROUP BY tenant_id, resource_type",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let mut exact_by_tenant: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+            for row in exact_rows {
+                let tid: String = row.get(0);
+                let rt: String = row.get(1);
+                let n: i64 = row.get(2);
+                exact_by_tenant.entry(tid).or_default().insert(rt, n as u64);
+            }
+
+            let got_by_tenant: BTreeMap<String, u64> = backend
+                .count_by_tenant()
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+            let expected_by_tenant: BTreeMap<String, u64> = exact_by_tenant
+                .iter()
+                .map(|(tid, m)| (tid.clone(), m.values().sum()))
+                .collect();
+            assert_eq!(
+                got_by_tenant, expected_by_tenant,
+                "count_by_tenant mismatch"
+            );
+
+            for t in [&t1, &t2] {
+                let tid = t.tenant_id().as_str();
+                let expected_types = exact_by_tenant.get(tid).cloned().unwrap_or_default();
+                let got_all: BTreeMap<String, u64> = backend
+                    .count_all_types(t)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                assert_eq!(
+                    got_all, expected_types,
+                    "count_all_types mismatch for {tid}"
+                );
+
+                let got_subset: BTreeMap<String, u64> = backend
+                    .count_by_types(t, &["Patient", "Observation"])
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                assert_eq!(
+                    got_subset, expected_types,
+                    "count_by_types mismatch for {tid}"
+                );
+
+                let expected_total: u64 = expected_types.values().sum();
+                assert_eq!(backend.count(t, None).await.unwrap(), expected_total);
+
+                for rt in ["Patient", "Observation"] {
+                    let exp = expected_types.get(rt).copied().unwrap_or(0);
+                    assert_eq!(backend.count(t, Some(rt)).await.unwrap(), exp);
+                    assert_eq!(backend.count_resources(t, rt).await.unwrap(), exp);
+                    let q_plain = SearchQuery::new(rt);
+                    assert_eq!(backend.search_count(t, &q_plain).await.unwrap(), exp);
+                    let q_ver = SearchQuery::new(rt).with_fhir_version(FhirVersion::default());
+                    assert_eq!(backend.search_count(t, &q_ver).await.unwrap(), exp);
+                }
+            }
+        };
+
+        // 2. Enable opt-in: atomic backfill + 4 statement-level triggers.
+        opt_in
+            .init_schema()
+            .await
+            .expect("opt-in fast_type_counts init succeeds");
+        assert!(rtc_table_exists().await);
+        assert_eq!(rtc_trigger_count().await, 4);
+        assert_exact_parity(&opt_in).await;
+
+        // Idempotent second init_schema, and a separate audit-only backend
+        // sharing the database must leave the primary's triggers intact.
+        opt_in.init_schema().await.expect("idempotent re-init");
+        let audit_sibling = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .expect("connect audit-only sibling");
+        audit_sibling
+            .init_schema_without_patient_export_index()
+            .await
+            .expect("audit-only sibling init succeeds");
+        assert_eq!(
+            rtc_trigger_count().await,
+            4,
+            "audit-only init must not drop triggers owned by primary"
+        );
+        assert_exact_parity(&opt_in).await;
+
+        // 3. Create, live update (0 delta), upsert, soft-delete, resurrect, rollback, purge.
+        let created = opt_in
+            .create(
+                &t1,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "live-1"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        opt_in
+            .update(
+                &t1,
+                &created,
+                json!({"resourceType": "Patient", "id": "live-1", "active": true}),
+            )
+            .await
+            .unwrap();
+        assert_exact_parity(&opt_in).await;
+
+        // Resurrect previously soft-deleted pre-p-4 via create_or_update.
+        opt_in
+            .create_or_update(
+                &t1,
+                "Patient",
+                "pre-p-4",
+                json!({"resourceType": "Patient", "id": "pre-p-4", "active": true}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        assert_exact_parity(&opt_in).await;
+
+        // Rolled-back transaction must leave zero count drift.
+        {
+            let mut tx = opt_in
+                .begin_transaction(&t1, TransactionOptions::default())
+                .await
+                .unwrap();
+            tx.create(
+                "Patient",
+                json!({"resourceType": "Patient", "id": "rolled-back-1"}),
+            )
+            .await
+            .unwrap();
+            tx.delete("Patient", "live-1").await.unwrap();
+            Box::new(tx).rollback().await.unwrap();
+        }
+        assert_exact_parity(&opt_in).await;
+
+        // Concurrent multi-connection creates & deletes.
+        let mut handles = Vec::new();
+        for w in 0..8usize {
+            let b = opt_in.clone();
+            let tenant = t1.clone();
+            handles.push(tokio::spawn(async move {
+                for k in 0..5usize {
+                    let id = format!("conc-{w}-{k}");
+                    b.create_or_update(
+                        &tenant,
+                        "Observation",
+                        &id,
+                        json!({"resourceType": "Observation", "id": id, "status": "final", "code": {"text": "c"}}),
+                        FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap();
+                    if k % 2 == 0 {
+                        b.delete(&tenant, "Observation", &id).await.unwrap();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_exact_parity(&opt_in).await;
+
+        // Hard purge of a single resource and full tenant purge.
+        opt_in.purge(&t1, "Patient", "live-1").await.unwrap();
+        assert_exact_parity(&opt_in).await;
+
+        opt_in
+            .purge_tenant_data(t2.tenant_id().as_str())
+            .await
+            .unwrap();
+        assert_exact_parity(&opt_in).await;
+        let t2_counter_rows: i64 = client
+            .query_one(
+                "SELECT (SELECT COUNT(*)::bigint FROM resource_type_counts WHERE tenant_id = $1)
+                      + (SELECT COUNT(*)::bigint FROM resource_type_count_deltas WHERE tenant_id = $1)",
+                &[&t2.tenant_id().as_str()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            t2_counter_rows, 0,
+            "purge_tenant_data must remove counter and delta rows"
+        );
+
+        // 4. An instance started with the flag unset falls back to resources
+        //    scans without dropping triggers out from under opted-in peers.
+        let disabled = PostgresBackend::new(opt_in.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(false);
+        disabled.init_schema().await.unwrap();
+        assert_eq!(
+            rtc_trigger_count().await,
+            4,
+            "unflagged peer startup must not drop triggers out from under opted-in instances"
+        );
+        disabled
+            .create_or_update(
+                &t1,
+                "Patient",
+                "from-unflagged-peer-1",
+                json!({"resourceType": "Patient", "id": "from-unflagged-peer-1"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        assert_exact_parity(&disabled).await;
+        assert_exact_parity(&opt_in).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_integration_fast_type_counts_fails_soft_on_lock_timeout() {
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let opt_in = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(true);
+        let t1 = create_tenant("fast-cnt-lock");
+        default_backend
+            .create(
+                &t1,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "lock-p-1"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        // Hold SHARE ROW EXCLUSIVE on resources so CREATE TRIGGER hits the
+        // bounded 5 s lock_timeout across 3 attempts and fails soft instead
+        // of hanging or aborting init_schema.
+        let mut blocker = reindex_test_client_for(&dbname).await;
+        let tx = blocker.transaction().await.unwrap();
+        tx.batch_execute("LOCK TABLE resources IN SHARE ROW EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let init_res =
+            tokio::time::timeout(std::time::Duration::from_secs(30), opt_in.init_schema())
+                .await
+                .expect("init_schema must be bounded by lock_timeout and not hang");
+        assert!(
+            init_res.is_ok(),
+            "lock timeout enabling fast type counts must fail soft: {init_res:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(28),
+            "bounded retries should complete well under 30 s, took {:?}",
+            started.elapsed()
+        );
+        tx.rollback().await.unwrap();
+
+        // The failed install rolled back whole: no table, no trigger.
+        let observer = reindex_test_client_for(&dbname).await;
+        let installed = async || -> (bool, i64) {
+            let row = observer
+                .query_one(
+                    "SELECT to_regclass('resource_type_counts') IS NOT NULL,
+                            (SELECT COUNT(*)::bigint FROM pg_trigger
+                              WHERE tgrelid = 'resources'::regclass
+                                AND NOT tgisinternal
+                                AND tgname LIKE 'trg_hfs_rtc_%')",
+                    &[],
+                )
+                .await
+                .unwrap();
+            (row.get(0), row.get(1))
+        };
+        assert_eq!(
+            installed().await,
+            (false, 0),
+            "a lock timeout must leave neither the counter table nor a trigger behind"
+        );
+
+        // Fallback reads still return exact counts, and a clean retry installs triggers.
+        assert_eq!(
+            opt_in.count(&t1, Some("Patient")).await.unwrap(),
+            1,
+            "fail-soft fallback must serve exact counts from resources"
+        );
+        opt_in.init_schema().await.unwrap();
+        assert_eq!(installed().await, (true, 4));
+        assert_eq!(opt_in.count(&t1, Some("Patient")).await.unwrap(), 1);
+    }
+
+    /// The backfill counts a write that commits while `CREATE TRIGGER` waits
+    /// for its table lock, whatever the database's default isolation level.
+    /// Under `REPEATABLE READ` the install transaction used to take its
+    /// snapshot before that wait: the write was missing from the backfill and
+    /// no trigger had seen it, so the counter stayed one short for good.
+    #[tokio::test]
+    async fn postgres_integration_fast_type_counts_backfill_counts_write_committed_in_lock_wait() {
+        use helios_persistence::core::ResourceStorage;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let t1 = create_tenant("fast-cnt-iso");
+        let tid = t1.tenant_id().as_str();
+        default_backend
+            .create(
+                &t1,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "iso-p-1"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        reindex_test_client()
+            .await
+            .batch_execute(&format!(
+                "ALTER DATABASE {dbname} SET default_transaction_isolation = 'repeatable read'"
+            ))
+            .await
+            .unwrap();
+        // A new pool: its connections start with the database default.
+        let opt_in = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(true);
+
+        // A writer with an uncommitted live row holds ROW EXCLUSIVE on
+        // `resources`, so the install has to wait for it.
+        let mut writer = reindex_test_client_for(&dbname).await;
+        let write = writer.transaction().await.unwrap();
+        let inserted = write
+            .execute(
+                "INSERT INTO resources (tenant_id, resource_type, id, version_id, data,
+                                        last_updated, is_deleted, fhir_version)
+                 SELECT tenant_id, resource_type, 'iso-p-2', version_id, data,
+                        last_updated, is_deleted, fhir_version
+                   FROM resources WHERE tenant_id = $1 AND id = 'iso-p-1'",
+                &[&tid],
+            )
+            .await
+            .unwrap();
+        assert_eq!(inserted, 1);
+
+        let init = tokio::spawn({
+            let backend = opt_in.clone();
+            async move { backend.init_schema().await }
+        });
+        let observer = reindex_test_client_for(&dbname).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let waiting: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                                     WHERE relation = 'resources'::regclass
+                                       AND mode = 'ShareRowExclusiveLock'
+                                       AND NOT granted)",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the install never queued behind the writer"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        write.commit().await.unwrap();
+        init.await.unwrap().expect("opt-in init succeeds");
+
+        let row = observer
+            .query_one(
+                "SELECT (SELECT COUNT(*)::bigint FROM resources
+                          WHERE tenant_id = $1 AND is_deleted = FALSE),
+                        (SELECT COALESCE(SUM(live_count), 0)::bigint FROM resource_type_counts
+                          WHERE tenant_id = $1)",
+                &[&tid],
+            )
+            .await
+            .unwrap();
+        let (exact, counted): (i64, i64) = (row.get(0), row.get(1));
+        assert_eq!(exact, 2);
+        assert_eq!(
+            counted, exact,
+            "the backfill lost the write that committed during its lock wait"
+        );
+        assert_eq!(opt_in.count(&t1, Some("Patient")).await.unwrap(), 2);
+    }
+
+    /// Two concurrent transactions that create resources of two types in
+    /// opposite order both commit without deadlocking, as they do without the
+    /// counters (append-only delta triggers take no counter row locks).
+    #[tokio::test]
+    async fn postgres_integration_fast_type_counts_opposite_order_writers_do_not_deadlock() {
+        use helios_persistence::core::ResourceStorage;
+
+        const COPY_ROW: &str =
+            "INSERT INTO resources (tenant_id, resource_type, id, version_id, data,
+                                    last_updated, is_deleted, fhir_version)
+             SELECT tenant_id, resource_type, $3, version_id, data,
+                    last_updated, is_deleted, fhir_version
+               FROM resources
+              WHERE tenant_id = $1 AND resource_type = $2 AND id = 'seed'";
+
+        /// Creates one resource of each type, in the given order, in one
+        /// transaction, pausing between them so both writers overlap.
+        async fn write_in_order(
+            mut client: tokio_postgres::Client,
+            tenant_id: String,
+            writer: &str,
+            order: [&str; 2],
+        ) -> Result<(), tokio_postgres::Error> {
+            let tx = client.transaction().await?;
+            for (step, resource_type) in order.into_iter().enumerate() {
+                if step == 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                let id = format!("{writer}-{resource_type}");
+                tx.execute(COPY_ROW, &[&tenant_id, &resource_type, &id])
+                    .await?;
+            }
+            tx.commit().await
+        }
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let opt_in = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(true);
+        opt_in.init_schema().await.unwrap();
+        let tenant = create_tenant("fast-cnt-order");
+        let tid = tenant.tenant_id().as_str().to_string();
+        for resource_type in ["Patient", "Observation"] {
+            opt_in
+                .create_or_update(
+                    &tenant,
+                    resource_type,
+                    "seed",
+                    json!({"resourceType": resource_type, "id": "seed", "status": "final", "code": {"text": "c"}}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let first = reindex_test_client_for(&dbname).await;
+        let second = reindex_test_client_for(&dbname).await;
+
+        let (forward, backward) = tokio::join!(
+            write_in_order(first, tid.clone(), "forward", ["Patient", "Observation"]),
+            write_in_order(second, tid.clone(), "backward", ["Observation", "Patient"]),
+        );
+        forward.expect("the Patient-then-Observation writer commits");
+        backward.expect("the Observation-then-Patient writer commits");
+
+        let mut counted = opt_in.count_all_types(&tenant).await.unwrap();
+        counted.sort();
+        assert_eq!(
+            counted,
+            vec![("Observation".to_string(), 3), ("Patient".to_string(), 3)]
+        );
+        let exact: i64 = reindex_test_client_for(&dbname)
+            .await
+            .query_one(
+                "SELECT COUNT(*)::bigint FROM resources WHERE tenant_id = $1 AND is_deleted = FALSE",
+                &[&tid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(exact, 6);
+    }
+
+    /// An opted-in instance answers every unfiltered count from
+    /// `resource_type_counts`, an instance with the flag unset keeps scanning
+    /// `resources`, and a negative counter sum reads as zero.
+    #[tokio::test]
+    async fn postgres_integration_fast_type_counts_reads_counter_table_and_clamps_negative_sums() {
+        use helios_persistence::core::{ResourceStorage, SearchProvider};
+        use helios_persistence::search::ReindexSource;
+        use helios_persistence::types::SearchQuery;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+        let opt_in = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(true);
+        opt_in.init_schema().await.unwrap();
+
+        // The tenant under test owns no resource, so a count other than zero
+        // can only come from the counter row planted below. The other
+        // tenant's resource supplies the stored `fhir_version`.
+        let other = create_tenant("fast-cnt-other");
+        default_backend
+            .create(
+                &other,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "other-p-1"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        let tenant = create_tenant("fast-cnt-planted");
+        let tid = tenant.tenant_id().as_str();
+        client
+            .execute(
+                "INSERT INTO resource_type_counts
+                     (tenant_id, fhir_version, resource_type, live_count)
+                 SELECT $1, fhir_version, 'Patient', 7 FROM resources LIMIT 1",
+                &[&tid],
+            )
+            .await
+            .unwrap();
+
+        let plain = SearchQuery::new("Patient");
+        let versioned = SearchQuery::new("Patient").with_fhir_version(FhirVersion::default());
+        let patient = vec![("Patient".to_string(), 7u64)];
+        assert_eq!(opt_in.count(&tenant, Some("Patient")).await.unwrap(), 7);
+        assert_eq!(opt_in.count(&tenant, None).await.unwrap(), 7);
+        assert_eq!(opt_in.count_resources(&tenant, "Patient").await.unwrap(), 7);
+        assert_eq!(opt_in.search_count(&tenant, &plain).await.unwrap(), 7);
+        assert_eq!(opt_in.search_count(&tenant, &versioned).await.unwrap(), 7);
+        assert_eq!(opt_in.count_all_types(&tenant).await.unwrap(), patient);
+        assert_eq!(
+            opt_in.count_by_types(&tenant, &["Patient"]).await.unwrap(),
+            patient
+        );
+        assert!(
+            opt_in
+                .count_by_tenant()
+                .await
+                .unwrap()
+                .contains(&(tid.to_string(), 7))
+        );
+        // The planted row belongs to one tenant only.
+        assert_eq!(opt_in.count(&other, Some("Patient")).await.unwrap(), 1);
+        assert_eq!(opt_in.search_count(&other, &plain).await.unwrap(), 1);
+
+        // Flag unset on the same database: the counter table is never read.
+        assert_eq!(
+            default_backend
+                .count(&tenant, Some("Patient"))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(default_backend.count(&tenant, None).await.unwrap(), 0);
+        assert_eq!(
+            default_backend
+                .count_resources(&tenant, "Patient")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            default_backend.search_count(&tenant, &plain).await.unwrap(),
+            0
+        );
+        assert!(
+            default_backend
+                .count_all_types(&tenant)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            default_backend
+                .count_by_types(&tenant, &["Patient"])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            default_backend
+                .count_by_tenant()
+                .await
+                .unwrap()
+                .iter()
+                .all(|(t, _)| t != tid)
+        );
+
+        // A counter sum below zero cannot come from the triggers, only from
+        // writes that bypassed them. It must read as zero, never as a wrapped
+        // unsigned count.
+        client
+            .execute(
+                "UPDATE resource_type_counts SET live_count = -3 WHERE tenant_id = $1",
+                &[&tid],
+            )
+            .await
+            .unwrap();
+        assert_eq!(opt_in.count(&tenant, Some("Patient")).await.unwrap(), 0);
+        assert_eq!(opt_in.count(&tenant, None).await.unwrap(), 0);
+        assert_eq!(opt_in.count_resources(&tenant, "Patient").await.unwrap(), 0);
+        assert_eq!(opt_in.search_count(&tenant, &plain).await.unwrap(), 0);
+        assert_eq!(opt_in.search_count(&tenant, &versioned).await.unwrap(), 0);
+        assert!(opt_in.count_all_types(&tenant).await.unwrap().is_empty());
+        assert!(
+            opt_in
+                .count_by_types(&tenant, &["Patient"])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            opt_in
+                .count_by_tenant()
+                .await
+                .unwrap()
+                .iter()
+                .all(|(t, _)| t != tid)
+        );
+    }
+
+    /// Compacts until `resource_type_count_deltas` is empty. One pass is not
+    /// always enough: a pass that finds the background compactor holding the
+    /// compaction lock does nothing, and that compactor's own pass may still
+    /// be uncommitted when the caller looks at the table.
+    async fn assert_fast_type_count_deltas_drain(
+        backend: &PostgresBackend,
+        observer: &tokio_postgres::Client,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            backend.compact_fast_type_counts().await.unwrap();
+            let remaining: i64 = observer
+                .query_one(
+                    "SELECT COUNT(*)::bigint FROM resource_type_count_deltas",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if remaining == 0 {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "compaction left {remaining} committed delta rows in place"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Verifies that interleaving conditional-create (`ifNoneExist`) criteria
+    /// advisory locks with counter-trigger writes cannot deadlock, and that
+    /// append-only delta rows + compaction keep counts exact under concurrent
+    /// reads/writes and `TRUNCATE resources`.
+    #[tokio::test]
+    async fn postgres_integration_fast_type_counts_conditional_create_no_deadlock_and_compaction() {
+        use helios_persistence::core::{ResourceStorage, SearchProvider};
+        use helios_persistence::types::SearchQuery;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let opt_in = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(true);
+        opt_in.init_schema().await.unwrap();
+        let tenant = create_tenant("fast-cnt-delta");
+        let tid = tenant.tenant_id().as_str().to_string();
+
+        // 1. Interleave criteria advisory locks with counter-trigger inserts:
+        //      - Conn A inserts Observation (fires trigger) -> waits on CRITERIA_LOCK_NAMESPACE (0x4846_5343)
+        //      - Conn B holds CRITERIA_LOCK_NAMESPACE -> inserts Patient (fires trigger) -> commits
+        //    With append-only deltas, the trigger takes no advisory or row lock, so both commit.
+        let mut conn_a = reindex_test_client_for(&dbname).await;
+        let mut conn_b = reindex_test_client_for(&dbname).await;
+
+        const CRITERIA_NS: i32 = 0x4846_5343;
+        const CRITERIA_KEY: i32 = 987654;
+
+        let tx_a = conn_a.transaction().await.unwrap();
+        tx_a.execute(
+            "INSERT INTO resources (tenant_id, resource_type, id, version_id, data, last_updated, is_deleted, fhir_version)
+             VALUES ($1, 'Observation', 'cond-obs-a', '1', '{\"resourceType\":\"Observation\"}', now(), FALSE, 'R4')",
+            &[&tid],
+        )
+        .await
+        .unwrap();
+
+        let tx_b = conn_b.transaction().await.unwrap();
+        tx_b.execute(
+            "SELECT pg_advisory_xact_lock($1, $2)",
+            &[&CRITERIA_NS, &CRITERIA_KEY],
+        )
+        .await
+        .unwrap();
+
+        let (res_a, res_b) = tokio::join!(
+            async {
+                tx_a.execute(
+                    "SELECT pg_advisory_xact_lock_shared($1, $2)",
+                    &[&CRITERIA_NS, &CRITERIA_KEY],
+                )
+                .await?;
+                tx_a.commit().await
+            },
+            async {
+                // Give Conn A time to enqueue on CRITERIA_LOCK_NAMESPACE.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tx_b.execute(
+                    "INSERT INTO resources (tenant_id, resource_type, id, version_id, data, last_updated, is_deleted, fhir_version)
+                     VALUES ($1, 'Patient', 'cond-pat-b', '1', '{\"resourceType\":\"Patient\"}', now(), FALSE, 'R4')",
+                    &[&tid],
+                )
+                .await?;
+                tx_b.commit().await
+            }
+        );
+        res_a.expect("Conn A must commit without deadlocking on counter triggers");
+        res_b.expect("Conn B must commit without deadlocking on counter triggers");
+
+        assert_eq!(opt_in.count(&tenant, Some("Observation")).await.unwrap(), 1);
+        assert_eq!(opt_in.count(&tenant, Some("Patient")).await.unwrap(), 1);
+
+        // 2. Concurrent writers + compactor + readers stay exact at every moment,
+        //    and compaction drains resource_type_count_deltas to 0 rows.
+        let writer_count = 8usize;
+        let per_writer = 25usize;
+        let mut tasks = Vec::new();
+        for w in 0..writer_count {
+            let b = opt_in.clone();
+            let t = tenant.clone();
+            tasks.push(tokio::spawn(async move {
+                for i in 0..per_writer {
+                    let id = format!("comp-{w}-{i}");
+                    b.create_or_update(
+                        &t,
+                        "Patient",
+                        &id,
+                        json!({"resourceType": "Patient", "id": id}),
+                        FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap();
+                    if i % 5 == 0 {
+                        b.delete(&t, "Patient", &id).await.unwrap();
+                    }
+                }
+            }));
+        }
+        let compactor_task = tokio::spawn({
+            let b = opt_in.clone();
+            async move {
+                for _ in 0..10 {
+                    let _ = b.compact_fast_type_counts().await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        });
+        let reader_task = tokio::spawn({
+            let b = opt_in.clone();
+            let t = tenant.clone();
+            async move {
+                let q = SearchQuery::new("Patient");
+                for _ in 0..20 {
+                    let _ = b.count(&t, Some("Patient")).await.unwrap();
+                    let _ = b.search_count(&t, &q).await.unwrap();
+                    let _ = b.count_all_types(&t).await.unwrap();
+                }
+            }
+        });
+        for h in tasks {
+            h.await.unwrap();
+        }
+        compactor_task.await.unwrap();
+        reader_task.await.unwrap();
+
+        let observer = reindex_test_client_for(&dbname).await;
+        assert_fast_type_count_deltas_drain(&opt_in, &observer).await;
+        let expected_patients = 1 + (writer_count * (per_writer - per_writer / 5)) as u64;
+        assert_eq!(
+            opt_in.count(&tenant, Some("Patient")).await.unwrap(),
+            expected_patients
+        );
+        assert_eq!(
+            opt_in
+                .search_count(&tenant, &SearchQuery::new("Patient"))
+                .await
+                .unwrap(),
+            expected_patients
+        );
+
+        // 3. TRUNCATE resources clears both resource_type_counts and resource_type_count_deltas.
+        opt_in
+            .create(
+                &tenant,
+                "Observation",
+                json!({"resourceType": "Observation", "id": "pre-trunc", "status": "final", "code": {"text": "x"}}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        observer.batch_execute("TRUNCATE resources").await.unwrap();
+        assert_eq!(opt_in.count(&tenant, None).await.unwrap(), 0);
+        assert!(opt_in.count_all_types(&tenant).await.unwrap().is_empty());
+        let rows_left: i64 = observer
+            .query_one(
+                "SELECT (SELECT COUNT(*)::bigint FROM resource_type_counts)
+                      + (SELECT COUNT(*)::bigint FROM resource_type_count_deltas)",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            rows_left, 0,
+            "TRUNCATE resources must clear both counter tables"
+        );
+    }
+
+    /// `TRUNCATE resources` clears the counters whatever isolation level the
+    /// truncating session runs at. The trigger used to `DELETE` the counter
+    /// rows: under `REPEATABLE READ` that reads the transaction snapshot,
+    /// taken before the wait for the table lock, so the delta row of a write
+    /// that committed during the wait survived the truncate and the count
+    /// stayed one too high for good.
+    #[tokio::test]
+    async fn postgres_integration_fast_type_counts_truncate_clears_delta_committed_in_lock_wait() {
+        use helios_persistence::core::ResourceStorage;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let opt_in = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(true);
+        opt_in.init_schema().await.unwrap();
+        let tenant = create_tenant("fast-cnt-trunc-iso");
+        let tid = tenant.tenant_id().as_str();
+        opt_in
+            .create(
+                &tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "trunc-p-1"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        // A writer with an uncommitted live row holds ROW EXCLUSIVE on
+        // `resources`, so the truncate has to wait for it.
+        let mut writer = reindex_test_client_for(&dbname).await;
+        let write = writer.transaction().await.unwrap();
+        let inserted = write
+            .execute(
+                "INSERT INTO resources (tenant_id, resource_type, id, version_id, data,
+                                        last_updated, is_deleted, fhir_version)
+                 SELECT tenant_id, resource_type, 'trunc-p-2', version_id, data,
+                        last_updated, is_deleted, fhir_version
+                   FROM resources WHERE tenant_id = $1 AND id = 'trunc-p-1'",
+                &[&tid],
+            )
+            .await
+            .unwrap();
+        assert_eq!(inserted, 1);
+
+        let truncater = reindex_test_client_for(&dbname).await;
+        truncater
+            .batch_execute("SET default_transaction_isolation = 'repeatable read'")
+            .await
+            .unwrap();
+        let truncate =
+            tokio::spawn(async move { truncater.batch_execute("TRUNCATE resources").await });
+        let observer = reindex_test_client_for(&dbname).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let waiting: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                                     WHERE relation = 'resources'::regclass
+                                       AND mode = 'AccessExclusiveLock'
+                                       AND NOT granted)",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the truncate never queued behind the writer"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        write.commit().await.unwrap();
+        truncate
+            .await
+            .unwrap()
+            .expect("TRUNCATE resources succeeds at REPEATABLE READ");
+
+        let rows_left: i64 = observer
+            .query_one(
+                "SELECT (SELECT COUNT(*)::bigint FROM resource_type_counts)
+                      + (SELECT COUNT(*)::bigint FROM resource_type_count_deltas)",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            rows_left, 0,
+            "the truncate left the counter rows of the write that committed during its lock wait"
+        );
+        assert_eq!(opt_in.count(&tenant, Some("Patient")).await.unwrap(), 0);
+        assert!(opt_in.count_all_types(&tenant).await.unwrap().is_empty());
+    }
+
+    /// The `TRUNCATE` trigger locks the two counter tables in the order every
+    /// counter read does: `resource_type_counts`, then
+    /// `resource_type_count_deltas`. In the other order a read that holds its
+    /// first lock and a truncate that holds its first lock each wait for the
+    /// table the other one has, and PostgreSQL ends one of them as a deadlock
+    /// victim.
+    #[tokio::test]
+    async fn postgres_integration_fast_type_counts_truncate_locks_counter_tables_in_read_order() {
+        use helios_persistence::core::ResourceStorage;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let opt_in = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(true);
+        opt_in.init_schema().await.unwrap();
+        let tenant = create_tenant("fast-cnt-trunc-order");
+        opt_in
+            .create(
+                &tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "order-p-1"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        // A counter read, stopped between the two table locks it takes.
+        let mut reader = reindex_test_client_for(&dbname).await;
+        let read = reader.transaction().await.unwrap();
+        read.batch_execute("LOCK TABLE resource_type_counts IN ACCESS SHARE MODE")
+            .await
+            .unwrap();
+
+        let truncater = reindex_test_client_for(&dbname).await;
+        let truncate =
+            tokio::spawn(async move { truncater.batch_execute("TRUNCATE resources").await });
+        let observer = reindex_test_client_for(&dbname).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let waiting: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                                     WHERE relation = 'resource_type_counts'::regclass
+                                       AND mode = 'AccessExclusiveLock'
+                                       AND NOT granted)",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the truncate trigger never queued behind the read"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // The read goes on to its second table and finishes; only then can
+        // the truncate take the first one.
+        read.query_one(
+            "SELECT COALESCE(SUM(delta), 0)::bigint FROM resource_type_count_deltas",
+            &[],
+        )
+        .await
+        .expect("the read takes its second table lock while the truncate waits for the first");
+        read.commit().await.unwrap();
+        truncate
+            .await
+            .unwrap()
+            .expect("TRUNCATE resources succeeds once the read has finished");
+
+        assert_eq!(opt_in.count(&tenant, Some("Patient")).await.unwrap(), 0);
+    }
+
+    /// A compactor tick waits for a pooled connection like any request does.
+    /// It used to give up after 50 ms: on a pool that stayed busy no tick ever
+    /// compacted, so the delta rows piled up for as long as the load lasted
+    /// and every counter read scanned all of them.
+    #[tokio::test]
+    async fn postgres_integration_fast_type_counts_compactor_tick_waits_for_a_busy_pool() {
+        use helios_persistence::core::ResourceStorage;
+
+        let (default_backend, dbname) = isolated_reindex_backend_with_max_connections(2).await;
+        let opt_in = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(true);
+        opt_in.init_schema().await.unwrap();
+        let tenant = create_tenant("fast-cnt-busy-pool");
+        opt_in
+            .create(
+                &tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "busy-p-1"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        // Every connection of the pool is in use, as under sustained load.
+        let busy = (
+            opt_in.get_client().await.unwrap(),
+            opt_in.get_client().await.unwrap(),
+        );
+        let tick = tokio::spawn({
+            let backend = opt_in.clone();
+            async move { backend.run_fast_type_counts_compactor_tick().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !tick.is_finished(),
+            "the tick gave up on the busy pool instead of waiting for a connection"
+        );
+        drop(busy);
+        tick.await
+            .unwrap()
+            .expect("the tick compacts once a connection is free");
+
+        let observer = reindex_test_client_for(&dbname).await;
+        assert_fast_type_count_deltas_drain(&opt_in, &observer).await;
+        assert_eq!(opt_in.count(&tenant, Some("Patient")).await.unwrap(), 1);
+    }
 }

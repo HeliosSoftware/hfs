@@ -40,6 +40,9 @@ const LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(15 *
 pub(crate) struct SchemaInitOutcome {
     /// True only for a verified usable patient export candidate index.
     pub(crate) patient_export_index_ready: bool,
+    /// True only when `HFS_PG_FAST_TYPE_COUNTS=true` and `resource_type_counts`
+    /// plus its statement-level triggers are atomically backfilled and live.
+    pub(crate) fast_type_counts_ready: bool,
     /// True when startup cleanup of legacy 0.2.12 stored ViewDefinition objects
     /// failed with a retryable error and the caller should retry in the
     /// background.
@@ -159,8 +162,14 @@ pub async fn initialize_schema(client: &mut deadpool_postgres::Client) -> Storag
     require_supported_server(client).await?;
     acquire_migration_lock(client).await?;
 
-    let result =
-        run_schema_init_locked(client, true, true, LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT).await;
+    let result = run_schema_init_locked(
+        client,
+        true,
+        false,
+        true,
+        LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT,
+    )
+    .await;
 
     // Release even on failure; the connection may be recycled into the pool.
     if let Err(e) = client
@@ -176,6 +185,7 @@ pub async fn initialize_schema(client: &mut deadpool_postgres::Client) -> Storag
 async fn run_schema_init_locked(
     client: &mut deadpool_postgres::Client,
     build_patient_export_index: bool,
+    enable_fast_type_counts: bool,
     cleanup_legacy_stored_views: bool,
     legacy_cleanup_lock_timeout: Duration,
 ) -> StorageResult<SchemaInitOutcome> {
@@ -187,6 +197,11 @@ async fn run_schema_init_locked(
     } else {
         false
     };
+    let fast_type_counts_ready = if build_patient_export_index && enable_fast_type_counts {
+        ensure_fast_type_counts(client).await
+    } else {
+        false
+    };
     let legacy_stored_views_retry_needed = if cleanup_legacy_stored_views {
         drop_legacy_stored_view_objects(client, legacy_cleanup_lock_timeout).await
             == LegacyCleanupStatus::Retry
@@ -195,6 +210,7 @@ async fn run_schema_init_locked(
     };
     Ok(SchemaInitOutcome {
         patient_export_index_ready,
+        fast_type_counts_ready,
         legacy_stored_views_retry_needed,
     })
 }
@@ -218,6 +234,7 @@ async fn run_schema_init_locked(
 pub(crate) async fn initialize_schema_with_patient_export_index(
     mut client: deadpool_postgres::Client,
     build_patient_export_index: bool,
+    enable_fast_type_counts: bool,
     cleanup_legacy_stored_views: bool,
     legacy_cleanup_lock_timeout: Duration,
 ) -> StorageResult<SchemaInitOutcome> {
@@ -227,6 +244,7 @@ pub(crate) async fn initialize_schema_with_patient_export_index(
     let result = run_schema_init_locked(
         &mut client,
         build_patient_export_index,
+        enable_fast_type_counts,
         cleanup_legacy_stored_views,
         legacy_cleanup_lock_timeout,
     )
@@ -6903,6 +6921,567 @@ async fn ensure_patient_export_index(client: &deadpool_postgres::Client) -> Stor
     }
 }
 
+const FAST_TYPE_COUNTS_TRIGGERS: [&str; 4] = [
+    "trg_hfs_rtc_insert",
+    "trg_hfs_rtc_update",
+    "trg_hfs_rtc_delete",
+    "trg_hfs_rtc_truncate",
+];
+
+async fn table_exists_in_current_schema(
+    client: &deadpool_postgres::Client,
+    table_name: &str,
+) -> StorageResult<bool> {
+    let row = client
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = current_schema()
+                   AND c.relname = $1
+                   AND c.relkind = 'r'
+             )",
+            &[&table_name],
+        )
+        .await
+        .map_err(|e| pg_error(format!("inspect table {table_name}: {e}")))?;
+    Ok(row.get(0))
+}
+
+async fn count_fast_type_counts_triggers(client: &deadpool_postgres::Client) -> StorageResult<i64> {
+    let names: Vec<&str> = FAST_TYPE_COUNTS_TRIGGERS.to_vec();
+    let row = client
+        .query_one(
+            "SELECT COUNT(*)::bigint FROM pg_trigger
+             WHERE tgrelid = 'resources'::regclass
+               AND NOT tgisinternal
+               AND tgname = ANY($1::text[])",
+            &[&names],
+        )
+        .await
+        .map_err(|e| pg_error(format!("inspect fast type counts triggers: {e}")))?;
+    Ok(row.get(0))
+}
+
+const FAST_TYPE_COUNTS_LOCK_TIMEOUT: &str = "5s";
+const FAST_TYPE_COUNTS_ATTEMPTS: u32 = 3;
+
+/// Advisory-lock namespace serializing background compaction of
+/// `resource_type_count_deltas` into `resource_type_counts` against itself,
+/// `TRUNCATE resources`, tenant purge, and install backfill (`HFST` in ASCII).
+///
+/// Normal `INSERT`, `UPDATE`, and `DELETE` triggers on `resources` NEVER
+/// acquire this lock (nor any row lock on `resource_type_counts`): they only
+/// append delta rows to the unindexed `resource_type_count_deltas` table, so
+/// concurrent writers never contend on counter buckets and cannot form
+/// deadlock cycles with `ifNoneExist` criteria locks or resource locks.
+pub(super) const FAST_TYPE_COUNTS_COMPACT_LOCK_NAMESPACE: i32 = 0x4846_5354;
+
+/// Interval between background compaction passes that fold committed rows from
+/// `resource_type_count_deltas` into `resource_type_counts`.
+const FAST_TYPE_COUNTS_COMPACT_INTERVAL: Duration = Duration::from_secs(5);
+const FAST_TYPE_COUNTS_COMPACT_BATCH_LIMIT: i64 = 50_000;
+const FAST_TYPE_COUNTS_COMPACT_MAX_BATCHES: usize = 16;
+/// Consecutive failed background compaction ticks before logging one `WARN`
+/// (12 × 5 s = 1 minute). A subsequent healthy tick logs one `INFO` recovery.
+const FAST_TYPE_COUNTS_COMPACT_WARN_THRESHOLD: u32 = 12;
+
+/// Builds the scalar live-count SQL summing `resource_type_counts` and
+/// `resource_type_count_deltas` for a single `WHERE` filter.
+///
+/// Always queries `resource_type_counts` before `resource_type_count_deltas`
+/// so every counter read locks the two tables in the same order as
+/// `hfs_rtc_after_truncate`.
+pub(super) fn fast_type_count_scalar_sql(where_clause: &str) -> String {
+    format!(
+        "SELECT ( \
+             COALESCE((SELECT SUM(live_count) FROM resource_type_counts \
+                       WHERE {where_clause}), 0) \
+           + COALESCE((SELECT SUM(delta) FROM resource_type_count_deltas \
+                       WHERE {where_clause}), 0) \
+         )::bigint"
+    )
+}
+
+/// Builds the grouped live-count SQL summing `resource_type_counts` and
+/// `resource_type_count_deltas` and omitting non-positive groups.
+///
+/// Always queries `resource_type_counts` before `resource_type_count_deltas`
+/// to match `hfs_rtc_after_truncate`'s lock order.
+pub(super) fn fast_type_count_grouped_sql(group_col: &str, where_clause: Option<&str>) -> String {
+    let filter = where_clause
+        .map(|clause| format!(" WHERE {clause}"))
+        .unwrap_or_default();
+    format!(
+        "SELECT {group_col}, SUM(cnt)::bigint FROM ( \
+             SELECT {group_col}, live_count AS cnt FROM resource_type_counts{filter} \
+             UNION ALL \
+             SELECT {group_col}, delta AS cnt FROM resource_type_count_deltas{filter} \
+         ) t GROUP BY {group_col} HAVING SUM(cnt) > 0"
+    )
+}
+
+/// Static equivalent of `fast_type_count_grouped_sql("tenant_id", None)` for
+/// `PostgresBackend::query_owned`, which requires `&'static str`.
+pub(super) const COUNT_BY_TENANT_FAST_SQL: &str = "SELECT tenant_id, SUM(cnt)::bigint FROM ( \
+         SELECT tenant_id, live_count AS cnt FROM resource_type_counts \
+         UNION ALL \
+         SELECT tenant_id, delta AS cnt FROM resource_type_count_deltas \
+     ) t GROUP BY tenant_id HAVING SUM(cnt) > 0";
+
+/// Opt-in append-only delta transactional live resource counts
+/// (`HFS_PG_FAST_TYPE_COUNTS`).
+///
+/// Only called when `HFS_PG_FAST_TYPE_COUNTS=true` (when unset, `init_schema`
+/// executes no statement for this feature and never touches triggers a peer
+/// instance installed).
+///
+/// Ensures `resource_type_counts` (compacted base totals, one row per
+/// `(tenant_id, fhir_version, resource_type)`), `resource_type_count_deltas`
+/// (unindexed append-only delta log written by the four statement-level
+/// transition-table triggers on `resources` with zero row or advisory locks),
+/// and `resource_type_counts_meta` are installed and atomically backfilled from
+/// `resources` inside one `READ COMMITTED` transaction under a bounded
+/// `lock_timeout` (5 s, 3 attempts). `CREATE TRIGGER` acquires
+/// `SHARE ROW EXCLUSIVE` on `resources`: concurrent `SELECT`s stay unblocked
+/// and every write to `resources` waits until the backfill commits, so no
+/// write can be lost or double-counted.
+///
+/// The transaction is `READ COMMITTED` whatever the database default is: the
+/// backfill must read a snapshot taken after the table lock is granted. Under
+/// `REPEATABLE READ` the snapshot predates the lock wait, and a write that
+/// commits during the wait is neither in the backfill nor seen by a trigger.
+/// The `TRUNCATE` trigger runs inside the caller's transaction, at whatever
+/// level that has, so it truncates both counter tables instead of deleting
+/// their rows through a snapshot. It names `resource_type_counts` first, as
+/// every counter read does: `TRUNCATE` takes `ACCESS EXCLUSIVE` on both, and
+/// in the other order a read holding its first table and the trigger holding
+/// its first table would wait for each other.
+///
+/// Fails soft like [`ensure_patient_export_index`]: on lock timeout or any
+/// other error, logs a warning and returns `false` so startup continues using
+/// normal `resources` scans.
+async fn ensure_fast_type_counts(client: &mut deadpool_postgres::Client) -> bool {
+    let meta_exists =
+        match table_exists_in_current_schema(client, "resource_type_counts_meta").await {
+            Ok(exists) => exists,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Could not inspect resource_type_counts_meta; continuing with resources scan"
+                );
+                return false;
+            }
+        };
+    let existing_triggers = match count_fast_type_counts_triggers(client).await {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Could not inspect fast type counts triggers; continuing with resources scan"
+            );
+            return false;
+        }
+    };
+    let counts_exists = match table_exists_in_current_schema(client, "resource_type_counts").await {
+        Ok(exists) => exists,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Could not inspect resource_type_counts; continuing with resources scan"
+            );
+            return false;
+        }
+    };
+    let deltas_exists =
+        match table_exists_in_current_schema(client, "resource_type_count_deltas").await {
+            Ok(exists) => exists,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Could not inspect resource_type_count_deltas; continuing with resources scan"
+                );
+                return false;
+            }
+        };
+    if meta_exists && counts_exists && deltas_exists {
+        let ready: bool = match client
+            .query_opt(
+                "SELECT ready FROM resource_type_counts_meta WHERE singleton = TRUE",
+                &[],
+            )
+            .await
+        {
+            Ok(row) => row.is_some_and(|r| r.get::<_, bool>(0)),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Could not read resource_type_counts_meta; continuing with resources scan"
+                );
+                return false;
+            }
+        };
+        if ready && existing_triggers == FAST_TYPE_COUNTS_TRIGGERS.len() as i64 {
+            return true;
+        }
+    }
+
+    let started = std::time::Instant::now();
+    for attempt in 1..=FAST_TYPE_COUNTS_ATTEMPTS {
+        let install_res: Result<(), tokio_postgres::Error> = async {
+            let tx = client
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+                .start()
+                .await?;
+            tx.batch_execute(&format!(
+                "SET LOCAL statement_timeout = 0; \
+                 SET LOCAL lock_timeout = '{FAST_TYPE_COUNTS_LOCK_TIMEOUT}'"
+            ))
+            .await?;
+
+            // Only emit DROP TRIGGER IF EXISTS when recovering from a partial or
+            // prior install: DROP TRIGGER acquires ACCESS EXCLUSIVE on `resources`,
+            // whereas CREATE TRIGGER alone acquires SHARE ROW EXCLUSIVE, keeping
+            // concurrent SELECTs unblocked throughout the atomic backfill.
+            if existing_triggers > 0 {
+                tx.batch_execute(
+                    "DROP TRIGGER IF EXISTS trg_hfs_rtc_insert ON resources;
+                     DROP TRIGGER IF EXISTS trg_hfs_rtc_update ON resources;
+                     DROP TRIGGER IF EXISTS trg_hfs_rtc_delete ON resources;
+                     DROP TRIGGER IF EXISTS trg_hfs_rtc_truncate ON resources;",
+                )
+                .await?;
+            }
+            // If an earlier unreleased layout left `resource_type_counts` without
+            // `resource_type_count_deltas`, recreate it cleanly before backfilling.
+            if counts_exists && !deltas_exists {
+                tx.batch_execute("DROP TABLE IF EXISTS resource_type_counts;")
+                    .await?;
+            }
+
+            tx.batch_execute(&format!(
+                "CREATE TABLE IF NOT EXISTS resource_type_counts (
+                     tenant_id     TEXT NOT NULL,
+                     fhir_version  TEXT NOT NULL,
+                     resource_type TEXT NOT NULL,
+                     live_count    BIGINT NOT NULL DEFAULT 0,
+                     PRIMARY KEY (tenant_id, fhir_version, resource_type)
+                 );
+                 CREATE TABLE IF NOT EXISTS resource_type_count_deltas (
+                     tenant_id     TEXT NOT NULL,
+                     fhir_version  TEXT NOT NULL,
+                     resource_type TEXT NOT NULL,
+                     delta         BIGINT NOT NULL
+                 ) WITH (
+                     autovacuum_vacuum_scale_factor = 0.05,
+                     autovacuum_vacuum_threshold = 200
+                 );
+                 CREATE TABLE IF NOT EXISTS resource_type_counts_meta (
+                     singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+                     ready     BOOLEAN NOT NULL DEFAULT FALSE
+                 );
+
+                 CREATE OR REPLACE FUNCTION hfs_rtc_after_insert() RETURNS trigger AS $$
+                 BEGIN
+                     INSERT INTO resource_type_count_deltas (tenant_id, fhir_version, resource_type, delta)
+                     SELECT tenant_id, fhir_version, resource_type, COUNT(*)::bigint
+                     FROM new_rows
+                     WHERE is_deleted = FALSE
+                     GROUP BY tenant_id, fhir_version, resource_type;
+                     RETURN NULL;
+                 END;
+                 $$ LANGUAGE plpgsql;
+
+                 CREATE OR REPLACE FUNCTION hfs_rtc_after_delete() RETURNS trigger AS $$
+                 BEGIN
+                     INSERT INTO resource_type_count_deltas (tenant_id, fhir_version, resource_type, delta)
+                     SELECT tenant_id, fhir_version, resource_type, -COUNT(*)::bigint
+                     FROM old_rows
+                     WHERE is_deleted = FALSE
+                     GROUP BY tenant_id, fhir_version, resource_type;
+                     RETURN NULL;
+                 END;
+                 $$ LANGUAGE plpgsql;
+
+                 CREATE OR REPLACE FUNCTION hfs_rtc_after_update() RETURNS trigger AS $$
+                 BEGIN
+                     -- A plain update of a live row has SUM(delta) = 0 and inserts nothing.
+                     INSERT INTO resource_type_count_deltas (tenant_id, fhir_version, resource_type, delta)
+                     SELECT tenant_id, fhir_version, resource_type, SUM(delta)::bigint
+                     FROM (
+                         SELECT tenant_id, fhir_version, resource_type, -1::bigint AS delta
+                         FROM old_rows
+                         WHERE is_deleted = FALSE
+                         UNION ALL
+                         SELECT tenant_id, fhir_version, resource_type, 1::bigint AS delta
+                         FROM new_rows
+                         WHERE is_deleted = FALSE
+                     ) d
+                     GROUP BY tenant_id, fhir_version, resource_type
+                     HAVING SUM(delta) <> 0;
+                     RETURN NULL;
+                 END;
+                 $$ LANGUAGE plpgsql;
+
+                 CREATE OR REPLACE FUNCTION hfs_rtc_after_truncate() RETURNS trigger AS $$
+                 BEGIN
+                     PERFORM pg_advisory_xact_lock({ns}, 0);
+                     -- TRUNCATE, not DELETE: a DELETE reads through the snapshot, which
+                     -- under REPEATABLE READ predates the wait for the lock on resources
+                     -- and misses the delta rows of writes that committed during it.
+                     -- Counts first, then deltas: the order the counter reads lock them in.
+                     TRUNCATE resource_type_counts, resource_type_count_deltas;
+                     RETURN NULL;
+                 END;
+                 $$ LANGUAGE plpgsql;
+
+                 CREATE TRIGGER trg_hfs_rtc_insert
+                     AFTER INSERT ON resources
+                     REFERENCING NEW TABLE AS new_rows
+                     FOR EACH STATEMENT EXECUTE FUNCTION hfs_rtc_after_insert();
+
+                 CREATE TRIGGER trg_hfs_rtc_update
+                     AFTER UPDATE ON resources
+                     REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+                     FOR EACH STATEMENT EXECUTE FUNCTION hfs_rtc_after_update();
+
+                 CREATE TRIGGER trg_hfs_rtc_delete
+                     AFTER DELETE ON resources
+                     REFERENCING OLD TABLE AS old_rows
+                     FOR EACH STATEMENT EXECUTE FUNCTION hfs_rtc_after_delete();
+
+                 CREATE TRIGGER trg_hfs_rtc_truncate
+                     AFTER TRUNCATE ON resources
+                     FOR EACH STATEMENT EXECUTE FUNCTION hfs_rtc_after_truncate();
+
+                 SELECT pg_advisory_xact_lock({ns}, 0);
+                 DELETE FROM resource_type_count_deltas;
+                 DELETE FROM resource_type_counts;
+                 INSERT INTO resource_type_counts (tenant_id, fhir_version, resource_type, live_count)
+                 SELECT tenant_id, fhir_version, resource_type, COUNT(*)::bigint
+                 FROM resources
+                 WHERE is_deleted = FALSE
+                 GROUP BY tenant_id, fhir_version, resource_type;
+
+                 INSERT INTO resource_type_counts_meta (singleton, ready)
+                 VALUES (TRUE, TRUE)
+                 ON CONFLICT (singleton) DO UPDATE SET ready = TRUE;",
+                ns = FAST_TYPE_COUNTS_COMPACT_LOCK_NAMESPACE
+            ))
+            .await?;
+
+            tx.commit().await
+        }
+        .await;
+
+        match install_res {
+            Ok(()) => {
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "fast type counts enabled: installed append-only delta triggers and backfilled resource_type_counts"
+                );
+                return true;
+            }
+            Err(e)
+                if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+                    && attempt < FAST_TYPE_COUNTS_ATTEMPTS =>
+            {
+                tracing::warn!(
+                    "fast type counts: lock timeout installing triggers on resources, attempt {attempt}/{FAST_TYPE_COUNTS_ATTEMPTS}"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Could not enable fast type counts; continuing startup with resources scan"
+                );
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Folds committed delta rows from `resource_type_count_deltas` into
+/// `resource_type_counts` in bounded `READ COMMITTED` transactions.
+///
+/// Uses a non-blocking `pg_try_advisory_xact_lock` so at most one compactor
+/// runs across all instances sharing the database, and never blocks or races
+/// with `TRUNCATE resources`, tenant purge, or concurrent writers (which only
+/// append new rows to `resource_type_count_deltas`).
+pub(super) async fn compact_fast_type_counts_once(
+    client: &mut deadpool_postgres::Client,
+) -> StorageResult<u64> {
+    let mut total_drained: u64 = 0;
+    for _ in 0..FAST_TYPE_COUNTS_COMPACT_MAX_BATCHES {
+        let tx = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+            .start()
+            .await
+            .map_err(|e| pg_error(format!("begin fast type counts compaction tx: {e}")))?;
+        tx.batch_execute("SET LOCAL lock_timeout = '1s'")
+            .await
+            .map_err(|e| pg_error(format!("set fast type counts compaction lock_timeout: {e}")))?;
+        let acquired: bool = tx
+            .query_one(
+                "SELECT pg_try_advisory_xact_lock($1, 0)",
+                &[&FAST_TYPE_COUNTS_COMPACT_LOCK_NAMESPACE],
+            )
+            .await
+            .map_err(|e| pg_error(format!("acquire fast type counts compaction lock: {e}")))?
+            .get(0);
+        if !acquired {
+            let _ = tx.rollback().await;
+            break;
+        }
+        let row = tx
+            .query_one(
+                "WITH drained AS (
+                     DELETE FROM resource_type_count_deltas
+                     WHERE ctid IN (
+                         SELECT ctid FROM resource_type_count_deltas LIMIT $1
+                     )
+                     RETURNING tenant_id, fhir_version, resource_type, delta
+                 ),
+                 rolled AS (
+                     SELECT tenant_id, fhir_version, resource_type, SUM(delta)::bigint AS delta
+                     FROM drained
+                     GROUP BY tenant_id, fhir_version, resource_type
+                     ORDER BY tenant_id, fhir_version, resource_type
+                 ),
+                 applied AS (
+                     INSERT INTO resource_type_counts (tenant_id, fhir_version, resource_type, live_count)
+                     SELECT tenant_id, fhir_version, resource_type, delta
+                     FROM rolled
+                     ON CONFLICT (tenant_id, fhir_version, resource_type)
+                     DO UPDATE SET live_count = resource_type_counts.live_count + EXCLUDED.live_count
+                     RETURNING 1
+                 )
+                 SELECT (SELECT COUNT(*)::bigint FROM drained) AS drained_rows,
+                        (SELECT COUNT(*)::bigint FROM applied) AS applied_groups",
+                &[&FAST_TYPE_COUNTS_COMPACT_BATCH_LIMIT],
+            )
+            .await
+            .map_err(|e| pg_error(format!("compact resource_type_count_deltas: {e}")))?;
+        let drained: i64 = row.get(0);
+        tx.commit()
+            .await
+            .map_err(|e| pg_error(format!("commit fast type counts compaction tx: {e}")))?;
+        total_drained = total_drained.saturating_add(drained.max(0) as u64);
+        if drained < FAST_TYPE_COUNTS_COMPACT_BATCH_LIMIT {
+            break;
+        }
+    }
+    Ok(total_drained)
+}
+
+/// One tick of the background compactor: takes a pooled connection, waiting
+/// for it as any request does (the pool's own wait timeout bounds it), and
+/// runs one bounded compaction pass. `None` when the pool is closed.
+///
+/// The tick must not give up early on a busy pool. While every connection
+/// stays in use, a tick that skips leaves the delta rows where they are, and
+/// each counter read scans more of them the longer the load lasts.
+pub(super) async fn run_fast_type_counts_compactor_tick(
+    pool: &deadpool_postgres::Pool,
+) -> Option<StorageResult<u64>> {
+    let mut client = match pool.get().await {
+        Ok(client) => client,
+        Err(deadpool_postgres::PoolError::Closed) => return None,
+        Err(error) => {
+            return Some(Err(pg_error(format!(
+                "fast type counts compaction got no connection: {error}"
+            ))));
+        }
+    };
+    Some(compact_fast_type_counts_once(&mut client).await)
+}
+
+#[derive(Debug, Default)]
+struct CompactorFailureTracker {
+    consecutive_failures: u32,
+    warned: bool,
+}
+
+impl CompactorFailureTracker {
+    fn record_failure(&mut self) -> Option<u32> {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if !self.warned && self.consecutive_failures >= FAST_TYPE_COUNTS_COMPACT_WARN_THRESHOLD {
+            self.warned = true;
+            Some(self.consecutive_failures)
+        } else {
+            None
+        }
+    }
+
+    fn record_success(&mut self) -> Option<u32> {
+        let recovered = if self.warned {
+            Some(self.consecutive_failures)
+        } else {
+            None
+        };
+        self.consecutive_failures = 0;
+        self.warned = false;
+        recovered
+    }
+}
+
+fn log_fast_type_counts_compactor_outcome(
+    tracker: &mut CompactorFailureTracker,
+    outcome: StorageResult<u64>,
+) {
+    match outcome {
+        Ok(_) => {
+            if let Some(failed_ticks) = tracker.record_success() {
+                tracing::info!(
+                    failed_ticks,
+                    "fast type counts background compaction recovered"
+                );
+            }
+        }
+        Err(error) => {
+            if let Some(failed_ticks) = tracker.record_failure() {
+                tracing::warn!(
+                    failed_ticks,
+                    %error,
+                    "fast type counts background compaction has failed {failed_ticks} \
+                     consecutive ticks; uncompacted delta rows may accumulate until \
+                     PostgreSQL or pool pressure clears"
+                );
+            } else {
+                tracing::debug!(%error, "fast type counts compaction tick failed");
+            }
+        }
+    }
+}
+
+/// Periodically folds `resource_type_count_deltas` into `resource_type_counts`
+/// while `HFS_PG_FAST_TYPE_COUNTS=true`. Exits promptly once the last owning
+/// [`super::PostgresBackend`] drops (closing `shutdown`) or the pool closes.
+/// Never spawned when `HFS_PG_FAST_TYPE_COUNTS` is unset.
+pub(crate) fn spawn_fast_type_counts_compactor(
+    pool: deadpool_postgres::Pool,
+    mut shutdown: tokio::sync::watch::Receiver<()>,
+) {
+    tokio::spawn(async move {
+        let mut tracker = CompactorFailureTracker::default();
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                _ = tokio::time::sleep(FAST_TYPE_COUNTS_COMPACT_INTERVAL) => {}
+            }
+            match run_fast_type_counts_compactor_tick(&pool).await {
+                None => return,
+                Some(outcome) => log_fast_type_counts_compactor_outcome(&mut tracker, outcome),
+            }
+        }
+    });
+}
+
 /// v23 -> v24: drop `fk_search_resource`.
 ///
 /// `search_index` carried a composite FK to `resources` with `ON DELETE
@@ -7546,6 +8125,157 @@ mod schema_version_tests {
         ] {
             assert!(message.contains(&expected), "{expected:?} not in {message}");
         }
+    }
+
+    #[test]
+    fn fast_type_count_read_sql_locks_counts_before_deltas_and_matches_const() {
+        let scalar = fast_type_count_scalar_sql("tenant_id = $1 AND resource_type = $2");
+        let counts_pos = scalar.find("resource_type_counts").unwrap();
+        let deltas_pos = scalar.find("resource_type_count_deltas").unwrap();
+        assert!(counts_pos < deltas_pos);
+
+        let grouped = fast_type_count_grouped_sql("resource_type", Some("tenant_id = $1"));
+        assert!(
+            grouped.find("resource_type_counts").unwrap()
+                < grouped.find("resource_type_count_deltas").unwrap()
+        );
+        assert_eq!(
+            COUNT_BY_TENANT_FAST_SQL,
+            fast_type_count_grouped_sql("tenant_id", None)
+        );
+    }
+
+    #[test]
+    fn compactor_failure_tracker_warns_once_per_streak_and_logs_recovery() {
+        use std::sync::{Arc, Mutex};
+
+        const TARGET: &str = "helios_persistence::backends::postgres::schema";
+
+        struct KeepSchemaCallsites;
+        impl tracing::Subscriber for KeepSchemaCallsites {
+            fn register_callsite(
+                &self,
+                meta: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                if meta.target() == TARGET {
+                    tracing::subscriber::Interest::sometimes()
+                } else {
+                    tracing::subscriber::Interest::never()
+                }
+            }
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                false
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        type Captured = Arc<Mutex<Vec<(tracing::Level, String)>>>;
+        struct Capture(Captured);
+        impl tracing::Subscriber for Capture {
+            fn register_callsite(
+                &self,
+                meta: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                if meta.target() == TARGET {
+                    tracing::subscriber::Interest::sometimes()
+                } else {
+                    tracing::subscriber::Interest::never()
+                }
+            }
+            fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+                meta.target() == TARGET && *meta.level() <= tracing::Level::INFO
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() != TARGET {
+                    return;
+                }
+                let level = *event.metadata().level();
+                if level <= tracing::Level::INFO {
+                    struct Msg(String);
+                    impl tracing::field::Visit for Msg {
+                        fn record_debug(
+                            &mut self,
+                            field: &tracing::field::Field,
+                            value: &dyn std::fmt::Debug,
+                        ) {
+                            self.0.push_str(&format!("{}={:?} ", field.name(), value));
+                        }
+                    }
+                    let mut msg = Msg(String::new());
+                    event.record(&mut msg);
+                    self.0.lock().unwrap().push((level, msg.0));
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        static PINNED: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+        PINNED.get_or_init(|| {
+            [
+                tracing::Dispatch::new(KeepSchemaCallsites),
+                tracing::Dispatch::new(KeepSchemaCallsites),
+            ]
+        });
+
+        let events: Captured = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(Capture(Arc::clone(&events)));
+        tracing::callsite::rebuild_interest_cache();
+
+        let mut tracker = CompactorFailureTracker::default();
+        // Healthy ticks stay silent.
+        for _ in 0..5 {
+            log_fast_type_counts_compactor_outcome(&mut tracker, Ok(0));
+        }
+        assert!(events.lock().unwrap().is_empty());
+
+        // Short failure streak below threshold stays silent on failure and recovery.
+        for _ in 0..(FAST_TYPE_COUNTS_COMPACT_WARN_THRESHOLD - 1) {
+            log_fast_type_counts_compactor_outcome(&mut tracker, Err(pg_error("busy".into())));
+        }
+        log_fast_type_counts_compactor_outcome(&mut tracker, Ok(3));
+        assert!(events.lock().unwrap().is_empty());
+
+        // Reaching the threshold emits exactly one WARN for the whole streak.
+        for _ in 0..(FAST_TYPE_COUNTS_COMPACT_WARN_THRESHOLD + 8) {
+            log_fast_type_counts_compactor_outcome(&mut tracker, Err(pg_error("down".into())));
+        }
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 1, "expected 1 WARN, got {recorded:?}");
+            assert_eq!(recorded[0].0, tracing::Level::WARN);
+            assert!(recorded[0].1.contains("consecutive ticks"));
+        }
+
+        // First healthy tick after a warned streak logs one INFO recovery; later ticks stay silent.
+        log_fast_type_counts_compactor_outcome(&mut tracker, Ok(10));
+        log_fast_type_counts_compactor_outcome(&mut tracker, Ok(0));
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 2, "expected WARN + INFO, got {recorded:?}");
+            assert_eq!(recorded[1].0, tracing::Level::INFO);
+            assert!(recorded[1].1.contains("recovered"));
+        }
+
+        // A second prolonged streak warns once again.
+        for _ in 0..FAST_TYPE_COUNTS_COMPACT_WARN_THRESHOLD {
+            log_fast_type_counts_compactor_outcome(&mut tracker, Err(pg_error("down2".into())));
+        }
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 3, "expected second WARN, got {recorded:?}");
+        assert_eq!(recorded[2].0, tracing::Level::WARN);
     }
 }
 

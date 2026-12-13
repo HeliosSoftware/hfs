@@ -68,6 +68,24 @@ fn overlay_fingerprint_ttl_from_env() -> Duration {
         .unwrap_or(DEFAULT_OVERLAY_FINGERPRINT_TTL)
 }
 
+/// Whether schema initialization enables the transactional
+/// `resource_type_counts` and `resource_type_count_deltas` counter tables and
+/// the statement-level triggers on `resources` that feed them, for
+/// `count_all_types`, `count`, `count_by_types`, `count_by_tenant`, and
+/// unfiltered `_summary=count` queries that do not scan `resources`. Default
+/// `false` (zero trigger/write overhead and zero startup backfill on default
+/// path). Opt in with `HFS_PG_FAST_TYPE_COUNTS=true`.
+fn fast_type_counts_from_env() -> bool {
+    std::env::var("HFS_PG_FAST_TYPE_COUNTS")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
 /// How fresh the overlay a write extracts with must be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayFreshness {
@@ -137,6 +155,11 @@ pub struct PostgresBackend {
     stored_by_tenant: StoredByTenant,
     /// How long a validated overlay is trusted without a fingerprint probe.
     overlay_fingerprint_ttl: Duration,
+    /// Opt-in (`HFS_PG_FAST_TYPE_COUNTS`, default `false`): maintain exact
+    /// transactional per-type live counts in `resource_type_counts` plus
+    /// append-only `resource_type_count_deltas` via statement-level triggers on
+    /// `resources`.
+    fast_type_counts: bool,
     /// `search_index` layout, read from the marker once the schema is initialized.
     /// Unset until then, which reads as [`IndexLayout::Legacy`] — the form that
     /// is correct against either layout.
@@ -144,6 +167,15 @@ pub struct PostgresBackend {
     /// Set after schema initialization only when the live-row patient
     /// reference GIN index has been verified. Shared by backend clones.
     patient_export_index_ready: Arc<AtomicBool>,
+    /// Set after schema initialization only when `HFS_PG_FAST_TYPE_COUNTS=true`
+    /// and the `resource_type_counts` + `resource_type_count_deltas` tables and
+    /// triggers have been atomically backfilled and verified. Shared by backend
+    /// clones.
+    fast_type_counts_ready: Arc<AtomicBool>,
+    /// Spawns at most one background delta compactor per backend handle group
+    /// (only initialized when `HFS_PG_FAST_TYPE_COUNTS=true`); dropping the
+    /// last clone closes the watch channel so the compactor exits promptly.
+    fast_type_counts_compactor_shutdown: Arc<std::sync::OnceLock<tokio::sync::watch::Sender<()>>>,
     /// Whether the `resource_fts` table exists, resolved once.
     ///
     /// The FTS write path used to ask `information_schema.tables` on every
@@ -1030,8 +1062,11 @@ impl PostgresBackend {
             registries,
             stored_by_tenant,
             overlay_fingerprint_ttl: overlay_fingerprint_ttl_from_env(),
+            fast_type_counts: fast_type_counts_from_env(),
             index_layout: Arc::new(std::sync::OnceLock::new()),
             patient_export_index_ready: Arc::new(AtomicBool::new(false)),
+            fast_type_counts_ready: Arc::new(AtomicBool::new(false)),
+            fast_type_counts_compactor_shutdown: Arc::new(std::sync::OnceLock::new()),
             fts_table_exists: Arc::new(std::sync::OnceLock::new()),
             reindex_admission: Arc::new(Semaphore::new(1)),
             reindex_width: 1,
@@ -1060,6 +1095,39 @@ impl PostgresBackend {
     pub fn with_overlay_fingerprint_ttl(mut self, ttl: Duration) -> Self {
         self.overlay_fingerprint_ttl = ttl;
         self
+    }
+
+    /// Opts into maintaining transactional live counts via append-only
+    /// `resource_type_count_deltas` + compacted `resource_type_counts` and
+    /// statement-level triggers on `resources` during [`Self::init_schema`]
+    /// (see `HFS_PG_FAST_TYPE_COUNTS`). Default is `false` so default writes
+    /// pay zero trigger overhead.
+    pub fn with_fast_type_counts(mut self, enabled: bool) -> Self {
+        self.fast_type_counts = enabled;
+        self
+    }
+
+    /// Manually runs a bounded compaction pass folding committed rows from
+    /// `resource_type_count_deltas` into `resource_type_counts`. No-op returning
+    /// `0` when fast type counts are not enabled. `#[doc(hidden)] pub` for
+    /// integration tests.
+    #[doc(hidden)]
+    pub async fn compact_fast_type_counts(&self) -> StorageResult<u64> {
+        if !self.has_fast_type_counts() {
+            return Ok(0);
+        }
+        let mut client = self.get_client().await?;
+        super::schema::compact_fast_type_counts_once(&mut client).await
+    }
+
+    /// Runs one tick of the background compactor, exactly as its loop does,
+    /// connection checkout included. `#[doc(hidden)] pub` for integration
+    /// tests.
+    #[doc(hidden)]
+    pub async fn run_fast_type_counts_compactor_tick(&self) -> StorageResult<u64> {
+        super::schema::run_fast_type_counts_compactor_tick(&self.pool)
+            .await
+            .unwrap_or(Ok(0))
     }
 
     /// Overrides the lock timeout and background retry interval of the legacy
@@ -1440,6 +1508,7 @@ impl PostgresBackend {
     ) -> StorageResult<()> {
         self.patient_export_index_ready
             .store(false, Ordering::Release);
+        self.fast_type_counts_ready.store(false, Ordering::Release);
         // A bulk index rebuild that died inside its window left value
         // indexes dropped and recorded; rebuild them before the migrations
         // look at `search_index` (a no-op unless such a record exists and no
@@ -1450,15 +1519,30 @@ impl PostgresBackend {
             );
         }
         let client = self.get_client().await?;
+        let enable_fast_type_counts = build_index && self.fast_type_counts;
         let outcome = super::schema::initialize_schema_with_patient_export_index(
             client,
             build_index,
+            enable_fast_type_counts,
             cleanup_legacy_stored_views,
             self.legacy_stored_view_cleanup_lock_timeout,
         )
         .await?;
         self.patient_export_index_ready
             .store(outcome.patient_export_index_ready, Ordering::Release);
+        self.fast_type_counts_ready
+            .store(outcome.fast_type_counts_ready, Ordering::Release);
+        if outcome.fast_type_counts_ready {
+            let mut shutdown_rx = None;
+            self.fast_type_counts_compactor_shutdown.get_or_init(|| {
+                let (tx, rx) = tokio::sync::watch::channel(());
+                shutdown_rx = Some(rx);
+                tx
+            });
+            if let Some(rx) = shutdown_rx {
+                super::schema::spawn_fast_type_counts_compactor(self.pool.clone(), rx);
+            }
+        }
         let layout_client = self.get_client().await?;
         let _ = self
             .index_layout
@@ -1507,6 +1591,13 @@ impl PostgresBackend {
     /// Whether patient-scoped export may use the indexed candidate predicate.
     pub(crate) fn has_patient_export_index(&self) -> bool {
         self.patient_export_index_ready.load(Ordering::Acquire)
+    }
+
+    /// Whether unfiltered live counts may be served from
+    /// `resource_type_counts` plus `resource_type_count_deltas`
+    /// (`HFS_PG_FAST_TYPE_COUNTS=true`).
+    pub(crate) fn has_fast_type_counts(&self) -> bool {
+        self.fast_type_counts_ready.load(Ordering::Acquire)
     }
 
     /// The `search_index` layout this database is in.
