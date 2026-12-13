@@ -3727,6 +3727,29 @@ fn extract_precision_keyword(expr: &Expression) -> Result<String, EvaluationErro
     }
 }
 
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+const REGEX_DFA_SIZE_LIMIT: usize = 1 << 20;
+
+fn regex_builder(pattern: &str) -> RegexBuilder {
+    let mut builder = RegexBuilder::new(pattern);
+    builder
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT);
+    builder
+}
+
+fn regex_error(error: regex::Error) -> EvaluationError {
+    match error {
+        regex::Error::CompiledTooBig(_) => EvaluationError::InvalidRegex(format!(
+            "regular expression compiles to more than {REGEX_SIZE_LIMIT} bytes; \
+             use a simpler pattern, for example ASCII classes such as [A-Za-z0-9] \
+             in place of \\w or \\d, or shorter counted repetitions"
+        )),
+        other => EvaluationError::InvalidRegex(other.to_string()),
+    }
+}
+
 /// Applies FHIRPath regex flags to a RegexBuilder.
 /// Supported flags: s (dotAll), m (multiLine), i (caseInsensitive), x (comments/whitespace).
 fn apply_regex_flags(builder: &mut RegexBuilder, flags: &str) {
@@ -5283,7 +5306,7 @@ fn call_function_unchecked(
                     EvaluationResult::String(s, _, _),
                     EvaluationResult::String(regex_pattern, _, _),
                 ) => {
-                    let mut builder = RegexBuilder::new(regex_pattern);
+                    let mut builder = regex_builder(regex_pattern);
                     if let Some(flags) = flags {
                         apply_regex_flags(&mut builder, flags);
                     } else {
@@ -5292,7 +5315,7 @@ fn call_function_unchecked(
                     }
                     match builder.build() {
                         Ok(re) => EvaluationResult::boolean(re.is_match(s)),
-                        Err(e) => return Err(EvaluationError::InvalidRegex(e.to_string())),
+                        Err(e) => return Err(regex_error(e)),
                     }
                 }
                 // Handle empty cases
@@ -5338,13 +5361,13 @@ fn call_function_unchecked(
                     EvaluationResult::String(regex_pattern, _, _),
                 ) => {
                     let full_pattern = format!("^{}$", regex_pattern);
-                    let mut builder = RegexBuilder::new(&full_pattern);
+                    let mut builder = regex_builder(&full_pattern);
                     if let Some(flags) = flags {
                         apply_regex_flags(&mut builder, flags);
                     }
                     match builder.build() {
                         Ok(re) => EvaluationResult::boolean(re.is_match(s)),
-                        Err(e) => return Err(EvaluationError::InvalidRegex(e.to_string())),
+                        Err(e) => return Err(regex_error(e)),
                     }
                 }
                 // Handle empty cases
@@ -5393,7 +5416,7 @@ fn call_function_unchecked(
                     if regex_pattern.is_empty() {
                         EvaluationResult::string(s.clone())
                     } else {
-                        let mut builder = RegexBuilder::new(regex_pattern);
+                        let mut builder = regex_builder(regex_pattern);
                         if let Some(flags) = flags {
                             apply_regex_flags(&mut builder, flags);
                         }
@@ -5416,7 +5439,7 @@ fn call_function_unchecked(
                                 replaced.push_str(&s[copied..]);
                                 EvaluationResult::string(replaced)
                             }
-                            Err(e) => return Err(EvaluationError::InvalidRegex(e.to_string())),
+                            Err(e) => return Err(regex_error(e)),
                         }
                     }
                 }
