@@ -68,6 +68,31 @@ fn overlay_fingerprint_ttl_from_env() -> Duration {
         .unwrap_or(DEFAULT_OVERLAY_FINGERPRINT_TTL)
 }
 
+/// Whether schema initialization upgrades `idx_search_reference_pattern` online
+/// with `INCLUDE (resource_id)` so reference and cohort-compartment lookups can
+/// run as zero-heap-fetch `Index Only Scan`s (once `VACUUM` / autovacuum has
+/// marked `search_index` pages all-visible).
+///
+/// Default `false` (leaves the existing deduplicated non-covering index
+/// untouched on startup). Accepted truthy values: `1`, `true`, `on`, `yes`
+/// (case-insensitive). Startup waits for the online build to complete (~334 s
+/// measured on a ~20M-resource corpus) and fails soft with a warning if a
+/// bounded `lock_timeout` or other error prevents the upgrade. Unsetting the
+/// flag keeps the upgraded index in place. Adding `INCLUDE (resource_id)`
+/// disables B-tree deduplication and grows `idx_search_reference_pattern` by
+/// roughly 3x (5.5 GB to 16 GB measured). Enable on one instance or during
+/// maintenance — not while another instance runs a bulk index rebuild.
+fn covering_reference_index_from_env() -> bool {
+    std::env::var("HFS_PG_COVERING_REFERENCE_INDEX")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
 /// How fresh the overlay a write extracts with must be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayFreshness {
@@ -137,6 +162,11 @@ pub struct PostgresBackend {
     stored_by_tenant: StoredByTenant,
     /// How long a validated overlay is trusted without a fingerprint probe.
     overlay_fingerprint_ttl: Duration,
+    /// Opt-in (`HFS_PG_COVERING_REFERENCE_INDEX`, default `false`): upgrade
+    /// `idx_search_reference_pattern` online with `INCLUDE (resource_id)` at
+    /// schema init so reference and cohort lookups avoid `search_index` heap
+    /// fetches.
+    covering_reference_index: bool,
     /// `search_index` layout, read from the marker once the schema is initialized.
     /// Unset until then, which reads as [`IndexLayout::Legacy`] — the form that
     /// is correct against either layout.
@@ -1030,6 +1060,7 @@ impl PostgresBackend {
             registries,
             stored_by_tenant,
             overlay_fingerprint_ttl: overlay_fingerprint_ttl_from_env(),
+            covering_reference_index: covering_reference_index_from_env(),
             index_layout: Arc::new(std::sync::OnceLock::new()),
             patient_export_index_ready: Arc::new(AtomicBool::new(false)),
             fts_table_exists: Arc::new(std::sync::OnceLock::new()),
@@ -1059,6 +1090,16 @@ impl PostgresBackend {
     #[doc(hidden)]
     pub fn with_overlay_fingerprint_ttl(mut self, ttl: Duration) -> Self {
         self.overlay_fingerprint_ttl = ttl;
+        self
+    }
+
+    /// Opts into upgrading `idx_search_reference_pattern` online with
+    /// `INCLUDE (resource_id)` during [`Self::init_schema`] (see
+    /// `HFS_PG_COVERING_REFERENCE_INDEX`). Default is `false` so startup never
+    /// triggers a background or blocking rebuild of an existing index unless
+    /// requested.
+    pub fn with_covering_reference_index(mut self, enabled: bool) -> Self {
+        self.covering_reference_index = enabled;
         self
     }
 
@@ -1450,9 +1491,12 @@ impl PostgresBackend {
             );
         }
         let client = self.get_client().await?;
+        let build_covering_reference_index =
+            build_index && !self.is_search_offloaded() && self.covering_reference_index;
         let outcome = super::schema::initialize_schema_with_patient_export_index(
             client,
             build_index,
+            build_covering_reference_index,
             cleanup_legacy_stored_views,
             self.legacy_stored_view_cleanup_lock_timeout,
         )

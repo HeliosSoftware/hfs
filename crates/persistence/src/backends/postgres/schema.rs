@@ -159,8 +159,14 @@ pub async fn initialize_schema(client: &mut deadpool_postgres::Client) -> Storag
     require_supported_server(client).await?;
     acquire_migration_lock(client).await?;
 
-    let result =
-        run_schema_init_locked(client, true, true, LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT).await;
+    let result = run_schema_init_locked(
+        client,
+        true,
+        false,
+        true,
+        LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT,
+    )
+    .await;
 
     // Release even on failure; the connection may be recycled into the pool.
     if let Err(e) = client
@@ -176,6 +182,7 @@ pub async fn initialize_schema(client: &mut deadpool_postgres::Client) -> Storag
 async fn run_schema_init_locked(
     client: &mut deadpool_postgres::Client,
     build_patient_export_index: bool,
+    build_covering_reference_index: bool,
     cleanup_legacy_stored_views: bool,
     legacy_cleanup_lock_timeout: Duration,
 ) -> StorageResult<SchemaInitOutcome> {
@@ -187,6 +194,9 @@ async fn run_schema_init_locked(
     } else {
         false
     };
+    if build_covering_reference_index {
+        ensure_covering_reference_index(client).await?;
+    }
     let legacy_stored_views_retry_needed = if cleanup_legacy_stored_views {
         drop_legacy_stored_view_objects(client, legacy_cleanup_lock_timeout).await
             == LegacyCleanupStatus::Retry
@@ -218,6 +228,7 @@ async fn run_schema_init_locked(
 pub(crate) async fn initialize_schema_with_patient_export_index(
     mut client: deadpool_postgres::Client,
     build_patient_export_index: bool,
+    build_covering_reference_index: bool,
     cleanup_legacy_stored_views: bool,
     legacy_cleanup_lock_timeout: Duration,
 ) -> StorageResult<SchemaInitOutcome> {
@@ -227,6 +238,7 @@ pub(crate) async fn initialize_schema_with_patient_export_index(
     let result = run_schema_init_locked(
         &mut client,
         build_patient_export_index,
+        build_covering_reference_index,
         cleanup_legacy_stored_views,
         legacy_cleanup_lock_timeout,
     )
@@ -6901,6 +6913,460 @@ async fn ensure_patient_export_index(client: &deadpool_postgres::Client) -> Stor
             Ok(false)
         }
     }
+}
+
+const REFERENCE_PATTERN_INDEX_NAME: &str = "idx_search_reference_pattern";
+const REFERENCE_PATTERN_COVERING_TEMP_NAME: &str = "idx_search_reference_pattern_covering_tmp";
+
+/// Checks whether `index_name` exists on `search_index` in the current schema
+/// with the opt-in covering shape: a valid, ready, live, non-unique btree on
+/// `(tenant_id, resource_type, param_name, value_reference text_pattern_ops)`
+/// with `INCLUDE (resource_id)` and predicate `value_reference IS NOT NULL`.
+/// `None` means no index of that name on `search_index`; `Some(false)` means
+/// one exists but is invalid or non-covering (the default deduplicated shape).
+async fn covering_reference_index_state(
+    client: &deadpool_postgres::Client,
+    index_name: &str,
+) -> StorageResult<Option<bool>> {
+    let row = client
+        .query_opt(
+            "SELECT COALESCE(i.indisvalid AND i.indisready AND i.indislive
+                    AND am.amname = 'btree'
+                    AND NOT i.indisunique
+                    AND i.indnkeyatts = 4
+                    AND i.indnatts = 5
+                    AND i.indexprs IS NULL
+                    AND i.indkey[0] = a_tenant.attnum
+                    AND i.indkey[1] = a_type.attnum
+                    AND i.indkey[2] = a_param.attnum
+                    AND i.indkey[3] = a_ref.attnum
+                    AND i.indkey[4] = a_res.attnum
+                    AND oc.opcname = 'text_pattern_ops'
+                    AND replace(replace(pg_get_expr(i.indpred, i.indrelid), '(', ''), ')', '')
+                        = 'value_reference IS NOT NULL', FALSE)
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_index i ON i.indexrelid = c.oid
+             JOIN pg_am am ON am.oid = c.relam
+             JOIN pg_opclass oc ON oc.oid = i.indclass[3]
+             JOIN pg_attribute a_tenant
+               ON a_tenant.attrelid = i.indrelid AND a_tenant.attname = 'tenant_id'
+              AND NOT a_tenant.attisdropped
+             JOIN pg_attribute a_type
+               ON a_type.attrelid = i.indrelid AND a_type.attname = 'resource_type'
+              AND NOT a_type.attisdropped
+             JOIN pg_attribute a_param
+               ON a_param.attrelid = i.indrelid AND a_param.attname = 'param_name'
+              AND NOT a_param.attisdropped
+             JOIN pg_attribute a_ref
+               ON a_ref.attrelid = i.indrelid AND a_ref.attname = 'value_reference'
+              AND NOT a_ref.attisdropped
+             JOIN pg_attribute a_res
+               ON a_res.attrelid = i.indrelid AND a_res.attname = 'resource_id'
+              AND NOT a_res.attisdropped
+             WHERE n.nspname = current_schema()
+               AND c.relname = $1
+               AND i.indrelid = 'search_index'::regclass",
+            &[&index_name],
+        )
+        .await
+        .map_err(|e| {
+            pg_error(format!(
+                "inspect covering reference index ({index_name}): {e}"
+            ))
+        })?;
+    Ok(row.map(|r| r.get(0)))
+}
+
+/// Returns an error if a relation named `name` exists in the current schema
+/// and is NOT an index on `search_index`.
+async fn reject_non_search_index_collision(
+    client: &deadpool_postgres::Client,
+    name: &str,
+    label: &str,
+) -> StorageResult<()> {
+    let row = client
+        .query_opt(
+            "SELECT c.relkind::text, i.indrelid = 'search_index'::regclass
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             LEFT JOIN pg_index i ON i.indexrelid = c.oid
+             WHERE n.nspname = current_schema() AND c.relname = $1",
+            &[&name],
+        )
+        .await
+        .map_err(|e| pg_error(format!("{label} failed (inspect {name}): {e}")))?;
+    if let Some(row) = row {
+        let relkind: String = row.get(0);
+        let on_search_index: Option<bool> = row.get(1);
+        if relkind != "i" || on_search_index != Some(true) {
+            return Err(pg_error(format!(
+                "{label} failed: relation '{name}' already exists and is not an index on search_index"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn covering_reference_index_error(e: &dyn std::fmt::Display) -> crate::error::StorageError {
+    pg_error(format!("covering reference index: {e}"))
+}
+
+/// Timeouts saved before running `CREATE`/`DROP INDEX CONCURRENTLY` for the
+/// covering reference index and put back unconditionally afterwards.
+struct CoveringIndexTimeouts {
+    statement_timeout: String,
+    lock_timeout: String,
+}
+
+/// Per-attempt lock wait cap for `CREATE INDEX CONCURRENTLY` and
+/// `DROP INDEX CONCURRENTLY` during the opt-in covering reference index
+/// upgrade, keeping startup from hanging indefinitely behind a long-running
+/// transaction.
+const COVERING_REF_CONCURRENT_LOCK_TIMEOUT: &str = "5s";
+const COVERING_REF_CONCURRENT_DDL_ATTEMPTS: u32 = 3;
+const COVERING_REF_RENAME_ATTEMPTS: u32 = 10;
+
+/// Turns `statement_timeout` off and caps `lock_timeout` on this migration
+/// session, returning the prior settings for [`restore_covering_index_timeouts`].
+/// Disabling `statement_timeout` allows a long concurrent build to finish,
+/// while bounding `lock_timeout` prevents startup from stalling indefinitely
+/// behind a long-running transaction.
+async fn configure_covering_index_timeouts(
+    client: &deadpool_postgres::Client,
+) -> StorageResult<CoveringIndexTimeouts> {
+    let row = client
+        .query_one(
+            "SELECT current_setting('statement_timeout'), current_setting('lock_timeout')",
+            &[],
+        )
+        .await
+        .map_err(|e| covering_reference_index_error(&format!("read session timeouts: {e}")))?;
+    let previous = CoveringIndexTimeouts {
+        statement_timeout: row.get(0),
+        lock_timeout: row.get(1),
+    };
+    client
+        .batch_execute(&format!(
+            "SET statement_timeout = 0; SET lock_timeout = '{COVERING_REF_CONCURRENT_LOCK_TIMEOUT}'"
+        ))
+        .await
+        .map_err(|e| covering_reference_index_error(&format!("configure session timeouts: {e}")))?;
+    Ok(previous)
+}
+
+async fn restore_covering_index_timeouts(
+    client: &deadpool_postgres::Client,
+    previous: &CoveringIndexTimeouts,
+) -> Result<u64, tokio_postgres::Error> {
+    client
+        .execute(
+            "SELECT set_config('statement_timeout', $1, false), \
+                    set_config('lock_timeout', $2, false)",
+            &[&previous.statement_timeout, &previous.lock_timeout],
+        )
+        .await
+}
+
+/// Runs a `DROP INDEX CONCURRENTLY` statement under the session's bounded
+/// `lock_timeout`, retrying a few times on `LOCK_NOT_AVAILABLE` (`55P03`).
+async fn drop_index_concurrently_with_retries(
+    client: &deadpool_postgres::Client,
+    index_name: &str,
+    attempts: u32,
+) -> StorageResult<()> {
+    let sql = format!("DROP INDEX CONCURRENTLY IF EXISTS {index_name}");
+    for attempt in 1..=attempts.max(1) {
+        match client.batch_execute(&sql).await {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+                    && attempt < attempts =>
+            {
+                tracing::warn!(
+                    "Covering reference index: lock timeout dropping {index_name}, attempt {attempt}/{attempts}"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(covering_reference_index_error(&e)),
+        }
+    }
+    Ok(())
+}
+
+/// Leaves a valid covering index under the temp name: reuses one a previous
+/// run built and did not get to rename, rebuilds an invalid one (what an
+/// interrupted `CREATE INDEX CONCURRENTLY` leaves behind), or builds it.
+///
+/// Runs under the session's bounded `lock_timeout` and retries a few times on
+/// `LOCK_NOT_AVAILABLE` (`55P03`), cleaning up any invalid temp index between
+/// attempts so startup never hangs indefinitely behind a long transaction.
+async fn build_covering_temp_index(client: &deadpool_postgres::Client) -> StorageResult<()> {
+    let create_sql = format!(
+        "CREATE INDEX CONCURRENTLY {REFERENCE_PATTERN_COVERING_TEMP_NAME}
+         ON search_index (tenant_id, resource_type, param_name, value_reference text_pattern_ops)
+         INCLUDE (resource_id)
+         WHERE value_reference IS NOT NULL"
+    );
+
+    for attempt in 1..=COVERING_REF_CONCURRENT_DDL_ATTEMPTS {
+        match covering_reference_index_state(client, REFERENCE_PATTERN_COVERING_TEMP_NAME).await? {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                tracing::warn!(
+                    "Rebuilding unusable {REFERENCE_PATTERN_COVERING_TEMP_NAME} for covering reference index"
+                );
+                drop_index_concurrently_with_retries(
+                    client,
+                    REFERENCE_PATTERN_COVERING_TEMP_NAME,
+                    COVERING_REF_CONCURRENT_DDL_ATTEMPTS,
+                )
+                .await?;
+            }
+            None => {}
+        }
+
+        match client.batch_execute(&create_sql).await {
+            Ok(()) => break,
+            Err(e)
+                if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+                    && attempt < COVERING_REF_CONCURRENT_DDL_ATTEMPTS =>
+            {
+                tracing::warn!(
+                    "Covering reference index: lock timeout building {REFERENCE_PATTERN_COVERING_TEMP_NAME}, attempt {attempt}/{COVERING_REF_CONCURRENT_DDL_ATTEMPTS}"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(covering_reference_index_error(&e)),
+        }
+    }
+
+    if covering_reference_index_state(client, REFERENCE_PATTERN_COVERING_TEMP_NAME).await?
+        != Some(true)
+    {
+        return Err(covering_reference_index_error(&format!(
+            "{REFERENCE_PATTERN_COVERING_TEMP_NAME} is not a usable covering index after build"
+        )));
+    }
+    Ok(())
+}
+
+/// Gives the covering temp index the name the old index had.
+///
+/// The rename can queue behind another session's lock on the index. A short
+/// `lock_timeout`, retried, keeps this session from waiting in that queue
+/// without bound: at most `COVERING_REF_RENAME_ATTEMPTS` tries of 2 s each,
+/// 500 ms apart.
+async fn rename_covering_temp_index_into_place(
+    client: &mut deadpool_postgres::Client,
+) -> StorageResult<()> {
+    for attempt in 1..=COVERING_REF_RENAME_ATTEMPTS {
+        let rename_res: Result<(), tokio_postgres::Error> = async {
+            let tx = client.transaction().await?;
+            tx.batch_execute("SET LOCAL lock_timeout = '2s'").await?;
+            tx.batch_execute(&format!(
+                "ALTER INDEX {REFERENCE_PATTERN_COVERING_TEMP_NAME}
+                     RENAME TO {REFERENCE_PATTERN_INDEX_NAME}"
+            ))
+            .await?;
+            tx.commit().await
+        }
+        .await;
+        match rename_res {
+            Ok(()) => break,
+            Err(e)
+                if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+                    && attempt < COVERING_REF_RENAME_ATTEMPTS =>
+            {
+                tracing::warn!(
+                    "Covering reference index: waiting to rename {REFERENCE_PATTERN_COVERING_TEMP_NAME}, attempt {attempt}/{COVERING_REF_RENAME_ATTEMPTS}"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(covering_reference_index_error(&e)),
+        }
+    }
+    Ok(())
+}
+
+/// Builds the covering index beside the old one, then replaces the old one.
+///
+/// The old index is dropped only once the temp index is valid, so the planner
+/// has a usable reference index at every moment. Between the drop and the
+/// rename that index carries the temp name; a process that stops there leaves
+/// a valid temp index, which the next opted-in startup renames without
+/// building anything.
+async fn swap_in_covering_reference_index(
+    client: &mut deadpool_postgres::Client,
+) -> StorageResult<()> {
+    build_covering_temp_index(client).await?;
+    drop_index_concurrently_with_retries(
+        client,
+        REFERENCE_PATTERN_INDEX_NAME,
+        COVERING_REF_CONCURRENT_DDL_ATTEMPTS,
+    )
+    .await?;
+    rename_covering_temp_index_into_place(client).await
+}
+
+/// Opt-in online upgrade of `idx_search_reference_pattern` to add
+/// `INCLUDE (resource_id)` (`HFS_PG_COVERING_REFERENCE_INDEX=true`).
+///
+/// Runs under the schema advisory lock outside a transaction. Builds
+/// `idx_search_reference_pattern_covering_tmp` `CONCURRENTLY` while the
+/// existing index remains online, drops the old index `CONCURRENTLY` (zero
+/// query gap), and renames the covering index into place — all under bounded
+/// `lock_timeout`s with retries so startup cannot hang behind a long-running
+/// transaction. Interrupted builds recover cleanly on the next startup.
+///
+/// Fails soft like [`ensure_patient_export_index`]: any upgrade error logs a
+/// warning and lets startup continue with the existing index. Only a failure
+/// to restore the migration connection's session timeouts is returned so a
+/// modified session is discarded rather than returned to the pool.
+async fn ensure_covering_reference_index(
+    client: &mut deadpool_postgres::Client,
+) -> StorageResult<()> {
+    if let Err(error) = reject_non_search_index_collision(
+        client,
+        REFERENCE_PATTERN_INDEX_NAME,
+        "covering ref index",
+    )
+    .await
+    {
+        tracing::warn!(
+            %error,
+            "Covering reference index skipped; continuing startup with existing index"
+        );
+        return Ok(());
+    }
+    if let Err(error) = reject_non_search_index_collision(
+        client,
+        REFERENCE_PATTERN_COVERING_TEMP_NAME,
+        "covering ref index",
+    )
+    .await
+    {
+        tracing::warn!(
+            %error,
+            "Covering reference index skipped; continuing startup with existing index"
+        );
+        return Ok(());
+    }
+
+    let already_upgraded = match covering_reference_index_state(
+        client,
+        REFERENCE_PATTERN_INDEX_NAME,
+    )
+    .await
+    {
+        Ok(state) => state == Some(true),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Could not inspect covering reference index; continuing startup with existing index"
+            );
+            return Ok(());
+        }
+    };
+
+    if already_upgraded {
+        // Already upgraded. An index still carrying the temp name is a
+        // leftover that every write would have to maintain: remove it.
+        let has_stray_temp = match covering_reference_index_state(
+            client,
+            REFERENCE_PATTERN_COVERING_TEMP_NAME,
+        )
+        .await
+        {
+            Ok(state) => state.is_some(),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Could not inspect leftover {REFERENCE_PATTERN_COVERING_TEMP_NAME}; continuing startup"
+                );
+                return Ok(());
+            }
+        };
+        if has_stray_temp {
+            let previous_timeouts = match configure_covering_index_timeouts(client).await {
+                Ok(previous) => previous,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "Could not configure timeouts to clean up {REFERENCE_PATTERN_COVERING_TEMP_NAME}; continuing startup"
+                    );
+                    return Ok(());
+                }
+            };
+            let dropped = drop_index_concurrently_with_retries(
+                client,
+                REFERENCE_PATTERN_COVERING_TEMP_NAME,
+                COVERING_REF_CONCURRENT_DDL_ATTEMPTS,
+            )
+            .await;
+            let restored = restore_covering_index_timeouts(client, &previous_timeouts).await;
+            if let Err(error) = dropped {
+                tracing::warn!(
+                    %error,
+                    "Could not clean up leftover {REFERENCE_PATTERN_COVERING_TEMP_NAME}; continuing startup"
+                );
+            }
+            restored.map_err(|e| {
+                covering_reference_index_error(&format!("restore session timeouts: {e}"))
+            })?;
+        }
+        return Ok(());
+    }
+
+    let started = std::time::Instant::now();
+    let previous_timeouts = match configure_covering_index_timeouts(client).await {
+        Ok(previous) => previous,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Could not configure timeouts for covering reference index upgrade; continuing startup with existing index"
+            );
+            return Ok(());
+        }
+    };
+    let swapped = swap_in_covering_reference_index(client).await;
+
+    if let Err(error) = swapped {
+        // An invalid temp index serves no query and still slows every write.
+        // A valid one stays, for the next startup to rename. Clean up while
+        // the bounded lock_timeout is still active so cleanup cannot hang.
+        if matches!(
+            covering_reference_index_state(client, REFERENCE_PATTERN_COVERING_TEMP_NAME).await,
+            Ok(Some(false))
+        ) && let Err(drop_error) =
+            drop_index_concurrently_with_retries(client, REFERENCE_PATTERN_COVERING_TEMP_NAME, 1)
+                .await
+        {
+            tracing::warn!(
+                %drop_error,
+                "Could not clean up invalid {REFERENCE_PATTERN_COVERING_TEMP_NAME}"
+            );
+        }
+        restore_covering_index_timeouts(client, &previous_timeouts)
+            .await
+            .map_err(|e| {
+                covering_reference_index_error(&format!("restore session timeouts: {e}"))
+            })?;
+        tracing::warn!(
+            %error,
+            "Covering reference index upgrade failed; continuing startup with existing index"
+        );
+        return Ok(());
+    }
+
+    restore_covering_index_timeouts(client, &previous_timeouts)
+        .await
+        .map_err(|e| covering_reference_index_error(&format!("restore session timeouts: {e}")))?;
+    tracing::info!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "covering reference index: upgraded {REFERENCE_PATTERN_INDEX_NAME} with INCLUDE (resource_id)"
+    );
+    Ok(())
 }
 
 /// v23 -> v24: drop `fk_search_resource`.
