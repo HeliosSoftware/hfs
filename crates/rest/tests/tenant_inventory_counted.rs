@@ -26,6 +26,10 @@ use helios_persistence::tenant::{SYSTEM_TENANT, TenantContext, TenantId, TenantP
 use helios_rest::{AppState, ServerConfig};
 use serde_json::{Value, json};
 
+#[cfg(any(feature = "postgres", feature = "mongodb"))]
+#[path = "common/container_cleanup.rs"]
+mod container_cleanup;
+
 fn data_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -247,13 +251,16 @@ async fn postgres_payloads_are_unchanged() {
 
     let run_id = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
     // Not shared: one PostgreSQL test per binary, so the container is dropped
-    // (and removed) when this test returns.
-    let container = Postgres::default()
-        .with_tag("16-alpine")
-        .with_label("github.run_id", &run_id)
-        .start()
-        .await
-        .expect("failed to start PostgreSQL container");
+    // (and removed) when this test returns. The cleanup label backstops
+    // abnormal exits via `container_cleanup`.
+    let container = container_cleanup::with_cleanup_label(
+        Postgres::default()
+            .with_tag("16-alpine")
+            .with_label("github.run_id", &run_id),
+    )
+    .start()
+    .await
+    .expect("failed to start PostgreSQL container");
     let backend = PostgresBackend::new(PostgresConfig {
         host: container.get_host().await.unwrap().to_string(),
         port: container.get_host_port_ipv4(5432).await.unwrap(),
@@ -288,13 +295,15 @@ async fn mongodb_payloads_are_unchanged() {
         Some(url) => url,
         None => {
             let run_id = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
-            let Ok(container) = Mongo::default()
-                .with_tag("9.0.8")
-                .with_env_var("MONGO_TCMALLOC_PER_CPU_CACHE_SIZE_BYTES", "10485760")
-                .with_label("github.run_id", &run_id)
-                .with_startup_timeout(std::time::Duration::from_secs(120))
-                .start()
-                .await
+            let Ok(container) = container_cleanup::with_cleanup_label(
+                Mongo::default()
+                    .with_tag("9.0.8")
+                    .with_env_var("MONGO_TCMALLOC_PER_CPU_CACHE_SIZE_BYTES", "10485760")
+                    .with_label("github.run_id", &run_id)
+                    .with_startup_timeout(std::time::Duration::from_secs(120)),
+            )
+            .start()
+            .await
             else {
                 eprintln!("Skipping mongodb_payloads_are_unchanged (requires Docker)");
                 return;

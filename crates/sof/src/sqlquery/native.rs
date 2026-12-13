@@ -33,7 +33,7 @@
 //! The backends add their own layer below this one: a read-only transaction
 //! and statement timeout on PostgreSQL, a read-only authorizer on SQLite.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
@@ -43,7 +43,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
 
-use super::{BoundParam, SqlQueryError};
+use super::{BoundParam, SqlQueryError, TableSchema};
 
 /// Prefix of the relation names the server defines around a Library's SQL.
 /// A Library may not define a CTE under it.
@@ -77,7 +77,7 @@ impl NativeDialect {
         }
     }
 
-    fn parser_dialect(self) -> Box<dyn Dialect> {
+    pub(crate) fn parser_dialect(self) -> Box<dyn Dialect> {
         match self {
             NativeDialect::Sqlite => Box::new(SQLiteDialect {}),
             NativeDialect::Postgres => Box::new(PostgreSqlDialect {}),
@@ -133,10 +133,68 @@ pub struct NativeSql {
     /// Indexes into the caller's bindings, in slot order: slot
     /// `first_slot + i` is bound to `bindings[parameters[i]]`.
     pub parameters: Vec<usize>,
+    /// Whether the query contains any join (`JOIN`, comma-separated `FROM`,
+    /// nested join) or subquery existence/membership predicate (`EXISTS`,
+    /// `IN (SELECT ...)`, `ANY`/`SOME`/`ALL (SELECT ...)`) anywhere in its
+    /// CTEs, body, or subqueries.
+    pub has_join: bool,
 }
 
 fn rejected(message: impl Into<String>) -> SqlQueryError {
     SqlQueryError::Unsupported(message.into())
+}
+
+/// Optional planner-hint rewrites applied by [`prepare_native_sql_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NativeSqlOptions<'a> {
+    /// When `true` on PostgreSQL, mark non-recursive top-level CTEs that
+    /// contain a `JOIN` and project an expensive expression (e.g. `regexp_*`)
+    /// evaluated 2+ times downstream as `AS MATERIALIZED`, provided no
+    /// downstream consumer has a filter, join, or ungrouped `LIMIT` that would
+    /// lose pushdown or early-stop behavior.
+    ///
+    /// Callers must leave this `false` for peek, sliced, and `$sql-export` runs.
+    pub materialize_expensive_join_ctes: bool,
+    /// When `Some` on PostgreSQL, maps leaf ViewDefinition relation lookup keys
+    /// to their declared [`TableSchema`]s so strictly-gated grouped `COUNT(*)`
+    /// inner equi-joins can apply double eager aggregation.
+    ///
+    /// Callers must leave this `None` for peek, sliced, and `$sql-export` runs.
+    pub eager_agg_schemas: Option<&'a HashMap<String, TableSchema>>,
+}
+
+/// Returns `true` only when `sql` is a single plain `SELECT` over one unjoined
+/// table (no `WITH` CTEs, no `JOIN`s, no set operations, and no subqueries
+/// referencing any other or repeated table).
+///
+/// Used by the PostgreSQL native composer to decide whether a single
+/// zero-`r.data` view can safely omit its `generate_series(1, 1)` barrier
+/// without risking self-join / CTE-join cardinality distortion.
+pub fn is_single_unjoined_table_query(sql: &str) -> bool {
+    let Ok(stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
+        return false;
+    };
+    let [Statement::Query(query)] = stmts.as_slice() else {
+        return false;
+    };
+    if query.with.is_some() {
+        return false;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    if select.from.len() != 1
+        || !select.from[0].joins.is_empty()
+        || !matches!(select.from[0].relation, TableFactor::Table { .. })
+    {
+        return false;
+    }
+    let mut relation_refs = 0usize;
+    let _ = visit_relations(query, |_| {
+        relation_refs += 1;
+        ControlFlow::<()>::Continue(())
+    });
+    relation_refs == 1
 }
 
 /// Checks `sql` (see the module documentation) and re-serializes it for
@@ -152,6 +210,25 @@ pub fn prepare_native_sql(
     relations: &HashSet<String>,
     bindings: &[BoundParam],
     first_slot: usize,
+) -> Result<NativeSql, SqlQueryError> {
+    prepare_native_sql_with_options(
+        sql,
+        dialect,
+        relations,
+        bindings,
+        first_slot,
+        NativeSqlOptions::default(),
+    )
+}
+
+/// Like [`prepare_native_sql`], with optional PostgreSQL planner-hint rewrites.
+pub fn prepare_native_sql_with_options(
+    sql: &str,
+    dialect: NativeDialect,
+    relations: &HashSet<String>,
+    bindings: &[BoundParam],
+    first_slot: usize,
+    options: NativeSqlOptions<'_>,
 ) -> Result<NativeSql, SqlQueryError> {
     let mut statements = Parser::parse_sql(dialect.parser_dialect().as_ref(), sql)
         .map_err(|e| rejected(format!("SQL parse error: {e}")))?;
@@ -187,6 +264,16 @@ pub fn prepare_native_sql(
         return Err(error);
     }
 
+    if dialect == NativeDialect::Postgres {
+        if options.materialize_expensive_join_ctes {
+            super::cte_materialize::materialize_expensive_join_ctes(&mut query);
+        }
+        if let Some(schemas) = options.eager_agg_schemas {
+            super::eager_agg::rewrite_double_eager_agg(&mut query, schemas);
+        }
+    }
+
+    let has_join = query_has_join(&query);
     let statement = query.to_string();
     let with = query.with.take();
     let body = query.to_string();
@@ -208,7 +295,100 @@ pub fn prepare_native_sql(
         body,
         statement,
         parameters: binder.parameters,
+        has_join,
     })
+}
+
+/// Returns `true` when `expr` contains any `SELECT` with multiple `FROM` items
+/// (comma join) or a non-empty `JOIN` list anywhere across set-operation
+/// branches.
+fn set_expr_has_from_join(expr: &SetExpr) -> bool {
+    match expr {
+        SetExpr::Select(select) => {
+            select.from.len() > 1 || select.from.iter().any(|twj| !twj.joins.is_empty())
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            set_expr_has_from_join(left) || set_expr_has_from_join(right)
+        }
+        SetExpr::Query(query) => set_expr_has_from_join(&query.body),
+        _ => false,
+    }
+}
+
+/// Strips wrapping parentheses (`Expr::Nested`) to inspect the underlying
+/// expression.
+fn unwrap_nested_expr(mut expr: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+/// Returns `true` when `query` contains any explicit or comma `JOIN`, nested
+/// join, or subquery existence/membership predicate (`EXISTS`, `IN`,
+/// `ANY`/`SOME`/`ALL`, `LIKE ANY` over a subquery) anywhere in its CTEs, body,
+/// or subqueries.
+///
+/// Syntactic detection is intentionally simple and mildly over-inclusive (e.g.
+/// `NOT IN (SELECT ...)` or `EXISTS` inside `CASE` that PostgreSQL plans as a
+/// SubPlan rather than a semi-join): on PostgreSQL 18+, `enable_nestloop = off`
+/// uses `disabled_nodes` without distorting costs, so benign false positives on
+/// SubPlans carry no planner penalty.
+fn query_has_join(query: &Query) -> bool {
+    struct JoinVisitor;
+
+    impl Visitor for JoinVisitor {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+            if set_expr_has_from_join(&query.body) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+            if let TableFactor::NestedJoin {
+                table_with_joins, ..
+            } = factor
+                && !table_with_joins.joins.is_empty()
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            match expr {
+                Expr::Exists { .. } | Expr::InSubquery { .. } => ControlFlow::Break(()),
+                // `x IN ((SELECT ...))` parses as a single-element `InList`
+                // wrapping a parenthesized `Subquery`, which PostgreSQL treats
+                // identically to `x IN (SELECT ...)`.
+                Expr::InList { list, .. }
+                    if list.len() == 1
+                        && matches!(unwrap_nested_expr(&list[0]), Expr::Subquery(_)) =>
+                {
+                    ControlFlow::Break(())
+                }
+                Expr::AnyOp { right, .. } | Expr::AllOp { right, .. }
+                    if matches!(unwrap_nested_expr(right), Expr::Subquery(_)) =>
+                {
+                    ControlFlow::Break(())
+                }
+                Expr::Like {
+                    any: true, pattern, ..
+                }
+                | Expr::ILike {
+                    any: true, pattern, ..
+                } if matches!(unwrap_nested_expr(pattern), Expr::Subquery(_)) => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    Visit::visit(query, &mut JoinVisitor).is_break()
 }
 
 /// Read-only pass: every rule except placeholders.
@@ -501,7 +681,7 @@ impl VisitorMut for Binder<'_> {
 /// `dblink`), reads or changes settings (`set_config`, `current_setting`),
 /// reports on the server or other sessions, takes locks, sleeps, or touches
 /// sequences.
-const POSTGRES_FUNCTIONS: &[&str] = &[
+pub(crate) const POSTGRES_FUNCTIONS: &[&str] = &[
     "abs",
     "acos",
     "age",
@@ -1298,5 +1478,69 @@ mod tests {
         prepare("SELECT * FROM \"obs\"", NativeDialect::Postgres).unwrap();
         assert!(prepare("SELECT * FROM \"OBS\"", NativeDialect::Postgres).is_err());
         prepare("SELECT * FROM \"OBS\"", NativeDialect::Sqlite).unwrap();
+    }
+
+    #[test]
+    fn detects_joins_and_subquery_semi_joins() {
+        let mut rels = HashSet::new();
+        rels.insert("obs".to_string());
+        rels.insert("enc".to_string());
+
+        let has_join = |sql: &str| {
+            prepare_native_sql(sql, NativeDialect::Postgres, &rels, &[], 1)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .has_join
+        };
+
+        // Positive cases: explicit joins, comma joins, nested/doubly-nested joins,
+        // LATERAL joins, CTE / WITH RECURSIVE joins, UNION-branch joins, join inside
+        // a scalar subquery, and EXISTS / IN / IN ((...)) / ANY / SOME / ALL / LIKE ANY
+        // subquery predicates (including inside HAVING / CASE / FILTER).
+        for sql in [
+            "SELECT * FROM obs o JOIN enc e ON e.id = o.enc_id",
+            "SELECT * FROM obs o LEFT JOIN enc e ON e.id = o.enc_id",
+            "SELECT * FROM obs o, enc e WHERE e.id = o.enc_id",
+            "SELECT * FROM (obs o JOIN enc e ON e.id = o.enc_id)",
+            "SELECT * FROM ((obs o JOIN enc e ON e.id = o.enc_id) JOIN obs o2 ON o2.id = o.id)",
+            "SELECT o.id, l.id FROM obs o JOIN LATERAL (SELECT e.id FROM enc e WHERE e.id = o.enc_id) l ON TRUE",
+            "WITH j AS (SELECT o.id FROM obs o INNER JOIN enc e ON e.id = o.enc_id) SELECT * FROM j",
+            "WITH RECURSIVE r(id) AS (SELECT o.id FROM obs o JOIN enc e ON e.id = o.enc_id UNION ALL SELECT r.id FROM r WHERE FALSE) SELECT * FROM r",
+            "SELECT id FROM obs UNION ALL SELECT o.id FROM obs o JOIN enc e ON e.id = o.enc_id",
+            "SELECT id, (SELECT COUNT(*) FROM obs o2 JOIN enc e ON e.id = o2.enc_id) AS n FROM obs",
+            "SELECT id FROM obs o WHERE EXISTS (SELECT 1 FROM enc e WHERE e.id = o.enc_id)",
+            "SELECT id FROM obs o WHERE NOT EXISTS (SELECT 1 FROM enc e WHERE e.id = o.enc_id)",
+            "SELECT code FROM obs GROUP BY code HAVING EXISTS (SELECT 1 FROM enc)",
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM enc) THEN 1 ELSE 0 END FROM obs",
+            "SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM enc)) FROM obs",
+            "SELECT id FROM obs WHERE enc_id IN (SELECT id FROM enc)",
+            "SELECT id FROM obs WHERE enc_id NOT IN (SELECT id FROM enc)",
+            "SELECT id FROM obs WHERE enc_id IN ((SELECT id FROM enc))",
+            "SELECT id FROM obs WHERE enc_id NOT IN ((SELECT id FROM enc))",
+            "SELECT id FROM obs WHERE enc_id = ANY (SELECT id FROM enc)",
+            "SELECT id FROM obs WHERE enc_id = ANY ((SELECT id FROM enc))",
+            "SELECT id FROM obs WHERE enc_id = SOME (SELECT id FROM enc)",
+            "SELECT id FROM obs WHERE enc_id <> ALL (SELECT id FROM enc)",
+            "SELECT id FROM obs WHERE enc_id LIKE ANY (SELECT id FROM enc)",
+            "SELECT id FROM obs WHERE enc_id ILIKE ANY (SELECT id FROM enc)",
+        ] {
+            assert!(has_join(sql), "expected has_join=true for: {sql}");
+        }
+
+        // Negative cases: plain single-table queries, aggregates, set operations
+        // without joins, derived single table, scalar subqueries, literal IN lists,
+        // and multi-element IN lists.
+        for sql in [
+            "SELECT * FROM obs",
+            "SELECT code, COUNT(*) FROM obs WHERE status = 'final' GROUP BY code",
+            "WITH c AS (SELECT * FROM obs WHERE status = 'final') SELECT COUNT(*) FROM c",
+            "SELECT id FROM obs UNION ALL SELECT id FROM enc",
+            "SELECT * FROM (SELECT * FROM obs) AS sub",
+            "SELECT id, (SELECT MAX(id) FROM enc) AS m FROM obs",
+            "SELECT id FROM obs WHERE enc_id = ANY(ARRAY['a', 'b'])",
+            "SELECT id FROM obs WHERE enc_id IN ('a', 'b')",
+            "SELECT id FROM obs WHERE enc_id IN ((SELECT MAX(id) FROM enc), 'x')",
+        ] {
+            assert!(!has_join(sql), "expected has_join=false for: {sql}");
+        }
     }
 }

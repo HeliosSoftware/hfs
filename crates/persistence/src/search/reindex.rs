@@ -579,6 +579,26 @@ pub trait ReindexTarget: Send + Sync {
     async fn reindex_run_completed(&self, _tenant: &TenantContext, _coverage: ReindexCoverage<'_>) {
     }
 
+    /// Captures the committed `search_index_dirty` marker IDs that a clean
+    /// completion of this reindex run is eligible to clear.
+    ///
+    /// Called **before** listing resource types or scanning page 1 so any
+    /// unindexed write that commits concurrently with or after the scan is
+    /// excluded from the snapshot and survives [`Self::clear_dirty_index_snapshot`].
+    async fn capture_dirty_index_snapshot(
+        &self,
+        _tenant: &TenantContext,
+        _coverage: ReindexCoverage<'_>,
+        _updated_since: Option<DateTime<Utc>>,
+    ) -> Vec<i64> {
+        Vec::new()
+    }
+
+    /// Removes only the `search_index_dirty` marker IDs returned by
+    /// [`Self::capture_dirty_index_snapshot`], called only when the run
+    /// completes cleanly with zero errors.
+    async fn clear_dirty_index_snapshot(&self, _tenant: &TenantContext, _ids: &[i64]) {}
+
     /// Lists one page of the resource ids this writer holds index entries for,
     /// within one type: the ids of top-level entries and the ids of the
     /// containers of contained entries (those are indexed under the container's
@@ -607,11 +627,35 @@ pub trait ReindexTarget: Send + Sync {
     /// Whether [`Self::write_search_entries_page`] replaces *all* of a
     /// resource's existing entries (including its contained entries). A
     /// `clearExisting` run no longer empties the index first (#2278), so for a
-    /// writer that answers `false` the driver deletes the page's entries before
-    /// writing it. Elasticsearch answers `false`: it upserts documents by `_id`
-    /// and would keep the document of a dropped `contained[]` entry.
+    /// writer that answers `false` the driver calls
+    /// [`Self::clear_stale_entries_for_live_resources`] before writing the page.
+    /// Elasticsearch answers `false`: it upserts documents by `_id` and would
+    /// keep the document of a dropped `contained[]` entry.
     fn page_write_replaces_all_entries(&self) -> bool {
         true
+    }
+
+    /// Removes stale entries belonging to live `resources` that
+    /// [`Self::write_search_entries_page`] would leave behind during a
+    /// `clearExisting` run (such as dropped `contained[]` documents), without
+    /// deleting the resources' own live documents when the page write upserts
+    /// them in place.
+    ///
+    /// The default delegates to [`Self::delete_search_entries_for_resources`]
+    /// when [`Self::page_write_replaces_all_entries`] is `false` and is a no-op
+    /// otherwise.
+    async fn clear_stale_entries_for_live_resources(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        resources: &[StoredResource],
+    ) -> StorageResult<u64> {
+        if self.page_write_replaces_all_entries() || resources.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = resources.iter().map(|r| r.id().to_string()).collect();
+        self.delete_search_entries_for_resources(tenant, resource_type, &ids)
+            .await
     }
 
     /// Enters bulk index rebuild mode for a run that asked for it
@@ -989,6 +1033,15 @@ impl ReindexRequest {
                 message: message.to_string(),
             })
         };
+        // `*` is not a resource type. In `search_index_dirty` it marks the
+        // whole tenant, and a run over a list of types must never clear that.
+        if self
+            .resource_types
+            .as_ref()
+            .is_some_and(|types| types.iter().any(|t| t == "*"))
+        {
+            return invalid("'*' is not a resource type; omit the types to reindex every type");
+        }
         if self.clear_only && self.resource_ids.is_some() {
             return invalid("clearOnly cannot be combined with named resources");
         }
@@ -3335,26 +3388,44 @@ fn ids_missing_from(requested: &[String], found: &[StoredResource]) -> Vec<Strin
         .collect()
 }
 
-/// Deletes `ids` from the index of every writer in `writers` (all of them, or
-/// only those whose page write does not replace a resource's entries when
-/// `only_non_replacing`), returning how many entries went.
+/// Deletes `ids` (resources gone from the source) from the index of every
+/// writer in `writers`, returning how many entries went.
 async fn delete_ids_from_writers(
     writers: &[Arc<dyn ReindexTarget>],
     tenant: &TenantContext,
     resource_type: &str,
     ids: &[String],
-    only_non_replacing: bool,
 ) -> StorageResult<u64> {
     let mut removed = 0;
     if ids.is_empty() {
         return Ok(removed);
     }
     for writer in writers {
-        if only_non_replacing && writer.page_write_replaces_all_entries() {
+        removed += writer
+            .delete_search_entries_for_resources(tenant, resource_type, ids)
+            .await?;
+    }
+    Ok(removed)
+}
+
+/// Removes stale entries of live `resources` from writers whose page write does
+/// not replace all entries (e.g. Elasticsearch's dropped `contained[]` docs).
+async fn clear_stale_entries_from_writers(
+    writers: &[Arc<dyn ReindexTarget>],
+    tenant: &TenantContext,
+    resource_type: &str,
+    resources: &[StoredResource],
+) -> StorageResult<u64> {
+    let mut removed = 0;
+    if resources.is_empty() {
+        return Ok(removed);
+    }
+    for writer in writers {
+        if writer.page_write_replaces_all_entries() {
             continue;
         }
         removed += writer
-            .delete_search_entries_for_resources(tenant, resource_type, ids)
+            .clear_stale_entries_for_live_resources(tenant, resource_type, resources)
             .await?;
     }
     Ok(removed)
@@ -4169,10 +4240,13 @@ async fn run_page_stream(
         // (Elasticsearch's dropped `contained[]` documents) loses them
         // here, a page at a time, now that nothing cleared up front.
         if shared.clear_existing {
-            let ids: Vec<String> = page.resources.iter().map(|r| r.id().to_string()).collect();
-            if let Err(e) =
-                delete_ids_from_writers(&shared.writers, &shared.tenant, &resource_type, &ids, true)
-                    .await
+            if let Err(e) = clear_stale_entries_from_writers(
+                &shared.writers,
+                &shared.tenant,
+                &resource_type,
+                &page.resources,
+            )
+            .await
             {
                 return Err(RunExit::Failed(format!(
                     "Failed to clear search index entries: {e}"
@@ -4272,17 +4346,15 @@ async fn run_named_batches(
             // the entries of the ids it is about to rewrite.
             let gone = ids_missing_from(batch, &resources);
             let cleared = async {
-                delete_ids_from_writers(
+                delete_ids_from_writers(&shared.writers, &shared.tenant, resource_type, &gone)
+                    .await?;
+                clear_stale_entries_from_writers(
                     &shared.writers,
                     &shared.tenant,
                     resource_type,
-                    &gone,
-                    false,
+                    &resources,
                 )
-                .await?;
-                let live: Vec<String> = resources.iter().map(|r| r.id().to_string()).collect();
-                delete_ids_from_writers(&shared.writers, &shared.tenant, resource_type, &live, true)
-                    .await
+                .await
             }
             .await;
             if let Err(e) = cleared {
@@ -4516,6 +4588,51 @@ async fn run_reindex(
         && request.updated_since.is_none()
         && !request.clear_only
         && !request.metadata_only;
+    // A metadata-only run writes through the writers that keep metadata, and
+    // only those; `start` refused it if there are none (#2008).
+    let metadata = request.metadata_only.then_some(MetadataOnly {
+        skip_existing: request.skip_existing_metadata,
+    });
+    let writers: Vec<Arc<dyn ReindexTarget>> = if metadata.is_some() {
+        writers
+            .into_iter()
+            .filter(|writer| writer.supports_search_metadata())
+            .collect()
+    } else {
+        writers
+    };
+
+    // Capture committed `search_index_dirty` marker IDs BEFORE listing
+    // resource types or reading page 1: any unindexed write that commits after
+    // this point gets a new ID outside the snapshot and survives completion.
+    let can_clear_dirty = request.search_param_urls.is_none()
+        && request.resource_ids.is_none()
+        && request.id_start.is_none()
+        && request.id_end.is_none()
+        && !request.clear_only
+        && !request.metadata_only
+        && request
+            .resource_types
+            .as_ref()
+            .is_none_or(|types| !types.is_empty());
+    let dirty_snapshots: Vec<Vec<i64>> = if can_clear_dirty {
+        let coverage = match request.resource_types.as_deref() {
+            Some(types) => ReindexCoverage::Types(types),
+            None => ReindexCoverage::Tenant,
+        };
+        let mut snapshots = Vec::with_capacity(writers.len());
+        for writer in &writers {
+            snapshots.push(
+                writer
+                    .capture_dirty_index_snapshot(&tenant, coverage, request.updated_since)
+                    .await,
+            );
+        }
+        snapshots
+    } else {
+        Vec::new()
+    };
+
     let resource_types = match (&named_resources, request.resource_types.clone()) {
         (Some(named), _) => named.keys().cloned().collect(),
         (None, Some(types)) => types,
@@ -4530,20 +4647,6 @@ async fn run_reindex(
                 return;
             }
         },
-    };
-
-    // A metadata-only run writes through the writers that keep metadata, and
-    // only those; `start` refused it if there are none (#2008).
-    let metadata = request.metadata_only.then_some(MetadataOnly {
-        skip_existing: request.skip_existing_metadata,
-    });
-    let writers: Vec<Arc<dyn ReindexTarget>> = if metadata.is_some() {
-        writers
-            .into_iter()
-            .filter(|writer| writer.supports_search_metadata())
-            .collect()
-    } else {
-        writers
     };
 
     // A clear-only run pages no type.
@@ -4927,6 +5030,13 @@ async fn run_reindex(
         };
         for writer in &writers {
             writer.reindex_run_completed(&tenant, coverage).await;
+        }
+    }
+    if clean && can_clear_dirty {
+        for (writer, ids) in writers.iter().zip(&dirty_snapshots) {
+            if !ids.is_empty() {
+                writer.clear_dirty_index_snapshot(&tenant, ids).await;
+            }
         }
     }
 
@@ -9013,6 +9123,11 @@ mod tests {
                     .with_bulk_index_rebuild(true),
                 "clearOnly cannot be combined with a bulk index rebuild",
             ),
+            (ReindexRequest::for_types(["*"]), "not a resource type"),
+            (
+                ReindexRequest::for_types(["Patient", "*"]).clear_only(),
+                "not a resource type",
+            ),
         ];
         for (request, expected) in cases {
             match request.validate() {
@@ -10237,18 +10352,69 @@ mod tests {
         events: Arc<std::sync::Mutex<Vec<ContractEvent>>>,
     }
 
-    impl tracing::Subscriber for CaptureContract {
-        // Tests on other threads hit the same callsites with no subscriber; a
-        // callsite first registered there caches "never" and would drop the
-        // event here unless this subscriber says it always wants it.
+    /// Keeps `tracing-core`'s callsite interest cache in dynamic (`sometimes`)
+    /// mode for this module's callsites for the lifetime of the test binary.
+    ///
+    /// `tracing-core`'s `Dispatchers::has_just_one` fast path stays `true`
+    /// while at most one scoped `Dispatch` exists. When only one contract test
+    /// has called `set_default`, any parallel test thread without a subscriber
+    /// that hits an unregistered callsite first runs `Rebuilder::JustOne`
+    /// against its own `NoSubscriber` and caches `Interest::never()` globally,
+    /// dropping events on the capturing thread until a second dispatcher is
+    /// registered. Holding two live `Dispatch`es (without touching the global
+    /// default, which `#[tracing_test::traced_test]` tests claim for
+    /// themselves) permanently clears `has_just_one` so every callsite queries
+    /// registered dispatchers and caches `Interest::sometimes()` for
+    /// `helios_persistence::search::reindex`.
+    struct KeepReindexCallsitesEnabled;
+
+    impl tracing::Subscriber for KeepReindexCallsitesEnabled {
         fn register_callsite(
             &self,
-            _: &'static tracing::Metadata<'static>,
+            meta: &'static tracing::Metadata<'static>,
         ) -> tracing::subscriber::Interest {
-            tracing::subscriber::Interest::always()
+            if meta.target() == "helios_persistence::search::reindex" {
+                tracing::subscriber::Interest::sometimes()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
         }
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
+            false
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn pin_reindex_callsite_interest() {
+        static PINNED: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+        PINNED.get_or_init(|| {
+            [
+                tracing::Dispatch::new(KeepReindexCallsitesEnabled),
+                tracing::Dispatch::new(KeepReindexCallsitesEnabled),
+            ]
+        });
+    }
+
+    impl tracing::Subscriber for CaptureContract {
+        fn register_callsite(
+            &self,
+            meta: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            if meta.target() == "helios_persistence::search::reindex" {
+                tracing::subscriber::Interest::sometimes()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.target() == "helios_persistence::search::reindex"
         }
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
             tracing::span::Id::from_u64(1)
@@ -10306,14 +10472,14 @@ mod tests {
         tracing::subscriber::DefaultGuard,
         Arc<std::sync::Mutex<Vec<ContractEvent>>>,
     ) {
+        pin_reindex_callsite_interest();
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let guard = tracing::subscriber::set_default(CaptureContract {
             events: events.clone(),
         });
-        // A callsite first hit by another test's thread with no subscriber
-        // stays cached as disabled; recompute against this scoped one. No
-        // process-wide default: `tracing_test` tests in this binary install
-        // their own and panic when one is already set.
+        // Rebuild after pinning and installing the thread-local subscriber so
+        // any callsite registered before the first `capture_contract` call is
+        // switched off `Interest::never()`.
         tracing::callsite::rebuild_interest_cache();
         (guard, events)
     }

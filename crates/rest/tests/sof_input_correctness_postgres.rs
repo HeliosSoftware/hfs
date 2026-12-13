@@ -312,4 +312,102 @@ mod sof_input_correctness_postgres_tests {
         )
         .await;
     }
+
+    /// Library `$sql-run` `_limit` pushdown on PostgreSQL: below cap, 0 (preserving
+    /// columns), above cap (capped at `sof_sqlquery_max_rows`), and body-over-URL.
+    #[tokio::test]
+    async fn sqlquery_limit_below_zero_and_above_server_cap() {
+        let resources: Vec<Value> = (1..=5)
+            .map(|i| {
+                json!({
+                    "resourceType": "Patient",
+                    "id": format!("p{i}"),
+                    "name": [{"family": format!("Family{i}")}]
+                })
+            })
+            .collect();
+        let (_, backend, tenant_id) = server_with(&resources).await;
+        let tenant =
+            TenantContext::new(TenantId::new(&tenant_id), TenantPermissions::full_access());
+        let vd = json!({
+            "resourceType": "ViewDefinition",
+            "id": "patient-limit-vd",
+            "url": "http://example.org/patient-limit-vd",
+            "status": "active",
+            "resource": "Patient",
+            "select": [{"column": [
+                {"name": "patient_id", "path": "id", "type": "string"},
+                {"name": "family", "path": "name.family", "type": "string"}
+            ]}]
+        });
+        backend
+            .create(&tenant, "ViewDefinition", vd, FhirVersion::R4)
+            .await
+            .expect("seed view definition");
+
+        let mut config = ServerConfig::for_testing();
+        config.sof_sqlquery_max_rows = 3;
+        let runner = backend.sof_runner().expect("in-DB runner");
+        let state =
+            helios_rest::AppState::new(Arc::clone(&backend), config).with_sof_runner(runner);
+        let server =
+            TestServer::new(helios_rest::routing::fhir_routes::create_routes(state)).unwrap();
+
+        let subject = json!({
+            "resourceType": "Library",
+            "status": "active",
+            "type": {"coding": [{"system": "https://sql-on-fhir.org/ig/CodeSystem/LibraryTypesCodes", "code": "sql-query"}]},
+            "content": [{"contentType": "application/sql", "data": B64.encode("SELECT patient_id, family FROM p ORDER BY patient_id")}],
+            "relatedArtifact": [{"type": "depends-on", "label": "p", "resource": "http://example.org/patient-limit-vd"}]
+        });
+
+        let post = |url: &str, format: &str, body_limit: Option<u64>| {
+            let mut parameter = vec![
+                json!({"name": "_format", "valueCode": format}),
+                json!({"name": "subjectResource", "resource": subject.clone()}),
+            ];
+            if let Some(n) = body_limit {
+                parameter.push(json!({"name": "_limit", "valueInteger": n}));
+            }
+            server
+                .post(url)
+                .add_header(X_TENANT_ID, HeaderValue::from_str(&tenant_id).unwrap())
+                .add_header(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/fhir+json"),
+                )
+                .json(&json!({"resourceType": "Parameters", "parameter": parameter}))
+        };
+
+        // Below server cap (cap=3, _limit=2) -> 2 rows.
+        let resp = post("/$sql-run", "json", Some(2)).await;
+        resp.assert_status(StatusCode::OK);
+        let rows: Vec<Value> = resp.json();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["patient_id"], "p1");
+        assert_eq!(rows[1]["patient_id"], "p2");
+
+        // _limit=0 -> 200, 0 rows, CSV header preserves column names.
+        let resp = post("/$sql-run", "json", Some(0)).await;
+        resp.assert_status(StatusCode::OK);
+        assert!(resp.json::<Vec<Value>>().is_empty());
+
+        let csv_resp = post("/$sql-run", "csv", Some(0)).await;
+        csv_resp.assert_status(StatusCode::OK);
+        let csv_text = csv_resp.text();
+        assert_eq!(
+            csv_text.lines().collect::<Vec<_>>(),
+            vec!["patient_id,family"]
+        );
+
+        // Above server cap (_limit=100001, cap=3) -> 200, capped at 3 rows.
+        let resp = post("/$sql-run", "json", Some(100_001)).await;
+        resp.assert_status(StatusCode::OK);
+        assert_eq!(resp.json::<Vec<Value>>().len(), 3);
+
+        // Body _limit wins over URL _limit.
+        let resp = post("/$sql-run?_limit=1", "json", Some(2)).await;
+        resp.assert_status(StatusCode::OK);
+        assert_eq!(resp.json::<Vec<Value>>().len(), 2);
+    }
 }

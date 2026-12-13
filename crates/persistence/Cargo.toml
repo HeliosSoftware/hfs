@@ -31,6 +31,9 @@ s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-credential-types"]
 # Configuration advisor binary
 advisor = ["dep:axum", "dep:tower-http", "dep:tracing-subscriber"]
 
+# Test-only inspection helpers (e.g. EXPLAIN helpers for cross-crate integration tests)
+test-utils = []
+
 # FHIR version features (pass through to helios-fhir, helios-fhirpath, helios-sof, helios-audit)
 R4 = ["helios-fhir/R4", "helios-fhirpath/R4", "helios-sof/R4", "helios-audit/R4"]
 R4B = ["helios-fhir/R4B", "helios-fhirpath/R4B", "helios-sof/R4B", "helios-audit/R4B"]

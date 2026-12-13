@@ -101,6 +101,7 @@ pub(crate) struct PreparedIndex {
     rows: Result<Vec<Vec<SqlValue>>, String>,
     contained_rows: Vec<Vec<SqlValue>>,
     fts: Option<super::search::fts::SearchableContent>,
+    incomplete: bool,
 }
 
 /// Batches below this size are prepared on the calling thread.
@@ -684,7 +685,10 @@ impl ResourceStorage for SqliteBackend {
         let fhir_version = self.config().fhir_version;
         tracing::info!(runner = "sqlite-indb", ?fhir_version, "Creating SofRunner");
         Some(std::sync::Arc::new(
-            SqliteInDbRunner::new(self.pool()).with_fhir_version(fhir_version),
+            SqliteInDbRunner::new(self.pool())
+                .with_fhir_version(fhir_version)
+                .with_search_offloaded(self.is_search_offloaded())
+                .with_search_registries(std::sync::Arc::clone(self.tenant_registries())),
         ))
     }
 
@@ -715,6 +719,11 @@ impl ResourceStorage for SqliteBackend {
             );
             obj.insert("id".to_string(), Value::String(id.clone()));
         }
+        debug_assert!(
+            !resource.is_object()
+                || resource.get("id").and_then(Value::as_str) == Some(id.as_str()),
+            "resources.data.id must match resources.id on sqlite create"
+        );
 
         // Serialize the resource data
         let data = serde_json::to_vec(&resource)
@@ -783,6 +792,13 @@ impl ResourceStorage for SqliteBackend {
         // Index the resource for search
         if let Some(prepared) = prepared {
             self.write_prepared_index(&tx, tenant_id, resource_type, &id, &resource, prepared)?;
+        } else {
+            mark_search_index_dirty_offloaded_sqlite(&tx, tenant_id, resource_type)?;
+        }
+        if resource_type == "SearchParameter"
+            && self.tenant_registries().create_affects_overlay(&resource)
+        {
+            mark_search_parameter_dirty_sqlite(&tx, tenant_id, &[&resource])?;
         }
 
         tx.commit()
@@ -1638,6 +1654,7 @@ impl ResourceStorage for SqliteBackend {
                     // triggers, though a cascade fires them too.)
                     for sql in [
                         "DELETE FROM search_index WHERE tenant_id = ?1",
+                        "DELETE FROM search_index_dirty WHERE tenant_id = ?1",
                         "DELETE FROM resource_history WHERE tenant_id = ?1",
                         "DELETE FROM resources WHERE tenant_id = ?1",
                     ] {
@@ -1745,6 +1762,10 @@ impl SqliteBackend {
             );
             obj.insert("id".to_string(), Value::String(id.to_string()));
         }
+        debug_assert!(
+            !resource.is_object() || resource.get("id").and_then(Value::as_str) == Some(id),
+            "resources.data.id must match resources.id on sqlite update"
+        );
 
         // Serialize the resource data
         let data = serde_json::to_vec(&resource)
@@ -1841,6 +1862,11 @@ impl SqliteBackend {
         if let Some(prepared) = prepared {
             self.delete_search_index(&tx, tenant_id, resource_type, id)?;
             self.write_prepared_index(&tx, tenant_id, resource_type, id, &resource, prepared)?;
+        } else {
+            mark_search_index_dirty_offloaded_sqlite(&tx, tenant_id, resource_type)?;
+        }
+        if resource_type == "SearchParameter" {
+            mark_search_parameter_dirty_sqlite(&tx, tenant_id, &[current.content(), &resource])?;
         }
 
         tx.commit()
@@ -1987,6 +2013,12 @@ impl SqliteBackend {
             )
             .map_err(|e| internal_error(format!("Failed to delete search index: {}", e)))?;
         }
+        if resource_type == "SearchParameter" {
+            match serde_json::from_slice::<Value>(&data) {
+                Ok(sp_val) => mark_search_parameter_dirty_sqlite(&tx, tenant_id, &[&sp_val])?,
+                Err(_) => mark_search_index_dirty_sqlite(&tx, tenant_id, "*", None)?,
+            }
+        }
 
         tx.commit()
             .map_err(|e| internal_error(format!("Failed to commit delete: {}", e)))?;
@@ -2040,6 +2072,10 @@ impl SqliteBackend {
             );
             obj.insert("id".to_string(), Value::String(id.to_string()));
         }
+        debug_assert!(
+            !resource.is_object() || resource.get("id").and_then(Value::as_str) == Some(id),
+            "resources.data.id must match resources.id on sqlite restore_deleted"
+        );
 
         let data = serde_json::to_vec(&resource)
             .map_err(|e| serialization_error(format!("Failed to serialize resource: {}", e)))?;
@@ -2114,6 +2150,11 @@ impl SqliteBackend {
         if let Some(prepared) = prepared {
             self.delete_search_index(&tx, tenant_id, resource_type, id)?;
             self.write_prepared_index(&tx, tenant_id, resource_type, id, &resource, prepared)?;
+        } else {
+            mark_search_index_dirty_offloaded_sqlite(&tx, tenant_id, resource_type)?;
+        }
+        if resource_type == "SearchParameter" {
+            mark_search_parameter_dirty_sqlite(&tx, tenant_id, &[&resource])?;
         }
 
         tx.commit()
@@ -2161,6 +2202,7 @@ impl SqliteBackend {
     ) -> StorageResult<()> {
         // When search is offloaded to a secondary backend, skip local indexing
         if self.is_search_offloaded() {
+            mark_search_index_dirty_offloaded_sqlite(conn, tenant_id, resource_type)?;
             return Ok(());
         }
         let prepared = self.prepare_index(tenant_id, resource_type, resource_id, resource);
@@ -2234,8 +2276,8 @@ impl SqliteBackend {
 
         let _span = crate::perf::span(crate::perf::Phase::Extract);
         let extractor = self.tenant_extractor(tenant_id);
-        let rows = match extractor.extract(resource, resource_type) {
-            Ok(values) => {
+        let (rows, incomplete) = match extractor.extract_checked(resource, resource_type) {
+            Ok((values, incomplete)) => {
                 let marshal_span = crate::perf::span(crate::perf::Phase::IndexMarshal);
                 // Composite groups missing a component can never match a
                 // composite search (`GROUP BY … HAVING` needs every axis) and
@@ -2273,9 +2315,9 @@ impl SqliteBackend {
                     })
                     .collect();
                 drop(marshal_span);
-                Ok(rows)
+                (Ok(rows), incomplete)
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => (Err(e.to_string()), true),
         };
 
         // Contained resources, for `_contained` search: each value row is
@@ -2324,6 +2366,7 @@ impl SqliteBackend {
             rows,
             contained_rows,
             fts,
+            incomplete,
         }
     }
 
@@ -2453,6 +2496,10 @@ impl SqliteBackend {
                 // Fall back to minimal extraction (just _id and _lastUpdated)
                 self.index_minimal_fallback(conn, tenant_id, resource_type, resource_id, resource)?;
             }
+        }
+
+        if prepared.incomplete {
+            mark_search_index_dirty_sqlite(conn, tenant_id, resource_type, None)?;
         }
 
         // Index FTS content for _text and _content searches
@@ -3846,6 +3893,20 @@ impl PurgableStorage for SqliteBackend {
             }
         }
 
+        if resource_type == "SearchParameter" {
+            let sp_bytes: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT data FROM resources WHERE tenant_id = ?1 AND resource_type = ?2 AND id = ?3",
+                    params![tenant_id, resource_type, id],
+                    |row| row.get(0),
+                )
+                .ok();
+            match sp_bytes.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) {
+                Some(sp_val) => mark_search_parameter_dirty_sqlite(&tx, tenant_id, &[&sp_val])?,
+                None => mark_search_index_dirty_sqlite(&tx, tenant_id, "*", None)?,
+            }
+        }
+
         let fts_secure_delete = enable_fts_secure_delete(&tx)?;
 
         // Delete from resources table
@@ -3977,6 +4038,10 @@ impl PurgableStorage for SqliteBackend {
             params![tenant_id, resource_type],
         )
         .or_query_error("purge sync failures")?;
+
+        if resource_type == "SearchParameter" {
+            mark_search_index_dirty_sqlite(&tx, tenant_id, "*", None)?;
+        }
 
         restore_fts_secure_delete(&tx, &fts_secure_delete)?;
         tx.commit()
@@ -6013,10 +6078,14 @@ impl SqliteBackend {
         let mut page_rows: Vec<Vec<SqlValue>> = Vec::with_capacity(resources.len() * 16);
         let mut fts_docs: Vec<(&str, super::search::fts::SearchableContent)> =
             Vec::with_capacity(resources.len());
+        let mut any_incomplete = false;
         for (resource, prepared) in resources.iter().zip(prepared) {
             if superseded.contains(resource.id()) {
                 results.push(Ok(0));
                 continue;
+            }
+            if prepared.incomplete {
+                any_incomplete = true;
             }
             let Some(&key) = keys.get(resource.id()) else {
                 results.push(Err(internal_error(format!(
@@ -6137,6 +6206,10 @@ impl SqliteBackend {
             )
             .and_then(|mut s| s.execute(params![watermark]))
             .map_err(|e| internal_error(format!("search_index_fts page insert: {e}")))?;
+        }
+
+        if any_incomplete {
+            mark_search_index_dirty_sqlite(conn, tenant_id, resource_type, None)?;
         }
 
         drop(triggers_off);
@@ -6497,6 +6570,16 @@ impl ReindexTarget for SqliteBackend {
                 rusqlite::params_from_iter(values.iter()),
             )
             .or_query_error("clear FTS mapping")?;
+            match resource_types {
+                Some(types) => {
+                    for rt in types {
+                        mark_search_index_dirty_sqlite(&conn, tenant_id, rt, None)?;
+                    }
+                }
+                None => {
+                    mark_search_index_dirty_sqlite(&conn, tenant_id, "*", None)?;
+                }
+            }
             Ok(deleted as u64)
         })();
         match outcome {
@@ -6511,6 +6594,189 @@ impl ReindexTarget for SqliteBackend {
             }
         }
     }
+
+    async fn capture_dirty_index_snapshot(
+        &self,
+        tenant: &TenantContext,
+        coverage: crate::search::ReindexCoverage<'_>,
+        updated_since: Option<chrono::DateTime<Utc>>,
+    ) -> Vec<i64> {
+        if self.is_search_offloaded() {
+            return Vec::new();
+        }
+        let Ok(conn) = self.get_connection() else {
+            return Vec::new();
+        };
+        let tenant_id = tenant.tenant_id().as_str();
+        let mut stmt = match conn.prepare(
+            "SELECT id, resource_type, min_affected_at FROM search_index_dirty WHERE tenant_id = ?1",
+        ) {
+            Ok(s) => s,
+            Err(error) => {
+                tracing::warn!(
+                    tenant = %tenant_id,
+                    "Failed to prepare search_index_dirty snapshot query: {error}"
+                );
+                return Vec::new();
+            }
+        };
+        let rows = match stmt.query_map(params![tenant_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        }) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    tenant = %tenant_id,
+                    "Failed to query search_index_dirty snapshot: {error}"
+                );
+                return Vec::new();
+            }
+        };
+        let mut ids = Vec::new();
+        for row in rows {
+            let Ok((id, rt, min_affected_str)) = row else {
+                return Vec::new();
+            };
+            let type_matches = match coverage {
+                crate::search::ReindexCoverage::Tenant => true,
+                // A `'*'` row marks the whole tenant: only tenant coverage
+                // reaches it, whatever the type list holds.
+                crate::search::ReindexCoverage::Types(types) => {
+                    rt != "*" && types.iter().any(|t| t == &rt)
+                }
+            };
+            if !type_matches {
+                continue;
+            }
+            let time_matches = match updated_since {
+                None => true,
+                Some(since) => min_affected_str
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|dt| dt.with_timezone(&Utc) >= since),
+            };
+            if time_matches {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    async fn clear_dirty_index_snapshot(&self, tenant: &TenantContext, ids: &[i64]) {
+        if ids.is_empty() || self.is_search_offloaded() {
+            return;
+        }
+        let Ok(conn) = self.get_connection() else {
+            return;
+        };
+        let tenant_id = tenant.tenant_id().as_str();
+        if let Err(error) = conn.execute("BEGIN IMMEDIATE", []) {
+            tracing::warn!(
+                tenant = %tenant_id,
+                "Failed to begin search_index_dirty snapshot clear: {error}"
+            );
+            return;
+        }
+        let result = (|| -> rusqlite::Result<()> {
+            let mut stmt = conn.prepare_cached(
+                "DELETE FROM search_index_dirty WHERE tenant_id = ?1 AND id = ?2",
+            )?;
+            for &id in ids {
+                stmt.execute(params![tenant_id, id])?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                if let Err(error) = conn.execute("COMMIT", []) {
+                    let _ = conn.execute("ROLLBACK", []);
+                    tracing::warn!(
+                        tenant = %tenant_id,
+                        "Failed to commit search_index_dirty snapshot clear: {error}"
+                    );
+                }
+            }
+            Err(error) => {
+                let _ = conn.execute("ROLLBACK", []);
+                tracing::warn!(
+                    tenant = %tenant_id,
+                    "Failed to delete search_index_dirty snapshot rows: {error}"
+                );
+            }
+        }
+    }
+}
+
+/// Appends a dirty marker to `search_index_dirty` inside the caller's active
+/// transaction. Always performs an unconditional `INSERT` so the new marker ID
+/// cannot be aliased to a snapshot captured by a concurrent `$reindex`.
+pub(super) fn mark_search_index_dirty_sqlite(
+    conn: &rusqlite::Connection,
+    tenant_id: &str,
+    resource_type: &str,
+    min_affected_at: Option<chrono::DateTime<Utc>>,
+) -> StorageResult<()> {
+    let ts = min_affected_at.map(|dt| dt.to_rfc3339());
+    conn.prepare_cached(
+        "INSERT INTO search_index_dirty (tenant_id, resource_type, min_affected_at) \
+         VALUES (?1, ?2, ?3)",
+    )
+    .and_then(|mut s| s.execute(params![tenant_id, resource_type, ts]))
+    .map_err(|e| internal_error(format!("Failed to record search_index_dirty marker: {e}")))?;
+    Ok(())
+}
+
+/// Records an unbounded dirty marker for an offloaded write without bloating
+/// `search_index_dirty` across bulk offloaded loads. While `search_offloaded`
+/// is enabled, local `$reindex` never clears `search_index_dirty`.
+pub(super) fn mark_search_index_dirty_offloaded_sqlite(
+    conn: &rusqlite::Connection,
+    tenant_id: &str,
+    resource_type: &str,
+) -> StorageResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO search_index_dirty (tenant_id, resource_type, min_affected_at) \
+         SELECT ?1, ?2, NULL \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM search_index_dirty \
+             WHERE tenant_id = ?1 AND resource_type = ?2 AND min_affected_at IS NULL \
+         )",
+    )
+    .and_then(|mut s| s.execute(params![tenant_id, resource_type]))
+    .map_err(|e| {
+        internal_error(format!(
+            "Failed to record offloaded search_index_dirty marker: {e}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Marks every `base` resource type affected by one or more `SearchParameter`
+/// definitions (before and/or after a mutation) as dirty until a full `$reindex`.
+pub(super) fn mark_search_parameter_dirty_sqlite(
+    conn: &rusqlite::Connection,
+    tenant_id: &str,
+    resources: &[&Value],
+) -> StorageResult<()> {
+    let mut dirty_types: Vec<String> = Vec::new();
+    for resource in resources {
+        for base in crate::search::search_parameter_dirty_types(resource) {
+            if base == "*" {
+                return mark_search_index_dirty_sqlite(conn, tenant_id, "*", None);
+            }
+            if !dirty_types.iter().any(|existing| existing == &base) {
+                dirty_types.push(base);
+            }
+        }
+    }
+    for rt in dirty_types {
+        mark_search_index_dirty_sqlite(conn, tenant_id, &rt, None)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -8936,6 +9202,12 @@ mod tests {
             "INSERT INTO bulk_export_files (job_id, resource_type, file_path)
              VALUES (?1, 'Patient', 'f')",
             params![job],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO search_index_dirty (tenant_id, resource_type, min_affected_at)
+             VALUES (?1, 'Patient', NULL)",
+            params![tenant],
         )
         .unwrap();
     }

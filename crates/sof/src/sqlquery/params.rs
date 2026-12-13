@@ -27,10 +27,11 @@ pub struct SqlQueryRunParams {
     pub parameters: Option<Value>,
     /// `source` — external data source URL (out of scope v1).
     pub source: Option<String>,
-    /// `_limit` — soft cap on the final result-set size, applied AFTER SQL
-    /// evaluation (including any in-query `LIMIT`). The server MAY return
-    /// fewer rows than requested without erroring; returning fewer rows than
-    /// the supplied `_limit` is not an error.
+    /// `_limit` — soft cap on the final result-set size, pushed into query
+    /// execution as `min(_limit, sof_sqlquery_max_rows)` (still bounding the
+    /// final rows on top of any in-query `LIMIT`). The server MAY return fewer
+    /// rows than requested without erroring; returning fewer rows than the
+    /// supplied `_limit` is not an error.
     pub limit: Option<u32>,
 }
 

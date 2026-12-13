@@ -163,6 +163,7 @@ flate2 = { version = "1", features = ["zlib-rs"] }
 libc = "0.2"
 
 [dev-dependencies]
+helios-persistence = { path = "../persistence", version = "0.2.12", default-features = false, features = ["test-utils"] }
 http-body = "1"
 # WebSocket client for the subscription bind route tests
 tokio-tungstenite = "0.29"

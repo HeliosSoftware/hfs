@@ -33,6 +33,10 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum_test::TestServer;
 use serde_json::{Value, json};
 
+#[cfg(feature = "postgres")]
+#[path = "common/container_cleanup.rs"]
+mod container_cleanup;
+
 const X_TENANT_ID: HeaderName = HeaderName::from_static("x-tenant-id");
 const TENANT: HeaderValue = HeaderValue::from_static("test-tenant");
 
@@ -388,22 +392,35 @@ mod postgres_tests {
     use helios_rest::ServerConfig;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use testcontainers::ImageExt;
     use testcontainers::runners::AsyncRunner;
+    use testcontainers::{ContainerAsync, ImageExt};
     use testcontainers_modules::postgres::Postgres;
 
-    async fn server() -> TestServer {
+    /// Keeps the container alive until after `server` (and its connection pool)
+    /// drops; field order guarantees `server` drops first, and the cleanup
+    /// label backstops abnormal exits via `container_cleanup`.
+    struct PostgresTestServer {
+        server: TestServer,
+        _container: ContainerAsync<Postgres>,
+    }
+
+    async fn server() -> PostgresTestServer {
         let run_id = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
         // Pin the major version, for the reason documented in
         // `transaction_bundle_search_parameter.rs`: the module default is the
         // EOL postgres:11, which rejects the `plan_cache_mode` startup option
         // the backend sends.
-        let container = Postgres::default()
-            .with_tag("16-alpine")
-            .with_label("github.run_id", &run_id)
-            .start()
-            .await
-            .expect("failed to start PostgreSQL container");
+        // The cleanup label is a backstop: if `Drop` never runs (e.g. the
+        // process exits mid-test), the `container_cleanup` exit hook still
+        // removes the container.
+        let container = super::container_cleanup::with_cleanup_label(
+            Postgres::default()
+                .with_tag("16-alpine")
+                .with_label("github.run_id", &run_id),
+        )
+        .start()
+        .await
+        .expect("failed to start PostgreSQL container");
 
         let port = container
             .get_host_port_ipv4(5432)
@@ -436,9 +453,6 @@ mod postgres_tests {
             .await
             .expect("create PostgreSQL backend");
         backend.init_schema().await.expect("init schema");
-        // Leaked for the lifetime of the test process so the container outlives
-        // the pool; each test owns its own container.
-        std::mem::forget(container);
 
         let server_config = ServerConfig {
             base_url: "http://localhost:8080".to_string(),
@@ -447,12 +461,43 @@ mod postgres_tests {
         };
         let state = helios_rest::AppState::new(Arc::new(backend), server_config);
         let app = helios_rest::routing::fhir_routes::create_routes(state);
-        TestServer::new(app).expect("create test server")
+        PostgresTestServer {
+            server: TestServer::new(app).expect("create test server"),
+            _container: container,
+        }
     }
 
     #[tokio::test]
     async fn postgres_us_core_asserted_date_filters_by_extension_value() {
-        let server = server().await;
-        assert_asserted_date_filters(&server).await;
+        let harness = server().await;
+        assert_asserted_date_filters(&harness.server).await;
+    }
+
+    #[test]
+    fn every_rest_testcontainer_carries_the_cleanup_label() {
+        let tests_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+        let mut unlabelled = Vec::new();
+        for entry in std::fs::read_dir(&tests_dir).expect("read crates/rest/tests") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read test file");
+            if !src.contains("testcontainers") {
+                continue;
+            }
+            let starts = src.matches(".start()").count();
+            let labels = src.matches("with_cleanup_label(").count();
+            if starts > 0 && labels < starts {
+                unlabelled.push(format!(
+                    "{} (starts={starts}, with_cleanup_label={labels})",
+                    path.file_name().unwrap().to_string_lossy()
+                ));
+            }
+        }
+        assert!(
+            unlabelled.is_empty(),
+            "test files starting testcontainers without container_cleanup::with_cleanup_label: {unlabelled:?}"
+        );
     }
 }

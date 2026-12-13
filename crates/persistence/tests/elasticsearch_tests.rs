@@ -1206,6 +1206,11 @@ mod es_integration {
         assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
         assert!(progress.errors.is_empty(), "{progress:?}");
         assert_eq!(progress.processed_resources, 1);
+        // The rebuild's `_bulk` writes do not inherit `write_refresh` (#1749),
+        // so reveal them before checking the updated value on `p1`.
+        es.ensure_writes_visible(&tenant, &["Observation", "Patient"])
+            .await
+            .unwrap();
         for (tenant, resource_type, parameter, value, expected) in [
             (&tenant, "Patient", "gender", "male", vec!["p1"]),
             (&tenant, "Patient", "gender", "female", vec!["p2"]),
@@ -1786,6 +1791,9 @@ mod es_integration {
         let progress = wait_finished(&op, &job).await;
         assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
         assert!(progress.errors.is_empty(), "{progress:?}");
+        es.ensure_writes_visible(&tenant, &["Observation", "Patient"])
+            .await
+            .unwrap();
 
         assert_eq!(female_patient_ids(&es, &tenant).await, ["p1", "p2"]);
         assert_eq!(
@@ -1893,6 +1901,354 @@ mod es_integration {
         );
     }
 
+    /// Rewriting a live page during `clearExisting` must never visibly delete
+    /// the top-level document or still-present `contained[]` entries before
+    /// `_bulk` (`reindex_refresh=false`) refreshes: even with a 30 s
+    /// `refresh_interval`, an interrupted run keeps `p1` and its retained
+    /// contained entry searchable immediately while dropping the stale one.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn elasticsearch_clear_existing_interrupted_keeps_live_docs_without_background_refresh() {
+        use helios_persistence::core::SearchProvider;
+        use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+        use helios_persistence::types::{
+            ContainedMode, ContainedReturn, SearchParamType, SearchParameter, SearchQuery,
+            SearchValue,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = offloaded_sqlite_source(&dir);
+        let es = Arc::new(create_backend_with("30s", WriteRefreshPolicy::False).await);
+        let tenant = create_tenant("slow-refresh-es");
+        // Seed `p1` first so it is page 1 under SQLite's `(last_updated, id)`
+        // cursor: ES holds both `KeepOrg` and `DropOrg`, while the source has
+        // dropped `DropOrg`. Page 1 must keep top-level `p1` and `KeepOrg`
+        // searchable immediately while removing `DropOrg`; page 2 (`p2`) fails.
+        let p1_source = json!({
+            "resourceType": "Patient",
+            "id": "p1",
+            "gender": "female",
+            "contained": [
+                {"resourceType": "Organization", "id": "keep", "name": "KeepOrg"}
+            ],
+            "managingOrganization": {"reference": "#keep"}
+        });
+        let p1_es = json!({
+            "resourceType": "Patient",
+            "id": "p1",
+            "gender": "female",
+            "contained": [
+                {"resourceType": "Organization", "id": "keep", "name": "KeepOrg"},
+                {"resourceType": "Organization", "id": "drop", "name": "DropOrg"}
+            ],
+            "managingOrganization": {"reference": "#keep"}
+        });
+        source
+            .create(&tenant, "Patient", p1_source, FhirVersion::default())
+            .await
+            .unwrap();
+        es.create(&tenant, "Patient", p1_es, FhirVersion::default())
+            .await
+            .unwrap();
+        for id in ["p2", "p3"] {
+            let patient = json!({"resourceType": "Patient", "id": id, "gender": "female"});
+            source
+                .create(&tenant, "Patient", patient.clone(), FhirVersion::default())
+                .await
+                .unwrap();
+            es.create(&tenant, "Patient", patient, FhirVersion::default())
+                .await
+                .unwrap();
+        }
+        source.delete(&tenant, "Patient", "p3").await.unwrap();
+        es.refresh_index(tenant.tenant_id().as_str(), "Patient")
+            .await
+            .unwrap();
+        es.refresh_index(tenant.tenant_id().as_str(), "Organization")
+            .await
+            .unwrap();
+        assert_eq!(female_patient_ids(&es, &tenant).await, ["p1", "p2", "p3"]);
+
+        let contained_org = |name: &str| {
+            let mut query = SearchQuery::new("Organization").with_parameter(SearchParameter {
+                name: "name".to_string(),
+                param_type: SearchParamType::String,
+                modifier: None,
+                values: vec![SearchValue::eq(name)],
+                chain: vec![],
+                components: vec![],
+            });
+            query.contained = ContainedMode::On;
+            query.contained_return = ContainedReturn::Contained;
+            query
+        };
+        assert_eq!(
+            es.search(&tenant, &contained_org("KeepOrg"))
+                .await
+                .unwrap()
+                .resources
+                .items
+                .len(),
+            1
+        );
+        assert_eq!(
+            es.search(&tenant, &contained_org("DropOrg"))
+                .await
+                .unwrap()
+                .resources
+                .items
+                .len(),
+            1
+        );
+
+        let failing = InterruptibleSource::new(source.clone(), None, Some(2));
+        let op = ReindexOperation::with_parts(
+            failing,
+            vec![source.clone(), es.clone()],
+            source.tenant_registries().clone(),
+        );
+        let job = op
+            .start(
+                tenant.clone(),
+                ReindexRequest::for_types(vec!["Patient"])
+                    .clear_existing()
+                    .with_batch_size(1),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = wait_finished(&op, &job).await;
+        assert_eq!(progress.status, ReindexStatus::Failed, "{progress:?}");
+        assert_eq!(
+            female_patient_ids(&es, &tenant).await,
+            ["p1", "p2", "p3"],
+            "top-level p1 must stay searchable immediately without waiting for a 30 s refresh"
+        );
+        assert_eq!(
+            es.search(&tenant, &contained_org("KeepOrg"))
+                .await
+                .unwrap()
+                .resources
+                .items
+                .len(),
+            1,
+            "retained contained entry must stay searchable immediately without a 30 s refresh"
+        );
+        assert_eq!(
+            es.search(&tenant, &contained_org("DropOrg"))
+                .await
+                .unwrap()
+                .resources
+                .items
+                .len(),
+            0,
+            "stale contained entry must be cleared on the rebuilt page"
+        );
+    }
+
+    /// Contained entries that are still present in `contained[]` but no longer
+    /// extract any search values (for example after a parameter change or value
+    /// removal) are not rewritten by `_bulk`, so `clearExisting` must delete
+    /// their stale ES documents rather than preserving them in `must_not`. Also
+    /// verifies that dropping all contained entries (N -> 0) deletes them all.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn elasticsearch_clear_existing_deletes_unindexed_and_dropped_contained_entries() {
+        use helios_persistence::core::SearchProvider;
+        use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+        use helios_persistence::types::{
+            ContainedMode, ContainedReturn, SearchParamType, SearchParameter, SearchQuery,
+            SearchValue,
+        };
+
+        let registries = Arc::new(TenantSearchRegistries::base_only());
+        {
+            let mut reg = registries.base().write();
+            reg.register(SearchParameterDefinition {
+                url: "http://test.local/SearchParameter/Patient-gender".to_string(),
+                code: "gender".to_string(),
+                name: Some("gender".to_string()),
+                description: None,
+                param_type: SearchParamType::Token,
+                expression: "Patient.gender".to_string(),
+                base: vec!["Patient".to_string()],
+                target: None,
+                component: None,
+                status: SearchParameterStatus::Active,
+                source: SearchParameterSource::Config,
+                modifier: None,
+                multiple_or: None,
+                multiple_and: None,
+                comparator: None,
+                xpath: None,
+            })
+            .unwrap();
+            reg.register(SearchParameterDefinition {
+                url: "http://test.local/SearchParameter/Organization-name".to_string(),
+                code: "name".to_string(),
+                name: Some("name".to_string()),
+                description: None,
+                param_type: SearchParamType::String,
+                expression: "Organization.name".to_string(),
+                base: vec!["Organization".to_string()],
+                target: None,
+                component: None,
+                status: SearchParameterStatus::Active,
+                source: SearchParameterSource::Config,
+                modifier: None,
+                multiple_or: None,
+                multiple_and: None,
+                comparator: None,
+                xpath: None,
+            })
+            .unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = offloaded_sqlite_source(&dir);
+        let es = Arc::new(
+            create_backend_with_registry("30s", WriteRefreshPolicy::False, registries.clone())
+                .await,
+        );
+        let tenant = create_tenant("unindexed-contained-es");
+
+        // `p1`: `#keep` stays indexed; `#unindexed` stays in `contained[]` in
+        // the source but without `name`, so it extracts zero search values.
+        let p1_es = json!({
+            "resourceType": "Patient",
+            "id": "p1",
+            "gender": "female",
+            "contained": [
+                {"resourceType": "Organization", "id": "keep", "name": "KeepOrg"},
+                {"resourceType": "Organization", "id": "unindexed", "name": "StaleOrg"}
+            ],
+            "managingOrganization": {"reference": "#keep"}
+        });
+        let p1_source = json!({
+            "resourceType": "Patient",
+            "id": "p1",
+            "gender": "female",
+            "contained": [
+                {"resourceType": "Organization", "id": "keep", "name": "KeepOrg"},
+                {"resourceType": "Organization", "id": "unindexed"}
+            ],
+            "managingOrganization": {"reference": "#keep"}
+        });
+
+        // `p2`: drops all contained entries (2 -> 0).
+        let p2_es = json!({
+            "resourceType": "Patient",
+            "id": "p2",
+            "gender": "female",
+            "contained": [
+                {"resourceType": "Organization", "id": "gone1", "name": "GoneOne"},
+                {"resourceType": "Organization", "id": "gone2", "name": "GoneTwo"}
+            ]
+        });
+        let p2_source = json!({
+            "resourceType": "Patient",
+            "id": "p2",
+            "gender": "female"
+        });
+
+        source
+            .create(&tenant, "Patient", p1_source, FhirVersion::default())
+            .await
+            .unwrap();
+        source
+            .create(&tenant, "Patient", p2_source, FhirVersion::default())
+            .await
+            .unwrap();
+        es.create(&tenant, "Patient", p1_es, FhirVersion::default())
+            .await
+            .unwrap();
+        es.create(&tenant, "Patient", p2_es, FhirVersion::default())
+            .await
+            .unwrap();
+        es.refresh_index(tenant.tenant_id().as_str(), "Patient")
+            .await
+            .unwrap();
+        es.refresh_index(tenant.tenant_id().as_str(), "Organization")
+            .await
+            .unwrap();
+
+        let contained_org = |name: &str| {
+            let mut query = SearchQuery::new("Organization").with_parameter(SearchParameter {
+                name: "name".to_string(),
+                param_type: SearchParamType::String,
+                modifier: None,
+                values: vec![SearchValue::eq(name)],
+                chain: vec![],
+                components: vec![],
+            });
+            query.contained = ContainedMode::On;
+            query.contained_return = ContainedReturn::Contained;
+            query
+        };
+        for name in ["KeepOrg", "StaleOrg", "GoneOne", "GoneTwo"] {
+            assert_eq!(
+                es.search(&tenant, &contained_org(name))
+                    .await
+                    .unwrap()
+                    .resources
+                    .items
+                    .len(),
+                1,
+                "expected seeded contained org {name}"
+            );
+        }
+
+        let op = ReindexOperation::with_parts(
+            source.clone(),
+            vec![source.clone(), es.clone()],
+            registries,
+        );
+        let job = op
+            .start(
+                tenant.clone(),
+                ReindexRequest::for_types(vec!["Patient"]).clear_existing(),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = wait_finished(&op, &job).await;
+        assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
+
+        assert_eq!(female_patient_ids(&es, &tenant).await, ["p1", "p2"]);
+        assert_eq!(
+            es.search(&tenant, &contained_org("KeepOrg"))
+                .await
+                .unwrap()
+                .resources
+                .items
+                .len(),
+            1,
+            "retained indexed contained entry must stay searchable"
+        );
+        assert_eq!(
+            es.search(&tenant, &contained_org("StaleOrg"))
+                .await
+                .unwrap()
+                .resources
+                .items
+                .len(),
+            0,
+            "contained entry with zero extracted values must have its stale ES doc deleted"
+        );
+        for gone in ["GoneOne", "GoneTwo"] {
+            assert_eq!(
+                es.search(&tenant, &contained_org(gone))
+                    .await
+                    .unwrap()
+                    .resources
+                    .items
+                    .len(),
+                0,
+                "dropped contained entry {gone} must be deleted on N -> 0 drop"
+            );
+        }
+    }
+
     /// Creates an ElasticsearchBackend connected to the shared testcontainers ES instance.
     ///
     /// Each call uses a unique index prefix (via UUID) so tests are fully isolated
@@ -1904,6 +2260,14 @@ mod es_integration {
     async fn create_backend_with(
         refresh_interval: &str,
         write_refresh: WriteRefreshPolicy,
+    ) -> ElasticsearchBackend {
+        create_backend_with_registry(refresh_interval, write_refresh, build_search_registry()).await
+    }
+
+    async fn create_backend_with_registry(
+        refresh_interval: &str,
+        write_refresh: WriteRefreshPolicy,
+        search_registry: Arc<TenantSearchRegistries>,
     ) -> ElasticsearchBackend {
         let es = shared_es().await;
         let unique_prefix = format!("hfs_{}", uuid::Uuid::new_v4().simple());
@@ -1918,7 +2282,6 @@ mod es_integration {
             ..Default::default()
         };
 
-        let search_registry = build_search_registry();
         let backend = ElasticsearchBackend::with_shared_registry(config, search_registry)
             .expect("Failed to create ElasticsearchBackend");
 

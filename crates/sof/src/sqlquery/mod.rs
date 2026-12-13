@@ -15,6 +15,8 @@
 //! contains no storage or HTTP concerns.
 
 pub mod bind;
+pub mod cte_materialize;
+pub mod eager_agg;
 pub mod engine;
 pub mod library;
 pub mod native;
@@ -23,6 +25,7 @@ pub mod params;
 pub mod projection;
 pub mod pushdown;
 pub mod scan;
+pub mod shape;
 pub mod terminology;
 
 pub use bind::{BINDABLE_PARAMETER_TYPES, BoundParam, SqlValue, bind_supplied_params};
@@ -36,15 +39,22 @@ pub use library::{
     parse_sqlquery_library_for,
 };
 pub use native::{
-    NativeDialect, NativeSql, RESERVED_RELATION_PREFIX, prepare_native_sql, sqlite_function_allowed,
+    NativeDialect, NativeSql, NativeSqlOptions, RESERVED_RELATION_PREFIX,
+    is_single_unjoined_table_query, prepare_native_sql, prepare_native_sql_with_options,
+    sqlite_function_allowed,
 };
 pub use output::format_fhir_parameters;
 pub use params::{SqlQueryRunParams, extract_sqlquery_params_from_json};
-pub use projection::{project_view_definition, referenced_identifiers};
-pub use pushdown::{Predicate, push_down_view_definition, pushable_predicates};
+pub use projection::{
+    ReferencedColumns, project_view_definition, referenced_columns_by_table, referenced_identifiers,
+};
+pub use pushdown::{
+    Predicate, push_down_selective_code_predicates, push_down_view_definition, pushable_predicates,
+};
 pub use scan::{
     Placeholder, ScanError, ScanResult, SourcePosition, TableRef, scan_sql, undeclared_tables,
 };
+pub use shape::{QueryShape, classify_query_shape, classify_query_shape_with_weights};
 pub use terminology::{TerminologyFlattenError, TerminologyKind, TerminologyRelation};
 
 use std::fmt;

@@ -1290,6 +1290,20 @@ async fn an_update_a_delete_and_a_restore_refused_as_an_illegal_operation_are_un
 // A deployment that is down: no usable server (#2308)
 // ---------------------------------------------------------------------------
 
+/// Server-selection timeout used by the outage tests below.
+const OUTAGE_SELECTION_TIMEOUT_MS: u64 = 1000;
+
+/// Wall-clock guard for a single failed server-selection timeout under host
+/// load: gives 3.5 s of scheduling headroom above `OUTAGE_SELECTION_TIMEOUT_MS`
+/// while staying below the pre-#2308 four-replay budget (4.7 s). Exact
+/// single-attempt and no-foreground-abort behaviour are pinned deterministically
+/// without wall-clock dependence by the unit tests in `storage.rs`
+/// (`no_usable_server_is_unavailable_and_forgets_the_kept_answer`,
+/// `replay_aborted_writes_does_not_replay_no_usable_server`,
+/// `a_failed_single_write_is_aborted_unless_no_server_was_usable_or_its_commit_was_sent`) and `retry.rs`, and by
+/// `TransactionError::Transient {{ attempts: 1, .. }}` on the Bundle tests.
+const OUTAGE_MAX_ELAPSED: std::time::Duration = std::time::Duration::from_millis(4_500);
+
 /// A failpoint that closes every connection of the scoped `appName` that runs a
 /// data command (`find`, `insert`) or a topology check (`hello`, `isMaster`),
 /// including the monitor's check and each new connection's `isMaster`
@@ -1329,11 +1343,19 @@ async fn wait_until_usable(backend: &MongoBackend, tenant: &TenantContext) {
 /// this was handled, the write was replayed four times, each attempt waiting out
 /// the server-selection timeout: four times the timeout, which at the default
 /// 15 s is past the REST request timeout (`408`, no `Retry-After`). The elapsed
-/// time is bounded at 1750 ms for the 1000 ms timeout (measured 1.00-1.04 s).
+/// time is bounded at [`OUTAGE_MAX_ELAPSED`] for the
+/// [`OUTAGE_SELECTION_TIMEOUT_MS`] timeout (measured ~1.00 s in isolation;
+/// deterministic single-attempt and no-foreground-abort checks live in the
+/// `storage.rs` and `retry.rs` unit tests).
 #[tokio::test]
 async fn a_write_that_finds_no_usable_server_is_unavailable_at_once() {
     let app = "fp-2308-outage-write";
-    let Some(backend) = backend_for_hello_failpoints("single_write_outage", app, Some(1000)).await
+    let Some(backend) = backend_for_hello_failpoints(
+        "single_write_outage",
+        app,
+        Some(OUTAGE_SELECTION_TIMEOUT_MS),
+    )
+    .await
     else {
         return;
     };
@@ -1380,14 +1402,14 @@ async fn a_write_that_finds_no_usable_server_is_unavailable_at_once() {
     let err = result.expect_err("a create with no usable server is an error");
     eprintln!("#2308 outage: create answered after {elapsed:?}: {err:?}");
     assert!(
-        elapsed < std::time::Duration::from_millis(1750),
-        "a create with no usable server answers after one server-selection timeout (1000 ms), not two: {elapsed:?}"
+        elapsed < OUTAGE_MAX_ELAPSED,
+        "a create with no usable server must not replay through four server-selection timeouts: {elapsed:?}"
     );
     let StorageError::Backend(BackendError::Unavailable { message, .. }) = &err else {
         panic!("a create with no usable server is Unavailable (503): {err:?}");
     };
     assert!(message.contains("create"), "{message}");
-    for text in ["aborted", "failCommand", "127.0.0.1"] {
+    for text in ["aborted", "times", "attempts", "failCommand", "127.0.0.1"] {
         assert!(!message.contains(text), "{text:?} in {message}");
     }
     assert_eq!(resource_rows(&backend, "obs-1").await, 0);
@@ -1415,17 +1437,20 @@ async fn a_write_that_finds_no_usable_server_is_unavailable_at_once() {
 /// labelled failure was replayed and each replay waited out the
 /// server-selection timeout.
 ///
-/// The elapsed time is bounded at 1750 ms for the 1000 ms timeout. An awaited
-/// `abortTransaction` after the failed attempt used to select a server again
-/// (the driver has already moved the transaction to in-progress, whatever the
-/// result of its first operation) and doubled the wait (measured 2.02-2.03 s).
-/// The Bundle now drops the session instead, whose `Drop` aborts in the
-/// background (measured about 1.0 s).
+/// `attempts: 1` carries the single-attempt check deterministically;
+/// [`OUTAGE_MAX_ELAPSED`] guards against multi-replay hangs under host load
+/// (measured about 1.0 s in isolation, versus 2.02-2.03 s when a foreground
+/// `abortTransaction` waited out a second server-selection timeout; the
+/// no-foreground-abort rule is also pinned directly in `storage.rs`).
 #[tokio::test]
 async fn a_transaction_bundle_that_finds_no_usable_server_is_transient_at_once() {
     let app = "fp-2308-outage-bundle";
-    let Some(backend) =
-        backend_for_hello_failpoints("single_write_outage_bundle", app, Some(1000)).await
+    let Some(backend) = backend_for_hello_failpoints(
+        "single_write_outage_bundle",
+        app,
+        Some(OUTAGE_SELECTION_TIMEOUT_MS),
+    )
+    .await
     else {
         return;
     };
@@ -1468,8 +1493,8 @@ async fn a_transaction_bundle_that_finds_no_usable_server_is_transient_at_once()
     let err = result.expect_err("a Bundle with no usable server is an error");
     eprintln!("#2308 outage: Bundle answered after {elapsed:?}: {err:?}");
     assert!(
-        elapsed < std::time::Duration::from_millis(1750),
-        "a Bundle with no usable server answers after one server-selection timeout (1000 ms), not two: {elapsed:?}"
+        elapsed < OUTAGE_MAX_ELAPSED,
+        "a Bundle with no usable server must not replay across server-selection timeouts: {elapsed:?}"
     );
     assert!(
         matches!(err, TransactionError::Transient { attempts: 1, .. }),
@@ -1575,13 +1600,19 @@ async fn a_transaction_bundle_topology_check_that_is_dropped_is_transient() {
 /// has asked nothing meets the outage in its `hello`, where the warm backend
 /// meets it at its first command. Both now answer `Transient` (`503` with
 /// `Retry-After`) after one server-selection timeout, where before a fresh
-/// backend answered `RolledBack` (`500`). The elapsed time is bounded at
-/// 1750 ms for the 1000 ms timeout, as for the warm backend.
+/// backend answered `RolledBack` (`500`). `attempts: 1` carries the
+/// single-attempt check and [`OUTAGE_MAX_ELAPSED`] guards against hangs, as for
+/// the warm backend.
 #[tokio::test]
 async fn a_transaction_bundle_topology_check_with_no_usable_server_on_a_fresh_backend_is_transient()
 {
     let app = "fp-2410-bundle-outage";
-    let Some(backend) = backend_for_hello_failpoints("bundle_check_outage", app, Some(1000)).await
+    let Some(backend) = backend_for_hello_failpoints(
+        "bundle_check_outage",
+        app,
+        Some(OUTAGE_SELECTION_TIMEOUT_MS),
+    )
+    .await
     else {
         return;
     };
@@ -1617,8 +1648,8 @@ async fn a_transaction_bundle_topology_check_with_no_usable_server_on_a_fresh_ba
     let err = result.expect_err("a Bundle with no usable server is an error");
     eprintln!("#2410 outage: fresh Bundle answered after {elapsed:?}: {err:?}");
     assert!(
-        elapsed < std::time::Duration::from_millis(1750),
-        "a Bundle with no usable server answers after one server-selection timeout (1000 ms), not two: {elapsed:?}"
+        elapsed < OUTAGE_MAX_ELAPSED,
+        "a Bundle with no usable server must not replay across server-selection timeouts: {elapsed:?}"
     );
     match &err {
         TransactionError::Transient {

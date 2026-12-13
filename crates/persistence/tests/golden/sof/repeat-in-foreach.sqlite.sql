@@ -11,7 +11,7 @@ JOIN json_each(CAST(r.data AS TEXT), '$.item') fe ON 1=1
   FROM rec_1, json_each(CASE WHEN json_type(rec_1.node, '$.item') = 'array' THEN json_extract(rec_1.node, '$.item') WHEN json_type(rec_1.node, '$.item') IN ('object', 'array') THEN json_array(json(json_extract(rec_1.node, '$.item'))) WHEN json_type(rec_1.node, '$.item') IS NOT NULL THEN json_array(json_extract(rec_1.node, '$.item')) ELSE '[]' END) rs0
 )
 SELECT
-  json_extract(CAST(r.data AS TEXT), '$.id') AS "id",
+  r.id AS "id",
   json_extract(fe.value, '$.linkId') AS "top",
   json_extract(rec_1.node, '$.linkId') AS "child"
 FROM resources r

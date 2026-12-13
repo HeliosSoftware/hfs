@@ -41,6 +41,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::graph::{DependencyOrigin, GraphPlan, PlanNode};
+use super::peek::PeekAuditDetails;
 use super::subject::{ResolvedSubject, SubjectSource};
 use crate::audit::AttributeToPrincipal;
 use crate::error::RestError;
@@ -264,6 +265,7 @@ impl<'a> From<&'a ResolvedSubject> for AuditedSubject<'a> {
 /// leaves them to their handler, and the audit middleware leaves every `POST`
 /// without a resource type to the batch handler. So this event is their only
 /// trace in the audit trail.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn authorize_reads<'a, S>(
     state: &AppState<S>,
     tenant: &TenantContext,
@@ -272,6 +274,7 @@ pub(super) async fn authorize_reads<'a, S>(
     subject: AuditedSubject<'_>,
     dependencies: &[DependencyOrigin],
     resource_types: impl IntoIterator<Item = &'a str>,
+    peek: Option<&PeekAuditDetails>,
 ) -> Result<(), RestError>
 where
     S: helios_persistence::core::ResourceStorage,
@@ -325,6 +328,15 @@ where
     }
     if omitted > 0 {
         event = event.detail("dependencies-omitted", omitted.to_string());
+    }
+    if let Some(peek) = peek {
+        event = event
+            .detail("peek-requested", "true")
+            .detail("peek-basis-requested", peek.basis_requested)
+            .detail("peek-wait", peek.wait_secs.to_string());
+        if let Some(patients) = peek.patients_requested {
+            event = event.detail("peek-patients-requested", patients.to_string());
+        }
     }
     if let Some(principal) = principal {
         event = event.principal(principal);

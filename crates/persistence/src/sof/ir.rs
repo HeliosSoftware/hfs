@@ -15,6 +15,37 @@
 
 use std::sync::Arc;
 
+/// A JSONB containment test equivalent to one [`SqlExpr::WhereExists`], for
+/// PostgreSQL.
+///
+/// The `EXISTS` form unnests every focus step leniently: an array yields its
+/// elements, any other stored value yields itself, a missing field yields
+/// nothing. It then compares each leaf as text (`->>`). `@>` is strict about
+/// both: a pattern array matches only a stored array, and a pattern string
+/// matches only a stored string. So one pattern cannot stand for the `EXISTS`
+/// form on JSON that does not follow the FHIR schema, and this type carries
+/// what makes the two agree on every input:
+///
+/// - `variants` holds one pattern per storage shape the `EXISTS` form
+///   accepts (each focus step stored as an array or as a single value). The
+///   criterion holds when `<focus root>->'<first focus field>'` contains any
+///   of them.
+/// - `non_string_guards` covers a leaf stored as a JSON number or boolean
+///   whose text equals the literal (`"code": 8462` against `code = '8462'`).
+///   No pattern can express that comparison, because `@>` compares numbers by
+///   value and `->>` by text (`8462.0` equals `8462` but prints differently).
+///   Each entry is a pattern, as JSON text, that contains every such value
+///   and possibly more; where one matches, the `EXISTS` form decides.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainsPattern {
+    /// Patterns for `<focus root>->'<first focus field>'`, the shape the FHIR
+    /// schema declares first. Never empty.
+    pub variants: Vec<serde_json::Value>,
+    /// Patterns for the same value, as JSON text, with one leaf as a JSON
+    /// number or boolean; empty when no literal is also the text of one.
+    pub non_string_guards: Vec<String>,
+}
+
 /// A dialect-independent value-level SQL expression.
 ///
 /// Each variant lowers to a SQL fragment via the [`Dialect`](super::dialect::Dialect)
@@ -35,6 +66,12 @@ pub enum SqlExpr {
         root: String,
         /// Ordered navigation steps applied to `root`.
         path: JsonPath,
+        /// Schema-resolved cardinality of the first `PathStep::Field` off
+        /// `root` when known from FHIR StructureDefinitions: `Some(false)`
+        /// proves the first field is a singleton (not a JSON array), allowing
+        /// multi-field paths to emit a single JSON traversal instead of
+        /// `coalesce(<array-first>, <plain>)`.
+        first_is_array: Option<bool>,
     },
 
     /// Bound query parameter, 1-based.
@@ -153,6 +190,10 @@ pub enum SqlExpr {
         predicate: Box<SqlExpr>,
         /// Mirrors `where(crit).empty()` — negate the EXISTS.
         negate: bool,
+        /// Optional schema-verified JSONB containment test for PostgreSQL
+        /// that returns exactly what the `EXISTS` subquery returns, for any
+        /// stored JSON. See [`ContainsPattern`].
+        contains_pattern: Option<ContainsPattern>,
     },
 
     /// FHIRPath `<focus>.where(<crit>).<navigation>` collapsed to a scalar
@@ -448,8 +489,15 @@ pub struct ResourceFilter {
     /// Resolved compartment membership, when requested.
     pub compartment: Option<CompartmentFilter>,
     /// Slots holding the exclusive lower and inclusive upper resource-id
-    /// bounds of one keyset page (export reads only).
+    /// bounds of one keyset page (export reads and prefix peek slices).
     pub id_range: Option<(usize, usize)>,
+    /// Slot holding an explicit list of resource IDs to include (cohort peek
+    /// slices), kept separate from `compartment`.
+    pub ids: Option<usize>,
+    /// Slot holding a sound superset of candidate resource IDs obtained from
+    /// `search_index` for selective clinical code filters (kept separate from
+    /// `ids` and `compartment`; the full FHIRPath WHERE recheck always runs).
+    pub prefilter_ids: Option<usize>,
 }
 
 /// Structural compartment predicate with preallocated parameter slots.

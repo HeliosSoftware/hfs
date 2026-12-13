@@ -1,5 +1,5 @@
 SELECT
-  json_extract(CAST(r.data AS TEXT), '$.id') AS "id",
+  r.id AS "id",
   CASE WHEN (json_extract(CAST(r.data AS TEXT), '$.active')) THEN 'true' WHEN NOT (json_extract(CAST(r.data AS TEXT), '$.active')) THEN 'false' END AS "active"
 FROM resources r
 WHERE r.tenant_id = ?1

@@ -246,9 +246,15 @@ const TOO_LARGE_CODE: i32 = 388;
 const WRITE_CONFLICT_CODE: i32 = 112;
 const TEMPORARILY_UNAVAILABLE_CODE: i32 = 365;
 
-/// The tail of mongod's message for a `WriteConflict` that is an eviction
-/// rollback (`storage.rs` `EVICTION_ROLLBACK_REASON`).
-const EVICTION_ROLLBACK_REASON: &str = "rolled back for eviction";
+/// Substrings of mongod's `WriteConflict` messages that mean WiredTiger
+/// rolled the transaction back under cache pressure (mirrors `storage.rs`
+/// `is_eviction_rollback`).
+const EVICTION_ROLLBACK_REASONS: &[&str] = &[
+    "rolled back for eviction",
+    "rolled back because of cache overflow",
+    "Cache capacity has overflown",
+    "Transaction has the oldest pinned transaction ID",
+];
 
 const CACHE_DIRTY: &str = "tracked dirty bytes in the cache";
 const CACHE_UPDATES: &str = "bytes allocated for updates";
@@ -643,7 +649,13 @@ fn classify(phase: &'static str, err: &MongoError) -> Failure {
     let (code, message) = server_error(err);
     let class = match code {
         Some(TOO_LARGE_CODE) => "too_large",
-        Some(WRITE_CONFLICT_CODE) if message.contains(EVICTION_ROLLBACK_REASON) => "eviction",
+        Some(WRITE_CONFLICT_CODE)
+            if EVICTION_ROLLBACK_REASONS
+                .iter()
+                .any(|reason| message.contains(reason)) =>
+        {
+            "eviction"
+        }
         Some(TEMPORARILY_UNAVAILABLE_CODE) => "unavailable",
         _ => "other",
     };

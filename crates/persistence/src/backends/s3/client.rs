@@ -60,7 +60,8 @@ pub struct ListObjectsResult {
 }
 
 /// One page of a delimited `ListObjectsV2` listing
-/// ([`S3Api::list_common_prefixes_page`]).
+/// ([`S3Api::list_common_prefixes_page`] /
+/// [`S3Api::list_common_prefixes_page_resuming`]).
 #[derive(Debug, Clone, Default)]
 pub struct DelimitedListPage {
     /// Distinct key groups directly under the listed prefix, in key order.
@@ -70,9 +71,26 @@ pub struct DelimitedListPage {
     /// Objects directly under the listed prefix (no delimiter after it), in
     /// key order.
     pub items: Vec<ListObjectItem>,
-    /// Whether entries after the last one returned remain. Continue with a
-    /// `start_after` past the greatest entry of this page.
+    /// Whether entries after the last one returned remain. Continue with
+    /// [`next_continuation_token`](Self::next_continuation_token) when present
+    /// (including for empty-but-truncated pages), else a `start_after` past
+    /// the greatest entry of this page.
     pub is_truncated: bool,
+    /// `NextContinuationToken` returned by `ListObjectsV2`, if any.
+    pub next_continuation_token: Option<String>,
+}
+
+/// Where a delimited `ListObjectsV2` page resumes from.
+///
+/// S3 does not allow combining `StartAfter` and `ContinuationToken` on the
+/// same request; using an enum makes combining them impossible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelimitedListCursor<'a> {
+    /// Start strictly after this key (used for the initial page of a range).
+    StartAfter(&'a str),
+    /// Resume an earlier truncated `ListObjectsV2` call using its
+    /// `NextContinuationToken` (never combined with `StartAfter`).
+    ContinuationToken(&'a str),
 }
 
 /// Normalised error variants returned by the S3 API abstraction.
@@ -303,6 +321,34 @@ pub trait S3Api: Send + Sync {
             }
         }
         Ok(out)
+    }
+
+    /// Like [`list_common_prefixes_page`](Self::list_common_prefixes_page),
+    /// resuming from either `StartAfter` or a `ContinuationToken` (never both)
+    /// so empty-but-truncated pages returned by S3 over delete markers can be
+    /// advanced cleanly.
+    async fn list_common_prefixes_page_resuming(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        delimiter: &str,
+        cursor: Option<DelimitedListCursor<'_>>,
+        max_keys: Option<i32>,
+    ) -> Result<DelimitedListPage, S3ClientError> {
+        match cursor {
+            None => {
+                self.list_common_prefixes_page(bucket, prefix, delimiter, None, max_keys)
+                    .await
+            }
+            Some(DelimitedListCursor::StartAfter(after)) => {
+                self.list_common_prefixes_page(bucket, prefix, delimiter, Some(after), max_keys)
+                    .await
+            }
+            Some(DelimitedListCursor::ContinuationToken(_)) => Err(S3ClientError::Internal(
+                "this S3Api client does not support continuation tokens on delimited listings"
+                    .to_string(),
+            )),
+        }
     }
 
     /// Generates a pre-signed `GET` URL for `key`, valid for `ttl`.
@@ -701,14 +747,38 @@ impl S3Api for AwsS3Client {
         start_after: Option<&str>,
         max_keys: Option<i32>,
     ) -> Result<DelimitedListPage, S3ClientError> {
+        self.list_common_prefixes_page_resuming(
+            bucket,
+            prefix,
+            delimiter,
+            start_after.map(DelimitedListCursor::StartAfter),
+            max_keys,
+        )
+        .await
+    }
+
+    async fn list_common_prefixes_page_resuming(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        delimiter: &str,
+        cursor: Option<DelimitedListCursor<'_>>,
+        max_keys: Option<i32>,
+    ) -> Result<DelimitedListPage, S3ClientError> {
         let mut req = self
             .client
             .list_objects_v2()
             .bucket(bucket)
             .prefix(prefix)
             .delimiter(delimiter);
-        if let Some(start_after) = start_after {
-            req = req.start_after(start_after);
+        match cursor {
+            Some(DelimitedListCursor::StartAfter(start_after)) => {
+                req = req.start_after(start_after);
+            }
+            Some(DelimitedListCursor::ContinuationToken(token)) => {
+                req = req.continuation_token(token);
+            }
+            None => {}
         }
         if let Some(max_keys) = max_keys {
             req = req.max_keys(max_keys);
@@ -736,14 +806,15 @@ impl S3Api for AwsS3Client {
                 })
             })
             .collect();
+        let next_continuation_token = out.next_continuation_token().map(str::to_string);
 
         Ok(DelimitedListPage {
             common_prefixes,
             items,
             // Some S3-compatible stores omit `IsTruncated`; a continuation
             // token on its own still means more entries remain.
-            is_truncated: out.is_truncated().unwrap_or(false)
-                || out.next_continuation_token().is_some(),
+            is_truncated: out.is_truncated().unwrap_or(false) || next_continuation_token.is_some(),
+            next_continuation_token,
         })
     }
 

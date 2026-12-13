@@ -160,3 +160,37 @@ pub use value_parser::{
     parse_typed_values, split_unescaped_commas, validate_modifier, validate_value_presence,
 };
 pub use writer::SearchIndexWriter;
+
+/// Returns the `resource_type` scope entries that must be marked dirty in
+/// `search_index_dirty` when a `SearchParameter` resource is created, updated,
+/// deleted, restored, or purged.
+///
+/// Any `SearchParameter` targeting `Resource`, `DomainResource`, an empty/missing
+/// `base` array, or non-string `base` entries marks `"*"` (tenant-wide);
+/// otherwise each distinct concrete `base` type is returned.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn search_parameter_dirty_types(resource: &serde_json::Value) -> Vec<String> {
+    let Some(bases) = resource.get("base").and_then(serde_json::Value::as_array) else {
+        return vec!["*".to_string()];
+    };
+    if bases.is_empty() {
+        return vec!["*".to_string()];
+    }
+    let mut out = Vec::with_capacity(bases.len());
+    for entry in bases {
+        let Some(base) = entry.as_str() else {
+            return vec!["*".to_string()];
+        };
+        if base.is_empty() || base == "Resource" || base == "DomainResource" {
+            return vec!["*".to_string()];
+        }
+        if !out.iter().any(|existing: &String| existing == base) {
+            out.push(base.to_string());
+        }
+    }
+    if out.is_empty() {
+        vec!["*".to_string()]
+    } else {
+        out
+    }
+}

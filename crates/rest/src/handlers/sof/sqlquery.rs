@@ -8,12 +8,13 @@
 //! dependencies (`type=depends-on`, with a `label`), each either a leaf
 //! ViewDefinition or a SQLView Library whose own SQL may declare further
 //! dependencies — see [`super::graph`] for the two-phase resolver that walks
-//! this graph. This handler resolves the full graph, materializes it into a
-//! per-request in-memory SQLite database, binds the supplied
-//! `Library.parameter` values to the subject's SQL, runs it, truncates the
-//! result to a caller-supplied `_limit` (if any), and serializes the result
-//! in the requested `_format`. The request's `patient`, `group` and `_since`
-//! narrow every dependency view; `_limit` caps only the final rows.
+//! this graph. This handler resolves the full graph, runs the subject's SQL
+//! with `Library.parameter` bindings and the effective row cap
+//! `min(_limit, sof_sqlquery_max_rows)` (in the primary SQL database when
+//! available, or in a per-request in-memory SQLite database otherwise), and
+//! serializes the result in the requested `_format`. The request's `patient`,
+//! `group` and `_since` narrow every dependency view; `_limit` caps only the
+//! final rows.
 //!
 //! ## Output shape for flat formats
 //!
@@ -54,9 +55,9 @@ use axum::{
 };
 use helios_auth::Principal;
 use helios_persistence::core::search::SearchProvider;
-use helios_persistence::core::sof_runner::ViewFilters;
-use helios_sof::sqlquery::SqlQueryError;
+use helios_persistence::core::sof_runner::{PeekOrder, ViewFilters};
 use helios_sof::sqlquery::engine::DeclaredColumn;
+use helios_sof::sqlquery::{SqlQueryError, TableSchema};
 use helios_sof::{
     AnsiType, ColumnFhirType, ContentType, NativeDialect, QueryResult, TableRef,
     bind_supplied_params, default_for_fhir_type, extract_sqlquery_params_from_json,
@@ -87,7 +88,7 @@ pub struct SqlQueryRunQuery {
     /// Per SoF v2 PR #353 this is a soft cap on the final result set; rows
     /// past the limit are dropped silently (not an error).
     #[serde(rename = "_limit")]
-    pub limit: Option<u32>,
+    pub limit: Option<usize>,
 }
 
 /// Executes a `$sql-run` whose subject is a SQLQuery or SQLView Library.
@@ -98,8 +99,8 @@ pub struct SqlQueryRunQuery {
 /// then its SQL runs against the resulting tables.
 ///
 /// `filters` carries the request's `patient`, `group` and `_since` and narrows
-/// every dependency ViewDefinition. `_limit` is not in it and still caps only
-/// the final rows (applied after SQL, unchanged).
+/// every dependency ViewDefinition. `_limit` is not in it and caps only the
+/// final rows (passed into execution as `ExecLimits::max_rows`).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_library_subject<S>(
     state: AppState<S>,
@@ -110,6 +111,9 @@ pub(super) async fn run_library_subject<S>(
     subject: super::subject::ResolvedSubject,
     filters: ViewFilters,
     principal: Option<&Principal>,
+    peek_result: Result<Option<super::peek::PeekRequest>, RestError>,
+    peek_settings: super::peek::PeekSettings,
+    request_entry: std::time::Instant,
 ) -> Result<Response, RestError>
 where
     S: SearchProvider + Send + Sync + 'static,
@@ -183,6 +187,46 @@ where
         }
     }
 
+    // The request's own values (parameter bindings, `_format`, a peek
+    // `_limit`). Without peek they are checked only once the caller is
+    // authorized, as they were before peek: a caller without the scopes gets
+    // `403` and an AuditEvent whatever else is wrong with the request. A peek
+    // checks them here, before `build_plan`, because its graph resolution is
+    // bounded by the wait: a bad request must get the same `400` at once
+    // whether resolution is fast or runs out of time.
+    let is_peek = peek_result.as_ref().is_ok_and(Option::is_some);
+    let validate_request = || -> Result<(_, bool, Option<usize>), RestError> {
+        let bindings = bind_supplied_params(&library.parameters, params.parameters.as_ref())
+            .map_err(sqlquery_err_to_rest)?;
+        // `header` precedence mirrors `_format`: body > query.
+        let include_header = params
+            .header
+            .or_else(|| parse_header_str(query.header.as_deref()))
+            .unwrap_or(true);
+        if !matches!(format.as_str(), "fhir" | "application/fhir+json")
+            && parse_content_type(&format, include_header).is_none()
+        {
+            return Err(RestError::BadRequest {
+                message: format!(
+                    "unsupported _format value '{format}'; supported: csv, json, ndjson, parquet, arrow, fhir"
+                ),
+            });
+        }
+        let validated_peek_limit = if is_peek {
+            let raw_limit = super::peek::extract_raw_body_limit(&body)?
+                .or_else(|| query.limit.map(|n| n as i128));
+            Some(super::peek::validate_peek_limit_raw(raw_limit)?)
+        } else {
+            None
+        };
+        Ok((bindings, include_header, validated_peek_limit))
+    };
+    let validated_for_peek = if is_peek {
+        Some(validate_request()?)
+    } else {
+        None
+    };
+
     // Phase 1: resolve the full dependency graph — every ViewDefinition and
     // SQLView Library it reaches, at any depth — before materializing
     // anything. `library_json` was already classified by
@@ -194,9 +238,15 @@ where
         super::subject::SubjectKind::SqlView
     );
     let subject_url = library_json.get("url").and_then(|v| v.as_str());
+    let max_vds = state.config().sof_sqlquery_max_vds;
+    // The first check `build_plan` makes, made here as well so that a peek
+    // with no time left for `build_plan` still refuses an over-long
+    // `depends-on` list. It reads nothing, and comes before authorization as
+    // it does inside `build_plan`.
+    super::graph::check_direct_depends_on_limits(subject_url, &library.depends_on, max_vds)?;
+
     let fetcher = super::graph::StorageArtifactFetcher::new(&state, tenant.context())
         .reading_as(principal, "$sql-run");
-    let max_vds = state.config().sof_sqlquery_max_vds;
     let subject_node = super::graph::SubjectNode {
         identity: subject_url,
         is_sql_view,
@@ -206,15 +256,174 @@ where
         max_depends_on: super::input_limits::max_depends_on(max_vds),
         max_nodes: max_vds,
     };
-    let plan = super::graph::build_plan(&fetcher, &inline_views, subject_node)
-        .await
-        .map_err(super::graph::errors_to_rest_error)?;
+    let peek_deadline = peek_result.as_ref().ok().and_then(Option::as_ref).map(|p| {
+        request_entry
+            + std::time::Duration::from_secs(p.effective_wait_secs)
+                .saturating_sub(super::peek::FORMAT_RESERVE)
+    });
+
+    // Under peek, bound Phase 1 graph build (dependency resolution,
+    // terminology/ValueSet fetches) by the shared request-entry deadline,
+    // recording only dependency origins and resource types already resolved
+    // and verified before any timeout (C6).
+    let mut partial_progress = super::graph::PartialPlanProgress::default();
+    let plan_opt = if let Some(deadline) = peek_deadline {
+        if let Some(rem) = super::peek::remaining_until(deadline) {
+            match tokio::time::timeout(
+                rem,
+                super::graph::build_plan_with_progress(
+                    &fetcher,
+                    &inline_views,
+                    subject_node,
+                    Some(&mut partial_progress),
+                ),
+            )
+            .await
+            {
+                Ok(res) => Some(res.map_err(super::graph::errors_to_rest_error)?),
+                Err(_elapsed) => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        Some(
+            super::graph::build_plan(&fetcher, &inline_views, subject_node)
+                .await
+                .map_err(super::graph::errors_to_rest_error)?,
+        )
+    };
+
+    let Some(plan) = plan_opt else {
+        let peek = peek_result
+            .expect("peek_result is Ok when peek_deadline is Some")
+            .expect("peek_result is Some when peek_deadline is Some");
+        let peek_audit = peek.audit_details();
+        super::authz::authorize_reads(
+            &state,
+            tenant.context(),
+            principal,
+            "$sql-run",
+            super::authz::AuditedSubject::from(&subject),
+            &partial_progress.dependencies,
+            partial_progress.resource_types.iter().map(String::as_str),
+            Some(&peek_audit),
+        )
+        .await?;
+        let (_, include_header, _) =
+            validated_for_peek.expect("a peek is validated before build_plan");
+        let caller_has_cohort_filter = !filters.patient.is_empty() || !filters.group.is_empty();
+        let patient_grant_ok = caller_has_cohort_filter
+            || super::authz::check_read_scopes(principal, "$sql-run", std::iter::once("Patient"))
+                .is_ok();
+        if peek.mode == super::peek::PeekMode::Cohort
+            && peek.strict
+            && super::peek::cohort_unavailable_plan_independent(
+                Some(&runner),
+                caller_has_cohort_filter,
+                patient_grant_ok,
+                false,
+            )
+        {
+            return Err(RestError::UnprocessableEntity {
+                message:
+                    "Prefer: peek=cohort is not available for this request with handling=strict"
+                        .to_string(),
+            });
+        }
+        let elapsed_ms = u64::try_from(request_entry.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let receipt = super::peek::PeekReceipt::compute_library(super::peek::LibraryReceiptInput {
+            all_leaves_whole: false,
+            stop: super::peek::StopReason::Time,
+            monotone: false,
+            volatile: false,
+            uses_resolve: false,
+            embedded_sql_view: false,
+            multi_relation: false,
+            applied_mode: super::peek::AppliedPeekMode::Prefix,
+            rows: 0,
+            resources: 0,
+            elapsed_ms,
+            effective_wait_secs: peek.effective_wait_secs,
+        });
+        receipt.log();
+        let empty = QueryResult {
+            columns: Vec::new(),
+            column_types: Vec::new(),
+            rows: Vec::new(),
+        };
+        let wrap_in_binary = wants_fhir_binary(&format, headers);
+        let (content_type, rendered) =
+            render_output(&format, include_header, &empty, wrap_in_binary, &[], true)?;
+        let mut response = build_response(content_type, rendered);
+        receipt.apply_headers(response.headers_mut());
+        return Ok(response);
+    };
 
     super::graph::check_max_nodes(&plan, max_vds)?;
 
+    // Determine whether this Library peek will run in cohort mode so
+    // server-picked cohorts enforce the `Patient` scope before reading data
+    // and record `peek-patients-requested` only once a cohort actually runs (C8).
+    let cohort_fhir_version = filters
+        .fhir_version
+        .unwrap_or(state.config().default_fhir_version);
+    let caller_has_cohort_filter = !filters.patient.is_empty() || !filters.group.is_empty();
+    let has_patient_compartment_leaf =
+        super::peek::plan_has_patient_compartment_leaf(&plan, cohort_fhir_version);
+    let patient_grant_ok = caller_has_cohort_filter
+        || super::authz::check_read_scopes(principal, "$sql-run", std::iter::once("Patient"))
+            .is_ok();
+    let cohort_available = !super::peek::cohort_unavailable_plan_independent(
+        Some(&runner),
+        caller_has_cohort_filter,
+        patient_grant_ok,
+        false,
+    ) && has_patient_compartment_leaf;
+    let plan_shape = if peek_result.as_ref().is_ok_and(Option::is_some) {
+        let dialect = native_sql.unwrap_or(NativeDialect::Sqlite);
+        Some(super::peek::classify_library_plan(
+            &plan,
+            &library.sql,
+            dialect,
+        ))
+    } else {
+        None
+    };
+    let plan_is_row_wise = plan_shape.as_ref().is_some_and(|s| s.row_wise);
+    let use_cohort = peek_result
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .is_some_and(|p| match p.mode {
+            super::peek::PeekMode::Cohort => cohort_available,
+            super::peek::PeekMode::Auto => !plan_is_row_wise && cohort_available,
+            super::peek::PeekMode::Prefix => false,
+        });
+    let server_picked_cohort = use_cohort && !caller_has_cohort_filter;
+    let applied_patients_k = peek_result.as_ref().ok().and_then(Option::as_ref).map(|p| {
+        p.patients
+            .unwrap_or(super::peek::PEEK_DEFAULT_PATIENTS)
+            .min(peek_settings.max_patients)
+    });
+
     // Every leaf ViewDefinition in the plan reads the resource type it names,
     // and every terminology dependency its kind. A `patient` or `group`
-    // filter reads Patient and Group as well (#3482).
+    // filter reads Patient and Group as well (#3482). A server-picked cohort
+    // also lists Patient IDs, so `Patient` and the clamped
+    // `peek-patients-requested` are recorded in this pre-run AuditEvent
+    // (before any data is read, per H3's crash-audit contract — so a later
+    // timeout or fallback before FirstK still carries that detail).
+    let mut peek_audit = peek_result
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(super::peek::PeekRequest::audit_details);
+    if server_picked_cohort {
+        if let (Some(audit), Some(k)) = (peek_audit.as_mut(), applied_patients_k) {
+            audit.patients_requested = Some(k);
+        }
+    }
     super::authz::authorize_reads(
         &state,
         tenant.context(),
@@ -222,38 +431,115 @@ where
         "$sql-run",
         super::authz::AuditedSubject::from(&subject),
         &plan.dependencies,
-        super::authz::plan_resource_types(&plan).chain(
-            super::authz::compartment_filter_types(&filters.patient, &filters.group)
-                .iter()
-                .copied(),
-        ),
+        super::authz::plan_resource_types(&plan)
+            .chain(server_picked_cohort.then_some("Patient"))
+            .chain(
+                super::authz::compartment_filter_types(&filters.patient, &filters.group)
+                    .iter()
+                    .copied(),
+            ),
+        peek_audit.as_ref(),
     )
     .await?;
 
-    // Bind Library.parameter values from the supplied `parameters` Parameters.
-    let bindings = bind_supplied_params(&library.parameters, params.parameters.as_ref())
-        .map_err(sqlquery_err_to_rest)?;
-
-    // Phase 2: materialize the plan and run the subject's own SQL, with the
-    // same row caps and timeout the pre-graph single-level code enforced.
-    let limits = super::graph::ExecLimits {
-        max_source_rows_per_vd: state.config().sof_sqlquery_max_source_rows_per_vd,
-        max_rows: state.config().sof_sqlquery_max_rows,
-        timeout_secs: state.config().sof_sqlquery_timeout_secs,
-        bound_materialization: true,
+    // Raise malformed `Prefer: peek` 400 only after `authorize_reads` so the
+    // request is audited just like ViewDefinition subjects. Without peek the
+    // same holds for the request's other values.
+    let peek_request = peek_result?;
+    let (bindings, include_header, validated_peek_limit) = match validated_for_peek {
+        Some(validated) => validated,
+        None => validate_request()?,
     };
+
     let materialized = std::sync::atomic::AtomicUsize::new(0);
-    let executed = super::graph::execute_plan_counting(
-        &runner,
-        tenant.context(),
-        &filters,
-        &plan,
-        &library.sql,
-        &bindings,
-        limits,
-        &materialized,
-    )
-    .await;
+    let executed: Result<
+        (
+            QueryResult,
+            Vec<TableSchema>,
+            Option<super::peek::PeekReceipt>,
+        ),
+        RestError,
+    > = if let Some(peek) = peek_request {
+        if peek.mode == super::peek::PeekMode::Cohort && !cohort_available && peek.strict {
+            return Err(RestError::UnprocessableEntity {
+                message:
+                    "Prefer: peek=cohort is not available for this request with handling=strict"
+                        .to_string(),
+            });
+        }
+        let peek_limit =
+            validated_peek_limit.expect("validated before build_plan when peek is Some");
+        let config = super::peek::LibraryPeekConfig {
+            limit: peek_limit,
+            config_max_rows: state.config().sof_sqlquery_max_rows,
+            max_source_rows_per_vd: state.config().sof_sqlquery_max_source_rows_per_vd,
+            entry: request_entry,
+            effective_wait_secs: peek.effective_wait_secs,
+            max_resources: peek_settings.max_resources,
+            first_page_size: peek_settings.first_page_size,
+        };
+        let cohort_cfg = use_cohort.then(|| super::peek::LibraryCohortConfig {
+            fhir_version: cohort_fhir_version,
+            patients_k: applied_patients_k.expect("applied_patients_k is Some when peek is Some"),
+            max_patients: peek_settings.max_patients,
+        });
+        super::peek::run_library_peek(
+            &runner,
+            tenant.context(),
+            &filters,
+            &plan,
+            plan_shape.expect("plan_shape is Some when peek is Some"),
+            &library.sql,
+            &bindings,
+            config,
+            cohort_cfg,
+            &materialized,
+        )
+        .await
+        .map(|outcome| {
+            (
+                outcome.result,
+                outcome.schemas_in_order,
+                Some(outcome.receipt),
+            )
+        })
+        .map_err(sqlquery_err_to_rest)
+    } else {
+        // Phase 2: execute the plan with the effective row cap. SoF v2 PR #353
+        // treats `_limit` as a soft cap on the final result set (including over
+        // any in-query LIMIT), with body taking precedence over URL on conflict;
+        // pushing `min(_limit, sof_sqlquery_max_rows)` into `ExecLimits.max_rows`
+        // bounds native SQLite/PostgreSQL and embedded execution directly so they
+        // never compute or transfer rows past the caller's limit.
+        let max_rows = effective_max_rows(
+            params.limit,
+            query.limit,
+            state.config().sof_sqlquery_max_rows,
+        );
+        let limits = super::graph::ExecLimits {
+            max_source_rows_per_vd: state.config().sof_sqlquery_max_source_rows_per_vd,
+            max_rows,
+            timeout_secs: state.config().sof_sqlquery_timeout_secs,
+            bound_materialization: true,
+            deadline: None,
+            peek: false,
+            peek_order: PeekOrder::Preserve,
+        };
+        super::graph::execute_plan_counting(
+            &runner,
+            tenant.context(),
+            &filters,
+            &plan,
+            &library.sql,
+            &bindings,
+            limits,
+            super::graph::LeafSlices::Unbounded,
+            &materialized,
+        )
+        .await
+        .map(|(result, schemas_in_order)| (result, schemas_in_order, None))
+        .map_err(sqlquery_err_to_rest)
+    };
     // `execute_plan_counting` took the engine by value, so its tables are
     // freed by now, success or not. Once the result and the rendered body
     // below are built too (this guard is dropped after them, on every return
@@ -262,19 +548,8 @@ where
     let mut trim = crate::memory_trim::TrimOnDrop::new(
         materialized.load(std::sync::atomic::Ordering::Relaxed),
     );
-    let (mut result, schemas_in_order) = executed.map_err(sqlquery_err_to_rest)?;
+    let (mut result, schemas_in_order, mut peek_receipt) = executed?;
     trim.add_rows(result.rows.len());
-
-    // SoF v2 PR #353: apply caller-supplied `_limit` as a soft cap on the
-    // final result set, AFTER SQL evaluation (including any in-query LIMIT).
-    // Body wins over URL on conflict. Truncating to fewer rows than the cap
-    // is not an error per the PR's wording.
-    if let Some(user_limit) = params.limit.or(query.limit) {
-        let cap = user_limit as usize;
-        if result.rows.len() > cap {
-            result.rows.truncate(cap);
-        }
-    }
 
     // Refine output column types: when a result column name matches a column
     // we materialized from a leaf ViewDefinition anywhere in the dependency
@@ -313,15 +588,85 @@ where
         })
         .collect();
 
-    // Format output. `header` precedence mirrors `_format`: body > query.
-    let include_header = params
-        .header
-        .or_else(|| parse_header_str(query.header.as_deref()))
-        .unwrap_or(true);
+    // C2: With `_format=fhir`, FHIR cell types are inferred from row order and
+    // the canonical sort can change that order. If any output column holds
+    // values of more than one JSON kind among non-nulls, withhold `complete`
+    // (`?0`) while leaving `fidelity` unchanged.
+    if matches!(format.as_str(), "fhir" | "application/fhir+json")
+        && let Some(receipt) = peek_receipt.as_mut()
+        && receipt.complete
+        && has_mixed_json_column_kinds(&result)
+    {
+        receipt.complete = false;
+    }
+
     let wrap_in_binary = wants_fhir_binary(&format, headers);
-    let (content_type, body) =
-        render_output(&format, include_header, &result, wrap_in_binary, &declared)?;
-    Ok(build_response(content_type, body))
+    let add_subsetted = peek_receipt.as_ref().is_some_and(|r| !r.complete);
+    let (content_type, body) = render_output(
+        &format,
+        include_header,
+        &result,
+        wrap_in_binary,
+        &declared,
+        add_subsetted,
+    )?;
+    let mut response = build_response(content_type, body);
+    if let Some(receipt) = peek_receipt {
+        receipt.log();
+        receipt.apply_headers(response.headers_mut());
+    }
+    Ok(response)
+}
+
+/// Returns `true` when any output column holds non-null values of more than
+/// one JSON kind (integer vs decimal vs string vs boolean), so `_format=fhir`
+/// type inference could depend on row order (C2).
+fn has_mixed_json_column_kinds(result: &QueryResult) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum JsonCellKind {
+        Integer,
+        Decimal,
+        String,
+        Bool,
+        Other,
+    }
+    fn kind_of(v: &Value) -> JsonCellKind {
+        match v {
+            Value::Number(n) if n.is_i64() || n.is_u64() => JsonCellKind::Integer,
+            Value::Number(_) => JsonCellKind::Decimal,
+            Value::String(_) => JsonCellKind::String,
+            Value::Bool(_) => JsonCellKind::Bool,
+            _ => JsonCellKind::Other,
+        }
+    }
+    for col_idx in 0..result.columns.len() {
+        let mut seen: Option<JsonCellKind> = None;
+        for row in &result.rows {
+            if let Some(Some(val)) = row.get(col_idx) {
+                let kind = kind_of(val);
+                match seen {
+                    None => seen = Some(kind),
+                    Some(prev) if prev != kind => return true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Computes the row cap passed into SQL Query execution: the caller's `_limit`
+/// (body wins over URL on conflict) capped at `server_cap`, or `server_cap`
+/// when `_limit` is omitted.
+fn effective_max_rows(
+    body_limit: Option<u32>,
+    query_limit: Option<usize>,
+    server_cap: usize,
+) -> usize {
+    body_limit
+        .map(|limit| limit as usize)
+        .or(query_limit)
+        .map_or(server_cap, |limit| limit.min(server_cap))
 }
 
 /// Resolves the output format. Precedence (SoF v2 PR #353): body `_format` >
@@ -463,10 +808,21 @@ fn render_output(
     result: &QueryResult,
     wrap_in_binary: bool,
     declared: &[helios_sof::sqlquery::engine::DeclaredColumn],
+    add_subsetted: bool,
 ) -> Result<(&'static str, Vec<u8>), RestError> {
     match format {
         "fhir" | "application/fhir+json" => {
-            let bytes = format_fhir_parameters(result).map_err(sqlquery_err_to_rest)?;
+            let mut bytes = format_fhir_parameters(result).map_err(sqlquery_err_to_rest)?;
+            if add_subsetted {
+                let mut val: Value =
+                    serde_json::from_slice(&bytes).map_err(|e| RestError::InternalError {
+                        message: format!("failed to parse formatted FHIR Parameters: {e}"),
+                    })?;
+                crate::responses::subsetting::add_subsetted_tag(&mut val);
+                bytes = serde_json::to_vec(&val).map_err(|e| RestError::InternalError {
+                    message: format!("failed to serialize FHIR Parameters: {e}"),
+                })?;
+            }
             Ok(("application/fhir+json", bytes))
         }
         _ => {
@@ -899,5 +1255,19 @@ mod tests {
         );
         let msg = select_only_rejection("WITH c AS (SELECT 1) DELETE FROM t");
         assert!(msg.starts_with("SQL parse error"), "{msg}");
+    }
+
+    #[test]
+    fn effective_max_rows_applies_body_over_url_and_caps_at_server_max() {
+        assert_eq!(effective_max_rows(None, None, 100_000), 100_000);
+        assert_eq!(effective_max_rows(Some(10), None, 100_000), 10);
+        assert_eq!(effective_max_rows(None, Some(10), 100_000), 10);
+        assert_eq!(effective_max_rows(Some(5), Some(20), 100_000), 5);
+        assert_eq!(effective_max_rows(Some(20), Some(5), 100_000), 20);
+        assert_eq!(effective_max_rows(Some(0), Some(5), 100_000), 0);
+        assert_eq!(effective_max_rows(None, Some(0), 100_000), 0);
+        assert_eq!(effective_max_rows(Some(100_001), None, 100_000), 100_000);
+        assert_eq!(effective_max_rows(None, Some(100_001), 100_000), 100_000);
+        assert_eq!(effective_max_rows(Some(50), None, 0), 0);
     }
 }

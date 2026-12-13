@@ -35,12 +35,14 @@
 //! `(path).exists()`), so it selects exactly the resources whose column holds
 //! that value, and a view with `where` entries already keeps them.
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{Map, Value, json};
 use sqlparser::ast::{
     BinaryOperator, Expr, Ident, ObjectName, Query, SetExpr, Statement, TableFactor,
     Value as SqlValue,
 };
-use sqlparser::dialect::SQLiteDialect;
+use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
 
 /// A literal a predicate compares a column with.
@@ -81,7 +83,9 @@ impl Predicate {
 /// Column names are lower-cased; the SQL engine resolves them without regard
 /// to case, as the ViewDefinition's column names are matched here.
 pub fn pushable_predicates(sql: &str, table: &str) -> Option<Vec<Predicate>> {
-    let statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
+    let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
+        .or_else(|_| Parser::parse_sql(&PostgreSqlDialect {}, sql))
+        .ok()?;
     let [Statement::Query(query)] = statements.as_slice() else {
         return None;
     };
@@ -95,7 +99,15 @@ pub fn pushable_predicates(sql: &str, table: &str) -> Option<Vec<Predicate>> {
         [from] if from.joins.is_empty() => match &from.relation {
             TableFactor::Table {
                 name, alias, args, ..
-            } if args.is_none() => (name, alias.as_ref().map(|a| &a.name)),
+            } if args.is_none() => {
+                // Positional column aliases (`FROM obs AS o(code_code, id)`)
+                // rebind column names by position, so `o.code_code` may refer
+                // to a completely different ViewDefinition column.
+                if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+                    return None;
+                }
+                (name, alias.as_ref().map(|a| &a.name))
+            }
             _ => return None,
         },
         _ => return None,
@@ -103,10 +115,13 @@ pub fn pushable_predicates(sql: &str, table: &str) -> Option<Vec<Predicate>> {
     if !object_name_is(relation, table) {
         return None;
     }
-    // A column may be qualified by the table's name or its alias.
-    let qualifiers: Vec<String> = std::iter::once(table.to_lowercase())
-        .chain(alias.map(|a| a.value.to_lowercase()))
-        .collect();
+    // A column may be qualified by the table's alias (or its table name when
+    // unaliased). Quoted mixed-case qualifiers are skipped so we never conflate
+    // case-sensitive PostgreSQL identifiers with folded lowercase names.
+    let qualifiers: Vec<String> = match alias {
+        Some(a) => ident_value(a).into_iter().collect(),
+        None => vec![table.to_lowercase()],
+    };
     let selection = select.selection.as_ref()?;
     let mut conjuncts = Vec::new();
     collect_conjuncts(selection, &mut conjuncts);
@@ -154,7 +169,16 @@ fn has_nested_query(query: &Query) -> bool {
 }
 
 fn object_name_is(name: &ObjectName, table: &str) -> bool {
-    matches!(name.0.as_slice(), [ident] if ident.value.eq_ignore_ascii_case(table))
+    match name.0.as_slice() {
+        [ident] => {
+            if ident.quote_style.is_some() {
+                ident.value == table
+            } else {
+                ident.value.eq_ignore_ascii_case(table)
+            }
+        }
+        _ => false,
+    }
 }
 
 /// The top-level `AND` conjuncts of `expr`, parentheses removed.
@@ -199,13 +223,17 @@ fn predicate_of(expr: &Expr, qualifiers: &[String]) -> Option<Predicate> {
 }
 
 /// The column `expr` names, lower-cased: a bare identifier, or one qualified
-/// by the table's name or alias.
+/// by the table's name or alias. Returns `None` for quoted identifiers that
+/// contain uppercase characters so case-sensitive PostgreSQL names like
+/// `"Code"` are never folded onto `"code"`.
 fn column_of(expr: &Expr, qualifiers: &[String]) -> Option<String> {
     match expr {
-        Expr::Identifier(ident) => Some(ident_value(ident)),
+        Expr::Identifier(ident) => ident_value(ident),
         Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-            [qualifier, column] if qualifiers.contains(&ident_value(qualifier)) => {
-                Some(ident_value(column))
+            [qualifier, column]
+                if ident_value(qualifier).is_some_and(|q| qualifiers.contains(&q)) =>
+            {
+                ident_value(column)
             }
             _ => None,
         },
@@ -214,8 +242,12 @@ fn column_of(expr: &Expr, qualifiers: &[String]) -> Option<String> {
     }
 }
 
-fn ident_value(ident: &Ident) -> String {
-    ident.value.to_lowercase()
+fn ident_value(ident: &Ident) -> Option<String> {
+    let lower = ident.value.to_lowercase();
+    if ident.quote_style.is_some() && ident.value != lower {
+        return None;
+    }
+    Some(lower)
 }
 
 fn literal_of(expr: &Expr) -> Option<Literal> {
@@ -308,11 +340,78 @@ fn literal_family(literal: &Literal) -> TypeFamily {
 /// A column the predicates may apply to: a top-level column of `view` with a
 /// plain navigation path and no collection, keyed by its lower-cased name.
 struct TopLevelColumn {
+    exact_name: String,
     path: String,
     type_code: Option<String>,
 }
 
+/// Returns every lower-cased column name that appears more than once in the
+/// view's output row schema or has multiple distinct case spellings across the
+/// ViewDefinition (e.g., `"Code"` and `"code"`, or `"code"` declared both at
+/// top level and inside a `forEach`). Such names are excluded from pushdown so
+/// case-folding can never bind a predicate to the wrong column.
+fn colliding_column_names(view: &Value) -> HashSet<String> {
+    fn walk_select(
+        node: &Value,
+        spellings: &mut HashMap<String, HashSet<String>>,
+    ) -> HashMap<String, usize> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        if let Some(columns) = node.get("column").and_then(Value::as_array) {
+            for col in columns {
+                if let Some(name) = col.get("name").and_then(Value::as_str) {
+                    let lower = name.to_lowercase();
+                    *counts.entry(lower.clone()).or_insert(0) += 1;
+                    spellings.entry(lower).or_default().insert(name.to_string());
+                }
+            }
+        }
+        if let Some(children) = node.get("select").and_then(Value::as_array) {
+            for child in children {
+                for (name, count) in walk_select(child, spellings) {
+                    *counts.entry(name).or_insert(0) += count;
+                }
+            }
+        }
+        if let Some(branches) = node.get("unionAll").and_then(Value::as_array) {
+            let mut branch_max: HashMap<String, usize> = HashMap::new();
+            for branch in branches {
+                for (name, count) in walk_select(branch, spellings) {
+                    let entry = branch_max.entry(name).or_insert(0);
+                    *entry = (*entry).max(count);
+                }
+            }
+            for (name, count) in branch_max {
+                *counts.entry(name).or_insert(0) += count;
+            }
+        }
+        counts
+    }
+
+    let mut total_counts: HashMap<String, usize> = HashMap::new();
+    let mut spellings: HashMap<String, HashSet<String>> = HashMap::new();
+    if let Some(selects) = view.get("select").and_then(Value::as_array) {
+        for select in selects {
+            for (name, count) in walk_select(select, &mut spellings) {
+                *total_counts.entry(name).or_insert(0) += count;
+            }
+        }
+    }
+    let mut colliding = HashSet::new();
+    for (name, count) in total_counts {
+        if count > 1 {
+            colliding.insert(name);
+        }
+    }
+    for (name, exact_set) in spellings {
+        if exact_set.len() > 1 {
+            colliding.insert(name);
+        }
+    }
+    colliding
+}
+
 fn top_level_columns(view: &Value) -> Vec<(String, TopLevelColumn)> {
+    let colliding = colliding_column_names(view);
     let mut out = Vec::new();
     let Some(selects) = view.get("select").and_then(Value::as_array) else {
         return out;
@@ -341,6 +440,10 @@ fn top_level_columns(view: &Value) -> Vec<(String, TopLevelColumn)> {
             ) else {
                 continue;
             };
+            let lower = name.to_lowercase();
+            if colliding.contains(&lower) {
+                continue;
+            }
             if column.get("collection").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
@@ -348,8 +451,9 @@ fn top_level_columns(view: &Value) -> Vec<(String, TopLevelColumn)> {
                 continue;
             }
             out.push((
-                name.to_lowercase(),
+                lower,
                 TopLevelColumn {
+                    exact_name: name.to_string(),
                     path: path.to_string(),
                     type_code: column
                         .get("type")
@@ -444,6 +548,58 @@ pub fn push_down_view_definition(view: &Value, predicates: &[Predicate]) -> Opti
         None => return None,
     }
     Some(out)
+}
+
+/// Returns true when `path` directly extracts a scalar selective clinical
+/// token code (`code` or `vaccineCode`) eligible for `search_index`
+/// prefiltering on native SQL backends. Multi-valued `code.coding.code` is
+/// intentionally excluded because scalar SQL equality does not match FHIRPath
+/// collection equality when `coding` has multiple entries.
+fn is_selective_code_path(path: &str) -> bool {
+    matches!(
+        path,
+        "code.coding.first().code"
+            | "code.code"
+            | "vaccineCode.coding.first().code"
+            | "vaccineCode.code"
+    )
+}
+
+/// Like [`push_down_view_definition`], but pushes **only** non-empty string
+/// equality predicates (`=`) targeting selective clinical concept code columns
+/// (`code` / `vaccineCode`).
+///
+/// Used by native SQL backends (PostgreSQL, SQLite) so a single-view SQL
+/// `WHERE code_code = '...'` exposes the selective token equality to the
+/// backend's `search_index` prefilter while leaving non-code predicates in the
+/// outer SQL (avoiding unnecessary detoast fencing on unfenced flat views).
+pub fn push_down_selective_code_predicates(
+    view: &Value,
+    predicates: &[Predicate],
+) -> Option<Value> {
+    let columns = top_level_columns(view);
+    let selective: Vec<Predicate> = predicates
+        .iter()
+        .filter(|pred| match pred {
+            Predicate::Eq {
+                column,
+                literal: Literal::Str(s),
+            } if !s.is_empty() => {
+                columns
+                    .iter()
+                    .find(|(name, _)| name == column)
+                    .is_some_and(|(_, col)| {
+                        col.exact_name == *column && is_selective_code_path(&col.path)
+                    })
+            }
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    if selective.is_empty() {
+        return None;
+    }
+    push_down_view_definition(view, &selective)
 }
 
 #[cfg(test)]
@@ -680,5 +836,165 @@ mod tests {
         let out = push_down_view_definition(&v, &[eq("status", Literal::Str("final".into()))])
             .expect("pushed");
         assert_eq!(pushed_paths(&out), vec!["(status) = 'final'"]);
+    }
+
+    #[test]
+    fn selective_code_pushdown_only_pushes_non_empty_code_and_vaccine_code_equalities() {
+        let preds = vec![
+            eq("status", Literal::Str("final".into())),
+            eq("code", Literal::Str("5905-5".into())),
+            Predicate::Ne {
+                column: "code".into(),
+                literal: Literal::Str("9999-9".into()),
+            },
+            eq("code", Literal::Str(String::new())),
+            Predicate::IsNotNull {
+                column: "code".into(),
+            },
+            eq("comp", Literal::Str("5905-5".into())),
+        ];
+        let out = push_down_selective_code_predicates(&view(), &preds)
+            .expect("code equality should be pushed");
+        assert_eq!(
+            pushed_paths(&out),
+            vec!["status.exists()", "(code.coding.first().code) = '5905-5'"]
+        );
+
+        // Low-cardinality / non-equality / empty-string predicates push nothing.
+        assert!(
+            push_down_selective_code_predicates(
+                &view(),
+                &[
+                    eq("status", Literal::Str("final".into())),
+                    eq("code", Literal::Str(String::new())),
+                    Predicate::Ne {
+                        column: "code".into(),
+                        literal: Literal::Str("5905-5".into()),
+                    },
+                ]
+            )
+            .is_none()
+        );
+
+        // vaccineCode is eligible too.
+        let imm = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Immunization",
+            "select": [{"column": [
+                {"name": "vax_code", "path": "vaccineCode.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let pushed_imm = push_down_selective_code_predicates(
+            &imm,
+            &[eq("vax_code", Literal::Str("140".into()))],
+        )
+        .expect("vaccineCode equality should be pushed");
+        assert_eq!(
+            pushed_paths(&pushed_imm),
+            vec!["(vaccineCode.coding.first().code) = '140'"]
+        );
+    }
+
+    #[test]
+    fn pushable_predicates_falls_back_to_postgres_dialect() {
+        let preds = pushable_predicates(
+            "SELECT DISTINCT ON (id) id::text, code_code FROM obs WHERE code_code = '5905-5'",
+            "obs",
+        )
+        .expect("PostgreSQL syntax should parse via fallback dialect");
+        assert_eq!(preds, vec![eq("code_code", Literal::Str("5905-5".into()))]);
+    }
+
+    #[test]
+    fn positional_aliases_and_quoted_mixed_case_identifiers_are_not_pushed() {
+        assert_eq!(
+            pushable_predicates(
+                "SELECT o.code_code FROM obs AS o(code_code, id) WHERE o.code_code = '5905-5'",
+                "obs",
+            ),
+            None
+        );
+        assert_eq!(
+            pushable_predicates("SELECT \"Code\" FROM obs WHERE \"Code\" = '5905-5'", "obs",),
+            None
+        );
+        assert_eq!(
+            pushable_predicates("SELECT id FROM \"Obs\" WHERE code = '5905-5'", "obs",),
+            None
+        );
+        assert_eq!(
+            pushable_predicates(
+                "SELECT id FROM obs AS \"O\" WHERE \"O\".code = '5905-5'",
+                "obs",
+            ),
+            None
+        );
+        // Lowercase quoted column identifier is unambiguous and still pushable.
+        assert_eq!(
+            pushable_predicates("SELECT id FROM obs WHERE \"code\" = '5905-5'", "obs",),
+            Some(vec![eq("code", Literal::Str("5905-5".into()))])
+        );
+    }
+
+    #[test]
+    fn colliding_case_variant_columns_and_multi_valued_coding_code_are_not_pushed() {
+        // Case-colliding columns ("Code" and "code") must never be pushed.
+        let colliding = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "select": [{"column": [
+                {"name": "Code", "path": "code.coding.first().code", "type": "code"},
+                {"name": "code", "path": "status", "type": "code"},
+                {"name": "id", "path": "id", "type": "id"}
+            ]}]
+        });
+        assert!(
+            push_down_view_definition(&colliding, &[eq("code", Literal::Str("5905-5".into()))])
+                .is_none()
+        );
+        assert!(
+            push_down_selective_code_predicates(
+                &colliding,
+                &[eq("code", Literal::Str("5905-5".into()))]
+            )
+            .is_none()
+        );
+
+        // Collision with a nested forEach column also blocks pushdown.
+        let nested_collision = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "select": [
+                {"column": [{"name": "code", "path": "code.coding.first().code", "type": "code"}]},
+                {"forEach": "component", "column": [{"name": "Code", "path": "code.coding.first().code", "type": "code"}]}
+            ]
+        });
+        assert!(
+            push_down_selective_code_predicates(
+                &nested_collision,
+                &[eq("code", Literal::Str("5905-5".into()))]
+            )
+            .is_none()
+        );
+
+        // Multi-valued `code.coding.code` and `vaccineCode.coding.code` are excluded.
+        let multi_coding = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "select": [{"column": [
+                {"name": "code_all", "path": "code.coding.code", "type": "code"},
+                {"name": "vax_all", "path": "vaccineCode.coding.code", "type": "code"}
+            ]}]
+        });
+        assert!(
+            push_down_selective_code_predicates(
+                &multi_coding,
+                &[
+                    eq("code_all", Literal::Str("5905-5".into())),
+                    eq("vax_all", Literal::Str("140".into())),
+                ]
+            )
+            .is_none()
+        );
     }
 }

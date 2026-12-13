@@ -1899,6 +1899,9 @@ async fn execute_sql_query(
         // are bounded (by the runner, see `StopWhenNotRunning`), not the
         // whole read, and a cancel or expiry stops it (#2577).
         bound_materialization: false,
+        deadline: None,
+        peek: false,
+        peek_order: helios_persistence::core::sof_runner::PeekOrder::Preserve,
     };
 
     let (result, _leaf_schemas) = crate::handlers::sof::graph::execute_plan(

@@ -309,6 +309,99 @@ async fn a_library_run_names_the_types_its_views_read() {
     assert_eq!(refused["outcome"], "8", "{refused}");
 }
 
+/// Without `Prefer: peek`, a Library run is authorized before the request's
+/// own values are checked: a caller without the scopes gets `403` and an
+/// AuditEvent whatever else is wrong with the request, and a caller with them
+/// gets the `400`, audited as granted.
+///
+/// A peek checks those values before it resolves the dependency graph,
+/// because that resolution is bounded by the wait and a bad request must not
+/// have to sit through it. So under peek both callers get the `400`.
+#[tokio::test]
+async fn a_library_run_is_authorized_before_its_parameters_are_checked() {
+    let (server, sink, _exports) = server();
+    let stored = server
+        .put("/ViewDefinition/observations")
+        .add_header(AUTHORIZATION, bearer("system/*.cruds"))
+        .json(&{
+            let mut view = observation_view();
+            view["id"] = json!("observations");
+            view
+        })
+        .await;
+    assert!(stored.status_code().is_success(), "{}", stored.text());
+    let library = json!({
+        "resourceType": "Library",
+        "url": LIBRARY_URL,
+        "status": "active",
+        "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+        "content": [{
+            "contentType": "application/sql",
+            "data": B64.encode("SELECT a.id FROM a")
+        }],
+        "relatedArtifact": [{"type": "depends-on", "label": "a", "resource": VIEW_URL}]
+    });
+    let unsupported_format = json!([
+        {"name": "_format", "valueCode": "no-such-format"},
+        {"name": "subjectResource", "resource": library}
+    ]);
+    let undeclared_binding = json!([
+        {"name": "_format", "valueCode": "json"},
+        {"name": "subjectResource", "resource": library},
+        {"name": "parameters", "resource": {
+            "resourceType": "Parameters",
+            "parameter": [{"name": "undeclared", "valueString": "x"}]
+        }}
+    ]);
+
+    for (label, parameters) in [
+        ("unsupported _format", &unsupported_format),
+        ("undeclared binding", &undeclared_binding),
+    ] {
+        let run = |scopes: &'static str, peek: bool| {
+            let mut request = server
+                .post("/$sql-run")
+                .add_header(AUTHORIZATION, bearer(scopes));
+            if peek {
+                request = request.add_header(PREFER, HeaderValue::from_static("peek, wait=5"));
+            }
+            request.json(&json!({"resourceType": "Parameters", "parameter": parameters}))
+        };
+
+        sink.clear();
+        let refused = run("user/Patient.rs", false).await;
+        assert_eq!(
+            refused.status_code(),
+            StatusCode::FORBIDDEN,
+            "{label}: {}",
+            refused.text()
+        );
+        let event = only_event(&sink, "sql-run", "user/Patient.rs", LIBRARY_URL);
+        assert_eq!(event["outcome"], "8", "{label}: {event}");
+
+        sink.clear();
+        let invalid = run("user/Observation.rs", false).await;
+        assert_eq!(
+            invalid.status_code(),
+            StatusCode::BAD_REQUEST,
+            "{label}: {}",
+            invalid.text()
+        );
+        let event = only_event(&sink, "sql-run", "user/Observation.rs", LIBRARY_URL);
+        assert_eq!(event["outcome"], "0", "{label}: {event}");
+
+        for scopes in ["user/Patient.rs", "user/Observation.rs"] {
+            let peeked = run(scopes, true).await;
+            assert_eq!(
+                peeked.status_code(),
+                StatusCode::BAD_REQUEST,
+                "{label}, peek as {scopes}: {}",
+                peeked.text()
+            );
+        }
+    }
+}
+
 /// Stores `view` as `ViewDefinition/observations`.
 async fn store_observation_view(server: &TestServer, mut view: Value) {
     view["id"] = json!("observations");

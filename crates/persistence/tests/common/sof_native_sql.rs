@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use helios_fhir::FhirVersion;
 use helios_persistence::core::ResourceStorage;
 use helios_persistence::core::sof_runner::{
-    NativeRelation, NativeRelationSource, NativeSqlQuery, SofRunner, ViewFilters,
+    NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder, SofRunner, ViewFilters,
+    ViewSlice,
 };
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 use helios_sof::sqlquery::{
@@ -59,7 +60,7 @@ fn view(name: &str, labels: &[&str], view: Value) -> NativeRelation {
         display: view["name"].as_str().unwrap_or(name).to_string(),
         labels: labels.iter().map(|l| (*l).to_string()).collect(),
         source: NativeRelationSource::View(view),
-        definition_key: None,
+        slice: None,
     }
 }
 
@@ -78,6 +79,9 @@ fn query(relations: Vec<NativeRelation>, sql: &str) -> NativeSqlQuery {
         filters: ViewFilters::default(),
         max_rows: 1000,
         timeout: Duration::from_secs(30),
+        peek: false,
+        peek_order: PeekOrder::Preserve,
+        export: false,
     }
 }
 
@@ -201,6 +205,7 @@ pub async fn run_suite<S: ResourceStorage>(storage: &S, runner: Arc<dyn SofRunne
     only_the_callers_tenant_is_read(&runner, &main, &other).await;
     sql_views_and_supplied_rows_are_relations(&runner, &main).await;
     request_filters_narrow_every_view(&runner, &main).await;
+    per_relation_slices_and_canonical_peek_order(&runner, &main).await;
     the_result_is_capped_not_refused(&runner, &main).await;
     stored_tables_and_unsafe_sql_are_refused(&runner, &main, dialect).await;
     a_statement_past_its_time_limit_is_stopped(&runner, &main).await;
@@ -376,7 +381,7 @@ async fn sql_views_and_supplied_rows_are_relations(
         source: NativeRelationSource::Sql(
             "WITH f AS (SELECT id FROM p WHERE gender = 'female') SELECT id FROM f".to_string(),
         ),
-        definition_key: None,
+        slice: None,
     });
     relations.push(NativeRelation {
         name: "__sof_node_3".to_string(),
@@ -392,7 +397,7 @@ async fn sql_views_and_supplied_rows_are_relations(
                 json!({"system": "http://loinc.org", "code": "it's"}),
             ],
         },
-        definition_key: None,
+        slice: None,
     });
     let result = run(
         runner,
@@ -450,6 +455,7 @@ async fn request_filters_narrow_every_view(runner: &Arc<dyn SofRunner>, main: &T
 }
 
 async fn the_result_is_capped_not_refused(runner: &Arc<dyn SofRunner>, main: &TenantContext) {
+    // Below total row count (5 observations): capped at 2.
     let mut q = query(standard_relations(), "SELECT id FROM o ORDER BY id");
     q.max_rows = 2;
     let result = run(runner, main, q).await;
@@ -457,6 +463,82 @@ async fn the_result_is_capped_not_refused(runner: &Arc<dyn SofRunner>, main: &Te
         objects(&result),
         vec![json!({"id": "o1"}), json!({"id": "o2"})]
     );
+
+    // PostgreSQL applies the cap as a `LIMIT` around the statement, so the
+    // statement may be planned in parallel. The statement's own order, its own
+    // `LIMIT`/`OFFSET`, a top-level `WITH` and repeated column names all
+    // survive the cap, on every backend.
+    let capped = |sql: &str, max_rows: usize| {
+        let mut q = query(standard_relations(), sql);
+        q.max_rows = max_rows;
+        q
+    };
+    let ids = |result: &QueryResult| -> Vec<Value> {
+        result
+            .rows
+            .iter()
+            .map(|row| row[0].clone().unwrap_or(Value::Null))
+            .collect()
+    };
+    let result = run(runner, main, capped("SELECT id FROM o ORDER BY id DESC", 2)).await;
+    assert_eq!(ids(&result), vec![json!("o5"), json!("o4")]);
+    let result = run(
+        runner,
+        main,
+        capped("SELECT id FROM o ORDER BY id LIMIT 1 OFFSET 1", 100),
+    )
+    .await;
+    assert_eq!(ids(&result), vec![json!("o2")]);
+    let result = run(
+        runner,
+        main,
+        capped(
+            "WITH f AS (SELECT id, code FROM o WHERE code = '8302-2') \
+             SELECT a.id, b.id, a.code FROM f a JOIN f b ON a.id = b.id ORDER BY 1 DESC",
+            100,
+        ),
+    )
+    .await;
+    assert_eq!(result.columns, vec!["id", "id", "code"]);
+    assert_eq!(
+        ids(&result),
+        vec![json!("o5"), json!("o3"), json!("o2"), json!("o1")]
+    );
+    let result = run(runner, main, capped("SELECT id FROM o", 0)).await;
+    assert!(result.rows.is_empty(), "{:?}", objects(&result));
+
+    // Zero: returns no rows (never treated as unlimited) while preserving columns.
+    let mut q = query(standard_relations(), "SELECT id, value FROM o ORDER BY id");
+    q.max_rows = 0;
+    let result = run(runner, main, q).await;
+    assert_eq!(result.columns, vec!["id", "value"]);
+    assert!(result.rows.is_empty(), "{:?}", objects(&result));
+
+    // Above total row count: returns every row without error.
+    let mut q = query(standard_relations(), "SELECT id FROM o ORDER BY id");
+    q.max_rows = 100;
+    let result = run(runner, main, q).await;
+    assert_eq!(result.rows.len(), 5);
+
+    // Interaction with an in-query LIMIT: effective bound is min(inner LIMIT, max_rows).
+    let mut q = query(standard_relations(), "SELECT id FROM o ORDER BY id LIMIT 1");
+    q.max_rows = 3;
+    let result = run(runner, main, q).await;
+    assert_eq!(objects(&result), vec![json!({"id": "o1"})]);
+
+    let mut q = query(standard_relations(), "SELECT id FROM o ORDER BY id LIMIT 4");
+    q.max_rows = 2;
+    let result = run(runner, main, q).await;
+    assert_eq!(
+        objects(&result),
+        vec![json!({"id": "o1"}), json!({"id": "o2"})]
+    );
+
+    let mut q = query(standard_relations(), "SELECT id FROM o ORDER BY id LIMIT 4");
+    q.max_rows = 0;
+    let result = run(runner, main, q).await;
+    assert_eq!(result.columns, vec!["id"]);
+    assert!(result.rows.is_empty(), "{:?}", objects(&result));
 }
 
 async fn stored_tables_and_unsafe_sql_are_refused(
@@ -581,6 +663,63 @@ async fn a_statement_past_its_time_limit_is_stopped(
         "{:?}",
         start.elapsed()
     );
+}
+
+async fn per_relation_slices_and_canonical_peek_order(
+    runner: &Arc<dyn SofRunner>,
+    main: &TenantContext,
+) {
+    // Shared-filter slice is still rejected by compose().
+    let mut shared_slice = query(standard_relations(), "SELECT id FROM p");
+    shared_slice.filters.slice = Some(ViewSlice::Range {
+        after: String::new(),
+        through: "p2".to_string(),
+    });
+    let err = refused(runner, main, shared_slice).await;
+    assert!(matches!(err, SqlQueryError::Internal(_)), "{err:?}");
+
+    // Per-relation slices narrow each view independently.
+    let mut relations = standard_relations();
+    relations[0].slice = Some(ViewSlice::Range {
+        after: String::new(),
+        through: "p2".to_string(),
+    });
+    relations[1].slice = Some(ViewSlice::Range {
+        after: String::new(),
+        through: "o2".to_string(),
+    });
+    let mut q = query(
+        relations,
+        "SELECT p.id AS pid, o.id AS oid FROM p JOIN o ON o.patient_id = p.id",
+    );
+    q.peek = true;
+    q.peek_order = PeekOrder::Canonical { columns: 2 };
+    let first = run(runner, main, q.clone()).await;
+    let second = run(runner, main, q).await;
+    assert_eq!(first.rows, second.rows);
+    // Only p1/p2 x o1/o2 are in range, and both o1 and o2 belong to p1.
+    assert_eq!(
+        objects(&first),
+        vec![
+            json!({"pid": "p1", "oid": "o1"}),
+            json!({"pid": "p1", "oid": "o2"}),
+        ]
+    );
+
+    // Empty range Range("", "") returns 0 rows and preserves output column names.
+    let mut empty_rels = standard_relations();
+    for rel in &mut empty_rels {
+        rel.slice = Some(ViewSlice::Range {
+            after: String::new(),
+            through: String::new(),
+        });
+    }
+    let mut val_q = query(empty_rels, "SELECT id, gender FROM p");
+    val_q.max_rows = 1;
+    val_q.peek = true;
+    let val_res = run(runner, main, val_q).await;
+    assert_eq!(val_res.columns, vec!["id", "gender"]);
+    assert!(val_res.rows.is_empty());
 }
 
 /// A `depends-on` ViewDefinition with a `repeat` is read like any other: on

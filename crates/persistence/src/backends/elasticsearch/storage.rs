@@ -4,7 +4,7 @@
 //! changes from the primary backend. The ES backend is primarily a search secondary,
 //! but it must implement ResourceStorage for sync support.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -24,7 +24,9 @@ use crate::search::converters::IndexValue;
 use crate::search::extractor::ExtractedValue;
 use crate::search::reindex::{ReindexPageStats, ReindexSource, ReindexTarget, ResourcePage};
 use crate::search::reindex_prepare::{PrepareEnv, extract_range, tokio_multi_thread_runtime};
-use crate::search::{DateEnd, FhirDateValue, StorageResolution, indexed_end};
+use crate::search::{
+    DateEnd, FhirDateValue, SearchParameterExtractor, StorageResolution, indexed_end,
+};
 use crate::tenant::{Operation, TenantContext};
 use crate::types::{DatePrecision, StoredResource, merge_update_meta};
 
@@ -3024,24 +3026,78 @@ impl ReindexTarget for ElasticsearchBackend {
         Ok((ids, next))
     }
 
-    /// Elasticsearch upserts documents by `_id`, so a page rebuild keeps the
-    /// document of a `contained[]` entry the resource has since dropped; the
-    /// driver deletes the page's entries first for a writer that answers
-    /// `false` (#2278).
+    /// Elasticsearch upserts top-level documents by `_id`, so a page rebuild
+    /// keeps the document of a `contained[]` entry the resource has since
+    /// dropped; the driver calls [`Self::clear_stale_entries_for_live_resources`]
+    /// for a writer that answers `false` (#2278).
     fn page_write_replaces_all_entries(&self) -> bool {
         false
+    }
+
+    /// Removes only stale `contained[]` documents for live `resources` during a
+    /// `clearExisting` rebuild.
+    ///
+    /// Top-level documents are never deleted before `write_search_entries_page`:
+    /// `_bulk` upserts them atomically under the same `_id` using
+    /// `reindex_refresh` (typically `refresh=false`), whereas `_delete_by_query`
+    /// runs with `refresh=true`. Deleting the top-level document first dropped
+    /// live resources from search until the next refresh and left rebuilt pages
+    /// invisible when a run was cancelled or failed midway.
+    ///
+    /// Still-indexed `contained[]` entries are computed with the same
+    /// [`SearchParameterExtractor::extract_contained`] pass that
+    /// [`Self::write_search_entries_page`] uses, so entries that will be
+    /// rewritten stay searchable immediately while dropped entries and entries
+    /// that now extract no search values (for example after retiring a
+    /// `SearchParameter`) are deleted. If an individual resource fails
+    /// preparation during `write_search_entries_page` (for example empty
+    /// `versionId` or top-level extraction failure), its prior search document
+    /// remains searchable while the failure is reported on the reindex outcome.
+    async fn clear_stale_entries_for_live_resources(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        resources: &[StoredResource],
+    ) -> StorageResult<u64> {
+        if resources.is_empty() {
+            return Ok(0);
+        }
+        let tenant_id = tenant.tenant_id().as_str();
+        let pattern = tenant_index_pattern(self, tenant_id);
+        let extractor = self.tenant_extractor(tenant_id);
+
+        let batches = plan_stale_contained_batches(
+            resources
+                .iter()
+                .map(|r| (r.id(), kept_contained_document_ids(&extractor, r))),
+            DELETE_IDS_PER_REQUEST,
+            MAX_KEEP_IDS_PER_REQUEST,
+        );
+
+        let mut deleted = 0;
+        for batch in batches {
+            deleted += clear_stale_contained_batch(
+                self,
+                tenant_id,
+                &pattern,
+                resource_type,
+                &batch.container_ids,
+                &batch.keep_ids,
+            )
+            .await?;
+        }
+
+        Ok(deleted)
     }
 
     /// Deletes the resource's document and every contained document derived
     /// from it; see [`Self::delete_search_entries_for_resources`].
     ///
-    /// The page rebuild ([`Self::write_search_entries_page`]) does not call
-    /// this: there the entries are *fields of the resource document*, which the
-    /// rebuild re-indexes under the same `_id`, and deleting first would drop
-    /// the resource from search between the delete and the write. It is the
-    /// clear of a run named by resource IDs with `clearExisting`, where a named
-    /// resource may be gone from the source or may have dropped a `contained[]`
-    /// entry — neither of which the rebuild overwrites (#1629).
+    /// Live pages during a `clearExisting` rebuild use
+    /// [`Self::clear_stale_entries_for_live_resources`] instead so top-level
+    /// and still-indexed contained documents are overwritten in place rather
+    /// than dropped between delete and refresh. This full delete is used for
+    /// gone resource IDs and `clearOnly` runs (#1629).
     async fn delete_search_entries(
         &self,
         tenant: &TenantContext,
@@ -3416,6 +3472,143 @@ impl ReindexSource for ElasticsearchBackend {
 /// indices are scanned, the filter is what enforces tenant isolation.
 fn tenant_index_pattern(backend: &ElasticsearchBackend, tenant_id: &str) -> String {
     backend.tenant_index_pattern(tenant_id)
+}
+
+/// Maximum number of kept contained `_id` values per `ids` clause (and batch
+/// grouping target) when clearing stale contained documents, bounding
+/// `_delete_by_query` request payloads and clause sizes.
+const MAX_KEEP_IDS_PER_REQUEST: usize = 16_384;
+
+/// A paired batch of container IDs and the deterministic contained `_id`s that
+/// must be preserved for those exact containers.
+struct StaleContainedBatch<'a> {
+    container_ids: Vec<&'a str>,
+    keep_ids: Vec<String>,
+}
+
+/// Deterministic contained document `_id`s that [`ElasticsearchBackend::write_search_entries_page`]
+/// will write for `resource`, deduplicated while preserving order.
+fn kept_contained_document_ids(
+    extractor: &SearchParameterExtractor,
+    resource: &StoredResource,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut keep_ids = Vec::new();
+    for contained in extractor.extract_contained(resource.content()) {
+        let doc_id = ElasticsearchBackend::document_id(
+            &contained.contained_type,
+            &contained_resource_id(resource.id(), &contained.local_id),
+        );
+        if seen.insert(doc_id.clone()) {
+            keep_ids.push(doc_id);
+        }
+    }
+    keep_ids
+}
+
+/// Groups `(container_id, kept_ids)` pairs into disjoint batches capped by
+/// `max_containers` and `max_keep_ids`.
+///
+/// Each batch flushes `container_ids` and `keep_ids` together before adding a
+/// resource that would cross either limit, so a batch's `terms: container_id`
+/// filter only ever targets containers whose kept IDs are listed in that same
+/// batch. A single container with more than `max_keep_ids` kept entries stays
+/// in its own single-container batch (chunked into multiple `ids` clauses
+/// inside one `bool.must_not` by [`stale_contained_delete_query`]) rather than
+/// splitting its `container_id` across two delete requests.
+fn plan_stale_contained_batches<'a>(
+    entries: impl IntoIterator<Item = (&'a str, Vec<String>)>,
+    max_containers: usize,
+    max_keep_ids: usize,
+) -> Vec<StaleContainedBatch<'a>> {
+    let mut batches = Vec::new();
+    let mut container_ids = Vec::new();
+    let mut keep_ids = Vec::new();
+
+    for (container_id, kept) in entries {
+        if !container_ids.is_empty()
+            && (container_ids.len() >= max_containers
+                || keep_ids.len().saturating_add(kept.len()) > max_keep_ids)
+        {
+            batches.push(StaleContainedBatch {
+                container_ids: std::mem::take(&mut container_ids),
+                keep_ids: std::mem::take(&mut keep_ids),
+            });
+        }
+        container_ids.push(container_id);
+        keep_ids.extend(kept);
+    }
+
+    if !container_ids.is_empty() {
+        batches.push(StaleContainedBatch {
+            container_ids,
+            keep_ids,
+        });
+    }
+
+    batches
+}
+
+/// Builds the `_delete_by_query` body that removes stale `is_contained`
+/// documents for `container_ids` of `resource_type`, excluding `keep_ids`.
+///
+/// When `keep_ids` exceeds `max_ids_per_clause`, it emits multiple `ids`
+/// clauses inside the same `bool.must_not` array so every clause stays bounded
+/// while all kept IDs remain excluded in a single request.
+fn stale_contained_delete_query(
+    tenant_id: &str,
+    resource_type: &str,
+    container_ids: &[&str],
+    keep_ids: &[String],
+    max_ids_per_clause: usize,
+) -> Value {
+    let mut bool_query = serde_json::Map::new();
+    bool_query.insert(
+        "filter".to_string(),
+        json!([
+            { "term": { "tenant_id": tenant_id } },
+            { "term": { "is_contained": true } },
+            { "term": { "container_type": resource_type } },
+            { "terms": { "container_id": container_ids } }
+        ]),
+    );
+    if !keep_ids.is_empty() {
+        let clauses: Vec<Value> = keep_ids
+            .chunks(max_ids_per_clause.max(1))
+            .map(|chunk| json!({ "ids": { "values": chunk } }))
+            .collect();
+        bool_query.insert("must_not".to_string(), Value::Array(clauses));
+    }
+    json!({ "query": { "bool": bool_query } })
+}
+
+/// Deletes `is_contained` documents for `container_ids` of `resource_type`,
+/// excluding the deterministic `_id`s in `keep_ids` so still-indexed contained
+/// entries stay searchable while `_bulk` writes with `reindex_refresh=false`.
+async fn clear_stale_contained_batch(
+    backend: &ElasticsearchBackend,
+    tenant_id: &str,
+    pattern: &str,
+    resource_type: &str,
+    container_ids: &[&str],
+    keep_ids: &[String],
+) -> StorageResult<u64> {
+    delete_by_query_scoped(
+        backend,
+        pattern,
+        stale_contained_delete_query(
+            tenant_id,
+            resource_type,
+            container_ids,
+            keep_ids,
+            MAX_KEEP_IDS_PER_REQUEST,
+        ),
+        &format!(
+            "clear stale contained documents of {} {resource_type} resource(s)",
+            container_ids.len()
+        ),
+    )
+    .await
 }
 
 /// Runs a delete-by-query and returns how many documents it removed.
@@ -4215,5 +4408,136 @@ mod tests {
             !searched_no_shards(&with_aggs),
             "an answer with aggregations is read as such"
         );
+    }
+
+    #[test]
+    fn plan_stale_contained_batches_splits_on_containers_and_keep_ids_without_crossing() {
+        use super::plan_stale_contained_batches;
+        let batches = plan_stale_contained_batches(
+            [
+                ("p1", vec!["Org_p1#a".into(), "Org_p1#b".into()]),
+                ("p2", vec![]),
+                ("p3", vec!["Org_p3#a".into(), "Org_p3#b".into()]),
+                ("p4", vec!["Org_p4#a".into()]),
+                ("p5", vec![]),
+                (
+                    "p6",
+                    vec![
+                        "Org_p6#1".into(),
+                        "Org_p6#2".into(),
+                        "Org_p6#3".into(),
+                        "Org_p6#4".into(),
+                    ],
+                ),
+            ],
+            2, // max_containers
+            3, // max_keep_ids
+        );
+
+        assert_eq!(batches.len(), 4);
+        // Batch 0: p1 (2 kept) + p2 (0 kept) -> hits max_containers = 2.
+        assert_eq!(batches[0].container_ids, vec!["p1", "p2"]);
+        assert_eq!(batches[0].keep_ids, vec!["Org_p1#a", "Org_p1#b"]);
+        // Batch 1: p3 (2 kept) + p4 (1 kept) -> hits max_keep_ids = 3.
+        assert_eq!(batches[1].container_ids, vec!["p3", "p4"]);
+        assert_eq!(
+            batches[1].keep_ids,
+            vec!["Org_p3#a", "Org_p3#b", "Org_p4#a"]
+        );
+        // Batch 2: p5 (0 kept), flushed because p6 alone has 4 > 3 kept.
+        assert_eq!(batches[2].container_ids, vec!["p5"]);
+        assert!(batches[2].keep_ids.is_empty());
+        // Batch 3: oversized single container stays together in one batch.
+        assert_eq!(batches[3].container_ids, vec!["p6"]);
+        assert_eq!(
+            batches[3].keep_ids,
+            vec!["Org_p6#1", "Org_p6#2", "Org_p6#3", "Org_p6#4"]
+        );
+    }
+
+    #[test]
+    fn stale_contained_delete_query_omits_empty_must_not_and_chunks_oversized_keep_ids() {
+        use super::stale_contained_delete_query;
+        let empty = stale_contained_delete_query("t1", "Patient", &["p1"], &[], 2);
+        let bool_obj = empty["query"]["bool"].as_object().unwrap();
+        assert!(
+            !bool_obj.contains_key("must_not"),
+            "empty keep_ids must omit must_not: {empty}"
+        );
+
+        let keep: Vec<String> = (1..=5).map(|i| format!("Organization_p1#c{i}")).collect();
+        let chunked = stale_contained_delete_query("t1", "Patient", &["p1"], &keep, 2);
+        let must_not = chunked["query"]["bool"]["must_not"].as_array().unwrap();
+        assert_eq!(must_not.len(), 3, "5 IDs chunked by 2 -> 3 ids clauses");
+        assert_eq!(
+            must_not[0],
+            json!({ "ids": { "values": ["Organization_p1#c1", "Organization_p1#c2"] } })
+        );
+        assert_eq!(
+            must_not[1],
+            json!({ "ids": { "values": ["Organization_p1#c3", "Organization_p1#c4"] } })
+        );
+        assert_eq!(
+            must_not[2],
+            json!({ "ids": { "values": ["Organization_p1#c5"] } })
+        );
+    }
+
+    #[test]
+    fn kept_contained_document_ids_matches_extractor_and_deduplicates() {
+        use super::{SearchParameterExtractor, StoredResource, kept_contained_document_ids};
+        use crate::TenantId;
+        use crate::search::{
+            SearchParameterDefinition, SearchParameterRegistry, SearchParameterSource,
+            SearchParameterStatus,
+        };
+        use crate::types::SearchParamType;
+        use helios_fhir::FhirVersion;
+        use parking_lot::RwLock;
+        use std::sync::Arc;
+
+        let mut registry = SearchParameterRegistry::new();
+        registry
+            .register(SearchParameterDefinition {
+                url: "http://test.local/SearchParameter/Organization-name".to_string(),
+                code: "name".to_string(),
+                name: Some("name".to_string()),
+                description: None,
+                param_type: SearchParamType::String,
+                expression: "Organization.name".to_string(),
+                base: vec!["Organization".to_string()],
+                target: None,
+                component: None,
+                status: SearchParameterStatus::Active,
+                source: SearchParameterSource::Config,
+                modifier: None,
+                multiple_or: None,
+                multiple_and: None,
+                comparator: None,
+                xpath: None,
+            })
+            .unwrap();
+        let extractor =
+            SearchParameterExtractor::new(Arc::new(RwLock::new(registry)), FhirVersion::default());
+
+        let resource = StoredResource::new(
+            "Patient",
+            "p1",
+            TenantId::new("t1"),
+            json!({
+                "resourceType": "Patient",
+                "id": "p1",
+                "contained": [
+                    { "resourceType": "Organization", "id": "indexed", "name": "Acme" },
+                    { "resourceType": "Organization", "id": "indexed", "name": "AcmeDup" },
+                    { "resourceType": "Organization", "id": "no-values" },
+                    { "resourceType": "Practitioner", "id": "no-params", "active": true }
+                ]
+            }),
+            FhirVersion::default(),
+        );
+
+        let kept = kept_contained_document_ids(&extractor, &resource);
+        assert_eq!(kept, vec!["Organization_p1#indexed"]);
     }
 }
