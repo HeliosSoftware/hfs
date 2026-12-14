@@ -1238,7 +1238,8 @@ fn observation_error_kinds_with(
                         "array": true,
                         "elements": {
                             "url": { "type": "code" },
-                            "valueString": { "type": "string" }
+                            "valueString": { "type": "string" },
+                            "valueBoolean": { "type": "boolean" }
                         }
                     }
                 }
@@ -1272,6 +1273,19 @@ fn observation_error_kinds_with(
     );
     registry.insert_named("code", named(json!({ "kind": "primitive-type" })));
     registry.insert_named("string", named(json!({ "kind": "primitive-type" })));
+    registry.insert_named("boolean", named(json!({ "kind": "primitive-type" })));
+    // The extension profile `component_sliced_through_extension` names, on
+    // top of the base `Extension` type it constrains.
+    let extension = named(json!({
+        "kind": "complex-type", "type": "Extension",
+        "elements": {
+            "url": { "type": "code" },
+            "valueString": { "type": "string" },
+            "valueBoolean": { "type": "boolean" }
+        }
+    }));
+    registry.insert_named("Extension", extension.clone());
+    registry.insert_named("http://x/e", extension);
     registry.insert_named(OBS_PROFILE_URL, profile);
 
     let opts = ValidationOptions {
@@ -1457,16 +1471,16 @@ fn component_sliced_through_extension(kind: &str, value_ed: Value) -> Value {
 }
 
 #[test]
-fn typed_discriminators_through_an_extension_are_not_translated() {
-    // The typed matchers walk plain keys and cannot select an extension by url.
-    // They used to drop that step, turning `extension('u').value` into `value`
-    // on the component itself.
+fn typed_discriminators_through_an_extension_compile_to_an_extension_step() {
+    // The step stays in the matcher as the key `extension('url')`; dropping it
+    // would turn `extension('u').value` into `value` on the component itself.
     let cases = [
         (
             "type",
             json!({ "id": "Observation.component:a.extension:e.value[x]",
                     "path": "Observation.component.extension.value[x]",
                     "type": [{ "code": "string" }] }),
+            json!({ "extension('http://x/e')": { "valueString": "string" } }),
         ),
         (
             "profile",
@@ -1474,64 +1488,92 @@ fn typed_discriminators_through_an_extension_are_not_translated() {
                     "path": "Observation.component.extension.value[x]",
                     "type": [{ "code": "Reference",
                                "targetProfile": ["http://x/StructureDefinition/target"] }] }),
-        ),
-        (
-            // No constant, required binding: a binding matcher, which
-            // cannot select the extension either.
-            "value",
-            json!({ "id": "Observation.component:a.extension:e.value[x]",
-                    "path": "Observation.component.extension.value[x]",
-                    "type": [{ "code": "CodeableConcept" }],
-                    "binding": { "strength": "required", "valueSet": "http://x/ValueSet/vs" } }),
+            json!({ "extension('http://x/e')": {
+                "valueReference": "http://x/StructureDefinition/target" } }),
         ),
     ];
-    for (kind, value_ed) in cases {
+    for (kind, value_ed, expected) in cases {
         let sd = component_sliced_through_extension(kind, value_ed);
         let (slices, warnings) = component_slices(&sd);
-        assert!(slices["a"].get("match").is_none(), "{kind}: {slices}");
-        assert!(slices["a"].get("min").is_none(), "{kind}: {slices}");
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("'a'") && w.contains(&format!("{kind}@extension("))),
-            "{kind}: untranslatable slice is reported: {warnings:?}"
+        assert_eq!(
+            slices["a"]["match"]["type"],
+            json!(kind),
+            "{kind}: {slices}"
         );
+        assert_eq!(slices["a"]["match"]["value"], expected, "{kind}: {slices}");
+        assert_eq!(slices["a"]["min"], 1, "{kind}: {slices}");
+        assert!(warnings.is_empty(), "{kind}: {warnings:?}");
     }
 }
 
 #[test]
-fn a_typed_discriminator_through_an_extension_does_not_misjudge_components() {
+fn a_binding_discriminator_through_an_extension_stays_dormant() {
+    // No constant and a required binding is a `binding` matcher. R5/R6 treat
+    // that binding as the value discriminator; it is not translated through an
+    // extension step, so the slice keeps no match and no min.
+    let sd = component_sliced_through_extension(
+        "value",
+        json!({ "id": "Observation.component:a.extension:e.value[x]",
+                "path": "Observation.component.extension.value[x]",
+                "type": [{ "code": "CodeableConcept" }],
+                "binding": { "strength": "required", "valueSet": "http://x/ValueSet/vs" } }),
+    );
+    let (slices, warnings) = component_slices(&sd);
+    assert!(slices["a"].get("match").is_none(), "{slices}");
+    assert!(slices["a"].get("min").is_none(), "{slices}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("'a'") && w.contains("value@extension(")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_typed_discriminator_through_an_extension_judges_the_extension_value() {
     let sd = component_sliced_through_extension(
         "type",
         json!({ "id": "Observation.component:a.extension:e.value[x]",
                 "path": "Observation.component.extension.value[x]",
                 "type": [{ "code": "string" }] }),
     );
-    // The component the profile describes: its extension carries the string.
-    // Matching on the component's own `valueString` instead left slice `a`
-    // empty, so this valid resource failed the slice's minimum.
-    let in_extension = json!({
-        "resourceType": "Observation",
-        "component": [{
-            "code": { "coding": [{ "system": "http://loinc.org", "code": "1" }] },
-            "extension": [{ "url": "http://x/e", "valueString": "hi" }]
-        }]
-    });
+    let component = |extra: Value| {
+        let mut c = json!({
+            "code": { "coding": [{ "system": "http://loinc.org", "code": "1" }] }
+        });
+        c.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({ "resourceType": "Observation", "component": [c] })
+    };
+    // The extension with that url carries a string.
     assert_eq!(
-        observation_error_kinds(&sd, &in_extension),
+        observation_error_kinds(
+            &sd,
+            &component(json!({ "extension": [{ "url": "http://x/e", "valueString": "hi" }] }))
+        ),
         Vec::<String>::new()
     );
-    // And a component whose own value is a string is not that component.
-    let own_value = json!({
-        "resourceType": "Observation",
-        "component": [{
-            "code": { "coding": [{ "system": "http://loinc.org", "code": "1" }] },
-            "valueString": "hi"
-        }]
-    });
+    // A component whose own value is a string is not that component: matching
+    // the component's own `valueString` was the old, wrong reading.
     assert_eq!(
-        observation_error_kinds(&sd, &own_value),
-        Vec::<String>::new()
+        observation_error_kinds(&sd, &component(json!({ "valueString": "hi" }))),
+        vec!["slice-cardinality".to_string()]
+    );
+    // An extension with another url does not count, nor does another type.
+    assert_eq!(
+        observation_error_kinds(
+            &sd,
+            &component(json!({ "extension": [{ "url": "http://x/other", "valueString": "hi" }] }))
+        ),
+        vec!["slice-cardinality".to_string()]
+    );
+    assert_eq!(
+        observation_error_kinds(
+            &sd,
+            &component(json!({ "extension": [{ "url": "http://x/e", "valueBoolean": true }] }))
+        ),
+        vec!["slice-cardinality".to_string()]
     );
 }
 

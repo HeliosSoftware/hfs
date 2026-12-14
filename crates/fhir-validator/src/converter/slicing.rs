@@ -38,9 +38,11 @@
 //! `type` and `profile` discriminators become typed [`Match`]
 //! values evaluated at runtime by the engine. Mixed-kind sets (and more than
 //! one typed discriminator) AND together as `type: "all"`. A typed
-//! discriminator whose path goes through `extension('url')` is not translated
-//! (the typed matchers cannot select an extension by url), so its slice stays
-//! dormant with a warning.
+//! discriminator may go through `extension('url')` (`extension('u').value`):
+//! the matcher value carries the step as the key `extension('u')`, and the
+//! engine tests the extensions with that url (any one will do). A `value` /
+//! `pattern` discriminator distinguished only by a required binding is not
+//! translated through `extension('url')`; that slice stays dormant.
 //!
 //! `$this` and `resolve()` discriminators read the type the slice ED declares
 //! for the slice root. With `resolve()` the item is the resolved resource, so a
@@ -498,15 +500,6 @@ fn build_typed_match(
     segs: &[DSeg],
     resolve_ref: bool,
 ) -> Option<Match> {
-    // The typed matchers walk plain element keys and cannot select an extension
-    // by url. Dropping that step would test the same key on the sliced item
-    // itself (`extension('u').value` becoming `value`), matching the wrong
-    // items and missing the right ones. Refuse instead: the slice stays
-    // dormant with a warning, as it was before typed matchers existed.
-    // `exists` and `value`/`pattern` have their own extension handling.
-    if segs.iter().any(|s| matches!(s, DSeg::Extension(_))) {
-        return None;
-    }
     match disc.type_.as_str() {
         "type" => {
             let (target, rsegs) = resolve_path(node, segs)?;
@@ -852,22 +845,21 @@ fn constant_of(node: &super::tree::Node) -> Option<Value> {
 }
 
 /// Nest a type/profile/binding leaf under the resolved JSON keys so the
-/// engine walks the same path at mark time (`$this` stays a scalar).
+/// engine walks the same path at mark time (`$this` stays a scalar). An
+/// `extension('url')` step becomes the key `extension('url')`, which no element
+/// name can equal; the engine reads it as "the extensions with this url".
 fn match_value_from_rsegs(rsegs: &[RSeg], leaf: Value) -> Value {
-    let keys: Vec<&str> = rsegs
+    let keys: Vec<String> = rsegs
         .iter()
-        .filter_map(|r| match r {
-            RSeg::Key(k) => Some(k.as_str()),
-            RSeg::Extension(_) => {
-                // `build_typed_match` refuses paths with extension steps.
-                debug_assert!(false, "typed matchers cannot carry an extension step");
-                None
-            }
+        .map(|r| match r {
+            RSeg::Key(k) => k.clone(),
+            RSeg::Extension(url) => format!("extension('{url}')"),
         })
         .collect();
     if keys.is_empty() {
         return leaf;
     }
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let mut map = Map::new();
     // Typed matchers walk objects; they fan out over an instance array
     // themselves, so this nesting stays an object even when a segment repeats.
