@@ -439,6 +439,20 @@ fn typed_match(
             leaf(ctx, item, want, reached)
         }
         Value::Object(map) => map.iter().all(|(key, nested)| {
+            // `extension('url')`: the converter's spelling of an extension
+            // step. Any extension with that url satisfying the rest will do.
+            if let Some(url) = extension_step(key) {
+                return item
+                    .get("extension")
+                    .and_then(Value::as_array)
+                    .is_some_and(|exts| {
+                        exts.iter()
+                            .filter(|e| e.get("url").and_then(Value::as_str) == Some(url))
+                            .any(|e| {
+                                typed_match(ctx, e, nested, resolve_ref, leaf, Reached::Direct)
+                            })
+                    });
+            }
             let Some((child, reached)) = focus_child(item, key) else {
                 return false;
             };
@@ -455,6 +469,12 @@ fn typed_match(
         }),
         _ => false,
     }
+}
+
+/// `extension('http://x')` → `Some("http://x")`. No element is named like
+/// this, so it cannot collide with a plain key.
+fn extension_step(key: &str) -> Option<&str> {
+    key.strip_prefix("extension('")?.strip_suffix("')")
 }
 
 fn focus_child<'a>(item: &'a Value, key: &'a str) -> Option<(&'a Value, Reached<'a>)> {
@@ -870,6 +890,30 @@ mod slice_match_tests {
             &s,
             &json!({ "valueCodeableConcept": { "text": "x" } })
         ));
+    }
+
+    #[test]
+    fn a_typed_matcher_selects_extensions_by_url() {
+        let s = slice(json!({
+            "match": { "type": "type", "value": { "extension('http://x/e')": {
+                "valueString": "string"
+            } } }
+        }));
+        let item = |ext: serde_json::Value| json!({ "extension": [ext] });
+        assert!(slice_matches(
+            &s,
+            &item(json!({ "url": "http://x/e", "valueString": "a" }))
+        ));
+        assert!(!slice_matches(
+            &s,
+            &item(json!({ "url": "http://x/f", "valueString": "a" }))
+        ));
+        assert!(!slice_matches(
+            &s,
+            &item(json!({ "url": "http://x/e", "valueBoolean": true }))
+        ));
+        // Not read as the item's own `valueString`.
+        assert!(!slice_matches(&s, &json!({ "valueString": "a" })));
     }
 
     #[test]
