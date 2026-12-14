@@ -2473,6 +2473,15 @@ impl SubmitClaimStrategy for PostgresBackend {
 
 #[async_trait]
 impl SubmitWorkerStorage for PostgresBackend {
+    async fn begin_bulk_ingest(&self, estimated_resources: Option<u64>) -> StorageResult<bool> {
+        self.begin_patient_export_index_defer_pg(estimated_resources)
+            .await
+    }
+
+    async fn end_bulk_ingest(&self) -> StorageResult<()> {
+        self.end_patient_export_index_defer_pg().await
+    }
+
     /// #1125: the marker that says this manifest still owes a search-index
     /// rebuild, with the types it covers (#1283). It lives on the manifest
     /// row, so it survives a restart that loses the in-process job map.
