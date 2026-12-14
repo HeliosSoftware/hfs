@@ -6995,6 +6995,7 @@ mod total_order_acceptance {
                 1,
                 helios_sof::sqlquery::NativeSqlOptions {
                     materialize_expensive_join_ctes: false,
+                    decorrelate_select_subqueries: false,
                     eager_agg_schemas: Some(&leaf_schemas),
                 },
             ) && prep.statement.contains("__sof_ea_g")

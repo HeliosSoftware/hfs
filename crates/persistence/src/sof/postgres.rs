@@ -249,6 +249,9 @@ pub struct PgInDbRunner {
     /// `CancelRequest` connections when an executing statement is abandoned.
     /// `None` falls back to `tokio_postgres::NoTls` (plain test pools).
     tls_connector: Option<PostgresTlsConnector>,
+    /// Whether full-mode PostgreSQL SELECT-subquery decorrelation is enabled
+    /// (`HFS_SOF_PG_DECORRELATE`, default `false`).
+    sql_query_decorrelate: bool,
 }
 
 impl PgInDbRunner {
@@ -269,7 +272,16 @@ impl PgInDbRunner {
             search_offloaded: false,
             registries: None,
             tls_connector: None,
+            sql_query_decorrelate: super::DEFAULT_SOF_PG_DECORRELATE,
         }
+    }
+
+    /// Configures whether full-mode PostgreSQL SELECT-subquery decorrelation is
+    /// enabled (`HFS_SOF_PG_DECORRELATE`). Off unless this is called with
+    /// `true`.
+    pub(crate) fn with_sql_query_decorrelate(mut self, enabled: bool) -> Self {
+        self.sql_query_decorrelate = enabled;
+        self
     }
 
     /// Configures the TLS connector used when opening out-of-band PostgreSQL
@@ -346,6 +358,7 @@ impl SofRunner for PgInDbRunner {
             search_offloaded: self.search_offloaded,
             registries: self.registries.clone(),
             tls_connector: self.tls_connector.clone(),
+            sql_query_decorrelate: self.sql_query_decorrelate,
         }))
     }
 
@@ -360,6 +373,7 @@ impl SofRunner for PgInDbRunner {
             search_offloaded: self.search_offloaded,
             registries: self.registries.clone(),
             tls_connector: self.tls_connector.clone(),
+            sql_query_decorrelate: self.sql_query_decorrelate,
         }))
     }
 
@@ -596,6 +610,7 @@ impl SofRunner for PgInDbRunner {
             tenant,
             query,
             self.prefilter_context(),
+            self.sql_query_decorrelate,
         )
         .await
     }

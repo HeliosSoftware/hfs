@@ -74,6 +74,19 @@ pub(super) struct ComposedQuery {
     /// True when the subject SQL or any dependency SQL View contains a join
     /// or subquery semi-/anti-join (`NativeSql::has_join`).
     pub has_join: bool,
+    /// True when PostgreSQL SELECT-subquery decorrelation rewrote at least one
+    /// subquery in the subject SQL.
+    pub decorrelated: bool,
+}
+
+/// Opt-in rewrites for [`compose_with_options`]. The default enables none of
+/// them, so [`compose`] and [`compose_with_prefilter`] compose the statement
+/// exactly as written.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ComposeOptions {
+    /// Whether full-mode PostgreSQL SELECT-subquery decorrelation is enabled
+    /// (`HFS_SOF_PG_DECORRELATE`).
+    pub decorrelate: bool,
 }
 
 fn native_dialect(dialect: SqlDialect) -> NativeDialect {
@@ -572,6 +585,7 @@ fn in_sql_view(display: &str, error: SqlQueryError) -> SqlQueryError {
 /// Builds the one statement that runs `query` in a `dialect` database for
 /// `tenant_id`. `load_groups` fetches the Group documents a `group` filter
 /// names.
+#[cfg(any(feature = "sqlite", test))]
 pub(super) async fn compose<F, Fut>(
     dialect: SqlDialect,
     fhir_version: FhirVersion,
@@ -603,11 +617,40 @@ pub(super) fn is_full_sql_query(query: &NativeSqlQuery) -> bool {
 /// Like [`compose`], invoking `resolve_prefilter` for each non-peek,
 /// non-sliced dependency ViewDefinition that carries a selective clinical token
 /// equality candidate.
+#[cfg(any(feature = "sqlite", test))]
 pub(super) async fn compose_with_prefilter<F, Fut, P, PFut>(
     dialect: SqlDialect,
     fhir_version: FhirVersion,
     tenant_id: &str,
     query: &NativeSqlQuery,
+    load_groups: F,
+    resolve_prefilter: P,
+) -> Result<ComposedQuery, SqlQueryError>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<Value>, SofError>>,
+    P: Fn(TokenPrefilterCandidate) -> PFut,
+    PFut: Future<Output = Result<Option<Vec<String>>, SqlQueryError>>,
+{
+    compose_with_options(
+        dialect,
+        fhir_version,
+        tenant_id,
+        query,
+        ComposeOptions::default(),
+        load_groups,
+        resolve_prefilter,
+    )
+    .await
+}
+
+/// Like [`compose_with_prefilter`], with explicit [`ComposeOptions`].
+pub(super) async fn compose_with_options<F, Fut, P, PFut>(
+    dialect: SqlDialect,
+    fhir_version: FhirVersion,
+    tenant_id: &str,
+    query: &NativeSqlQuery,
+    options: ComposeOptions,
     load_groups: F,
     resolve_prefilter: P,
 ) -> Result<ComposedQuery, SqlQueryError>
@@ -694,6 +737,7 @@ where
         composer.params.len() + 1,
         NativeSqlOptions {
             materialize_expensive_join_ctes: allow_pg_rewrites,
+            decorrelate_select_subqueries: allow_pg_rewrites && options.decorrelate,
             eager_agg_schemas: allow_pg_rewrites.then_some(&composer.leaf_schemas),
         },
     )?;
@@ -732,6 +776,7 @@ where
         sql,
         params: composer.params,
         has_join: composer.has_join || subject.has_join,
+        decorrelated: subject.decorrelated,
     })
 }
 
@@ -1379,6 +1424,176 @@ mod tests {
         assert!(
             composed.has_join,
             "join inside dependency SqlView must propagate to ComposedQuery::has_join"
+        );
+    }
+
+    #[tokio::test]
+    async fn decorrelate_select_subqueries_applies_only_when_opted_in_on_full_postgres_queries() {
+        let enc_view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Encounter",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "subject_reference", "path": "subject.reference", "type": "string"}
+            ]}]
+        });
+        let obs_view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "encounter_reference", "path": "encounter.reference", "type": "string"},
+                {"name": "code", "path": "code.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let sql = "\
+            WITH idx AS (SELECT e.id, e.subject_reference FROM enc AS e) \
+            SELECT i.*, \
+              EXISTS (SELECT 1 FROM obs AS o WHERE o.encounter_reference = 'Encounter/' || i.id) AS has_obs \
+            FROM idx AS i";
+        let make = |peek: bool, export: bool, slice: Option<crate::core::sof_runner::ViewSlice>| {
+            NativeSqlQuery {
+                relations: vec![
+                    NativeRelation {
+                        name: "__sof_node_0".to_string(),
+                        display: "enc".to_string(),
+                        labels: vec!["enc".to_string()],
+                        source: NativeRelationSource::View(enc_view.clone()),
+                        slice,
+                    },
+                    NativeRelation {
+                        name: "__sof_node_1".to_string(),
+                        display: "obs".to_string(),
+                        labels: vec!["obs".to_string()],
+                        source: NativeRelationSource::View(obs_view.clone()),
+                        slice: None,
+                    },
+                ],
+                sql: sql.to_string(),
+                bindings: Vec::new(),
+                filters: ViewFilters::default(),
+                max_rows: 100,
+                timeout: std::time::Duration::from_secs(30),
+                peek,
+                peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+                export,
+            }
+        };
+
+        // (run, dialect, opted in, peek, export, slice, expect decorrelation)
+        let range = || crate::core::sof_runner::ViewSlice::Range {
+            after: "a".to_string(),
+            through: "z".to_string(),
+        };
+        let on = ComposeOptions { decorrelate: true };
+        let off = ComposeOptions { decorrelate: false };
+        let runs = [
+            (
+                "full PG",
+                SqlDialect::Postgres,
+                on,
+                false,
+                false,
+                None,
+                true,
+            ),
+            (
+                "full PG, not opted in",
+                SqlDialect::Postgres,
+                off,
+                false,
+                false,
+                None,
+                false,
+            ),
+            (
+                "full PG, default options",
+                SqlDialect::Postgres,
+                ComposeOptions::default(),
+                false,
+                false,
+                None,
+                false,
+            ),
+            (
+                "peek PG",
+                SqlDialect::Postgres,
+                on,
+                true,
+                false,
+                None,
+                false,
+            ),
+            (
+                "export PG",
+                SqlDialect::Postgres,
+                on,
+                false,
+                true,
+                None,
+                false,
+            ),
+            (
+                "sliced PG",
+                SqlDialect::Postgres,
+                on,
+                false,
+                false,
+                Some(range()),
+                false,
+            ),
+            ("SQLite", SqlDialect::Sqlite, on, false, false, None, false),
+        ];
+        for (run, dialect, options, peek, export, slice, decorrelated) in runs {
+            let composed = compose_with_options(
+                dialect,
+                FhirVersion::default_enabled(),
+                "t",
+                &make(peek, export, slice),
+                options,
+                |_| async { Ok(Vec::new()) },
+                |_| async { Ok(None) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                composed.decorrelated, decorrelated,
+                "{run}: ComposedQuery::decorrelated"
+            );
+            if decorrelated {
+                assert!(
+                    composed.sql.contains("\"__sof_dc_o0\" AS MATERIALIZED")
+                        && composed.sql.contains("\"__sof_dc_ex1\"")
+                        && !composed.sql.contains("EXISTS"),
+                    "{run} query must decorrelate SELECT EXISTS:\n{}",
+                    composed.sql
+                );
+            } else {
+                assert!(
+                    !composed.sql.contains("__sof_dc_"),
+                    "{run} query must not decorrelate:\n{}",
+                    composed.sql
+                );
+            }
+        }
+
+        // `compose` takes no options: it must compose the statement as written.
+        let as_written = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &make(false, false, None),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !as_written.decorrelated
+                && as_written.sql.contains("EXISTS")
+                && !as_written.sql.contains("__sof_dc_"),
+            "compose() must not decorrelate:\n{}",
+            as_written.sql
         );
     }
 }

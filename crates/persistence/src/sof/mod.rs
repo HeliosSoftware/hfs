@@ -67,6 +67,14 @@ pub mod mongodb;
 
 use helios_fhir::FhirVersion;
 
+/// Default value for PostgreSQL SELECT-subquery decorrelation
+/// (`HFS_SOF_PG_DECORRELATE`).
+///
+/// Off: with the variable unset a SQL Query runs exactly the statement it ran
+/// before decorrelation existed, with no rewrite and no savepoint.
+#[cfg(feature = "postgres")]
+pub(crate) const DEFAULT_SOF_PG_DECORRELATE: bool = false;
+
 /// All FHIR versions compiled into this build.
 pub(super) fn enabled_fhir_versions() -> &'static [FhirVersion] {
     &[
