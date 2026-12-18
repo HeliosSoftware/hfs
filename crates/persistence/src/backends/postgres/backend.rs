@@ -1464,20 +1464,32 @@ impl PostgresBackend {
     /// Builds the patient export candidate index even when search is
     /// offloaded: `$export` still reads compartments from PostgreSQL (#1663).
     pub async fn init_schema(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(true, true).await
+        self.init_schema_with_patient_export_index(super::schema::SchemaInitOptions {
+            build_patient_export_index: true,
+            build_covering_reference_index: !self.is_search_offloaded()
+                && self.covering_reference_index,
+            cleanup_legacy_stored_views: true,
+            legacy_cleanup_lock_timeout: self.legacy_stored_view_cleanup_lock_timeout,
+        })
+        .await
     }
 
     /// Initialize the schema for an audit-only backend without the large
-    /// patient export acceleration index or legacy stored-view cleanup.
+    /// patient export acceleration index, covering reference index, or legacy
+    /// stored-view cleanup.
     pub async fn init_schema_without_patient_export_index(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(false, false)
-            .await
+        self.init_schema_with_patient_export_index(super::schema::SchemaInitOptions {
+            build_patient_export_index: false,
+            build_covering_reference_index: false,
+            cleanup_legacy_stored_views: false,
+            legacy_cleanup_lock_timeout: self.legacy_stored_view_cleanup_lock_timeout,
+        })
+        .await
     }
 
     async fn init_schema_with_patient_export_index(
         &self,
-        build_index: bool,
-        cleanup_legacy_stored_views: bool,
+        mut options: super::schema::SchemaInitOptions,
     ) -> StorageResult<()> {
         self.patient_export_index_ready
             .store(false, Ordering::Release);
@@ -1485,22 +1497,44 @@ impl PostgresBackend {
         // indexes dropped and recorded; rebuild them before the migrations
         // look at `search_index` (a no-op unless such a record exists and no
         // other process's run is inside its window).
-        if let Err(error) = self.heal_deferred_search_indexes().await {
-            tracing::warn!(
-                "could not rebuild search_index indexes left by an interrupted bulk index rebuild: {error}"
-            );
-        }
+        //
+        // When the opt-in covering reference index upgrade is enabled, hold
+        // the exclusive bulk-rebuild lock across both deferred-index recovery
+        // and schema initialization so a concurrent bulk rebuild cannot drop
+        // `search_index` indexes during the upgrade, and any pending deferred
+        // indexes are healed atomically under that same lock.
+        let covering_rebuild_guard = if options.build_covering_reference_index {
+            match self.prepare_covering_reference_index_upgrade().await {
+                Ok(Some(session)) => Some(session),
+                Ok(None) => {
+                    options.build_covering_reference_index = false;
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "could not prepare covering reference index upgrade or rebuild deferred \
+                         search_index indexes; skipping covering reference index for this startup: \
+                         {error}"
+                    );
+                    options.build_covering_reference_index = false;
+                    None
+                }
+            }
+        } else {
+            if let Err(error) = self.heal_deferred_search_indexes().await {
+                tracing::warn!(
+                    "could not rebuild search_index indexes left by an interrupted bulk index rebuild: {error}"
+                );
+            }
+            None
+        };
         let client = self.get_client().await?;
-        let build_covering_reference_index =
-            build_index && !self.is_search_offloaded() && self.covering_reference_index;
-        let outcome = super::schema::initialize_schema_with_patient_export_index(
-            client,
-            build_index,
-            build_covering_reference_index,
-            cleanup_legacy_stored_views,
-            self.legacy_stored_view_cleanup_lock_timeout,
-        )
-        .await?;
+        let outcome =
+            super::schema::initialize_schema_with_patient_export_index(client, options).await?;
+        // Structurally closes the out-of-pool session and releases the
+        // exclusive bulk-rebuild advisory lock; on early `?`, panic, or
+        // cancellation the guard's Drop does the same.
+        drop(covering_rebuild_guard);
         self.patient_export_index_ready
             .store(outcome.patient_export_index_ready, Ordering::Release);
         let layout_client = self.get_client().await?;

@@ -35,6 +35,16 @@ pub(crate) const LEGACY_STORED_VIEW_RETRY_INTERVAL: Duration = Duration::from_se
 /// ViewDefinition cleanup.
 const LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
+/// Options controlling optional post-migration steps in
+/// [`initialize_schema_with_patient_export_index`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SchemaInitOptions {
+    pub(super) build_patient_export_index: bool,
+    pub(super) build_covering_reference_index: bool,
+    pub(super) cleanup_legacy_stored_views: bool,
+    pub(super) legacy_cleanup_lock_timeout: Duration,
+}
+
 /// Outcome of [`initialize_schema_with_patient_export_index`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SchemaInitOutcome {
@@ -161,10 +171,12 @@ pub async fn initialize_schema(client: &mut deadpool_postgres::Client) -> Storag
 
     let result = run_schema_init_locked(
         client,
-        true,
-        false,
-        true,
-        LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT,
+        SchemaInitOptions {
+            build_patient_export_index: true,
+            build_covering_reference_index: false,
+            cleanup_legacy_stored_views: true,
+            legacy_cleanup_lock_timeout: LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT,
+        },
     )
     .await;
 
@@ -181,24 +193,21 @@ pub async fn initialize_schema(client: &mut deadpool_postgres::Client) -> Storag
 
 async fn run_schema_init_locked(
     client: &mut deadpool_postgres::Client,
-    build_patient_export_index: bool,
-    build_covering_reference_index: bool,
-    cleanup_legacy_stored_views: bool,
-    legacy_cleanup_lock_timeout: Duration,
+    options: SchemaInitOptions,
 ) -> StorageResult<SchemaInitOutcome> {
     run_migrations(client).await?;
     ensure_legacy_composite_index(client).await?;
     ensure_search_index_dirty_table(client).await?;
-    let patient_export_index_ready = if build_patient_export_index {
+    let patient_export_index_ready = if options.build_patient_export_index {
         ensure_patient_export_index(client).await?
     } else {
         false
     };
-    if build_covering_reference_index {
+    if options.build_covering_reference_index {
         ensure_covering_reference_index(client).await?;
     }
-    let legacy_stored_views_retry_needed = if cleanup_legacy_stored_views {
-        drop_legacy_stored_view_objects(client, legacy_cleanup_lock_timeout).await
+    let legacy_stored_views_retry_needed = if options.cleanup_legacy_stored_views {
+        drop_legacy_stored_view_objects(client, options.legacy_cleanup_lock_timeout).await
             == LegacyCleanupStatus::Retry
     } else {
         false
@@ -210,41 +219,43 @@ async fn run_schema_init_locked(
 }
 
 /// Initializes the schema, optionally builds the patient export candidate
-/// index, and optionally cleans up legacy 0.2.12 stored ViewDefinition objects.
-/// Audit-only PostgreSQL instances pass `false` for both flags: they do not
-/// need the large export index (#1663), and 0.2.12 never installed stored
-/// views on audit-only backends. Search-offloaded primaries still pass `true`
-/// because `$export` reads compartments from PostgreSQL. The returned
-/// capability is true only for a verified usable index. A server older than
-/// PostgreSQL 14 is refused first ([`MIN_SERVER_VERSION_NUM`]). A database
-/// that records a newer schema_version than [`SCHEMA_VERSION`] is refused
-/// next, under the migration lock and before anything is changed, so neither
-/// the migrations, the ensure steps, nor the legacy stored-view cleanup run on
-/// it (#2367).
+/// index, optionally upgrades the covering reference index, and optionally
+/// cleans up legacy 0.2.12 stored ViewDefinition objects.
+/// Audit-only PostgreSQL instances pass `false` for all optional flags: they do
+/// not need the large export index (#1663) or covering reference index, and
+/// 0.2.12 never installed stored views on audit-only backends. Search-offloaded
+/// primaries still pass `true` for the patient export index because `$export`
+/// reads compartments from PostgreSQL. The returned capability is true only for
+/// a verified usable index. A server older than PostgreSQL 14 is refused first
+/// ([`MIN_SERVER_VERSION_NUM`]). A database that records a newer schema_version
+/// than [`SCHEMA_VERSION`] is refused next, under the migration lock and before
+/// anything is changed, so neither the migrations, the ensure steps, nor the
+/// legacy stored-view cleanup run on it (#2367).
 ///
-/// Takes `client` by value so that if releasing the migration advisory lock
-/// fails (for example after a connection error during cleanup), the session is
-/// discarded instead of returned to the pool while still holding the lock.
-pub(crate) async fn initialize_schema_with_patient_export_index(
+/// Takes `client` by value so that on any error (or if releasing the migration
+/// advisory lock fails), the session is discarded via
+/// `deadpool_postgres::Object::take` instead of returned to the pool while
+/// holding the lock or altered session timeouts.
+pub(super) async fn initialize_schema_with_patient_export_index(
     mut client: deadpool_postgres::Client,
-    build_patient_export_index: bool,
-    build_covering_reference_index: bool,
-    cleanup_legacy_stored_views: bool,
-    legacy_cleanup_lock_timeout: Duration,
+    options: SchemaInitOptions,
 ) -> StorageResult<SchemaInitOutcome> {
     require_supported_server(&client).await?;
     acquire_migration_lock(&client).await?;
 
-    let result = run_schema_init_locked(
-        &mut client,
-        build_patient_export_index,
-        build_covering_reference_index,
-        cleanup_legacy_stored_views,
-        legacy_cleanup_lock_timeout,
-    )
-    .await;
+    let result = run_schema_init_locked(&mut client, options).await;
 
-    unlock_migration_lock_or_discard(client).await;
+    if result.is_err() {
+        // Release the advisory lock best-effort, then always discard the
+        // session from the pool so altered session timeouts (e.g.
+        // statement_timeout / lock_timeout) can never leak to pooled callers.
+        let _ = client
+            .execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK_KEY])
+            .await;
+        drop(deadpool_postgres::Object::take(client));
+    } else {
+        unlock_migration_lock_or_discard(client).await;
+    }
 
     result
 }
@@ -6948,7 +6959,7 @@ async fn covering_reference_index_state(
              JOIN pg_namespace n ON n.oid = c.relnamespace
              JOIN pg_index i ON i.indexrelid = c.oid
              JOIN pg_am am ON am.oid = c.relam
-             JOIN pg_opclass oc ON oc.oid = i.indclass[3]
+             LEFT JOIN pg_opclass oc ON oc.oid = i.indclass[3]
              JOIN pg_attribute a_tenant
                ON a_tenant.attrelid = i.indrelid AND a_tenant.attname = 'tenant_id'
               AND NOT a_tenant.attisdropped
@@ -6978,19 +6989,79 @@ async fn covering_reference_index_state(
     Ok(row.map(|r| r.get(0)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReferenceIndexRole {
+    /// Canonical `idx_search_reference_pattern`: must also match the HFS
+    /// 4-key base signature or 5-column covering signature (regardless of
+    /// `indisvalid`) before we touch or drop it.
+    Canonical,
+    /// Temporary `idx_search_reference_pattern_covering_tmp`: any non-unique,
+    /// non-constraint index on `search_index` is accepted so `<4`-key or
+    /// interrupted invalid temp indexes can be cleaned up and rebuilt.
+    Temp,
+}
+
 /// Returns an error if a relation named `name` exists in the current schema
-/// and is NOT an index on `search_index`.
+/// and is NOT a droppable non-unique index on `search_index` (rejecting
+/// non-index relations, indexes on other tables, unique/primary indexes, and
+/// constraint-backed indexes).
+///
+/// For [`ReferenceIndexRole::Canonical`], additionally verifies that an
+/// existing index matches either the HFS 4-key base index signature or the
+/// 5-column covering index signature (regardless of `indisvalid`) so a
+/// custom/foreign index carrying that name is preserved untouched.
 async fn reject_non_search_index_collision(
     client: &deadpool_postgres::Client,
     name: &str,
     label: &str,
+    role: ReferenceIndexRole,
 ) -> StorageResult<()> {
     let row = client
         .query_opt(
-            "SELECT c.relkind::text, i.indrelid = 'search_index'::regclass
+            "SELECT c.relkind::text,
+                    i.indrelid = 'search_index'::regclass,
+                    COALESCE(i.indisunique, FALSE),
+                    COALESCE(i.indisprimary, FALSE),
+                    EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = c.oid),
+                    COALESCE(
+                        am.amname = 'btree'
+                        AND NOT i.indisunique
+                        AND NOT i.indisprimary
+                        AND i.indexprs IS NULL
+                        AND i.indnkeyatts = 4
+                        AND i.indkey[0] = a_tenant.attnum
+                        AND i.indkey[1] = a_type.attnum
+                        AND i.indkey[2] = a_param.attnum
+                        AND i.indkey[3] = a_ref.attnum
+                        AND oc.opcname = 'text_pattern_ops'
+                        AND replace(replace(pg_get_expr(i.indpred, i.indrelid), '(', ''), ')', '')
+                            = 'value_reference IS NOT NULL'
+                        AND (
+                            i.indnatts = 4
+                            OR (i.indnatts = 5 AND i.indkey[4] = a_res.attnum)
+                        ),
+                        FALSE
+                    )
              FROM pg_class c
              JOIN pg_namespace n ON n.oid = c.relnamespace
              LEFT JOIN pg_index i ON i.indexrelid = c.oid
+             LEFT JOIN pg_am am ON am.oid = c.relam
+             LEFT JOIN pg_opclass oc ON oc.oid = i.indclass[3]
+             LEFT JOIN pg_attribute a_tenant
+               ON a_tenant.attrelid = i.indrelid AND a_tenant.attname = 'tenant_id'
+              AND NOT a_tenant.attisdropped
+             LEFT JOIN pg_attribute a_type
+               ON a_type.attrelid = i.indrelid AND a_type.attname = 'resource_type'
+              AND NOT a_type.attisdropped
+             LEFT JOIN pg_attribute a_param
+               ON a_param.attrelid = i.indrelid AND a_param.attname = 'param_name'
+              AND NOT a_param.attisdropped
+             LEFT JOIN pg_attribute a_ref
+               ON a_ref.attrelid = i.indrelid AND a_ref.attname = 'value_reference'
+              AND NOT a_ref.attisdropped
+             LEFT JOIN pg_attribute a_res
+               ON a_res.attrelid = i.indrelid AND a_res.attname = 'resource_id'
+              AND NOT a_res.attisdropped
              WHERE n.nspname = current_schema() AND c.relname = $1",
             &[&name],
         )
@@ -6999,9 +7070,23 @@ async fn reject_non_search_index_collision(
     if let Some(row) = row {
         let relkind: String = row.get(0);
         let on_search_index: Option<bool> = row.get(1);
-        if relkind != "i" || on_search_index != Some(true) {
+        let is_unique: bool = row.get(2);
+        let is_primary: bool = row.get(3);
+        let backs_constraint: bool = row.get(4);
+        let matches_hfs_signature: bool = row.get(5);
+        if relkind != "i"
+            || on_search_index != Some(true)
+            || is_unique
+            || is_primary
+            || backs_constraint
+        {
             return Err(pg_error(format!(
-                "{label} failed: relation '{name}' already exists and is not an index on search_index"
+                "{label} failed: relation '{name}' already exists and is not a droppable non-unique index on search_index"
+            )));
+        }
+        if role == ReferenceIndexRole::Canonical && !matches_hfs_signature {
+            return Err(pg_error(format!(
+                "{label} failed: index '{name}' on search_index does not match the HFS reference pattern index signature"
             )));
         }
     }
@@ -7230,6 +7315,7 @@ async fn ensure_covering_reference_index(
         client,
         REFERENCE_PATTERN_INDEX_NAME,
         "covering ref index",
+        ReferenceIndexRole::Canonical,
     )
     .await
     {
@@ -7243,6 +7329,7 @@ async fn ensure_covering_reference_index(
         client,
         REFERENCE_PATTERN_COVERING_TEMP_NAME,
         "covering ref index",
+        ReferenceIndexRole::Temp,
     )
     .await
     {
