@@ -44053,4 +44053,797 @@ mod postgres_integration {
             );
         }
     }
+
+    #[tokio::test]
+    async fn postgres_integration_covering_reference_index_default_parity_and_opt_in() {
+        use helios_persistence::core::sof_runner::CohortSource;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+
+        let index_atts = async |name: &str| -> Option<(i16, i16, bool)> {
+            client
+                .query_opt(
+                    "SELECT i.indnkeyatts, i.indnatts, i.indisvalid
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = $1
+                       AND i.indrelid = 'search_index'::regclass",
+                    &[&name],
+                )
+                .await
+                .unwrap()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+        };
+
+        // 1. Default parity: HFS_PG_COVERING_REFERENCE_INDEX unset leaves the
+        //    existing non-covering deduplicated index untouched (4 key cols, 0 included).
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 4, true)),
+            "default init_schema must keep idx_search_reference_pattern non-covering"
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None
+        );
+
+        // Audit-only init ignores covering_reference_index even when opted in.
+        let opt_in_backend = default_backend.clone().with_covering_reference_index(true);
+        opt_in_backend
+            .init_schema_without_patient_export_index()
+            .await
+            .expect("audit-only init succeeds");
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 4, true)),
+            "audit-only init must not rebuild idx_search_reference_pattern"
+        );
+
+        // Seed Patient, DiagnosticReport, and MedicationAdministration resources.
+        let tenant = create_tenant("covering-ref-idx");
+        let mut pat_ids = Vec::new();
+        for i in 0..30 {
+            let pid = format!("pat-{i:03}");
+            pat_ids.push(pid.clone());
+            default_backend
+                .create_or_update(
+                    &tenant,
+                    "Patient",
+                    &pid,
+                    json!({"resourceType": "Patient", "id": pid}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+            for j in 0..3 {
+                let dr_id = format!("dr-{i:03}-{j}");
+                default_backend
+                    .create_or_update(
+                        &tenant,
+                        "DiagnosticReport",
+                        &dr_id,
+                        json!({
+                            "resourceType": "DiagnosticReport",
+                            "id": dr_id,
+                            "status": "final",
+                            "code": {"text": "Panel"},
+                            "subject": {"reference": format!("Patient/{pid}")}
+                        }),
+                        FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap();
+                let ma_id = format!("ma-{i:03}-{j}");
+                default_backend
+                    .create_or_update(
+                        &tenant,
+                        "MedicationAdministration",
+                        &ma_id,
+                        json!({
+                            "resourceType": "MedicationAdministration",
+                            "id": ma_id,
+                            "status": "completed",
+                            "medicationCodeableConcept": {"text": "Med"},
+                            "subject": {"reference": format!("Patient/{pid}")}
+                        }),
+                        FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // 2. Opt-in online upgrade converts idx_search_reference_pattern to INCLUDE (resource_id).
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("opt-in covering reference index upgrade succeeds");
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true)),
+            "opt-in init_schema must upgrade idx_search_reference_pattern with INCLUDE (resource_id)"
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None,
+            "temp index must be renamed/removed after swap"
+        );
+
+        // Idempotent repeat + stray temp-index cleanup.
+        client
+            .batch_execute(
+                "CREATE INDEX idx_search_reference_pattern_covering_tmp
+                 ON search_index (tenant_id, resource_type, param_name, value_reference text_pattern_ops)
+                 WHERE value_reference IS NOT NULL",
+            )
+            .await
+            .unwrap();
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("idempotent re-init cleans up leftover temp index");
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true))
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None
+        );
+
+        // 3. VACUUM ANALYZE sets all-visible bits so cohort lookup plans an Index Only Scan
+        //    with zero heap fetches.
+        client
+            .batch_execute("VACUUM ANALYZE search_index;")
+            .await
+            .unwrap();
+        let probe_refs: Vec<String> = pat_ids[..10]
+            .iter()
+            .map(|p| format!("Patient/{p}"))
+            .collect();
+        let dr_params = vec!["subject".to_string()];
+        let mut tx_client = reindex_test_client_for(&dbname).await;
+        let tx = tx_client.transaction().await.unwrap();
+        tx.batch_execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;")
+            .await
+            .unwrap();
+        let plan_rows = tx
+            .query(
+                "EXPLAIN (ANALYZE, BUFFERS)
+                 SELECT DISTINCT resource_id COLLATE \"C\"
+                 FROM search_index
+                 WHERE tenant_id = $1
+                   AND resource_type = 'DiagnosticReport'
+                   AND param_name = ANY($2::text[])
+                   AND value_reference IS NOT NULL
+                   AND value_reference = ANY($3::text[])
+                 ORDER BY resource_id COLLATE \"C\"
+                 LIMIT 500",
+                &[&tenant.tenant_id().as_str(), &dr_params, &probe_refs],
+            )
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let plan_text: String = plan_rows
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan_text.contains("Index Only Scan using idx_search_reference_pattern"),
+            "expected Index Only Scan using idx_search_reference_pattern, got:\n{plan_text}"
+        );
+        assert!(
+            plan_text.contains("Heap Fetches: 0"),
+            "expected Heap Fetches: 0 on all-visible search_index, got:\n{plan_text}"
+        );
+
+        // 4. Cohort lookups against the covering index return exact IDs, and
+        //    unsetting the flag keeps the upgraded index intact.
+        let runner = opt_in_backend.sof_runner().expect("postgres sof runner");
+        let (cohort_ids, truncated) = runner
+            .cohort_resource_ids(
+                &tenant,
+                FhirVersion::default(),
+                "MedicationAdministration",
+                CohortSource::Patients(&pat_ids[..10]),
+                500,
+            )
+            .await
+            .unwrap()
+            .expect("cohort ids");
+        assert!(!truncated);
+        let full_params: Vec<String> = vec![
+            "patient".to_string(),
+            "performer".to_string(),
+            "subject".to_string(),
+        ];
+        let sql_ids: Vec<String> = client
+            .query(
+                "SELECT DISTINCT resource_id COLLATE \"C\"
+                 FROM search_index
+                 WHERE tenant_id = $1
+                   AND resource_type = 'MedicationAdministration'
+                   AND param_name = ANY($2::text[])
+                   AND value_reference IS NOT NULL
+                   AND value_reference = ANY($3::text[])
+                 ORDER BY resource_id COLLATE \"C\"
+                 LIMIT 500",
+                &[&tenant.tenant_id().as_str(), &full_params, &probe_refs],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(cohort_ids.len(), 30);
+        assert_eq!(cohort_ids, sql_ids);
+
+        // Unsetting the opt-in keeps the already-upgraded covering index in place.
+        default_backend
+            .init_schema()
+            .await
+            .expect("default init_schema preserves existing covering index");
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true)),
+            "unsetting HFS_PG_COVERING_REFERENCE_INDEX must keep the upgraded index"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_integration_covering_reference_index_fails_soft_on_collision_and_lock_timeout()
+     {
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let opt_in_backend = default_backend.clone().with_covering_reference_index(true);
+        let client = reindex_test_client_for(&dbname).await;
+
+        let index_atts = async |name: &str| -> Option<(i16, i16, bool)> {
+            client
+                .query_opt(
+                    "SELECT i.indnkeyatts, i.indnatts, i.indisvalid
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = $1
+                       AND i.indrelid = 'search_index'::regclass",
+                    &[&name],
+                )
+                .await
+                .unwrap()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+        };
+
+        // 1. Fail-soft on non-search-index collision: startup logs a warning
+        //    and succeeds instead of aborting init_schema.
+        client
+            .batch_execute("CREATE TABLE idx_search_reference_pattern_covering_tmp (x int)")
+            .await
+            .unwrap();
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("covering index collision must fail soft and let init_schema succeed");
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 4, true)),
+            "existing non-covering index must remain intact after collision fail-soft"
+        );
+        client
+            .batch_execute("DROP TABLE idx_search_reference_pattern_covering_tmp")
+            .await
+            .unwrap();
+
+        // 2. Bounded lock_timeout + fail-soft behind a conflicting lock on
+        //    search_index: CREATE INDEX CONCURRENTLY must not hang startup.
+        let mut blocker = reindex_test_client_for(&dbname).await;
+        let tx = blocker.transaction().await.unwrap();
+        tx.batch_execute("LOCK TABLE search_index IN SHARE UPDATE EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let init_res = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            opt_in_backend.init_schema(),
+        )
+        .await
+        .expect("init_schema must be bounded by lock_timeout and not hang behind a blocker");
+        assert!(
+            init_res.is_ok(),
+            "lock timeout during covering index build must fail soft: {init_res:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(28),
+            "bounded retries should finish well within 30 s, took {:?}",
+            started.elapsed()
+        );
+        tx.rollback().await.unwrap();
+
+        // Existing index is still valid and a clean retry upgrades it.
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 4, true))
+        );
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("covering index upgrades cleanly once blocker clears");
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true))
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_integration_covering_reference_index_cleans_up_stale_three_key_temp_index() {
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let opt_in_backend = default_backend.clone().with_covering_reference_index(true);
+        let client = reindex_test_client_for(&dbname).await;
+
+        let index_atts = async |name: &str| -> Option<(i16, i16, bool)> {
+            client
+                .query_opt(
+                    "SELECT i.indnkeyatts, i.indnatts, i.indisvalid
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = $1
+                       AND i.indrelid = 'search_index'::regclass",
+                    &[&name],
+                )
+                .await
+                .unwrap()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+        };
+
+        // Seed a stale 3-key temp index on search_index (< 4 keys so
+        // indclass[3] is NULL; LEFT JOIN pg_opclass must report Some(false)
+        // instead of None so the stale temp index is dropped and rebuilt).
+        client
+            .batch_execute(
+                "CREATE INDEX idx_search_reference_pattern_covering_tmp
+                 ON search_index (tenant_id, resource_type, param_name)",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            Some((3, 3, true))
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 4, true))
+        );
+
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("stale 3-key temp index must be cleaned up and upgraded");
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true)),
+            "covering upgrade must replace the stale 3-key temp index and install the 5-col covering index"
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None,
+            "temp index must be removed after upgrade"
+        );
+
+        // Also verify cleanup of a leftover 3-key temp index when already upgraded.
+        client
+            .batch_execute(
+                "CREATE INDEX idx_search_reference_pattern_covering_tmp
+                 ON search_index (tenant_id, resource_type, param_name)",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            Some((3, 3, true))
+        );
+
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("already-upgraded startup must clean up stray 3-key temp index");
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true))
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None,
+            "stray 3-key temp index must be dropped when canonical index is already covering"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_integration_covering_reference_index_preserves_unique_or_foreign_signature_index()
+     {
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let opt_in_backend = default_backend.clone().with_covering_reference_index(true);
+        let client = reindex_test_client_for(&dbname).await;
+
+        let index_meta = async |name: &str| -> Option<(i64, bool, String)> {
+            client
+                .query_opt(
+                    "SELECT c.oid::bigint, i.indisunique, pg_get_indexdef(c.oid)
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = $1
+                       AND i.indrelid = 'search_index'::regclass",
+                    &[&name],
+                )
+                .await
+                .unwrap()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+        };
+
+        // 1. Foreign-signature non-unique index named idx_search_reference_pattern
+        //    must be skipped and preserved untouched.
+        client
+            .batch_execute(
+                "DROP INDEX idx_search_reference_pattern;
+                 CREATE INDEX idx_search_reference_pattern
+                 ON search_index (tenant_id, resource_type, param_name)",
+            )
+            .await
+            .unwrap();
+        let foreign_before = index_meta("idx_search_reference_pattern")
+            .await
+            .expect("foreign index exists");
+        assert!(!foreign_before.1);
+
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("foreign-signature index must fail soft");
+        assert_eq!(
+            index_meta("idx_search_reference_pattern").await,
+            Some(foreign_before),
+            "foreign-signature idx_search_reference_pattern must remain completely untouched"
+        );
+        assert_eq!(
+            index_meta("idx_search_reference_pattern_covering_tmp").await,
+            None
+        );
+
+        // 2. Unique index named idx_search_reference_pattern (even with matching
+        //    4 key columns, text_pattern_ops, and partial predicate) must be
+        //    skipped and preserved untouched.
+        client
+            .batch_execute(
+                "DROP INDEX idx_search_reference_pattern;
+                 CREATE UNIQUE INDEX idx_search_reference_pattern
+                 ON search_index (tenant_id, resource_type, param_name, value_reference text_pattern_ops)
+                 WHERE value_reference IS NOT NULL",
+            )
+            .await
+            .unwrap();
+        let unique_before = index_meta("idx_search_reference_pattern")
+            .await
+            .expect("unique index exists");
+        assert!(unique_before.1);
+
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("unique canonical index must fail soft");
+        assert_eq!(
+            index_meta("idx_search_reference_pattern").await,
+            Some(unique_before),
+            "unique idx_search_reference_pattern must remain completely untouched"
+        );
+        assert_eq!(
+            index_meta("idx_search_reference_pattern_covering_tmp").await,
+            None
+        );
+
+        // 3. Unique index named idx_search_reference_pattern_covering_tmp must
+        //    also be rejected and preserved untouched.
+        client
+            .batch_execute(
+                "DROP INDEX idx_search_reference_pattern;
+                 CREATE INDEX idx_search_reference_pattern
+                 ON search_index (tenant_id, resource_type, param_name, value_reference text_pattern_ops)
+                 WHERE value_reference IS NOT NULL;
+                 CREATE UNIQUE INDEX idx_search_reference_pattern_covering_tmp
+                 ON search_index (id)",
+            )
+            .await
+            .unwrap();
+        let canonical_before = index_meta("idx_search_reference_pattern")
+            .await
+            .expect("canonical base index exists");
+        let unique_tmp_before = index_meta("idx_search_reference_pattern_covering_tmp")
+            .await
+            .expect("unique temp index exists");
+        assert!(unique_tmp_before.1);
+
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("unique temp index collision must fail soft");
+        assert_eq!(
+            index_meta("idx_search_reference_pattern").await,
+            Some(canonical_before),
+            "canonical index must stay untouched when temp name collides with a unique index"
+        );
+        assert_eq!(
+            index_meta("idx_search_reference_pattern_covering_tmp").await,
+            Some(unique_tmp_before),
+            "unique temp index must not be dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_integration_covering_reference_index_skips_during_active_bulk_index_rebuild()
+    {
+        use helios_persistence::search::ReindexTarget;
+
+        const BULK_REBUILD_LOCK_NAMESPACE: i32 = 0x4846_5349;
+        const BULK_REBUILD_LOCK_KEY: i32 = 1;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let opt_in_backend = default_backend.clone().with_covering_reference_index(true);
+        let client = reindex_test_client_for(&dbname).await;
+
+        let index_atts = async |name: &str| -> Option<(i16, i16, bool)> {
+            client
+                .query_opt(
+                    "SELECT i.indnkeyatts, i.indnatts, i.indisvalid
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = $1
+                       AND i.indrelid = 'search_index'::regclass",
+                    &[&name],
+                )
+                .await
+                .unwrap()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+        };
+
+        // 1. Another connection holding the bulk_index_rebuild shared advisory
+        //    lock causes covering upgrade to fail soft and skip.
+        let lock_holder = reindex_test_client_for(&dbname).await;
+        lock_holder
+            .execute(
+                "SELECT pg_advisory_lock_shared($1, $2)",
+                &[&BULK_REBUILD_LOCK_NAMESPACE, &BULK_REBUILD_LOCK_KEY],
+            )
+            .await
+            .unwrap();
+
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("active bulk rebuild shared lock must fail soft");
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 4, true)),
+            "covering upgrade must be skipped while bulk_index_rebuild shared lock is held"
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None
+        );
+
+        lock_holder
+            .execute(
+                "SELECT pg_advisory_unlock_shared($1, $2)",
+                &[&BULK_REBUILD_LOCK_NAMESPACE, &BULK_REBUILD_LOCK_KEY],
+            )
+            .await
+            .unwrap();
+
+        // 2. Active begin_bulk_index_rebuild window on another backend: startup
+        //    must fail soft, skip the covering upgrade, and leave deferred rows
+        //    intact for the active rebuild's end_bulk_index_rebuild.
+        let holder = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap();
+        holder.begin_bulk_index_rebuild().await.unwrap();
+        assert!(deferred_index_rows(&client).await > 0);
+        assert_eq!(index_atts("idx_search_reference_pattern").await, None);
+
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("init_schema during active bulk rebuild window must fail soft");
+        assert!(
+            deferred_index_rows(&client).await > 0,
+            "active bulk rebuild's deferred rows must remain untouched"
+        );
+        assert_eq!(index_atts("idx_search_reference_pattern").await, None);
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None
+        );
+
+        holder.end_bulk_index_rebuild().await.unwrap();
+        assert_eq!(deferred_index_rows(&client).await, 0);
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 4, true))
+        );
+
+        // Wait for holder's closed session lock to be released by Postgres,
+        // then verify a clean startup upgrades to the 5-col covering index.
+        let mut lock_free = false;
+        for _ in 0..50 {
+            let acquired: bool = client
+                .query_one(
+                    "SELECT pg_try_advisory_lock($1, $2)",
+                    &[&BULK_REBUILD_LOCK_NAMESPACE, &BULK_REBUILD_LOCK_KEY],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if acquired {
+                client
+                    .execute(
+                        "SELECT pg_advisory_unlock($1, $2)",
+                        &[&BULK_REBUILD_LOCK_NAMESPACE, &BULK_REBUILD_LOCK_KEY],
+                    )
+                    .await
+                    .unwrap();
+                lock_free = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            lock_free,
+            "bulk rebuild advisory lock must release after end_bulk_index_rebuild"
+        );
+
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("covering upgrade succeeds once bulk rebuild window ends");
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true))
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_integration_covering_reference_index_heals_pending_deferred_indexes_and_skips_upgrade()
+     {
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let opt_in_backend = default_backend.clone().with_covering_reference_index(true);
+        let client = reindex_test_client_for(&dbname).await;
+
+        let index_atts = async |name: &str| -> Option<(i16, i16, bool)> {
+            client
+                .query_opt(
+                    "SELECT i.indnkeyatts, i.indnatts, i.indisvalid
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = $1
+                       AND i.indrelid = 'search_index'::regclass",
+                    &[&name],
+                )
+                .await
+                .unwrap()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+        };
+
+        let before = search_index_definitions(&client).await;
+        let ref_def = before
+            .iter()
+            .find(|(name, _)| name == "idx_search_reference_pattern")
+            .expect("idx_search_reference_pattern exists before test")
+            .1
+            .clone();
+        let (other_name, other_def) = before
+            .iter()
+            .find(|(name, def)| {
+                name != "idx_search_reference_pattern"
+                    && name != "idx_search_resource"
+                    && !def.contains("UNIQUE")
+            })
+            .expect("fixture has another droppable search_index value index")
+            .clone();
+
+        // Deterministically stage pending deferred index rows with no active
+        // lock holder (matching an interrupted rebuild or end-of-rebuild
+        // interleaving where covering-index init acquires the exclusive lock
+        // before the last writer).
+        client
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS search_index_deferred_indexes (
+                    index_name TEXT PRIMARY KEY,
+                    definition TEXT NOT NULL,
+                    dropped_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )",
+            )
+            .await
+            .unwrap();
+        client
+            .batch_execute(&format!(
+                "DROP INDEX idx_search_reference_pattern; DROP INDEX \"{}\"",
+                other_name.replace('"', "\"\"")
+            ))
+            .await
+            .unwrap();
+        for (name, def) in [
+            ("idx_search_reference_pattern", ref_def.as_str()),
+            (other_name.as_str(), other_def.as_str()),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO search_index_deferred_indexes (index_name, definition)
+                     VALUES ($1, $2)",
+                    &[&name, &def],
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(deferred_index_rows(&client).await, 2);
+        assert_eq!(index_atts("idx_search_reference_pattern").await, None);
+        assert_eq!(index_atts(&other_name).await, None);
+
+        // First startup with covering_reference_index=true must atomically
+        // heal the pending deferred indexes under the exclusive lock and skip
+        // the covering upgrade for this startup (never stranding deferred rows).
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("covering init_schema must heal pending deferred indexes and skip upgrade");
+        assert_eq!(
+            deferred_index_rows(&client).await,
+            0,
+            "pending deferred indexes must be rebuilt, not stranded"
+        );
+        assert_eq!(
+            search_index_definitions(&client).await,
+            before,
+            "deferred indexes must be restored to their recorded definitions while covering upgrade is skipped"
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 4, true)),
+            "covering upgrade must be skipped on the startup that recovered pending deferred rows"
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None
+        );
+
+        // Subsequent startup sees no pending deferred rows and upgrades cleanly.
+        opt_in_backend
+            .init_schema()
+            .await
+            .expect("subsequent startup upgrades cleanly once deferred rows are recovered");
+        assert_eq!(
+            index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true))
+        );
+        assert_eq!(
+            index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None
+        );
+    }
 }

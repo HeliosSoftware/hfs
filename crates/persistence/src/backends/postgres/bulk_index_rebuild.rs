@@ -875,6 +875,152 @@ impl PostgresBackend {
         result
     }
 
+    /// Coordinates startup deferred-index healing and the opt-in covering
+    /// reference index upgrade (`HFS_PG_COVERING_REFERENCE_INDEX`) under the
+    /// exclusive `search_index` bulk-index-rebuild advisory lock, while still
+    /// running independent `patient_export_index` startup healing whenever
+    /// needed.
+    ///
+    /// - If another process holds the `search_index` bulk-rebuild window
+    ///   (shared or exclusive lock), logs a warning, heals any
+    ///   `patient_export_index` defer record when applicable, and returns
+    ///   `Ok(None)` so startup skips the covering upgrade without interfering
+    ///   with the active rebuild.
+    /// - If the exclusive `search_index` lock is acquired and
+    ///   `search_index_deferred_indexes` has pending `scope = 'search_index'`
+    ///   rows (or any rows in a legacy 3-column table without `scope`),
+    ///   rebuilds only `SCOPE_SEARCH_INDEX` while still holding the exclusive
+    ///   lock, releases the session, heals any `patient_export_index` defer
+    ///   record when applicable, logs a warning, and returns `Ok(None)` so the
+    ///   covering upgrade is skipped for this startup without stranding
+    ///   deferred `search_index` indexes.
+    /// - Persistent `scope = 'patient_export_index'` rows alone never skip the
+    ///   covering reference index upgrade: their independent startup healing
+    ///   runs (clearing orphaned records under `on_demand` or rebuilding
+    ///   concurrently under `deferred`/`eager` if unlocked), and
+    ///   `Ok(Some(session))` is returned so schema initialization upgrades
+    ///   `idx_search_reference_pattern` under the held `search_index` lock.
+    ///   Dropping the returned `ClientWrapper` closes the out-of-pool session
+    ///   and structurally releases the lock on every exit path.
+    pub(super) async fn prepare_covering_reference_index_upgrade(
+        &self,
+        build_patient_export_index: bool,
+        patient_export_index_mode: super::PostgresPatientExportIndexMode,
+    ) -> StorageResult<Option<deadpool_postgres::ClientWrapper>> {
+        let session = self.bulk_rebuild_session().await?;
+        if !Self::try_exclusive_bulk_rebuild_lock(&*session).await? {
+            tracing::warn!(
+                "covering reference index skipped: another bulk index rebuild holds the \
+                 search_index window"
+            );
+            drop(session);
+            if build_patient_export_index
+                && patient_export_index_mode != super::PostgresPatientExportIndexMode::Eager
+                && let Err(error) = self
+                    .heal_patient_export_index_record(patient_export_index_mode)
+                    .await
+            {
+                tracing::warn!(
+                    "could not heal deferred {SCOPE_PATIENT_EXPORT_INDEX} index left by an \
+                     interrupted run: {error}"
+                );
+            }
+            return Ok(None);
+        }
+
+        let table_exists = deferred_indexes_table_exists(&*session)
+            .await
+            .map_err(|e| internal_error(format!("covering reference index lock check: {e}")))?;
+
+        let (has_search_pending, has_patient_export_pending) = if table_exists {
+            let has_scope_column =
+                deferred_indexes_has_scope_column(&*session)
+                    .await
+                    .map_err(|e| {
+                        internal_error(format!("covering reference index scope check: {e}"))
+                    })?;
+            if has_scope_column {
+                let row = session
+                    .query_one(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM search_index_deferred_indexes WHERE scope = $1
+                         ),
+                         EXISTS (
+                             SELECT 1 FROM search_index_deferred_indexes WHERE scope = $2
+                         )",
+                        &[&SCOPE_SEARCH_INDEX, &SCOPE_PATIENT_EXPORT_INDEX],
+                    )
+                    .await
+                    .map_err(|e| {
+                        internal_error(format!("covering reference index deferred check: {e}"))
+                    })?;
+                (row.get::<_, bool>(0), row.get::<_, bool>(1))
+            } else {
+                // Legacy 3-column table without `scope`: every row is a
+                // `search_index` index.
+                let has_pending: bool = session
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM search_index_deferred_indexes)",
+                        &[],
+                    )
+                    .await
+                    .map_err(|e| {
+                        internal_error(format!("covering reference index deferred check: {e}"))
+                    })?
+                    .get(0);
+                (has_pending, false)
+            }
+        } else {
+            (false, false)
+        };
+
+        if has_search_pending {
+            let started = std::time::Instant::now();
+            let rebuilt = self
+                .rebuild_deferred_indexes_for_scope(SCOPE_SEARCH_INDEX)
+                .await;
+            let _ = session.batch_execute(&lock_sql("pg_advisory_unlock")).await;
+            drop(session);
+            if build_patient_export_index
+                && has_patient_export_pending
+                && let Err(error) = self
+                    .heal_patient_export_index_record(patient_export_index_mode)
+                    .await
+            {
+                tracing::warn!(
+                    "could not heal deferred {SCOPE_PATIENT_EXPORT_INDEX} index left by an \
+                     interrupted run: {error}"
+                );
+            }
+            return match rebuilt {
+                Ok(built) => {
+                    tracing::warn!(
+                        built,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "bulk index rebuild: rebuilt pending deferred {SCOPE_SEARCH_INDEX} indexes; \
+                         skipping covering reference index upgrade for this startup"
+                    );
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            };
+        }
+
+        if build_patient_export_index
+            && has_patient_export_pending
+            && let Err(error) = self
+                .heal_patient_export_index_record(patient_export_index_mode)
+                .await
+        {
+            tracing::warn!(
+                "could not heal deferred {SCOPE_PATIENT_EXPORT_INDEX} index left by an \
+                 interrupted run: {error}"
+            );
+        }
+
+        Ok(Some(session))
+    }
+
     /// Records and drops the patient export index for a bulk ingest, unless
     /// there is nothing worth rebuilding afterwards, or no attempt gets the
     /// `ACCESS EXCLUSIVE` lock `DROP INDEX` needs within `lock_timeout`
