@@ -48168,4 +48168,250 @@ mod postgres_integration {
         assert_fast_type_count_deltas_drain(&opt_in, &observer).await;
         assert_eq!(opt_in.count(&tenant, Some("Patient")).await.unwrap(), 1);
     }
+
+    /// Re-initializing with `HFS_PG_FAST_TYPE_COUNTS=true` must detect
+    /// disabled `trg_hfs_rtc_*` triggers (`tgenabled != 'O'`), drop and
+    /// reinstall all 4 enabled triggers cleanly (including when all 4 are
+    /// disabled so `enabled_count == 0` while `total_count == 4`), and
+    /// backfill exact counts. An unflagged peer (`fast_type_counts = false`)
+    /// must leave the 4 installed triggers intact.
+    #[tokio::test]
+    async fn postgres_integration_fast_type_counts_recovers_disabled_triggers_and_preserves_unflagged_peer()
+     {
+        use helios_persistence::core::ResourceStorage;
+        use std::collections::BTreeMap;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+
+        let trigger_counts = async || -> (i64, i64) {
+            let row = client
+                .query_one(
+                    "SELECT COUNT(*)::bigint,
+                            COUNT(*) FILTER (WHERE tgenabled = 'O')::bigint
+                     FROM pg_trigger
+                     WHERE tgrelid = 'resources'::regclass
+                       AND NOT tgisinternal
+                       AND tgname IN (
+                           'trg_hfs_rtc_insert',
+                           'trg_hfs_rtc_update',
+                           'trg_hfs_rtc_delete',
+                           'trg_hfs_rtc_truncate'
+                       )",
+                    &[],
+                )
+                .await
+                .unwrap();
+            (row.get(0), row.get(1))
+        };
+
+        let exact_counts = async |tenant_id: &str| -> BTreeMap<String, u64> {
+            client
+                .query(
+                    "SELECT resource_type, COUNT(*)::bigint
+                     FROM resources
+                     WHERE tenant_id = $1 AND is_deleted = FALSE
+                     GROUP BY resource_type",
+                    &[&tenant_id],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as u64))
+                .collect()
+        };
+
+        let opt_in = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(true);
+        opt_in.init_schema().await.unwrap();
+        assert_eq!(trigger_counts().await, (4, 4));
+
+        let tenant = create_tenant("rtc-disabled-triggers");
+        for id in ["p-1", "p-2"] {
+            opt_in
+                .create_or_update(
+                    &tenant,
+                    "Patient",
+                    id,
+                    json!({"resourceType": "Patient", "id": id}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        opt_in
+            .create_or_update(
+                &tenant,
+                "Observation",
+                "obs-1",
+                json!({"resourceType": "Observation", "id": "obs-1", "status": "final", "code": {"text": "x"}}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opt_in.count(&tenant, Some("Patient")).await.unwrap(), 2);
+        assert_eq!(opt_in.count(&tenant, Some("Observation")).await.unwrap(), 1);
+
+        // 1. Disable 1 trigger, mutate resources (create + delete), then re-init
+        //    with `fast_type_counts = true`.
+        client
+            .batch_execute("ALTER TABLE resources DISABLE TRIGGER trg_hfs_rtc_insert")
+            .await
+            .unwrap();
+        assert_eq!(trigger_counts().await, (4, 3));
+
+        // Create is missed by disabled insert trigger; delete still fires update trigger.
+        opt_in
+            .create_or_update(
+                &tenant,
+                "Patient",
+                "p-3",
+                json!({"resourceType": "Patient", "id": "p-3"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        opt_in.delete(&tenant, "Patient", "p-1").await.unwrap();
+        assert_eq!(
+            opt_in.count(&tenant, Some("Patient")).await.unwrap(),
+            1,
+            "counter should have drifted before re-init while trg_hfs_rtc_insert is disabled"
+        );
+        assert_eq!(
+            exact_counts(tenant.tenant_id().as_str()).await,
+            BTreeMap::from([("Observation".to_string(), 1), ("Patient".to_string(), 2)])
+        );
+
+        let reinit_one = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(true);
+        reinit_one.init_schema().await.unwrap();
+        assert_eq!(
+            trigger_counts().await,
+            (4, 4),
+            "re-init must reinstall all 4 triggers with tgenabled = 'O'"
+        );
+        let got_one: BTreeMap<String, u64> = reinit_one
+            .count_all_types(&tenant)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(got_one, exact_counts(tenant.tenant_id().as_str()).await);
+        assert_eq!(reinit_one.count(&tenant, Some("Patient")).await.unwrap(), 2);
+        assert_eq!(
+            reinit_one
+                .count(&tenant, Some("Observation"))
+                .await
+                .unwrap(),
+            1
+        );
+
+        // 2. Disable all 4 triggers (`total_count == 4`, `enabled_count == 0`),
+        //    mutate resources again, and re-init with `fast_type_counts = true`.
+        client
+            .batch_execute(
+                "ALTER TABLE resources DISABLE TRIGGER trg_hfs_rtc_insert;
+                 ALTER TABLE resources DISABLE TRIGGER trg_hfs_rtc_update;
+                 ALTER TABLE resources DISABLE TRIGGER trg_hfs_rtc_delete;
+                 ALTER TABLE resources DISABLE TRIGGER trg_hfs_rtc_truncate;",
+            )
+            .await
+            .unwrap();
+        assert_eq!(trigger_counts().await, (4, 0));
+
+        for id in ["p-4", "p-5"] {
+            reinit_one
+                .create_or_update(
+                    &tenant,
+                    "Patient",
+                    id,
+                    json!({"resourceType": "Patient", "id": id}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        reinit_one
+            .create_or_update(
+                &tenant,
+                "Observation",
+                "obs-2",
+                json!({"resourceType": "Observation", "id": "obs-2", "status": "final", "code": {"text": "y"}}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        reinit_one.delete(&tenant, "Patient", "p-2").await.unwrap();
+        assert_eq!(
+            reinit_one.count(&tenant, Some("Patient")).await.unwrap(),
+            2,
+            "counter should be stale while all 4 triggers are disabled"
+        );
+        assert_eq!(
+            exact_counts(tenant.tenant_id().as_str()).await,
+            BTreeMap::from([("Observation".to_string(), 2), ("Patient".to_string(), 3)])
+        );
+
+        let reinit_all = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(true);
+        reinit_all.init_schema().await.unwrap();
+        assert_eq!(
+            trigger_counts().await,
+            (4, 4),
+            "re-init must drop disabled triggers (total_count > 0) and reinstall all 4 enabled"
+        );
+        let got_all: BTreeMap<String, u64> = reinit_all
+            .count_all_types(&tenant)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(got_all, exact_counts(tenant.tenant_id().as_str()).await);
+        assert_eq!(reinit_all.count(&tenant, Some("Patient")).await.unwrap(), 3);
+        assert_eq!(
+            reinit_all
+                .count(&tenant, Some("Observation"))
+                .await
+                .unwrap(),
+            2
+        );
+
+        // 3. An unflagged peer (`fast_type_counts = false`) leaves all 4
+        //    installed enabled triggers intact, and writes through the peer
+        //    continue updating fast counts for opted-in peers.
+        let unflagged_peer = PostgresBackend::new(default_backend.config().clone())
+            .await
+            .unwrap()
+            .with_fast_type_counts(false);
+        unflagged_peer.init_schema().await.unwrap();
+        assert_eq!(
+            trigger_counts().await,
+            (4, 4),
+            "unflagged peer must leave the 4 installed triggers intact"
+        );
+        unflagged_peer
+            .create_or_update(
+                &tenant,
+                "Patient",
+                "p-peer",
+                json!({"resourceType": "Patient", "id": "p-peer"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unflagged_peer
+                .count(&tenant, Some("Patient"))
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(reinit_all.count(&tenant, Some("Patient")).await.unwrap(), 4);
+    }
 }

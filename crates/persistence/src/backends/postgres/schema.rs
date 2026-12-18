@@ -7063,11 +7063,15 @@ async fn table_exists_in_current_schema(
     Ok(row.get(0))
 }
 
-async fn count_fast_type_counts_triggers(client: &deadpool_postgres::Client) -> StorageResult<i64> {
+async fn count_fast_type_counts_triggers(
+    client: &deadpool_postgres::Client,
+) -> StorageResult<(i64, i64)> {
     let names: Vec<&str> = FAST_TYPE_COUNTS_TRIGGERS.to_vec();
     let row = client
         .query_one(
-            "SELECT COUNT(*)::bigint FROM pg_trigger
+            "SELECT COUNT(*)::bigint,
+                    COUNT(*) FILTER (WHERE tgenabled = 'O')::bigint
+             FROM pg_trigger
              WHERE tgrelid = 'resources'::regclass
                AND NOT tgisinternal
                AND tgname = ANY($1::text[])",
@@ -7075,7 +7079,7 @@ async fn count_fast_type_counts_triggers(client: &deadpool_postgres::Client) -> 
         )
         .await
         .map_err(|e| pg_error(format!("inspect fast type counts triggers: {e}")))?;
-    Ok(row.get(0))
+    Ok((row.get(0), row.get(1)))
 }
 
 const FAST_TYPE_COUNTS_LOCK_TIMEOUT: &str = "5s";
@@ -7188,8 +7192,9 @@ async fn ensure_fast_type_counts(client: &mut deadpool_postgres::Client) -> bool
                 return false;
             }
         };
-    let existing_triggers = match count_fast_type_counts_triggers(client).await {
-        Ok(count) => count,
+    let (existing_triggers, enabled_triggers) = match count_fast_type_counts_triggers(client).await
+    {
+        Ok(counts) => counts,
         Err(error) => {
             tracing::warn!(
                 %error,
@@ -7236,7 +7241,7 @@ async fn ensure_fast_type_counts(client: &mut deadpool_postgres::Client) -> bool
                 return false;
             }
         };
-        if ready && existing_triggers == FAST_TYPE_COUNTS_TRIGGERS.len() as i64 {
+        if ready && enabled_triggers == FAST_TYPE_COUNTS_TRIGGERS.len() as i64 {
             return true;
         }
     }
