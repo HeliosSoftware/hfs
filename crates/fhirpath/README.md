@@ -18,6 +18,7 @@ An open test server is available at https://fhirpath.heliossoftware.com/ for exp
  - [Features Implemented](#features-implemented)
    - [Expressions](#expressions)
    - [Functions](#functions)
+   - [Regular Expression Size Limit](#regular-expression-size-limit)
    - [Operations](#operations)
    - [Aggregates](#aggregates)
    - [Lexical Elements](#lexical-elements)
@@ -416,9 +417,9 @@ The SQL on FHIR specification leverages FHIRPath to define flattened tabular vie
     *   [upper()](https://hl7.org/fhirpath/2025Jan/#upper--string): ✅
     *   [lower()](https://hl7.org/fhirpath/2025Jan/#lower--string): ✅
     *   [replace()](https://hl7.org/fhirpath/2025Jan/#replacepattern--string-substitution--string--string): ✅
-    *   [matches()](https://hl7.org/fhirpath/2025Jan/#matchesregex--string--boolean): ✅ (Including optional `flags` parameter: `s`, `m`, `i`, `x`)
-    *   [matchesFull()](https://hl7.org/fhirpath/2025Jan/#matchesfullregex--string--boolean) (STU): ✅ (Including optional `flags` parameter)
-    *   [replaceMatches()](https://hl7.org/fhirpath/2025Jan/#replacematchesregex--string-substitution-string--string): ✅ (Including optional `flags` parameter)
+    *   [matches()](https://hl7.org/fhirpath/2025Jan/#matchesregex--string--boolean): ✅ (Including optional `flags` parameter: `s`, `m`, `i`, `x`). Caps the compiled pattern at 1 MiB, see [Regular Expression Size Limit](#regular-expression-size-limit).
+    *   [matchesFull()](https://hl7.org/fhirpath/2025Jan/#matchesfullregex--string--boolean) (STU): ✅ (Including optional `flags` parameter). Caps the compiled pattern at 1 MiB, see [Regular Expression Size Limit](#regular-expression-size-limit).
+    *   [replaceMatches()](https://hl7.org/fhirpath/2025Jan/#replacematchesregex--string-substitution-string--string): ✅ (Including optional `flags` parameter). Caps the compiled pattern at 1 MiB, see [Regular Expression Size Limit](#regular-expression-size-limit).
     *   [length()](https://hl7.org/fhirpath/2025Jan/#length--integer): ✅
     *   [toChars()](https://hl7.org/fhirpath/2025Jan/#tochars--collection): ✅
     *   [encode()](https://hl7.org/fhirpath/2025Jan/#encodeformat--string--string): ✅
@@ -457,6 +458,30 @@ The SQL on FHIR specification leverages FHIRPath to define flattened tabular vie
 *   [Date and Time Interval Functions](https://hl7.org/fhirpath/2025Jan/#date-and-time-interval-functions) (STU)
     *   [duration()](https://hl7.org/fhirpath/2025Jan/#durationvalue-date--datetime--time-precision-identifier-integer): ✅
     *   [difference()](https://hl7.org/fhirpath/2025Jan/#differencevalue-date--datetime--time-precision-identifier-integer): ✅
+
+### Regular Expression Size Limit
+
+The `matches()`, `matchesFull()`, and `replaceMatches()` functions compile the caller's pattern with the Rust `regex` crate and cap the compiled program at 1 MiB (1,048,576 bytes), one tenth of the crate's 10 MiB default. The evaluator also caps the lazy DFA cache at 1 MiB. A pattern whose compiled program goes over the cap never runs, and the evaluator returns this error.
+
+```text
+Invalid Regex: regular expression compiles to more than 1048576 bytes; use a simpler pattern, for example ASCII classes such as [A-Za-z0-9] in place of \w or \d, or shorter counted repetitions
+```
+
+On `fhirpath-server` the same failure comes back as an HTTP 422 `OperationOutcome`.
+
+A Unicode class such as `\w`, `\d`, `\s`, `\p{L}`, or `.` compiles to tens of kilobytes. A counted repetition multiplies that size, so even a short pattern can go over the cap. The patterns below compile under the crate's 10 MiB default, and the 1 MiB cap refuses them.
+
+| Refused pattern | ASCII rewrite that compiles |
+|-----------------|-----------------------------|
+| `\w{1,100}` | `[A-Za-z0-9_]{1,100}` |
+| `\d{1,100}` | `[0-9]{1,100}` |
+| `\s{1,100}` | `[ \t\r\n]{1,100}` |
+| `\p{L}{1,50}` | `[A-Za-z]{1,50}` for Latin text |
+| `^\w{1,64}$` | `^[A-Za-z0-9_]{1,64}$` |
+
+Rewrite each Unicode class as the ASCII class that matches the characters you expect. A wide match such as `.{1,2000}` has no ASCII shorthand, so lower the repetition count or bound the match with an explicit ASCII class.
+
+The cap applies wherever these three functions run. That covers `fhirpath-cli` and `fhirpath-server`, and it covers the same functions inside `hfs` and `sof-server` during search parameter extraction, FHIRPath Patch, validator invariants, SQL on FHIR ViewDefinitions, and subscription filters.
 
 ### [Operations](https://hl7.org/fhirpath/2025Jan/#operations)
     

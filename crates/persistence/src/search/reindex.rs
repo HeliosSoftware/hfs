@@ -283,6 +283,30 @@ pub trait ReindexSource: Send + Sync {
         resource_type: &str,
     ) -> StorageResult<u64>;
 
+    /// Estimates how many resources of `resource_type` this source will walk,
+    /// when it can tell without reading them.
+    ///
+    /// Only an operation that opted into estimated totals asks
+    /// ([`ReindexOperation::with_estimate_total`]). Its time-scoped
+    /// (`updated_since`) runs then ask for one per type before their first
+    /// page, so the job reports a total from the start without waiting on
+    /// [`Self::count_resources`]: right after a large load an exact count of
+    /// the window can outlast the rebuild it announces. The figure only sizes
+    /// progress, and the run replaces it with what it processed when it
+    /// completes, so it may be off in either direction.
+    ///
+    /// `Ok(None)`, the default, says the source has no cheap estimate; the
+    /// driver then counts. An `Err` is logged and leaves the type's size
+    /// unknown (`0`); unlike a failed count, it does not fail the run.
+    async fn estimate_resources(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+    ) -> StorageResult<Option<u64>> {
+        let _ = (tenant, resource_type);
+        Ok(None)
+    }
+
     /// Fetches a page of resources for reindexing.
     ///
     /// `cursor` is an opaque, backend-defined continuation token from the
@@ -327,6 +351,19 @@ pub trait ReindexSource: Send + Sync {
     fn may_prefetch_page(&self, cursor: &str) -> bool {
         let _ = cursor;
         false
+    }
+
+    /// [`Self::may_prefetch_page`] for an operation that opted into
+    /// time-scoped parallelism (`HFS_REINDEX_TIME_SCOPED_PARALLEL`): the
+    /// driver asks this method instead, and only then.
+    ///
+    /// The default gives the same answer, so a source prefetches alike with
+    /// and without the opt-in. A source overrides it to allow prefetch only
+    /// under the opt-in: PostgreSQL's time-scoped view does, and leaves its
+    /// `may_prefetch_page` at `false`. MongoDB's time-scoped view, whose
+    /// `may_prefetch_page` already allows a whole-type window, does not.
+    fn may_prefetch_time_scoped_page(&self, cursor: &str) -> bool {
+        self.may_prefetch_page(cursor)
     }
 
     /// Fetches the page at `cursor` ahead of time, while the driver is still
@@ -447,6 +484,56 @@ pub trait ReindexSource: Send + Sync {
             capability: "time-scoped reindex".to_string(),
         }
         .into())
+    }
+
+    /// Splits `resource_type` into up to `streams` disjoint sub-sources that
+    /// partition every live resource this source would yield for
+    /// `resource_type`, each runnable concurrently on its own page stream.
+    ///
+    /// An empty vector tells the driver to fall back to
+    /// [`Self::id_range_boundaries`] (or a single stream when that is also
+    /// empty). Sources that page in `last_updated` order — such as time-scoped
+    /// views — override this to partition by disjoint half-open timestamp
+    /// windows, preserving sequential heap locality while enabling multi-stream
+    /// parallelism.
+    async fn stream_partitions(
+        self: Arc<Self>,
+        tenant: &TenantContext,
+        resource_type: &str,
+        streams: usize,
+        min_per_stream: u64,
+    ) -> StorageResult<Vec<Arc<dyn ReindexSource>>> {
+        let _ = (tenant, resource_type, streams, min_per_stream);
+        Ok(Vec::new())
+    }
+
+    /// Reports whether every live resource of `resource_type` has
+    /// `last_updated >= since`, enabling O(1) detection of whole-type coverage
+    /// on time-scoped runs (e.g., an initial corpus load). Returns `Ok(None)`
+    /// when the source does not expose a cheap time-index probe.
+    async fn covers_all_since(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        since: DateTime<Utc>,
+    ) -> StorageResult<Option<bool>> {
+        let _ = (tenant, resource_type, since);
+        Ok(None)
+    }
+
+    /// Reports whether `(tenant, resource_types, since)` covers every live
+    /// resource across EVERY resource type and EVERY tenant in the store,
+    /// enabling safe global bulk index drop/rebuild on time-scoped initial
+    /// loads. Returns `Ok(None)` when the source cannot prove whole-store
+    /// coverage cheaply.
+    async fn covers_all_store_since(
+        &self,
+        tenant: &TenantContext,
+        resource_types: &[String],
+        since: DateTime<Utc>,
+    ) -> StorageResult<Option<bool>> {
+        let _ = (tenant, resource_types, since);
+        Ok(None)
     }
 }
 
@@ -904,13 +991,16 @@ pub struct ReindexRequest {
     /// what that manifest wrote instead of its whole types, tenant-wide: a
     /// resource stamped earlier was indexed by its own write or by an
     /// earlier rebuild, so the index ends up identical and the run costs the
-    /// manifest's size rather than the tenant's. The source scopes its count
-    /// and every page by `last_updated` (SQLite and PostgreSQL already page
-    /// in that order; MongoDB starts its walk at a catch-up round floor). A
-    /// source without a time index refuses the request
-    /// ([`ReindexError::Unsupported`]); the automatic coordinator then falls
-    /// back to the whole types. Cannot be combined with clearing, named
-    /// resources, an id range or a bulk index rebuild.
+    /// manifest's size rather than the tenant's. The source scopes every
+    /// page by `last_updated` (SQLite and PostgreSQL already page in that
+    /// order; MongoDB starts its walk at a catch-up round floor), and its
+    /// count too, which sizes the job unless the operation opted into an
+    /// estimate ([`ReindexOperation::with_estimate_total`]). A source without a
+    /// time index refuses the request ([`ReindexError::Unsupported`]); the
+    /// automatic coordinator then falls back to the whole types. Cannot be
+    /// combined with clearing, named resources, an id range or (unless the
+    /// operation opts in via [`ReindexOperation::with_bulk_index_rebuild_since`])
+    /// a bulk index rebuild.
     #[serde(default)]
     pub updated_since: Option<DateTime<Utc>>,
 }
@@ -1028,6 +1118,13 @@ impl ReindexRequest {
     /// Rejects option combinations that cannot run as asked (#1739).
     /// [`ReindexOperation::start`] calls it before a job id is issued.
     pub fn validate(&self) -> Result<(), ReindexError> {
+        self.validate_with_bulk_index_rebuild_since(false)
+    }
+
+    fn validate_with_bulk_index_rebuild_since(
+        &self,
+        allow_bulk_index_rebuild_since: bool,
+    ) -> Result<(), ReindexError> {
         let invalid = |message: &str| {
             Err(ReindexError::InvalidRequest {
                 message: message.to_string(),
@@ -1050,9 +1147,11 @@ impl ReindexRequest {
         }
         if self.updated_since.is_some() {
             // Clearing a type and then rebuilding only part of it would lose
-            // the rest; named resources and id ranges are scopes of their
-            // own; dropping every value index for a slice of a type costs a
-            // pass over the whole index (#945 L3).
+            // the rest; named resources and id ranges are scopes of their own;
+            // dropping every value index for a slice of a type costs a pass
+            // over the whole index (#945 L3) unless the operator explicitly
+            // opts into `HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE` (and the
+            // run then finds its window covers the whole store).
             if self.clear_existing || self.clear_only {
                 return invalid("updatedSince cannot be combined with clearExisting or clearOnly");
             }
@@ -1062,7 +1161,7 @@ impl ReindexRequest {
             if self.id_range().is_some() {
                 return invalid("updatedSince cannot be combined with idStart/idEnd");
             }
-            if self.bulk_index_rebuild {
+            if self.bulk_index_rebuild && !allow_bulk_index_rebuild_since {
                 return invalid("updatedSince cannot be combined with a bulk index rebuild");
             }
         }
@@ -1634,6 +1733,10 @@ pub(crate) struct AutomaticRunOptions {
     pub(crate) batch_size: u32,
     /// `ReindexRequest::bulk_index_rebuild` for the runs the hook starts.
     pub(crate) bulk_index_rebuild: bool,
+    /// Opt-in (`HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE`, default `false`):
+    /// allow `bulk_index_rebuild` on time-scoped (`updated_since`) type
+    /// generations. When off, time-scoped generations keep value indexes live.
+    pub(crate) bulk_index_rebuild_since: bool,
     /// `ReindexRequest::batch_bytes` for the runs the hook starts.
     pub(crate) batch_bytes: u64,
     /// `ReindexRequest::streams` for the runs the hook starts (`0` = auto).
@@ -1645,6 +1748,7 @@ impl Default for AutomaticRunOptions {
         Self {
             batch_size: DEFERRED_REINDEX_BATCH_SIZE,
             bulk_index_rebuild: false,
+            bulk_index_rebuild_since: false,
             batch_bytes: 0,
             streams: 0,
         }
@@ -1914,6 +2018,24 @@ pub struct ReindexOperation {
     /// Page byte cap for runs whose request sets none (`batch_bytes == 0`),
     /// which is every manual `$reindex`. 0 leaves such runs uncapped.
     default_batch_bytes: u64,
+    /// Whether a time-scoped run may size its job from its source's estimate
+    /// instead of counting before the first page
+    /// (`HFS_REINDEX_ESTIMATE_TOTAL`). Off by default: every run then counts,
+    /// and its total is exact from the start.
+    estimate_total: bool,
+    /// Opt-in (`HFS_REINDEX_TIME_SCOPED_PARALLEL`, default `false`): allow
+    /// time-scoped (`updated_since`) runs to use multi-stream splitting
+    /// (`stream_partitions`) and the page prefetching of
+    /// `may_prefetch_time_scoped_page`. When off, time-scoped runs stay on one
+    /// stream and prefetch only where `may_prefetch_page` allows, so their
+    /// connections, memory and write order are what they were without the
+    /// setting.
+    time_scoped_parallel: bool,
+    /// Opt-in (`HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE`, default `false`):
+    /// allow `bulk_index_rebuild` on time-scoped (`updated_since`) runs. When
+    /// off, a request that combines `updated_since` and `bulk_index_rebuild`
+    /// is rejected, as [`ReindexRequest::validate`] always rejects it.
+    bulk_index_rebuild_since: bool,
 }
 
 impl ReindexOperation {
@@ -1952,7 +2074,59 @@ impl ReindexOperation {
             progress_interval: REINDEX_PROGRESS_INTERVAL,
             prefetch: true,
             default_batch_bytes: 0,
+            estimate_total: false,
+            time_scoped_parallel: false,
+            bulk_index_rebuild_since: false,
         }
+    }
+
+    /// Opts into allowing `bulk_index_rebuild` on time-scoped (`updated_since`)
+    /// runs (`HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE`, default `false`).
+    pub fn with_bulk_index_rebuild_since(mut self, on: bool) -> Self {
+        self.bulk_index_rebuild_since = on;
+        self
+    }
+
+    /// Whether time-scoped (`updated_since`) runs may use `bulk_index_rebuild`
+    /// (see [`Self::with_bulk_index_rebuild_since`]).
+    pub fn bulk_index_rebuild_since(&self) -> bool {
+        self.bulk_index_rebuild_since
+    }
+
+    /// Opts into multi-stream splitting and page prefetching on time-scoped
+    /// (`updated_since`) runs (`HFS_REINDEX_TIME_SCOPED_PARALLEL`, default
+    /// `false`). When off, time-scoped runs stay on one stream and prefetch
+    /// only where [`ReindexSource::may_prefetch_page`] allows, within the
+    /// connection, memory and write-order bounds they had without the setting.
+    pub fn with_time_scoped_parallel(mut self, on: bool) -> Self {
+        self.time_scoped_parallel = on;
+        self
+    }
+
+    /// Whether time-scoped (`updated_since`) runs may use multi-stream
+    /// splitting and page prefetching (see [`Self::with_time_scoped_parallel`]).
+    pub fn time_scoped_parallel(&self) -> bool {
+        self.time_scoped_parallel
+    }
+
+    /// Lets a time-scoped (`updated_since`) run size its job from what its
+    /// source estimates ([`ReindexSource::estimate_resources`]) instead of
+    /// counting its window before the first page
+    /// (`HFS_REINDEX_ESTIMATE_TOTAL`). The job's total is then approximate: it
+    /// rises with the run once more has been processed than was estimated,
+    /// and becomes what the run processed when it completes.
+    ///
+    /// Off by default: every run counts before its first page, so `total`
+    /// and `percentage` are exact from the start.
+    pub fn with_estimate_total(mut self, on: bool) -> Self {
+        self.estimate_total = on;
+        self
+    }
+
+    /// Whether time-scoped runs may size their job from an estimate (see
+    /// [`Self::with_estimate_total`]).
+    pub fn estimate_total(&self) -> bool {
+        self.estimate_total
     }
 
     /// Sets the page byte cap that applies to a run whose request carries no
@@ -2057,7 +2231,7 @@ impl ReindexOperation {
         agent: Option<String>,
     ) -> Result<(String, oneshot::Receiver<()>), ReindexError> {
         let mut request = request;
-        request.validate()?;
+        request.validate_with_bulk_index_rebuild_since(self.bulk_index_rebuild_since)?;
         if request.batch_bytes == 0 {
             request.batch_bytes = self.default_batch_bytes;
         }
@@ -2130,6 +2304,8 @@ impl ReindexOperation {
         let audit = self.audit.clone();
         let progress_interval = self.progress_interval;
         let prefetch = self.prefetch;
+        let estimate_total = self.estimate_total;
+        let time_scoped_parallel = self.time_scoped_parallel;
         let job_id_clone = job_id.clone();
         let audit_tenant = tenant.tenant_id().as_str().to_string();
         let (task_exit_tx, task_exit_rx) = oneshot::channel();
@@ -2152,6 +2328,8 @@ impl ReindexOperation {
                 cancel_rx,
                 progress_interval,
                 prefetch,
+                estimate_total,
+                time_scoped_parallel,
             ))
             .catch_unwind()
             .await;
@@ -2375,11 +2553,17 @@ impl GenerationScope {
     fn request(&self, options: AutomaticRunOptions) -> ReindexRequest {
         match self {
             Self::Types { types, since } => ReindexRequest::for_types(types.clone())
-                // A time-scoped rebuild never drops the value indexes:
+                // A time-scoped rebuild does not drop the value indexes:
                 // building them again costs a pass over the whole index, out
                 // of proportion for one manifest's rows, and search on the
                 // store would be unindexed for everyone meanwhile (#945 L3).
-                .with_bulk_index_rebuild(options.bulk_index_rebuild && since.is_none())
+                // `HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE` lets it ask; the
+                // run then drops them only if its window covers every live
+                // row of the store (see `run_reindex`).
+                .with_bulk_index_rebuild(
+                    options.bulk_index_rebuild
+                        && (since.is_none() || options.bulk_index_rebuild_since),
+                )
                 .with_updated_since(*since),
             // Dropping and rebuilding a writer's value indexes costs a pass
             // over its whole index: out of proportion for a handful of ids.
@@ -3147,6 +3331,7 @@ async fn write_resource_batch(
     resources: &[StoredResource],
     extra_processed: u64,
     metadata: Option<MetadataOnly>,
+    total_is_estimated: bool,
 ) -> BatchOutcome {
     if let Some(metadata) = metadata {
         return write_metadata_batch(
@@ -3159,6 +3344,7 @@ async fn write_resource_batch(
             resources,
             extra_processed,
             metadata,
+            total_is_estimated,
         )
         .await;
     }
@@ -3221,6 +3407,13 @@ async fn write_resource_batch(
     let mut jobs_guard = jobs.write();
     if let Some(progress) = jobs_guard.get_mut(job_id) {
         progress.processed_resources += resources.len() as u64 + extra_processed;
+        // A run sized by an estimate raises its total once it has processed
+        // more than that, so `percentage()` stays at or below 100 and a run
+        // that stops early never reports more processed than its total. A
+        // counted total is left as it is.
+        if total_is_estimated {
+            progress.total_resources = progress.total_resources.max(progress.processed_resources);
+        }
         progress.entries_created += entries;
         merge_parameter_tallies(
             &mut progress.parameter_warnings,
@@ -3254,6 +3447,7 @@ async fn write_metadata_batch(
     resources: &[StoredResource],
     extra_processed: u64,
     metadata: MetadataOnly,
+    total_is_estimated: bool,
 ) -> BatchOutcome {
     let mut batch = BatchOutcome {
         page_resources: resources.len(),
@@ -3302,6 +3496,9 @@ async fn write_metadata_batch(
     let mut jobs_guard = jobs.write();
     if let Some(progress) = jobs_guard.get_mut(job_id) {
         progress.processed_resources += resources.len() as u64 + extra_processed;
+        if total_is_estimated {
+            progress.total_resources = progress.total_resources.max(progress.processed_resources);
+        }
         progress.metadata_updated += updated;
         merge_parameter_tallies(
             &mut progress.parameter_warnings,
@@ -3647,7 +3844,8 @@ fn log_job_started(
 /// iteration begins. Field order: `tenant, job_id, resource_type, type_index,
 /// types, type_total, elapsed_ms, streams`. `type_index` is the type's 1-based
 /// position in the run's order; `type_total` is that type's resource count
-/// from the initial count (or the number of distinct named ids). `elapsed_ms`
+/// from the initial count or estimate (or the number of distinct named ids, or
+/// `0` when an estimate could not be obtained). `elapsed_ms`
 /// is the job clock (time since entry into `run_reindex`) at this line, never
 /// the type's own clock. `streams` is the page streams this type runs on:
 /// one, or the id ranges its source split it into. Fields are appended only,
@@ -3995,15 +4193,20 @@ pub fn auto_reindex_streams() -> usize {
 
 /// The streams a run gets: the request's choice (or the automatic one),
 /// capped by every writer's [`ReindexTarget::max_streams`]; one for a run
-/// with an id range (already one range), named resources (fetched by id) or
-/// an `updated_since` floor. A time-scoped run is a manifest's worth of
-/// resources, not a tenant's, so one stream is enough; it also keeps the
-/// since views (which narrow by `last_updated`, not by id) out of
-/// [`ReindexSource::with_id_range`], which they do not compose with.
-fn resolve_streams(request: &ReindexRequest, writers: &[Arc<dyn ReindexTarget>]) -> usize {
+/// with an id range (already one range), named resources (fetched by id), or
+/// an `updated_since` floor unless `time_scoped_parallel` is opted into.
+/// When `time_scoped_parallel` is on, time-scoped runs participate in
+/// multi-stream splitting through [`ReindexSource::stream_partitions`]; a
+/// source that cannot split falls back cleanly to a single stream inside
+/// [`stream_sources`].
+fn resolve_streams(
+    request: &ReindexRequest,
+    writers: &[Arc<dyn ReindexTarget>],
+    time_scoped_parallel: bool,
+) -> usize {
     if request.id_range().is_some()
         || request.resource_ids.is_some()
-        || request.updated_since.is_some()
+        || (request.updated_since.is_some() && !time_scoped_parallel)
     {
         return 1;
     }
@@ -4023,7 +4226,10 @@ fn resolve_streams(request: &ReindexRequest, writers: &[Arc<dyn ReindexTarget>])
 /// Turns a source's split points into the id ranges of a type's streams:
 /// `[None, b₁)`, `[b₁, b₂)`, …, `[bₙ, None)` over the first `streams − 1`
 /// distinct, non-empty boundaries in byte order. Empty when there are none.
-fn id_ranges_from_boundaries(boundaries: Vec<String>, streams: usize) -> Vec<ReindexIdRange> {
+pub(crate) fn id_ranges_from_boundaries(
+    boundaries: Vec<String>,
+    streams: usize,
+) -> Vec<ReindexIdRange> {
     let mut bounds: Vec<String> = boundaries
         .into_iter()
         .filter(|bound| !bound.is_empty())
@@ -4075,12 +4281,18 @@ struct RunShared {
     /// The manager's prefetch policy (`HFS_REINDEX_PREFETCH`, #1250); the
     /// source still decides per cursor.
     prefetch: bool,
+    /// Opt-in (`HFS_REINDEX_TIME_SCOPED_PARALLEL`, default `false`): allow
+    /// sources that gate time-scoped page prefetch behind this flag to overlap
+    /// page fetches with writes.
+    time_scoped_parallel: bool,
     /// A metadata-only run's options (#2008); `None` for a rebuild.
     metadata: Option<MetadataOnly>,
     /// A `clearExisting` run that rebuilds (#2278): pages drop the entries a
     /// non-replacing writer would keep, and named batches drop the entries of
     /// ids the source no longer holds.
     clear_existing: bool,
+    /// Whether this run opted into estimated totals (`HFS_REINDEX_ESTIMATE_TOTAL=true`).
+    total_is_estimated: bool,
 }
 
 impl RunShared {
@@ -4210,7 +4422,11 @@ async fn run_page_stream(
         // allow it.
         if shared.prefetch
             && let Some(next) = page.next_cursor.as_deref()
-            && source.may_prefetch_page(next)
+            && if shared.time_scoped_parallel {
+                source.may_prefetch_time_scoped_page(next)
+            } else {
+                source.may_prefetch_page(next)
+            }
         {
             prefetched = Some(PrefetchedPage::spawn(
                 source.clone(),
@@ -4265,6 +4481,7 @@ async fn run_page_stream(
             &page.resources,
             page.skipped.len() as u64,
             shared.metadata,
+            shared.total_is_estimated,
         )
         .await;
         let tracked = shared.track_failed_pages(&batch_outcome);
@@ -4373,6 +4590,7 @@ async fn run_named_batches(
             &resources,
             missing,
             shared.metadata,
+            shared.total_is_estimated,
         )
         .await;
         let tracked = shared.track_failed_pages(&batch_outcome);
@@ -4393,10 +4611,11 @@ async fn run_named_batches(
     Ok(())
 }
 
-/// The sources of a type's streams: the whole type on one, or an id-range
-/// view per stream when the source offers split points for it. A source
-/// that cannot split (an error, or a refused ranged view) costs the type
-/// its parallelism, never its rebuild.
+/// The sources of a type's streams: the source's own [`ReindexSource::stream_partitions`]
+/// (such as disjoint timestamp windows for time-scoped views), else id-range
+/// views when the source offers split points for it, else the whole type on one
+/// stream. A source that cannot split (an error, or a refused ranged view)
+/// costs the type its parallelism, never its rebuild.
 async fn stream_sources(
     shared: &RunShared,
     source: &Arc<dyn ReindexSource>,
@@ -4407,6 +4626,24 @@ async fn stream_sources(
         return vec![source.clone()];
     }
     let min_per_stream = u64::from(shared.page_limit.max(1)) * MIN_PAGES_PER_STREAM;
+    match source
+        .clone()
+        .stream_partitions(&shared.tenant, resource_type, streams, min_per_stream)
+        .await
+    {
+        Ok(partitions) if partitions.len() >= 2 => return partitions,
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(
+                tenant = %shared.tenant_label,
+                job_id = %shared.job_id,
+                resource_type,
+                error = %error,
+                "reindex could not partition the type across streams; rebuilding it on one stream"
+            );
+            return vec![source.clone()];
+        }
+    }
     let boundaries = match source
         .id_range_boundaries(&shared.tenant, resource_type, streams, min_per_stream)
         .await
@@ -4444,6 +4681,49 @@ async fn stream_sources(
         }
     }
     sources
+}
+
+/// Whether every live resource of each of `types` was stored at or after
+/// `since`, so that a run with that time floor still walks the types whole.
+/// One probe per type, stopping at the first type that is not covered. A
+/// source that cannot tell, or whose probe fails, counts as not covered.
+async fn window_covers_types(
+    source: &Arc<dyn ReindexSource>,
+    tenant: &TenantContext,
+    types: &[String],
+    since: DateTime<Utc>,
+) -> bool {
+    for resource_type in types {
+        let covered = source.covers_all_since(tenant, resource_type, since).await;
+        if !matches!(covered, Ok(Some(true))) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `(tenant, types, since)` covers every live resource across every
+/// resource type and every tenant in the store, so that a time-scoped run is
+/// safe to drop and rebuild global search/FTS indexes. A source that cannot
+/// tell, or whose probe fails, counts as not covered.
+async fn window_covers_store(
+    source: &Arc<dyn ReindexSource>,
+    tenant: &TenantContext,
+    types: &[String],
+    since: DateTime<Utc>,
+) -> bool {
+    match source.covers_all_store_since(tenant, types, since).await {
+        Ok(Some(true)) => true,
+        Ok(Some(false)) | Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(
+                tenant = %tenant.tenant_id(),
+                error = %e,
+                "covers_all_store_since probe failed; keeping indexes live"
+            );
+            false
+        }
+    }
 }
 
 /// Rebuilds one type on its streams, each over one of `sources`. One stream
@@ -4526,6 +4806,8 @@ async fn run_reindex(
     cancel_rx: watch::Receiver<bool>,
     progress_interval: Duration,
     prefetch: bool,
+    estimate_total: bool,
+    time_scoped_parallel: bool,
 ) {
     let run_started = Instant::now();
     let perf_run = crate::perf::enabled().then(|| (Instant::now(), crate::perf::snapshot()));
@@ -4577,15 +4859,13 @@ async fn run_reindex(
     // Determine resource types to process, remembering whether the request
     // named them so that clearing stays within that scope.
     let type_scoped = request.resource_types.is_some();
-    // Whether the run rebuilds every resource of its types (see
-    // `ReindexTarget::reindex_run_completed`). `bulkIndexRebuild` and
-    // `clearExisting` rebuild every resource like any other run. A run scoped
-    // by `updatedSince` rebuilds only its window, not the whole type.
-    let rebuilds_whole_types = request.search_param_urls.is_none()
+    // Whether the run pages every resource of its types, unless a time floor
+    // narrows it: `bulkIndexRebuild` and `clearExisting` rebuild every
+    // resource like any other run.
+    let pages_whole_types = request.search_param_urls.is_none()
         && request.resource_ids.is_none()
         && request.id_start.is_none()
         && request.id_end.is_none()
-        && request.updated_since.is_none()
         && !request.clear_only
         && !request.metadata_only;
     // A metadata-only run writes through the writers that keep metadata, and
@@ -4656,6 +4936,44 @@ async fn run_reindex(
         &resource_types
     };
 
+    // Whether the run rebuilds every resource of its types (see
+    // `ReindexTarget::reindex_run_completed`). A run scoped by `updatedSince`
+    // rebuilds only its window unless `time_scoped_parallel` is opted into and
+    // nothing in its types is older than the floor. Without the opt-in no
+    // `covers_all_since` probe runs and no run is promoted to whole types.
+    let rebuilds_whole_types = pages_whole_types
+        && match request.updated_since {
+            None => true,
+            Some(since) => {
+                time_scoped_parallel
+                    && !paged_types.is_empty()
+                    && window_covers_types(&source, &tenant, paged_types, since).await
+            }
+        };
+
+    // Time-scoped bulk index rebuild (`HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE`)
+    // drops and rebuilds global value (and optionally FTS GIN) indexes ONLY
+    // when the `updatedSince` window covers every live row of EVERY resource
+    // type in EVERY tenant (e.g., an initial single-tenant bulk load). Any
+    // other populated tenant, unrequested type, or older live row keeps the
+    // indexes live.
+    let bulk_index_rebuild_active = request.bulk_index_rebuild
+        && match request.updated_since {
+            None => true,
+            Some(since) => {
+                pages_whole_types
+                    && !paged_types.is_empty()
+                    && window_covers_store(&source, &tenant, paged_types, since).await
+            }
+        };
+    if request.bulk_index_rebuild && !bulk_index_rebuild_active {
+        tracing::info!(
+            tenant = %tenant.tenant_id(),
+            job_id = %job_id,
+            "bulk index rebuild skipped: updatedSince window does not cover all live rows across all types and tenants"
+        );
+    }
+
     // Count total resources. The counts only size the job's progress, but
     // every type's count must land before the first page for the log and
     // status contract (`total` is fixed for the run), so the types are
@@ -4663,28 +4981,60 @@ async fn run_reindex(
     // and the status shows the total growing as they land.
     let mut total_resources: u64 = 0;
     let mut type_totals: HashMap<String, u64> = HashMap::new();
+    // Whether the total is the source's estimate and not a count. An estimate
+    // gives way to what the run processed when the run completes (see the end
+    // of this function).
+    let mut total_is_estimated = false;
     if let Some(named) = &named_resources {
         total_resources = named.values().map(|ids| ids.len() as u64).sum();
         for (resource_type, ids) in named {
             type_totals.insert(resource_type.clone(), ids.len() as u64);
         }
-    } else {
+    } else if !paged_types.is_empty() {
         use futures::StreamExt;
+        // With estimated totals opted into, a time-scoped run asks its
+        // source for an estimate before it asks for a count; every other run
+        // only counts. The window is often what a bulk load just wrote, and
+        // on PostgreSQL an exact count of those rows visits the table for
+        // each of them until vacuum has marked their pages all-visible: the
+        // count alone can outlast the rebuild. A source with no cheap
+        // estimate answers `Ok(None)` and is counted.
+        let prefer_estimate = estimate_total && request.updated_since.is_some();
         let mut counts = futures::stream::iter(paged_types.iter().cloned())
             .map(|resource_type| {
                 let source = source.clone();
                 let tenant = tenant.clone();
+                let job_id = job_id.clone();
+                // Each type answers with its size and whether that size is
+                // an estimate.
                 async move {
+                    if prefer_estimate {
+                        match source.estimate_resources(&tenant, &resource_type).await {
+                            Ok(Some(estimate)) => return (resource_type, Ok((estimate, true))),
+                            Ok(None) => {}
+                            Err(e) => {
+                                tracing::warn!(
+                                    tenant = %tenant.tenant_id(),
+                                    job_id = %job_id,
+                                    resource_type = %resource_type,
+                                    error = %e,
+                                    "estimate_resources failed; continuing with unknown type total"
+                                );
+                                return (resource_type, Ok((0, true)));
+                            }
+                        }
+                    }
                     let count = source.count_resources(&tenant, &resource_type).await;
-                    (resource_type, count)
+                    (resource_type, count.map(|count| (count, false)))
                 }
             })
             .buffer_unordered(COUNT_CONCURRENCY);
-        while let Some((resource_type, count)) = counts.next().await {
-            match count {
-                Ok(count) => {
-                    total_resources += count;
+        while let Some((resource_type, result)) = counts.next().await {
+            match result {
+                Ok((count, estimated)) => {
+                    total_resources = total_resources.saturating_add(count);
                     type_totals.insert(resource_type, count);
+                    total_is_estimated |= estimated;
                     if let Some(progress) = jobs.write().get_mut(&job_id) {
                         progress.total_resources = total_resources;
                     }
@@ -4716,14 +5066,14 @@ async fn run_reindex(
         paged_types.len(),
         progress_interval,
     );
-    let streams = resolve_streams(&request, &writers);
+    let streams = resolve_streams(&request, &writers, time_scoped_parallel);
     log_job_started(
         &tenant_label,
         &job_id,
         &stats,
         request.batch_size,
         request.batch_bytes,
-        request.bulk_index_rebuild,
+        bulk_index_rebuild_active,
         request.clear_existing || request.clear_only,
         named_resources.is_some(),
         writers.len(),
@@ -4774,128 +5124,233 @@ async fn run_reindex(
     }
 
     // Bulk index rebuild (opt-in): every writer drops what it can before the
-    // pages, and gets its `end` on every exit path below.
-    if request.bulk_index_rebuild {
-        for (begun, writer) in writers.iter().enumerate() {
-            if let Err(e) = writer.begin_bulk_index_rebuild().await {
-                // The writers that already entered the window leave it, so a
-                // failed start does not keep their indexes dropped.
-                for earlier in &writers[..begun] {
-                    if let Err(end_error) = earlier.end_bulk_index_rebuild().await {
+    // pages, and gets its `end` on every exit path below (normal completion,
+    // cancellation, failed begin, page error, or panic anywhere inside the
+    // window).
+    let writer_in_window: Vec<AtomicBool> =
+        (0..writers.len()).map(|_| AtomicBool::new(false)).collect();
+
+    struct BulkIndexRebuildCloseOutcome {
+        first_error: Option<crate::error::StorageError>,
+        first_panic: Option<Box<dyn std::any::Any + Send>>,
+    }
+
+    async fn close_active_bulk_index_rebuild_writers(
+        writers: &[Arc<dyn ReindexTarget>],
+        writer_in_window: &[AtomicBool],
+        job_id: &str,
+        log_error_context: Option<&str>,
+    ) -> BulkIndexRebuildCloseOutcome {
+        let mut first_error = None;
+        let mut first_panic = None;
+        for (idx, writer) in writers.iter().enumerate() {
+            // Atomically claim and clear this writer's in-window flag BEFORE
+            // calling `end_bulk_index_rebuild()`, guaranteeing no writer can
+            // ever be ended twice across normal, failed-begin, or panic paths.
+            if !writer_in_window[idx].swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            match AssertUnwindSafe(writer.end_bulk_index_rebuild())
+                .catch_unwind()
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if let Some(context) = log_error_context {
                         tracing::warn!(
                             job_id = %job_id,
-                            error = %end_error,
-                            "could not leave bulk index rebuild after a later writer failed to enter it"
+                            writer_index = idx,
+                            error = %err,
+                            "{context}"
                         );
                     }
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
                 }
-                log_job_end(&stats, &jobs, &tenant_label, &job_id, OUTCOME_FAILED);
-                mark_failed(
-                    &jobs,
-                    &job_id,
-                    format!("Failed to enter bulk index rebuild: {e}"),
-                );
-                return;
+                Err(panic_payload) => {
+                    tracing::error!(
+                        job_id = %job_id,
+                        writer_index = idx,
+                        "writer panicked while leaving bulk index rebuild; continuing to close remaining writers"
+                    );
+                    if first_panic.is_none() {
+                        first_panic = Some(panic_payload);
+                    }
+                }
             }
+        }
+        BulkIndexRebuildCloseOutcome {
+            first_error,
+            first_panic,
         }
     }
 
-    stats.mark_pages_started(Instant::now());
-    let shared = Arc::new(RunShared {
-        job_id: job_id.clone(),
-        tenant: tenant.clone(),
-        tenant_label: tenant_label.clone(),
-        writers: writers.clone(),
-        jobs: jobs.clone(),
-        stats: parking_lot::Mutex::new(stats),
-        failures: parking_lot::Mutex::new(ResourceFailureLog::new(&job_id, &tenant)),
-        consecutive_failed_pages: parking_lot::Mutex::new(0),
-        cancel: cancel_rx,
-        stop: AtomicBool::new(false),
-        page_limit: request.batch_size.max(1),
-        batch_bytes: request.batch_bytes,
-        page_yield: writers.iter().any(|writer| writer.wants_page_yield()),
-        prefetch,
-        metadata,
-        clear_existing: request.clear_existing && !request.clear_only,
-    });
-    let outcome: Result<(), RunExit> = async {
-        // Process each resource type
-        for resource_type in paged_types {
-            // Check for cancellation
-            if shared.cancelled() {
-                return Err(RunExit::Cancelled);
-            }
+    enum BulkWindowBody {
+        BeginFailed {
+            stats: ReindexRunStats,
+            error: crate::error::StorageError,
+        },
+        Completed {
+            shared: Arc<RunShared>,
+            outcome: Result<(), RunExit>,
+        },
+    }
 
-            // Update current resource type
-            {
-                let mut jobs_guard = jobs.write();
-                if let Some(progress) = jobs_guard.get_mut(&job_id) {
-                    progress.current_resource_type = Some(resource_type.clone());
+    let window_result = AssertUnwindSafe(async {
+        if bulk_index_rebuild_active {
+            for (idx, writer) in writers.iter().enumerate() {
+                match writer.begin_bulk_index_rebuild().await {
+                    Ok(()) => {
+                        writer_in_window[idx].store(true, Ordering::Release);
+                    }
+                    Err(error) => {
+                        return BulkWindowBody::BeginFailed { stats, error };
+                    }
                 }
-            }
-            shared.failures.lock().start_type(resource_type);
-            let type_total = type_totals
-                .get(resource_type.as_str())
-                .copied()
-                .unwrap_or(0);
-
-            if let Some(ids) = named_resources
-                .as_ref()
-                .and_then(|named| named.get(resource_type))
-            {
-                let started =
-                    shared
-                        .stats
-                        .lock()
-                        .start_type(resource_type, type_total, Instant::now());
-                log_type_started(&tenant_label, &job_id, &started, 1);
-                run_named_batches(&shared, &source, resource_type, ids).await?;
-            } else {
-                // The split is read before the type's clock starts, so its
-                // cost shows in `elapsed_ms`, not in the type's own phases.
-                let sources = stream_sources(&shared, &source, resource_type, streams).await;
-                let started =
-                    shared
-                        .stats
-                        .lock()
-                        .start_type(resource_type, type_total, Instant::now());
-                log_type_started(&tenant_label, &job_id, &started, sources.len());
-                run_type_streams(&shared, resource_type, sources).await?;
-            }
-            if let Some(summary) = shared
-                .stats
-                .lock()
-                .finish_type(OUTCOME_COMPLETED, Instant::now())
-            {
-                log_type_finished(&tenant_label, &job_id, &summary);
             }
         }
 
-        Ok(())
-    }
+        stats.mark_pages_started(Instant::now());
+        let shared = Arc::new(RunShared {
+            job_id: job_id.clone(),
+            tenant: tenant.clone(),
+            tenant_label: tenant_label.clone(),
+            writers: writers.clone(),
+            jobs: jobs.clone(),
+            stats: parking_lot::Mutex::new(stats),
+            failures: parking_lot::Mutex::new(ResourceFailureLog::new(&job_id, &tenant)),
+            consecutive_failed_pages: parking_lot::Mutex::new(0),
+            cancel: cancel_rx,
+            stop: AtomicBool::new(false),
+            page_limit: request.batch_size.max(1),
+            batch_bytes: request.batch_bytes,
+            page_yield: writers.iter().any(|writer| writer.wants_page_yield()),
+            prefetch,
+            time_scoped_parallel,
+            metadata,
+            clear_existing: request.clear_existing && !request.clear_only,
+            total_is_estimated,
+        });
+        let outcome: Result<(), RunExit> = async {
+            // Process each resource type
+            for resource_type in paged_types {
+                // Check for cancellation
+                if shared.cancelled() {
+                    return Err(RunExit::Cancelled);
+                }
+
+                // Update current resource type
+                {
+                    let mut jobs_guard = jobs.write();
+                    if let Some(progress) = jobs_guard.get_mut(&job_id) {
+                        progress.current_resource_type = Some(resource_type.clone());
+                    }
+                }
+                shared.failures.lock().start_type(resource_type);
+                let type_total = type_totals
+                    .get(resource_type.as_str())
+                    .copied()
+                    .unwrap_or(0);
+
+                if let Some(ids) = named_resources
+                    .as_ref()
+                    .and_then(|named| named.get(resource_type))
+                {
+                    let started =
+                        shared
+                            .stats
+                            .lock()
+                            .start_type(resource_type, type_total, Instant::now());
+                    log_type_started(&tenant_label, &job_id, &started, 1);
+                    run_named_batches(&shared, &source, resource_type, ids).await?;
+                } else {
+                    // The split is read before the type's clock starts, so its
+                    // cost shows in `elapsed_ms`, not in the type's own phases.
+                    let sources = stream_sources(&shared, &source, resource_type, streams).await;
+                    let started =
+                        shared
+                            .stats
+                            .lock()
+                            .start_type(resource_type, type_total, Instant::now());
+                    log_type_started(&tenant_label, &job_id, &started, sources.len());
+                    run_type_streams(&shared, resource_type, sources).await?;
+                }
+                if let Some(summary) = shared
+                    .stats
+                    .lock()
+                    .finish_type(OUTCOME_COMPLETED, Instant::now())
+                {
+                    log_type_finished(&tenant_label, &job_id, &summary);
+                }
+            }
+
+            Ok(())
+        }
+        .await;
+        shared.failures.lock().finish_type();
+        if let Some(summary) = shared
+            .stats
+            .lock()
+            .finish_type(exit_outcome(&outcome), Instant::now())
+        {
+            log_type_finished(&tenant_label, &job_id, &summary);
+        }
+
+        BulkWindowBody::Completed { shared, outcome }
+    })
+    .catch_unwind()
     .await;
-    shared.failures.lock().finish_type();
-    if let Some(summary) = shared
-        .stats
-        .lock()
-        .finish_type(exit_outcome(&outcome), Instant::now())
-    {
-        log_type_finished(&tenant_label, &job_id, &summary);
-    }
 
-    if request.bulk_index_rebuild {
-        // Every writer leaves the window, even after an earlier one failed
-        // to: the first failure is the job's.
-        let mut end_error = None;
-        for writer in &writers {
-            if let Err(e) = writer.end_bulk_index_rebuild().await
-                && end_error.is_none()
-            {
-                end_error = Some(e);
+    let (shared, outcome) = match window_result {
+        Ok(BulkWindowBody::BeginFailed { stats, error }) => {
+            // The writers that already entered the window leave it, so a
+            // failed start does not keep their indexes dropped.
+            let close = close_active_bulk_index_rebuild_writers(
+                &writers,
+                &writer_in_window,
+                &job_id,
+                Some("could not leave bulk index rebuild after a later writer failed to enter it"),
+            )
+            .await;
+            if let Some(panic_payload) = close.first_panic {
+                std::panic::resume_unwind(panic_payload);
             }
+            log_job_end(&stats, &jobs, &tenant_label, &job_id, OUTCOME_FAILED);
+            mark_failed(
+                &jobs,
+                &job_id,
+                format!("Failed to enter bulk index rebuild: {error}"),
+            );
+            return;
         }
-        if let Some(e) = end_error {
+        Ok(BulkWindowBody::Completed { shared, outcome }) => (shared, outcome),
+        Err(panic_payload) => {
+            // Close every writer that entered the window before rethrowing the
+            // original panic so the outer `catch_unwind` marks the job with
+            // `"Reindex task panicked before completing"`.
+            let _ = close_active_bulk_index_rebuild_writers(
+                &writers,
+                &writer_in_window,
+                &job_id,
+                Some("could not leave bulk index rebuild after reindex task panicked"),
+            )
+            .await;
+            std::panic::resume_unwind(panic_payload);
+        }
+    };
+
+    if bulk_index_rebuild_active {
+        // Every active writer leaves the window, even after an earlier one
+        // failed or panicked: any panic resumes unwind after all writers close,
+        // otherwise the first error fails the job.
+        let close =
+            close_active_bulk_index_rebuild_writers(&writers, &writer_in_window, &job_id, None)
+                .await;
+        if let Some(panic_payload) = close.first_panic {
+            std::panic::resume_unwind(panic_payload);
+        }
+        if let Some(e) = close.first_error {
             log_job_end(
                 &shared.stats.lock(),
                 &jobs,
@@ -5046,6 +5501,12 @@ async fn run_reindex(
         if let Some(progress) = jobs_guard.get_mut(&job_id)
             && progress.status.is_running()
         {
+            // An estimated total gives way to the exact one, now that the run
+            // knows it: until here the job may have shown a total it was never
+            // going to reach.
+            if total_is_estimated {
+                progress.total_resources = progress.processed_resources;
+            }
             progress.status = ReindexStatus::Completed;
             progress.completed_at = Some(chrono::Utc::now().to_rfc3339());
             progress.current_resource_type = None;
@@ -5126,6 +5587,14 @@ impl ReindexOnFinish {
     /// dropped for the duration and built once, sorted, at the end.
     pub fn with_bulk_index_rebuild(mut self, on: bool) -> Self {
         self.options.bulk_index_rebuild = on;
+        self
+    }
+
+    /// Opts into applying `bulk_index_rebuild` to time-scoped (`updated_since`)
+    /// type generations (`HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE`, default
+    /// `false`). Small resource-ID generations still never drop indexes.
+    pub fn with_bulk_index_rebuild_since(mut self, on: bool) -> Self {
+        self.options.bulk_index_rebuild_since = on;
         self
     }
 
@@ -5690,6 +6159,46 @@ mod tests {
         }
     }
 
+    /// One type yielding a single Patient resource so page execution and
+    /// post-end completion hooks run cleanly.
+    struct OnePatientSource;
+
+    #[async_trait]
+    impl ReindexSource for OnePatientSource {
+        async fn list_resource_types(&self, _: &TenantContext) -> StorageResult<Vec<String>> {
+            Ok(vec!["Patient".to_string()])
+        }
+        async fn count_resources(&self, _: &TenantContext, _: &str) -> StorageResult<u64> {
+            Ok(1)
+        }
+        async fn fetch_resources_page(
+            &self,
+            tenant: &TenantContext,
+            resource_type: &str,
+            cursor: Option<&str>,
+            _: u32,
+        ) -> StorageResult<ResourcePage> {
+            if cursor.is_some() {
+                return Ok(ResourcePage {
+                    resources: Vec::new(),
+                    next_cursor: None,
+                    skipped: Vec::new(),
+                });
+            }
+            Ok(ResourcePage {
+                resources: vec![StoredResource::new(
+                    resource_type,
+                    "p-1",
+                    tenant.tenant_id().clone(),
+                    serde_json::json!({"resourceType": resource_type, "id": "p-1"}),
+                    helios_fhir::FhirVersion::default(),
+                )],
+                next_cursor: None,
+                skipped: Vec::new(),
+            })
+        }
+    }
+
     /// Counts the bulk-rebuild transitions it is asked for.
     #[derive(Default)]
     struct CountingTarget {
@@ -5697,6 +6206,11 @@ mod tests {
         ended: std::sync::atomic::AtomicUsize,
         fail_begin: bool,
         fail_end: bool,
+        panic_begin: bool,
+        panic_wants_page_yield: bool,
+        panic_write: bool,
+        panic_end: bool,
+        panic_after_end: bool,
     }
 
     fn injected(message: &str) -> crate::error::StorageError {
@@ -5709,6 +6223,19 @@ mod tests {
 
     #[async_trait]
     impl ReindexTarget for CountingTarget {
+        fn wants_page_yield(&self) -> bool {
+            if self.panic_wants_page_yield {
+                panic!("injected wants_page_yield panic");
+            }
+            // Return false so `writers.iter().any(|w| w.wants_page_yield())`
+            // does not short-circuit before reaching a later test writer.
+            false
+        }
+        async fn reindex_run_completed(&self, _: &TenantContext, _: ReindexCoverage<'_>) {
+            if self.panic_after_end {
+                panic!("injected panic after normal end");
+            }
+        }
         async fn delete_search_entries(
             &self,
             _: &TenantContext,
@@ -5722,12 +6249,18 @@ mod tests {
             _: &TenantContext,
             _: &StoredResource,
         ) -> StorageResult<usize> {
-            Ok(0)
+            if self.panic_write {
+                panic!("injected write_search_entries panic");
+            }
+            Ok(1)
         }
         async fn clear_search_index(&self, _: &TenantContext) -> StorageResult<u64> {
             Ok(0)
         }
         async fn begin_bulk_index_rebuild(&self) -> StorageResult<()> {
+            if self.panic_begin {
+                panic!("injected begin_bulk_index_rebuild panic");
+            }
             if self.fail_begin {
                 return Err(injected("injected begin failure"));
             }
@@ -5736,6 +6269,9 @@ mod tests {
         }
         async fn end_bulk_index_rebuild(&self) -> StorageResult<()> {
             self.ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.panic_end {
+                panic!("injected end_bulk_index_rebuild panic");
+            }
             if self.fail_end {
                 return Err(injected("injected end failure"));
             }
@@ -5838,6 +6374,329 @@ mod tests {
         await_terminal(&op, &id).await;
         assert_eq!(target.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(target.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A panicking mock writer during page execution closes every started
+    /// writer's bulk-rebuild window exactly once and surfaces the panic to the
+    /// outer reindex job handler.
+    #[tokio::test]
+    async fn bulk_index_rebuild_ends_started_writers_on_page_write_panic() {
+        let first = Arc::new(CountingTarget::default());
+        let panicking = Arc::new(CountingTarget {
+            panic_write: true,
+            ..Default::default()
+        });
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![first.clone(), panicking.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(first.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(first.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(panicking.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(panicking.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A panic during bulk-rebuild setup (`begin_bulk_index_rebuild` on a later
+    /// writer or `wants_page_yield` during `RunShared` construction) ends only
+    /// the writers that succeeded `begin`, each exactly once, and never ends an
+    /// unstarted writer.
+    #[tokio::test]
+    async fn bulk_index_rebuild_ends_only_started_writers_on_setup_panic() {
+        // 1. Panic inside `begin_bulk_index_rebuild` on writer 2 (of 3).
+        let started = Arc::new(CountingTarget::default());
+        let panicking_begin = Arc::new(CountingTarget {
+            panic_begin: true,
+            ..Default::default()
+        });
+        let unreached = Arc::new(CountingTarget::default());
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![started.clone(), panicking_begin.clone(), unreached.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(started.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(started.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            panicking_begin
+                .begun
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            panicking_begin
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "panicking begin writer never entered the window and must not be ended"
+        );
+        assert_eq!(unreached.begun.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            unreached.ended.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unstarted writer after a panicking begin must never be ended"
+        );
+
+        // 2. Panic inside `wants_page_yield()` during `RunShared` construction
+        //    after both writers entered the bulk-rebuild window.
+        let first = Arc::new(CountingTarget::default());
+        let panicking_yield = Arc::new(CountingTarget {
+            panic_wants_page_yield: true,
+            ..Default::default()
+        });
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![first.clone(), panicking_yield.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(first.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(first.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            panicking_yield
+                .begun
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            panicking_yield
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    /// A panicking `end_bulk_index_rebuild` on writer 1 still closes writer 2
+    /// (across normal-end, panic-cleanup, and failed-begin-cleanup paths), and
+    /// a panic occurring after normal end never ends any writer a second time.
+    #[tokio::test]
+    async fn bulk_index_rebuild_closes_remaining_writers_on_end_panic_without_double_end() {
+        // 1. Normal-path end panics on writer 1 -> writer 2 still closes once.
+        let panicking_end = Arc::new(CountingTarget {
+            panic_end: true,
+            ..Default::default()
+        });
+        let second = Arc::new(CountingTarget::default());
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![panicking_end.clone(), second.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(
+            panicking_end
+                .begun
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            panicking_end
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(second.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            second.ended.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "writer 2 must still close when writer 1 panics during normal end"
+        );
+
+        // 2. Page write panics on writer 2 AND writer 1 panics during panic
+        //    cleanup end -> writer 2 still closes once, neither is double-ended.
+        let panicking_end_on_unwind = Arc::new(CountingTarget {
+            panic_end: true,
+            ..Default::default()
+        });
+        let panicking_write = Arc::new(CountingTarget {
+            panic_write: true,
+            ..Default::default()
+        });
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![panicking_end_on_unwind.clone(), panicking_write.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(
+            panicking_end_on_unwind
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            panicking_write
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "writer 2 must still close during panic cleanup even if writer 1 panics in end"
+        );
+
+        // 3. Failed-begin cleanup panics on writer 1 -> writer 2 (started) still
+        //    closes once, writer 3 (failed begin) is never ended.
+        let panicking_end_on_begin_err = Arc::new(CountingTarget {
+            panic_end: true,
+            ..Default::default()
+        });
+        let started_second = Arc::new(CountingTarget::default());
+        let failing_third = Arc::new(CountingTarget {
+            fail_begin: true,
+            ..Default::default()
+        });
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![
+                panicking_end_on_begin_err.clone(),
+                started_second.clone(),
+                failing_third.clone(),
+            ],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(
+            panicking_end_on_begin_err
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            started_second
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            failing_third
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // 4. Both writers leave the window normally, then a panic happens after
+        //    normal end (`reindex_run_completed`) -> neither writer is ended twice.
+        let panicking_after_end = Arc::new(CountingTarget {
+            panic_after_end: true,
+            ..Default::default()
+        });
+        let companion = Arc::new(CountingTarget::default());
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![panicking_after_end.clone(), companion.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(
+            panicking_after_end
+                .begun
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            panicking_after_end
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a panic after normal end must not end writer 1 a second time"
+        );
+        assert_eq!(companion.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            companion.ended.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a panic after normal end must not end writer 2 a second time"
+        );
     }
 
     #[tokio::test]
@@ -9360,13 +10219,27 @@ mod tests {
 
     fn recording_operation(
         source: Arc<dyn ReindexSource>,
-        target: Arc<RecordingTarget>,
+        target: Arc<dyn ReindexTarget>,
     ) -> Arc<ReindexOperation> {
         Arc::new(ReindexOperation::with_parts(
             source,
             vec![target],
             Arc::new(crate::search::TenantSearchRegistries::base_only()),
         ))
+    }
+
+    fn estimated_operation(
+        source: Arc<dyn ReindexSource>,
+        target: Arc<dyn ReindexTarget>,
+    ) -> Arc<ReindexOperation> {
+        Arc::new(
+            ReindexOperation::with_parts(
+                source,
+                vec![target],
+                Arc::new(crate::search::TenantSearchRegistries::base_only()),
+            )
+            .with_estimate_total(true),
+        )
     }
 
     async fn await_finished(op: &ReindexOperation, id: &str) -> ReindexProgress {
@@ -11344,29 +12217,37 @@ mod tests {
         };
         let types = ReindexRequest::for_types(["Patient"]);
         assert_eq!(
-            resolve_streams(&types, &caps(&[usize::MAX, 8])),
+            resolve_streams(&types, &caps(&[usize::MAX, 8]), false),
             auto_reindex_streams(),
             "auto is the machine's choice when no writer caps it lower"
         );
-        assert_eq!(resolve_streams(&types, &caps(&[1, 8])), 1);
+        assert_eq!(resolve_streams(&types, &caps(&[1, 8]), false), 1);
         assert_eq!(
-            resolve_streams(&types.clone().with_streams(3), &caps(&[8])),
+            resolve_streams(&types.clone().with_streams(3), &caps(&[8]), false),
             3
         );
         assert_eq!(
-            resolve_streams(&types.clone().with_streams(50), &caps(&[8])),
+            resolve_streams(&types.clone().with_streams(50), &caps(&[8]), false),
             8
         );
-        assert_eq!(resolve_streams(&types.clone().with_streams(4), &[]), 1);
         assert_eq!(
-            resolve_streams(&patient_range(Some("4"), None).with_streams(4), &caps(&[8])),
+            resolve_streams(&types.clone().with_streams(4), &[], false),
+            1
+        );
+        assert_eq!(
+            resolve_streams(
+                &patient_range(Some("4"), None).with_streams(4),
+                &caps(&[8]),
+                false
+            ),
             1,
             "a ranged request is already one range"
         );
         assert_eq!(
             resolve_streams(
                 &ReindexRequest::for_resources([ResourceRef::new("Patient", "p1")]).with_streams(4),
-                &caps(&[8])
+                &caps(&[8]),
+                false
             ),
             1,
             "named resources are fetched by id on one stream"
@@ -11376,10 +12257,22 @@ mod tests {
                 &ReindexRequest::for_types(["Patient"])
                     .with_streams(4)
                     .with_updated_since(Some(chrono::Utc::now())),
-                &caps(&[8])
+                &caps(&[8]),
+                false
             ),
             1,
-            "a time-scoped run is one manifest's worth and its since view has no id ranges"
+            "default parity: time-scoped runs stay single-stream when time_scoped_parallel is off"
+        );
+        assert_eq!(
+            resolve_streams(
+                &ReindexRequest::for_types(["Patient"])
+                    .with_streams(4)
+                    .with_updated_since(Some(chrono::Utc::now())),
+                &caps(&[8]),
+                true
+            ),
+            4,
+            "opt-in time_scoped_parallel honours streams via stream_partitions"
         );
         assert!((1..=MAX_AUTO_REINDEX_STREAMS).contains(&auto_reindex_streams()));
     }
@@ -11848,24 +12741,296 @@ mod tests {
     }
 
     #[test]
-    fn a_time_scoped_generation_never_drops_the_value_indexes() {
-        let options = AutomaticRunOptions {
+    fn time_scoped_type_generations_honour_bulk_index_rebuild_while_resource_generations_do_not() {
+        let default_options = AutomaticRunOptions {
             batch_size: 100,
             bulk_index_rebuild: true,
+            bulk_index_rebuild_since: false,
             batch_bytes: 1 << 20,
             streams: 0,
+        };
+        let opt_in_options = AutomaticRunOptions {
+            bulk_index_rebuild_since: true,
+            ..default_options
         };
         let scoped = GenerationScope::Types {
             types: vec!["Patient".to_string()],
             since: Some(at(1)),
         };
-        let request = scoped.request(options);
+        // Even with bulk_index_rebuild=true, time-scoped generations keep
+        // value indexes live unless opted in.
+        let default_request = scoped.request(default_options);
+        assert_eq!(default_request.updated_since, Some(at(1)));
+        assert!(!default_request.bulk_index_rebuild);
+        assert!(default_request.validate().is_ok());
+
+        // Opt-in: large time-scoped type generations request bulk index rebuild;
+        // direct validate() still rejects the pair while an opted-in start accepts it.
+        let request = scoped.request(opt_in_options);
         assert_eq!(request.updated_since, Some(at(1)));
-        assert!(!request.bulk_index_rebuild);
-        assert!(request.validate().is_ok());
-        let whole = scoped.unbounded().request(options);
+        assert!(request.bulk_index_rebuild);
+        assert!(request.validate().is_err());
+        assert!(request.validate_with_bulk_index_rebuild_since(true).is_ok());
+
+        let whole = scoped.unbounded().request(default_options);
         assert_eq!(whole.updated_since, None);
         assert!(whole.bulk_index_rebuild);
+        assert!(whole.validate().is_ok());
+
+        // Small manifests routed through named resources still never drop indexes.
+        let named = GenerationScope::Resources(vec![ResourceRef::new("Patient", "p1")])
+            .request(opt_in_options);
+        assert!(!named.bulk_index_rebuild);
+        assert!(named.validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn default_operation_rejects_updated_since_with_bulk_index_rebuild() {
+        let source = Arc::new(SinceSource::new(5));
+        let target = Arc::new(RecordingTarget::default());
+        let op = recording_operation(source, target);
+        assert!(!op.bulk_index_rebuild_since());
+        let err = op
+            .start(
+                named_tenant("default-reject-bir-since"),
+                ReindexRequest::for_types(["Patient"])
+                    .with_updated_since(Some(at(1)))
+                    .with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ReindexError::InvalidRequest { .. }),
+            "default operation must reject updated_since + bulk_index_rebuild: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn time_scoped_bulk_index_rebuild_requires_whole_store_coverage() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CoversStoreSource {
+            inner: Arc<SinceSource>,
+            covers_type: Option<bool>,
+            /// The store probe's answer; `Err(())` makes the probe fail.
+            covers_store: Result<Option<bool>, ()>,
+        }
+
+        #[async_trait]
+        impl ReindexSource for CoversStoreSource {
+            async fn list_resource_types(
+                &self,
+                tenant: &TenantContext,
+            ) -> StorageResult<Vec<String>> {
+                self.inner.list_resource_types(tenant).await
+            }
+            async fn count_resources(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+            ) -> StorageResult<u64> {
+                self.inner.count_resources(tenant, resource_type).await
+            }
+            async fn fetch_resources_page(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                cursor: Option<&str>,
+                limit: u32,
+            ) -> StorageResult<ResourcePage> {
+                self.inner
+                    .fetch_resources_page(tenant, resource_type, cursor, limit)
+                    .await
+            }
+            fn with_updated_since(
+                self: Arc<Self>,
+                since: DateTime<Utc>,
+            ) -> StorageResult<Arc<dyn ReindexSource>> {
+                let inner = self.inner.clone().with_updated_since(since)?;
+                struct CoveredView {
+                    inner: Arc<dyn ReindexSource>,
+                    covers_type: Option<bool>,
+                    covers_store: Result<Option<bool>, ()>,
+                }
+                #[async_trait]
+                impl ReindexSource for CoveredView {
+                    async fn list_resource_types(
+                        &self,
+                        tenant: &TenantContext,
+                    ) -> StorageResult<Vec<String>> {
+                        self.inner.list_resource_types(tenant).await
+                    }
+                    async fn count_resources(
+                        &self,
+                        tenant: &TenantContext,
+                        resource_type: &str,
+                    ) -> StorageResult<u64> {
+                        self.inner.count_resources(tenant, resource_type).await
+                    }
+                    async fn fetch_resources_page(
+                        &self,
+                        tenant: &TenantContext,
+                        resource_type: &str,
+                        cursor: Option<&str>,
+                        limit: u32,
+                    ) -> StorageResult<ResourcePage> {
+                        self.inner
+                            .fetch_resources_page(tenant, resource_type, cursor, limit)
+                            .await
+                    }
+                    async fn covers_all_since(
+                        &self,
+                        _tenant: &TenantContext,
+                        _resource_type: &str,
+                        _since: DateTime<Utc>,
+                    ) -> StorageResult<Option<bool>> {
+                        Ok(self.covers_type)
+                    }
+                    async fn covers_all_store_since(
+                        &self,
+                        _tenant: &TenantContext,
+                        _resource_types: &[String],
+                        _since: DateTime<Utc>,
+                    ) -> StorageResult<Option<bool>> {
+                        self.covers_store.map_err(|()| {
+                            crate::error::StorageError::Backend(
+                                crate::error::BackendError::Internal {
+                                    backend_name: "test".to_string(),
+                                    message: "store coverage probe failed".to_string(),
+                                    source: None,
+                                },
+                            )
+                        })
+                    }
+                }
+                Ok(Arc::new(CoveredView {
+                    inner,
+                    covers_type: self.covers_type,
+                    covers_store: self.covers_store,
+                }))
+            }
+        }
+
+        struct BulkRebuildSpy {
+            inner: RecordingTarget,
+            begun_bulk: Arc<AtomicUsize>,
+            ended_bulk: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ReindexTarget for BulkRebuildSpy {
+            async fn delete_search_entries(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                resource_id: &str,
+            ) -> StorageResult<u64> {
+                self.inner
+                    .delete_search_entries(tenant, resource_type, resource_id)
+                    .await
+            }
+            async fn write_search_entries(
+                &self,
+                tenant: &TenantContext,
+                resource: &StoredResource,
+            ) -> StorageResult<usize> {
+                self.inner.write_search_entries(tenant, resource).await
+            }
+            async fn clear_search_index(&self, tenant: &TenantContext) -> StorageResult<u64> {
+                self.inner.clear_search_index(tenant).await
+            }
+            async fn begin_bulk_index_rebuild(&self) -> StorageResult<()> {
+                self.begun_bulk.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn end_bulk_index_rebuild(&self) -> StorageResult<()> {
+                self.ended_bulk.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        // 1. Whole-store coverage (`Some(true)`): enters and leaves bulk index rebuild.
+        let begun_whole = Arc::new(AtomicUsize::new(0));
+        let ended_whole = Arc::new(AtomicUsize::new(0));
+        let op_whole = ReindexOperation::with_parts(
+            Arc::new(CoversStoreSource {
+                inner: Arc::new(SinceSource::new(5)),
+                covers_type: Some(true),
+                covers_store: Ok(Some(true)),
+            }),
+            vec![Arc::new(BulkRebuildSpy {
+                inner: RecordingTarget::default(),
+                begun_bulk: begun_whole.clone(),
+                ended_bulk: ended_whole.clone(),
+            })],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        )
+        .with_bulk_index_rebuild_since(true);
+        let job_whole = op_whole
+            .start(
+                named_tenant("bir-since-whole"),
+                ReindexRequest::for_types(["Patient"])
+                    .with_updated_since(Some(at(0)))
+                    .with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let done_whole = await_finished(&op_whole, &job_whole).await;
+        assert_eq!(
+            done_whole.status,
+            ReindexStatus::Completed,
+            "{done_whole:?}"
+        );
+        assert_eq!(begun_whole.load(Ordering::SeqCst), 1);
+        assert_eq!(ended_whole.load(Ordering::SeqCst), 1);
+
+        // 2. Type-only coverage (`covers_type = Some(true)` but `covers_store = Some(false)`),
+        //    partial window, unknown store coverage (`None`) and a store probe that
+        //    fails: never drops global value indexes even with
+        //    bulk_index_rebuild_since=true, and the run still completes.
+        for (label, covers_type, covers_store) in [
+            ("type-only-not-store", Some(true), Ok(Some(false))),
+            ("partial", Some(false), Ok(Some(false))),
+            ("unknown", Some(true), Ok(None)),
+            ("probe-error", Some(true), Err(())),
+        ] {
+            let begun = Arc::new(AtomicUsize::new(0));
+            let ended = Arc::new(AtomicUsize::new(0));
+            let op = ReindexOperation::with_parts(
+                Arc::new(CoversStoreSource {
+                    inner: Arc::new(SinceSource::new(5)),
+                    covers_type,
+                    covers_store,
+                }),
+                vec![Arc::new(BulkRebuildSpy {
+                    inner: RecordingTarget::default(),
+                    begun_bulk: begun.clone(),
+                    ended_bulk: ended.clone(),
+                })],
+                Arc::new(crate::search::TenantSearchRegistries::base_only()),
+            )
+            .with_bulk_index_rebuild_since(true);
+            let job = op
+                .start(
+                    named_tenant(&format!("bir-since-{label}")),
+                    ReindexRequest::for_types(["Patient"])
+                        .with_updated_since(Some(at(3)))
+                        .with_bulk_index_rebuild(true),
+                    None,
+                )
+                .await
+                .unwrap();
+            let done = await_finished(&op, &job).await;
+            assert_eq!(done.status, ReindexStatus::Completed, "{label}: {done:?}");
+            assert_eq!(
+                begun.load(Ordering::SeqCst),
+                0,
+                "{label}: non-whole-store time window must not drop global value indexes"
+            );
+            assert_eq!(ended.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]
@@ -12042,6 +13207,870 @@ mod tests {
         backend.write_gate.add_permits(1);
         await_automatic_idle(&op).await;
         assert_eq!(ledger.await_cleared(3).await, vec!["m-1", "m-2", "m-3"]);
+    }
+
+    /// A source that records how often it is asked to count a type and how
+    /// often to estimate it — itself and every time-scoped view it hands
+    /// out, since a run with a floor reads through the view. It can also
+    /// fail every page fetch after a number of them.
+    struct CountingSource {
+        inner: Arc<dyn ReindexSource>,
+        count_calls: Arc<std::sync::atomic::AtomicUsize>,
+        estimate_calls: Arc<std::sync::atomic::AtomicUsize>,
+        /// What it answers an estimate with: `None` is a source that has no
+        /// cheap estimate.
+        estimate: Option<u64>,
+        /// When `true`, `estimate_resources` returns an error (e.g. a
+        /// statement timeout on the planner probe).
+        fail_estimate: bool,
+        /// How many page fetches succeed before every later one fails.
+        fail_after_pages: Option<usize>,
+        pages_served: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingSource {
+        /// Over a [`SinceSource`] of ten patients, `p0`..`p9`, answering every
+        /// estimate with `estimate`.
+        fn with_estimate(estimate: Option<u64>) -> Arc<Self> {
+            Self::build(estimate, false, None)
+        }
+
+        /// The same source, returning an error from every `estimate_resources`
+        /// call.
+        fn failing_estimate() -> Arc<Self> {
+            Self::build(None, true, None)
+        }
+
+        /// The same source, serving `pages` pages and failing the fetch of
+        /// every later one, with an optional source estimate.
+        fn failing_after_pages_with_estimate(pages: usize, estimate: Option<u64>) -> Arc<Self> {
+            Self::build(estimate, false, Some(pages))
+        }
+
+        fn build(
+            estimate: Option<u64>,
+            fail_estimate: bool,
+            fail_after_pages: Option<usize>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(SinceSource::new(10)),
+                count_calls: Arc::default(),
+                estimate_calls: Arc::default(),
+                estimate,
+                fail_estimate,
+                fail_after_pages,
+                pages_served: Arc::default(),
+            })
+        }
+
+        fn count_calls(&self) -> usize {
+            self.count_calls.load(Ordering::SeqCst)
+        }
+
+        fn estimate_calls(&self) -> usize {
+            self.estimate_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl ReindexSource for CountingSource {
+        async fn list_resource_types(&self, tenant: &TenantContext) -> StorageResult<Vec<String>> {
+            self.inner.list_resource_types(tenant).await
+        }
+
+        async fn count_resources(
+            &self,
+            tenant: &TenantContext,
+            resource_type: &str,
+        ) -> StorageResult<u64> {
+            self.count_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.count_resources(tenant, resource_type).await
+        }
+
+        async fn estimate_resources(
+            &self,
+            _tenant: &TenantContext,
+            _resource_type: &str,
+        ) -> StorageResult<Option<u64>> {
+            self.estimate_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_estimate {
+                return Err(crate::error::StorageError::Backend(
+                    crate::error::BackendError::Internal {
+                        backend_name: "test".to_string(),
+                        message: "injected estimate timeout".to_string(),
+                        source: None,
+                    },
+                ));
+            }
+            Ok(self.estimate)
+        }
+
+        async fn fetch_resources_page(
+            &self,
+            tenant: &TenantContext,
+            resource_type: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> StorageResult<ResourcePage> {
+            let page_no = self.pages_served.fetch_add(1, Ordering::SeqCst);
+            if self
+                .fail_after_pages
+                .is_some_and(|fail_at| page_no >= fail_at)
+            {
+                return Err(crate::error::StorageError::Backend(
+                    crate::error::BackendError::Internal {
+                        backend_name: "test".to_string(),
+                        message: "injected page fetch failure".to_string(),
+                        source: None,
+                    },
+                ));
+            }
+            self.inner
+                .fetch_resources_page(tenant, resource_type, cursor, limit)
+                .await
+        }
+
+        fn with_updated_since(
+            self: Arc<Self>,
+            since: DateTime<Utc>,
+        ) -> StorageResult<Arc<dyn ReindexSource>> {
+            Ok(Arc::new(Self {
+                inner: self.inner.clone().with_updated_since(since)?,
+                count_calls: self.count_calls.clone(),
+                estimate_calls: self.estimate_calls.clone(),
+                estimate: self.estimate,
+                fail_estimate: self.fail_estimate,
+                fail_after_pages: self.fail_after_pages,
+                pages_served: self.pages_served.clone(),
+            }))
+        }
+    }
+
+    /// A [`RecordingTarget`] that holds the write of one page (`pause_on_page`,
+    /// 0-based) until it is released, so a test can read the job's progress
+    /// while the run is in flight: it awaits `paused`, looks, and notifies
+    /// `release`.
+    struct GatedRecordingTarget {
+        inner: RecordingTarget,
+        pause_on_page: usize,
+        pages_seen: std::sync::atomic::AtomicUsize,
+        paused: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl GatedRecordingTarget {
+        fn new(pause_on_page: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: RecordingTarget::default(),
+                pause_on_page,
+                pages_seen: std::sync::atomic::AtomicUsize::new(0),
+                paused: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ReindexTarget for GatedRecordingTarget {
+        async fn delete_search_entries(
+            &self,
+            tenant: &TenantContext,
+            resource_type: &str,
+            resource_id: &str,
+        ) -> StorageResult<u64> {
+            self.inner
+                .delete_search_entries(tenant, resource_type, resource_id)
+                .await
+        }
+
+        async fn clear_search_index(&self, tenant: &TenantContext) -> StorageResult<u64> {
+            self.inner.clear_search_index(tenant).await
+        }
+
+        async fn clear_search_index_for_types(
+            &self,
+            tenant: &TenantContext,
+            resource_types: Option<&[String]>,
+        ) -> StorageResult<u64> {
+            self.inner
+                .clear_search_index_for_types(tenant, resource_types)
+                .await
+        }
+
+        async fn write_search_entries(
+            &self,
+            tenant: &TenantContext,
+            resource: &StoredResource,
+        ) -> StorageResult<usize> {
+            self.inner.write_search_entries(tenant, resource).await
+        }
+
+        async fn write_search_entries_page(
+            &self,
+            tenant: &TenantContext,
+            resources: &[StoredResource],
+        ) -> Vec<StorageResult<usize>> {
+            let page_no = self.pages_seen.fetch_add(1, Ordering::SeqCst);
+            if page_no == self.pause_on_page {
+                self.paused.notify_one();
+                self.release.notified().await;
+            }
+            self.inner
+                .write_search_entries_page(tenant, resources)
+                .await
+        }
+    }
+
+    /// A run over the patients stored from minute `from` on, two to a page.
+    fn window_request(from: u32) -> ReindexRequest {
+        ReindexRequest::for_types(["Patient"])
+            .with_updated_since(Some(at(from)))
+            .with_batch_size(2)
+    }
+
+    #[test]
+    fn percentage_is_unclamped_matching_base() {
+        // `ReindexProgress::percentage()` is the plain ratio, with no clamp.
+        // A run sized by an estimate keeps it at or below 100 by raising its
+        // own `total_resources`.
+        let mut progress = ReindexProgress::new("unclamped-test");
+        progress.total_resources = 1_000;
+        progress.processed_resources = 1_200;
+        assert_eq!(progress.percentage(), 120.0);
+        let params = progress.to_parameters();
+        let pct = params["parameter"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "percentage")
+            .and_then(|p| p["valueDecimal"].as_f64())
+            .unwrap();
+        assert_eq!(pct, 120.0);
+    }
+
+    #[tokio::test]
+    async fn an_underestimated_run_lifts_total_as_processed_passes_estimate_and_reconciles() {
+        // The window holds five resources and the source estimates two. Held on
+        // its third page, the run has processed four rows and lifted total to
+        // four so percentage stays <= 100 and dashboard sums never see
+        // processed > total.
+        let source = CountingSource::with_estimate(Some(2));
+        let target = GatedRecordingTarget::new(2);
+        let op = estimated_operation(source.clone(), target.clone());
+        let job = op
+            .start(named_tenant("est-under"), window_request(5), None)
+            .await
+            .unwrap();
+        target.paused.notified().await;
+        let mid = op.get_progress(&job).await.unwrap();
+        assert_eq!(mid.status, ReindexStatus::InProgress);
+        assert_eq!(mid.processed_resources, 4);
+        assert_eq!(
+            mid.total_resources, 4,
+            "opt-in estimated run must lift total when processed passes estimate"
+        );
+        assert_eq!(mid.percentage(), 100.0);
+        target.release.notify_one();
+
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.processed_resources, 5);
+        assert_eq!(
+            done.total_resources, 5,
+            "completed total must reconcile to actual processed resources"
+        );
+        assert_eq!(done.percentage(), 100.0);
+        assert_eq!(source.count_calls(), 0);
+        assert_eq!(source.estimate_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_overestimated_run_reports_estimate_and_reconciles_at_completion() {
+        // The window holds three resources and the source estimates twenty.
+        // Held on its second page, the run has processed two rows.
+        let source = CountingSource::with_estimate(Some(20));
+        let target = GatedRecordingTarget::new(1);
+        let op = estimated_operation(source.clone(), target.clone());
+        let job = op
+            .start(named_tenant("est-over"), window_request(7), None)
+            .await
+            .unwrap();
+        target.paused.notified().await;
+        let mid = op.get_progress(&job).await.unwrap();
+        assert_eq!(mid.status, ReindexStatus::InProgress);
+        assert_eq!(mid.total_resources, 20, "mid-run must report the estimate");
+        assert_eq!(mid.processed_resources, 2);
+        assert!((mid.percentage() - 10.0).abs() < 1e-6);
+        target.release.notify_one();
+
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.processed_resources, 3);
+        assert_eq!(
+            done.total_resources, 3,
+            "completed total must reconcile down to actual processed resources"
+        );
+        assert_eq!(done.percentage(), 100.0);
+        assert_eq!(source.count_calls(), 0);
+        assert_eq!(source.estimate_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_time_scoped_run_falls_back_to_count_when_source_has_no_estimator() {
+        let source = CountingSource::with_estimate(None);
+        let op = estimated_operation(source.clone(), Arc::new(RecordingTarget::default()));
+        let job = op
+            .start(named_tenant("src-no-est"), window_request(7), None)
+            .await
+            .unwrap();
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.total_resources, 3);
+        assert_eq!(done.processed_resources, 3);
+        assert_eq!(source.estimate_calls(), 1);
+        assert_eq!(source.count_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_time_scoped_run_survives_an_erroring_estimator() {
+        let source = CountingSource::failing_estimate();
+        let op = estimated_operation(source.clone(), Arc::new(RecordingTarget::default()));
+        let job = op
+            .start(named_tenant("src-err-est"), window_request(7), None)
+            .await
+            .unwrap();
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.processed_resources, 3);
+        assert_eq!(
+            done.total_resources, 3,
+            "an estimator error must not fail the run and must reconcile total on completion"
+        );
+        assert_eq!(source.estimate_calls(), 1);
+        assert_eq!(source.count_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_estimated_run_keeps_its_total_at_least_what_it_processed() {
+        // Cancelled on its third page, with four resources processed against a
+        // source estimate of one.
+        let source = CountingSource::with_estimate(Some(1));
+        let target = GatedRecordingTarget::new(2);
+        let op = estimated_operation(source.clone(), target.clone());
+        let (job, exit) = op
+            .start_tracked(named_tenant("est-cancel"), window_request(5), None)
+            .await
+            .unwrap();
+        target.paused.notified().await;
+        op.cancel(&job).await.unwrap();
+        target.release.notify_one();
+        let _ = exit.await;
+        let cancelled = op.get_progress(&job).await.unwrap();
+        assert_eq!(cancelled.status, ReindexStatus::Cancelled);
+        assert!(cancelled.processed_resources >= 4);
+        assert!(
+            cancelled.total_resources >= cancelled.processed_resources,
+            "cancelled estimated job must not report total < processed: {cancelled:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_estimated_run_keeps_its_total_at_least_what_it_processed() {
+        // Failed fetching its second page, with two resources processed against
+        // a source estimate of one.
+        let source = CountingSource::failing_after_pages_with_estimate(1, Some(1));
+        let op = estimated_operation(source, Arc::new(RecordingTarget::default()));
+        let (job, _exit) = op
+            .start_tracked(named_tenant("est-fail"), window_request(5), None)
+            .await
+            .unwrap();
+        let failed = await_finished(&op, &job).await;
+        assert_eq!(failed.status, ReindexStatus::Failed);
+        assert_eq!(failed.processed_resources, 2);
+        assert_eq!(
+            failed.total_resources, 2,
+            "failed estimated job must not report total < processed: {failed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_run_never_lifts_total_on_cancel_fail_or_late_write() {
+        // With `estimate_total == false`, a run whose `count_resources`
+        // returned less than it then processes (e.g. concurrent inserts after
+        // the upfront count) leaves `total_resources` alone on cancel, on
+        // failure and on late page writes.
+        struct UnderCountSource {
+            inner: SinceSource,
+            fail_after_pages: Option<usize>,
+            pages_served: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ReindexSource for UnderCountSource {
+            async fn list_resource_types(
+                &self,
+                tenant: &TenantContext,
+            ) -> StorageResult<Vec<String>> {
+                self.inner.list_resource_types(tenant).await
+            }
+
+            async fn count_resources(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+            ) -> StorageResult<u64> {
+                Ok(1)
+            }
+
+            async fn fetch_resources_page(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                cursor: Option<&str>,
+                limit: u32,
+            ) -> StorageResult<ResourcePage> {
+                let page_no = self.pages_served.fetch_add(1, Ordering::SeqCst);
+                if self.fail_after_pages.is_some_and(|n| page_no >= n) {
+                    return Err(crate::error::StorageError::Backend(
+                        crate::error::BackendError::Internal {
+                            backend_name: "test".to_string(),
+                            message: "injected page failure".to_string(),
+                            source: None,
+                        },
+                    ));
+                }
+                self.inner
+                    .fetch_resources_page(tenant, resource_type, cursor, limit)
+                    .await
+            }
+        }
+
+        // Failure path: total stays 1 even after processing 2 rows.
+        let fail_source = Arc::new(UnderCountSource {
+            inner: SinceSource::new(5),
+            fail_after_pages: Some(1),
+            pages_served: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let op = recording_operation(fail_source, Arc::new(RecordingTarget::default()));
+        let req = ReindexRequest::for_types(["Patient"]).with_batch_size(2);
+        let job = op
+            .start(named_tenant("default-no-lift-fail"), req.clone(), None)
+            .await
+            .unwrap();
+        let failed = await_finished(&op, &job).await;
+        assert_eq!(failed.status, ReindexStatus::Failed);
+        assert_eq!(failed.processed_resources, 2);
+        assert_eq!(
+            failed.total_resources, 1,
+            "default failed run must not lift total_resources"
+        );
+
+        // Cancel + late in-flight write path: total stays 1.
+        let cancel_source = Arc::new(UnderCountSource {
+            inner: SinceSource::new(5),
+            fail_after_pages: None,
+            pages_served: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let target = GatedRecordingTarget::new(1);
+        let op = recording_operation(cancel_source, target.clone());
+        let (job, exit) = op
+            .start_tracked(named_tenant("default-no-lift-cancel"), req, None)
+            .await
+            .unwrap();
+        target.paused.notified().await;
+        op.cancel(&job).await.unwrap();
+        target.release.notify_one();
+        let _ = exit.await;
+        let cancelled = op.get_progress(&job).await.unwrap();
+        assert_eq!(cancelled.status, ReindexStatus::Cancelled);
+        assert!(cancelled.processed_resources >= 2);
+        assert_eq!(
+            cancelled.total_resources, 1,
+            "default cancelled run must not lift total_resources"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_hook_sizes_a_time_scoped_rebuild_with_source_estimate_when_opted_in() {
+        let source = CountingSource::with_estimate(Some(10));
+        let target = GatedRecordingTarget::new(0);
+        let op = estimated_operation(source.clone(), target.clone());
+        let hook = ReindexOnFinish::new(op.clone());
+        hook.reindex_types_with_context(
+            &named_tenant("hook-est"),
+            vec!["Patient".to_string()],
+            since_context("m-est", Some(at(7))),
+        )
+        .await;
+        target.paused.notified().await;
+        let mid_jobs = op.list_jobs();
+        assert_eq!(mid_jobs.len(), 1);
+        assert_eq!(
+            mid_jobs[0].total_resources, 10,
+            "opt-in hook must report the source estimate while running"
+        );
+        target.release.notify_one();
+
+        await_automatic_idle(&op).await;
+        await_jobs_finished(&op).await;
+        assert_eq!(source.count_calls(), 0);
+        assert_eq!(source.estimate_calls(), 1);
+        let jobs = op.list_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].total_resources, 3);
+        assert_eq!(jobs[0].processed_resources, 3);
+        assert_eq!(*target.inner.written.lock(), ["p7", "p8", "p9"]);
+    }
+
+    #[tokio::test]
+    async fn default_time_scoped_run_uses_exact_count_not_source_estimate() {
+        // With `estimate_total` unset (false), a time-scoped run counts its
+        // resources up front and never calls `estimate_resources`.
+        let source = CountingSource::with_estimate(Some(17));
+        let target = GatedRecordingTarget::new(1);
+        let op = recording_operation(source.clone(), target.clone());
+        assert!(!op.estimate_total());
+        let job = op
+            .start(named_tenant("default-exact"), window_request(7), None)
+            .await
+            .unwrap();
+        target.paused.notified().await;
+        let mid = op.get_progress(&job).await.unwrap();
+        assert_eq!(mid.status, ReindexStatus::InProgress);
+        assert_eq!(
+            mid.total_resources, 3,
+            "default path must report the exact count from page 1"
+        );
+        assert_eq!(source.count_calls(), 1);
+        assert_eq!(source.estimate_calls(), 0);
+        target.release.notify_one();
+
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.total_resources, 3);
+        assert_eq!(done.processed_resources, 3);
+        assert_eq!(source.count_calls(), 1);
+        assert_eq!(source.estimate_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn default_hook_uses_exact_count_when_estimate_total_unset() {
+        let source = CountingSource::with_estimate(Some(17));
+        let target = GatedRecordingTarget::new(0);
+        let op = recording_operation(source.clone(), target.clone());
+        let hook = ReindexOnFinish::new(op.clone());
+        hook.reindex_types_with_context(
+            &named_tenant("hook-default-exact"),
+            vec!["Patient".to_string()],
+            since_context("m-default", Some(at(7))),
+        )
+        .await;
+        target.paused.notified().await;
+        let mid_jobs = op.list_jobs();
+        assert_eq!(mid_jobs.len(), 1);
+        assert_eq!(
+            mid_jobs[0].total_resources, 3,
+            "default hook must report the exact count"
+        );
+        target.release.notify_one();
+
+        await_automatic_idle(&op).await;
+        await_jobs_finished(&op).await;
+        assert_eq!(source.count_calls(), 1);
+        assert_eq!(source.estimate_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn default_time_scoped_run_preserves_base_prefetch_and_skips_covers_all_probe() {
+        struct PrefetchAndPartitionSpy {
+            inner: Arc<dyn ReindexSource>,
+            base_prefetch: bool,
+            opt_in_prefetch: bool,
+            prefetch_calls: Arc<std::sync::atomic::AtomicUsize>,
+            partition_calls: Arc<std::sync::atomic::AtomicUsize>,
+            covers_all_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ReindexSource for PrefetchAndPartitionSpy {
+            async fn list_resource_types(
+                &self,
+                tenant: &TenantContext,
+            ) -> StorageResult<Vec<String>> {
+                self.inner.list_resource_types(tenant).await
+            }
+
+            async fn count_resources(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+            ) -> StorageResult<u64> {
+                self.inner.count_resources(tenant, resource_type).await
+            }
+
+            async fn fetch_resources_page(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                cursor: Option<&str>,
+                limit: u32,
+            ) -> StorageResult<ResourcePage> {
+                self.inner
+                    .fetch_resources_page(tenant, resource_type, cursor, limit)
+                    .await
+            }
+
+            fn may_prefetch_page(&self, _cursor: &str) -> bool {
+                self.base_prefetch
+            }
+
+            fn may_prefetch_time_scoped_page(&self, _cursor: &str) -> bool {
+                self.base_prefetch || self.opt_in_prefetch
+            }
+
+            async fn covers_all_since(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _since: DateTime<Utc>,
+            ) -> StorageResult<Option<bool>> {
+                self.covers_all_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(true))
+            }
+
+            async fn fetch_resources_page_ahead(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                cursor: &str,
+                limit: u32,
+                max_bytes: u64,
+            ) -> StorageResult<Option<ResourcePage>> {
+                self.prefetch_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner
+                    .fetch_resources_page_capped(
+                        tenant,
+                        resource_type,
+                        Some(cursor),
+                        limit,
+                        max_bytes,
+                    )
+                    .await
+                    .map(Some)
+            }
+
+            async fn stream_partitions(
+                self: Arc<Self>,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _streams: usize,
+                _min_per_stream: u64,
+            ) -> StorageResult<Vec<Arc<dyn ReindexSource>>> {
+                self.partition_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+
+            fn with_updated_since(
+                self: Arc<Self>,
+                since: DateTime<Utc>,
+            ) -> StorageResult<Arc<dyn ReindexSource>> {
+                Ok(Arc::new(Self {
+                    inner: self.inner.clone().with_updated_since(since)?,
+                    base_prefetch: self.base_prefetch,
+                    opt_in_prefetch: self.opt_in_prefetch,
+                    prefetch_calls: self.prefetch_calls.clone(),
+                    partition_calls: self.partition_calls.clone(),
+                    covers_all_calls: self.covers_all_calls.clone(),
+                }))
+            }
+        }
+
+        struct CompletionSpyTarget {
+            inner: RecordingTarget,
+            completed_calls: Arc<std::sync::atomic::AtomicUsize>,
+            max_streams: usize,
+        }
+
+        #[async_trait]
+        impl ReindexTarget for CompletionSpyTarget {
+            async fn delete_search_entries(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                resource_id: &str,
+            ) -> StorageResult<u64> {
+                self.inner
+                    .delete_search_entries(tenant, resource_type, resource_id)
+                    .await
+            }
+
+            async fn clear_search_index(&self, tenant: &TenantContext) -> StorageResult<u64> {
+                self.inner.clear_search_index(tenant).await
+            }
+
+            async fn clear_search_index_for_types(
+                &self,
+                tenant: &TenantContext,
+                resource_types: Option<&[String]>,
+            ) -> StorageResult<u64> {
+                self.inner
+                    .clear_search_index_for_types(tenant, resource_types)
+                    .await
+            }
+
+            async fn write_search_entries(
+                &self,
+                tenant: &TenantContext,
+                resource: &StoredResource,
+            ) -> StorageResult<usize> {
+                self.inner.write_search_entries(tenant, resource).await
+            }
+
+            fn max_streams(&self) -> usize {
+                self.max_streams
+            }
+
+            async fn reindex_run_completed(
+                &self,
+                _tenant: &TenantContext,
+                _coverage: ReindexCoverage<'_>,
+            ) {
+                self.completed_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Without the opt-in, a PostgreSQL-like source (`may_prefetch_page == false`,
+        //    `may_prefetch_time_scoped_page == true`): zero prefetch, zero
+        //    `stream_partitions`, zero `covers_all_since` probes, and zero
+        //    whole-type `reindex_run_completed` notifications.
+        let pg_prefetch = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pg_partitions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pg_covers_all = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pg_completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pg_spy = Arc::new(PrefetchAndPartitionSpy {
+            inner: Arc::new(SinceSource::new(10)),
+            base_prefetch: false,
+            opt_in_prefetch: true,
+            prefetch_calls: pg_prefetch.clone(),
+            partition_calls: pg_partitions.clone(),
+            covers_all_calls: pg_covers_all.clone(),
+        });
+        let pg_target = Arc::new(CompletionSpyTarget {
+            inner: RecordingTarget::default(),
+            completed_calls: pg_completed.clone(),
+            max_streams: 4,
+        });
+        let op = Arc::new(ReindexOperation::with_parts(
+            pg_spy,
+            vec![pg_target.clone() as Arc<dyn ReindexTarget>],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        ));
+        assert!(!op.time_scoped_parallel());
+        let job = op
+            .start(
+                named_tenant("since-default-pg"),
+                window_request(3).with_streams(4),
+                None,
+            )
+            .await
+            .unwrap();
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!(done.processed_resources, 7);
+        assert_eq!(pg_prefetch.load(Ordering::SeqCst), 0);
+        assert_eq!(pg_partitions.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            pg_covers_all.load(Ordering::SeqCst),
+            0,
+            "default time-scoped run must not probe covers_all_since"
+        );
+        assert_eq!(
+            pg_completed.load(Ordering::SeqCst),
+            0,
+            "default time-scoped run must not fire whole-type reindex_run_completed"
+        );
+        assert_eq!(
+            *pg_target.inner.written.lock(),
+            ["p3", "p4", "p5", "p6", "p7", "p8", "p9"]
+        );
+
+        // 2. Without the opt-in, a MongoDB-like source (`may_prefetch_page == true`):
+        //    prefetch still runs, while `covers_all_since` and
+        //    `stream_partitions` stay gated off.
+        let mongo_prefetch = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mongo_partitions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mongo_covers_all = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mongo_spy = Arc::new(PrefetchAndPartitionSpy {
+            inner: Arc::new(SinceSource::new(10)),
+            base_prefetch: true,
+            opt_in_prefetch: true,
+            prefetch_calls: mongo_prefetch.clone(),
+            partition_calls: mongo_partitions.clone(),
+            covers_all_calls: mongo_covers_all.clone(),
+        });
+        let op_mongo = recording_operation(mongo_spy, Arc::new(RecordingTarget::default()));
+        let job_mongo = op_mongo
+            .start(
+                named_tenant("since-default-mongo"),
+                window_request(3).with_streams(4),
+                None,
+            )
+            .await
+            .unwrap();
+        let done_mongo = await_finished(&op_mongo, &job_mongo).await;
+        assert_eq!(
+            done_mongo.status,
+            ReindexStatus::Completed,
+            "{done_mongo:?}"
+        );
+        assert!(
+            mongo_prefetch.load(Ordering::SeqCst) > 0,
+            "sources that prefetched on base (e.g. MongoDB whole-type since) must still prefetch by default"
+        );
+        assert_eq!(mongo_partitions.load(Ordering::SeqCst), 0);
+        assert_eq!(mongo_covers_all.load(Ordering::SeqCst), 0);
+
+        // 3. Opting into time_scoped_parallel enables PG prefetch, stream_partitions,
+        //    covers_all_since probe, and whole-type completion notification.
+        let opt_prefetch = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opt_partitions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opt_covers_all = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opt_completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opt_spy = Arc::new(PrefetchAndPartitionSpy {
+            inner: Arc::new(SinceSource::new(10)),
+            base_prefetch: false,
+            opt_in_prefetch: true,
+            prefetch_calls: opt_prefetch.clone(),
+            partition_calls: opt_partitions.clone(),
+            covers_all_calls: opt_covers_all.clone(),
+        });
+        let opt_target = Arc::new(CompletionSpyTarget {
+            inner: RecordingTarget::default(),
+            completed_calls: opt_completed.clone(),
+            max_streams: 4,
+        });
+        let op_par = Arc::new(
+            ReindexOperation::with_parts(
+                opt_spy,
+                vec![opt_target as Arc<dyn ReindexTarget>],
+                Arc::new(crate::search::TenantSearchRegistries::base_only()),
+            )
+            .with_time_scoped_parallel(true),
+        );
+        let job2 = op_par
+            .start(
+                named_tenant("since-optin-par"),
+                window_request(3).with_streams(4),
+                None,
+            )
+            .await
+            .unwrap();
+        let done2 = await_finished(&op_par, &job2).await;
+        assert_eq!(done2.status, ReindexStatus::Completed, "{done2:?}");
+        assert!(opt_prefetch.load(Ordering::SeqCst) > 0);
+        assert!(opt_partitions.load(Ordering::SeqCst) > 0);
+        assert!(opt_covers_all.load(Ordering::SeqCst) > 0);
+        assert_eq!(opt_completed.load(Ordering::SeqCst), 1);
     }
 
     async fn await_jobs_finished(op: &ReindexOperation) {

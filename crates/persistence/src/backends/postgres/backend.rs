@@ -68,6 +68,72 @@ fn overlay_fingerprint_ttl_from_env() -> Duration {
         .unwrap_or(DEFAULT_OVERLAY_FINGERPRINT_TTL)
 }
 
+/// Parses a boolean `HFS_PG_*` opt-in flag (`1`/`true`/`on`/`yes`), default
+/// `false`. Warns on non-empty unrecognized values so typos are visible in logs.
+fn pg_opt_in_flag_from_env(name: &str) -> bool {
+    let Ok(raw) = std::env::var(name) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => true,
+        "0" | "false" | "off" | "no" => false,
+        _ => {
+            tracing::warn!(
+                env_var = name,
+                value = trimmed,
+                "unrecognized boolean value for PostgreSQL opt-in flag; defaulting to false"
+            );
+            false
+        }
+    }
+}
+
+/// Whether byte-capped reindex page fetches size rows by stored (compressed)
+/// bytes (`pg_column_size(data)`) instead of decoded JSON text bytes
+/// (`octet_length(data::text)`). Default `false` (decoded bytes, matching
+/// SQLite/MongoDB and preserving `HFS_REINDEX_BATCH_BYTES` decoded-memory
+/// bounds). Opt in with `HFS_PG_REINDEX_STORED_BYTES_CAP=true`.
+fn reindex_stored_bytes_cap_from_env() -> bool {
+    pg_opt_in_flag_from_env("HFS_PG_REINDEX_STORED_BYTES_CAP")
+}
+
+/// Whether PostgreSQL bulk index rebuild also defers `resource_fts` GIN indexes
+/// (`idx_fts_content`, `idx_fts_narrative`) alongside `search_index` value
+/// indexes. Default `false` (keeps the `resource_fts` GIN indexes live). Opt
+/// in with `HFS_PG_BULK_INDEX_REBUILD_FTS=true`.
+fn bulk_index_rebuild_fts_from_env() -> bool {
+    pg_opt_in_flag_from_env("HFS_PG_BULK_INDEX_REBUILD_FTS")
+}
+
+/// Whether schema initialization upgrades `idx_search_reference_pattern` online
+/// with `INCLUDE (resource_id)` so reference and cohort-compartment lookups can
+/// run as zero-heap-fetch `Index Only Scan`s (once `VACUUM` / autovacuum has
+/// marked `search_index` pages all-visible).
+///
+/// Default `false` (leaves the existing deduplicated non-covering index
+/// untouched on startup). Accepted truthy values: `1`, `true`, `on`, `yes`
+/// (case-insensitive). Startup waits for the online build to complete (~334 s
+/// measured on a ~20M-resource corpus) and fails soft with a warning if a
+/// bounded `lock_timeout` or other error prevents the upgrade. Unsetting the
+/// flag keeps the upgraded index in place. Adding `INCLUDE (resource_id)`
+/// disables B-tree deduplication and grows `idx_search_reference_pattern` by
+/// roughly 3x (5.5 GB to 16 GB measured). Enable on one instance or during
+/// maintenance — not while another instance runs a bulk index rebuild.
+fn covering_reference_index_from_env() -> bool {
+    std::env::var("HFS_PG_COVERING_REFERENCE_INDEX")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
 /// Whether schema initialization enables the transactional
 /// `resource_type_counts` and `resource_type_count_deltas` counter tables and
 /// the statement-level triggers on `resources` that feed them, for
@@ -138,6 +204,12 @@ struct OverlayFingerprint {
     row_version: Option<i64>,
 }
 
+/// Key `(tenant_id, submitter, submission_id, manifest_id, file_url)` for active
+/// `errors_only` streams verified to have zero prior error receipts.
+pub(super) type CleanErrorsOnlyFileKey = (String, String, String, String, String);
+pub(super) type CleanErrorsOnlyFiles =
+    Arc<std::sync::Mutex<std::collections::HashSet<CleanErrorsOnlyFileKey>>>;
+
 /// PostgreSQL backend for FHIR resource storage.
 ///
 /// Cheap to clone: a pool handle, shared registries and the config.
@@ -155,6 +227,18 @@ pub struct PostgresBackend {
     stored_by_tenant: StoredByTenant,
     /// How long a validated overlay is trusted without a fingerprint probe.
     overlay_fingerprint_ttl: Duration,
+    /// Opt-in (`HFS_PG_REINDEX_STORED_BYTES_CAP`, default `false`): size
+    /// byte-capped reindex pages by `pg_column_size(data)` (compressed stored
+    /// bytes) instead of `octet_length(data::text)` (decoded JSON text bytes).
+    pub(super) reindex_stored_bytes_cap: bool,
+    /// Opt-in (`HFS_PG_BULK_INDEX_REBUILD_FTS`, default `false`): also defer
+    /// `resource_fts` GIN indexes during PostgreSQL bulk index rebuild.
+    pub(super) bulk_index_rebuild_fts: bool,
+    /// Opt-in (`HFS_PG_COVERING_REFERENCE_INDEX`, default `false`): upgrade
+    /// `idx_search_reference_pattern` online with `INCLUDE (resource_id)` at
+    /// schema init so reference and cohort lookups avoid `search_index` heap
+    /// fetches.
+    covering_reference_index: bool,
     /// Opt-in (`HFS_PG_FAST_TYPE_COUNTS`, default `false`): maintain exact
     /// transactional per-type live counts in `resource_type_counts` plus
     /// append-only `resource_type_count_deltas` via statement-level triggers on
@@ -176,6 +260,43 @@ pub struct PostgresBackend {
     /// (only initialized when `HFS_PG_FAST_TYPE_COUNTS=true`); dropping the
     /// last clone closes the watch channel so the compactor exits promptly.
     fast_type_counts_compactor_shutdown: Arc<std::sync::OnceLock<tokio::sync::watch::Sender<()>>>,
+    /// Whether this instance may have the patient export index at all: set by
+    /// `init_schema()`, left false by `init_schema_without_patient_export_index()`
+    /// so an audit-only store never builds it on demand. Shared by clones.
+    patient_export_index_enabled: Arc<AtomicBool>,
+    /// Serializes this process's on-demand builds of the patient export
+    /// index and tracks failure/busy backoff, so concurrent Patient/Group
+    /// `$export` batches start one build and repeated failures do not hammer
+    /// PostgreSQL.
+    patient_export_on_demand_build: Arc<tokio::sync::Mutex<OnDemandIndexBuildState>>,
+    /// Bulk-ingest defer window state of the patient export index
+    /// (`begin/end_bulk_ingest`), shared by clones; see `bulk_index_rebuild.rs`.
+    pub(super) patient_export_defer: super::bulk_index_rebuild::BulkIndexRebuild,
+    /// Per-attempt PostgreSQL `lock_timeout` when dropping
+    /// `idx_resources_patient_refs_v1` at the start of a deferred bulk ingest.
+    pub(super) patient_export_drop_lock_timeout: Duration,
+    /// Base backoff between `DROP INDEX` lock-timeout retries (doubles per retry).
+    pub(super) patient_export_drop_retry_backoff: Duration,
+    /// Base exponential backoff after an on-demand patient export index build failure.
+    on_demand_failure_base_backoff: Duration,
+    /// Which per-entry receipts PostgreSQL bulk submit stores (`all` by
+    /// default; opt-in `errors_only` via `HFS_BULK_SUBMIT_RECEIPT_MODE`).
+    pub(super) bulk_submit_receipt_mode: crate::core::BulkSubmitReceiptMode,
+    /// Active `errors_only` file streams verified to have zero prior error
+    /// receipts when the stream began, avoiding per-batch `DELETE` queries on
+    /// first-attempt passes. Never touched in default `all` mode.
+    pub(super) clean_errors_only_files: CleanErrorsOnlyFiles,
+    /// Whether PostgreSQL bulk submission expiry uses non-atomic chunked
+    /// deletion (`HFS_BULK_SUBMIT_CHUNKED_PURGE`, default `false`).
+    pub(super) bulk_submit_chunked_purge: bool,
+    /// Skipping already-blank change rows also skips their locks and triggers.
+    pub(super) skip_null_purge_updates: bool,
+    /// Set once the lazy opt-in `bulk_submissions_untracked_changes` table is
+    /// known to exist in this database. Never set or created in default mode.
+    pub(super) untracked_changes_table_ready: Arc<AtomicBool>,
+    /// Serializes lazy creation of `bulk_submissions_untracked_changes` within
+    /// this process when `HFS_BULK_SUBMIT_RECORD_CHANGES=false`.
+    pub(super) untracked_changes_ddl_lock: Arc<tokio::sync::Mutex<()>>,
     /// Whether the `resource_fts` table exists, resolved once.
     ///
     /// The FTS write path used to ask `information_schema.tables` on every
@@ -371,6 +492,15 @@ pub struct PostgresConfig {
     /// is not PostgreSQL's.
     #[serde(default)]
     pub plan_cache_mode: PostgresPlanCacheMode,
+
+    /// When `idx_resources_patient_refs_v1`, the GIN index only Patient and
+    /// Group `$export` read, is built and maintained.
+    ///
+    /// Defaults to [`PostgresPatientExportIndexMode::Eager`] (built at startup
+    /// and maintained on every write). Settable as
+    /// `HFS_PG_PATIENT_EXPORT_INDEX` (`eager`, `deferred` or `on_demand`).
+    #[serde(default)]
+    pub patient_export_index: PostgresPatientExportIndexMode,
 
     /// How long to wait for a free pooled connection before returning
     /// `BackendError::Unavailable`.
@@ -588,6 +718,103 @@ impl PostgresPlanCacheMode {
     }
 }
 
+/// When `idx_resources_patient_refs_v1` is built and maintained
+/// (`HFS_PG_PATIENT_EXPORT_INDEX`).
+///
+/// The index is a GIN index over `hfs_patient_references_v1(data)`, a
+/// recursive scan of the whole JSON document, so every live row written to
+/// `resources` pays for it. Only Patient and Group `$export` read it, and they
+/// return the same rows without it, through a slower JSON predicate. The mode
+/// trades write cost during a bulk load against the speed of those exports.
+///
+/// All HFS instances sharing one PostgreSQL database must use the same mode:
+/// an `eager` instance caches readiness at startup and does not re-check the
+/// catalog per export batch if another instance drops the index.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresPatientExportIndexMode {
+    /// Build the index at startup and maintain it on every write, bulk loads
+    /// included. The default (preserves existing behavior).
+    #[default]
+    Eager,
+    /// Build the index at startup. An explicit opt-in where a bulk submit that
+    /// defers indexing records and drops the index before writing (under
+    /// `lock_timeout = 2 s` per attempt, up to 3 attempts, so behind a long
+    /// reader it queues `resources` traffic for at most 2 s per attempt before
+    /// rolling back and keeping the index active), and rebuilds it with
+    /// `CREATE INDEX CONCURRENTLY` when the ingest ends. If the end-of-ingest
+    /// rebuild fails, the bookkeeping row stays recorded and is retried at the
+    /// next qualifying bulk ingest end or on server restart (not in the
+    /// background).
+    Deferred,
+    /// Explicit opt-in: do not build the index at startup. The first Patient or
+    /// Group `$export` builds it with `CREATE INDEX CONCURRENTLY`; until it is
+    /// ready, exports use the JSON predicate.
+    OnDemand,
+}
+
+/// Per-process backoff state for on-demand `idx_resources_patient_refs_v1` builds.
+#[derive(Default)]
+struct OnDemandIndexBuildState {
+    /// Builds that failed in a row; a build that succeeds resets it.
+    consecutive_failures: u32,
+    /// Until then, export batches skip the build and use the JSON predicate.
+    next_retry_at: Option<std::time::Instant>,
+}
+
+impl OnDemandIndexBuildState {
+    /// Counts a failed build and holds the next one off for the backoff that
+    /// count earns. Returns that backoff, for the log.
+    fn record_failure(&mut self, base: Duration) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let backoff = on_demand_build_backoff_with_base(base, self.consecutive_failures);
+        self.next_retry_at = Some(std::time::Instant::now() + backoff);
+        backoff
+    }
+}
+
+/// Base exponential backoff after an on-demand index build failure (5 s -> 10 s
+/// -> 20 s -> ... -> 300 s).
+const ON_DEMAND_BUILD_FAILURE_BASE_BACKOFF: Duration = Duration::from_secs(5);
+/// Ceiling on exponential backoff after repeated on-demand build failures.
+const ON_DEMAND_BUILD_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// Short cooldown when another process already holds the defer/build lock
+/// (active bulk ingest or concurrent build in progress), so rapid export
+/// batches do not hammer the catalog while recovering promptly once finished.
+const ON_DEMAND_BUILD_BUSY_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// How long to wait before the next on-demand build after
+/// `consecutive_failures` failed in a row: `base`, doubled per further
+/// failure, up to the ceiling.
+fn on_demand_build_backoff_with_base(base: Duration, consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(10);
+    let secs = base
+        .as_secs()
+        .saturating_mul(1u64 << shift)
+        .min(ON_DEMAND_BUILD_FAILURE_MAX_BACKOFF.as_secs());
+    Duration::from_secs(secs)
+}
+
+/// How long to wait before the next on-demand build after
+/// `consecutive_failures` failed in a row with the default base backoff.
+#[cfg(test)]
+pub(super) fn on_demand_build_backoff(consecutive_failures: u32) -> Duration {
+    on_demand_build_backoff_with_base(ON_DEMAND_BUILD_FAILURE_BASE_BACKOFF, consecutive_failures)
+}
+
+impl PostgresPatientExportIndexMode {
+    /// Parses `HFS_PG_PATIENT_EXPORT_INDEX`. Like the other `HFS_PG_*`
+    /// settings, an unrecognised value is ignored and the default stays.
+    fn from_env_value(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "eager" => Some(Self::Eager),
+            "deferred" => Some(Self::Deferred),
+            "on_demand" | "on-demand" => Some(Self::OnDemand),
+            _ => None,
+        }
+    }
+}
+
 fn default_host() -> String {
     "localhost".to_string()
 }
@@ -713,6 +940,7 @@ impl Debug for PostgresConfig {
             statement_timeout_ms,
             count_by_tenant_statement_timeout_ms,
             plan_cache_mode,
+            patient_export_index,
             pool_wait_timeout_secs,
             fhir_version,
             data_dir,
@@ -742,6 +970,7 @@ impl Debug for PostgresConfig {
                 count_by_tenant_statement_timeout_ms,
             )
             .field("plan_cache_mode", plan_cache_mode)
+            .field("patient_export_index", patient_export_index)
             .field("pool_wait_timeout_secs", pool_wait_timeout_secs)
             .field("fhir_version", fhir_version)
             .field("data_dir", data_dir)
@@ -773,6 +1002,7 @@ impl Default for PostgresConfig {
             statement_timeout_ms: default_statement_timeout_ms(),
             count_by_tenant_statement_timeout_ms: default_count_by_tenant_statement_timeout_ms(),
             plan_cache_mode: PostgresPlanCacheMode::default(),
+            patient_export_index: PostgresPatientExportIndexMode::default(),
             pool_wait_timeout_secs: default_pool_wait_timeout_secs(),
             fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
@@ -827,6 +1057,12 @@ impl PostgresConfig {
             .and_then(|v| PostgresPlanCacheMode::from_env_value(&v))
         {
             self.plan_cache_mode = v;
+        }
+        if let Some(v) = std::env::var("HFS_PG_PATIENT_EXPORT_INDEX")
+            .ok()
+            .and_then(|v| PostgresPatientExportIndexMode::from_env_value(&v))
+        {
+            self.patient_export_index = v;
         }
     }
 
@@ -1062,11 +1298,32 @@ impl PostgresBackend {
             registries,
             stored_by_tenant,
             overlay_fingerprint_ttl: overlay_fingerprint_ttl_from_env(),
+            reindex_stored_bytes_cap: reindex_stored_bytes_cap_from_env(),
+            bulk_index_rebuild_fts: bulk_index_rebuild_fts_from_env(),
+            covering_reference_index: covering_reference_index_from_env(),
             fast_type_counts: fast_type_counts_from_env(),
             index_layout: Arc::new(std::sync::OnceLock::new()),
             patient_export_index_ready: Arc::new(AtomicBool::new(false)),
             fast_type_counts_ready: Arc::new(AtomicBool::new(false)),
             fast_type_counts_compactor_shutdown: Arc::new(std::sync::OnceLock::new()),
+            patient_export_index_enabled: Arc::new(AtomicBool::new(false)),
+            patient_export_on_demand_build: Arc::new(tokio::sync::Mutex::new(
+                OnDemandIndexBuildState::default(),
+            )),
+            patient_export_defer: Default::default(),
+            patient_export_drop_lock_timeout:
+                super::bulk_index_rebuild::DEFAULT_PATIENT_EXPORT_DROP_LOCK_TIMEOUT,
+            patient_export_drop_retry_backoff:
+                super::bulk_index_rebuild::DEFAULT_PATIENT_EXPORT_DROP_RETRY_BACKOFF,
+            on_demand_failure_base_backoff: ON_DEMAND_BUILD_FAILURE_BASE_BACKOFF,
+            bulk_submit_receipt_mode: crate::core::BulkSubmitReceiptMode::All,
+            clean_errors_only_files: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
+            bulk_submit_chunked_purge: false,
+            skip_null_purge_updates: false,
+            untracked_changes_table_ready: Arc::new(AtomicBool::new(false)),
+            untracked_changes_ddl_lock: Arc::new(tokio::sync::Mutex::new(())),
             fts_table_exists: Arc::new(std::sync::OnceLock::new()),
             reindex_admission: Arc::new(Semaphore::new(1)),
             reindex_width: 1,
@@ -1094,6 +1351,33 @@ impl PostgresBackend {
     #[doc(hidden)]
     pub fn with_overlay_fingerprint_ttl(mut self, ttl: Duration) -> Self {
         self.overlay_fingerprint_ttl = ttl;
+        self
+    }
+
+    /// Selects whether byte-capped reindex page fetches measure rows by
+    /// `pg_column_size(data)` (stored/compressed bytes) instead of the default
+    /// `octet_length(data::text)` (decoded JSON text bytes). See
+    /// `HFS_PG_REINDEX_STORED_BYTES_CAP`.
+    pub fn with_reindex_stored_bytes_cap(mut self, enabled: bool) -> Self {
+        self.reindex_stored_bytes_cap = enabled;
+        self
+    }
+
+    /// Opts into deferring `resource_fts` GIN indexes alongside `search_index`
+    /// value indexes during PostgreSQL bulk index rebuild. See
+    /// `HFS_PG_BULK_INDEX_REBUILD_FTS`.
+    pub fn with_bulk_index_rebuild_fts(mut self, enabled: bool) -> Self {
+        self.bulk_index_rebuild_fts = enabled;
+        self
+    }
+
+    /// Opts into upgrading `idx_search_reference_pattern` online with
+    /// `INCLUDE (resource_id)` during [`Self::init_schema`] (see
+    /// `HFS_PG_COVERING_REFERENCE_INDEX`). Default is `false` so startup never
+    /// triggers a background or blocking rebuild of an existing index unless
+    /// requested.
+    pub fn with_covering_reference_index(mut self, enabled: bool) -> Self {
+        self.covering_reference_index = enabled;
         self
     }
 
@@ -1141,6 +1425,68 @@ impl PostgresBackend {
     ) -> Self {
         self.legacy_stored_view_cleanup_lock_timeout = lock_timeout;
         self.legacy_stored_view_cleanup_retry_interval = retry_interval;
+        self
+    }
+
+    /// Shortens the `DROP INDEX` lock timeout and retry backoff of a deferred
+    /// bulk ingest, so a test of the timeout does not wait the real seconds.
+    #[cfg(test)]
+    pub(super) fn with_patient_export_drop_timing(
+        mut self,
+        lock_timeout: Duration,
+        retry_backoff: Duration,
+    ) -> Self {
+        self.patient_export_drop_lock_timeout = lock_timeout;
+        self.patient_export_drop_retry_backoff = retry_backoff;
+        self
+    }
+
+    /// Overrides the base exponential backoff after an on-demand patient export
+    /// index build failure so tests do not race wall-clock timers.
+    #[cfg(test)]
+    pub(super) fn with_on_demand_failure_backoff(mut self, base: Duration) -> Self {
+        self.on_demand_failure_base_backoff = base;
+        self
+    }
+
+    /// The on-demand build's consecutive failures, and whether a retry time
+    /// is set (after a failure or while another process was busy).
+    #[cfg(test)]
+    pub(super) async fn on_demand_backoff_state(&self) -> (u32, bool) {
+        let state = self.patient_export_on_demand_build.lock().await;
+        (state.consecutive_failures, state.next_retry_at.is_some())
+    }
+
+    /// Selects the per-entry receipt persistence mode used by PostgreSQL bulk
+    /// submit (`HFS_BULK_SUBMIT_RECEIPT_MODE`). Defaults to
+    /// [`crate::core::BulkSubmitReceiptMode::All`].
+    pub fn with_bulk_submit_receipt_mode(
+        mut self,
+        mode: crate::core::BulkSubmitReceiptMode,
+    ) -> Self {
+        self.bulk_submit_receipt_mode = mode;
+        self
+    }
+
+    /// Builder hook retained for `HFS_BULK_SUBMIT_RECORD_CHANGES` wiring.
+    ///
+    /// Per-batch change recording is controlled by
+    /// [`crate::core::BulkProcessingOptions::record_changes`], and
+    /// `list_changes` / `rollback_change` always check persisted untracked
+    /// markers regardless of this setting.
+    pub fn with_bulk_submit_record_changes(self, _record_changes: bool) -> Self {
+        self
+    }
+
+    /// Opt into non-atomic chunked submission expiry (`HFS_BULK_SUBMIT_CHUNKED_PURGE`).
+    pub fn with_bulk_submit_chunked_purge(mut self, enabled: bool) -> Self {
+        self.bulk_submit_chunked_purge = enabled;
+        self
+    }
+
+    /// Opt into skipping already-blank change rows during resource erasure.
+    pub fn with_skip_null_purge_updates(mut self, enabled: bool) -> Self {
+        self.skip_null_purge_updates = enabled;
         self
     }
 
@@ -1491,43 +1837,98 @@ impl PostgresBackend {
     /// Builds the patient export candidate index even when search is
     /// offloaded: `$export` still reads compartments from PostgreSQL (#1663).
     pub async fn init_schema(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(true, true).await
+        self.init_schema_with_patient_export_index(super::schema::SchemaInitOptions {
+            build_patient_export_index: true,
+            patient_export_index_mode: self.config.patient_export_index,
+            build_covering_reference_index: !self.is_search_offloaded()
+                && self.covering_reference_index,
+            enable_fast_type_counts: self.fast_type_counts,
+            cleanup_legacy_stored_views: true,
+            legacy_cleanup_lock_timeout: self.legacy_stored_view_cleanup_lock_timeout,
+        })
+        .await
     }
 
     /// Initialize the schema for an audit-only backend without the large
-    /// patient export acceleration index or legacy stored-view cleanup.
+    /// patient export acceleration index, covering reference index, fast type
+    /// counts, or legacy stored-view cleanup.
     pub async fn init_schema_without_patient_export_index(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(false, false)
-            .await
+        self.init_schema_with_patient_export_index(super::schema::SchemaInitOptions {
+            build_patient_export_index: false,
+            patient_export_index_mode: self.config.patient_export_index,
+            build_covering_reference_index: false,
+            enable_fast_type_counts: false,
+            cleanup_legacy_stored_views: false,
+            legacy_cleanup_lock_timeout: self.legacy_stored_view_cleanup_lock_timeout,
+        })
+        .await
     }
 
     async fn init_schema_with_patient_export_index(
         &self,
-        build_index: bool,
-        cleanup_legacy_stored_views: bool,
+        mut options: super::schema::SchemaInitOptions,
     ) -> StorageResult<()> {
         self.patient_export_index_ready
             .store(false, Ordering::Release);
         self.fast_type_counts_ready.store(false, Ordering::Release);
-        // A bulk index rebuild that died inside its window left value
-        // indexes dropped and recorded; rebuild them before the migrations
-        // look at `search_index` (a no-op unless such a record exists and no
-        // other process's run is inside its window).
-        if let Err(error) = self.heal_deferred_search_indexes().await {
-            tracing::warn!(
-                "could not rebuild search_index indexes left by an interrupted bulk index rebuild: {error}"
-            );
-        }
+        self.patient_export_index_enabled
+            .store(options.build_patient_export_index, Ordering::Release);
+        // A bulk index rebuild or bulk ingest that died inside its window left
+        // indexes dropped and recorded; rebuild them before the migrations look
+        // at the schema (a no-op unless such a record exists and no other
+        // process's run is inside its window).
+        //
+        // When the opt-in covering reference index upgrade is enabled, hold
+        // the exclusive `search_index` bulk-rebuild lock across both
+        // deferred-index recovery and schema initialization so a concurrent
+        // bulk rebuild cannot drop `search_index` indexes during the upgrade,
+        // and any pending `search_index` deferred rows are healed atomically
+        // under that same lock while `patient_export_index` healing continues
+        // independently on its own lock.
+        let covering_rebuild_guard = if options.build_covering_reference_index {
+            match self
+                .prepare_covering_reference_index_upgrade(
+                    options.build_patient_export_index,
+                    options.patient_export_index_mode,
+                )
+                .await
+            {
+                Ok(Some(session)) => Some(session),
+                Ok(None) => {
+                    options.build_covering_reference_index = false;
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "could not prepare covering reference index upgrade or rebuild deferred \
+                         search_index indexes; skipping covering reference index for this startup: \
+                         {error}"
+                    );
+                    options.build_covering_reference_index = false;
+                    None
+                }
+            }
+        } else {
+            if let Err(error) = self
+                .heal_deferred_indexes(
+                    options.build_patient_export_index,
+                    options.patient_export_index_mode,
+                )
+                .await
+            {
+                tracing::warn!(
+                    "could not rebuild search_index indexes left by an interrupted bulk index rebuild: {error}"
+                );
+            }
+            None
+        };
         let client = self.get_client().await?;
-        let enable_fast_type_counts = build_index && self.fast_type_counts;
-        let outcome = super::schema::initialize_schema_with_patient_export_index(
-            client,
-            build_index,
-            enable_fast_type_counts,
-            cleanup_legacy_stored_views,
-            self.legacy_stored_view_cleanup_lock_timeout,
-        )
-        .await?;
+        let outcome =
+            super::schema::initialize_schema_with_patient_export_index(client, options).await?;
+        // Structurally closes the out-of-pool session and releases the
+        // exclusive bulk-rebuild advisory lock; on early `?`, panic, or
+        // cancellation the guard's Drop does the same.
+        drop(covering_rebuild_guard);
         self.patient_export_index_ready
             .store(outcome.patient_export_index_ready, Ordering::Release);
         self.fast_type_counts_ready
@@ -1598,6 +1999,136 @@ impl PostgresBackend {
     /// (`HFS_PG_FAST_TYPE_COUNTS=true`).
     pub(crate) fn has_fast_type_counts(&self) -> bool {
         self.fast_type_counts_ready.load(Ordering::Acquire)
+    }
+
+    /// Records whether the patient export index is usable right now. The flag
+    /// is this process's cache of the catalog, shared by backend clones.
+    pub(crate) fn set_patient_export_index_ready(&self, ready: bool) {
+        self.patient_export_index_ready
+            .store(ready, Ordering::Release);
+    }
+
+    /// Whether a Patient/Group `$export` batch may use the indexed candidate
+    /// predicate, building the index first when the mode asks for that.
+    ///
+    /// `false` always means "use the tenant-scoped JSON predicate", never an
+    /// error: the index only accelerates the export.
+    ///
+    /// - An instance initialized without the index (audit-only): `false`.
+    /// - [`PostgresPatientExportIndexMode::Eager`] (default): returns the
+    ///   startup-verified cached flag directly with zero database round trips.
+    ///   A startup build that failed therefore stays failed until the next
+    ///   restart, as it always has: no export batch re-checks the catalog.
+    /// - [`PostgresPatientExportIndexMode::Deferred`]: another process may drop
+    ///   the index during a bulk ingest window, so the live catalog state is
+    ///   checked before choosing the indexed candidate CTE (avoiding a full
+    ///   cross-tenant table scan on a stale `ready` flag).
+    /// - [`PostgresPatientExportIndexMode::OnDemand`]: checks the live catalog
+    ///   state first; if absent/unusable, serializes per-process builds with
+    ///   bounded exponential backoff on repeated failures and coordinates
+    ///   across processes via the patient export index advisory lock so an
+    ///   active bulk ingest or another process's concurrent build is never
+    ///   interrupted or dropped.
+    pub(crate) async fn ensure_patient_export_index_for_export(&self) -> bool {
+        if !self.patient_export_index_enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.config.patient_export_index {
+            PostgresPatientExportIndexMode::Eager => self.has_patient_export_index(),
+            PostgresPatientExportIndexMode::Deferred => {
+                let Ok(client) = self.get_client().await else {
+                    self.set_patient_export_index_ready(false);
+                    return false;
+                };
+                match super::schema::patient_export_index_state(&client).await {
+                    Ok(Some(true)) => {
+                        self.set_patient_export_index_ready(true);
+                        true
+                    }
+                    _ => {
+                        self.set_patient_export_index_ready(false);
+                        false
+                    }
+                }
+            }
+            PostgresPatientExportIndexMode::OnDemand => {
+                self.ensure_patient_export_index_on_demand().await
+            }
+        }
+    }
+
+    /// The [`PostgresPatientExportIndexMode::OnDemand`] arm of
+    /// [`Self::ensure_patient_export_index_for_export`]: `true` when the index
+    /// is usable, building it first if it is missing or unusable.
+    async fn ensure_patient_export_index_on_demand(&self) -> bool {
+        // The cached flag may be stale: another process's bulk ingest drops
+        // the index. Trust it only as far as the catalog agrees.
+        if self.has_patient_export_index() {
+            let Ok(client) = self.get_client().await else {
+                self.set_patient_export_index_ready(false);
+                return false;
+            };
+            if matches!(
+                super::schema::patient_export_index_state(&client).await,
+                Ok(Some(true))
+            ) {
+                return true;
+            }
+            self.set_patient_export_index_ready(false);
+        }
+
+        let mut build = self.patient_export_on_demand_build.lock().await;
+        if build
+            .next_retry_at
+            .is_some_and(|retry_at| std::time::Instant::now() < retry_at)
+        {
+            return false;
+        }
+        let Ok(pooled) = self.get_client().await else {
+            return false;
+        };
+        // Take the connection out of the pool so session-level build
+        // settings and the cross-process advisory lock are guaranteed
+        // to vanish on drop even if a reset or unlock fails.
+        let build_conn = deadpool_postgres::Object::take(pooled);
+        // `ensure_patient_export_index_opt_in` reads the catalog before it builds, so
+        // a build that another batch or process finished while this one waited
+        // for the mutex is found, not repeated.
+        match super::schema::ensure_patient_export_index_opt_in(&build_conn).await {
+            Ok(super::schema::EnsurePatientExportIndexOutcome::Ready) => {
+                build.consecutive_failures = 0;
+                build.next_retry_at = None;
+                self.set_patient_export_index_ready(true);
+                true
+            }
+            Ok(super::schema::EnsurePatientExportIndexOutcome::Busy) => {
+                build.next_retry_at =
+                    Some(std::time::Instant::now() + ON_DEMAND_BUILD_BUSY_COOLDOWN);
+                self.set_patient_export_index_ready(false);
+                false
+            }
+            Ok(super::schema::EnsurePatientExportIndexOutcome::Failed) => {
+                let backoff = build.record_failure(self.on_demand_failure_base_backoff);
+                self.set_patient_export_index_ready(false);
+                tracing::warn!(
+                    consecutive_failures = build.consecutive_failures,
+                    retry_after_secs = backoff.as_secs(),
+                    "On-demand patient export index build failed; backing off and using JSON fallback"
+                );
+                false
+            }
+            Err(error) => {
+                let backoff = build.record_failure(self.on_demand_failure_base_backoff);
+                self.set_patient_export_index_ready(false);
+                tracing::warn!(
+                    %error,
+                    consecutive_failures = build.consecutive_failures,
+                    retry_after_secs = backoff.as_secs(),
+                    "On-demand patient export index build errored; backing off and using JSON fallback"
+                );
+                false
+            }
+        }
     }
 
     /// The `search_index` layout this database is in.
@@ -3271,5 +3802,73 @@ mod tests {
         unsafe {
             std::env::remove_var("HFS_PG_PLAN_CACHE_MODE");
         }
+    }
+
+    #[test]
+    fn patient_export_index_mode_parses_only_the_three_modes() {
+        assert_eq!(
+            PostgresPatientExportIndexMode::from_env_value("eager"),
+            Some(PostgresPatientExportIndexMode::Eager)
+        );
+        assert_eq!(
+            PostgresPatientExportIndexMode::from_env_value(" DEFERRED "),
+            Some(PostgresPatientExportIndexMode::Deferred)
+        );
+        // `on-demand` is accepted next to the documented `on_demand`.
+        assert_eq!(
+            PostgresPatientExportIndexMode::from_env_value("on_demand"),
+            Some(PostgresPatientExportIndexMode::OnDemand)
+        );
+        assert_eq!(
+            PostgresPatientExportIndexMode::from_env_value("on-demand"),
+            Some(PostgresPatientExportIndexMode::OnDemand)
+        );
+        assert_eq!(PostgresPatientExportIndexMode::from_env_value("off"), None);
+        assert_eq!(PostgresPatientExportIndexMode::from_env_value(""), None);
+    }
+
+    #[test]
+    fn an_unparseable_patient_export_index_mode_leaves_the_default_alone() {
+        let _g = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            PostgresPatientExportIndexMode::default(),
+            PostgresPatientExportIndexMode::Eager
+        );
+        // SAFETY: serialized by ENV_GUARD, removed before releasing the lock.
+        unsafe {
+            std::env::set_var("HFS_PG_PATIENT_EXPORT_INDEX", "invalid_mode");
+        }
+        let mut cfg = PostgresConfig::default();
+        cfg.apply_env_overrides();
+        assert_eq!(
+            cfg.patient_export_index,
+            PostgresPatientExportIndexMode::Eager
+        );
+
+        // SAFETY: see above.
+        unsafe {
+            std::env::set_var("HFS_PG_PATIENT_EXPORT_INDEX", "on_demand");
+        }
+        cfg.apply_env_overrides();
+        assert_eq!(
+            cfg.patient_export_index,
+            PostgresPatientExportIndexMode::OnDemand
+        );
+
+        // SAFETY: see above.
+        unsafe {
+            std::env::remove_var("HFS_PG_PATIENT_EXPORT_INDEX");
+        }
+    }
+
+    #[test]
+    fn on_demand_build_backoff_doubles_and_caps() {
+        assert_eq!(on_demand_build_backoff(1), Duration::from_secs(5));
+        assert_eq!(on_demand_build_backoff(2), Duration::from_secs(10));
+        assert_eq!(on_demand_build_backoff(3), Duration::from_secs(20));
+        assert_eq!(on_demand_build_backoff(4), Duration::from_secs(40));
+        assert_eq!(on_demand_build_backoff(6), Duration::from_secs(160));
+        assert_eq!(on_demand_build_backoff(7), Duration::from_secs(300));
+        assert_eq!(on_demand_build_backoff(20), Duration::from_secs(300));
     }
 }

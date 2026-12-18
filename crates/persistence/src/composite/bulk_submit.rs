@@ -1068,6 +1068,14 @@ impl SubmitWorkerStorage for CompositeSubmitJobs {
         self.primary.checkpoint_after_file().await;
     }
 
+    async fn begin_bulk_ingest(&self, estimated_resources: Option<u64>) -> StorageResult<bool> {
+        self.primary.begin_bulk_ingest(estimated_resources).await
+    }
+
+    async fn end_bulk_ingest(&self) -> StorageResult<()> {
+        self.primary.end_bulk_ingest().await
+    }
+
     async fn fail_manifest(
         &self,
         lease: &ManifestLease,
