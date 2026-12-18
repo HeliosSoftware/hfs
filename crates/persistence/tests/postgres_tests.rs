@@ -46724,4 +46724,295 @@ mod postgres_integration {
             Some((4, 5, true))
         );
     }
+
+    #[tokio::test]
+    async fn postgres_integration_bulk_index_rebuild_preserves_covering_ref_fts_and_isolates_patient_export_scope()
+     {
+        use helios_persistence::backends::postgres::PostgresPatientExportIndexMode;
+        use helios_persistence::core::SubmitWorkerStorage;
+        use helios_persistence::search::ReindexTarget;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+
+        let search_index_atts = async |name: &str| -> Option<(i16, i16, bool)> {
+            client
+                .query_opt(
+                    "SELECT i.indnkeyatts, i.indnatts, i.indisvalid
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = $1
+                       AND i.indrelid = 'search_index'::regclass",
+                    &[&name],
+                )
+                .await
+                .unwrap()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+        };
+
+        let patient_export_index_exists = async || -> bool {
+            client
+                .query_opt(
+                    "SELECT i.indisvalid
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = 'idx_resources_patient_refs_v1'
+                       AND i.indrelid = 'resources'::regclass",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .is_some_and(|r| r.get::<_, bool>(0))
+        };
+
+        let deferred_rows_for_scope = async |scope: &str| -> i64 {
+            client
+                .query_one(
+                    "SELECT CASE WHEN to_regclass('search_index_deferred_indexes') IS NULL THEN 0
+                            ELSE (SELECT count(*) FROM search_index_deferred_indexes WHERE scope = $1) END",
+                    &[&scope],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        };
+
+        let deferred_names_for_scope = async |scope: &str| -> Vec<String> {
+            client
+                .query(
+                    "SELECT index_name FROM search_index_deferred_indexes
+                     WHERE scope = $1 ORDER BY index_name",
+                    &[&scope],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.get(0))
+                .collect()
+        };
+
+        let mut deferred_cfg = default_backend.config().clone();
+        deferred_cfg.patient_export_index = PostgresPatientExportIndexMode::Deferred;
+
+        // Upgrade `idx_search_reference_pattern` to INCLUDE (resource_id) and
+        // opt into FTS bulk index rebuild.
+        let backend = PostgresBackend::new(deferred_cfg.clone())
+            .await
+            .unwrap()
+            .with_covering_reference_index(true)
+            .with_bulk_index_rebuild_fts(true);
+        backend
+            .init_schema()
+            .await
+            .expect("covering reference index upgrade succeeds");
+
+        // Add a custom non-unique index on `resource_fts` to verify the FTS
+        // drop allowlist only touches `idx_fts_content` and `idx_fts_narrative`.
+        client
+            .batch_execute("CREATE INDEX idx_fts_custom_keep ON resource_fts (tenant_id)")
+            .await
+            .unwrap();
+
+        let si_before = search_index_definitions(&client).await;
+        let fts_before = fts_index_definitions(&client).await;
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true)),
+            "covering idx_search_reference_pattern must be upgraded before rebuild"
+        );
+        assert!(
+            si_before
+                .iter()
+                .any(|(name, def)| name == "idx_search_reference_pattern"
+                    && def.contains("INCLUDE (resource_id)")),
+            "recorded search_index schema must include INCLUDE (resource_id): {si_before:?}"
+        );
+        assert!(
+            patient_export_index_exists().await,
+            "idx_resources_patient_refs_v1 must exist before deferring"
+        );
+
+        // Open an active `patient_export_index` defer window on another
+        // backend instance so its lock and scope stay active throughout both
+        // normal rebuild and startup crash recovery.
+        let ingest_holder = PostgresBackend::new(deferred_cfg.clone()).await.unwrap();
+        assert!(
+            ingest_holder.begin_bulk_ingest(Some(1000)).await.unwrap(),
+            "deferred bulk ingest must drop idx_resources_patient_refs_v1"
+        );
+        assert!(!patient_export_index_exists().await);
+        assert_eq!(deferred_rows_for_scope("patient_export_index").await, 1);
+        assert_eq!(deferred_rows_for_scope("search_index").await, 0);
+
+        // 1. Normal bulk index rebuild with FTS enabled drops search_index
+        //    value indexes (including the covering ref index) plus only the
+        //    two allowlisted FTS GIN indexes, rebuilds all of them intact, and
+        //    leaves the active `patient_export_index` scope isolated.
+        backend.begin_bulk_index_rebuild().await.unwrap();
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            None,
+            "idx_search_reference_pattern is dropped during bulk index rebuild"
+        );
+        let fts_during_names: Vec<String> = fts_index_definitions(&client)
+            .await
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            fts_during_names,
+            vec![
+                "idx_fts_custom_keep".to_string(),
+                "idx_fts_lookup".to_string()
+            ],
+            "only idx_fts_content and idx_fts_narrative may be dropped on resource_fts"
+        );
+        let search_deferred_names = deferred_names_for_scope("search_index").await;
+        assert!(
+            search_deferred_names.contains(&"idx_search_reference_pattern".to_string()),
+            "{search_deferred_names:?}"
+        );
+        assert!(
+            search_deferred_names.contains(&"idx_fts_content".to_string()),
+            "{search_deferred_names:?}"
+        );
+        assert!(
+            search_deferred_names.contains(&"idx_fts_narrative".to_string()),
+            "{search_deferred_names:?}"
+        );
+        assert!(
+            !search_deferred_names.contains(&"idx_fts_custom_keep".to_string()),
+            "{search_deferred_names:?}"
+        );
+        assert_eq!(deferred_rows_for_scope("patient_export_index").await, 1);
+
+        backend.end_bulk_index_rebuild().await.unwrap();
+        assert_eq!(
+            search_index_definitions(&client).await,
+            si_before,
+            "covering idx_search_reference_pattern with INCLUDE (resource_id) must survive normal rebuild"
+        );
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true))
+        );
+        assert_eq!(
+            fts_index_definitions(&client).await,
+            fts_before,
+            "idx_fts_content and idx_fts_narrative must be rebuilt alongside custom FTS index"
+        );
+        assert_eq!(deferred_rows_for_scope("search_index").await, 0);
+        assert_eq!(
+            deferred_rows_for_scope("patient_export_index").await,
+            1,
+            "search_index rebuild must not consume or rebuild patient_export_index scope"
+        );
+        assert!(
+            !patient_export_index_exists().await,
+            "patient_export_index must stay deferred while ingest_holder holds its window"
+        );
+
+        // 2. Crash recovery with `with_covering_reference_index(true)`
+        //    (`prepare_covering_reference_index_upgrade`) rebuilds the
+        //    covering ref index + FTS GIN indexes while keeping
+        //    `patient_export_index` isolated.
+        let crashed_covering = PostgresBackend::new(deferred_cfg.clone())
+            .await
+            .unwrap()
+            .with_bulk_index_rebuild_fts(true);
+        crashed_covering.begin_bulk_index_rebuild().await.unwrap();
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            None
+        );
+        assert_eq!(fts_index_definitions(&client).await.len(), 2);
+        drop(crashed_covering);
+
+        let recovered_covering = PostgresBackend::new(deferred_cfg.clone())
+            .await
+            .unwrap()
+            .with_covering_reference_index(true);
+        let mut healed_covering = false;
+        for _ in 0..50 {
+            recovered_covering.init_schema().await.unwrap();
+            if deferred_rows_for_scope("search_index").await == 0 {
+                healed_covering = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            healed_covering,
+            "covering-upgrade startup recovery must rebuild deferred search_index and FTS rows"
+        );
+        assert_eq!(search_index_definitions(&client).await, si_before);
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true)),
+            "covering idx_search_reference_pattern with INCLUDE (resource_id) must survive covering-mode crash recovery"
+        );
+        assert_eq!(fts_index_definitions(&client).await, fts_before);
+        assert_eq!(deferred_rows_for_scope("patient_export_index").await, 1);
+        assert!(!patient_export_index_exists().await);
+
+        // 3. Crash recovery with default `with_covering_reference_index(false)`
+        //    (`heal_deferred_indexes`) also preserves the covering ref index +
+        //    rebuilds FTS GIN indexes while keeping `patient_export_index`
+        //    isolated.
+        let crashed_default = PostgresBackend::new(deferred_cfg.clone())
+            .await
+            .unwrap()
+            .with_bulk_index_rebuild_fts(true);
+        crashed_default.begin_bulk_index_rebuild().await.unwrap();
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            None
+        );
+        assert_eq!(fts_index_definitions(&client).await.len(), 2);
+        drop(crashed_default);
+
+        let recovered_default = PostgresBackend::new(deferred_cfg.clone()).await.unwrap();
+        let mut healed_default = false;
+        for _ in 0..50 {
+            recovered_default.init_schema().await.unwrap();
+            if deferred_rows_for_scope("search_index").await == 0 {
+                healed_default = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            healed_default,
+            "default startup recovery must rebuild deferred search_index and FTS rows"
+        );
+        assert_eq!(search_index_definitions(&client).await, si_before);
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true)),
+            "covering idx_search_reference_pattern with INCLUDE (resource_id) must survive default crash recovery"
+        );
+        assert_eq!(fts_index_definitions(&client).await, fts_before);
+        assert_eq!(deferred_rows_for_scope("patient_export_index").await, 1);
+        assert!(!patient_export_index_exists().await);
+
+        // 4. Closing the `patient_export_index` defer window rebuilds only
+        //    `idx_resources_patient_refs_v1`, leaving all search_index and
+        //    resource_fts indexes intact and the bookkeeping table empty.
+        ingest_holder.end_bulk_ingest().await.unwrap();
+        assert!(
+            patient_export_index_exists().await,
+            "closing patient_export_index defer window must rebuild idx_resources_patient_refs_v1"
+        );
+        assert_eq!(deferred_index_rows(&client).await, 0);
+        assert_eq!(search_index_definitions(&client).await, si_before);
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true))
+        );
+        assert_eq!(fts_index_definitions(&client).await, fts_before);
+    }
 }

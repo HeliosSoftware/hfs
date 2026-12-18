@@ -1501,6 +1501,25 @@ mod tests {
     }
 
     #[test]
+    fn fts_droppable_sql_restricts_resource_fts_to_allowlisted_gin_indexes() {
+        assert!(
+            DROPPABLE_SEARCH_AND_FTS_INDEXES_SQL
+                .contains("i.indrelid = to_regclass('resource_fts')"),
+            "FTS drop SQL must match resource_fts explicitly"
+        );
+        assert!(
+            DROPPABLE_SEARCH_AND_FTS_INDEXES_SQL
+                .contains("AND c.relname IN ('idx_fts_content', 'idx_fts_narrative')"),
+            "FTS drop SQL must restrict resource_fts drops to the two GIN indexes"
+        );
+        assert!(
+            !DROPPABLE_SEARCH_AND_FTS_INDEXES_SQL
+                .contains("IN (to_regclass('search_index'), to_regclass('resource_fts'))"),
+            "FTS drop SQL must not drop arbitrary non-unique indexes on resource_fts"
+        );
+    }
+
+    #[test]
     fn maintenance_work_mem_accepts_plain_sizes_only() {
         assert_eq!(build_maintenance_work_mem(Some("1GB")), "1GB");
         assert_eq!(build_maintenance_work_mem(Some(" 512MB ")), "512MB");

@@ -5124,130 +5124,233 @@ async fn run_reindex(
     }
 
     // Bulk index rebuild (opt-in): every writer drops what it can before the
-    // pages, and gets its `end` on every exit path below.
-    if bulk_index_rebuild_active {
-        for (begun, writer) in writers.iter().enumerate() {
-            if let Err(e) = writer.begin_bulk_index_rebuild().await {
-                // The writers that already entered the window leave it, so a
-                // failed start does not keep their indexes dropped.
-                for earlier in &writers[..begun] {
-                    if let Err(end_error) = earlier.end_bulk_index_rebuild().await {
+    // pages, and gets its `end` on every exit path below (normal completion,
+    // cancellation, failed begin, page error, or panic anywhere inside the
+    // window).
+    let writer_in_window: Vec<AtomicBool> =
+        (0..writers.len()).map(|_| AtomicBool::new(false)).collect();
+
+    struct BulkIndexRebuildCloseOutcome {
+        first_error: Option<crate::error::StorageError>,
+        first_panic: Option<Box<dyn std::any::Any + Send>>,
+    }
+
+    async fn close_active_bulk_index_rebuild_writers(
+        writers: &[Arc<dyn ReindexTarget>],
+        writer_in_window: &[AtomicBool],
+        job_id: &str,
+        log_error_context: Option<&str>,
+    ) -> BulkIndexRebuildCloseOutcome {
+        let mut first_error = None;
+        let mut first_panic = None;
+        for (idx, writer) in writers.iter().enumerate() {
+            // Atomically claim and clear this writer's in-window flag BEFORE
+            // calling `end_bulk_index_rebuild()`, guaranteeing no writer can
+            // ever be ended twice across normal, failed-begin, or panic paths.
+            if !writer_in_window[idx].swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            match AssertUnwindSafe(writer.end_bulk_index_rebuild())
+                .catch_unwind()
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if let Some(context) = log_error_context {
                         tracing::warn!(
                             job_id = %job_id,
-                            error = %end_error,
-                            "could not leave bulk index rebuild after a later writer failed to enter it"
+                            writer_index = idx,
+                            error = %err,
+                            "{context}"
                         );
                     }
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
                 }
-                log_job_end(&stats, &jobs, &tenant_label, &job_id, OUTCOME_FAILED);
-                mark_failed(
-                    &jobs,
-                    &job_id,
-                    format!("Failed to enter bulk index rebuild: {e}"),
-                );
-                return;
+                Err(panic_payload) => {
+                    tracing::error!(
+                        job_id = %job_id,
+                        writer_index = idx,
+                        "writer panicked while leaving bulk index rebuild; continuing to close remaining writers"
+                    );
+                    if first_panic.is_none() {
+                        first_panic = Some(panic_payload);
+                    }
+                }
             }
+        }
+        BulkIndexRebuildCloseOutcome {
+            first_error,
+            first_panic,
         }
     }
 
-    stats.mark_pages_started(Instant::now());
-    let shared = Arc::new(RunShared {
-        job_id: job_id.clone(),
-        tenant: tenant.clone(),
-        tenant_label: tenant_label.clone(),
-        writers: writers.clone(),
-        jobs: jobs.clone(),
-        stats: parking_lot::Mutex::new(stats),
-        failures: parking_lot::Mutex::new(ResourceFailureLog::new(&job_id, &tenant)),
-        consecutive_failed_pages: parking_lot::Mutex::new(0),
-        cancel: cancel_rx,
-        stop: AtomicBool::new(false),
-        page_limit: request.batch_size.max(1),
-        batch_bytes: request.batch_bytes,
-        page_yield: writers.iter().any(|writer| writer.wants_page_yield()),
-        prefetch,
-        time_scoped_parallel,
-        metadata,
-        clear_existing: request.clear_existing && !request.clear_only,
-        total_is_estimated,
-    });
-    let outcome: Result<(), RunExit> = async {
-        // Process each resource type
-        for resource_type in paged_types {
-            // Check for cancellation
-            if shared.cancelled() {
-                return Err(RunExit::Cancelled);
-            }
+    enum BulkWindowBody {
+        BeginFailed {
+            stats: ReindexRunStats,
+            error: crate::error::StorageError,
+        },
+        Completed {
+            shared: Arc<RunShared>,
+            outcome: Result<(), RunExit>,
+        },
+    }
 
-            // Update current resource type
-            {
-                let mut jobs_guard = jobs.write();
-                if let Some(progress) = jobs_guard.get_mut(&job_id) {
-                    progress.current_resource_type = Some(resource_type.clone());
+    let window_result = AssertUnwindSafe(async {
+        if bulk_index_rebuild_active {
+            for (idx, writer) in writers.iter().enumerate() {
+                match writer.begin_bulk_index_rebuild().await {
+                    Ok(()) => {
+                        writer_in_window[idx].store(true, Ordering::Release);
+                    }
+                    Err(error) => {
+                        return BulkWindowBody::BeginFailed { stats, error };
+                    }
                 }
-            }
-            shared.failures.lock().start_type(resource_type);
-            let type_total = type_totals
-                .get(resource_type.as_str())
-                .copied()
-                .unwrap_or(0);
-
-            if let Some(ids) = named_resources
-                .as_ref()
-                .and_then(|named| named.get(resource_type))
-            {
-                let started =
-                    shared
-                        .stats
-                        .lock()
-                        .start_type(resource_type, type_total, Instant::now());
-                log_type_started(&tenant_label, &job_id, &started, 1);
-                run_named_batches(&shared, &source, resource_type, ids).await?;
-            } else {
-                // The split is read before the type's clock starts, so its
-                // cost shows in `elapsed_ms`, not in the type's own phases.
-                let sources = stream_sources(&shared, &source, resource_type, streams).await;
-                let started =
-                    shared
-                        .stats
-                        .lock()
-                        .start_type(resource_type, type_total, Instant::now());
-                log_type_started(&tenant_label, &job_id, &started, sources.len());
-                run_type_streams(&shared, resource_type, sources).await?;
-            }
-            if let Some(summary) = shared
-                .stats
-                .lock()
-                .finish_type(OUTCOME_COMPLETED, Instant::now())
-            {
-                log_type_finished(&tenant_label, &job_id, &summary);
             }
         }
 
-        Ok(())
-    }
+        stats.mark_pages_started(Instant::now());
+        let shared = Arc::new(RunShared {
+            job_id: job_id.clone(),
+            tenant: tenant.clone(),
+            tenant_label: tenant_label.clone(),
+            writers: writers.clone(),
+            jobs: jobs.clone(),
+            stats: parking_lot::Mutex::new(stats),
+            failures: parking_lot::Mutex::new(ResourceFailureLog::new(&job_id, &tenant)),
+            consecutive_failed_pages: parking_lot::Mutex::new(0),
+            cancel: cancel_rx,
+            stop: AtomicBool::new(false),
+            page_limit: request.batch_size.max(1),
+            batch_bytes: request.batch_bytes,
+            page_yield: writers.iter().any(|writer| writer.wants_page_yield()),
+            prefetch,
+            time_scoped_parallel,
+            metadata,
+            clear_existing: request.clear_existing && !request.clear_only,
+            total_is_estimated,
+        });
+        let outcome: Result<(), RunExit> = async {
+            // Process each resource type
+            for resource_type in paged_types {
+                // Check for cancellation
+                if shared.cancelled() {
+                    return Err(RunExit::Cancelled);
+                }
+
+                // Update current resource type
+                {
+                    let mut jobs_guard = jobs.write();
+                    if let Some(progress) = jobs_guard.get_mut(&job_id) {
+                        progress.current_resource_type = Some(resource_type.clone());
+                    }
+                }
+                shared.failures.lock().start_type(resource_type);
+                let type_total = type_totals
+                    .get(resource_type.as_str())
+                    .copied()
+                    .unwrap_or(0);
+
+                if let Some(ids) = named_resources
+                    .as_ref()
+                    .and_then(|named| named.get(resource_type))
+                {
+                    let started =
+                        shared
+                            .stats
+                            .lock()
+                            .start_type(resource_type, type_total, Instant::now());
+                    log_type_started(&tenant_label, &job_id, &started, 1);
+                    run_named_batches(&shared, &source, resource_type, ids).await?;
+                } else {
+                    // The split is read before the type's clock starts, so its
+                    // cost shows in `elapsed_ms`, not in the type's own phases.
+                    let sources = stream_sources(&shared, &source, resource_type, streams).await;
+                    let started =
+                        shared
+                            .stats
+                            .lock()
+                            .start_type(resource_type, type_total, Instant::now());
+                    log_type_started(&tenant_label, &job_id, &started, sources.len());
+                    run_type_streams(&shared, resource_type, sources).await?;
+                }
+                if let Some(summary) = shared
+                    .stats
+                    .lock()
+                    .finish_type(OUTCOME_COMPLETED, Instant::now())
+                {
+                    log_type_finished(&tenant_label, &job_id, &summary);
+                }
+            }
+
+            Ok(())
+        }
+        .await;
+        shared.failures.lock().finish_type();
+        if let Some(summary) = shared
+            .stats
+            .lock()
+            .finish_type(exit_outcome(&outcome), Instant::now())
+        {
+            log_type_finished(&tenant_label, &job_id, &summary);
+        }
+
+        BulkWindowBody::Completed { shared, outcome }
+    })
+    .catch_unwind()
     .await;
-    shared.failures.lock().finish_type();
-    if let Some(summary) = shared
-        .stats
-        .lock()
-        .finish_type(exit_outcome(&outcome), Instant::now())
-    {
-        log_type_finished(&tenant_label, &job_id, &summary);
-    }
+
+    let (shared, outcome) = match window_result {
+        Ok(BulkWindowBody::BeginFailed { stats, error }) => {
+            // The writers that already entered the window leave it, so a
+            // failed start does not keep their indexes dropped.
+            let close = close_active_bulk_index_rebuild_writers(
+                &writers,
+                &writer_in_window,
+                &job_id,
+                Some("could not leave bulk index rebuild after a later writer failed to enter it"),
+            )
+            .await;
+            if let Some(panic_payload) = close.first_panic {
+                std::panic::resume_unwind(panic_payload);
+            }
+            log_job_end(&stats, &jobs, &tenant_label, &job_id, OUTCOME_FAILED);
+            mark_failed(
+                &jobs,
+                &job_id,
+                format!("Failed to enter bulk index rebuild: {error}"),
+            );
+            return;
+        }
+        Ok(BulkWindowBody::Completed { shared, outcome }) => (shared, outcome),
+        Err(panic_payload) => {
+            // Close every writer that entered the window before rethrowing the
+            // original panic so the outer `catch_unwind` marks the job with
+            // `"Reindex task panicked before completing"`.
+            let _ = close_active_bulk_index_rebuild_writers(
+                &writers,
+                &writer_in_window,
+                &job_id,
+                Some("could not leave bulk index rebuild after reindex task panicked"),
+            )
+            .await;
+            std::panic::resume_unwind(panic_payload);
+        }
+    };
 
     if bulk_index_rebuild_active {
-        // Every writer leaves the window, even after an earlier one failed
-        // to: the first failure is the job's.
-        let mut end_error = None;
-        for writer in &writers {
-            if let Err(e) = writer.end_bulk_index_rebuild().await
-                && end_error.is_none()
-            {
-                end_error = Some(e);
-            }
+        // Every active writer leaves the window, even after an earlier one
+        // failed or panicked: any panic resumes unwind after all writers close,
+        // otherwise the first error fails the job.
+        let close =
+            close_active_bulk_index_rebuild_writers(&writers, &writer_in_window, &job_id, None)
+                .await;
+        if let Some(panic_payload) = close.first_panic {
+            std::panic::resume_unwind(panic_payload);
         }
-        if let Some(e) = end_error {
+        if let Some(e) = close.first_error {
             log_job_end(
                 &shared.stats.lock(),
                 &jobs,
@@ -6056,6 +6159,46 @@ mod tests {
         }
     }
 
+    /// One type yielding a single Patient resource so page execution and
+    /// post-end completion hooks run cleanly.
+    struct OnePatientSource;
+
+    #[async_trait]
+    impl ReindexSource for OnePatientSource {
+        async fn list_resource_types(&self, _: &TenantContext) -> StorageResult<Vec<String>> {
+            Ok(vec!["Patient".to_string()])
+        }
+        async fn count_resources(&self, _: &TenantContext, _: &str) -> StorageResult<u64> {
+            Ok(1)
+        }
+        async fn fetch_resources_page(
+            &self,
+            tenant: &TenantContext,
+            resource_type: &str,
+            cursor: Option<&str>,
+            _: u32,
+        ) -> StorageResult<ResourcePage> {
+            if cursor.is_some() {
+                return Ok(ResourcePage {
+                    resources: Vec::new(),
+                    next_cursor: None,
+                    skipped: Vec::new(),
+                });
+            }
+            Ok(ResourcePage {
+                resources: vec![StoredResource::new(
+                    resource_type,
+                    "p-1",
+                    tenant.tenant_id().clone(),
+                    serde_json::json!({"resourceType": resource_type, "id": "p-1"}),
+                    helios_fhir::FhirVersion::default(),
+                )],
+                next_cursor: None,
+                skipped: Vec::new(),
+            })
+        }
+    }
+
     /// Counts the bulk-rebuild transitions it is asked for.
     #[derive(Default)]
     struct CountingTarget {
@@ -6063,6 +6206,11 @@ mod tests {
         ended: std::sync::atomic::AtomicUsize,
         fail_begin: bool,
         fail_end: bool,
+        panic_begin: bool,
+        panic_wants_page_yield: bool,
+        panic_write: bool,
+        panic_end: bool,
+        panic_after_end: bool,
     }
 
     fn injected(message: &str) -> crate::error::StorageError {
@@ -6075,6 +6223,19 @@ mod tests {
 
     #[async_trait]
     impl ReindexTarget for CountingTarget {
+        fn wants_page_yield(&self) -> bool {
+            if self.panic_wants_page_yield {
+                panic!("injected wants_page_yield panic");
+            }
+            // Return false so `writers.iter().any(|w| w.wants_page_yield())`
+            // does not short-circuit before reaching a later test writer.
+            false
+        }
+        async fn reindex_run_completed(&self, _: &TenantContext, _: ReindexCoverage<'_>) {
+            if self.panic_after_end {
+                panic!("injected panic after normal end");
+            }
+        }
         async fn delete_search_entries(
             &self,
             _: &TenantContext,
@@ -6088,12 +6249,18 @@ mod tests {
             _: &TenantContext,
             _: &StoredResource,
         ) -> StorageResult<usize> {
-            Ok(0)
+            if self.panic_write {
+                panic!("injected write_search_entries panic");
+            }
+            Ok(1)
         }
         async fn clear_search_index(&self, _: &TenantContext) -> StorageResult<u64> {
             Ok(0)
         }
         async fn begin_bulk_index_rebuild(&self) -> StorageResult<()> {
+            if self.panic_begin {
+                panic!("injected begin_bulk_index_rebuild panic");
+            }
             if self.fail_begin {
                 return Err(injected("injected begin failure"));
             }
@@ -6102,6 +6269,9 @@ mod tests {
         }
         async fn end_bulk_index_rebuild(&self) -> StorageResult<()> {
             self.ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.panic_end {
+                panic!("injected end_bulk_index_rebuild panic");
+            }
             if self.fail_end {
                 return Err(injected("injected end failure"));
             }
@@ -6204,6 +6374,329 @@ mod tests {
         await_terminal(&op, &id).await;
         assert_eq!(target.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(target.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A panicking mock writer during page execution closes every started
+    /// writer's bulk-rebuild window exactly once and surfaces the panic to the
+    /// outer reindex job handler.
+    #[tokio::test]
+    async fn bulk_index_rebuild_ends_started_writers_on_page_write_panic() {
+        let first = Arc::new(CountingTarget::default());
+        let panicking = Arc::new(CountingTarget {
+            panic_write: true,
+            ..Default::default()
+        });
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![first.clone(), panicking.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(first.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(first.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(panicking.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(panicking.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A panic during bulk-rebuild setup (`begin_bulk_index_rebuild` on a later
+    /// writer or `wants_page_yield` during `RunShared` construction) ends only
+    /// the writers that succeeded `begin`, each exactly once, and never ends an
+    /// unstarted writer.
+    #[tokio::test]
+    async fn bulk_index_rebuild_ends_only_started_writers_on_setup_panic() {
+        // 1. Panic inside `begin_bulk_index_rebuild` on writer 2 (of 3).
+        let started = Arc::new(CountingTarget::default());
+        let panicking_begin = Arc::new(CountingTarget {
+            panic_begin: true,
+            ..Default::default()
+        });
+        let unreached = Arc::new(CountingTarget::default());
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![started.clone(), panicking_begin.clone(), unreached.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(started.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(started.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            panicking_begin
+                .begun
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            panicking_begin
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "panicking begin writer never entered the window and must not be ended"
+        );
+        assert_eq!(unreached.begun.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            unreached.ended.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unstarted writer after a panicking begin must never be ended"
+        );
+
+        // 2. Panic inside `wants_page_yield()` during `RunShared` construction
+        //    after both writers entered the bulk-rebuild window.
+        let first = Arc::new(CountingTarget::default());
+        let panicking_yield = Arc::new(CountingTarget {
+            panic_wants_page_yield: true,
+            ..Default::default()
+        });
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![first.clone(), panicking_yield.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(first.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(first.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            panicking_yield
+                .begun
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            panicking_yield
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    /// A panicking `end_bulk_index_rebuild` on writer 1 still closes writer 2
+    /// (across normal-end, panic-cleanup, and failed-begin-cleanup paths), and
+    /// a panic occurring after normal end never ends any writer a second time.
+    #[tokio::test]
+    async fn bulk_index_rebuild_closes_remaining_writers_on_end_panic_without_double_end() {
+        // 1. Normal-path end panics on writer 1 -> writer 2 still closes once.
+        let panicking_end = Arc::new(CountingTarget {
+            panic_end: true,
+            ..Default::default()
+        });
+        let second = Arc::new(CountingTarget::default());
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![panicking_end.clone(), second.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(
+            panicking_end
+                .begun
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            panicking_end
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(second.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            second.ended.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "writer 2 must still close when writer 1 panics during normal end"
+        );
+
+        // 2. Page write panics on writer 2 AND writer 1 panics during panic
+        //    cleanup end -> writer 2 still closes once, neither is double-ended.
+        let panicking_end_on_unwind = Arc::new(CountingTarget {
+            panic_end: true,
+            ..Default::default()
+        });
+        let panicking_write = Arc::new(CountingTarget {
+            panic_write: true,
+            ..Default::default()
+        });
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![panicking_end_on_unwind.clone(), panicking_write.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(
+            panicking_end_on_unwind
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            panicking_write
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "writer 2 must still close during panic cleanup even if writer 1 panics in end"
+        );
+
+        // 3. Failed-begin cleanup panics on writer 1 -> writer 2 (started) still
+        //    closes once, writer 3 (failed begin) is never ended.
+        let panicking_end_on_begin_err = Arc::new(CountingTarget {
+            panic_end: true,
+            ..Default::default()
+        });
+        let started_second = Arc::new(CountingTarget::default());
+        let failing_third = Arc::new(CountingTarget {
+            fail_begin: true,
+            ..Default::default()
+        });
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![
+                panicking_end_on_begin_err.clone(),
+                started_second.clone(),
+                failing_third.clone(),
+            ],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(
+            panicking_end_on_begin_err
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            started_second
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            failing_third
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // 4. Both writers leave the window normally, then a panic happens after
+        //    normal end (`reindex_run_completed`) -> neither writer is ended twice.
+        let panicking_after_end = Arc::new(CountingTarget {
+            panic_after_end: true,
+            ..Default::default()
+        });
+        let companion = Arc::new(CountingTarget::default());
+        let op = ReindexOperation::with_parts(
+            Arc::new(OnePatientSource),
+            vec![panicking_after_end.clone(), companion.clone()],
+            Arc::new(crate::search::TenantSearchRegistries::base_only()),
+        );
+        let id = op
+            .start(
+                TenantContext::system(),
+                ReindexRequest::default().with_bulk_index_rebuild(true),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = await_terminal(&op, &id).await;
+        assert_eq!(progress.status, ReindexStatus::Failed);
+        assert_eq!(
+            progress.error_message.as_deref(),
+            Some("Reindex task panicked before completing")
+        );
+        assert_eq!(
+            panicking_after_end
+                .begun
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            panicking_after_end
+                .ended
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a panic after normal end must not end writer 1 a second time"
+        );
+        assert_eq!(companion.begun.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            companion.ended.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a panic after normal end must not end writer 2 a second time"
+        );
     }
 
     #[tokio::test]
