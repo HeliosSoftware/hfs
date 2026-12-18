@@ -1340,6 +1340,17 @@ pub struct BulkSubmitConfig {
     pub poll_rate_limit: u32,
     /// Sliding window for [`Self::poll_rate_limit`], in seconds.
     pub poll_rate_window_secs: u64,
+    /// Per-entry receipt persistence mode (`HFS_BULK_SUBMIT_RECEIPT_MODE`):
+    /// `"all"` (default) or `"errors_only"`.
+    pub receipt_mode: String,
+    /// Whether PostgreSQL bulk submit records per-entry rollback entries in
+    /// `bulk_submission_changes` (`HFS_BULK_SUBMIT_RECORD_CHANGES`). Defaults
+    /// to `true`.
+    pub record_changes: bool,
+    /// Whether PostgreSQL resource purges skip already-blank change rows.
+    pub skip_null_purge_updates: bool,
+    /// Whether PostgreSQL expires submissions in separately committed chunks.
+    pub chunked_purge: bool,
 }
 
 /// Prints the keys as `[redacted]` (#2149). Destructures every field, so a
@@ -1407,6 +1418,10 @@ impl fmt::Debug for BulkSubmitConfig {
             manifest_page_size,
             poll_rate_limit,
             poll_rate_window_secs,
+            receipt_mode,
+            record_changes,
+            skip_null_purge_updates,
+            chunked_purge,
         } = self;
         f.debug_struct("BulkSubmitConfig")
             .field("enabled", enabled)
@@ -1487,6 +1502,10 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("manifest_page_size", manifest_page_size)
             .field("poll_rate_limit", poll_rate_limit)
             .field("poll_rate_window_secs", poll_rate_window_secs)
+            .field("receipt_mode", receipt_mode)
+            .field("record_changes", record_changes)
+            .field("skip_null_purge_updates", skip_null_purge_updates)
+            .field("chunked_purge", chunked_purge)
             .finish()
     }
 }
@@ -1561,7 +1580,20 @@ impl Default for BulkSubmitConfig {
             // and only bites on a hammering loop.
             poll_rate_limit: 10,
             poll_rate_window_secs: 60,
+            receipt_mode: "all".to_string(),
+            record_changes: true,
+            skip_null_purge_updates: false,
+            chunked_purge: false,
         }
+    }
+}
+
+impl BulkSubmitConfig {
+    /// Parses [`Self::receipt_mode`] into [`helios_persistence::core::BulkSubmitReceiptMode`],
+    /// defaulting to `All` when invalid (callers invoke [`Self::validate`] at startup).
+    pub fn parsed_receipt_mode(&self) -> helios_persistence::core::BulkSubmitReceiptMode {
+        helios_persistence::core::BulkSubmitReceiptMode::from_env_value(&self.receipt_mode)
+            .unwrap_or_default()
     }
 }
 
@@ -1866,6 +1898,15 @@ impl BulkSubmitConfig {
             poll_rate_limit: env.u32("HFS_BULK_SUBMIT_POLL_RATE_LIMIT", d.poll_rate_limit),
             poll_rate_window_secs: env
                 .u64("HFS_BULK_SUBMIT_POLL_RATE_WINDOW", d.poll_rate_window_secs),
+            receipt_mode: env
+                .string("HFS_BULK_SUBMIT_RECEIPT_MODE")
+                .unwrap_or(d.receipt_mode),
+            record_changes: env.flag("HFS_BULK_SUBMIT_RECORD_CHANGES", d.record_changes),
+            skip_null_purge_updates: env.flag(
+                "HFS_BULK_SUBMIT_SKIP_NULL_PURGE_UPDATES",
+                d.skip_null_purge_updates,
+            ),
+            chunked_purge: env.flag("HFS_BULK_SUBMIT_CHUNKED_PURGE", d.chunked_purge),
         }
     }
 
@@ -1886,6 +1927,14 @@ impl BulkSubmitConfig {
             errors.push(format!(
                 "HFS_BULK_SUBMIT_OUTPUT_BACKEND '{}' invalid (expected local-fs|s3)",
                 self.output_backend
+            ));
+        }
+        if helios_persistence::core::BulkSubmitReceiptMode::from_env_value(&self.receipt_mode)
+            .is_none()
+        {
+            errors.push(format!(
+                "HFS_BULK_SUBMIT_RECEIPT_MODE '{}' invalid (expected all|errors_only)",
+                self.receipt_mode
             ));
         }
         if self.output_backend == "s3" && self.s3_bucket.is_none() {
@@ -5380,6 +5429,53 @@ mod tests {
         };
         let errs = cfg.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("OUTPUT_BACKEND")));
+    }
+
+    #[test]
+    fn test_bulk_submit_config_receipt_mode() {
+        use helios_persistence::core::BulkSubmitReceiptMode;
+
+        let default = BulkSubmitConfig::default();
+        assert_eq!(default.receipt_mode, "all");
+        assert_eq!(default.parsed_receipt_mode(), BulkSubmitReceiptMode::All);
+
+        let cfg = BulkSubmitConfig {
+            receipt_mode: "errors_only".to_string(),
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.parsed_receipt_mode(), BulkSubmitReceiptMode::ErrorsOnly);
+
+        let cfg = BulkSubmitConfig {
+            receipt_mode: "none".to_string(),
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("RECEIPT_MODE")));
+    }
+
+    #[test]
+    fn test_bulk_submit_config_record_changes_default_and_env() {
+        let default = BulkSubmitConfig::default();
+        assert!(default.record_changes);
+
+        assert!(!default.chunked_purge);
+        assert!(!default.skip_null_purge_updates);
+        let mut env = EnvSettings::from_pairs([
+            ("HFS_BULK_SUBMIT_RECORD_CHANGES", "false"),
+            ("HFS_BULK_SUBMIT_CHUNKED_PURGE", "true"),
+            ("HFS_BULK_SUBMIT_SKIP_NULL_PURGE_UPDATES", "true"),
+        ]);
+        let cfg = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
+        assert!(!cfg.record_changes);
+        assert!(cfg.chunked_purge);
+        assert!(cfg.skip_null_purge_updates);
+        assert!(cfg.validate().is_ok());
+
+        let mut env_unset = EnvSettings::from_pairs([] as [(&str, &str); 0]);
+        assert!(
+            BulkSubmitConfig::read_env(&mut env_unset, BulkSubmitConfig::default()).record_changes
+        );
     }
 
     #[test]
