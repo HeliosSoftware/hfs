@@ -1058,8 +1058,10 @@ const LEDGER_PAGE: u32 = 1000;
 /// The resources a manifest wrote, from its receipts (#945 L3): every
 /// `success` entry's `(type, id)`, deduplicated and sorted. `Ok(None)` when
 /// the manifest has more than `ids_max` entries (or `ids_max` is `0`), so
-/// the caller scopes the rebuild by time instead of holding every id, and
-/// when the counts report successes that no receipt names. An
+/// the caller scopes the rebuild by time instead of holding every id, when
+/// the manifest's authoritative `total_entries` exceeds `counts.total` (for
+/// example, a manifest ingested under `errors_only` and resumed under `all`),
+/// and when the counts report successes that no receipt names. An
 /// entry that was skipped as unchanged is a `success` too and is included:
 /// it costs one needless rebuild of a resource that was already indexed,
 /// never a missed one.
@@ -1080,6 +1082,14 @@ where
         .get_entry_counts(tenant, submission, manifest_id)
         .await?;
     if counts.total > ids_max {
+        return Ok(None);
+    }
+    // Authoritative manifest entry total catches receipts omitted by an
+    // earlier `errors_only` run even after restarting under `all` mode
+    // (where `get_entry_counts` only counts stored rows in `bulk_entry_results`).
+    if let Some(manifest) = jobs.get_manifest(tenant, submission, manifest_id).await?
+        && manifest.total_entries > counts.total
+    {
         return Ok(None);
     }
     let mut resources = std::collections::BTreeSet::new();
@@ -10461,6 +10471,67 @@ mod tests {
             .await
             .unwrap(),
             None
+        );
+    }
+
+    /// Cross-mode restart regression: a manifest ingested under `errors_only`
+    /// with 1 warning-bearing success receipt and omitted ordinary successes is
+    /// later resumed after restart under `all` mode (where `get_entry_counts`
+    /// only sees the 1 stored row). Because `get_manifest` reports the
+    /// authoritative `total_entries > counts.total`, `deferred_reindex_ledger_ids`
+    /// must return `Ok(None)` so reindex falls back to type/time scoping.
+    #[tokio::test]
+    async fn the_ledger_reader_falls_back_when_manifest_total_exceeds_stored_receipts() {
+        let (_hook, manifest, backend, sub_id) =
+            run_scoped_deferred_manifest(DeferredReindexScoping::default(), 4).await;
+        let tenant = tenant();
+
+        // Keep only line 1 as a warning-bearing success receipt while leaving
+        // the manifest's authoritative `total_entries = 5`, matching an
+        // `errors_only` ingest restarted under `all` mode.
+        {
+            let conn = backend.get_connection().unwrap();
+            conn.execute(
+                "DELETE FROM bulk_entry_results
+                 WHERE manifest_id = ?1 AND line_number <> 1",
+                rusqlite::params![&manifest.manifest_id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE bulk_entry_results
+                 SET operation_outcome = '{\"resourceType\":\"OperationOutcome\"}'
+                 WHERE manifest_id = ?1 AND line_number = 1",
+                rusqlite::params![&manifest.manifest_id],
+            )
+            .unwrap();
+        }
+
+        let counts = backend
+            .get_entry_counts(&tenant, &sub_id, &manifest.manifest_id)
+            .await
+            .unwrap();
+        assert_eq!(counts.total, 1);
+        assert_eq!(counts.success, 1);
+
+        let stored_manifest = backend
+            .get_manifest(&tenant, &sub_id, &manifest.manifest_id)
+            .await
+            .unwrap()
+            .expect("manifest exists");
+        assert_eq!(stored_manifest.total_entries, 5);
+
+        assert_eq!(
+            deferred_reindex_ledger_ids(
+                backend.as_ref(),
+                &tenant,
+                &sub_id,
+                &manifest.manifest_id,
+                100
+            )
+            .await
+            .unwrap(),
+            None,
+            "partial ledger with manifest.total_entries > counts.total must return Ok(None)"
         );
     }
 

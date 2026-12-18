@@ -105,6 +105,14 @@ fn internal_error(message: String) -> StorageError {
     })
 }
 
+fn untracked_changes_error(submission_id: &SubmissionId) -> StorageError {
+    StorageError::BulkSubmit(BulkSubmitError::InvalidState {
+        submission_id: submission_id.submission_id.clone(),
+        expected: "change recording enabled (HFS_BULK_SUBMIT_RECORD_CHANGES=true)".to_string(),
+        actual: "change recording disabled (HFS_BULK_SUBMIT_RECORD_CHANGES=false)".to_string(),
+    })
+}
+
 #[derive(Default)]
 struct JsonByteCounter {
     bytes: usize,
@@ -519,11 +527,9 @@ impl BulkSubmitProvider for PostgresBackend {
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
 
-        let mut sql = "SELECT submitter, submission_id FROM bulk_submissions WHERE tenant_id = $1"
+        let mut sql = "SELECT submitter, submission_id FROM bulk_submissions \
+             WHERE tenant_id = $1 AND status <> 'purging'"
             .to_string();
-        if self.bulk_submit_chunked_purge {
-            sql.push_str(" AND status <> 'purging'");
-        }
         let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
             vec![Box::new(tenant_id.to_string())];
         let mut param_idx = 2;
@@ -2584,9 +2590,11 @@ impl BulkSubmitRollbackProvider for PostgresBackend {
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
 
-        let sql = if self.bulk_submit_chunked_purge {
-            format!(
-                "SELECT c.change_id, c.manifest_id, c.change_type, c.resource_type, c.resource_id, c.previous_version, c.new_version, c.previous_content, c.changed_at
+        self.require_recorded_changes(&client, tenant_id, submission_id)
+            .await?;
+
+        let sql = format!(
+            "SELECT c.change_id, c.manifest_id, c.change_type, c.resource_type, c.resource_id, c.previous_version, c.new_version, c.previous_content, c.changed_at
              FROM bulk_submission_changes c
              INNER JOIN bulk_submissions s
                ON s.tenant_id = c.tenant_id
@@ -2596,18 +2604,8 @@ impl BulkSubmitRollbackProvider for PostgresBackend {
                AND s.status <> 'purging'
              ORDER BY c.changed_at DESC
              LIMIT {} OFFSET {}",
-                limit, offset
-            )
-        } else {
-            format!(
-                "SELECT change_id, manifest_id, change_type, resource_type, resource_id, previous_version, new_version, previous_content, changed_at
-             FROM bulk_submission_changes
-             WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
-             ORDER BY changed_at DESC
-             LIMIT {} OFFSET {}",
-                limit, offset
-            )
-        };
+            limit, offset
+        );
 
         let rows = client
             .query(
@@ -2650,11 +2648,6 @@ impl BulkSubmitRollbackProvider for PostgresBackend {
             })
             .collect();
 
-        if !self.bulk_submit_record_changes {
-            self.require_recorded_changes(&client, tenant_id, submission_id)
-                .await?;
-        }
-
         Ok(changes)
     }
 
@@ -2664,26 +2657,35 @@ impl BulkSubmitRollbackProvider for PostgresBackend {
         submission_id: &SubmissionId,
         change: &SubmissionChange,
     ) -> StorageResult<bool> {
-        if self.bulk_submit_chunked_purge || !self.bulk_submit_record_changes {
+        {
             let client = self.get_client().await?;
             let tenant_id = tenant.tenant_id().as_str();
-            if self.bulk_submit_chunked_purge {
-                let visible = client
-                    .query_opt(
-                        "SELECT 1 FROM bulk_submissions
-                         WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
-                           AND status <> 'purging'",
+            if self.untracked_changes_table_ready.load(Ordering::Acquire) {
+                let row = client
+                    .query_one(
+                        "SELECT
+                             EXISTS (
+                                 SELECT 1 FROM bulk_submissions
+                                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                                   AND status <> 'purging'
+                             ),
+                             EXISTS (
+                                 SELECT 1 FROM bulk_submissions_untracked_changes
+                                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                             )",
                         &[
                             &tenant_id,
-                            &submission_id.submitter,
-                            &submission_id.submission_id,
+                            &submission_id.submitter.as_str(),
+                            &submission_id.submission_id.as_str(),
                         ],
                     )
                     .await
                     .map_err(|e| {
                         internal_error(format!("Failed to check submission rollback state: {e}"))
                     })?;
-                if visible.is_none() {
+                let visible: bool = row.get(0);
+                let untracked: bool = row.get(1);
+                if !visible {
                     return Err(StorageError::BulkSubmit(
                         BulkSubmitError::SubmissionNotFound {
                             submitter: submission_id.submitter.clone(),
@@ -2691,10 +2693,47 @@ impl BulkSubmitRollbackProvider for PostgresBackend {
                         },
                     ));
                 }
-            }
-            if !self.bulk_submit_record_changes {
-                self.require_recorded_changes(&client, tenant_id, submission_id)
-                    .await?;
+                if untracked {
+                    return Err(untracked_changes_error(submission_id));
+                }
+            } else {
+                let row = client
+                    .query_one(
+                        "SELECT
+                             EXISTS (
+                                 SELECT 1 FROM bulk_submissions
+                                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                                   AND status <> 'purging'
+                             ),
+                             to_regclass('bulk_submissions_untracked_changes') IS NOT NULL",
+                        &[
+                            &tenant_id,
+                            &submission_id.submitter.as_str(),
+                            &submission_id.submission_id.as_str(),
+                        ],
+                    )
+                    .await
+                    .map_err(|e| {
+                        internal_error(format!("Failed to check submission rollback state: {e}"))
+                    })?;
+                let visible: bool = row.get(0);
+                let untracked_table_exists: bool = row.get(1);
+                if untracked_table_exists {
+                    self.untracked_changes_table_ready
+                        .store(true, Ordering::Release);
+                }
+                if !visible {
+                    return Err(StorageError::BulkSubmit(
+                        BulkSubmitError::SubmissionNotFound {
+                            submitter: submission_id.submitter.clone(),
+                            submission_id: submission_id.submission_id.clone(),
+                        },
+                    ));
+                }
+                if untracked_table_exists {
+                    self.require_recorded_changes(&client, tenant_id, submission_id)
+                        .await?;
+                }
             }
         }
         match change.change_type {
@@ -3516,14 +3555,9 @@ impl SubmitWorkerStorage for PostgresBackend {
         let tenant_id = tenant.tenant_id().as_str();
         let rows = client
             .query(
-                if self.bulk_submit_chunked_purge {
-                    "SELECT poll_token FROM bulk_submissions
+                "SELECT poll_token FROM bulk_submissions
                  WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
-                   AND status <> 'purging'"
-                } else {
-                    "SELECT poll_token FROM bulk_submissions
-                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3"
-                },
+                   AND status <> 'purging'",
                 &[&tenant_id, &id.submitter, &id.submission_id],
             )
             .await
@@ -3540,16 +3574,10 @@ impl SubmitWorkerStorage for PostgresBackend {
         let token = Uuid::new_v4().to_string();
         let stored = client
             .query(
-                if self.bulk_submit_chunked_purge {
-                    "UPDATE bulk_submissions SET poll_token = COALESCE(poll_token, $1)
+                "UPDATE bulk_submissions SET poll_token = COALESCE(poll_token, $1)
                  WHERE tenant_id = $2 AND submitter = $3 AND submission_id = $4
                    AND status <> 'purging'
-                 RETURNING poll_token"
-                } else {
-                    "UPDATE bulk_submissions SET poll_token = COALESCE(poll_token, $1)
-                 WHERE tenant_id = $2 AND submitter = $3 AND submission_id = $4
-                 RETURNING poll_token"
-                },
+                 RETURNING poll_token",
                 &[&token, &tenant_id, &id.submitter, &id.submission_id],
             )
             .await
@@ -3573,14 +3601,14 @@ impl SubmitWorkerStorage for PostgresBackend {
         // unfinished manifest. A submission with a `pending`/`processing`
         // manifest is live work even when `updated_at` is old (heartbeats do
         // not bump it), so it is never listed (#2280) -- `complete` included:
-        // it only means no further manifests will come. When chunked purge is
-        // enabled the scan also includes `'purging'` rows left by an
-        // interrupted chunked purge, which keep their original `updated_at`.
+        // it only means no further manifests will come. Stale `'purging'` rows
+        // left by an interrupted chunked purge (which keep their original
+        // `updated_at`) are always included so a flag-off restart or mixed
+        // deployment still recovers them cleanly.
         // Unknown statuses are excluded in SQL rather than after the LIMIT: a
         // row the sweep cannot act on would otherwise shorten every page and
         // stop it after one.
-        let sql = if self.bulk_submit_chunked_purge {
-            "SELECT s.tenant_id, s.submitter, s.submission_id, s.status
+        let sql = "SELECT s.tenant_id, s.submitter, s.submission_id, s.status
                  FROM bulk_submissions s
                  WHERE s.updated_at < $1
                    AND (s.status IN ('aborted', 'purging')
@@ -3591,21 +3619,7 @@ impl SubmitWorkerStorage for PostgresBackend {
                                   AND m.submitter = s.submitter
                                   AND m.submission_id = s.submission_id
                                   AND m.status IN ('pending', 'processing'))))
-                 ORDER BY s.updated_at LIMIT $2"
-        } else {
-            "SELECT s.tenant_id, s.submitter, s.submission_id, s.status
-                 FROM bulk_submissions s
-                 WHERE s.updated_at < $1
-                   AND (s.status = 'aborted'
-                        OR (s.status IN ('complete', 'in-progress', 'in_progress')
-                            AND NOT EXISTS (
-                                SELECT 1 FROM bulk_manifests m
-                                WHERE m.tenant_id = s.tenant_id
-                                  AND m.submitter = s.submitter
-                                  AND m.submission_id = s.submission_id
-                                  AND m.status IN ('pending', 'processing'))))
-                 ORDER BY s.updated_at LIMIT $2"
-        };
+                 ORDER BY s.updated_at LIMIT $2";
         let rows = client
             .query(sql, &[&cutoff, &(limit as i64)])
             .await
@@ -3646,45 +3660,48 @@ impl SubmitWorkerStorage for PostgresBackend {
                 .purge_submission_with_chunk_size(tenant, id, cutoff, PURGE_SUBMISSION_CHUNK_SIZE)
                 .await;
         }
-        let client = self.get_client().await?;
-        // One conditional DELETE re-checks "still terminal and idle" atomically
-        // (a complete submission with a manifest still being ingested is not
-        // idle); manifests, entry receipts, changes, per-file progress and
-        // submit files go with it through ON DELETE CASCADE.
-        let deleted = client
-            .execute(
-                "DELETE FROM bulk_submissions
-                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
-                   AND status IN ('complete', 'aborted') AND updated_at < $4
-                   AND NOT (status = 'complete' AND EXISTS (
-                       SELECT 1 FROM bulk_manifests m
-                       WHERE m.tenant_id = bulk_submissions.tenant_id
-                         AND m.submitter = bulk_submissions.submitter
-                         AND m.submission_id = bulk_submissions.submission_id
-                         AND m.status IN ('pending', 'processing')))",
-                &[
-                    &tenant.tenant_id().as_str(),
-                    &id.submitter.as_str(),
-                    &id.submission_id.as_str(),
-                    &cutoff,
-                ],
-            )
+        let deleted = {
+            let client = self.get_client().await?;
+            // One conditional DELETE re-checks "still terminal and idle" atomically
+            // (a complete submission with a manifest still being ingested is not
+            // idle); manifests, entry receipts, changes, per-file progress and
+            // submit files go with it through ON DELETE CASCADE.
+            client
+                .execute(
+                    "DELETE FROM bulk_submissions
+                     WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                       AND status IN ('complete', 'aborted') AND updated_at < $4
+                       AND NOT (status = 'complete' AND EXISTS (
+                           SELECT 1 FROM bulk_manifests m
+                           WHERE m.tenant_id = bulk_submissions.tenant_id
+                             AND m.submitter = bulk_submissions.submitter
+                             AND m.submission_id = bulk_submissions.submission_id
+                             AND m.status IN ('pending', 'processing')))",
+                    &[
+                        &tenant.tenant_id().as_str(),
+                        &id.submitter.as_str(),
+                        &id.submission_id.as_str(),
+                        &cutoff,
+                    ],
+                )
+                .await
+                .map_err(|e| internal_error(format!("purge submission: {e}")))?
+        };
+        if deleted > 0 {
+            return Ok(true);
+        }
+        // Recover stale `'purging'` rows left by an earlier chunked purge even
+        // when `HFS_BULK_SUBMIT_CHUNKED_PURGE` is currently disabled.
+        self.purge_submission_with_chunk_size(tenant, id, cutoff, PURGE_SUBMISSION_CHUNK_SIZE)
             .await
-            .map_err(|e| internal_error(format!("purge submission: {e}")))?;
-        Ok(deleted > 0)
     }
 
     async fn resolve_poll_token(&self, token: &str) -> StorageResult<Option<PollTokenTarget>> {
         let client = self.get_client().await?;
         let rows = client
             .query(
-                if self.bulk_submit_chunked_purge {
-                    "SELECT tenant_id, submitter, submission_id, owner_subject
-                 FROM bulk_submissions WHERE poll_token = $1 AND status <> 'purging'"
-                } else {
-                    "SELECT tenant_id, submitter, submission_id, owner_subject
-                 FROM bulk_submissions WHERE poll_token = $1"
-                },
+                "SELECT tenant_id, submitter, submission_id, owner_subject
+                 FROM bulk_submissions WHERE poll_token = $1 AND status <> 'purging'",
                 &[&token],
             )
             .await
@@ -4069,24 +4086,18 @@ impl PostgresBackend {
             })?
             .get(0);
         if untracked {
-            return Err(StorageError::BulkSubmit(BulkSubmitError::InvalidState {
-                submission_id: submission_id.submission_id.clone(),
-                expected: "change recording enabled (HFS_BULK_SUBMIT_RECORD_CHANGES=true)"
-                    .to_string(),
-                actual: "change recording disabled (HFS_BULK_SUBMIT_RECORD_CHANGES=false)"
-                    .to_string(),
-            }));
+            return Err(untracked_changes_error(submission_id));
         }
         Ok(())
     }
 
     /// Marks an expired terminal submission `'purging'` (hiding it from
-    /// opted-in status readers and clearing its `poll_token`), removes its large
-    /// child tables (`bulk_submission_changes`, `bulk_entry_results`) in
-    /// bounded `chunk_size`-row auto-committed transactions serialized per
-    /// chunk by a 56-bit tagged transaction-scoped `pg_try_advisory_xact_lock`
-    /// with yields between chunks, and finally deletes the parent
-    /// `bulk_submissions` row.
+    /// status, change-log, rollback, and poll-token readers and clearing its
+    /// `poll_token`), removes its large child tables
+    /// (`bulk_submission_changes`, `bulk_entry_results`) in bounded
+    /// `chunk_size`-row auto-committed transactions serialized per chunk by a
+    /// 56-bit tagged transaction-scoped `pg_try_advisory_xact_lock` with yields
+    /// between chunks, and finally deletes the parent `bulk_submissions` row.
     ///
     /// Claiming `'purging'` and deleting the parent row also use
     /// `FOR UPDATE SKIP LOCKED` on `bulk_submissions` so an uncommitted child
@@ -4108,8 +4119,9 @@ impl PostgresBackend {
     /// already-advanced cursor (for example by a direct SQL writer or zombie
     /// ingest) are still removed by the final parent `ON DELETE CASCADE` with
     /// no orphans. If interrupted midway or skipped due to lock contention,
-    /// the row remains eligible for opted-in `list_expired_submissions` and a
-    /// later sweep finishes cleanly without losing work.
+    /// the row remains eligible for `list_expired_submissions` and a later
+    /// sweep finishes cleanly (even when `HFS_BULK_SUBMIT_CHUNKED_PURGE` is
+    /// disabled) without losing work.
     #[doc(hidden)]
     pub async fn purge_submission_with_chunk_size(
         &self,

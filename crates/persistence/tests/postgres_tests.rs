@@ -34840,6 +34840,109 @@ mod postgres_integration {
         assert_eq!(remaining_errors.entries[0].result.line_number, 57);
     }
 
+    /// Cross-mode restart regression: a manifest ingested under `errors_only`
+    /// with 1 warning-bearing success receipt and omitted ordinary successes is
+    /// later resumed after restart under default `all` mode. Even though
+    /// `get_entry_counts` in `all` mode only counts stored rows (`total=1,
+    /// success=1`), `deferred_reindex_ledger_ids` checks the manifest's
+    /// authoritative `total_entries` and returns `Ok(None)` so reindex falls
+    /// back to type/time scoping instead of reindexing only the partial subset.
+    #[tokio::test]
+    async fn postgres_bulk_submit_errors_only_restarted_under_all_falls_back_in_deferred_reindex_ledger_ids()
+     {
+        use helios_persistence::core::{
+            BulkProcessingOptions, BulkSubmitProvider, BulkSubmitReceiptMode,
+            deferred_reindex_ledger_ids,
+        };
+
+        let (base_backend, dbname) = isolated_reindex_backend().await;
+        let errors_only =
+            base_backend.with_bulk_submit_receipt_mode(BulkSubmitReceiptMode::ErrorsOnly);
+        let tenant = create_tenant("bulk-submit-cross-mode-restart");
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let client = reindex_test_client_for(&dbname).await;
+        let (submission, manifest) =
+            new_bulk_submit_manifest(&errors_only, &tenant, "cross-mode").await;
+
+        let options = BulkProcessingOptions::new()
+            .with_batch_size(50)
+            .with_defer_indexing(true)
+            .with_file_url("https://provider.example/cross-mode.ndjson")
+            .with_receipt_mode(BulkSubmitReceiptMode::ErrorsOnly);
+
+        stream_patient_file(
+            &errors_only,
+            &tenant,
+            &submission,
+            &manifest.manifest_id,
+            patient_ndjson((1..=10).map(|line| format!("cm-{line:04}"))),
+            &options,
+        )
+        .await;
+
+        // Plain successes were omitted under `errors_only`; store 1 warning-bearing
+        // success receipt so the receipt table is non-empty yet partial.
+        assert_bulk_submit_table_count(&client, "bulk_entry_results", &tenant_id, 0).await;
+        client
+            .execute(
+                "INSERT INTO bulk_entry_results
+                     (tenant_id, submitter, submission_id, manifest_id, file_url, line_number,
+                      resource_type, resource_id, created, outcome, operation_outcome)
+                 VALUES ($1, $2, $3, $4, 'https://provider.example/cross-mode.ndjson', 1,
+                         'Patient', 'cm-0001', TRUE, 'success', '{\"resourceType\":\"OperationOutcome\"}'::jsonb)",
+                &[
+                    &tenant_id,
+                    &submission.submitter.as_str(),
+                    &submission.submission_id.as_str(),
+                    &manifest.manifest_id,
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Restart with default `all` receipt mode.
+        let pg = shared_pg().await;
+        let restarted = PostgresBackend::new(PostgresConfig {
+            host: pg.host.clone(),
+            port: pg.port,
+            dbname: dbname.clone(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            max_connections: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let counts = restarted
+            .get_entry_counts(&tenant, &submission, &manifest.manifest_id)
+            .await
+            .unwrap();
+        assert_eq!(counts.total, 1);
+        assert_eq!(counts.success, 1);
+
+        let stored_manifest = restarted
+            .get_manifest(&tenant, &submission, &manifest.manifest_id)
+            .await
+            .unwrap()
+            .expect("manifest exists after restart");
+        assert_eq!(stored_manifest.total_entries, 10);
+
+        let ledger = deferred_reindex_ledger_ids(
+            &restarted,
+            &tenant,
+            &submission,
+            &manifest.manifest_id,
+            50_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ledger, None,
+            "errors_only manifest restarted under all mode must fall back to type/time scoping"
+        );
+    }
+
     /// `mark_entries_unindexed` must produce identical counts and error
     /// receipts in `all` mode (updating existing success receipts) and in
     /// `errors_only` mode (upserting synthetic error receipts for entries whose
@@ -35322,8 +35425,9 @@ mod postgres_integration {
     /// Opt-in `HFS_BULK_SUBMIT_RECORD_CHANGES=false` skips all
     /// `bulk_submission_changes` writes, stamps the submission in the lazy
     /// `bulk_submissions_untracked_changes` table, rejects `list_changes` and
-    /// `rollback_change` with `InvalidState` (`409 Conflict`) across opt-in
-    /// restarts, keeps abort cancellation and GDPR erasure working, and
+    /// `rollback_change` with `InvalidState` (`409 Conflict`) across restarts
+    /// even under default `record_changes=true` (including mixed-batch
+    /// submissions), keeps abort cancellation and GDPR erasure working, and
     /// cascades the marker row on TTL purge.
     #[tokio::test]
     async fn postgres_bulk_submit_record_changes_false_skips_log_and_rejects_rollback() {
@@ -35445,7 +35549,9 @@ mod postgres_integration {
             "unexpected error: {rb_err:?}"
         );
 
-        // Only opted-in readers consult the marker table.
+        // Restart with default config (`record_changes=true`): both `list_changes`
+        // and `rollback_change` must still reject the untracked submission with
+        // `InvalidState`.
         let pg = shared_pg().await;
         let restarted_cfg = PostgresConfig {
             host: pg.host.clone(),
@@ -35456,25 +35562,128 @@ mod postgres_integration {
             max_connections: 5,
             ..Default::default()
         };
-        let default_restarted = PostgresBackend::new(restarted_cfg).await.unwrap();
-        assert!(
-            default_restarted
-                .list_changes(&tenant, &submission, 100, 0)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let restart_err = default_restarted
-            .with_bulk_submit_record_changes(false)
+        let default_restarted = PostgresBackend::new(restarted_cfg.clone()).await.unwrap();
+        let restart_list_err = default_restarted
             .list_changes(&tenant, &submission, 100, 0)
             .await
-            .expect_err("restarted opt-in backend must still reject untracked submission");
+            .expect_err("restarted default backend must reject untracked submission list_changes");
         assert!(
             matches!(
-                restart_err,
+                restart_list_err,
                 StorageError::BulkSubmit(BulkSubmitError::InvalidState { .. })
             ),
-            "unexpected error: {restart_err:?}"
+            "unexpected error: {restart_list_err:?}"
+        );
+        let restart_rb_err = default_restarted
+            .rollback_change(&tenant, &submission, &synthetic)
+            .await
+            .expect_err("restarted default backend must reject untracked submission rollback");
+        assert!(
+            matches!(
+                restart_rb_err,
+                StorageError::BulkSubmit(BulkSubmitError::InvalidState { .. })
+            ),
+            "unexpected error: {restart_rb_err:?}"
+        );
+        // Fresh default backend hitting `rollback_change` first (cold cache):
+        // verifies the combined visibility + to_regclass query also rejects.
+        let cold_restarted = PostgresBackend::new(restarted_cfg.clone()).await.unwrap();
+        let cold_rb_err = cold_restarted
+            .rollback_change(&tenant, &submission, &synthetic)
+            .await
+            .expect_err("cold default backend must reject untracked submission rollback");
+        assert!(
+            matches!(
+                cold_rb_err,
+                StorageError::BulkSubmit(BulkSubmitError::InvalidState { .. })
+            ),
+            "unexpected error: {cold_rb_err:?}"
+        );
+
+        // Mixed-batch case: Batch 1 with `record_changes=true` writes real
+        // `bulk_submission_changes` rows, Batch 2 with `record_changes=false`
+        // stamps the untracked marker. After restarting with default
+        // `record_changes=true`, `list_changes` and `rollback_change` must
+        // reject with `InvalidState` rather than returning partial changes.
+        let (mixed_sub, mixed_m1) =
+            new_bulk_submit_manifest(&default_restarted, &tenant, "mixed-changes").await;
+        let tracked_opts = BulkProcessingOptions::new()
+            .with_batch_size(10)
+            .with_defer_indexing(true)
+            .with_record_changes(true)
+            .with_file_url("https://provider.example/mixed-batch-1.ndjson");
+        stream_patient_file(
+            &default_restarted,
+            &tenant,
+            &mixed_sub,
+            &mixed_m1.manifest_id,
+            patient_ndjson(["mx-001".to_string(), "mx-002".to_string()]),
+            &tracked_opts,
+        )
+        .await;
+        let tracked_change = default_restarted
+            .list_changes(&tenant, &mixed_sub, 10, 0)
+            .await
+            .unwrap()
+            .pop()
+            .expect("batch 1 recorded change rows");
+
+        let mixed_m2 = backend
+            .add_manifest(&tenant, &mixed_sub, None, None)
+            .await
+            .unwrap();
+        let untracked_opts = BulkProcessingOptions::new()
+            .with_batch_size(10)
+            .with_defer_indexing(true)
+            .with_record_changes(false)
+            .with_file_url("https://provider.example/mixed-batch-2.ndjson");
+        stream_patient_file(
+            &backend,
+            &tenant,
+            &mixed_sub,
+            &mixed_m2.manifest_id,
+            patient_ndjson(["mx-003".to_string()]),
+            &untracked_opts,
+        )
+        .await;
+
+        let mixed_change_count: i64 = raw
+            .query_one(
+                "SELECT COUNT(*) FROM bulk_submission_changes
+                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3",
+                &[
+                    &tenant.tenant_id().as_str(),
+                    &mixed_sub.submitter.as_str(),
+                    &mixed_sub.submission_id.as_str(),
+                ],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(mixed_change_count, 2, "batch 1 change rows remain stored");
+
+        let mixed_restarted = PostgresBackend::new(restarted_cfg).await.unwrap();
+        let mixed_list_err = mixed_restarted
+            .list_changes(&tenant, &mixed_sub, 100, 0)
+            .await
+            .expect_err("mixed-batch submission must reject list_changes after default restart");
+        assert!(
+            matches!(
+                mixed_list_err,
+                StorageError::BulkSubmit(BulkSubmitError::InvalidState { .. })
+            ),
+            "unexpected error: {mixed_list_err:?}"
+        );
+        let mixed_rb_err = mixed_restarted
+            .rollback_change(&tenant, &mixed_sub, &tracked_change)
+            .await
+            .expect_err("mixed-batch submission must reject rollback_change after default restart");
+        assert!(
+            matches!(
+                mixed_rb_err,
+                StorageError::BulkSubmit(BulkSubmitError::InvalidState { .. })
+            ),
+            "unexpected error: {mixed_rb_err:?}"
         );
 
         // Cancellation ($bulk-submit-abort) and GDPR purge still succeed cleanly.
@@ -35713,8 +35922,9 @@ mod postgres_integration {
             ))
         ));
 
-        // A default reader can hide the status it already fetched. Its original
-        // change-log query and sweep cannot identify or finish a partial purge.
+        // A default (flag-off) reader also hides `'purging'` rows across
+        // status/change-log queries and still discovers stale `'purging'` rows
+        // for crash-recovery expiry sweeps.
         let default_reader = backend.clone().with_bulk_submit_chunked_purge(false);
         assert!(
             default_reader
@@ -35723,13 +35933,12 @@ mod postgres_integration {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(
+        assert!(
             default_reader
                 .list_changes(&tenant, &target_sub, 1, 0)
                 .await
                 .unwrap()
-                .len(),
-            1
+                .is_empty()
         );
         assert!(
             default_reader
@@ -35740,7 +35949,8 @@ mod postgres_integration {
                 )
                 .await
                 .unwrap()
-                .is_empty()
+                .iter()
+                .any(|e| e.id == target_sub)
         );
 
         // Crash recovery: `list_expired_submissions` re-discovers `'purging'`.
@@ -36995,15 +37205,17 @@ mod postgres_integration {
 
     /// Confirms rollback-vs-purge interleaving parity between default atomic
     /// purge and opt-in chunked purge: a `rollback_change` already admitted
-    /// before purge claims the submission completes its resource mutation after
-    /// parent deletion identically in both modes, while opt-in additionally
-    /// rejects any new `rollback_change` once `'purging'` is visible.
+    /// before purge claims/deletes the submission completes its resource
+    /// mutation after parent deletion identically in both modes, and both modes
+    /// reject any new `rollback_change` with `SubmissionNotFound` once the
+    /// submission is `'purging'` or deleted.
     #[tokio::test]
     async fn postgres_bulk_submit_rollback_vs_purge_parity_with_default() {
         use helios_persistence::core::{
             BulkProcessingOptions, BulkSubmitProvider, BulkSubmitRollbackProvider, ResourceStorage,
             SubmitWorkerStorage,
         };
+        use helios_persistence::error::{BulkSubmitError, StorageError};
 
         let (base_backend, dbname) = isolated_reindex_backend().await;
         let raw = reindex_test_client_for(&dbname).await;
@@ -37106,15 +37318,162 @@ mod postgres_integration {
                 "chunked={chunked}: admitted rollback soft-deletes the created resource, got {read_after:?}"
             );
 
-            // After purge, opt-in rejects a subsequent rollback_change call.
-            if chunked {
-                assert!(
-                    backend
-                        .rollback_change(&tenant, &sub, &change)
-                        .await
-                        .is_err()
-                );
-            }
+            // After purge, both default and opt-in reject a subsequent
+            // `rollback_change` call with `SubmissionNotFound`.
+            assert!(matches!(
+                backend.rollback_change(&tenant, &sub, &change).await,
+                Err(StorageError::BulkSubmit(
+                    BulkSubmitError::SubmissionNotFound { .. }
+                ))
+            ));
+        }
+    }
+
+    /// Flag-off recovery regression: if chunked purge is turned off after an
+    /// interrupted purge left a stale `'purging'` submission behind, a default
+    /// (`chunked_purge=false`) backend still hides the `'purging'` row from
+    /// status reads, change-log reads, poll-token lookups/writes, and rollback,
+    /// and its expiry sweep (`list_expired_submissions` + `purge_submission`)
+    /// finishes removing the submission and all of its child rows.
+    #[tokio::test]
+    async fn postgres_bulk_submit_flag_off_recovers_stale_purging_and_hides_it() {
+        use helios_persistence::core::{
+            BulkProcessingOptions, BulkSubmitProvider, BulkSubmitRollbackProvider,
+            SubmitWorkerStorage,
+        };
+        use helios_persistence::error::{BulkSubmitError, StorageError};
+
+        let (backend, dbname) = isolated_reindex_backend().await;
+        // Default flag-off backend (`bulk_submit_chunked_purge == false`).
+        let tenant = create_tenant("flag-off-purging-recovery");
+        let (sub, manifest) = new_bulk_submit_manifest(&backend, &tenant, "stale-purging").await;
+        let opts = BulkProcessingOptions::new()
+            .with_batch_size(25)
+            .with_defer_indexing(true)
+            .with_file_url("https://provider.example/stale-purging.ndjson");
+        stream_patient_file(
+            &backend,
+            &tenant,
+            &sub,
+            &manifest.manifest_id,
+            patient_ndjson((1..=30).map(|i| format!("fp-{i:03}"))),
+            &opts,
+        )
+        .await;
+        complete_manifests_for_submission(&backend, &tenant, &sub).await;
+        backend.complete_submission(&tenant, &sub).await.unwrap();
+
+        let original_token = backend.ensure_poll_token(&tenant, &sub).await.unwrap();
+        let change = backend
+            .list_changes(&tenant, &sub, 1, 0)
+            .await
+            .unwrap()
+            .pop()
+            .expect("submission has recorded changes");
+
+        // Simulate an interrupted chunked purge leaving a stale `'purging'` row
+        // (with a residual `poll_token` to verify poll-token reads/writes hide it).
+        let raw = reindex_test_client_for(&dbname).await;
+        let stale_ts = chrono::Utc::now() - chrono::Duration::hours(48);
+        raw.execute(
+            "UPDATE bulk_submissions SET status = 'purging', updated_at = $1
+             WHERE tenant_id = $2 AND submitter = $3 AND submission_id = $4",
+            &[
+                &stale_ts,
+                &tenant.tenant_id().as_str(),
+                &sub.submitter.as_str(),
+                &sub.submission_id.as_str(),
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Flag-off reads, poll tokens, change log, and rollback all hide `'purging'`.
+        assert!(
+            backend
+                .get_submission(&tenant, &sub)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_submission_status(&tenant, &sub)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .list_submissions(&tenant, None, None, 100, 0)
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.id != sub),
+            "flag-off list_submissions must hide purging submissions"
+        );
+        assert!(
+            backend
+                .resolve_poll_token(&original_token)
+                .await
+                .unwrap()
+                .is_none(),
+            "flag-off resolve_poll_token must hide purging submissions"
+        );
+        let ephemeral_token = backend.ensure_poll_token(&tenant, &sub).await.unwrap();
+        assert_ne!(ephemeral_token, original_token);
+        assert!(
+            backend
+                .resolve_poll_token(&ephemeral_token)
+                .await
+                .unwrap()
+                .is_none(),
+            "flag-off ensure_poll_token must not attach a token to a purging submission"
+        );
+        assert!(
+            backend
+                .list_changes(&tenant, &sub, 100, 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "flag-off list_changes must hide purging submissions"
+        );
+        assert!(matches!(
+            backend.rollback_change(&tenant, &sub, &change).await,
+            Err(StorageError::BulkSubmit(
+                BulkSubmitError::SubmissionNotFound { .. }
+            ))
+        ));
+
+        // Flag-off expiry sweep discovers and deletes the stale `'purging'` row
+        // along with all child tables.
+        let expired = backend
+            .list_expired_submissions(
+                chrono::Utc::now(),
+                std::time::Duration::from_secs(3600),
+                100,
+            )
+            .await
+            .unwrap();
+        assert!(
+            expired.iter().any(|e| e.id == sub),
+            "flag-off list_expired_submissions must discover stale purging rows"
+        );
+        assert!(
+            backend
+                .purge_submission(&tenant, &sub, chrono::Utc::now())
+                .await
+                .unwrap(),
+            "flag-off purge_submission must recover and remove stale purging rows"
+        );
+        for table in [
+            "bulk_submissions",
+            "bulk_manifests",
+            "bulk_manifest_file_progress",
+            "bulk_submission_changes",
+            "bulk_entry_results",
+        ] {
+            assert_bulk_submit_table_count(&raw, table, tenant.tenant_id().as_str(), 0).await;
         }
     }
 
@@ -44844,6 +45203,222 @@ mod postgres_integration {
         assert_eq!(
             index_atts("idx_search_reference_pattern_covering_tmp").await,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_integration_covering_reference_index_ignores_pending_patient_export_index_scope()
+     {
+        use helios_persistence::backends::postgres::PostgresPatientExportIndexMode;
+
+        const BULK_REBUILD_LOCK_NAMESPACE: i32 = 0x4846_5349;
+        const PATIENT_EXPORT_DEFER_LOCK_KEY: i32 = 2;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+
+        let search_index_atts = async |name: &str| -> Option<(i16, i16, bool)> {
+            client
+                .query_opt(
+                    "SELECT i.indnkeyatts, i.indnatts, i.indisvalid
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = $1
+                       AND i.indrelid = 'search_index'::regclass",
+                    &[&name],
+                )
+                .await
+                .unwrap()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+        };
+
+        let patient_export_index_exists = async || -> bool {
+            client
+                .query_opt(
+                    "SELECT i.indisvalid
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = 'idx_resources_patient_refs_v1'
+                       AND i.indrelid = 'resources'::regclass",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .is_some_and(|r| r.get::<_, bool>(0))
+        };
+
+        let patient_export_def: String = client
+            .query_one(
+                "SELECT pg_get_indexdef(c.oid)
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_index i ON i.indexrelid = c.oid
+                 WHERE n.nspname = current_schema()
+                   AND c.relname = 'idx_resources_patient_refs_v1'
+                   AND i.indrelid = 'resources'::regclass",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+
+        // Stage `search_index_deferred_indexes` with the `scope` column and a
+        // pending `scope = 'patient_export_index'` row (dropping the patient
+        // export GIN index), while another connection holds the shared
+        // `PATIENT_EXPORT_DEFER_LOCK_KEY` lock (simulating an active bulk
+        // ingest under `on_demand`).
+        client
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS search_index_deferred_indexes (
+                    index_name TEXT PRIMARY KEY,
+                    definition TEXT NOT NULL,
+                    dropped_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    scope TEXT NOT NULL DEFAULT 'search_index'
+                );
+                DROP INDEX IF EXISTS idx_resources_patient_refs_v1",
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO search_index_deferred_indexes (index_name, definition, scope)
+                 VALUES ('idx_resources_patient_refs_v1', $1, 'patient_export_index')",
+                &[&patient_export_def],
+            )
+            .await
+            .unwrap();
+
+        let lock_holder = reindex_test_client_for(&dbname).await;
+        lock_holder
+            .execute(
+                "SELECT pg_advisory_lock_shared($1, $2)",
+                &[&BULK_REBUILD_LOCK_NAMESPACE, &PATIENT_EXPORT_DEFER_LOCK_KEY],
+            )
+            .await
+            .unwrap();
+
+        let mut on_demand_cfg = default_backend.config().clone();
+        on_demand_cfg.patient_export_index = PostgresPatientExportIndexMode::OnDemand;
+        let opt_in_on_demand = PostgresBackend::new(on_demand_cfg)
+            .await
+            .unwrap()
+            .with_covering_reference_index(true);
+
+        // 1. A persistent `scope = 'patient_export_index'` row (held by an
+        //    active ingest under `on_demand`) must NOT skip the covering
+        //    reference index upgrade, and must remain intact for the active
+        //    ingest while keeping `idx_resources_patient_refs_v1` unbuilt.
+        opt_in_on_demand
+            .init_schema()
+            .await
+            .expect("pending patient_export_index row must not block covering upgrade");
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true)),
+            "covering reference index upgrade must proceed when only patient_export_index is deferred"
+        );
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern_covering_tmp").await,
+            None
+        );
+        assert_eq!(
+            deferred_index_rows(&client).await,
+            1,
+            "active ingest's patient_export_index defer row must stay intact while locked"
+        );
+        assert!(
+            !patient_export_index_exists().await,
+            "on_demand startup must not build idx_resources_patient_refs_v1"
+        );
+
+        // Release the active ingest lock so the row becomes orphaned.
+        lock_holder
+            .execute(
+                "SELECT pg_advisory_unlock_shared($1, $2)",
+                &[&BULK_REBUILD_LOCK_NAMESPACE, &PATIENT_EXPORT_DEFER_LOCK_KEY],
+            )
+            .await
+            .unwrap();
+
+        // Reset `idx_search_reference_pattern` back to its 4-column base shape.
+        client
+            .batch_execute(
+                "DROP INDEX idx_search_reference_pattern;
+                 CREATE INDEX idx_search_reference_pattern
+                 ON search_index (tenant_id, resource_type, param_name, value_reference text_pattern_ops)
+                 WHERE value_reference IS NOT NULL",
+            )
+            .await
+            .unwrap();
+
+        // 2. Under `on_demand` with covering upgrade enabled and no active lock,
+        //    startup both clears the orphaned `patient_export_index` record AND
+        //    completes the covering reference index upgrade.
+        opt_in_on_demand
+            .init_schema()
+            .await
+            .expect("on_demand startup clears orphaned patient_export_index row and upgrades covering index");
+        assert_eq!(
+            deferred_index_rows(&client).await,
+            0,
+            "orphaned patient_export_index defer row must be cleared on on_demand startup"
+        );
+        assert!(
+            !patient_export_index_exists().await,
+            "on_demand startup still must not build idx_resources_patient_refs_v1"
+        );
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true))
+        );
+
+        // 3. Under `deferred` with covering upgrade enabled and an orphaned
+        //    `patient_export_index` row, startup heals (rebuilds) the patient
+        //    export index AND upgrades the covering reference index.
+        client
+            .batch_execute(
+                "DROP INDEX idx_search_reference_pattern;
+                 CREATE INDEX idx_search_reference_pattern
+                 ON search_index (tenant_id, resource_type, param_name, value_reference text_pattern_ops)
+                 WHERE value_reference IS NOT NULL",
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO search_index_deferred_indexes (index_name, definition, scope)
+                 VALUES ('idx_resources_patient_refs_v1', $1, 'patient_export_index')",
+                &[&patient_export_def],
+            )
+            .await
+            .unwrap();
+
+        let mut deferred_cfg = default_backend.config().clone();
+        deferred_cfg.patient_export_index = PostgresPatientExportIndexMode::Deferred;
+        let opt_in_deferred = PostgresBackend::new(deferred_cfg)
+            .await
+            .unwrap()
+            .with_covering_reference_index(true);
+        opt_in_deferred
+            .init_schema()
+            .await
+            .expect("deferred startup heals patient_export_index and upgrades covering index");
+        assert_eq!(
+            deferred_index_rows(&client).await,
+            0,
+            "deferred startup must rebuild orphaned patient_export_index row"
+        );
+        assert!(
+            patient_export_index_exists().await,
+            "deferred startup must rebuild idx_resources_patient_refs_v1 even when covering upgrade is enabled"
+        );
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true))
         );
     }
 }

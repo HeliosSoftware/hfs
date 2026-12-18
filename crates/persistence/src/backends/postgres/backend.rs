@@ -206,10 +206,8 @@ pub struct PostgresBackend {
     /// receipts when the stream began, avoiding per-batch `DELETE` queries on
     /// first-attempt passes. Never touched in default `all` mode.
     pub(super) clean_errors_only_files: CleanErrorsOnlyFiles,
-    /// Whether PostgreSQL bulk submit records per-entry rollback rows in
-    /// `bulk_submission_changes` (`HFS_BULK_SUBMIT_RECORD_CHANGES`, default `true`).
-    pub(super) bulk_submit_record_changes: bool,
-    /// Chunked expiry commits an intermediate status and needs matching readers.
+    /// Whether PostgreSQL bulk submission expiry uses non-atomic chunked
+    /// deletion (`HFS_BULK_SUBMIT_CHUNKED_PURGE`, default `false`).
     pub(super) bulk_submit_chunked_purge: bool,
     /// Skipping already-blank change rows also skips their locks and triggers.
     pub(super) skip_null_purge_updates: bool,
@@ -1237,7 +1235,6 @@ impl PostgresBackend {
             clean_errors_only_files: Arc::new(std::sync::Mutex::new(
                 std::collections::HashSet::new(),
             )),
-            bulk_submit_record_changes: true,
             bulk_submit_chunked_purge: false,
             skip_null_purge_updates: false,
             untracked_changes_table_ready: Arc::new(AtomicBool::new(false)),
@@ -1336,15 +1333,17 @@ impl PostgresBackend {
         self
     }
 
-    /// Selects whether PostgreSQL bulk submit records per-entry rollback rows in
-    /// `bulk_submission_changes` (`HFS_BULK_SUBMIT_RECORD_CHANGES`). Defaults
-    /// to `true`.
-    pub fn with_bulk_submit_record_changes(mut self, record_changes: bool) -> Self {
-        self.bulk_submit_record_changes = record_changes;
+    /// Builder hook retained for `HFS_BULK_SUBMIT_RECORD_CHANGES` wiring.
+    ///
+    /// Per-batch change recording is controlled by
+    /// [`crate::core::BulkProcessingOptions::record_changes`], and
+    /// `list_changes` / `rollback_change` always check persisted untracked
+    /// markers regardless of this setting.
+    pub fn with_bulk_submit_record_changes(self, _record_changes: bool) -> Self {
         self
     }
 
-    /// Opt into non-atomic submission expiry on all readers and writers.
+    /// Opt into non-atomic chunked submission expiry (`HFS_BULK_SUBMIT_CHUNKED_PURGE`).
     pub fn with_bulk_submit_chunked_purge(mut self, enabled: bool) -> Self {
         self.bulk_submit_chunked_purge = enabled;
         self
