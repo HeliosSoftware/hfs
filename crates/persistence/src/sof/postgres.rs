@@ -48,7 +48,9 @@ use super::compiler::SqlDialect;
 use super::prefilter::{
     PrefilterContext, PrefilterOutcome, TokenPrefilterCandidate, resolve_pg_prefilter,
 };
-use super::runtime::{RuntimeParam, SqlRunPlan, prepare_sql_export_page, prepare_sql_run_plan};
+use super::runtime::{
+    RuntimeParam, SqlRunPlan, prepare_sql_export_page_with_fusion, prepare_sql_run_plan_with_fusion,
+};
 
 /// Channel buffer depth for the columnar path (batches, not rows).
 const BATCH_CHANNEL_BUFFER: usize = 2;
@@ -253,6 +255,9 @@ pub struct PgInDbRunner {
     /// multi-table / `IN` / `OR` clinical code `search_index` prefiltering with
     /// a 20,000-row candidate cap.
     multitable_prefilter: bool,
+    /// Opt-in PostgreSQL scalar-prefix `forEach` fusion
+    /// (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`, default `false`).
+    scalar_foreach_fusion: bool,
 }
 
 impl PgInDbRunner {
@@ -274,6 +279,7 @@ impl PgInDbRunner {
             registries: None,
             tls_connector: None,
             multitable_prefilter: super::DEFAULT_SOF_MULTITABLE_PREFILTER,
+            scalar_foreach_fusion: super::DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION,
         }
     }
 
@@ -281,6 +287,13 @@ impl PgInDbRunner {
     /// prefiltering is enabled (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`).
     pub(crate) fn with_multitable_prefilter(mut self, enabled: bool) -> Self {
         self.multitable_prefilter = enabled;
+        self
+    }
+
+    /// Configures whether PostgreSQL scalar-prefix `forEach` / `forEachOrNull`
+    /// fusion is enabled (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`, default `false`).
+    pub(crate) fn with_scalar_foreach_fusion(mut self, enabled: bool) -> Self {
+        self.scalar_foreach_fusion = enabled;
         self
     }
 
@@ -360,6 +373,7 @@ impl SofRunner for PgInDbRunner {
             registries: self.registries.clone(),
             tls_connector: self.tls_connector.clone(),
             multitable_prefilter: self.multitable_prefilter,
+            scalar_foreach_fusion: self.scalar_foreach_fusion,
         }))
     }
 
@@ -375,6 +389,7 @@ impl SofRunner for PgInDbRunner {
             registries: self.registries.clone(),
             tls_connector: self.tls_connector.clone(),
             multitable_prefilter: self.multitable_prefilter,
+            scalar_foreach_fusion: self.scalar_foreach_fusion,
         }))
     }
 
@@ -611,6 +626,7 @@ impl SofRunner for PgInDbRunner {
             tenant,
             query,
             self.prefilter_context(),
+            self.scalar_foreach_fusion,
         )
         .await
     }
@@ -645,12 +661,13 @@ impl SofRunner for PgInDbRunner {
             .await
         };
         if let Some(page_size) = self.export_page_size {
-            let Some(prepared) = prepare_sql_export_page(
+            let Some(prepared) = prepare_sql_export_page_with_fusion(
                 &view_definition,
                 SqlDialect::Postgres,
                 self.fhir_version,
                 &tenant_id,
                 filters,
+                self.scalar_foreach_fusion,
                 load_groups,
             )
             .await?
@@ -692,11 +709,12 @@ impl SofRunner for PgInDbRunner {
             return Ok(row_stream(rx));
         }
 
-        let Some((plan, filters)) = prepare_sql_run_plan(
+        let Some((plan, filters)) = prepare_sql_run_plan_with_fusion(
             &view_definition,
             SqlDialect::Postgres,
             self.fhir_version,
             filters,
+            self.scalar_foreach_fusion,
             load_groups,
         )
         .await?
@@ -778,11 +796,12 @@ impl SofRunner for PgInDbRunner {
         let group_tenant = tenant_id.clone();
         let group_version = filters.fhir_version.map(|v| v.as_mime_param());
         let group_budget = self.statement_timeout;
-        let Some((plan, filters)) = prepare_sql_run_plan(
+        let Some((plan, filters)) = prepare_sql_run_plan_with_fusion(
             &view_definition,
             SqlDialect::Postgres,
             self.fhir_version,
             filters,
+            self.scalar_foreach_fusion,
             move |refs| async move {
                 load_group_documents(
                     &group_pool,

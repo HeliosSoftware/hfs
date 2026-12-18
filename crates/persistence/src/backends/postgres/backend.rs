@@ -362,6 +362,14 @@ pub struct PostgresConfig {
     /// prefiltering with a 20,000-row candidate cap.
     #[serde(default = "default_sof_multitable_prefilter")]
     pub sof_multitable_prefilter: bool,
+
+    /// Opt-in flag (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`, default `false`) that
+    /// fuses statically `0..1` scalar prefixes of PostgreSQL ViewDefinition
+    /// `forEach` / `forEachOrNull` paths into a single type-guarded
+    /// `LATERAL jsonb_array_elements(...)` step instead of chaining one unnest
+    /// per segment.
+    #[serde(default = "default_sof_scalar_foreach_fusion")]
+    pub sof_scalar_foreach_fusion: bool,
 }
 
 /// `HFS_PG_SSL_MODE`: the minimum `sslmode` for every PostgreSQL connection
@@ -666,6 +674,10 @@ fn default_sof_multitable_prefilter() -> bool {
     crate::sof::DEFAULT_SOF_MULTITABLE_PREFILTER
 }
 
+fn default_sof_scalar_foreach_fusion() -> bool {
+    crate::sof::DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION
+}
+
 impl Debug for PostgresConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Destructured without `..` so a new field fails to compile until it
@@ -696,6 +708,7 @@ impl Debug for PostgresConfig {
             data_dir,
             search_offloaded,
             sof_multitable_prefilter,
+            sof_scalar_foreach_fusion,
         } = self;
         f.debug_struct("PostgresConfig")
             .field("host", host)
@@ -726,6 +739,7 @@ impl Debug for PostgresConfig {
             .field("data_dir", data_dir)
             .field("search_offloaded", search_offloaded)
             .field("sof_multitable_prefilter", sof_multitable_prefilter)
+            .field("sof_scalar_foreach_fusion", sof_scalar_foreach_fusion)
             .finish()
     }
 }
@@ -758,6 +772,7 @@ impl Default for PostgresConfig {
             data_dir: None,
             search_offloaded: false,
             sof_multitable_prefilter: default_sof_multitable_prefilter(),
+            sof_scalar_foreach_fusion: default_sof_scalar_foreach_fusion(),
         }
     }
 }
@@ -2113,6 +2128,7 @@ impl PostgresBackend {
             tenant,
             query,
             prefilter,
+            self.config.sof_scalar_foreach_fusion,
         )
         .await
     }

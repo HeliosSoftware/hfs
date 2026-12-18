@@ -1723,6 +1723,12 @@ fn walk_body(node: &PlanNode, dialect: &dyn Dialect, frame: &mut Frame) -> Resul
 ///   `jsonb_build_array` behavior;
 /// - non-empty array: kept, producing all N elements.
 ///
+/// A fused multi-field path (`code.coding`, see
+/// [`emit_pg_plain_path_unnest_expr`]) also keeps every row in which an
+/// intermediate field holds a non-empty array: `#>` reads nothing through an
+/// array, so the leaf test alone would drop rows that the unnest's
+/// `jsonb_path_query_array` branch still expands.
+///
 /// Evaluated against `r.data` (after the `#2574` detoast-once lateral
 /// `jsonb_extract_path`), so wide/TOASTed resources are still detoasted once.
 fn pg_root_foreach_prefilter(source: &SqlExpr) -> Option<String> {
@@ -1733,19 +1739,34 @@ fn pg_root_foreach_prefilter(source: &SqlExpr) -> Option<String> {
         return None;
     }
     let mut segments: Vec<String> = Vec::with_capacity(path.0.len());
+    let mut all_plain_fields = true;
     for step in &path.0 {
         match step {
             PathStep::Field(n) => segments.push(n.clone()),
-            PathStep::Index(n) => segments.push(n.to_string()),
+            PathStep::Index(n) => {
+                all_plain_fields = false;
+                segments.push(n.to_string());
+            }
             _ => return None,
         }
     }
-    let raw = if segments.len() == 1 {
-        format!("{root}->{}", pg_key_literal(&segments[0]))
-    } else {
-        let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
-        format!("{root}#>{}", pg_path_array_literal(&segs))
-    };
+    let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let raw = pg_jsonb_nav(root, &segs);
+    if all_plain_fields && segs.len() >= 2 {
+        // Conformant rows (object intermediates) short-circuit on the leaf
+        // test; a row with a non-empty array in an intermediate field must
+        // reach the unnest's fallback branch instead.
+        let intermediate_is_array: Vec<String> = (1..segs.len())
+            .map(|prefix_len| {
+                let prefix = pg_jsonb_nav(root, &segs[..prefix_len]);
+                format!("(jsonb_typeof({prefix}) = 'array' AND {prefix} <> '[]'::jsonb)")
+            })
+            .collect();
+        return Some(format!(
+            "(({raw} IS NOT NULL AND {raw} <> '[]'::jsonb) OR {})",
+            intermediate_is_array.join(" OR ")
+        ));
+    }
     Some(format!("{raw} IS NOT NULL AND {raw} <> '[]'::jsonb"))
 }
 
@@ -2916,6 +2937,127 @@ fn emit_pg_first_focus_step(focus: &SqlExpr) -> Option<String> {
     Some(format!("{root}->{}", pg_key_literal(first)))
 }
 
+/// Field names of `path` when every step is a plain field, else `None`.
+fn plain_field_names(path: &JsonPath) -> Option<Vec<&str>> {
+    path.0
+        .iter()
+        .map(|step| match step {
+            PathStep::Field(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// PostgreSQL JSONB navigation expression (`->` for one step, `#>` for more).
+fn pg_jsonb_nav(root: &str, segs: &[&str]) -> String {
+    if segs.len() == 1 {
+        format!("{root}->{}", pg_key_literal(segs[0]))
+    } else {
+        format!("{root}#>{}", pg_path_array_literal(segs))
+    }
+}
+
+/// Builds a strict-mode PostgreSQL `jsonb_path_query_array` fallback expression
+/// that flattens a multi-step plain-field path `segs` (`segs.len() >= 2`) with
+/// exact 1-level unwrapping per step, matching the flattened element sequence
+/// and order of chained `LATERAL jsonb_array_elements(wrap(...))`:
+/// - each step applies
+///   `'strict $[*] ? (@.type() == "object" && exists(@."field"))."field"'`
+///   with `silent = true`, skipping non-objects (nested arrays, scalars, JSON
+///   `null`) and objects missing `"field"` without aborting evaluation of later
+///   array elements and without lax recursive array unwrapping;
+/// - then `'$[*][*]'` unwraps at most one array level per resulting value while
+///   preserving singleton objects, scalars, and JSON `null` as single elements
+///   and dropping empty arrays.
+///
+/// Only executed when a non-conformant row stores a JSON array in a `0..1`
+/// intermediate field; conformant rows take the direct `#>` fast path.
+/// Flattening collapses intermediate unnest boundaries (and thus per-intermediate
+/// `ordinality` restarts), so `compile_view` skips fusion whenever the clause's
+/// iteration scope reads `%rowIndex`.
+fn pg_jsonpath_chain_fallback(root: &str, segs: &[&str]) -> String {
+    debug_assert!(segs.len() >= 2);
+    let step_path = |seg: &str| {
+        let quoted_member =
+            serde_json::to_string(seg).expect("JSON-escaping a UTF-8 field name cannot fail");
+        pg_key_literal(&format!(
+            "strict $[*] ? (@.type() == \"object\" && exists(@.{quoted_member})).{quoted_member}"
+        ))
+    };
+    let (mut acc, remaining) = if segs.len() == 2 {
+        // For a 2-step path, the caller's `WHEN jsonb_typeof(root->p0) = 'array'`
+        // guard already proved step 0 is an array, so it is the initial sequence.
+        (pg_jsonb_nav(root, &segs[..1]), &segs[1..])
+    } else {
+        (format!("jsonb_build_array({root})"), segs)
+    };
+    for seg in remaining {
+        let path_lit = step_path(seg);
+        acc = format!(
+            "jsonb_path_query_array(jsonb_path_query_array({acc}, {path_lit}, '{{}}', true), '$[*][*]')"
+        );
+    }
+    acc
+}
+
+/// The `jsonb` array `jsonb_array_elements(...)` iterates for the value at
+/// `nav`: an array as stored, any other present value (object, scalar, JSON
+/// `null`) as a one-element array, and a missing value as `[]`.
+///
+/// `first_guard` is spliced in front of the first `WHEN` condition; callers
+/// pass [`pg_memoize_guard`] or an empty string.
+fn pg_array_or_singleton(first_guard: &str, nav: &str) -> String {
+    format!(
+        "(CASE WHEN {first_guard}jsonb_typeof({nav}) = 'array' THEN {nav} \
+         WHEN jsonb_typeof({nav}) IS NOT NULL THEN jsonb_build_array({nav}) \
+         ELSE '[]'::jsonb END)"
+    )
+}
+
+/// Emits the PostgreSQL `jsonb` array expression passed to
+/// `jsonb_array_elements(...)` for a plain-field path `segs` off `root`.
+///
+/// For a single step (`segs.len() == 1`), emits the standard `jsonb_typeof`
+/// array/singleton guard. For a fused multi-step path (`segs.len() >= 2`, e.g.
+/// `Condition.code.coding`), emits a type-guarded fast path when every
+/// intermediate step is a JSON object (the conformant FHIR shape, running zero
+/// set-returning functions for the intermediates) and falls back to
+/// [`pg_jsonpath_chain_fallback`] only when an intermediate holds a
+/// non-conformant JSON array. This yields the exact flattened element sequence
+/// of chained unnests; clauses whose scope observes `%rowIndex` are left
+/// unfused by `compile_view` so per-intermediate `ordinality` restarts are
+/// preserved.
+pub(super) fn emit_pg_plain_path_unnest_expr(
+    root: &str,
+    segs: &[&str],
+    memoize_guard: &str,
+) -> String {
+    debug_assert!(!segs.is_empty());
+    let leaf = pg_jsonb_nav(root, segs);
+    if segs.len() == 1 {
+        return pg_array_or_singleton(memoize_guard, &leaf);
+    }
+    let intermediates: Vec<String> = (1..segs.len())
+        .map(|prefix_len| pg_jsonb_nav(root, &segs[..prefix_len]))
+        .collect();
+    let type_tests = |json_type: &str, joiner: &str| {
+        intermediates
+            .iter()
+            .map(|prefix| format!("jsonb_typeof({prefix}) = '{json_type}'"))
+            .collect::<Vec<_>>()
+            .join(joiner)
+    };
+    let all_objects = type_tests("object", " AND ");
+    let any_array = type_tests("array", " OR ");
+    let conformant = pg_array_or_singleton("", &leaf);
+    let fallback = pg_jsonpath_chain_fallback(root, segs);
+    format!(
+        "(CASE WHEN {memoize_guard}{all_objects} THEN {conformant} \
+         WHEN {any_array} THEN {fallback} \
+         ELSE '[]'::jsonb END)"
+    )
+}
+
 /// Two-argument `json_each(<root>, '$.field')` over a field the schema says is
 /// an array: iterates the stored array in place, without extracting it as
 /// text and re-parsing it as the guarded form does. `None` for anything but a
@@ -3035,6 +3177,14 @@ fn emit_pg_unnest_source_with_id_pin(
         }
         other => other,
     };
+    if pin_root_id
+        && let SqlExpr::JsonPath { root, path, .. } = source
+        && let Some(segs) = plain_field_names(path)
+        && segs.len() >= 2
+    {
+        let memoize_guard = pg_memoize_guard(pin_root_id, resource_id_col, root == "r.data");
+        return Ok(emit_pg_plain_path_unnest_expr(root, &segs, &memoize_guard));
+    }
     let raw = if let SqlExpr::JsonPath { root, path, .. } = source {
         let segments: Vec<String> = path
             .0
@@ -3067,25 +3217,29 @@ fn emit_pg_unnest_source_with_id_pin(
         SqlExpr::JsonPath { root, .. } => root == "r.data",
         _ => raw.contains("r.data"),
     };
-    let memoize_guard = if pin_root_id && resource_id_col == "res.id" && reads_root_data {
-        // PostgreSQL estimates ndistinct=200 for `r.data` emitted by
-        // `Function Scan on jsonb_extract_path` (no pg_statistic entry), so
-        // it wraps `LATERAL jsonb_array_elements(...)` in a `Memoize` node
-        // keyed on the full resource JSONB. Every FHIR resource is unique, so
-        // that cache gets 0% hits while hashing and evicting megabytes of
-        // JSONB (especially on wide/TOASTed resources). Referencing `res.id`
-        // (unique per `(tenant_id, resource_type)`) adds a known-unique column
-        // to the lateral parameter set so the planner's own cost model rejects
-        // `Memoize` without disabling `enable_memoize` globally.
+    let memoize_guard = pg_memoize_guard(pin_root_id, resource_id_col, reads_root_data);
+    Ok(pg_array_or_singleton(&memoize_guard, &raw))
+}
+
+/// Condition spliced in front of a root unnest's first `WHEN` so PostgreSQL
+/// does not wrap the unnest in a `Memoize` node; empty when the unnest does
+/// not read `r.data` under a pinned `res.id`.
+///
+/// PostgreSQL estimates ndistinct=200 for `r.data` emitted by
+/// `Function Scan on jsonb_extract_path` (no pg_statistic entry), so it wraps
+/// `LATERAL jsonb_array_elements(...)` in a `Memoize` node keyed on the full
+/// resource JSONB. Every FHIR resource is unique, so that cache gets 0% hits
+/// while hashing and evicting megabytes of JSONB (especially on wide/TOASTed
+/// resources). Referencing `res.id` (unique per `(tenant_id, resource_type)`)
+/// adds a known-unique column to the lateral parameter set so the planner's
+/// own cost model rejects `Memoize` without disabling `enable_memoize`
+/// globally.
+fn pg_memoize_guard(pin_root_id: bool, resource_id_col: &str, reads_root_data: bool) -> String {
+    if pin_root_id && resource_id_col == "res.id" && reads_root_data {
         format!("{resource_id_col} IS NOT DISTINCT FROM {resource_id_col} AND ")
     } else {
         String::new()
-    };
-    Ok(format!(
-        "(CASE WHEN {memoize_guard}jsonb_typeof({raw}) = 'array' THEN {raw} \
-         WHEN jsonb_typeof({raw}) IS NOT NULL THEN jsonb_build_array({raw}) \
-         ELSE '[]'::jsonb END)"
-    ))
+    }
 }
 
 /// Lowers a [`SqlExpr::Boundary`] to a CASE expression. Decimal expands the

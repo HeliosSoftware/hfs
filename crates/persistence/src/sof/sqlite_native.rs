@@ -179,6 +179,7 @@ pub(super) async fn run_sql_query(
                     &query,
                     ComposeOptions {
                         multitable_prefilter: prefilter.multitable_prefilter,
+                        ..ComposeOptions::default()
                     },
                     |refs| {
                         std::future::ready(query_group_documents_on_conn(

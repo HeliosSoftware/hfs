@@ -666,8 +666,12 @@ and resource type. Otherwise the run reads every resource of the type and logs
 the `search_index_dirty` table: after a `$reindex` with `clearOnly`, while
 indexing is deferred or offloaded to a secondary, after a change to a
 SearchParameter, and for a resource whose index entries could not all be
-extracted. A `$reindex` that covers the affected resources and finishes
-without errors removes the record.
+extracted. A malformed Coding in `code` or `vaccineCode` can also leave the
+index incomplete. For example, a view can read a numeric `"code": 123` as
+text, and SQLite can read fields of a Coding or CodeableConcept stored as a
+JSON string. Token indexing skips those codes. Queries scan that resource
+type for the tenant until the malformed resources are corrected or removed
+and a `$reindex` that covers them finishes without errors.
 
 A database written by a release that did not keep this record cannot tell the
 server what happened to its index before the upgrade. The first start of a
@@ -676,6 +680,12 @@ resources as incomplete, and logs how many it marked. Those tenants scan until
 one `$reindex` of the whole tenant finishes without errors: `POST /$reindex`,
 not `POST /{type}/$reindex`, and without `updatedSince`. A new database, and a
 tenant first written after the upgrade, use the index at once.
+
+Installations upgrading with pre-existing non-string FHIR `code` or
+`vaccineCode` values should run `$reindex` on affected resource types before
+relying on expanded SQL prefiltering (`HFS_SOF_MULTITABLE_PREFILTER`), so the
+updated extractor flags any malformed resources in `search_index_dirty` for
+full-scan fallback.
 
 ---
 
@@ -764,7 +774,8 @@ These limits apply to SQL Query and SQL View subjects of `$sql-run` and `$sql-ex
 | `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` | `1000000` | MongoDB and S3 only. Maximum rows materialized per dependency (a `depends-on` ViewDefinition or SQL View). A dependency that produces more fails the request with a `422` naming it. A plain `WHERE` filter of the query on a typed column of its single dependency is pushed into the view first (see above), so only the rows it keeps count. Not used on SQLite and PostgreSQL, where nothing is materialized. |
 | `HFS_SOF_SQLQUERY_MAX_VDS` | `16` | Maximum nodes in the resolved dependency graph: every ViewDefinition and SQL View reached, not just the direct `depends-on` entries. |
 | `HFS_SOF_SQLQUERY_TIMEOUT_SECS` | `30` | Timeout, in seconds, for a SQL Query. On SQLite and PostgreSQL the query is one statement and this bounds it (on PostgreSQL as `SET LOCAL statement_timeout`, so `HFS_PG_STATEMENT_TIMEOUT_MS` does not cut it short). On MongoDB and S3 it bounds each step — the query's own SQL, each SQL View's, and each leaf ViewDefinition read from storage (via MongoDB `maxTimeMS` and the in-process runner deadline on S3). A query that runs out of it answers `504` with an OperationOutcome code of `timeout`. On MongoDB and S3 a `$sql-export` job bounds the query's own SQL and each SQL View's the same way, but reads each dependency whole without a time limit. |
-| `HFS_SOF_MULTITABLE_PREFILTER` | `false` | SQLite and PostgreSQL only, opt-in. Extend selective `search_index` clinical code prefiltering (`code` / `vaccineCode`) to multi-table joins, CTEs, subqueries, `IN (...)` lists, and ViewDefinition `where` `or` disjunctions, raising the candidate cap from `2000` to `20000` (and validating statements before running any probe). Unset or `false`, only the default single-table / view-`where` equality path (cap `2000`) runs. Known limits when enabled: row order without `ORDER BY` may differ; prefiltering depends on `search_index` completeness, so a store written without `SearchParameter` definitions must be reindexed before enabling it; JSON numbers stored as codes are not matched; a row the prefilter excludes is never evaluated, so an expression error that only that row would raise (such as division by zero) does not occur (on the default path, whether it occurs already depends on the plan). |
+| `HFS_SOF_MULTITABLE_PREFILTER` | `false` | SQLite and PostgreSQL only, opt-in. Extend selective `search_index` clinical code prefiltering (`code` / `vaccineCode`) to multi-table joins, CTEs, subqueries, `IN (...)` lists, and ViewDefinition `where` `or` disjunctions, raising the candidate cap from `2000` to `20000` (and validating statements before running any probe). Unset or `false`, only the default single-table / view-`where` equality path (cap `2000`) runs. Known limits when enabled: row order without `ORDER BY` may differ; prefiltering depends on `search_index` completeness, so a store written without `SearchParameter` definitions or upgraded with pre-existing non-string codes must be reindexed before enabling it; a row the prefilter excludes is never evaluated, so an expression error that only that row would raise (such as division by zero) does not occur (on the default path, whether it occurs already depends on the plan). |
+| `HFS_SOF_PG_SCALAR_FOREACH_FUSION` | `false` | PostgreSQL only, opt-in. Fuse statically `0..1` scalar prefixes of ViewDefinition `forEach` and `forEachOrNull` paths (such as `code.coding` on `Condition`) into a single type-guarded `LATERAL jsonb_array_elements(...)` unnest instead of one unnest per segment, removing intermediate set-returning functions and 100× planner row-estimate inflation. Unset or `false`, every ViewDefinition compiles to the default per-segment lateral unnests. |
 | `HFS_SOF_PEEK_ENABLED` | `true` | Master switch for `$sql-run` `Prefer: peek` bounded preview mode. When `false`, `Prefer: peek` is ignored everywhere (including `$sql-export`) and omitted from `/metadata`. |
 | `HFS_SOF_PEEK_DEFAULT_WAIT_SECS` | `5` | Default wall-clock budget, in seconds, for `$sql-run` `Prefer: peek` when the caller omits `wait=N`. Must be ≥ 1 and ≤ `HFS_SOF_PEEK_MAX_WAIT_SECS`. |
 | `HFS_SOF_PEEK_MAX_WAIT_SECS` | `30` | Maximum wall-clock budget, in seconds, for `$sql-run` `Prefer: peek, wait=N`. Larger client `wait` values are clamped to `min(HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT − 1)`. Must be ≥ 1 and ≤ 3600; the server refuses to start otherwise. |

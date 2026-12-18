@@ -44,6 +44,9 @@ mod native_query;
 #[cfg(all(test, feature = "R4"))]
 mod golden_tests;
 
+#[cfg(all(test, feature = "postgres", feature = "R4"))]
+mod scalar_foreach_parity_tests;
+
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
@@ -74,6 +77,14 @@ use helios_fhir::FhirVersion;
 /// equality path (cap 2,000) runs.
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 pub(crate) const DEFAULT_SOF_MULTITABLE_PREFILTER: bool = false;
+
+/// Default value for PostgreSQL scalar-prefix `forEach` / `forEachOrNull`
+/// unnest fusion (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`).
+///
+/// Off: with the variable unset every ViewDefinition compiles to the exact
+/// per-segment lateral unnest SQL emitted before fusion existed.
+#[cfg(feature = "postgres")]
+pub(crate) const DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION: bool = false;
 
 /// All FHIR versions compiled into this build.
 pub(super) fn enabled_fhir_versions() -> &'static [FhirVersion] {

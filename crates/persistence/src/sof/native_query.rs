@@ -47,7 +47,7 @@ use super::compiler::SqlDialect;
 use super::decode::ColumnDecode;
 use super::emit::strip_trailing_order_by;
 use super::prefilter::TokenPrefilterCandidate;
-use super::runtime::{RuntimeParam, prepare_sql_run_plan};
+use super::runtime::{RuntimeParam, prepare_sql_run_plan_with_fusion};
 
 /// Stored tables the compiled view SQL reads. A label or a CTE of the same
 /// name, defined beside the view in one `WITH` list, would be read in the
@@ -287,7 +287,7 @@ struct Composer<'a> {
     filters: ViewFilters,
     peek: bool,
     export: bool,
-    has_sql_views: bool,
+    has_sql_view: bool,
     multitable_prefilter: bool,
     timeout_secs: u64,
     ctes: Vec<String>,
@@ -304,6 +304,9 @@ struct Composer<'a> {
     /// `label_keys(dialect, label)`. Used by strictly-gated PostgreSQL planner
     /// rewrites that require exact column types.
     leaf_schemas: HashMap<String, TableSchema>,
+    /// Opt-in PostgreSQL scalar-prefix `forEach` fusion flag (`false` by
+    /// default).
+    scalar_foreach_fusion: bool,
 }
 
 impl Composer<'_> {
@@ -336,10 +339,16 @@ impl Composer<'_> {
             ..self.filters.clone()
         };
         let allow_prefilter = !self.peek && relation.slice.is_none();
-        let Some((plan, resolved_filters)) =
-            prepare_sql_run_plan(view, self.dialect, self.fhir_version, filters, load_groups)
-                .await
-                .map_err(|e| view_error(display, e, self.peek, self.timeout_secs))?
+        let Some((plan, resolved_filters)) = prepare_sql_run_plan_with_fusion(
+            view,
+            self.dialect,
+            self.fhir_version,
+            filters,
+            self.scalar_foreach_fusion,
+            load_groups,
+        )
+        .await
+        .map_err(|e| view_error(display, e, self.peek, self.timeout_secs))?
         else {
             self.ctes.push(format!(
                 "{node} AS ({})",
@@ -347,15 +356,19 @@ impl Composer<'_> {
             ));
             return Ok(());
         };
+        let allow_sql_extract = !self.peek
+            && !self.export
+            && !self.has_sql_view
+            && relation.slice.is_none()
+            && relation.labels.len() == 1;
         let prefilter_ids = if allow_prefilter && resolved_filters.slice.is_none() {
             let candidate = plan
                 .token_prefilter_candidate(self.multitable_prefilter)
                 .or_else(|| {
-                    if self.multitable_prefilter
-                        && !self.export
-                        && !self.has_sql_views
-                        && relation.labels.len() == 1
-                    {
+                    if !allow_sql_extract {
+                        return None;
+                    }
+                    if self.multitable_prefilter {
                         super::prefilter::extract_sql_code_prefilter(
                             view,
                             self.subject_sql,
@@ -363,7 +376,12 @@ impl Composer<'_> {
                             native_dialect(self.dialect),
                         )
                     } else {
-                        None
+                        super::prefilter::extract_single_table_sql_code_prefilter(
+                            view,
+                            self.subject_sql,
+                            &relation.labels[0],
+                            native_dialect(self.dialect),
+                        )
                     }
                 });
             match candidate {
@@ -594,6 +612,7 @@ fn in_sql_view(display: &str, error: SqlQueryError) -> SqlQueryError {
 /// Builds the one statement that runs `query` in a `dialect` database for
 /// `tenant_id`. `load_groups` fetches the Group documents a `group` filter
 /// names.
+#[cfg(any(feature = "sqlite", test))]
 pub(super) async fn compose<F, Fut>(
     dialect: SqlDialect,
     fhir_version: FhirVersion,
@@ -628,6 +647,8 @@ pub(super) struct ComposeOptions {
     /// Opt-in flag (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`) enabling
     /// multi-table / `IN` / `OR` clinical code `search_index` prefiltering.
     pub(super) multitable_prefilter: bool,
+    /// Opt-in PostgreSQL scalar-prefix `forEach` fusion (`false` by default).
+    pub(super) scalar_foreach_fusion: bool,
 }
 
 /// Validates `query`'s SQL statements (subject SQL and any dependency SQL
@@ -698,15 +719,16 @@ fn query_sql_passes_validation(dialect: SqlDialect, query: &NativeSqlQuery) -> b
     true
 }
 
-/// Returns `true` when `query` may trigger a `search_index` token prefilter
+/// Returns `true` when `query` may apply a selective `search_index` prefilter
 /// during [`compose_with_options`]:
-/// - When `multitable_prefilter` is `false` (default), matches the base gate
-///   exactly: `!query.peek` and at least one non-sliced ViewDefinition has a
-///   non-empty `where` array.
-/// - When `multitable_prefilter` is `true`, validates `query`'s SQL first (so
-///   a statement refused with `400` runs zero probes) and also returns `true`
-///   when a non-export, SQL-view-free query has an extractable selective
-///   clinical code filter in `query.sql`.
+/// - When `multitable_prefilter` is `false` (default): `!query.peek` and at
+///   least one non-sliced ViewDefinition has either a non-empty `where` array
+///   or an extractable single-table SQL `WHERE` clinical code predicate parsed
+///   strictly in `dialect`.
+/// - When `multitable_prefilter` is `true`: additionally allows multi-table,
+///   CTE, subquery, and `IN (...)` selective clinical code predicates, and
+///   validates `query`'s SQL first (so a statement refused with `400` runs
+///   zero probes).
 ///
 /// Queries that do not match bypass the prefilter transaction path completely
 /// and execute with zero extra round trips.
@@ -718,18 +740,6 @@ pub(super) fn query_may_prefilter(
 ) -> bool {
     if query.peek {
         return false;
-    }
-    if !multitable_prefilter {
-        return query.relations.iter().any(|rel| {
-            rel.slice.is_none()
-                && matches!(
-                    &rel.source,
-                    NativeRelationSource::View(v)
-                        if v.get("where")
-                            .and_then(Value::as_array)
-                            .is_some_and(|w| !w.is_empty())
-                )
-        });
     }
     let allow_sql_extract = !query.export
         && !query
@@ -750,22 +760,35 @@ pub(super) fn query_may_prefilter(
         has_where
             || (allow_sql_extract
                 && rel.labels.len() == 1
-                && super::prefilter::extract_sql_code_prefilter(
-                    v,
-                    &query.sql,
-                    &rel.labels[0],
-                    native_dialect(dialect),
-                )
-                .is_some())
+                && if multitable_prefilter {
+                    super::prefilter::extract_sql_code_prefilter(
+                        v,
+                        &query.sql,
+                        &rel.labels[0],
+                        native_dialect(dialect),
+                    )
+                    .is_some()
+                } else {
+                    super::prefilter::extract_single_table_sql_code_prefilter(
+                        v,
+                        &query.sql,
+                        &rel.labels[0],
+                        native_dialect(dialect),
+                    )
+                    .is_some()
+                })
     });
-    has_candidate && query_sql_passes_validation(dialect, query)
+    if !has_candidate {
+        return false;
+    }
+    !multitable_prefilter || query_sql_passes_validation(dialect, query)
 }
 
 /// Like [`compose`], invoking `resolve_prefilter` for each non-peek,
 /// non-sliced dependency ViewDefinition that carries a selective clinical token
 /// equality candidate (using default [`ComposeOptions`], with opt-in
 /// multi-table prefiltering disabled).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(any(feature = "sqlite", test))]
 pub(super) async fn compose_with_prefilter<F, Fut, P, PFut>(
     dialect: SqlDialect,
     fhir_version: FhirVersion,
@@ -829,7 +852,7 @@ where
             }
         }
     }
-    let has_sql_views = query
+    let has_sql_view = query
         .relations
         .iter()
         .any(|r| matches!(r.source, NativeRelationSource::Sql(_)));
@@ -845,7 +868,7 @@ where
         },
         peek: query.peek,
         export: query.export,
-        has_sql_views,
+        has_sql_view,
         multitable_prefilter: options.multitable_prefilter,
         timeout_secs: query.timeout.as_secs(),
         ctes: Vec::new(),
@@ -854,6 +877,7 @@ where
         single_relation: query.relations.len() == 1 && is_single_unjoined_table_query(&query.sql),
         has_join: false,
         leaf_schemas: HashMap::new(),
+        scalar_foreach_fusion: options.scalar_foreach_fusion,
     };
     for (index, relation) in query.relations.iter().enumerate() {
         match &relation.source {
@@ -1676,6 +1700,7 @@ mod tests {
             &code_q,
             ComposeOptions {
                 multitable_prefilter: true,
+                ..ComposeOptions::default()
             },
             |_| async { Ok(Vec::new()) },
             |cand| {
@@ -1697,6 +1722,7 @@ mod tests {
             &export_code_q,
             ComposeOptions {
                 multitable_prefilter: true,
+                ..ComposeOptions::default()
             },
             |_| async { Ok(Vec::new()) },
             |_| {
@@ -1735,6 +1761,7 @@ mod tests {
             &non_code_q,
             ComposeOptions {
                 multitable_prefilter: true,
+                ..ComposeOptions::default()
             },
             |_| async { Ok(Vec::new()) },
             |_| {

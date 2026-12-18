@@ -104,6 +104,33 @@ pub(crate) struct PreparedIndex {
     incomplete: bool,
 }
 
+/// SQLite's json_each unwraps strings. When a view walks code.coding.where(...),
+/// the next json_extract can therefore read a stringified object that token
+/// extraction skipped. A primitive code field is itself a legitimate string.
+fn has_stringified_coding(resource: &Value, resource_type: &str, version: FhirVersion) -> bool {
+    ["code", "vaccineCode"].iter().any(|field| {
+        let Some(value) = resource.get(*field) else {
+            return false;
+        };
+        let concepts = value
+            .as_array()
+            .map_or(std::slice::from_ref(value), Vec::as_slice);
+        concepts.iter().any(|concept| {
+            if let Some(text) = concept.as_str() {
+                return text.contains('{')
+                    && matches!(
+                        helios_fhir::get_field_type(version, resource_type, field),
+                        Some(("CodeableConcept", _))
+                    );
+            }
+            concept
+                .get("coding")
+                .and_then(Value::as_array)
+                .is_some_and(|codings| codings.iter().any(Value::is_string))
+        })
+    })
+}
+
 /// Batches below this size are prepared on the calling thread.
 const PARALLEL_PREPARE_MIN_BATCH: usize = 16;
 
@@ -2367,7 +2394,8 @@ impl SqliteBackend {
             rows,
             contained_rows,
             fts,
-            incomplete,
+            incomplete: incomplete
+                || has_stringified_coding(resource, resource_type, self.config().fhir_version),
         }
     }
 
