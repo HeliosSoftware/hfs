@@ -2769,8 +2769,12 @@ pub struct ServerConfig {
     pub sof_sqlquery_max_vds: usize,
 
     /// Hard timeout (seconds) for a SQL Query in `$sql-run` and `$sql-export`
-    /// alike: the one statement it is on SQLite and PostgreSQL, or each
-    /// statement it runs (its own SQL and each SQL View's) on MongoDB and S3.
+    /// alike: the one statement it is on SQLite and PostgreSQL (with
+    /// `HFS_SOF_PG_DECORRELATE=true`, a fallback retry on an eligible, settled
+    /// SQL or data error shares the remaining budget; timeouts, cancellations,
+    /// and read-only violations are never retried, and an exhausted deadline
+    /// prevents the retry from running), or each statement it runs (its own
+    /// SQL and each SQL View's) on MongoDB and S3.
     #[arg(long, env = "HFS_SOF_SQLQUERY_TIMEOUT_SECS", default_value = "30")]
     pub sof_sqlquery_timeout_secs: u64,
 
@@ -2790,6 +2794,31 @@ pub struct ServerConfig {
     /// occurs already depends on the plan).
     #[arg(long, env = "HFS_SOF_MULTITABLE_PREFILTER", default_value = "false")]
     pub sof_multitable_prefilter: bool,
+
+    /// PostgreSQL only, off by default: decorrelate eligible correlated
+    /// `EXISTS` and scalar aggregate subqueries in full-mode (non-peek,
+    /// non-export, non-sliced) SQL Query `SELECT` projections into
+    /// hash-joinable CTEs. Set to `true` to enable it; unset or `false`, every
+    /// SQL Query runs as written. A rewrite can raise a data error the
+    /// original would not; on an eligible, settled SQL or data error HFS rolls
+    /// back a savepoint and re-runs the original statement once within the
+    /// same read-only transaction and remaining timeout (timeouts,
+    /// cancellations, and read-only violations are never retried, and an
+    /// exhausted deadline prevents the retry from running), so results are
+    /// unchanged but that query costs a retry. Without an explicit `ORDER BY`,
+    /// decorrelated queries may return rows in a different order, so a
+    /// different subset may appear when truncated by
+    /// `HFS_SOF_SQLQUERY_MAX_ROWS`. Requires PostgreSQL's default
+    /// `NAMEDATALEN = 64` (`max_identifier_length = 63`); servers compiled
+    /// with a smaller `NAMEDATALEN` are unsupported.
+    #[arg(
+        long,
+        env = "HFS_SOF_PG_DECORRELATE",
+        default_value = "false",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub sof_pg_decorrelate: bool,
 
     /// PostgreSQL only, off by default: fuse statically `0..1` scalar prefixes
     /// of ViewDefinition `forEach` / `forEachOrNull` paths (such as
@@ -2991,6 +3020,7 @@ impl fmt::Debug for ServerConfig {
             sof_sqlquery_max_vds,
             sof_sqlquery_timeout_secs,
             sof_multitable_prefilter,
+            sof_pg_decorrelate,
             sof_pg_scalar_foreach_fusion,
             sof_runner_header,
             sof_peek_enabled,
@@ -3141,6 +3171,7 @@ impl fmt::Debug for ServerConfig {
             .field("sof_sqlquery_max_vds", sof_sqlquery_max_vds)
             .field("sof_sqlquery_timeout_secs", sof_sqlquery_timeout_secs)
             .field("sof_multitable_prefilter", sof_multitable_prefilter)
+            .field("sof_pg_decorrelate", sof_pg_decorrelate)
             .field("sof_pg_scalar_foreach_fusion", sof_pg_scalar_foreach_fusion)
             .field("sof_runner_header", sof_runner_header)
             .field("sof_peek_enabled", sof_peek_enabled)
@@ -3366,6 +3397,7 @@ impl Default for ServerConfig {
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
             sof_multitable_prefilter: false,
+            sof_pg_decorrelate: false,
             sof_pg_scalar_foreach_fusion: false,
             sof_runner_header: false,
             sof_peek_enabled: true,
@@ -3801,6 +3833,7 @@ impl ServerConfig {
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
             sof_multitable_prefilter: false,
+            sof_pg_decorrelate: false,
             sof_pg_scalar_foreach_fusion: false,
             sof_runner_header: false,
             sof_peek_enabled: true,
@@ -4975,6 +5008,37 @@ mod tests {
                     invalid
                 ])
                 .is_err(),
+                "expected invalid value '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    /// SELECT-subquery decorrelation is opt-in on every construction path, so
+    /// a server that never sets `HFS_SOF_PG_DECORRELATE` runs each SQL Query
+    /// as written.
+    #[test]
+    fn test_sof_pg_decorrelate_is_off_unless_asked_for() {
+        let parsed = ServerConfig::try_parse_from(["rest-server"]).unwrap();
+        for config in [parsed, ServerConfig::default(), ServerConfig::for_testing()] {
+            assert!(!config.sof_pg_decorrelate);
+        }
+
+        for truthy in ["true", "TRUE", "1", "yes", "y", "t", "on"] {
+            let opted_in =
+                ServerConfig::try_parse_from(["rest-server", "--sof-pg-decorrelate", truthy])
+                    .unwrap_or_else(|e| panic!("expected '{truthy}' to parse as true: {e}"));
+            assert!(opted_in.sof_pg_decorrelate, "{truthy}");
+        }
+        for falsy in ["false", "FALSE", "0", "no", "n", "f", "off"] {
+            let opted_out =
+                ServerConfig::try_parse_from(["rest-server", "--sof-pg-decorrelate", falsy])
+                    .unwrap_or_else(|e| panic!("expected '{falsy}' to parse as false: {e}"));
+            assert!(!opted_out.sof_pg_decorrelate, "{falsy}");
+        }
+        for invalid in ["", "maybe", "2", "disabled"] {
+            assert!(
+                ServerConfig::try_parse_from(["rest-server", "--sof-pg-decorrelate", invalid])
+                    .is_err(),
                 "expected invalid value '{invalid}' to be rejected"
             );
         }

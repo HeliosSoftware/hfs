@@ -226,6 +226,7 @@ pub(super) async fn run_sql_query(
                 sql: wrap_peek_order(composed.sql, query.peek_order, max_rows),
                 params: composed.params,
                 has_join: composed.has_join,
+                decorrelated: composed.decorrelated,
             };
             debug!(runner = "sqlite-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
             trace!(runner = "sqlite-indb", sql = %composed.sql, "composed SQL query");
@@ -287,6 +288,7 @@ pub(super) async fn run_sql_query(
         sql: wrap_peek_order(composed.sql, query.peek_order, max_rows),
         params: composed.params,
         has_join: composed.has_join,
+        decorrelated: composed.decorrelated,
     };
     debug!(runner = "sqlite-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
     trace!(runner = "sqlite-indb", sql = %composed.sql, "composed SQL query");
@@ -546,6 +548,7 @@ mod tests {
                 sql: sql.to_string(),
                 params: Vec::new(),
                 has_join: false,
+                decorrelated: false,
             },
             1000,
             Duration::from_secs(30),
@@ -1071,6 +1074,7 @@ mod tests {
                 sql: "SELECT 1".to_string(),
                 params: Vec::new(),
                 has_join: false,
+                decorrelated: false,
             },
             10,
             Duration::from_secs(1),
@@ -1099,6 +1103,7 @@ mod tests {
             ),
             params: Vec::new(),
             has_join: false,
+            decorrelated: false,
         }
     }
 

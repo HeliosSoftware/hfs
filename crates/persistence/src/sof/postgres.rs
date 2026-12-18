@@ -255,6 +255,9 @@ pub struct PgInDbRunner {
     /// multi-table / `IN` / `OR` clinical code `search_index` prefiltering with
     /// a 20,000-row candidate cap.
     multitable_prefilter: bool,
+    /// Whether full-mode PostgreSQL SELECT-subquery decorrelation is enabled
+    /// (`HFS_SOF_PG_DECORRELATE`, default `false`).
+    sql_query_decorrelate: bool,
     /// Opt-in PostgreSQL scalar-prefix `forEach` fusion
     /// (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`, default `false`).
     scalar_foreach_fusion: bool,
@@ -279,6 +282,7 @@ impl PgInDbRunner {
             registries: None,
             tls_connector: None,
             multitable_prefilter: super::DEFAULT_SOF_MULTITABLE_PREFILTER,
+            sql_query_decorrelate: super::DEFAULT_SOF_PG_DECORRELATE,
             scalar_foreach_fusion: super::DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION,
         }
     }
@@ -287,6 +291,14 @@ impl PgInDbRunner {
     /// prefiltering is enabled (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`).
     pub(crate) fn with_multitable_prefilter(mut self, enabled: bool) -> Self {
         self.multitable_prefilter = enabled;
+        self
+    }
+
+    /// Configures whether full-mode PostgreSQL SELECT-subquery decorrelation is
+    /// enabled (`HFS_SOF_PG_DECORRELATE`). Off unless this is called with
+    /// `true`.
+    pub(crate) fn with_sql_query_decorrelate(mut self, enabled: bool) -> Self {
+        self.sql_query_decorrelate = enabled;
         self
     }
 
@@ -373,6 +385,7 @@ impl SofRunner for PgInDbRunner {
             registries: self.registries.clone(),
             tls_connector: self.tls_connector.clone(),
             multitable_prefilter: self.multitable_prefilter,
+            sql_query_decorrelate: self.sql_query_decorrelate,
             scalar_foreach_fusion: self.scalar_foreach_fusion,
         }))
     }
@@ -389,6 +402,7 @@ impl SofRunner for PgInDbRunner {
             registries: self.registries.clone(),
             tls_connector: self.tls_connector.clone(),
             multitable_prefilter: self.multitable_prefilter,
+            sql_query_decorrelate: self.sql_query_decorrelate,
             scalar_foreach_fusion: self.scalar_foreach_fusion,
         }))
     }
@@ -626,6 +640,7 @@ impl SofRunner for PgInDbRunner {
             tenant,
             query,
             self.prefilter_context(),
+            self.sql_query_decorrelate,
             self.scalar_foreach_fusion,
         )
         .await

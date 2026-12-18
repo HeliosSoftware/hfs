@@ -1720,6 +1720,7 @@ impl ResourceStorage for PostgresBackend {
                 .with_search_registries(std::sync::Arc::clone(self.tenant_registries()))
                 .with_tls_connector(self.tls_connector.clone())
                 .with_multitable_prefilter(self.config().sof_multitable_prefilter)
+                .with_sql_query_decorrelate(self.config().sof_decorrelate)
                 .with_scalar_foreach_fusion(self.config().sof_scalar_foreach_fusion),
         ))
     }
