@@ -84,6 +84,31 @@ fn reindex_stored_bytes_cap_from_env() -> bool {
         })
 }
 
+/// Whether schema initialization upgrades `idx_search_reference_pattern` online
+/// with `INCLUDE (resource_id)` so reference and cohort-compartment lookups can
+/// run as zero-heap-fetch `Index Only Scan`s (once `VACUUM` / autovacuum has
+/// marked `search_index` pages all-visible).
+///
+/// Default `false` (leaves the existing deduplicated non-covering index
+/// untouched on startup). Accepted truthy values: `1`, `true`, `on`, `yes`
+/// (case-insensitive). Startup waits for the online build to complete (~334 s
+/// measured on a ~20M-resource corpus) and fails soft with a warning if a
+/// bounded `lock_timeout` or other error prevents the upgrade. Unsetting the
+/// flag keeps the upgraded index in place. Adding `INCLUDE (resource_id)`
+/// disables B-tree deduplication and grows `idx_search_reference_pattern` by
+/// roughly 3x (5.5 GB to 16 GB measured). Enable on one instance or during
+/// maintenance — not while another instance runs a bulk index rebuild.
+fn covering_reference_index_from_env() -> bool {
+    std::env::var("HFS_PG_COVERING_REFERENCE_INDEX")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
 /// How fresh the overlay a write extracts with must be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayFreshness {
@@ -157,6 +182,11 @@ pub struct PostgresBackend {
     /// byte-capped reindex pages by `pg_column_size(data)` (compressed stored
     /// bytes) instead of `octet_length(data::text)` (decoded JSON text bytes).
     pub(super) reindex_stored_bytes_cap: bool,
+    /// Opt-in (`HFS_PG_COVERING_REFERENCE_INDEX`, default `false`): upgrade
+    /// `idx_search_reference_pattern` online with `INCLUDE (resource_id)` at
+    /// schema init so reference and cohort lookups avoid `search_index` heap
+    /// fetches.
+    covering_reference_index: bool,
     /// `search_index` layout, read from the marker once the schema is initialized.
     /// Unset until then, which reads as [`IndexLayout::Legacy`] — the form that
     /// is correct against either layout.
@@ -1051,6 +1081,7 @@ impl PostgresBackend {
             stored_by_tenant,
             overlay_fingerprint_ttl: overlay_fingerprint_ttl_from_env(),
             reindex_stored_bytes_cap: reindex_stored_bytes_cap_from_env(),
+            covering_reference_index: covering_reference_index_from_env(),
             index_layout: Arc::new(std::sync::OnceLock::new()),
             patient_export_index_ready: Arc::new(AtomicBool::new(false)),
             fts_table_exists: Arc::new(std::sync::OnceLock::new()),
@@ -1089,6 +1120,16 @@ impl PostgresBackend {
     /// `HFS_PG_REINDEX_STORED_BYTES_CAP`.
     pub fn with_reindex_stored_bytes_cap(mut self, enabled: bool) -> Self {
         self.reindex_stored_bytes_cap = enabled;
+        self
+    }
+
+    /// Opts into upgrading `idx_search_reference_pattern` online with
+    /// `INCLUDE (resource_id)` during [`Self::init_schema`] (see
+    /// `HFS_PG_COVERING_REFERENCE_INDEX`). Default is `false` so startup never
+    /// triggers a background or blocking rebuild of an existing index unless
+    /// requested.
+    pub fn with_covering_reference_index(mut self, enabled: bool) -> Self {
+        self.covering_reference_index = enabled;
         self
     }
 
@@ -1453,20 +1494,32 @@ impl PostgresBackend {
     /// Builds the patient export candidate index even when search is
     /// offloaded: `$export` still reads compartments from PostgreSQL (#1663).
     pub async fn init_schema(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(true, true).await
+        self.init_schema_with_patient_export_index(super::schema::SchemaInitOptions {
+            build_patient_export_index: true,
+            build_covering_reference_index: !self.is_search_offloaded()
+                && self.covering_reference_index,
+            cleanup_legacy_stored_views: true,
+            legacy_cleanup_lock_timeout: self.legacy_stored_view_cleanup_lock_timeout,
+        })
+        .await
     }
 
     /// Initialize the schema for an audit-only backend without the large
-    /// patient export acceleration index or legacy stored-view cleanup.
+    /// patient export acceleration index, covering reference index, or legacy
+    /// stored-view cleanup.
     pub async fn init_schema_without_patient_export_index(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(false, false)
-            .await
+        self.init_schema_with_patient_export_index(super::schema::SchemaInitOptions {
+            build_patient_export_index: false,
+            build_covering_reference_index: false,
+            cleanup_legacy_stored_views: false,
+            legacy_cleanup_lock_timeout: self.legacy_stored_view_cleanup_lock_timeout,
+        })
+        .await
     }
 
     async fn init_schema_with_patient_export_index(
         &self,
-        build_index: bool,
-        cleanup_legacy_stored_views: bool,
+        mut options: super::schema::SchemaInitOptions,
     ) -> StorageResult<()> {
         self.patient_export_index_ready
             .store(false, Ordering::Release);
@@ -1474,19 +1527,44 @@ impl PostgresBackend {
         // indexes dropped and recorded; rebuild them before the migrations
         // look at `search_index` (a no-op unless such a record exists and no
         // other process's run is inside its window).
-        if let Err(error) = self.heal_deferred_search_indexes().await {
-            tracing::warn!(
-                "could not rebuild search_index indexes left by an interrupted bulk index rebuild: {error}"
-            );
-        }
+        //
+        // When the opt-in covering reference index upgrade is enabled, hold
+        // the exclusive bulk-rebuild lock across both deferred-index recovery
+        // and schema initialization so a concurrent bulk rebuild cannot drop
+        // `search_index` indexes during the upgrade, and any pending deferred
+        // indexes are healed atomically under that same lock.
+        let covering_rebuild_guard = if options.build_covering_reference_index {
+            match self.prepare_covering_reference_index_upgrade().await {
+                Ok(Some(session)) => Some(session),
+                Ok(None) => {
+                    options.build_covering_reference_index = false;
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "could not prepare covering reference index upgrade or rebuild deferred \
+                         search_index indexes; skipping covering reference index for this startup: \
+                         {error}"
+                    );
+                    options.build_covering_reference_index = false;
+                    None
+                }
+            }
+        } else {
+            if let Err(error) = self.heal_deferred_search_indexes().await {
+                tracing::warn!(
+                    "could not rebuild search_index indexes left by an interrupted bulk index rebuild: {error}"
+                );
+            }
+            None
+        };
         let client = self.get_client().await?;
-        let outcome = super::schema::initialize_schema_with_patient_export_index(
-            client,
-            build_index,
-            cleanup_legacy_stored_views,
-            self.legacy_stored_view_cleanup_lock_timeout,
-        )
-        .await?;
+        let outcome =
+            super::schema::initialize_schema_with_patient_export_index(client, options).await?;
+        // Structurally closes the out-of-pool session and releases the
+        // exclusive bulk-rebuild advisory lock; on early `?`, panic, or
+        // cancellation the guard's Drop does the same.
+        drop(covering_rebuild_guard);
         self.patient_export_index_ready
             .store(outcome.patient_export_index_ready, Ordering::Release);
         let layout_client = self.get_client().await?;
