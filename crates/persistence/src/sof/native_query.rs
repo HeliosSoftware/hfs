@@ -1801,6 +1801,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_single_table_sql_code_prefilter_runs_when_multitable_is_disabled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let typed_obs = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "status": "active",
+            "resource": "Observation",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "code", "path": "code.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let single_q = NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "obs".to_string(),
+                labels: vec!["obs".to_string()],
+                source: NativeRelationSource::View(typed_obs),
+                slice: None,
+            }],
+            sql: "SELECT id FROM obs WHERE code = '5905-5'".to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        };
+
+        #[cfg(any(feature = "postgres", feature = "sqlite"))]
+        {
+            assert!(
+                query_may_prefilter(SqlDialect::Postgres, &single_q, false),
+                "default single-table SQL code prefilter must remain active on PostgreSQL"
+            );
+            assert!(
+                query_may_prefilter(SqlDialect::Sqlite, &single_q, false),
+                "default single-table SQL code prefilter must remain active on SQLite"
+            );
+        }
+
+        let probes = AtomicUsize::new(0);
+        let composed = compose_with_options(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &single_q,
+            ComposeOptions::default(),
+            |_| async { Ok(Vec::new()) },
+            |cand| {
+                probes.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(cand.resource_type, "Observation");
+                assert_eq!(cand.field_name, "code");
+                assert_eq!(cand.param_name, "code");
+                assert_eq!(cand.codes, vec!["5905-5".to_string()]);
+                assert_eq!(cand.system, None);
+                async { Ok(Some(vec!["obs-1".to_string()])) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        assert!(
+            composed.sql.contains("ANY("),
+            "default single-table prefilter must inject ANY() when resolved: {}",
+            composed.sql
+        );
+    }
+
+    #[tokio::test]
     async fn decorrelate_select_subqueries_applies_only_when_opted_in_on_full_postgres_queries() {
         let enc_view = serde_json::json!({
             "resourceType": "ViewDefinition",

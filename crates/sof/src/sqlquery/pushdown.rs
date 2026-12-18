@@ -624,14 +624,17 @@ fn selective_code_predicate_of(
                 return None;
             }
             let column = column_of(expr, qualifiers, allow_unqualified)?;
-            let mut values: Vec<String> = Vec::with_capacity(list.len());
+            let mut values: Vec<String> = Vec::with_capacity(list.len().min(MAX_IN_LIST_LITERALS));
             for item in list {
                 let value = code_value(literal_of(item)?)?;
                 if !values.contains(&value) {
+                    if values.len() == MAX_IN_LIST_LITERALS {
+                        return None;
+                    }
                     values.push(value);
                 }
             }
-            if values.is_empty() || values.len() > MAX_IN_LIST_LITERALS {
+            if values.is_empty() {
                 return None;
             }
             Some(SelectiveCodePredicate::InList { column, values })
@@ -1900,5 +1903,32 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn selective_code_in_list_caps_distinct_literals_while_allowing_duplicates() {
+        let distinct_32: Vec<String> = (1..=MAX_IN_LIST_LITERALS)
+            .map(|i| format!("c{i}"))
+            .collect();
+        // >32 list entries (64 total) with <=32 distinct literals remain eligible.
+        let duplicated_list = distinct_32
+            .iter()
+            .chain(distinct_32.iter())
+            .map(|c| format!("'{c}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dup_sql = format!("SELECT id FROM obs WHERE code IN ({duplicated_list})");
+        assert_eq!(
+            code_filter(&view(), &dup_sql, "obs"),
+            Some(("code", "code", distinct_32.clone()))
+        );
+
+        // 33 distinct literals return None immediately.
+        let distinct_33_list = (1..=MAX_IN_LIST_LITERALS + 1)
+            .map(|i| format!("'c{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let too_many_sql = format!("SELECT id FROM obs WHERE code IN ({distinct_33_list})");
+        assert_eq!(code_filter(&view(), &too_many_sql, "obs"), None);
     }
 }

@@ -78,7 +78,13 @@ async fn shared_pg() -> &'static SharedPg {
         .await
 }
 
-async fn new_backend_with_optin(multitable_prefilter: bool) -> PostgresBackend {
+static LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn new_backend_with_flags(
+    sof_decorrelate: bool,
+    sof_multitable_prefilter: bool,
+    sof_scalar_foreach_fusion: bool,
+) -> PostgresBackend {
     let pg = shared_pg().await;
     let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
     let backend = PostgresBackend::new(PostgresConfig {
@@ -89,13 +95,19 @@ async fn new_backend_with_optin(multitable_prefilter: bool) -> PostgresBackend {
         password: Some("postgres".to_string()),
         max_connections: 4,
         data_dir: Some(data_dir),
-        sof_multitable_prefilter: multitable_prefilter,
+        sof_multitable_prefilter,
+        sof_decorrelate,
+        sof_scalar_foreach_fusion,
         ..Default::default()
     })
     .await
     .expect("create PostgresBackend");
     backend.init_schema().await.expect("init_schema");
     backend
+}
+
+async fn new_backend_with_optin(multitable_prefilter: bool) -> PostgresBackend {
+    new_backend_with_flags(false, multitable_prefilter, false).await
 }
 
 async fn new_backend() -> PostgresBackend {
@@ -139,6 +151,7 @@ fn plan_has_id_any(plan: &str) -> bool {
 
 #[tokio::test]
 async fn multitable_cte_and_in_list_prefilter_soundness_on_postgres() {
+    let _log_guard = LOG_TEST_LOCK.lock().await;
     capture_prefilter_logs();
     let backend = new_backend().await;
     let runner = backend
@@ -878,4 +891,475 @@ async fn multitable_cte_and_in_list_prefilter_soundness_on_postgres() {
         "opt-in must apply 20,000 cap for 2,501 matches; logs: {:?}",
         prefilter_log_lines(&[t_cap.tenant_id().as_str()])
     );
+}
+
+#[tokio::test]
+async fn combined_all_three_sof_flags_differential_parity_on_postgres() {
+    let _log_guard = LOG_TEST_LOCK.lock().await;
+    capture_prefilter_logs();
+
+    let defaults = PostgresConfig::default();
+    assert!(!defaults.sof_decorrelate);
+    assert!(!defaults.sof_multitable_prefilter);
+    assert!(!defaults.sof_scalar_foreach_fusion);
+
+    let backend_on = new_backend_with_flags(true, true, true).await;
+    let backend_off = new_backend_with_flags(false, false, false).await;
+    let runner_on = backend_on.sof_runner().expect("all-on postgres SofRunner");
+    let runner_off = backend_off
+        .sof_runner()
+        .expect("all-off postgres SofRunner");
+    let t = tenant("t-sof-all-three-flags");
+
+    for (id, class_code) in [("enc-1", "IMP"), ("enc-2", "AMB"), ("enc-3", "EMER")] {
+        backend_on
+            .create(
+                &t,
+                "Encounter",
+                json!({
+                    "resourceType": "Encounter",
+                    "id": id,
+                    "status": "finished",
+                    "class": {"code": class_code}
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed encounter");
+    }
+    for (id, enc_ref, code_obj) in [
+        (
+            "obs-match-1",
+            "Encounter/enc-1",
+            json!({"coding": [{"system": "http://loinc.org", "code": "89579-7"}]}),
+        ),
+        (
+            "obs-match-2",
+            "Encounter/enc-2",
+            json!({"coding": [{"system": "http://loinc.org", "code": "96574-9"}]}),
+        ),
+        (
+            "obs-decoy-second",
+            "Encounter/enc-1",
+            json!({"coding": [
+                {"system": "http://loinc.org", "code": "0000-0"},
+                {"system": "http://loinc.org", "code": "89579-7"}
+            ]}),
+        ),
+        (
+            "obs-other",
+            "Encounter/enc-3",
+            json!({"coding": [{"system": "http://loinc.org", "code": "1111-1"}]}),
+        ),
+    ] {
+        backend_on
+            .create(
+                &t,
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": id,
+                    "status": "final",
+                    "encounter": {"reference": enc_ref},
+                    "code": code_obj
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed observation");
+    }
+    for condition in [
+        json!({
+            "resourceType": "Condition",
+            "id": "cond-1",
+            "encounter": {"reference": "Encounter/enc-1"},
+            "code": {"coding": [
+                {"system": "http://hl7.org/fhir/sid/icd-10-cm", "code": "E11.9"},
+                {"system": "http://snomed.info/sct", "code": "44054006"}
+            ]}
+        }),
+        json!({
+            "resourceType": "Condition",
+            "id": "cond-2",
+            "encounter": {"reference": "Encounter/enc-2"},
+            "code": {"coding": [
+                {"system": "http://hl7.org/fhir/sid/icd-10-cm", "code": "I10"}
+            ]}
+        }),
+        json!({
+            "resourceType": "Condition",
+            "id": "cond-3-empty",
+            "encounter": {"reference": "Encounter/enc-2"},
+            "code": {"coding": []}
+        }),
+        json!({
+            "resourceType": "Condition",
+            "id": "cond-4-missing",
+            "encounter": {"reference": "Encounter/enc-1"}
+        }),
+    ] {
+        backend_on
+            .create(&t, "Condition", condition, FhirVersion::R4)
+            .await
+            .expect("seed condition");
+    }
+
+    let enc_view = json!({
+        "resourceType": "ViewDefinition",
+        "resource": "Encounter",
+        "status": "active",
+        "select": [{"column": [
+            {"name": "id", "path": "id", "type": "id"},
+            {"name": "class_code", "path": "class.code", "type": "code"}
+        ]}]
+    });
+    let obs_view = json!({
+        "resourceType": "ViewDefinition",
+        "resource": "Observation",
+        "status": "active",
+        "select": [{"column": [
+            {"name": "id", "path": "id", "type": "id"},
+            {"name": "encounter_reference", "path": "encounter.reference", "type": "string"},
+            {"name": "code_code", "path": "code.coding.first().code", "type": "code"}
+        ]}]
+    });
+    let make_cond_view = |mode: &str| {
+        json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Condition",
+            "status": "active",
+            "select": [
+                {
+                    "column": [
+                        {"name": "id", "path": "id", "type": "id"},
+                        {"name": "encounter_reference", "path": "encounter.reference", "type": "string"}
+                    ]
+                },
+                {
+                    mode: "code.coding",
+                    "column": [
+                        {"name": "cond_code", "path": "code", "type": "code"}
+                    ]
+                }
+            ]
+        })
+    };
+
+    let build_query = |cond_mode: &str, sql: &str| NativeSqlQuery {
+        relations: vec![
+            NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "encounters".to_string(),
+                labels: vec!["encounters".to_string()],
+                source: NativeRelationSource::View(enc_view.clone()),
+                slice: None,
+            },
+            NativeRelation {
+                name: "__sof_node_1".to_string(),
+                display: "observations".to_string(),
+                labels: vec!["observations".to_string()],
+                source: NativeRelationSource::View(obs_view.clone()),
+                slice: None,
+            },
+            NativeRelation {
+                name: "__sof_node_2".to_string(),
+                display: "conditions".to_string(),
+                labels: vec!["conditions".to_string()],
+                source: NativeRelationSource::View(make_cond_view(cond_mode)),
+                slice: None,
+            },
+        ],
+        sql: sql.to_string(),
+        bindings: Vec::new(),
+        filters: ViewFilters::default(),
+        max_rows: 100,
+        timeout: Duration::from_secs(30),
+        peek: false,
+        peek_order: PeekOrder::Preserve,
+        export: false,
+    };
+
+    // Query exercises ALL THREE optimizations simultaneously:
+    // 1. multitable IN-list code prefiltering on `observations`
+    // 2. scalar-prefix `forEach` fusion on `conditions` (`code.coding`)
+    // 3. SELECT-subquery decorrelation on correlated `EXISTS` and scalar `count(*)`
+    let combined_sql = "\
+        WITH matched_obs AS ( \
+            SELECT o.id AS obs_id, o.encounter_reference, o.code_code \
+            FROM observations AS o \
+            WHERE o.code_code IN ('89579-7', '96574-9') \
+        ) \
+        SELECT e.id AS enc_id, \
+               m.obs_id, \
+               m.code_code, \
+               EXISTS ( \
+                   SELECT 1 FROM conditions AS c \
+                   WHERE c.encounter_reference = 'Encounter/' || e.id \
+                     AND c.cond_code = 'E11.9' \
+               ) AS has_dm, \
+               ( \
+                   SELECT count(*) FROM conditions AS c \
+                   WHERE c.encounter_reference = 'Encounter/' || e.id \
+               ) AS cond_rows \
+        FROM encounters AS e \
+        INNER JOIN matched_obs AS m ON m.encounter_reference = 'Encounter/' || e.id \
+        ORDER BY e.id, m.obs_id";
+
+    for (label, mode) in [("forEach", "forEach"), ("forEachOrNull", "forEachOrNull")] {
+        let q = build_query(mode, combined_sql);
+        clear_prefilter_logs();
+        let on_res = runner_on
+            .run_sql_query(&t, q.clone())
+            .await
+            .unwrap_or_else(|e| panic!("all-on {label} query failed: {e}"));
+        assert!(
+            !prefilter_log_lines(&[
+                t.tenant_id().as_str(),
+                "resource_type=Observation",
+                "sof_prefilter_path=\"search_index_prefilter\""
+            ])
+            .is_empty(),
+            "all-on {label} must engage Observation multitable prefilter; logs: {:?}",
+            prefilter_log_lines(&[t.tenant_id().as_str()])
+        );
+
+        let off_res = runner_off
+            .run_sql_query(&t, q.clone())
+            .await
+            .unwrap_or_else(|e| panic!("all-off {label} query failed: {e}"));
+        assert_eq!(on_res.columns, off_res.columns, "{label}: columns differ");
+        assert_eq!(on_res.rows, off_res.rows, "{label}: rows differ");
+        assert_eq!(
+            on_res.rows.len(),
+            2,
+            "{label}: expected 2 matched encounter-observation rows"
+        );
+
+        #[cfg(feature = "test-utils")]
+        {
+            let plan = backend_on
+                .explain_sql_query(FhirVersion::R4, &t, q)
+                .await
+                .unwrap_or_else(|e| panic!("explain all-on {label} failed: {e}"))
+                .to_string();
+            assert!(
+                plan_has_id_any(&plan),
+                "all-on {label} EXPLAIN must show Observation id = ANY(...): {plan}"
+            );
+            assert!(
+                !plan.contains("SubPlan"),
+                "all-on {label} EXPLAIN must decorrelate SELECT subqueries without SubPlan: {plan}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn multitable_prefilter_joined_malformed_numeric_code_falls_back_via_dirty_ledger() {
+    let _log_guard = LOG_TEST_LOCK.lock().await;
+    capture_prefilter_logs();
+
+    let backend_optin = new_backend_with_optin(true).await;
+    let backend_default = new_backend_with_optin(false).await;
+    let runner_optin = backend_optin
+        .sof_runner()
+        .expect("opt-in postgres SofRunner");
+    let runner_default = backend_default
+        .sof_runner()
+        .expect("default postgres SofRunner");
+    let t = tenant("t-sof-joined-malformed-code");
+
+    backend_optin
+        .create(
+            &t,
+            "Encounter",
+            json!({
+                "resourceType": "Encounter",
+                "id": "enc-1",
+                "status": "finished",
+                "class": {"code": "IMP"}
+            }),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("seed enc-1");
+    backend_optin
+        .create(
+            &t,
+            "Encounter",
+            json!({
+                "resourceType": "Encounter",
+                "id": "enc-2",
+                "status": "finished",
+                "class": {"code": "AMB"}
+            }),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("seed enc-2");
+    backend_optin
+        .create(
+            &t,
+            "Observation",
+            json!({
+                "resourceType": "Observation",
+                "id": "obs-str",
+                "status": "final",
+                "encounter": {"reference": "Encounter/enc-1"},
+                "code": {"coding": [{"system": "http://loinc.org", "code": "123"}]}
+            }),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("seed obs-str");
+    // Malformed numeric `code`: token indexing skips non-string codes and
+    // records `Observation` in `search_index_dirty`, so multi-table
+    // prefiltering MUST fall back to a full scan and return this row too.
+    backend_optin
+        .create(
+            &t,
+            "Observation",
+            json!({
+                "resourceType": "Observation",
+                "id": "obs-num",
+                "status": "final",
+                "encounter": {"reference": "Encounter/enc-1"},
+                "code": {"coding": [{"system": "http://loinc.org", "code": 123}]}
+            }),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("seed obs-num");
+    backend_optin
+        .create(
+            &t,
+            "Observation",
+            json!({
+                "resourceType": "Observation",
+                "id": "obs-str-2",
+                "status": "final",
+                "encounter": {"reference": "Encounter/enc-2"},
+                "code": {"coding": [{"system": "http://loinc.org", "code": "456"}]}
+            }),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("seed obs-str-2");
+    backend_optin
+        .create(
+            &t,
+            "Observation",
+            json!({
+                "resourceType": "Observation",
+                "id": "obs-other",
+                "status": "final",
+                "encounter": {"reference": "Encounter/enc-1"},
+                "code": {"coding": [{"system": "http://loinc.org", "code": "999"}]}
+            }),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("seed obs-other");
+
+    let enc_view = json!({
+        "resourceType": "ViewDefinition",
+        "resource": "Encounter",
+        "status": "active",
+        "select": [{"column": [
+            {"name": "id", "path": "id", "type": "id"},
+            {"name": "class_code", "path": "class.code", "type": "code"}
+        ]}]
+    });
+    let obs_view = json!({
+        "resourceType": "ViewDefinition",
+        "resource": "Observation",
+        "status": "active",
+        "select": [{"column": [
+            {"name": "id", "path": "id", "type": "id"},
+            {"name": "encounter_reference", "path": "encounter.reference", "type": "string"},
+            {"name": "code_code", "path": "code.coding.first().code", "type": "code"}
+        ]}]
+    });
+    let join_sql = "\
+        SELECT o.id, e.class_code \
+        FROM obs AS o \
+        INNER JOIN encounters AS e ON o.encounter_reference = 'Encounter/' || e.id \
+        WHERE o.code_code IN ('123', '456') \
+        ORDER BY o.id";
+    assert_eq!(
+        selective_code_filter_from_sql(&obs_view, join_sql, "obs", NativeDialect::Postgres),
+        Some(("code", "code", vec!["123".to_string(), "456".to_string()])),
+        "multitable extractor must produce a candidate for the joined Observation table"
+    );
+
+    let join_q = NativeSqlQuery {
+        relations: vec![
+            NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "encounters".to_string(),
+                labels: vec!["encounters".to_string()],
+                source: NativeRelationSource::View(enc_view),
+                slice: None,
+            },
+            NativeRelation {
+                name: "__sof_node_1".to_string(),
+                display: "obs".to_string(),
+                labels: vec!["obs".to_string()],
+                source: NativeRelationSource::View(obs_view),
+                slice: None,
+            },
+        ],
+        sql: join_sql.to_string(),
+        bindings: Vec::new(),
+        filters: ViewFilters::default(),
+        max_rows: 100,
+        timeout: Duration::from_secs(30),
+        peek: false,
+        peek_order: PeekOrder::Preserve,
+        export: false,
+    };
+
+    clear_prefilter_logs();
+    let optin_res = runner_optin
+        .run_sql_query(&t, join_q.clone())
+        .await
+        .expect("opt-in joined malformed-code query");
+    let default_res = runner_default
+        .run_sql_query(&t, join_q.clone())
+        .await
+        .expect("default joined malformed-code query");
+
+    let expected = vec![
+        vec![Some(json!("obs-num")), Some(json!("IMP"))],
+        vec![Some(json!("obs-str")), Some(json!("IMP"))],
+        vec![Some(json!("obs-str-2")), Some(json!("AMB"))],
+    ];
+    assert_eq!(
+        optin_res.rows, expected,
+        "multitable prefilter must fall back on search_index_dirty and return malformed numeric code row"
+    );
+    assert_eq!(optin_res.rows, default_res.rows);
+    assert!(
+        !prefilter_log_lines(&[
+            t.tenant_id().as_str(),
+            "sof_prefilter_path=\"full_scan_fallback\"",
+            "reason=\"index_incomplete\""
+        ])
+        .is_empty(),
+        "expected index_incomplete full-scan fallback log for malformed joined code; logs: {:?}",
+        prefilter_log_lines(&[t.tenant_id().as_str()])
+    );
+
+    #[cfg(feature = "test-utils")]
+    {
+        let plan = backend_optin
+            .explain_sql_query(FhirVersion::R4, &t, join_q)
+            .await
+            .expect("explain joined malformed-code fallback")
+            .to_string();
+        assert!(
+            !plan_has_id_any(&plan),
+            "search_index_dirty fallback must not inject id = ANY(...): {plan}"
+        );
+    }
 }

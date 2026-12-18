@@ -4065,7 +4065,11 @@ struct MatchedExists {
 /// Refuses every function call (eliminating all aggregates, SRFs such as
 /// `jsonb_path_query`, and volatile functions) and every expression that could
 /// change row multiplicity or raise an error.
-fn is_allowed_exists_projection_item(item: &SelectItem, scopes: &SubqueryScopes<'_>) -> bool {
+fn is_allowed_exists_projection_item(
+    item: &SelectItem,
+    scopes: &SubqueryScopes<'_>,
+    inner_scopes: &[FromScope],
+) -> bool {
     match item {
         SelectItem::Wildcard(opts) => is_plain_wildcard(opts),
         SelectItem::QualifiedWildcard(name, opts) => {
@@ -4079,7 +4083,18 @@ fn is_allowed_exists_projection_item(item: &SelectItem, scopes: &SubqueryScopes<
                     scopes.is_inner_or_constant(expr)
                 }
                 Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
-                    scopes.is_inner_or_constant(expr)
+                    let [qualifier, column] = parts.as_slice() else {
+                        return false;
+                    };
+                    let qual_key = pg_key(qualifier);
+                    let col_key = pg_key(column);
+                    inner_scopes
+                        .iter()
+                        .find(|scope| scope.exposed_key == qual_key)
+                        .and_then(|scope| scope.columns.as_deref())
+                        .is_some_and(|cols| {
+                            cols.iter().filter(|c| pg_key(&c.ident) == col_key).count() == 1
+                        })
                 }
                 _ => false,
             }
@@ -4100,7 +4115,7 @@ fn match_exists(
         .select
         .projection
         .iter()
-        .all(|item| is_allowed_exists_projection_item(item, &inner.scopes))
+        .all(|item| is_allowed_exists_projection_item(item, &inner.scopes, &inner.inner_scopes))
     {
         return None;
     }
@@ -7520,6 +7535,77 @@ mod tests {
         assert!(
             !changed_tbl,
             "64-byte schema table must refuse rewrite:\n{out_tbl}"
+        );
+    }
+
+    /// Dropping the `SELECT` projection of `EXISTS (SELECT i.col ...)` is only
+    /// sound when `col` is statically proven to exist unambiguously on `i`;
+    /// otherwise a nonexistent column or an uninferred inner relation could
+    /// silently turn a `42703` PostgreSQL error into a valid semi-join.
+    #[test]
+    fn exists_qualified_projection_requires_known_unambiguous_inner_column() {
+        let schemas = standard_schemas();
+
+        // Control: known unambiguous inner column rewrites.
+        let (ok_out, ok_changed) = rewrite_with_schemas(
+            "SELECT i.id, \
+                    EXISTS (SELECT c.id FROM conditions AS c WHERE c.encounter_reference = 'Encounter/' || i.id) AS hit \
+             FROM idx AS i ORDER BY i.id",
+            Some(&schemas),
+        );
+        assert!(ok_changed && ok_out.contains("__sof_dc_"), "{ok_out}");
+        assert_reparses(&ok_out);
+
+        // Nonexistent column on a known inner table must NOT be rewritten.
+        let (missing_out, missing_changed) = rewrite_with_schemas(
+            "SELECT i.id, \
+                    EXISTS (SELECT c.nonexistent_col FROM conditions AS c WHERE c.encounter_reference = 'Encounter/' || i.id) AS hit \
+             FROM idx AS i ORDER BY i.id",
+            Some(&schemas),
+        );
+        assert!(
+            !missing_changed,
+            "EXISTS projecting nonexistent inner column must not rewrite:\n{missing_out}"
+        );
+
+        // Ambiguous duplicate column in inner CTE must NOT be rewritten.
+        let (ambig_out, ambig_changed) = rewrite_with_schemas(
+            "WITH dup AS (SELECT c.id AS x, c.id AS x, c.encounter_reference FROM conditions AS c) \
+             SELECT i.id, \
+                    EXISTS (SELECT d.x FROM dup AS d WHERE d.encounter_reference = 'Encounter/' || i.id) AS hit \
+             FROM idx AS i ORDER BY i.id",
+            Some(&schemas),
+        );
+        assert!(
+            !ambig_changed,
+            "EXISTS projecting ambiguous inner column must not rewrite:\n{ambig_out}"
+        );
+
+        // Inner relation whose `FromScope.columns` is `None` (uninferred CTE
+        // expanding `*` from a table absent from `schemas`): `SELECT 1` still
+        // rewrites (control), while `SELECT u.id` must NOT rewrite.
+        let (uninferred_lit_out, uninferred_lit_changed) = rewrite_with_schemas(
+            "WITH u AS (SELECT * FROM unmodeled_rel) \
+             SELECT i.id, \
+                    EXISTS (SELECT 1 FROM u WHERE u.encounter_reference = 'Encounter/' || i.id) AS hit \
+             FROM idx AS i ORDER BY i.id",
+            Some(&schemas),
+        );
+        assert!(
+            uninferred_lit_changed && uninferred_lit_out.contains("__sof_dc_"),
+            "control EXISTS (SELECT 1 FROM uninferred_cte) should still rewrite:\n{uninferred_lit_out}"
+        );
+
+        let (uninferred_col_out, uninferred_col_changed) = rewrite_with_schemas(
+            "WITH u AS (SELECT * FROM unmodeled_rel) \
+             SELECT i.id, \
+                    EXISTS (SELECT u.id FROM u WHERE u.encounter_reference = 'Encounter/' || i.id) AS hit \
+             FROM idx AS i ORDER BY i.id",
+            Some(&schemas),
+        );
+        assert!(
+            !uninferred_col_changed,
+            "EXISTS projecting qualified column from inner relation with columns=None must not rewrite:\n{uninferred_col_out}"
         );
     }
 }

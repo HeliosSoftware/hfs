@@ -1138,7 +1138,6 @@ fn query_error(e: &tokio_postgres::Error, secs: u64) -> SqlQueryError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::sof_runner::NativeRelationSource;
 
     fn numeric(count_weight_sign_scale: [i16; 4], digits: &[i16]) -> Vec<u8> {
         let mut raw = Vec::new();
