@@ -31,6 +31,10 @@ mod sof_prefix_matrix;
 mod sof_pr410_views;
 
 #[cfg(feature = "R4")]
+#[path = "common/sof_scalar_foreach.rs"]
+mod sof_scalar_foreach;
+
+#[cfg(feature = "R4")]
 #[path = "common/sof_native_sql.rs"]
 mod sof_native_sql;
 
@@ -138,7 +142,7 @@ mod sof_pg_runner_tests {
             .await
     }
 
-    async fn create_backend() -> Arc<PostgresBackend> {
+    async fn create_backend_with_fusion(fusion: bool) -> Arc<PostgresBackend> {
         let pg = shared_pg().await;
 
         let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -155,6 +159,7 @@ mod sof_pg_runner_tests {
             password: Some("postgres".to_string()),
             max_connections: 5,
             data_dir: Some(data_dir),
+            sof_scalar_foreach_fusion: fusion,
             ..Default::default()
         };
 
@@ -163,6 +168,10 @@ mod sof_pg_runner_tests {
                 .await
                 .expect("Failed to create PostgresBackend"),
         )
+    }
+
+    async fn create_backend() -> Arc<PostgresBackend> {
+        create_backend_with_fusion(false).await
     }
 
     /// #2902 profile: what a selective SQL Query over a large view costs when
@@ -2150,6 +2159,64 @@ mod sof_pg_runner_tests {
             .collect();
         assert_eq!(names.len(), 10);
         assert_pr410_cases(&names).await;
+    }
+
+    /// A `forEach` / `forEachOrNull` path that crosses a `0..1` element returns
+    /// the rows one unnest per step returns, on conformant resources and on
+    /// stored shapes that put an array or JSON `null` where one object belongs.
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn test_pg_scalar_foreach_and_for_each_or_null_rows() {
+        use super::sof_scalar_foreach as suite;
+        let backend = create_backend().await;
+        let tenant = test_tenant();
+        for (resource_type, resource) in suite::resources() {
+            backend
+                .create(&tenant, &resource_type, resource, FhirVersion::R4)
+                .await
+                .expect("seed resource");
+        }
+        let default_runner = backend.sof_runner().expect("pg default runner");
+        let fused_backend = create_backend_with_fusion(true).await;
+        let fused_runner = fused_backend.sof_runner().expect("pg fused runner");
+        for (label, runner) in [("default", default_runner), ("fused", fused_runner)] {
+            for case in suite::cases() {
+                let got = collect_rows(runner.as_ref(), &tenant, case.view).await;
+                assert_eq!(
+                    got,
+                    suite::sorted_rows(&case.expected),
+                    "{label}/{}",
+                    case.name
+                );
+            }
+        }
+
+        let obj_tenant = TenantContext::new(
+            TenantId::new("scalar-foreach-obj-coding"),
+            TenantPermissions::full_access(),
+        );
+        for (resource_type, resource) in suite::object_coding_resources() {
+            backend
+                .create(&obj_tenant, &resource_type, resource, FhirVersion::R4)
+                .await
+                .expect("seed object-coding resource");
+        }
+        let default_runner = backend.sof_runner().expect("pg default runner");
+        let fused_runner = fused_backend.sof_runner().expect("pg fused runner");
+        for (label, runner) in [("default", default_runner), ("fused", fused_runner)] {
+            for obj_case in [
+                suite::object_coding_for_each_or_null_case(),
+                suite::object_coding_for_each_case(),
+            ] {
+                let got = collect_rows(runner.as_ref(), &obj_tenant, obj_case.view).await;
+                assert_eq!(
+                    got,
+                    suite::sorted_rows(&obj_case.expected),
+                    "{label}/{}",
+                    obj_case.name
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -23,6 +23,10 @@ mod sof_columnar;
 mod sof_fhir_version_filter;
 
 #[cfg(all(feature = "sqlite", feature = "R4"))]
+#[path = "common/sof_scalar_foreach.rs"]
+mod sof_scalar_foreach;
+
+#[cfg(all(feature = "sqlite", feature = "R4"))]
 #[path = "common/sof_native_sql.rs"]
 mod sof_native_sql;
 
@@ -514,6 +518,49 @@ mod sqlite_runner_tests {
         assert_eq!(indb_rows.len(), 1, "expected 1 row from forEach");
         assert_eq!(indb_rows[0]["family"], "Family-p1");
         assert_eq!(indb_rows[0]["use_code"], "official");
+    }
+
+    /// A `forEach` / `forEachOrNull` path that crosses a `0..1` element returns
+    /// the rows one unnest per step returns, on conformant resources and on
+    /// stored shapes that put an array or JSON `null` where one object belongs.
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn test_scalar_foreach_and_for_each_or_null_rows() {
+        use super::sof_scalar_foreach as suite;
+        let backend = make_backend().await;
+        let tenant = test_tenant();
+        for (resource_type, resource) in suite::resources() {
+            backend
+                .create(&tenant, &resource_type, resource, FhirVersion::R4)
+                .await
+                .expect("seed resource");
+        }
+        let runner = backend.sof_runner().expect("sqlite runner");
+        for case in suite::cases() {
+            let got = collect_rows(runner.as_ref(), &tenant, case.view).await;
+            assert_eq!(got, suite::sorted_rows(&case.expected), "{}", case.name);
+        }
+
+        // Non-conformant object-valued `coding` under `forEachOrNull: code.coding`
+        // must succeed without hitting SQLite's unguarded two-arg `json_each`.
+        let obj_tenant = TenantContext::new(
+            TenantId::new("scalar-foreach-obj-coding"),
+            TenantPermissions::full_access(),
+        );
+        for (resource_type, resource) in suite::object_coding_resources() {
+            backend
+                .create(&obj_tenant, &resource_type, resource, FhirVersion::R4)
+                .await
+                .expect("seed object-coding resource");
+        }
+        let obj_case = suite::object_coding_for_each_or_null_case();
+        let got = collect_rows(runner.as_ref(), &obj_tenant, obj_case.view).await;
+        assert_eq!(
+            got,
+            suite::sorted_rows(&obj_case.expected),
+            "{}",
+            obj_case.name
+        );
     }
 
     #[tokio::test]

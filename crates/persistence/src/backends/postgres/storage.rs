@@ -1718,7 +1718,8 @@ impl ResourceStorage for PostgresBackend {
                 .with_fhir_version(fhir_version)
                 .with_search_offloaded(self.is_search_offloaded())
                 .with_search_registries(std::sync::Arc::clone(self.tenant_registries()))
-                .with_tls_connector(self.tls_connector.clone()),
+                .with_tls_connector(self.tls_connector.clone())
+                .with_scalar_foreach_fusion(self.config().sof_scalar_foreach_fusion),
         ))
     }
 

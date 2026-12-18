@@ -41,7 +41,7 @@ use crate::tenant::TenantContext;
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
 use super::native_query::{
-    NativeParam, compose, compose_with_prefilter, is_full_sql_query, query_may_prefilter,
+    ComposeOptions, NativeParam, compose_with_options, is_full_sql_query, query_may_prefilter,
 };
 use super::postgres::{
     PgCancelGuard, PgParam, box_params, load_group_documents, load_group_documents_on_client,
@@ -95,6 +95,7 @@ pub(super) async fn run_sql_query(
     tenant: &TenantContext,
     query: NativeSqlQuery,
     prefilter: PrefilterContext,
+    scalar_foreach_fusion: bool,
 ) -> Result<QueryResult, SqlQueryError> {
     let peek = query.peek;
     let timeout = query.timeout;
@@ -134,11 +135,14 @@ pub(super) async fn run_sql_query(
             }
             return Err(query_error(&e, secs));
         }
-        let composed = match compose_with_prefilter(
+        let composed = match compose_with_options(
             SqlDialect::Postgres,
             fhir_version,
             &tenant_id,
             &query,
+            ComposeOptions {
+                scalar_foreach_fusion,
+            },
             |refs| {
                 let tx: &tokio_postgres::Transaction<'_> = &tx;
                 async move {
@@ -204,11 +208,14 @@ pub(super) async fn run_sql_query(
         });
     }
 
-    let composed = compose(
+    let composed = compose_with_options(
         SqlDialect::Postgres,
         fhir_version,
         &tenant_id,
         &query,
+        ComposeOptions {
+            scalar_foreach_fusion,
+        },
         |refs| async move {
             let group_budget = match peek_deadline {
                 Some(deadline) => Some(
@@ -223,6 +230,7 @@ pub(super) async fn run_sql_query(
             };
             load_group_documents(pool, tls, group_tenant, stored_version, group_budget, &refs).await
         },
+        |_| async { Ok(None) },
     )
     .await?;
     if let Some(deadline) = peek_deadline {
@@ -278,6 +286,7 @@ pub(crate) async fn explain_sql_query(
     tenant: &TenantContext,
     query: NativeSqlQuery,
     prefilter: PrefilterContext,
+    scalar_foreach_fusion: bool,
 ) -> Result<Value, SqlQueryError> {
     let secs = query.timeout.as_secs();
     let tenant_id = tenant.tenant_id().to_string();
@@ -296,11 +305,14 @@ pub(crate) async fn explain_sql_query(
             .start()
             .await
             .map_err(|e| query_error(&e, secs))?;
-        let composed = match compose_with_prefilter(
+        let composed = match compose_with_options(
             SqlDialect::Postgres,
             fhir_version,
             &tenant_id,
             &query,
+            ComposeOptions {
+                scalar_foreach_fusion,
+            },
             |refs| {
                 let tx: &tokio_postgres::Transaction<'_> = &tx;
                 async move {
@@ -353,11 +365,14 @@ pub(crate) async fn explain_sql_query(
         return result.map_err(|e| query_error(&e, secs));
     }
 
-    let composed = compose(
+    let composed = compose_with_options(
         SqlDialect::Postgres,
         fhir_version,
         &tenant_id,
         &query,
+        ComposeOptions {
+            scalar_foreach_fusion,
+        },
         |refs| async move {
             load_group_documents(
                 pool,
@@ -369,6 +384,7 @@ pub(crate) async fn explain_sql_query(
             )
             .await
         },
+        |_| async { Ok(None) },
     )
     .await?;
     let wrapped = wrap_peek_order(&composed.sql, query.peek_order, query.max_rows);
