@@ -118,9 +118,9 @@ Implementation status for [FHIRPath 3.0.0-ballot](https://hl7.org/fhirpath/2025J
 | `upper()` | ✅ | |
 | `lower()` | ✅ | |
 | `replace(pattern, substitution)` | ✅ | |
-| `matches(regex[, flags])` | ✅ | Flags: `s`, `m`, `i`, `x` |
-| `matchesFull(regex[, flags])` *(STU)* | ✅ | |
-| `replaceMatches(regex, substitution[, flags])` | ✅ | |
+| `matches(regex[, flags])` | ✅ | Flags: `s`, `m`, `i`, `x`. Compiled pattern capped at 1 MiB |
+| `matchesFull(regex[, flags])` *(STU)* | ✅ | Compiled pattern capped at 1 MiB |
+| `replaceMatches(regex, substitution[, flags])` | ✅ | Compiled pattern capped at 1 MiB |
 | `length()` | ✅ | |
 | `toChars()` | ✅ | |
 | `encode(format)` | ✅ | |
