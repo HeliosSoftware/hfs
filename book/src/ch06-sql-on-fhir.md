@@ -681,6 +681,12 @@ one `$reindex` of the whole tenant finishes without errors: `POST /$reindex`,
 not `POST /{type}/$reindex`, and without `updatedSince`. A new database, and a
 tenant first written after the upgrade, use the index at once.
 
+Installations upgrading with pre-existing non-string FHIR `code` or
+`vaccineCode` values should run `$reindex` on affected resource types before
+relying on expanded SQL prefiltering (`HFS_SOF_MULTITABLE_PREFILTER`), so the
+updated extractor flags any malformed resources in `search_index_dirty` for
+full-scan fallback.
+
 ---
 
 ## View shape limits
