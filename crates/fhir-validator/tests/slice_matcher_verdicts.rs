@@ -358,3 +358,60 @@ fn a_profile_slice_on_a_profile_that_is_not_loaded_is_not_enforced() {
     assert_eq!(cardinality.len(), 1, "{found:?}");
     assert!(cardinality[0].contains("min cardinality"), "{found:?}");
 }
+
+/// `Observation.referenceRange` sliced by the profile of `low`, one slice
+/// (1..*) whose `low` is a SimpleQuantity (#3978).
+fn reference_range_by_low_profile() -> Value {
+    sd(
+        "low-profiled-range",
+        "Observation",
+        json!([
+            { "id": "Observation.referenceRange", "path": "Observation.referenceRange",
+              "slicing": { "discriminator": [{ "type": "profile", "path": "low" }], "rules": "open" } },
+            { "id": "Observation.referenceRange:a", "path": "Observation.referenceRange",
+              "sliceName": "a", "min": 1 },
+            { "id": "Observation.referenceRange:a.low", "path": "Observation.referenceRange.low",
+              "type": [{ "code": "Quantity",
+                         "profile": ["http://hl7.org/fhir/StructureDefinition/SimpleQuantity"] }] }
+        ]),
+    )
+}
+
+fn low_issues(low: Value) -> Vec<(ErrorKind, String)> {
+    issues(
+        &[reference_range_by_low_profile()],
+        ConvertOptions::default(),
+        "low-profiled-range",
+        &json!({
+            "resourceType": "Observation", "status": "final", "code": { "text": "o" },
+            "referenceRange": [{ "low": low }]
+        }),
+    )
+}
+
+/// Every Quantity element is optional, so a `low` with only `system` and
+/// `code` is a SimpleQuantity, though its shape is that of a Coding.
+#[test]
+fn a_profile_slice_takes_a_data_type_value_whatever_its_shape() {
+    for low in [
+        json!({ "value": 1, "unit": "mg" }),
+        json!({ "system": "http://unitsofmeasure.org", "code": "mg" }),
+        json!({ "code": "mg" }),
+    ] {
+        assert_eq!(low_issues(low.clone()), vec![], "low = {low}");
+    }
+}
+
+/// The profile is still checked: a `comparator` is not allowed in a
+/// SimpleQuantity, so that `low` is outside the slice.
+#[test]
+fn a_profile_slice_leaves_out_a_data_type_value_that_breaks_the_profile() {
+    let found = low_issues(json!({ "value": 1, "comparator": "<", "code": "mg" }));
+    assert!(
+        found
+            .iter()
+            .any(|(kind, message)| *kind == ErrorKind::SliceCardinality
+                && message.contains("min cardinality")),
+        "{found:?}"
+    );
+}
