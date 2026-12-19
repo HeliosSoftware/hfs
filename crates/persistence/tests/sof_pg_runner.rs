@@ -4865,6 +4865,13 @@ mod total_order_acceptance {
                 .lines()
                 .any(|l| l.contains(tenant) && l.contains(needle))
         };
+        let logged_count = |tenant: &str, needle: &str| -> usize {
+            let buf = tracing_test::internal::global_buf().lock().unwrap();
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .filter(|l| l.contains(tenant) && l.contains(needle))
+                .count()
+        };
 
         let pg = MatrixPg::start().await;
         let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -5254,17 +5261,64 @@ mod total_order_acceptance {
             .await
             .expect("clear Condition index_pending");
 
-        // 4. Active bulk index rebuild (search_index_deferred_indexes non-empty)
-        //    also falls back safely with reindex_active.
+        // 4a. Default schema leaves `search_index_deferred_indexes` absent;
+        //     once created lazily, a deferred `patient_export_index` row (on
+        //     `resources`) must NOT disable the `search_index` prefilter (only
+        //     `scope = 'search_index'` drops `search_index` value indexes).
         let (admin, task) = pg.admin().await;
+        let table_exists: bool = admin
+            .query_one(
+                "SELECT to_regclass('search_index_deferred_indexes') IS NOT NULL",
+                &[],
+            )
+            .await
+            .expect("check deferred table absent on default schema")
+            .get(0);
+        assert!(
+            !table_exists,
+            "default schema must not eagerly create search_index_deferred_indexes"
+        );
         admin
             .batch_execute(
-                "CREATE TABLE IF NOT EXISTS search_index_deferred_indexes (\
-                     index_name TEXT PRIMARY KEY, \
-                     definition TEXT NOT NULL\
-                 ); \
-                 INSERT INTO search_index_deferred_indexes (index_name, definition) \
-                 VALUES ('idx_search_token_code', 'CREATE INDEX idx_search_token_code ON search_index (id)') \
+                "CREATE TABLE search_index_deferred_indexes (
+                     index_name TEXT PRIMARY KEY,
+                     definition TEXT NOT NULL,
+                     dropped_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                     scope TEXT NOT NULL DEFAULT 'search_index'
+                 );
+                 INSERT INTO search_index_deferred_indexes (index_name, definition, scope) \
+                 VALUES ('idx_resources_patient_refs_v1', \
+                         'CREATE INDEX idx_resources_patient_refs_v1 ON resources (id)', \
+                         'patient_export_index') \
+                 ON CONFLICT (index_name) DO NOTHING",
+            )
+            .await
+            .expect("seed patient_export_index deferred marker");
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert_eq!(
+            logged_count(&tenant_name, "reason=\"reindex_active\""),
+            0,
+            "patient_export_index defer row must not trigger reindex_active fallback"
+        );
+        admin
+            .execute("DELETE FROM search_index_deferred_indexes", &[])
+            .await
+            .expect("clear patient_export_index deferred marker");
+
+        // 4b. Active `search_index` bulk index rebuild (scope = 'search_index')
+        //     falls back safely with reindex_active.
+        admin
+            .batch_execute(
+                "INSERT INTO search_index_deferred_indexes (index_name, definition, scope) \
+                 VALUES ('idx_search_token_code', 'CREATE INDEX idx_search_token_code ON search_index (id)', 'search_index') \
                  ON CONFLICT (index_name) DO NOTHING",
             )
             .await
@@ -5278,14 +5332,45 @@ mod total_order_acceptance {
                 "obs-unindexed"
             ]
         );
+        let reindex_active_after_4b = logged_count(&tenant_name, "reason=\"reindex_active\"");
         assert!(
-            logged(&tenant_name, "reason=\"reindex_active\""),
-            "expected reindex_active fallback log"
+            reindex_active_after_4b >= 1,
+            "expected reindex_active fallback log for scope = 'search_index'"
+        );
+
+        // 4c. Legacy `search_index_deferred_indexes` without a `scope` column:
+        //     every row belongs to `search_index` and must fall back safely with
+        //     `reindex_active`.
+        admin
+            .batch_execute(
+                "DROP TABLE search_index_deferred_indexes;
+                 CREATE TABLE search_index_deferred_indexes (
+                     index_name TEXT PRIMARY KEY,
+                     definition TEXT NOT NULL,
+                     dropped_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                 );
+                 INSERT INTO search_index_deferred_indexes (index_name, definition) \
+                 VALUES ('idx_search_token_code', 'CREATE INDEX idx_search_token_code ON search_index (id)');",
+            )
+            .await
+            .expect("seed legacy deferred table without scope");
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged_count(&tenant_name, "reason=\"reindex_active\"") > reindex_active_after_4b,
+            "expected legacy search_index_deferred_indexes row without scope to trigger reindex_active fallback"
         );
         admin
-            .execute("DELETE FROM search_index_deferred_indexes", &[])
+            .execute("DROP TABLE search_index_deferred_indexes", &[])
             .await
-            .expect("clear deferred index marker");
+            .expect("drop legacy deferred table");
 
         // 5. Common code exceeding PREFILTER_MAX_IDS (2,000) falls back with exceeded_cap.
         admin
