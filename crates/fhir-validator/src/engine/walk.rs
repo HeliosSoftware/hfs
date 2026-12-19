@@ -435,7 +435,7 @@ pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value
             let has_value = obj.contains_key(base_key);
             handle_sidecar(ctx, set, key, base_key, value, has_value);
         } else {
-            eval_element(ctx, set, &mut multi_choice, key, value);
+            eval_element(ctx, set, &mut multi_choice, key, value, obj);
         }
         ctx.path.pop();
     }
@@ -667,6 +667,7 @@ fn eval_element(
     multi_choice: &mut IndexMap<String, Vec<String>>,
     key: &str,
     value: &Value,
+    parent: &serde_json::Map<String, Value>,
 ) {
     let mut elset = SchemaSet::new();
     collect_schemas_for_element(ctx, set, &mut elset, multi_choice, key);
@@ -700,7 +701,17 @@ fn eval_element(
         // Slicing (mark/sweep). Items validated cooperatively with their
         // matched slice schemas are consumed — the plain per-item pass below
         // skips them so base-set errors are not emitted twice.
-        let consumed = super::slicing::validate_slices(ctx, &elset, items);
+        // A primitive array's `id`/`extension` live in the parallel `_key`
+        // array; slice matchers that read them need it (#3974).
+        let sidecar = if elset.schemas().any(|s| s.is_primitive()) {
+            parent
+                .get(&format!("_{key}"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+        } else {
+            None
+        };
+        let consumed = super::slicing::validate_slices(ctx, &elset, items, sidecar);
 
         for (index, item) in items.iter().enumerate() {
             if consumed.contains(&index) {
