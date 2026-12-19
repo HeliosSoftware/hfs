@@ -48,7 +48,9 @@ use super::compiler::SqlDialect;
 use super::prefilter::{
     PrefilterContext, PrefilterOutcome, TokenPrefilterCandidate, resolve_pg_prefilter,
 };
-use super::runtime::{RuntimeParam, SqlRunPlan, prepare_sql_export_page, prepare_sql_run_plan};
+use super::runtime::{
+    RuntimeParam, SqlRunPlan, prepare_sql_export_page_with_fusion, prepare_sql_run_plan_with_fusion,
+};
 
 /// Channel buffer depth for the columnar path (batches, not rows).
 const BATCH_CHANNEL_BUFFER: usize = 2;
@@ -249,6 +251,16 @@ pub struct PgInDbRunner {
     /// `CancelRequest` connections when an executing statement is abandoned.
     /// `None` falls back to `tokio_postgres::NoTls` (plain test pools).
     tls_connector: Option<PostgresTlsConnector>,
+    /// Opt-in flag (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`) enabling
+    /// multi-table / `IN` / `OR` clinical code `search_index` prefiltering with
+    /// a 20,000-row candidate cap.
+    multitable_prefilter: bool,
+    /// Whether full-mode PostgreSQL SELECT-subquery decorrelation is enabled
+    /// (`HFS_SOF_PG_DECORRELATE`, default `false`).
+    sql_query_decorrelate: bool,
+    /// Opt-in PostgreSQL scalar-prefix `forEach` fusion
+    /// (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`, default `false`).
+    scalar_foreach_fusion: bool,
 }
 
 impl PgInDbRunner {
@@ -269,7 +281,32 @@ impl PgInDbRunner {
             search_offloaded: false,
             registries: None,
             tls_connector: None,
+            multitable_prefilter: super::DEFAULT_SOF_MULTITABLE_PREFILTER,
+            sql_query_decorrelate: super::DEFAULT_SOF_PG_DECORRELATE,
+            scalar_foreach_fusion: super::DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION,
         }
+    }
+
+    /// Configures whether extended multi-table / `IN` / `OR` clinical code
+    /// prefiltering is enabled (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`).
+    pub(crate) fn with_multitable_prefilter(mut self, enabled: bool) -> Self {
+        self.multitable_prefilter = enabled;
+        self
+    }
+
+    /// Configures whether full-mode PostgreSQL SELECT-subquery decorrelation is
+    /// enabled (`HFS_SOF_PG_DECORRELATE`). Off unless this is called with
+    /// `true`.
+    pub(crate) fn with_sql_query_decorrelate(mut self, enabled: bool) -> Self {
+        self.sql_query_decorrelate = enabled;
+        self
+    }
+
+    /// Configures whether PostgreSQL scalar-prefix `forEach` / `forEachOrNull`
+    /// fusion is enabled (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`, default `false`).
+    pub(crate) fn with_scalar_foreach_fusion(mut self, enabled: bool) -> Self {
+        self.scalar_foreach_fusion = enabled;
+        self
     }
 
     /// Configures the TLS connector used when opening out-of-band PostgreSQL
@@ -323,6 +360,7 @@ impl PgInDbRunner {
             search_offloaded: self.search_offloaded,
             export_mode: self.export_page_size.is_some(),
             registries: self.registries.clone(),
+            multitable_prefilter: self.multitable_prefilter,
         }
     }
 }
@@ -346,6 +384,9 @@ impl SofRunner for PgInDbRunner {
             search_offloaded: self.search_offloaded,
             registries: self.registries.clone(),
             tls_connector: self.tls_connector.clone(),
+            multitable_prefilter: self.multitable_prefilter,
+            sql_query_decorrelate: self.sql_query_decorrelate,
+            scalar_foreach_fusion: self.scalar_foreach_fusion,
         }))
     }
 
@@ -360,6 +401,9 @@ impl SofRunner for PgInDbRunner {
             search_offloaded: self.search_offloaded,
             registries: self.registries.clone(),
             tls_connector: self.tls_connector.clone(),
+            multitable_prefilter: self.multitable_prefilter,
+            sql_query_decorrelate: self.sql_query_decorrelate,
+            scalar_foreach_fusion: self.scalar_foreach_fusion,
         }))
     }
 
@@ -596,6 +640,8 @@ impl SofRunner for PgInDbRunner {
             tenant,
             query,
             self.prefilter_context(),
+            self.sql_query_decorrelate,
+            self.scalar_foreach_fusion,
         )
         .await
     }
@@ -630,12 +676,13 @@ impl SofRunner for PgInDbRunner {
             .await
         };
         if let Some(page_size) = self.export_page_size {
-            let Some(prepared) = prepare_sql_export_page(
+            let Some(prepared) = prepare_sql_export_page_with_fusion(
                 &view_definition,
                 SqlDialect::Postgres,
                 self.fhir_version,
                 &tenant_id,
                 filters,
+                self.scalar_foreach_fusion,
                 load_groups,
             )
             .await?
@@ -677,11 +724,12 @@ impl SofRunner for PgInDbRunner {
             return Ok(row_stream(rx));
         }
 
-        let Some((plan, filters)) = prepare_sql_run_plan(
+        let Some((plan, filters)) = prepare_sql_run_plan_with_fusion(
             &view_definition,
             SqlDialect::Postgres,
             self.fhir_version,
             filters,
+            self.scalar_foreach_fusion,
             load_groups,
         )
         .await?
@@ -689,7 +737,7 @@ impl SofRunner for PgInDbRunner {
             return Ok(Box::pin(futures::stream::empty()));
         };
         let candidate = (!is_slice)
-            .then(|| plan.token_prefilter_candidate())
+            .then(|| plan.token_prefilter_candidate(self.multitable_prefilter))
             .flatten();
         let pool = self.pool.clone();
         let tls = self.tls_connector.clone();
@@ -763,11 +811,12 @@ impl SofRunner for PgInDbRunner {
         let group_tenant = tenant_id.clone();
         let group_version = filters.fhir_version.map(|v| v.as_mime_param());
         let group_budget = self.statement_timeout;
-        let Some((plan, filters)) = prepare_sql_run_plan(
+        let Some((plan, filters)) = prepare_sql_run_plan_with_fusion(
             &view_definition,
             SqlDialect::Postgres,
             self.fhir_version,
             filters,
+            self.scalar_foreach_fusion,
             move |refs| async move {
                 load_group_documents(
                     &group_pool,
@@ -790,7 +839,7 @@ impl SofRunner for PgInDbRunner {
         }
         let declared = declared_columns(&view_definition);
         let candidate = (self.export_page_size.is_none() && !is_slice)
-            .then(|| plan.token_prefilter_candidate())
+            .then(|| plan.token_prefilter_candidate(self.multitable_prefilter))
             .flatten();
         let pool = self.pool.clone();
         let tls = self.tls_connector.clone();

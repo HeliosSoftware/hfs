@@ -157,6 +157,10 @@ pub struct SqliteInDbRunner {
     /// Per-tenant SearchParameter registries used to verify `search_index`
     /// parameter coverage before applying selective token prefiltering.
     registries: Option<Arc<TenantSearchRegistries>>,
+    /// Opt-in flag (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`) enabling
+    /// multi-table / `IN` / `OR` clinical code `search_index` prefiltering with
+    /// a 20,000-row candidate cap.
+    multitable_prefilter: bool,
 }
 
 impl SqliteInDbRunner {
@@ -170,7 +174,15 @@ impl SqliteInDbRunner {
             statement_timeout: None,
             search_offloaded: false,
             registries: None,
+            multitable_prefilter: super::DEFAULT_SOF_MULTITABLE_PREFILTER,
         }
+    }
+
+    /// Configures whether extended multi-table / `IN` / `OR` clinical code
+    /// prefiltering is enabled (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`).
+    pub(crate) fn with_multitable_prefilter(mut self, enabled: bool) -> Self {
+        self.multitable_prefilter = enabled;
+        self
     }
 
     /// Returns a runner that consults the given FHIR version's field-type
@@ -201,6 +213,7 @@ impl SqliteInDbRunner {
             search_offloaded: self.search_offloaded,
             export_mode: false,
             registries: self.registries.clone(),
+            multitable_prefilter: self.multitable_prefilter,
         }
     }
 }
@@ -220,6 +233,7 @@ impl SofRunner for SqliteInDbRunner {
             statement_timeout: Some(budget),
             search_offloaded: self.search_offloaded,
             registries: self.registries.clone(),
+            multitable_prefilter: self.multitable_prefilter,
         }))
     }
 
@@ -472,7 +486,7 @@ impl SofRunner for SqliteInDbRunner {
             return Ok(Box::pin(futures::stream::empty()));
         };
         let candidate = (!is_slice)
-            .then(|| plan.token_prefilter_candidate())
+            .then(|| plan.token_prefilter_candidate(self.multitable_prefilter))
             .flatten();
         let pool = self.pool.clone();
         let budget = self.statement_timeout;
@@ -578,7 +592,7 @@ impl SofRunner for SqliteInDbRunner {
             .pin_declared_types(&declared_columns(&view_definition))
             .map_err(|e| SofError::Backend(format!("columnar builder: {e}")))?;
         let candidate = (!is_slice)
-            .then(|| plan.token_prefilter_candidate())
+            .then(|| plan.token_prefilter_candidate(self.multitable_prefilter))
             .flatten();
         let pool = self.pool.clone();
         let budget = self.statement_timeout;

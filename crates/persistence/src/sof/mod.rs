@@ -44,6 +44,9 @@ mod native_query;
 #[cfg(all(test, feature = "R4"))]
 mod golden_tests;
 
+#[cfg(all(test, feature = "postgres", feature = "R4"))]
+mod scalar_foreach_parity_tests;
+
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
@@ -66,6 +69,30 @@ pub mod emit_mongo;
 pub mod mongodb;
 
 use helios_fhir::FhirVersion;
+
+/// Default value for extended multi-table / `IN` / `OR` clinical code
+/// prefiltering (`HFS_SOF_MULTITABLE_PREFILTER`).
+///
+/// Off: with the variable unset only the default single-table / view-`where`
+/// equality path (cap 2,000) runs.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(crate) const DEFAULT_SOF_MULTITABLE_PREFILTER: bool = false;
+
+/// Default value for PostgreSQL SELECT-subquery decorrelation
+/// (`HFS_SOF_PG_DECORRELATE`).
+///
+/// Off: with the variable unset a SQL Query runs exactly the statement it ran
+/// before decorrelation existed, with no rewrite and no savepoint.
+#[cfg(feature = "postgres")]
+pub(crate) const DEFAULT_SOF_PG_DECORRELATE: bool = false;
+
+/// Default value for PostgreSQL scalar-prefix `forEach` / `forEachOrNull`
+/// unnest fusion (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`).
+///
+/// Off: with the variable unset every ViewDefinition compiles to the exact
+/// per-segment lateral unnest SQL emitted before fusion existed.
+#[cfg(feature = "postgres")]
+pub(crate) const DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION: bool = false;
 
 /// All FHIR versions compiled into this build.
 pub(super) fn enabled_fhir_versions() -> &'static [FhirVersion] {

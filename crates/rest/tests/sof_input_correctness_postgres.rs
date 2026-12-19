@@ -410,4 +410,400 @@ mod sof_input_correctness_postgres_tests {
         resp.assert_status(StatusCode::OK);
         assert_eq!(resp.json::<Vec<Value>>().len(), 2);
     }
+
+    fn obs_view_def(id: &str, url: &str, where_clause: Option<&str>) -> Value {
+        let mut vd = json!({
+            "resourceType": "ViewDefinition",
+            "id": id,
+            "url": url,
+            "name": id.replace('-', "_"),
+            "status": "active",
+            "resource": "Observation",
+            "select": [{
+                "column": [
+                    {"name": "id", "path": "id", "type": "id"},
+                    {"name": "code", "path": "code.coding.first().code", "type": "code"},
+                    {"name": "subject", "path": "subject.reference", "type": "string"}
+                ]
+            }]
+        });
+        if let Some(path) = where_clause {
+            vd["where"] = json!([{"path": path}]);
+        }
+        vd
+    }
+
+    fn pat_view_def(id: &str, url: &str) -> Value {
+        json!({
+            "resourceType": "ViewDefinition",
+            "id": id,
+            "url": url,
+            "name": id.replace('-', "_"),
+            "status": "active",
+            "resource": "Patient",
+            "select": [{
+                "column": [
+                    {"name": "id", "path": "id", "type": "id"}
+                ]
+            }]
+        })
+    }
+
+    async fn run_pg_sql_rows(
+        server: &TestServer,
+        tenant_id: &str,
+        sql: &str,
+        deps: &[(&str, &str)],
+    ) -> Vec<Value> {
+        let related: Vec<Value> = deps
+            .iter()
+            .map(|(label, url)| {
+                json!({
+                    "type": "depends-on",
+                    "label": label,
+                    "resource": url,
+                })
+            })
+            .collect();
+        let subject = json!({
+            "resourceType": "Library",
+            "status": "active",
+            "type": {"coding": [{"system": "https://sql-on-fhir.org/ig/CodeSystem/LibraryTypesCodes", "code": "sql-query"}]},
+            "content": [{"contentType": "application/sql", "data": B64.encode(sql)}],
+            "relatedArtifact": related,
+        });
+        let resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_str(tenant_id).unwrap())
+            .add_header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/fhir+json"),
+            )
+            .json(&json!({
+                "resourceType": "Parameters",
+                "parameter": [
+                    {"name": "_format", "valueCode": "json"},
+                    {"name": "subjectResource", "resource": subject},
+                ]
+            }))
+            .await;
+        resp.assert_status(StatusCode::OK);
+        resp.json::<Vec<Value>>()
+    }
+
+    async fn run_pg_sql_ids(
+        server: &TestServer,
+        tenant_id: &str,
+        sql: &str,
+        deps: &[(&str, &str)],
+    ) -> Vec<String> {
+        run_pg_sql_rows(server, tenant_id, sql, deps)
+            .await
+            .into_iter()
+            .map(|row| row["id"].as_str().expect("id string").to_string())
+            .collect()
+    }
+
+    fn reindex_param<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
+        body.get("parameter")?
+            .as_array()?
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+    }
+
+    async fn run_pg_observation_reindex(server: &TestServer, tenant_id: &str) -> Value {
+        let kickoff = server
+            .post("/Observation/$reindex")
+            .add_header(X_TENANT_ID, HeaderValue::from_str(tenant_id).unwrap())
+            .await;
+        kickoff.assert_status(StatusCode::ACCEPTED);
+        let kickoff_body: Value = kickoff.json();
+        let job_id = reindex_param(&kickoff_body, "jobId")
+            .and_then(|p| p.get("valueString"))
+            .and_then(Value::as_str)
+            .expect("jobId")
+            .to_string();
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let status = server
+                .get(&format!("/$reindex-status/{job_id}"))
+                .add_header(X_TENANT_ID, HeaderValue::from_str(tenant_id).unwrap())
+                .await;
+            if status.status_code() != StatusCode::OK {
+                continue;
+            }
+            let body: Value = status.json();
+            let state = reindex_param(&body, "status")
+                .and_then(|p| p.get("valueCode"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(state, "completed" | "failed" | "cancelled") {
+                return body;
+            }
+        }
+        panic!("reindex job {job_id} did not finish in time");
+    }
+
+    /// Single-table `$sql-run` code prefiltering on PostgreSQL must parse the
+    /// SQL in PostgreSQL's own dialect: nested block comments and `$$` strings
+    /// must not produce phantom `code = '...'` predicates that drop rows.
+    #[tokio::test]
+    async fn postgres_sql_run_single_table_prefilter_honors_postgres_dialect() {
+        let obs_url = "http://example.org/sof/vd/obs-dialect";
+        let (server, _backend, tenant_id) = server_with(&[
+            obs_view_def("obs-dialect", obs_url, None),
+            json!({"resourceType": "Observation", "id": "o-a1", "status": "final", "code": {"coding": [{"system": "http://loinc.org", "code": "A"}]}}),
+            json!({"resourceType": "Observation", "id": "o-a2", "status": "final", "code": {"coding": [{"system": "http://loinc.org", "code": "A"}]}}),
+            json!({"resourceType": "Observation", "id": "o-b1", "status": "final", "code": {"coding": [{"system": "http://loinc.org", "code": "B"}]}}),
+            json!({"resourceType": "Observation", "id": "o-c1", "status": "final", "code": {"coding": [{"system": "http://loinc.org", "code": "C"}]}}),
+        ])
+        .await;
+
+        let expected = vec![
+            "o-a1".to_string(),
+            "o-a2".to_string(),
+            "o-b1".to_string(),
+            "o-c1".to_string(),
+        ];
+
+        let nested_comment_sql =
+            "SELECT id FROM obs WHERE /* /* */ code = 'A' AND -- */\n true ORDER BY id";
+        assert_eq!(
+            run_pg_sql_ids(&server, &tenant_id, nested_comment_sql, &[("obs", obs_url)]).await,
+            expected,
+            "nested PostgreSQL block comment must not trigger a phantom code prefilter"
+        );
+
+        let dollar_quote_sql =
+            "SELECT id FROM obs WHERE id <> $$ AND code = 'A' AND id <> $$ ORDER BY id";
+        assert_eq!(
+            run_pg_sql_ids(&server, &tenant_id, dollar_quote_sql, &[("obs", obs_url)]).await,
+            expected,
+            "PostgreSQL $$ string literal must not trigger a phantom code prefilter"
+        );
+    }
+
+    async fn server_with_reindex(
+        resources: &[Value],
+    ) -> (TestServer, Arc<PostgresBackend>, String) {
+        let pg = shared_pg().await;
+        let backend = Arc::new(
+            PostgresBackend::new(config(&pg.host, pg.port))
+                .await
+                .expect("backend"),
+        );
+        let tenant_id = format!("sof_pg_prefilter_{}", uuid::Uuid::new_v4().simple());
+        let tenant =
+            TenantContext::new(TenantId::new(&tenant_id), TenantPermissions::full_access());
+        for r in resources {
+            let rt = r["resourceType"].as_str().expect("resourceType");
+            backend
+                .create(&tenant, rt, r.clone(), FhirVersion::R4)
+                .await
+                .expect("seed resource");
+        }
+        let runner = backend.sof_runner().expect("in-DB runner");
+        let reindex = Arc::new(helios_persistence::search::ReindexOperation::new(
+            Arc::clone(&backend),
+            backend.tenant_registries().clone(),
+        ));
+        let state = helios_rest::AppState::new(Arc::clone(&backend), ServerConfig::for_testing())
+            .with_sof_runner(runner)
+            .with_reindex(reindex);
+        let server =
+            TestServer::new(helios_rest::routing::fhir_routes::create_routes(state)).unwrap();
+        (server, backend, tenant_id)
+    }
+
+    /// Storing a non-string JSON value at `Coding.code` (`123`, `1.00`, `1e2`,
+    /// `true`, `[1]`, `{}`) must keep single-table and joined `$sql-run`
+    /// results identical to an unprefiltered PostgreSQL scan, without altering
+    /// the write response or causing `$reindex` failures.
+    #[tokio::test]
+    async fn postgres_sql_run_single_table_and_join_non_string_codes() {
+        // Note: REST write paths strip empty JSON objects `{}` (#2554), so
+        // `obj_empty` is written via the storage API while `obj_nonempty` and
+        // the other shapes go through HTTP PUT. PostgreSQL JSONB preserves
+        // numeric scale for `1.00` ("1.00") and normalizes `1e2` to "100".
+        let cases: &[(&str, &str, &str, bool)] = &[
+            ("int_123", "123", "123", false),
+            ("dec_1_00", "1.00", "1.00", false),
+            ("exp_1e2", "1e2", "100", false),
+            ("bool_true", "true", "true", false),
+            ("arr_1", "[1]", "[1]", false),
+            ("obj_nonempty", r#"{"k":1}"#, r#"{"k": 1}"#, false),
+            ("obj_empty", "{}", "{}", true),
+        ];
+
+        let mut failures = Vec::new();
+        for &(case_name, raw_json_code, expected_text, via_storage) in cases {
+            let obs_url = format!("http://example.org/sof/vd/obs-{case_name}");
+            let obs_where_url = format!("http://example.org/sof/vd/obs-where-{case_name}");
+            let pat_url = format!("http://example.org/sof/vd/pat-{case_name}");
+            let where_expr = format!("(code.coding.first().code) = '{expected_text}'");
+
+            let (server, backend, tenant_id) = server_with_reindex(&[
+                obs_view_def(&format!("obs-{case_name}"), &obs_url, None),
+                obs_view_def(
+                    &format!("obs-where-{case_name}"),
+                    &obs_where_url,
+                    Some(&where_expr),
+                ),
+                pat_view_def(&format!("pat-{case_name}"), &pat_url),
+                json!({"resourceType": "Patient", "id": "p1"}),
+            ])
+            .await;
+
+            let raw_body = format!(
+                r#"{{"resourceType":"Observation","id":"o-bad","status":"final","code":{{"coding":[{{"system":"http://loinc.org","code":{raw_json_code}}}]}},"subject":{{"reference":"Patient/p1"}}}}"#
+            );
+            if via_storage {
+                let tenant =
+                    TenantContext::new(TenantId::new(&tenant_id), TenantPermissions::full_access());
+                let parsed: Value = serde_json::from_str(&raw_body).expect("parse raw obs");
+                backend
+                    .create(&tenant, "Observation", parsed, FhirVersion::R4)
+                    .await
+                    .expect("create malformed obs via storage");
+            } else {
+                // Write the malformed resource through HTTP PUT to verify the HTTP
+                // response status is unchanged (201 Created).
+                let put_bad = server
+                    .put("/Observation/o-bad")
+                    .add_header(X_TENANT_ID, HeaderValue::from_str(&tenant_id).unwrap())
+                    .content_type("application/fhir+json")
+                    .bytes(raw_body.into_bytes().into())
+                    .await;
+                put_bad.assert_status(StatusCode::CREATED);
+            }
+
+            let put_str = server
+                .put("/Observation/o-str")
+                .add_header(X_TENANT_ID, HeaderValue::from_str(&tenant_id).unwrap())
+                .add_header(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/fhir+json"),
+                )
+                .json(&json!({
+                    "resourceType": "Observation",
+                    "id": "o-str",
+                    "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": expected_text}]},
+                    "subject": {"reference": "Patient/p1"}
+                }))
+                .await;
+            put_str.assert_status(StatusCode::CREATED);
+
+            let expected_ids = vec!["o-bad".to_string(), "o-str".to_string()];
+
+            // 0. Sanity-check against an unfiltered scan: PG itself projects
+            //    `o-bad`'s `code` column as `expected_text`.
+            let unfiltered = run_pg_sql_rows(
+                &server,
+                &tenant_id,
+                "SELECT id, code FROM obs WHERE id = 'o-bad'",
+                &[("obs", &obs_url)],
+            )
+            .await;
+            assert_eq!(
+                unfiltered.len(),
+                1,
+                "unfiltered PG scan for {case_name} must find o-bad"
+            );
+            assert_eq!(
+                unfiltered[0]["code"].as_str(),
+                Some(expected_text),
+                "unfiltered PG code text for {case_name} (raw {raw_json_code}) must equal expected_text"
+            );
+
+            // 1. Single-table SQL equality (predicated via single-table code prefilter).
+            let single_sql =
+                format!("SELECT id FROM obs WHERE code = '{expected_text}' ORDER BY id");
+            let single_got =
+                run_pg_sql_ids(&server, &tenant_id, &single_sql, &[("obs", &obs_url)]).await;
+            if single_got != expected_ids {
+                failures.push(format!(
+                    "PG single-table {case_name} (raw {raw_json_code}): got {single_got:?}, expected {expected_ids:?}"
+                ));
+            }
+
+            // 2. Join on PG where the Observation view carries the code equality `where`.
+            let join_sql =
+                "SELECT o.id FROM obs o JOIN pat p ON o.subject = 'Patient/' || p.id ORDER BY o.id";
+            let join_got = run_pg_sql_ids(
+                &server,
+                &tenant_id,
+                join_sql,
+                &[("obs", &obs_where_url), ("pat", &pat_url)],
+            )
+            .await;
+            if join_got != expected_ids {
+                failures.push(format!(
+                    "PG join {case_name} (raw {raw_json_code}): got {join_got:?}, expected {expected_ids:?}"
+                ));
+            }
+
+            // 3. Reindex while malformed row persists: completes cleanly with
+            //    errorCount = 0 and keeps returning o-bad.
+            if case_name == "int_123" {
+                let reindex_body = run_pg_observation_reindex(&server, &tenant_id).await;
+                assert_eq!(
+                    reindex_param(&reindex_body, "status")
+                        .and_then(|p| p.get("valueCode"))
+                        .and_then(Value::as_str),
+                    Some("completed"),
+                    "reindex must complete cleanly: {reindex_body}"
+                );
+                let error_count = reindex_param(&reindex_body, "errorCount")
+                    .and_then(|p| p.get("valueInteger"))
+                    .and_then(Value::as_i64);
+                assert_eq!(
+                    error_count,
+                    Some(0),
+                    "reindex must report zero failures: {reindex_body}"
+                );
+                let post_reindex =
+                    run_pg_sql_ids(&server, &tenant_id, &single_sql, &[("obs", &obs_url)]).await;
+                if post_reindex != expected_ids {
+                    failures.push(format!(
+                        "PG post-reindex {case_name}: got {post_reindex:?}, expected {expected_ids:?}"
+                    ));
+                }
+
+                // Fix o-bad to a valid string code and reindex again: still returns both.
+                let fix_bad = server
+                    .put("/Observation/o-bad")
+                    .add_header(X_TENANT_ID, HeaderValue::from_str(&tenant_id).unwrap())
+                    .add_header(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("application/fhir+json"),
+                    )
+                    .json(&json!({
+                        "resourceType": "Observation",
+                        "id": "o-bad",
+                        "status": "final",
+                        "code": {"coding": [{"system": "http://loinc.org", "code": "123"}]},
+                        "subject": {"reference": "Patient/p1"}
+                    }))
+                    .await;
+                fix_bad.assert_status(StatusCode::OK);
+                let reindex_after = run_pg_observation_reindex(&server, &tenant_id).await;
+                assert_eq!(
+                    reindex_param(&reindex_after, "status")
+                        .and_then(|p| p.get("valueCode"))
+                        .and_then(Value::as_str),
+                    Some("completed"),
+                );
+                assert_eq!(
+                    run_pg_sql_ids(&server, &tenant_id, &single_sql, &[("obs", &obs_url)]).await,
+                    expected_ids,
+                );
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "PG non-string code failures:\n{}",
+            failures.join("\n")
+        );
+    }
 }
