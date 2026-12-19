@@ -44920,7 +44920,7 @@ mod postgres_integration {
                  ON search_index (tenant_id, resource_type, param_name, value_reference text_pattern_ops)
                  WHERE value_reference IS NOT NULL;
                  CREATE UNIQUE INDEX idx_search_reference_pattern_covering_tmp
-                 ON search_index (id)",
+                 ON search_index (tenant_id, resource_type, resource_id, param_name)",
             )
             .await
             .unwrap();
