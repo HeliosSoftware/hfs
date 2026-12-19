@@ -35,12 +35,14 @@ use tokio_postgres::types::{FromSql, ToSql, Type};
 use tracing::{debug, trace};
 
 use crate::backends::postgres::tls::PostgresTlsConnector;
-use crate::core::sof_runner::{NativeRelationSource, NativeSqlQuery, PeekOrder, SofError};
+use crate::core::sof_runner::{NativeSqlQuery, PeekOrder, SofError};
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
-use super::native_query::{NativeParam, compose, compose_with_prefilter, is_full_sql_query};
+use super::native_query::{
+    ComposeOptions, NativeParam, compose_with_options, is_full_sql_query, query_may_prefilter,
+};
 use super::postgres::{
     PgCancelGuard, PgParam, box_params, load_group_documents, load_group_documents_on_client,
 };
@@ -85,22 +87,6 @@ pub(super) fn wrap_peek_order(sql: &str, peek_order: PeekOrder, max_rows: usize)
     }
 }
 
-/// Returns true when `query` has at least one non-sliced ViewDefinition with a
-/// non-empty `where` array (the only shape that can yield a selective token
-/// prefilter candidate).
-fn has_non_sliced_view_where(query: &NativeSqlQuery) -> bool {
-    query.relations.iter().any(|rel| {
-        rel.slice.is_none()
-            && matches!(
-                &rel.source,
-                NativeRelationSource::View(v)
-                    if v.get("where")
-                        .and_then(Value::as_array)
-                        .is_some_and(|w| !w.is_empty())
-            )
-    })
-}
-
 /// Runs `query` for `tenant` as one read-only statement.
 pub(super) async fn run_sql_query(
     pool: &Pool,
@@ -109,6 +95,7 @@ pub(super) async fn run_sql_query(
     tenant: &TenantContext,
     query: NativeSqlQuery,
     prefilter: PrefilterContext,
+    scalar_foreach_fusion: bool,
 ) -> Result<QueryResult, SqlQueryError> {
     let peek = query.peek;
     let timeout = query.timeout;
@@ -119,7 +106,7 @@ pub(super) async fn run_sql_query(
     let stored_version = requested_version.map(|v| v.as_mime_param());
     let group_tenant = tenant_id.as_str();
 
-    if !peek && has_non_sliced_view_where(&query) {
+    if query_may_prefilter(SqlDialect::Postgres, &query) {
         let client = pool.get().await.map_err(|e| {
             SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
         })?;
@@ -148,11 +135,14 @@ pub(super) async fn run_sql_query(
             }
             return Err(query_error(&e, secs));
         }
-        let composed = match compose_with_prefilter(
+        let composed = match compose_with_options(
             SqlDialect::Postgres,
             fhir_version,
             &tenant_id,
             &query,
+            ComposeOptions {
+                scalar_foreach_fusion,
+            },
             |refs| {
                 let tx: &tokio_postgres::Transaction<'_> = &tx;
                 async move {
@@ -218,11 +208,14 @@ pub(super) async fn run_sql_query(
         });
     }
 
-    let composed = compose(
+    let composed = compose_with_options(
         SqlDialect::Postgres,
         fhir_version,
         &tenant_id,
         &query,
+        ComposeOptions {
+            scalar_foreach_fusion,
+        },
         |refs| async move {
             let group_budget = match peek_deadline {
                 Some(deadline) => Some(
@@ -237,6 +230,7 @@ pub(super) async fn run_sql_query(
             };
             load_group_documents(pool, tls, group_tenant, stored_version, group_budget, &refs).await
         },
+        |_| async { Ok(None) },
     )
     .await?;
     if let Some(deadline) = peek_deadline {
@@ -292,6 +286,7 @@ pub(crate) async fn explain_sql_query(
     tenant: &TenantContext,
     query: NativeSqlQuery,
     prefilter: PrefilterContext,
+    scalar_foreach_fusion: bool,
 ) -> Result<Value, SqlQueryError> {
     let secs = query.timeout.as_secs();
     let tenant_id = tenant.tenant_id().to_string();
@@ -299,7 +294,7 @@ pub(crate) async fn explain_sql_query(
     let stored_version = requested_version.map(|v| v.as_mime_param());
     let group_tenant = tenant_id.as_str();
 
-    if !query.peek && has_non_sliced_view_where(&query) {
+    if query_may_prefilter(SqlDialect::Postgres, &query) {
         let mut client = pool.get().await.map_err(|e| {
             SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
         })?;
@@ -310,11 +305,14 @@ pub(crate) async fn explain_sql_query(
             .start()
             .await
             .map_err(|e| query_error(&e, secs))?;
-        let composed = match compose_with_prefilter(
+        let composed = match compose_with_options(
             SqlDialect::Postgres,
             fhir_version,
             &tenant_id,
             &query,
+            ComposeOptions {
+                scalar_foreach_fusion,
+            },
             |refs| {
                 let tx: &tokio_postgres::Transaction<'_> = &tx;
                 async move {
@@ -367,11 +365,14 @@ pub(crate) async fn explain_sql_query(
         return result.map_err(|e| query_error(&e, secs));
     }
 
-    let composed = compose(
+    let composed = compose_with_options(
         SqlDialect::Postgres,
         fhir_version,
         &tenant_id,
         &query,
+        ComposeOptions {
+            scalar_foreach_fusion,
+        },
         |refs| async move {
             load_group_documents(
                 pool,
@@ -383,6 +384,7 @@ pub(crate) async fn explain_sql_query(
             )
             .await
         },
+        |_| async { Ok(None) },
     )
     .await?;
     let wrapped = wrap_peek_order(&composed.sql, query.peek_order, query.max_rows);
@@ -819,6 +821,7 @@ fn query_error(e: &tokio_postgres::Error, secs: u64) -> SqlQueryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::sof_runner::NativeRelationSource;
 
     fn numeric(count_weight_sign_scale: [i16; 4], digits: &[i16]) -> Vec<u8> {
         let mut raw = Vec::new();

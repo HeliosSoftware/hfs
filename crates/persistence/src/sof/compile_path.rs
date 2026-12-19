@@ -1543,6 +1543,39 @@ pub(super) fn walk_fhir_type_from(
     walk_fhir_type_for_version(start_type, path, env.fhir_version)
 }
 
+/// Returns `true` when stepping `path` from `start_type` could land on a
+/// different FHIR element type in another compiled FHIR version while
+/// `!env.version_pinned`.
+pub(super) fn is_type_path_version_ambiguous(
+    start_type: &str,
+    path: &JsonPath,
+    resolved_ty: &str,
+    env: &CompileEnv,
+) -> bool {
+    if env.version_pinned {
+        return false;
+    }
+    let first_field = path.0.iter().find_map(|s| match s {
+        PathStep::Field(name) => Some(name.as_str()),
+        _ => None,
+    });
+    for &other_ver in super::enabled_fhir_versions() {
+        if other_ver == env.fhir_version {
+            continue;
+        }
+        if let Some(first) = first_field
+            && super::lookup_field_type(other_ver, start_type, first).is_none()
+        {
+            continue;
+        }
+        match walk_fhir_type_for_version(start_type, path, other_ver) {
+            Some((other_ty, _)) if other_ty == resolved_ty => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Returns `true` when stepping `path` from `parent_focus` could land on a
 /// different FHIR element type in another compiled FHIR version while
 /// `!env.version_pinned`.
@@ -1561,25 +1594,7 @@ pub(super) fn is_focus_path_version_ambiguous(
     let Some(start_type) = focus_fhir_type(parent_focus, env) else {
         return false;
     };
-    let first_field = path.0.iter().find_map(|s| match s {
-        PathStep::Field(name) => Some(name.as_str()),
-        _ => None,
-    });
-    for &other_ver in super::enabled_fhir_versions() {
-        if other_ver == env.fhir_version {
-            continue;
-        }
-        if let Some(first) = first_field
-            && super::lookup_field_type(other_ver, &start_type, first).is_none()
-        {
-            continue;
-        }
-        match walk_fhir_type_for_version(&start_type, path, other_ver) {
-            Some((other_ty, _)) if other_ty == resolved_ty => {}
-            _ => return true,
-        }
-    }
-    false
+    is_type_path_version_ambiguous(&start_type, path, resolved_ty, env)
 }
 
 /// Registers `focus_alias` in `env.focus_types` (and `env.focus_version_ambiguous`
@@ -1975,6 +1990,61 @@ fn lower_type_op(
         other => Err(SofError::Uncompilable {
             reason: format!("unsupported type operator '{other}'"),
         }),
+    }
+}
+
+/// Returns true if the parsed FHIRPath `expr` references the `%rowIndex`
+/// environment variable anywhere in its AST.
+pub(super) fn ast_reads_row_index(expr: &Expression) -> bool {
+    match expr {
+        Expression::Term(term) => match term {
+            Term::ExternalConstant(name) => name == "rowIndex",
+            Term::Invocation(inv) => invocation_reads_row_index(inv),
+            Term::Parenthesized(inner) => ast_reads_row_index(inner),
+            Term::Literal(_) => false,
+        },
+        Expression::Invocation(base, inv) => {
+            ast_reads_row_index(base) || invocation_reads_row_index(inv)
+        }
+        Expression::Polarity(_, inner)
+        | Expression::Type(inner, _, _)
+        | Expression::Lambda(_, inner) => ast_reads_row_index(inner),
+        Expression::Indexer(a, b)
+        | Expression::Multiplicative(a, _, b)
+        | Expression::Additive(a, _, b)
+        | Expression::Union(a, b)
+        | Expression::Inequality(a, _, b)
+        | Expression::Equality(a, _, b)
+        | Expression::Membership(a, _, b)
+        | Expression::And(a, b)
+        | Expression::Or(a, _, b)
+        | Expression::Implies(a, b) => ast_reads_row_index(a) || ast_reads_row_index(b),
+        Expression::InstanceSelector(_, fields) => {
+            fields.iter().any(|(_, val)| ast_reads_row_index(val))
+        }
+    }
+}
+
+fn invocation_reads_row_index(inv: &Invocation) -> bool {
+    match inv {
+        Invocation::Function(_, args) => args.iter().any(ast_reads_row_index),
+        Invocation::Member(_) | Invocation::This | Invocation::Index | Invocation::Total => false,
+    }
+}
+
+/// Returns true if the FHIRPath source string `src` references `%rowIndex`
+/// (including delimited or quoted forms such as `` %`rowIndex` ``).
+///
+/// Fast-paths strings containing no `%` byte. Returns `true` conservatively if
+/// parsing fails so invalid expressions keep the unfused compile path and error
+/// identically to base.
+pub(super) fn fhirpath_reads_row_index(src: &str) -> bool {
+    if !src.contains('%') {
+        return false;
+    }
+    match parse_expression(src.trim()) {
+        Ok(ast) => ast_reads_row_index(&ast),
+        Err(_) => true,
     }
 }
 
