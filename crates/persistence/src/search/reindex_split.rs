@@ -14,6 +14,8 @@
 
 use std::future::Future;
 
+use chrono::{DateTime, Utc};
+
 use crate::error::StorageResult;
 
 /// Ids sampled from each end of a type's id order to decide its split.
@@ -112,6 +114,41 @@ where
     boundaries.sort_unstable();
     boundaries.dedup();
     Ok(boundaries)
+}
+
+/// Computes up to `streams - 1` strictly increasing timestamp split points
+/// inside `(since, hi]` that divide `[lo, hi]` into `streams` even time
+/// intervals, for partitioning a `last_updated`-ordered reindex walk into
+/// disjoint half-open windows `[since, b_0), [b_0, b_1), ..., [b_k, +inf)`.
+///
+/// Uses PostgreSQL's microsecond resolution. Returns an empty vector when
+/// `streams < 2` or `hi <= lo` (all rows share one instant).
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) fn time_window_boundaries(
+    since: DateTime<Utc>,
+    lo: DateTime<Utc>,
+    hi: DateTime<Utc>,
+    streams: usize,
+) -> Vec<DateTime<Utc>> {
+    if streams < 2 || hi <= lo {
+        return Vec::new();
+    }
+    let Some(span_us) = (hi - lo).num_microseconds() else {
+        return Vec::new();
+    };
+    if span_us <= 0 {
+        return Vec::new();
+    }
+    let mut boundaries = Vec::with_capacity(streams - 1);
+    for i in 1..streams {
+        let offset_us =
+            ((i128::from(span_us) * i128::from(i as u64)) / i128::from(streams as u64)) as i64;
+        let boundary = lo + chrono::Duration::microseconds(offset_us);
+        if boundary > since && boundary <= hi && boundaries.last() != Some(&boundary) {
+            boundaries.push(boundary);
+        }
+    }
+    boundaries
 }
 
 #[cfg(test)]
@@ -247,5 +284,30 @@ mod tests {
         let (boundaries, _, counted) = boundaries_of(&refs, 2, 10).await;
         assert!(counted);
         assert_eq!(boundaries, ["p0000"]);
+    }
+
+    #[test]
+    fn time_window_boundaries_partition_normal_and_skewed_spans() {
+        use chrono::TimeZone;
+        let base = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let sec = |s: i64| base + chrono::Duration::seconds(s);
+
+        // Even split over [0s, 100s] for 4 streams.
+        assert_eq!(
+            time_window_boundaries(sec(0), sec(0), sec(100), 4),
+            vec![sec(25), sec(50), sec(75)]
+        );
+        // Leading outlier skipped: since=0s, dense core starts at lo=600s..hi=660s.
+        assert_eq!(
+            time_window_boundaries(sec(0), sec(600), sec(660), 4),
+            vec![sec(615), sec(630), sec(645)]
+        );
+        // Degenerate / single-stream cases return empty.
+        assert!(time_window_boundaries(sec(0), sec(10), sec(10), 4).is_empty());
+        assert!(time_window_boundaries(sec(0), sec(10), sec(100), 1).is_empty());
+        // Tiny 2-microsecond span deduplicates to strictly increasing points > since.
+        let tiny_hi = base + chrono::Duration::microseconds(2);
+        let tiny = time_window_boundaries(base, base, tiny_hi, 4);
+        assert_eq!(tiny, vec![base + chrono::Duration::microseconds(1)]);
     }
 }
