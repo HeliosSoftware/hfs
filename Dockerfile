@@ -12,7 +12,7 @@ RUN test -n "$BINARY_NAME" || { echo "BINARY_NAME build arg is required"; exit 1
     chmod 755 /app/server && \
     mkdir /data
 
-FROM gcr.io/distroless/cc-debian13@sha256:2ff50a5ca32d33e00b1889977ea63e1baec14ae20cc6e0d4eb7559cf788934a0
+FROM gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
 
 ARG EXPOSE_PORT=8080
 # Optional: directory inside the image that `hts run` will auto-import on
