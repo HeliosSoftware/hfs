@@ -107,7 +107,7 @@ pub use engine::{
     ErrorKind, Severity, SyncOutcome, UnknownProfilePolicy, ValidationError, ValidationOptions,
     Validator, dotted_to_fhirpath,
 };
-pub use resolver::{CompositeResolver, SchemaRegistry, SchemaResolver};
+pub use resolver::{CompositeResolver, SchemaRegistry, SchemaResolver, strip_canonical_version};
 pub use schema::{Binding, Constraint, FhirSchema, Match, Slice, Slicing};
 pub use terminology::{
     CoreTerminology, SliceTerminology, SliceTerminologySource, core_terminology,
