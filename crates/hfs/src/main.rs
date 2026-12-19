@@ -3412,7 +3412,8 @@ where
     feature = "sqlite",
     feature = "postgres",
     feature = "mongodb",
-    feature = "elasticsearch"
+    feature = "elasticsearch",
+    feature = "s3"
 ))]
 fn reindex_env_flag(name: &str) -> bool {
     let Ok(raw) = std::env::var(name) else {
