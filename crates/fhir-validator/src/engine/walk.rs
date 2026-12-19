@@ -432,7 +432,8 @@ pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value
         if let Some(base_key) = key.strip_prefix('_')
             && !base_key.is_empty()
         {
-            handle_sidecar(ctx, set, key, base_key, value);
+            let has_value = obj.contains_key(base_key);
+            handle_sidecar(ctx, set, key, base_key, value, has_value);
         } else {
             eval_element(ctx, set, &mut multi_choice, key, value);
         }
@@ -528,7 +529,14 @@ fn validate_required(ctx: &mut WalkCtx<'_>, set: &SchemaSet, required: &[String]
     };
     for key in required {
         ctx.path.push_key(key);
-        if !obj.contains_key(key) && !choice_branch_satisfies(set, key, obj) {
+        // FHIR JSON represents a primitive that has an id or extensions but
+        // no value as `_key` alone (a data-absent-reason is the usual case).
+        // The element is present. A choice group is satisfied by any branch,
+        // including a primitive branch that exists only as `_branch`.
+        if !obj.contains_key(key)
+            && !primitive_sidecar_present(ctx, set, key, obj)
+            && !choice_branch_satisfies(ctx, set, key, obj)
+        {
             ctx.error(ErrorKind::Required, errors::msg_required(key));
         }
         ctx.path.pop();
@@ -541,6 +549,7 @@ fn validate_required(ctx: &mut WalkCtx<'_>, set: &SchemaSet, required: &[String]
 /// and the literal key never appears in data. No upstream fixture combines
 /// `required` with choices, so conformance is unaffected.
 fn choice_branch_satisfies(
+    ctx: &WalkCtx<'_>,
     set: &SchemaSet,
     key: &str,
     obj: &serde_json::Map<String, Value>,
@@ -551,8 +560,86 @@ fn choice_branch_satisfies(
             .as_ref()
             .and_then(|els| els.get(key))
             .and_then(|el| el.choices.as_ref())
-            .is_some_and(|branches| branches.iter().any(|b| obj.contains_key(b)))
+            .is_some_and(|branches| {
+                branches.iter().any(|branch| {
+                    obj.contains_key(branch) || primitive_sidecar_present(ctx, set, branch, obj)
+                })
+            })
     })
+}
+
+/// `true` when `_key` carries a primitive element whose value was omitted.
+///
+/// A complex element keeps extensions inside its object, so a `_key` next to
+/// one does not count: it is an unknown property, reported by
+/// [`handle_sidecar`]. An empty array, or an array of only `null`s, carries
+/// no element.
+fn primitive_sidecar_present(
+    ctx: &WalkCtx<'_>,
+    set: &SchemaSet,
+    key: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> bool {
+    let Some(side) = obj.get(&format!("_{key}")) else {
+        return false;
+    };
+    if !sidecar_has_element(side) {
+        return false;
+    }
+    element_is_primitive(ctx, set, key)
+}
+
+/// A sidecar array counts one element per non-null item. Anything else that
+/// is not JSON `null` is the singular Element object.
+fn sidecar_has_element(side: &Value) -> bool {
+    match side {
+        Value::Array(items) => items.iter().any(|item| !item.is_null()),
+        other => !other.is_null(),
+    }
+}
+
+/// Whether some layer declares `key` as a primitive. Mirrors the test
+/// [`handle_sidecar`] applies to the base element, without collecting the
+/// element's schema set (which would also compile extension slices and could
+/// report their errors twice).
+fn element_is_primitive(ctx: &WalkCtx<'_>, set: &SchemaSet, key: &str) -> bool {
+    set.schemas().any(|schema| {
+        let Some(element) = schema.elements.as_ref().and_then(|els| els.get(key)) else {
+            return false;
+        };
+        if element.choices.is_some() {
+            return false;
+        }
+        if element.is_primitive() {
+            return true;
+        }
+        element.type_.as_deref().is_some_and(|type_name| {
+            ctx.resolver
+                .resolve(type_name)
+                .is_some_and(|resolved| resolved.is_primitive())
+        })
+    })
+}
+
+/// Report `min`/`max` violations for a collection of `count` items against
+/// every schema of the element's set.
+fn check_cardinality<'a>(
+    ctx: &mut WalkCtx<'_>,
+    schemas: impl IntoIterator<Item = &'a Arc<FhirSchema>>,
+    count: usize,
+) {
+    for schema in schemas {
+        if let Some(min) = schema.min
+            && (count as u64) < min
+        {
+            ctx.error(ErrorKind::Min, errors::msg_min(min, count));
+        }
+        if let Some(max) = schema.max
+            && (count as u64) > max
+        {
+            ctx.error(ErrorKind::Max, errors::msg_max(max, count));
+        }
+    }
 }
 
 fn validate_excluded(ctx: &mut WalkCtx<'_>, excluded: &[String], data: &Value) {
@@ -608,19 +695,7 @@ fn eval_element(
         }
 
         // Whole-collection keywords, per schema: min then max.
-        let schemas: Vec<Arc<FhirSchema>> = elset.schemas().cloned().collect();
-        for schema in &schemas {
-            if let Some(min) = schema.min
-                && (items.len() as u64) < min
-            {
-                ctx.error(ErrorKind::Min, errors::msg_min(min, items.len()));
-            }
-            if let Some(max) = schema.max
-                && (items.len() as u64) > max
-            {
-                ctx.error(ErrorKind::Max, errors::msg_max(max, items.len()));
-            }
-        }
+        check_cardinality(ctx, elset.schemas(), items.len());
 
         // Slicing (mark/sweep). Items validated cooperatively with their
         // matched slice schemas are consumed — the plain per-item pass below
@@ -707,12 +782,17 @@ fn check_extension_context(ctx: &mut WalkCtx<'_>, items: &[Value]) {
 /// layer declares `foo` with a primitive type, it mirrors `foo`'s
 /// array-vs-singular shape, and its content (per item for arrays, with
 /// `null` gaps allowed) validates against the resolver's `Element` schema.
+///
+/// `has_value` says whether `foo` itself is in the data. When it is not, the
+/// sidecar is the whole element and an array's `min`/`max` count its non-null
+/// items, since the value array's own cardinality check never runs.
 fn handle_sidecar(
     ctx: &mut WalkCtx<'_>,
     set: &SchemaSet,
     key: &str,
     base_key: &str,
     value: &Value,
+    has_value: bool,
 ) {
     // Collect the base element's sub-set; choice bookkeeping is discarded
     // (a sidecar is not a branch occurrence).
@@ -732,6 +812,19 @@ fn handle_sidecar(
         (true, false) => ctx.error(ErrorKind::NotArray, errors::msg_not_array(key)),
         (false, true) => ctx.error(ErrorKind::NotSingular, errors::msg_not_singular(key)),
         _ => {}
+    }
+
+    // A count of zero is left to `validate_required`. The error path names
+    // the base element, as it does for a present value.
+    if !has_value && let Value::Array(items) = value {
+        let count = items.iter().filter(|item| !item.is_null()).count();
+        if count > 0 {
+            ctx.path.pop();
+            ctx.path.push_key(base_key);
+            check_cardinality(ctx, base_elset.schemas(), count);
+            ctx.path.pop();
+            ctx.path.push_key(key);
+        }
     }
 
     // Validate the Element part(s). Without a resolvable `Element` schema
@@ -1068,5 +1161,120 @@ mod tests {
         ));
         // The general pattern keyword keeps strict shapes.
         assert!(!is_partial_match(&item, &pattern));
+    }
+
+    fn kinds_of(resource: &serde_json::Value) -> Vec<ErrorKind> {
+        use crate::engine::Validator;
+        Validator::new(crate::packs::core_registry(helios_fhir::FhirVersion::R4))
+            .validate_sync(resource, &crate::ValidationOptions::default())
+            .errors
+            .into_iter()
+            .map(|error| error.kind)
+            .collect()
+    }
+
+    /// A primitive with `min: 1` is present when only its `_element` sidecar
+    /// exists. FHIR JSON puts a data-absent-reason there and omits the value.
+    #[test]
+    fn a_primitive_extension_without_a_value_satisfies_required() {
+        let absent = json!({
+            "url": "http://hl7.org/fhir/StructureDefinition/data-absent-reason",
+            "valueCode": "unknown"
+        });
+        let with_sidecar = json!({
+            "resourceType": "Observation",
+            "code": {"text": "x"},
+            "_status": {"extension": [absent]}
+        });
+        assert!(
+            !kinds_of(&with_sidecar).contains(&ErrorKind::Required),
+            "{:?}",
+            kinds_of(&with_sidecar)
+        );
+
+        let missing = json!({"resourceType": "Observation", "code": {"text": "x"}});
+        assert!(kinds_of(&missing).contains(&ErrorKind::Required));
+
+        // `code` is a CodeableConcept. `_code` is not how its extensions are
+        // carried, and it does not stand in for the required element.
+        let complex = json!({
+            "resourceType": "Observation",
+            "status": "final",
+            "_code": {"extension": [absent]}
+        });
+        let found = kinds_of(&complex);
+        assert!(found.contains(&ErrorKind::Required), "{found:?}");
+        assert!(found.contains(&ErrorKind::UnknownElement), "{found:?}");
+    }
+
+    /// A required choice is satisfied by a primitive branch that exists only
+    /// as its sidecar, and an array primitive's `min`/`max` count the
+    /// sidecar's non-null items when the value array is absent.
+    #[test]
+    fn a_sidecar_satisfies_a_choice_and_array_cardinality() {
+        use crate::engine::Validator;
+        use crate::resolver::SchemaRegistry;
+        use crate::schema::FhirSchema;
+        use std::sync::Arc;
+
+        let primitive = json!({"kind": "primitive-type"});
+        let schema: FhirSchema = serde_json::from_value(json!({
+            "elements": {
+                "resourceType": { "type": "string" },
+                "value": { "choices": ["valueString", "valueQuantity"] },
+                "valueString": { "type": "string", "choiceOf": "value" },
+                "valueQuantity": {
+                    "type": "Quantity",
+                    "choiceOf": "value",
+                    "elements": { "value": { "type": "decimal" } }
+                },
+                "given": { "type": "string", "array": true, "min": 2, "max": 3 }
+            },
+            "required": ["value", "given"]
+        }))
+        .unwrap();
+        let mut registry = SchemaRegistry::new();
+        registry.insert_named("Rec", schema);
+        registry.insert_named("string", serde_json::from_value(primitive.clone()).unwrap());
+        registry.insert_named("decimal", serde_json::from_value(primitive).unwrap());
+        let validator = Validator::new(Arc::new(registry));
+        let absent = json!({"extension": [{"url": "http://example.org/absent"}]});
+
+        let ok = json!({
+            "resourceType": "Rec",
+            "_valueString": absent,
+            "_given": [absent, null, absent]
+        });
+        let ok_errors = validator.validate_sync(&ok, &crate::ValidationOptions::default());
+        assert!(ok_errors.errors.is_empty(), "{:?}", ok_errors.errors);
+
+        let too_few = json!({
+            "resourceType": "Rec",
+            "_valueString": absent,
+            "_given": [absent]
+        });
+        let few = validator.validate_sync(&too_few, &crate::ValidationOptions::default());
+        assert!(
+            few.errors
+                .iter()
+                .any(|e| e.kind == ErrorKind::Min && e.path.ends_with("given")),
+            "{:?}",
+            few.errors
+        );
+        assert!(!few.errors.iter().any(|e| e.kind == ErrorKind::Required));
+
+        // A complex branch has no sidecar. `_valueQuantity` leaves `value` missing.
+        let complex_branch = json!({
+            "resourceType": "Rec",
+            "_valueQuantity": absent,
+            "given": ["a", "b"]
+        });
+        let complex =
+            validator.validate_sync(&complex_branch, &crate::ValidationOptions::default());
+        assert!(
+            complex.errors.iter().any(|e| e.kind == ErrorKind::Required),
+            "{:?}",
+            complex.errors
+        );
     }
 }
