@@ -893,7 +893,9 @@ mod reindex_groups_tests {
         let lookahead_param = capped_params.len();
         capped_params.push(&limit);
         capped_params.push(&cap);
-        let capped_sql = reindex_id_range_capped_page_sql(&capped_bounds, lookahead_param);
+        let capped_sql = reindex_id_range_capped_page_sql(&capped_bounds, lookahead_param, false);
+        let capped_stored_sql =
+            reindex_id_range_capped_page_sql(&capped_bounds, lookahead_param, true);
 
         let mut count_params = base();
         let count_bounds = reindex_id_range_sql(&range, None, &mut count_params);
@@ -907,6 +909,7 @@ mod reindex_groups_tests {
             for (name, sql, params, sorts) in [
                 ("page", &page_sql, &page_params, false),
                 ("capped", &capped_sql, &capped_params, true),
+                ("capped_stored", &capped_stored_sql, &capped_params, true),
                 ("count", &count_sql, &count_params, false),
             ] {
                 let plan: Vec<String> = client
@@ -962,15 +965,16 @@ mod reindex_groups_tests {
 
     /// Right after a bulk load the statistics describe only the first type
     /// loaded (autoanalyze ran mid-load), so the next type is estimated at
-    /// about one row. The capped pages must still read their sizes and rows
-    /// by primary key: with joins the planner turned an under-estimated page
-    /// into a sequential scan of `resources` per page (a hash of the whole
-    /// type, or a nested loop walking the whole type once per key, past the
-    /// statement timeout at 100k per type).
+    /// about one row. Every capped page must still be one bounded index scan
+    /// that never reads `resources` a second time: when a page joined its
+    /// keys to their rows, the planner turned an under-estimated page into a
+    /// sequential scan of `resources` per page (a hash of the whole type, or
+    /// a nested loop walking the whole type once per key, past the statement
+    /// timeout at 100k per type).
     /// A database of its own, so no other test's ANALYZE refreshes the
     /// statistics under it.
     #[tokio::test]
-    async fn reindex_pages_probe_by_key_on_stale_statistics() {
+    async fn reindex_capped_pages_are_single_index_scans_on_stale_statistics() {
         let admin = backend(2).await;
         let dbname = format!("stale_stats_{}", uuid::Uuid::new_v4().simple());
         admin
@@ -1033,6 +1037,17 @@ mod reindex_groups_tests {
                 .expect("cursor row");
             (row.get(0), row.get(1))
         };
+        // The time-scoped statements' floor is the type's first row, so their
+        // window is the whole type and every page below is a full one.
+        let since_ts: DateTime<Utc> = client
+            .query_one(
+                "SELECT min(last_updated) FROM resources
+                 WHERE tenant_id = 'stale' AND resource_type = 'Observation'",
+                &[],
+            )
+            .await
+            .expect("since row")
+            .get(0);
         let cursor_id = cursor_id.as_str();
         let (lookahead, limit, cap) = (1001i64, 1000i64, "33554432".to_string());
         let range = ReindexIdRange {
@@ -1045,7 +1060,8 @@ mod reindex_groups_tests {
         ranged_params.push(&lookahead);
         let lookahead_param = ranged_params.len();
         ranged_params.extend([&limit as &(dyn tokio_postgres::types::ToSql + Sync), &cap]);
-        let ranged_sql = reindex_id_range_capped_page_sql(&bounds, lookahead_param);
+        let ranged_sql = reindex_id_range_capped_page_sql(&bounds, lookahead_param, false);
+        let ranged_stored_sql = reindex_id_range_capped_page_sql(&bounds, lookahead_param, true);
         let continuation_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
             &tenant_id,
             &resource_type,
@@ -1057,6 +1073,45 @@ mod reindex_groups_tests {
         ];
         let initial_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
             vec![&tenant_id, &resource_type, &lookahead, &limit, &cap];
+        let until_ts = since_ts + chrono::Duration::seconds(15_000);
+        let since_initial_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &since_ts,
+            &lookahead,
+            &limit,
+            &cap,
+        ];
+        let since_continuation_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &cursor_ts,
+            &cursor_id,
+            &since_ts,
+            &lookahead,
+            &limit,
+            &cap,
+        ];
+        let window_initial_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &since_ts,
+            &until_ts,
+            &lookahead,
+            &limit,
+            &cap,
+        ];
+        let window_continuation_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &cursor_ts,
+            &cursor_id,
+            &since_ts,
+            &until_ts,
+            &lookahead,
+            &limit,
+            &cap,
+        ];
         for mode in ["force_custom_plan", "force_generic_plan"] {
             client
                 .batch_execute(&format!("SET plan_cache_mode = {mode}"))
@@ -1064,11 +1119,62 @@ mod reindex_groups_tests {
                 .expect("plan cache mode");
             for (name, sql, params) in [
                 ("ranged", ranged_sql.as_str(), &ranged_params),
+                ("ranged_stored", ranged_stored_sql.as_str(), &ranged_params),
                 ("initial", REINDEX_CAPPED_INITIAL_SQL, &initial_params),
+                (
+                    "initial_stored",
+                    REINDEX_CAPPED_INITIAL_STORED_SQL,
+                    &initial_params,
+                ),
                 (
                     "continuation",
                     REINDEX_CAPPED_CONTINUATION_SQL,
                     &continuation_params,
+                ),
+                (
+                    "continuation_stored",
+                    REINDEX_CAPPED_CONTINUATION_STORED_SQL,
+                    &continuation_params,
+                ),
+                (
+                    "since_initial",
+                    REINDEX_SINCE_CAPPED_INITIAL_SQL,
+                    &since_initial_params,
+                ),
+                (
+                    "since_initial_stored",
+                    REINDEX_SINCE_CAPPED_INITIAL_STORED_SQL,
+                    &since_initial_params,
+                ),
+                (
+                    "since_continuation",
+                    REINDEX_SINCE_CAPPED_CONTINUATION_SQL,
+                    &since_continuation_params,
+                ),
+                (
+                    "since_continuation_stored",
+                    REINDEX_SINCE_CAPPED_CONTINUATION_STORED_SQL,
+                    &since_continuation_params,
+                ),
+                (
+                    "window_initial",
+                    REINDEX_WINDOW_CAPPED_INITIAL_SQL,
+                    &window_initial_params,
+                ),
+                (
+                    "window_initial_stored",
+                    REINDEX_WINDOW_CAPPED_INITIAL_STORED_SQL,
+                    &window_initial_params,
+                ),
+                (
+                    "window_continuation",
+                    REINDEX_WINDOW_CAPPED_CONTINUATION_SQL,
+                    &window_continuation_params,
+                ),
+                (
+                    "window_continuation_stored",
+                    REINDEX_WINDOW_CAPPED_CONTINUATION_STORED_SQL,
+                    &window_continuation_params,
                 ),
             ] {
                 let plan: Vec<String> = client
@@ -1083,23 +1189,12 @@ mod reindex_groups_tests {
                     !text.contains("Seq Scan on resources"),
                     "{mode} {name}: a page on stale statistics scans the whole table\n{text}"
                 );
-                // Every primary-key read is a probe for one key, never a walk
-                // of the type's whole key prefix with the id as a join filter
-                // (the plan that timed out: 1,000 keys x 100k rows).
-                for (at, _) in plan
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, line)| line.contains("using resources_pkey on resources"))
-                {
-                    let cond = plan[at + 1..]
-                        .iter()
-                        .find(|line| line.trim_start().starts_with("Index Cond:"))
-                        .unwrap_or_else(|| panic!("{mode} {name}: no index condition\n{text}"));
-                    assert!(
-                        cond.contains("(id = "),
-                        "{mode} {name}: a primary-key read is not a probe by id\n{text}"
-                    );
-                }
+                // One scan fetches the page: nothing reads `resources` again
+                // by primary key, for a row's size or for its body.
+                assert!(
+                    !text.contains("resources_pkey"),
+                    "{mode} {name}: a capped page reads resources again by primary key\n{text}"
+                );
                 let rows = client.query(sql, params).await.expect("page");
                 assert!(rows.len() >= 999, "{mode} {name}: a full page");
             }
@@ -1115,13 +1210,13 @@ mod reindex_groups_tests {
             .expect("drop database");
     }
 
-    /// The unranged walk's keyset continuation must be an index seek on
-    /// `idx_resources_search`, not a filter over the slice: with the cursor
-    /// 10,000 rows into a 20,000-row type the planner may discard the cursor
-    /// row itself and nothing before it, for the capped and the uncapped
-    /// statement, under both plan-cache modes. Without the redundant
-    /// `last_updated >= $3` conjunct every page re-walked the slice from its
-    /// start (page p cost O(p)).
+    /// A keyset continuation must be an index seek on `idx_resources_search`,
+    /// not a filter over the slice: with the cursor 10,000 rows into a
+    /// 20,000-row type the planner may discard the cursor row itself and
+    /// nothing before it, for the capped and the uncapped statement of the
+    /// unranged and of the time-scoped walk, under both plan-cache modes.
+    /// Without the redundant `last_updated >= $3` conjunct every page
+    /// re-walked the slice from its start (page p cost O(p)).
     #[tokio::test]
     async fn reindex_keyset_continuation_seeks_on_the_search_index() {
         let backend = backend(2).await;
@@ -1144,6 +1239,18 @@ mod reindex_groups_tests {
             .batch_execute("ANALYZE resources")
             .await
             .expect("analyze");
+        // The time-scoped statements' floor is the type's first row, so their
+        // window is the whole type: the floor bounds nothing, and only the
+        // cursor's own bound keeps a page off the rows before the cursor.
+        let since_ts: DateTime<Utc> = client
+            .query_one(
+                "SELECT min(last_updated) FROM resources
+                 WHERE tenant_id = $1 AND resource_type = 'Patient' AND is_deleted = FALSE",
+                &[&tenant],
+            )
+            .await
+            .expect("since row")
+            .get(0);
         let cursor_row = client
             .query_one(
                 "SELECT last_updated, id FROM resources
@@ -1170,6 +1277,45 @@ mod reindex_groups_tests {
         ];
         let uncapped_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
             vec![&tenant_id, &resource_type, &cursor_ts, &cursor_id, &limit];
+        let since_capped_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &cursor_ts,
+            &cursor_id,
+            &since_ts,
+            &lookahead,
+            &limit,
+            &cap,
+        ];
+        let until_ts = cursor_ts + chrono::Duration::seconds(9_500);
+        let since_uncapped_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &cursor_ts,
+            &cursor_id,
+            &since_ts,
+            &limit,
+        ];
+        let window_capped_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &cursor_ts,
+            &cursor_id,
+            &since_ts,
+            &until_ts,
+            &lookahead,
+            &limit,
+            &cap,
+        ];
+        let window_uncapped_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &cursor_ts,
+            &cursor_id,
+            &since_ts,
+            &until_ts,
+            &limit,
+        ];
 
         for mode in ["force_custom_plan", "force_generic_plan"] {
             client
@@ -1183,6 +1329,26 @@ mod reindex_groups_tests {
                     REINDEX_UNCAPPED_CONTINUATION_SQL,
                     &uncapped_params,
                 ),
+                (
+                    "since_capped",
+                    REINDEX_SINCE_CAPPED_CONTINUATION_SQL,
+                    &since_capped_params,
+                ),
+                (
+                    "since_uncapped",
+                    REINDEX_SINCE_CONTINUATION_SQL,
+                    &since_uncapped_params,
+                ),
+                (
+                    "window_capped",
+                    REINDEX_WINDOW_CAPPED_CONTINUATION_SQL,
+                    &window_capped_params,
+                ),
+                (
+                    "window_uncapped",
+                    REINDEX_WINDOW_CONTINUATION_SQL,
+                    &window_uncapped_params,
+                ),
             ] {
                 let plan: Vec<String> = client
                     .query(&format!("EXPLAIN (ANALYZE, BUFFERS) {sql}"), params)
@@ -1192,15 +1358,22 @@ mod reindex_groups_tests {
                     .map(|row| row.get(0))
                     .collect();
                 let text = plan.join("\n");
-                // The keys walk must seek on a (tenant_id, [resource_type,]
+                // The page walk must seek on a (tenant_id, [resource_type,]
                 // last_updated, …) index: `idx_resources_search`, or the
                 // planner's alternative `idx_resources_updated` on a small
-                // table. Either way the floor must be an index bound.
+                // table (plain or bitmap index scan, depending on the shared
+                // testcontainer's table stats). On the time-scoped statements
+                // the `since` floor alone already puts a `last_updated >=`
+                // bound in `Index Cond:`, so for them `removed <= 1` below is
+                // what proves the seek starts at the cursor's timestamp and
+                // does not walk up from `since`.
                 let scan = plan
                     .iter()
                     .position(|line| {
                         line.contains("using idx_resources_search on resources")
                             || line.contains("using idx_resources_updated on resources")
+                            || line.contains("Bitmap Index Scan on idx_resources_search")
+                            || line.contains("Bitmap Index Scan on idx_resources_updated")
                     })
                     .unwrap_or_else(|| panic!("{mode} {name}: no keyset index scan\n{text}"));
                 // The scan node's own detail lines run up to the next plan node.
@@ -1218,7 +1391,27 @@ mod reindex_groups_tests {
                     cond.contains("last_updated >= "),
                     "{mode} {name}: the cursor floor is not an index bound\n{text}"
                 );
-                let removed: i64 = node
+                if name.starts_with("window_") {
+                    assert!(
+                        cond.contains("last_updated < "),
+                        "{mode} {name}: the window upper bound is not an index bound\n{text}"
+                    );
+                }
+                // For a Bitmap Index Scan, PostgreSQL attaches `Rows Removed by
+                // Filter:` to the enclosing Bitmap Heap Scan node above it.
+                let filter_lines: Vec<&String> = if plan[scan].contains("Bitmap Index Scan") {
+                    let heap = plan[..scan]
+                        .iter()
+                        .rposition(|line| line.contains("Bitmap Heap Scan on resources"))
+                        .unwrap_or_else(|| panic!("{mode} {name}: no bitmap heap scan\n{text}"));
+                    plan[heap + 1..scan]
+                        .iter()
+                        .take_while(|line| !line.contains("->"))
+                        .collect()
+                } else {
+                    node
+                };
+                let removed: i64 = filter_lines
                     .iter()
                     .filter_map(|line| line.trim_start().strip_prefix("Rows Removed by Filter: "))
                     .map(|n| n.trim().parse::<i64>().expect("rows removed"))
@@ -1229,7 +1422,11 @@ mod reindex_groups_tests {
                 );
                 assert!(
                     !text.contains("Seq Scan on resources"),
-                    "{mode} {name}: the page's size lookup scans the whole table\n{text}"
+                    "{mode} {name}: the page scans the whole table\n{text}"
+                );
+                assert!(
+                    !text.contains("resources_pkey"),
+                    "{mode} {name}: the page reads resources again by primary key\n{text}"
                 );
                 let rows = client.query(sql, params).await.expect("page");
                 assert_eq!(
@@ -2061,7 +2258,25 @@ impl ResourceStorage for PostgresBackend {
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
 
-        let count: i64 = if let Some(rt) = resource_type {
+        let count: i64 = if self.has_fast_type_counts() {
+            if let Some(rt) = resource_type {
+                let sql = super::schema::fast_type_count_scalar_sql(
+                    "tenant_id = $1 AND resource_type = $2",
+                );
+                let row = client
+                    .query_one(&sql, &[&tenant_id, &rt])
+                    .await
+                    .or_query_error("Failed to count resources")?;
+                row.get(0)
+            } else {
+                let sql = super::schema::fast_type_count_scalar_sql("tenant_id = $1");
+                let row = client
+                    .query_one(&sql, &[&tenant_id])
+                    .await
+                    .or_query_error("Failed to count resources")?;
+                row.get(0)
+            }
+        } else if let Some(rt) = resource_type {
             let row = client
                 .query_one(
                     "SELECT COUNT(*) FROM resources WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE",
@@ -2081,7 +2296,7 @@ impl ResourceStorage for PostgresBackend {
             row.get(0)
         };
 
-        Ok(count as u64)
+        Ok(count.max(0) as u64)
     }
 
     async fn count_by_day(
@@ -2286,13 +2501,20 @@ impl ResourceStorage for PostgresBackend {
     async fn count_all_types(&self, tenant: &TenantContext) -> StorageResult<Vec<(String, u64)>> {
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
-        let rows = client
-            .query(
+        let sql: std::borrow::Cow<'static, str> = if self.has_fast_type_counts() {
+            std::borrow::Cow::Owned(super::schema::fast_type_count_grouped_sql(
+                "resource_type",
+                Some("tenant_id = $1"),
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(
                 "SELECT resource_type, COUNT(*)::bigint FROM resources \
                  WHERE tenant_id = $1 AND is_deleted = FALSE \
                  GROUP BY resource_type",
-                &[&tenant_id],
             )
+        };
+        let rows = client
+            .query(sql.as_ref(), &[&tenant_id])
             .await
             .or_query_error("Failed to count all types")?;
         let mut out = Vec::with_capacity(rows.len());
@@ -2315,6 +2537,25 @@ impl ResourceStorage for PostgresBackend {
         }
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
+
+        if self.has_fast_type_counts() {
+            let types: Vec<&str> = resource_types.to_vec();
+            let sql = super::schema::fast_type_count_grouped_sql(
+                "resource_type",
+                Some("tenant_id = $1 AND resource_type = ANY($2::text[])"),
+            );
+            let rows = client
+                .query(&sql, &[&tenant_id, &types])
+                .await
+                .or_query_error("Failed to count by types")?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let rt: String = row.get(0);
+                let n: i64 = row.get(1);
+                out.push((rt, n.max(0) as u64));
+            }
+            return Ok(out);
+        }
 
         // Bind tenant_id as $1 and each requested type as $2, $3, ...; the type
         // names are bound as parameters, never interpolated into the SQL text.
@@ -2361,9 +2602,14 @@ impl ResourceStorage for PostgresBackend {
         // caller is dropped first (#1826), and bounds it with the count's own
         // budget, below the HTTP request timeout by default, so REST callers
         // get a `504` rather than a `408` (#1911).
+        let sql = if self.has_fast_type_counts() {
+            super::schema::COUNT_BY_TENANT_FAST_SQL
+        } else {
+            Self::COUNT_BY_TENANT_SQL
+        };
         let rows = self
             .query_owned(
-                Self::COUNT_BY_TENANT_SQL,
+                sql,
                 "Failed to count by tenant",
                 self.config()
                     .effective_count_by_tenant_statement_timeout_ms(),
@@ -2576,6 +2822,26 @@ impl ResourceStorage for PostgresBackend {
             tx.execute(sql, &[&id])
                 .await
                 .or_query_error("purge delete")?;
+        }
+        if self.has_fast_type_counts() {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock($1, 0)",
+                &[&super::schema::FAST_TYPE_COUNTS_COMPACT_LOCK_NAMESPACE],
+            )
+            .await
+            .or_query_error("lock fast type counts compaction for tenant purge")?;
+            tx.execute(
+                "DELETE FROM resource_type_count_deltas WHERE tenant_id = $1",
+                &[&id],
+            )
+            .await
+            .or_query_error("purge resource_type_count_deltas")?;
+            tx.execute(
+                "DELETE FROM resource_type_counts WHERE tenant_id = $1",
+                &[&id],
+            )
+            .await
+            .or_query_error("purge resource_type_counts")?;
         }
         // Per-user settings are keyed by user, not tenant, so they are not swept
         // by the deletes above — but a client stores PHI-derived query strings in
@@ -5389,8 +5655,14 @@ impl PurgableStorage for PostgresBackend {
         // The bulk-submit change log keeps this resource's prior body; blank it
         // (the row stays so submission counters remain coherent) (#2279).
         tx.execute(
-            "UPDATE bulk_submission_changes SET previous_content = NULL \
-             WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3",
+            if self.skip_null_purge_updates {
+                "UPDATE bulk_submission_changes SET previous_content = NULL \
+             WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3 \
+               AND previous_content IS NOT NULL"
+            } else {
+                "UPDATE bulk_submission_changes SET previous_content = NULL \
+             WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3"
+            },
             &[&tenant_id, &resource_type, &id],
         )
         .await
@@ -5483,8 +5755,14 @@ impl PurgableStorage for PostgresBackend {
 
         // See `purge`: blank prior bodies kept by the bulk-submit change log.
         tx.execute(
-            "UPDATE bulk_submission_changes SET previous_content = NULL \
-             WHERE tenant_id = $1 AND resource_type = $2",
+            if self.skip_null_purge_updates {
+                "UPDATE bulk_submission_changes SET previous_content = NULL \
+             WHERE tenant_id = $1 AND resource_type = $2 \
+               AND previous_content IS NOT NULL"
+            } else {
+                "UPDATE bulk_submission_changes SET previous_content = NULL \
+             WHERE tenant_id = $1 AND resource_type = $2"
+            },
             &[&tenant_id, &resource_type],
         )
         .await
@@ -6465,59 +6743,96 @@ pub(super) fn parse_resource_url(url: &str) -> StorageResult<(String, String)> {
 /// Maximum number of distinct resource IDs bound in one reindex lookup.
 const REINDEX_IDS_QUERY_SIZE: usize = 1000;
 
-// Size only the count-limited keys, then fetch bodies only for the admitted
-// prefix. MATERIALIZED keeps the count-limited keys and the ranked window
-// result fixed before the byte filter; without the ranked fence PostgreSQL 16
-// can return a row whose ordinal exceeds the count limit. The lookahead key
-// makes end-of-type exact.
-// Every capped page reads its keys' sizes, and then its rows, through
-// per-key primary-key probes (a scalar subquery, and a `LATERAL … LIMIT 1`
-// the planner cannot flatten) rather than joins. With joins the planner was
-// free to pick the join order and method from the statistics, and right
-// after a bulk load those are stale: autoanalyze ran while only the first
-// type was loaded, so a later type is estimated at ~1 row and the page
-// became a hash of the whole type (1.25 s per page on the 72k mix) or a
-// nested loop over a sequential scan (past the 30 s statement timeout at
-// 100k resources per type). The probes are plan-independent; the key is the
-// primary key, so within the statement's snapshot each probe returns
-// exactly the joined row.
-const REINDEX_CAPPED_INITIAL_SQL: &str = r#"
-/* hfs_reindex_capped_initial */
-WITH keys AS MATERIALIZED (
-    SELECT id, last_updated FROM resources
-    WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
-    ORDER BY last_updated ASC, id ASC LIMIT $3
-),
-sizes AS MATERIALIZED (
-    SELECT k.id, k.last_updated, (
-        SELECT octet_length(r.data::text)::bigint FROM resources r
-        WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = k.id
-    ) AS content_bytes
-    FROM keys k
-),
-ranked AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes,
-           row_number() OVER (ORDER BY last_updated, id) AS ordinal,
+/// Defines one byte-capped page statement under both of its size measures,
+/// from a single copy of its text: `$head`, the size expression, `$tail`.
+/// `$decoded` sizes a row by `octet_length(data::text)`; `$stored` sizes it
+/// by `pg_column_size(data)` and carries `$marker` with a `_stored` suffix,
+/// so the two stay apart in `pg_stat_statements`.
+macro_rules! capped_page_sql {
+    (
+        $(#[$attr:meta])*
+        $decoded:ident,
+        $stored:ident,
+        $marker:literal,
+        $head:literal,
+        $tail:literal $(,)?
+    ) => {
+        $(#[$attr])*
+        const $decoded: &str = concat!(
+            "\n/* ",
+            $marker,
+            " */\n",
+            $head,
+            "octet_length(data::text)::bigint",
+            $tail
+        );
+        const $stored: &str = concat!(
+            "\n/* ",
+            $marker,
+            "_stored */\n",
+            $head,
+            "pg_column_size(data)::bigint",
+            $tail
+        );
+    };
+}
+
+// A byte-capped page is one scan of `resources`. `page` reads the lookahead
+// window, `limit + 1` rows in keyset order, bodies included; `ranked` numbers
+// those rows and keeps a running total of their sizes; the outer query
+// returns the prefix that fits the count limit and the byte cap. The first
+// row is always admitted, so a row larger than the cap still advances the
+// walk. `has_more` is true when the window holds a row the page did not
+// admit, and the lookahead row makes that exact at the end of the type.
+//
+// By default a row's size is `octet_length(data::text)`: the decoded JSON text
+// byte length, matching SQLite/MongoDB and preserving the decoded-memory bound
+// of `HFS_REINDEX_BATCH_BYTES`. When `HFS_PG_REINDEX_STORED_BYTES_CAP=true` is
+// opted into, the `*_STORED_SQL` variants instead size rows by
+// `pg_column_size(data)` (stored bytes after TOAST compression), reading only
+// the value header / 18-byte TOAST pointer so unadmitted wide rows are never
+// detoasted.
+//
+// Neither variant ever joins back to `resources`, so the planner has no join
+// order or method to choose. That matters right after a bulk load, when the
+// statistics are stale: autoanalyze ran while only the first type was loaded,
+// so a later type is estimated at about one row, and a page that joined its
+// keys to their rows became a hash of the whole type or a nested loop over a
+// sequential scan.
+//
+// MATERIALIZED fixes the ranked window before the count and byte filter;
+// without that fence PostgreSQL 16 can return a row whose ordinal exceeds the
+// count limit.
+capped_page_sql!(
+    REINDEX_CAPPED_INITIAL_SQL,
+    REINDEX_CAPPED_INITIAL_STORED_SQL,
+    "hfs_reindex_capped_initial",
+    r#"WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+           row_number() OVER (ORDER BY last_updated ASC, id ASC) AS ordinal,
            sum(content_bytes) OVER (
-               ORDER BY last_updated, id ROWS UNBOUNDED PRECEDING
+               ORDER BY last_updated ASC, id ASC ROWS UNBOUNDED PRECEDING
            ) AS running_bytes
-    FROM sizes
-),
-admitted AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes FROM ranked
-    WHERE ordinal <= $4 AND (ordinal = 1 OR running_bytes <= $5::text::numeric)
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               "#,
+    r#" AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+        ORDER BY last_updated ASC, id ASC LIMIT $3
+    ) page
 )
-SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version,
-       a.content_bytes,
-       (SELECT count(*) FROM sizes) > (SELECT count(*) FROM admitted) AS has_more
-FROM admitted a
-CROSS JOIN LATERAL (
-    SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version FROM resources r
-    WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = a.id
-    LIMIT 1
-) r
-ORDER BY a.last_updated ASC, a.id ASC
-"#;
+SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > $4
+              OR (ordinal > 1 AND running_bytes > $5::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= $4 AND (ordinal = 1 OR running_bytes <= $5::text::numeric)
+ORDER BY ordinal ASC
+"#
+);
 
 // The keyset continuation carries a redundant `last_updated >= $3` next to
 // the `(last_updated, id)` tuple comparison: the planner turns the simple
@@ -6525,45 +6840,38 @@ ORDER BY a.last_updated ASC, a.id ASC
 // alone stays a filter, so without it every page re-walks the slice from its
 // start and discards everything before the cursor (page p costs O(p); a
 // 7.3 M type walks ~N²/2000 entries over its rebuild). Same rows either way.
-const REINDEX_CAPPED_CONTINUATION_SQL: &str = r#"
-/* hfs_reindex_capped_continuation */
-WITH keys AS MATERIALIZED (
-    SELECT id, last_updated FROM resources
-    WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
-      AND last_updated >= $3
-      AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
-    ORDER BY last_updated ASC, id ASC LIMIT $5
-),
-sizes AS MATERIALIZED (
-    SELECT k.id, k.last_updated, (
-        SELECT octet_length(r.data::text)::bigint FROM resources r
-        WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = k.id
-    ) AS content_bytes
-    FROM keys k
-),
-ranked AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes,
-           row_number() OVER (ORDER BY last_updated, id) AS ordinal,
+capped_page_sql!(
+    REINDEX_CAPPED_CONTINUATION_SQL,
+    REINDEX_CAPPED_CONTINUATION_STORED_SQL,
+    "hfs_reindex_capped_continuation",
+    r#"WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+           row_number() OVER (ORDER BY last_updated ASC, id ASC) AS ordinal,
            sum(content_bytes) OVER (
-               ORDER BY last_updated, id ROWS UNBOUNDED PRECEDING
+               ORDER BY last_updated ASC, id ASC ROWS UNBOUNDED PRECEDING
            ) AS running_bytes
-    FROM sizes
-),
-admitted AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes FROM ranked
-    WHERE ordinal <= $6 AND (ordinal = 1 OR running_bytes <= $7::text::numeric)
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               "#,
+    r#" AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+          AND last_updated >= $3
+          AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
+        ORDER BY last_updated ASC, id ASC LIMIT $5
+    ) page
 )
-SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version,
-       a.content_bytes,
-       (SELECT count(*) FROM sizes) > (SELECT count(*) FROM admitted) AS has_more
-FROM admitted a
-CROSS JOIN LATERAL (
-    SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version FROM resources r
-    WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = a.id
-    LIMIT 1
-) r
-ORDER BY a.last_updated ASC, a.id ASC
-"#;
+SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > $6
+              OR (ordinal > 1 AND running_bytes > $7::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= $6 AND (ordinal = 1 OR running_bytes <= $7::text::numeric)
+ORDER BY ordinal ASC
+"#
+);
 
 /// The uncapped keyset continuation, with the same redundant
 /// `last_updated >= $3` index bound as [`REINDEX_CAPPED_CONTINUATION_SQL`].
@@ -6573,13 +6881,12 @@ WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
   AND last_updated >= $3
   AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
 ORDER BY last_updated ASC, id ASC LIMIT $5";
+
 // The time-scoped walk's statements (#945 L3): the unscoped ones with one
 // more conjunct, `last_updated >= $since`, on every page — the first and each
 // continuation alike. On `idx_resources_search (tenant_id, resource_type,
 // last_updated DESC, id ASC) WHERE is_deleted = FALSE` that bound is an index
-// condition, so a page reads the window's rows and nothing before them; the
-// unscoped continuation's keyset predicate alone is a filter that re-walks
-// the slice from its start on every page.
+// condition, so a page reads the window's rows and nothing before them.
 const REINDEX_SINCE_INITIAL_SQL: &str = r#"
 /* hfs_reindex_since_initial */
 SELECT id, version_id, data, last_updated, fhir_version FROM resources
@@ -6588,94 +6895,248 @@ WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
 ORDER BY last_updated ASC, id ASC LIMIT $4
 "#;
 
+/// The time-scoped keyset continuation. It has two lower bounds on
+/// `last_updated`, the `since` floor (`$5`) and the cursor's timestamp (`$3`),
+/// and needs both as index bounds. With the floor alone every page's scan
+/// starts at `since` and the keyset `OR`, a filter, discards each row up to
+/// the cursor (page p costs O(p)), as [`REINDEX_CAPPED_CONTINUATION_SQL`]
+/// describes for the unscoped walk. With the cursor's bound alone a cursor
+/// older than `since` would read rows from before the window.
+///
+/// They are two plain conjuncts, not `GREATEST($3, $5)`: the B-tree scan
+/// starts at the tighter of the two under a custom and a generic plan alike,
+/// and each parameter takes its type from the column it is compared with.
+/// `GREATEST` over two untyped parameters resolves to `text`, and the
+/// statement does not prepare without a cast.
 const REINDEX_SINCE_CONTINUATION_SQL: &str = r#"
 /* hfs_reindex_since_continuation */
 SELECT id, version_id, data, last_updated, fhir_version FROM resources
 WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
   AND last_updated >= $5
+  AND last_updated >= $3
   AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
 ORDER BY last_updated ASC, id ASC LIMIT $6
 "#;
 
-// Same per-key primary-key probes as REINDEX_CAPPED_*_SQL (plan-independent
-// on the stale statistics right after a bulk load), plus the floor.
-const REINDEX_SINCE_CAPPED_INITIAL_SQL: &str = r#"
-/* hfs_reindex_since_capped_initial */
-WITH keys AS MATERIALIZED (
-    SELECT id, last_updated FROM resources
-    WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
-      AND last_updated >= $3
-    ORDER BY last_updated ASC, id ASC LIMIT $4
-),
-sizes AS MATERIALIZED (
-    SELECT k.id, k.last_updated, (
-        SELECT octet_length(r.data::text)::bigint FROM resources r
-        WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = k.id
-    ) AS content_bytes
-    FROM keys k
-),
-ranked AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes,
-           row_number() OVER (ORDER BY last_updated, id) AS ordinal,
+// The single-scan capped page of REINDEX_CAPPED_*_SQL (same size measure, same
+// admission rule), plus the `since` floor.
+capped_page_sql!(
+    REINDEX_SINCE_CAPPED_INITIAL_SQL,
+    REINDEX_SINCE_CAPPED_INITIAL_STORED_SQL,
+    "hfs_reindex_since_capped_initial",
+    r#"WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+           row_number() OVER (ORDER BY last_updated ASC, id ASC) AS ordinal,
            sum(content_bytes) OVER (
-               ORDER BY last_updated, id ROWS UNBOUNDED PRECEDING
+               ORDER BY last_updated ASC, id ASC ROWS UNBOUNDED PRECEDING
            ) AS running_bytes
-    FROM sizes
-),
-admitted AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes FROM ranked
-    WHERE ordinal <= $5 AND (ordinal = 1 OR running_bytes <= $6::text::numeric)
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               "#,
+    r#" AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+          AND last_updated >= $3
+        ORDER BY last_updated ASC, id ASC LIMIT $4
+    ) page
 )
-SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version,
-       a.content_bytes,
-       (SELECT count(*) FROM sizes) > (SELECT count(*) FROM admitted) AS has_more
-FROM admitted a
-CROSS JOIN LATERAL (
-    SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version FROM resources r
-    WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = a.id
-    LIMIT 1
-) r
-ORDER BY a.last_updated ASC, a.id ASC
+SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > $5
+              OR (ordinal > 1 AND running_bytes > $6::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= $5 AND (ordinal = 1 OR running_bytes <= $6::text::numeric)
+ORDER BY ordinal ASC
+"#
+);
+
+capped_page_sql!(
+    /// The capped time-scoped continuation: its `page` walk carries the two
+    /// `last_updated` bounds of [`REINDEX_SINCE_CONTINUATION_SQL`].
+    REINDEX_SINCE_CAPPED_CONTINUATION_SQL,
+    REINDEX_SINCE_CAPPED_CONTINUATION_STORED_SQL,
+    "hfs_reindex_since_capped_continuation",
+    r#"WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+           row_number() OVER (ORDER BY last_updated ASC, id ASC) AS ordinal,
+           sum(content_bytes) OVER (
+               ORDER BY last_updated ASC, id ASC ROWS UNBOUNDED PRECEDING
+           ) AS running_bytes
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               "#,
+    r#" AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+          AND last_updated >= $5
+          AND last_updated >= $3
+          AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
+        ORDER BY last_updated ASC, id ASC LIMIT $6
+    ) page
+)
+SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > $7
+              OR (ordinal > 1 AND running_bytes > $8::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= $7 AND (ordinal = 1 OR running_bytes <= $8::text::numeric)
+ORDER BY ordinal ASC
+"#
+);
+
+// Bounded half-open time-window statements (`[since, until)`) for multi-stream
+// time-scoped reindexes. Each stream walks `idx_resources_search` in ascending
+// `last_updated` order — preserving heap locality — bounded above by `until`.
+const REINDEX_WINDOW_INITIAL_SQL: &str = r#"
+/* hfs_reindex_window_initial */
+SELECT id, version_id, data, last_updated, fhir_version FROM resources
+WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+  AND last_updated >= $3 AND last_updated < $4
+ORDER BY last_updated ASC, id ASC LIMIT $5
 "#;
 
-const REINDEX_SINCE_CAPPED_CONTINUATION_SQL: &str = r#"
-/* hfs_reindex_since_capped_continuation */
-WITH keys AS MATERIALIZED (
-    SELECT id, last_updated FROM resources
-    WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
-      AND last_updated >= $5
-      AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
-    ORDER BY last_updated ASC, id ASC LIMIT $6
-),
-sizes AS MATERIALIZED (
-    SELECT k.id, k.last_updated, (
-        SELECT octet_length(r.data::text)::bigint FROM resources r
-        WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = k.id
-    ) AS content_bytes
-    FROM keys k
-),
-ranked AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes,
-           row_number() OVER (ORDER BY last_updated, id) AS ordinal,
+const REINDEX_WINDOW_CONTINUATION_SQL: &str = r#"
+/* hfs_reindex_window_continuation */
+SELECT id, version_id, data, last_updated, fhir_version FROM resources
+WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+  AND last_updated >= $5
+  AND last_updated >= $3
+  AND last_updated < $6
+  AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
+ORDER BY last_updated ASC, id ASC LIMIT $7
+"#;
+
+capped_page_sql!(
+    REINDEX_WINDOW_CAPPED_INITIAL_SQL,
+    REINDEX_WINDOW_CAPPED_INITIAL_STORED_SQL,
+    "hfs_reindex_window_capped_initial",
+    r#"WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+           row_number() OVER (ORDER BY last_updated ASC, id ASC) AS ordinal,
            sum(content_bytes) OVER (
-               ORDER BY last_updated, id ROWS UNBOUNDED PRECEDING
+               ORDER BY last_updated ASC, id ASC ROWS UNBOUNDED PRECEDING
            ) AS running_bytes
-    FROM sizes
-),
-admitted AS MATERIALIZED (
-    SELECT id, last_updated, content_bytes FROM ranked
-    WHERE ordinal <= $7 AND (ordinal = 1 OR running_bytes <= $8::text::numeric)
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               "#,
+    r#" AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+          AND last_updated >= $3 AND last_updated < $4
+        ORDER BY last_updated ASC, id ASC LIMIT $5
+    ) page
 )
-SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version,
-       a.content_bytes,
-       (SELECT count(*) FROM sizes) > (SELECT count(*) FROM admitted) AS has_more
-FROM admitted a
-CROSS JOIN LATERAL (
-    SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version FROM resources r
-    WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = a.id
+SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > $6
+              OR (ordinal > 1 AND running_bytes > $7::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= $6 AND (ordinal = 1 OR running_bytes <= $7::text::numeric)
+ORDER BY ordinal ASC
+"#
+);
+
+capped_page_sql!(
+    REINDEX_WINDOW_CAPPED_CONTINUATION_SQL,
+    REINDEX_WINDOW_CAPPED_CONTINUATION_STORED_SQL,
+    "hfs_reindex_window_capped_continuation",
+    r#"WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+           row_number() OVER (ORDER BY last_updated ASC, id ASC) AS ordinal,
+           sum(content_bytes) OVER (
+               ORDER BY last_updated ASC, id ASC ROWS UNBOUNDED PRECEDING
+           ) AS running_bytes
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               "#,
+    r#" AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+          AND last_updated >= $5
+          AND last_updated >= $3
+          AND last_updated < $6
+          AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
+        ORDER BY last_updated ASC, id ASC LIMIT $7
+    ) page
+)
+SELECT id, version_id, data, last_updated, fhir_version, content_bytes,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > $8
+              OR (ordinal > 1 AND running_bytes > $9::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= $8 AND (ordinal = 1 OR running_bytes <= $9::text::numeric)
+ORDER BY ordinal ASC
+"#
+);
+
+/// O(1) index probe on `idx_resources_search`: `true` iff no live row of
+/// `(tenant_id, resource_type)` predates `$3`.
+const REINDEX_COVERS_ALL_SINCE_SQL: &str = r#"
+/* hfs_reindex_covers_all_since */
+SELECT NOT EXISTS (
+    SELECT 1 FROM resources
+    WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+      AND last_updated < $3
+)
+"#;
+
+/// Conformance resource types seeded into the default tenant at server first
+/// start. Exempted from the whole-store coverage check of a time-scoped bulk
+/// index rebuild (`HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE`): ordinary
+/// manifests never name them and may arrive long after first start, and while
+/// indexes are dropped searches on them merely run unindexed (slower, never
+/// wrong), just like every other type in the window.
+const STORE_COVERAGE_SEEDED_TYPES: &[&str] = &["CompartmentDefinition", "SearchParameter"];
+
+/// `true` iff a live non-seeded row exists in a tenant other than `$1`.
+/// `tenant_id` is `NOT NULL`, so each scalar subquery is `NULL` exactly when
+/// no such row exists on its side.
+const STORE_COVERAGE_OTHER_TENANT_SQL: &str = r#"
+/* hfs_reindex_other_tenant_exists */
+SELECT (
+    SELECT tenant_id FROM resources
+    WHERE is_deleted = FALSE
+      AND tenant_id < $1
+      AND resource_type NOT IN ('CompartmentDefinition', 'SearchParameter')
+    ORDER BY tenant_id DESC
     LIMIT 1
-) r
-ORDER BY a.last_updated ASC, a.id ASC
+) IS NOT NULL OR (
+    SELECT tenant_id FROM resources
+    WHERE is_deleted = FALSE
+      AND tenant_id > $1
+      AND resource_type NOT IN ('CompartmentDefinition', 'SearchParameter')
+    ORDER BY tenant_id ASC
+    LIMIT 1
+) IS NOT NULL
+"#;
+
+/// Bounded index-only probes on `idx_resources_search` for timestamp-window
+/// stream splitting: read the `last_updated` at a small offset from the bottom
+/// or top of `[since, +inf)`.
+const REINDEX_SINCE_PROBE_ASC_SQL: &str = r#"
+/* hfs_reindex_since_probe_asc */
+SELECT last_updated FROM resources
+WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+  AND last_updated >= $3
+ORDER BY last_updated ASC, id ASC
+OFFSET $4 LIMIT 1
+"#;
+
+const REINDEX_SINCE_PROBE_DESC_SQL: &str = r#"
+/* hfs_reindex_since_probe_desc */
+SELECT last_updated FROM resources
+WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+  AND last_updated >= $3
+ORDER BY last_updated DESC, id DESC
+OFFSET $4 LIMIT 1
 "#;
 
 /// The `(last_updated, id)` keyset cursor of the unranged and time-scoped
@@ -6742,7 +7203,30 @@ impl ReindexSource for PostgresBackend {
         Ok(Arc::new(SincePostgresReindexSource {
             backend: self,
             since,
+            until: None,
         }))
+    }
+
+    async fn covers_all_since(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        since: DateTime<Utc>,
+    ) -> StorageResult<Option<bool>> {
+        self.covers_all_reindex_since(tenant, resource_type, since)
+            .await
+            .map(Some)
+    }
+
+    async fn covers_all_store_since(
+        &self,
+        tenant: &TenantContext,
+        resource_types: &[String],
+        since: DateTime<Utc>,
+    ) -> StorageResult<Option<bool>> {
+        self.covers_all_store_reindex_since(tenant, resource_types, since)
+            .await
+            .map(Some)
     }
 
     async fn list_resource_types(&self, tenant: &TenantContext) -> StorageResult<Vec<String>> {
@@ -6781,6 +7265,16 @@ impl ReindexSource for PostgresBackend {
         tenant: &TenantContext,
         resource_type: &str,
     ) -> StorageResult<u64> {
+        if self.has_fast_type_counts() {
+            let client = self.get_client().await?;
+            let sql =
+                super::schema::fast_type_count_scalar_sql("tenant_id = $1 AND resource_type = $2");
+            let row = client
+                .query_one(&sql, &[&tenant.tenant_id().as_str(), &resource_type])
+                .await
+                .or_query_error("Failed to count resources")?;
+            return Ok(row.get::<_, i64>(0).max(0) as u64);
+        }
         // The count only sizes the job's progress, yet a failed count fails the
         // whole rebuild before it indexes anything. Right after a bulk load it
         // visits every freshly written row (`is_deleted` is in no index), and at
@@ -7003,9 +7497,14 @@ impl ReindexSource for PostgresBackend {
         let count_limit = i64::from(limit);
         let byte_cap = max_bytes.to_string();
         let rows = if let (Some(ts), Some(id)) = (&cursor_ts, &cursor_id) {
+            let sql = if self.reindex_stored_bytes_cap {
+                REINDEX_CAPPED_CONTINUATION_STORED_SQL
+            } else {
+                REINDEX_CAPPED_CONTINUATION_SQL
+            };
             query_cached(
                 &client,
-                REINDEX_CAPPED_CONTINUATION_SQL,
+                sql,
                 &[
                     &tenant_id,
                     &resource_type,
@@ -7018,9 +7517,14 @@ impl ReindexSource for PostgresBackend {
             )
             .await
         } else {
+            let sql = if self.reindex_stored_bytes_cap {
+                REINDEX_CAPPED_INITIAL_STORED_SQL
+            } else {
+                REINDEX_CAPPED_INITIAL_SQL
+            };
             query_cached(
                 &client,
-                REINDEX_CAPPED_INITIAL_SQL,
+                sql,
                 &[
                     &tenant_id,
                     &resource_type,
@@ -7131,7 +7635,11 @@ impl PostgresBackend {
             let lookahead_param = params.len();
             params.push(&count_limit);
             params.push(&byte_cap);
-            reindex_id_range_capped_page_sql(&bounds, lookahead_param)
+            reindex_id_range_capped_page_sql(
+                &bounds,
+                lookahead_param,
+                self.reindex_stored_bytes_cap,
+            )
         };
 
         let client = self.get_client().await?;
@@ -7226,58 +7734,231 @@ fn reindex_id_range_page_sql(bounds: &str, limit_param: usize) -> String {
 /// the unranged capped page's statement in id order. Binds the lookahead
 /// (`limit + 1`) at `${lookahead_param}`, then the page size and the byte cap
 /// in the two parameters after it.
-fn reindex_id_range_capped_page_sql(bounds: &str, lookahead_param: usize) -> String {
+fn reindex_id_range_capped_page_sql(
+    bounds: &str,
+    lookahead_param: usize,
+    stored_bytes_cap: bool,
+) -> String {
     let count_param = lookahead_param + 1;
     let cap_param = lookahead_param + 2;
+    let (marker, size_expr) = if stored_bytes_cap {
+        (
+            "hfs_reindex_id_range_capped_stored",
+            "pg_column_size(data)::bigint",
+        )
+    } else {
+        (
+            "hfs_reindex_id_range_capped",
+            "octet_length(data::text)::bigint",
+        )
+    };
     format!(
-        r#"/* hfs_reindex_id_range_capped */
-WITH keys AS MATERIALIZED (
-    SELECT id FROM resources
-    WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE{bounds}
-    ORDER BY id COLLATE "C" LIMIT ${lookahead_param}
-),
-sizes AS MATERIALIZED (
-    SELECT k.id, (
-        SELECT octet_length(r.data::text)::bigint FROM resources r
-        WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = k.id
-    ) AS content_bytes
-    FROM keys k
-),
-ranked AS MATERIALIZED (
-    SELECT id,
+        r#"/* {marker} */
+WITH ranked AS MATERIALIZED (
+    SELECT id, version_id, data, last_updated, fhir_version,
            row_number() OVER (ORDER BY id COLLATE "C") AS ordinal,
            sum(content_bytes) OVER (
                ORDER BY id COLLATE "C" ROWS UNBOUNDED PRECEDING
            ) AS running_bytes
-    FROM sizes
-),
-admitted AS MATERIALIZED (
-    SELECT id FROM ranked
-    WHERE ordinal <= ${count_param} AND (ordinal = 1 OR running_bytes <= ${cap_param}::text::numeric)
+    FROM (
+        SELECT id, version_id, data, last_updated, fhir_version,
+               {size_expr} AS content_bytes
+        FROM resources
+        WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE{bounds}
+        ORDER BY id COLLATE "C" LIMIT ${lookahead_param}
+    ) page
 )
-SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version,
-       (SELECT count(*) FROM sizes) > (SELECT count(*) FROM admitted) AS has_more
-FROM admitted a
-CROSS JOIN LATERAL (
-    SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version FROM resources r
-    WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.id = a.id
-    LIMIT 1
-) r
-ORDER BY a.id COLLATE "C"
+SELECT id, version_id, data, last_updated, fhir_version,
+       EXISTS (
+           SELECT 1 FROM ranked
+           WHERE ordinal > ${count_param}
+              OR (ordinal > 1 AND running_bytes > ${cap_param}::text::numeric)
+       ) AS has_more
+FROM ranked
+WHERE ordinal <= ${count_param}
+  AND (ordinal = 1 OR running_bytes <= ${cap_param}::text::numeric)
+ORDER BY ordinal ASC
 "#
     )
 }
 
 impl PostgresBackend {
-    /// Live resources of `resource_type` stored at or after `since`
-    /// (#945 L3): an index range on `idx_resources_search`, not the
-    /// full-type count — but with the same lifted statement timeout, since
-    /// a failed count still fails the whole rebuild.
+    /// O(1) probe on `idx_resources_search` checking whether every live row of
+    /// `(tenant, resource_type)` has `last_updated >= since`.
+    async fn covers_all_reindex_since(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        since: DateTime<Utc>,
+    ) -> StorageResult<bool> {
+        let client = self.get_client().await?;
+        let tenant_id = tenant.tenant_id().as_str();
+        let row = query_cached(
+            &client,
+            REINDEX_COVERS_ALL_SINCE_SQL,
+            &[&tenant_id, &resource_type, &since],
+        )
+        .await
+        .map_err(|e| internal_error(format!("Failed to probe since coverage: {e}")))?;
+        Ok(row.first().is_some_and(|r| r.get::<_, bool>(0)))
+    }
+
+    /// Checks whether `(tenant, resource_types, since)` covers every live
+    /// non-seeded row across EVERY resource type and EVERY tenant in
+    /// `resources`, using O(#types) seeks on the indexes that lead with
+    /// `tenant_id` (`idx_resources_search` among them) and no scan of the
+    /// table, whether or not it has been analyzed since the load:
+    ///
+    /// 1. No live non-seeded row exists in any other tenant (`tenant_id < $1`
+    ///    or `> $1`).
+    /// 2. At least one non-seeded live type exists in `tenant` (found via a
+    ///    recursive skip-scan over `(tenant_id, resource_type)`), and every
+    ///    non-seeded live type in `tenant` is present in `resource_types`.
+    /// 3. For every non-seeded live type in `tenant`, no live row has
+    ///    `last_updated < since`.
+    ///
+    /// Server-seeded conformance types ([`STORE_COVERAGE_SEEDED_TYPES`]:
+    /// `SearchParameter`, `CompartmentDefinition`) are exempted from all three
+    /// checks so ordinary initial manifests qualify even without naming them
+    /// or arriving within the `updatedSince` margin of first start.
+    async fn covers_all_store_reindex_since(
+        &self,
+        tenant: &TenantContext,
+        resource_types: &[String],
+        since: DateTime<Utc>,
+    ) -> StorageResult<bool> {
+        if resource_types.is_empty() {
+            return Ok(false);
+        }
+        let client = self.get_client().await?;
+        let tenant_id = tenant.tenant_id().as_str();
+        // 1. Any live non-seeded row in another tenant? Each subquery reads the
+        //    nearest live `tenant_id` on either side of `$1` from an index that
+        //    leads with it. They are scalar subqueries and not `EXISTS (...)`:
+        //    the planner drops `ORDER BY` and `LIMIT` inside `EXISTS`, and on a
+        //    table with no statistics yet (the rebuild follows the load at
+        //    once) it then reads the whole table twice to find no row.
+        let other_tenant_exists: bool =
+            query_cached(&client, STORE_COVERAGE_OTHER_TENANT_SQL, &[&tenant_id])
+                .await
+                .map_err(|e| {
+                    internal_error(format!("Failed to probe cross-tenant store coverage: {e}"))
+                })?
+                .first()
+                .is_some_and(|r| r.get::<_, bool>(0));
+        if other_tenant_exists {
+            return Ok(false);
+        }
+
+        // 2. Discover every live resource type in `tenant` with an O(#types)
+        //    loose index scan over `(tenant_id, resource_type)`, then exempt
+        //    server-seeded conformance types.
+        let live_type_rows = query_cached(
+            &client,
+            "/* hfs_reindex_live_types_skip_scan */
+             WITH RECURSIVE live_types(rt) AS (
+                 (
+                     SELECT resource_type
+                     FROM resources
+                     WHERE tenant_id = $1 AND is_deleted = FALSE
+                     ORDER BY resource_type ASC
+                     LIMIT 1
+                 )
+                 UNION ALL
+                 SELECT next_rt.resource_type
+                 FROM live_types lt
+                 CROSS JOIN LATERAL (
+                     SELECT resource_type
+                     FROM resources
+                     WHERE tenant_id = $1
+                       AND is_deleted = FALSE
+                       AND resource_type > lt.rt
+                     ORDER BY resource_type ASC
+                     LIMIT 1
+                 ) AS next_rt
+             )
+             SELECT rt FROM live_types",
+            &[&tenant_id],
+        )
+        .await
+        .map_err(|e| {
+            internal_error(format!(
+                "Failed to probe live types for store coverage: {e}"
+            ))
+        })?;
+        let non_seeded_live_types: Vec<String> = live_type_rows
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .filter(|rt| !STORE_COVERAGE_SEEDED_TYPES.contains(&rt.as_str()))
+            .collect();
+        if non_seeded_live_types.is_empty() {
+            return Ok(false);
+        }
+        let requested: std::collections::HashSet<&str> =
+            resource_types.iter().map(String::as_str).collect();
+        if !non_seeded_live_types
+            .iter()
+            .all(|rt| requested.contains(rt.as_str()))
+        {
+            return Ok(false);
+        }
+
+        // 3. Every non-seeded live type in `tenant` must have all live rows at
+        //    or after `since`.
+        for rt in &non_seeded_live_types {
+            let rt_str = rt.as_str();
+            let covered = query_cached(
+                &client,
+                REINDEX_COVERS_ALL_SINCE_SQL,
+                &[&tenant_id, &rt_str, &since],
+            )
+            .await
+            .map_err(|e| internal_error(format!("Failed to probe since coverage: {e}")))?
+            .first()
+            .is_some_and(|r| r.get::<_, bool>(0));
+            if !covered {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Probes the `last_updated` timestamp at `offset` rows from the start
+    /// (`descending = false`) or end (`descending = true`) of `[since, +inf)`
+    /// on `idx_resources_search`.
+    async fn probe_reindex_since_timestamp(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        since: DateTime<Utc>,
+        offset: u64,
+        descending: bool,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        let client = self.get_client().await?;
+        let tenant_id = tenant.tenant_id().as_str();
+        let sql = if descending {
+            REINDEX_SINCE_PROBE_DESC_SQL
+        } else {
+            REINDEX_SINCE_PROBE_ASC_SQL
+        };
+        let off = offset.min(i64::MAX as u64) as i64;
+        let rows = query_cached(&client, sql, &[&tenant_id, &resource_type, &since, &off])
+            .await
+            .map_err(|e| internal_error(format!("Failed to probe reindex timestamp: {e}")))?;
+        Ok(rows.first().map(|row| row.get(0)))
+    }
+
+    /// Live resources of `resource_type` stored in `[since, until)`, or at
+    /// or after `since` when `until` is `None` (#945 L3): an index range on
+    /// `idx_resources_search`, not the full-type count — but with the same
+    /// lifted statement timeout, since a failed count still fails the whole
+    /// rebuild.
     async fn count_reindex_since(
         &self,
         tenant: &TenantContext,
         resource_type: &str,
         since: DateTime<Utc>,
+        until: Option<DateTime<Utc>>,
     ) -> StorageResult<u64> {
         let mut client = self.get_client().await?;
         let tx = client
@@ -7287,26 +7968,82 @@ impl PostgresBackend {
         tx.batch_execute("SET LOCAL statement_timeout = 0")
             .await
             .or_query_error("Failed to lift statement timeout for reindex count")?;
-        let row = tx
-            .query_one(
-                "SELECT COUNT(*) FROM resources
+        let tenant_id = tenant.tenant_id().as_str();
+        let row = match until {
+            Some(until) => {
+                tx.query_one(
+                    "SELECT COUNT(*) FROM resources
+                     WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+                       AND last_updated >= $3 AND last_updated < $4",
+                    &[&tenant_id, &resource_type, &since, &until],
+                )
+                .await
+            }
+            None => {
+                // Indented as it was before the bounded arm above joined it:
+                // the text reaches PostgreSQL verbatim, so a statement log
+                // shows this count unchanged.
+                tx.query_one(
+                    "SELECT COUNT(*) FROM resources
                  WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
                    AND last_updated >= $3",
-                &[&tenant.tenant_id().as_str(), &resource_type, &since],
-            )
-            .await
-            .or_query_error("Failed to count resources")?;
+                    &[&tenant_id, &resource_type, &since],
+                )
+                .await
+            }
+        }
+        .or_query_error("Failed to count resources")?;
         tx.commit()
             .await
             .or_query_error("Failed to finish reindex count")?;
         Ok(row.get::<_, i64>(0) as u64)
     }
 
+    /// The planner's estimate of what [`Self::count_reindex_since`] counts:
+    /// the rows it expects the same predicate to match, read from the plan
+    /// of an `EXPLAIN` that executes nothing. It comes from the table's
+    /// statistics, so it is as fresh as the last `ANALYZE`. Unlike the count
+    /// it keeps the session's statement timeout: there is no scan to wait
+    /// for. `None` when the plan carries no usable row count, which leaves
+    /// the caller to count.
+    async fn estimate_reindex_since(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        since: DateTime<Utc>,
+    ) -> StorageResult<Option<u64>> {
+        let client = self.get_client().await?;
+        // `SELECT 1` and not `COUNT(*)`: the plan of an aggregate estimates
+        // the one row it returns, not the rows it reads.
+        let row = client
+            .query_one(
+                "EXPLAIN (FORMAT JSON) SELECT 1 FROM resources
+                 WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
+                   AND last_updated >= $3",
+                &[&tenant.tenant_id().as_str(), &resource_type, &since],
+            )
+            .await
+            .or_query_error("Failed to estimate resources")?;
+        // `[{"Plan": {"Plan Rows": <n>, ...}}]`: one statement, whose root
+        // node's row estimate is the statement's.
+        let explained: serde_json::Value = row.get(0);
+        let estimate = explained
+            .as_array()
+            .and_then(|statements| statements.first())
+            .and_then(|statement| statement.get("Plan"))
+            .and_then(|root| root.get("Plan Rows"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|rows| rows.is_finite() && *rows >= 0.0)
+            .map(|rows| rows.round() as u64);
+        Ok(estimate)
+    }
+
     /// One page of the time-scoped walk (#945 L3): the unranged
-    /// `(last_updated, id)` walk, its cursor included, over rows stored at
-    /// or after `since` only. A byte-capped page follows the unranged capped
-    /// page's rule: it never exceeds `max_bytes` unless it holds exactly one
-    /// resource.
+    /// `(last_updated, id)` walk, its cursor included, over rows stored in
+    /// `[since, until)` (or `[since, +inf)` when `until` is `None`). A
+    /// byte-capped page follows the unranged capped page's rule: it never
+    /// exceeds `max_bytes` unless it holds exactly one resource.
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_reindex_since_page(
         &self,
         tenant: &TenantContext,
@@ -7315,6 +8052,7 @@ impl PostgresBackend {
         limit: u32,
         max_bytes: u64,
         since: DateTime<Utc>,
+        until: Option<DateTime<Utc>>,
     ) -> StorageResult<ResourcePage> {
         if limit == 0 {
             return Ok(ResourcePage {
@@ -7329,8 +8067,8 @@ impl PostgresBackend {
         let count_limit = i64::from(limit);
         let lookahead = count_limit + 1;
         let byte_cap = max_bytes.to_string();
-        let rows = match (&keyset, max_bytes) {
-            (None, 0) => {
+        let rows = match (until, &keyset, max_bytes) {
+            (None, None, 0) => {
                 query_cached(
                     &client,
                     REINDEX_SINCE_INITIAL_SQL,
@@ -7338,7 +8076,7 @@ impl PostgresBackend {
                 )
                 .await
             }
-            (Some((ts, id)), 0) => {
+            (None, Some((ts, id)), 0) => {
                 query_cached(
                     &client,
                     REINDEX_SINCE_CONTINUATION_SQL,
@@ -7353,10 +8091,15 @@ impl PostgresBackend {
                 )
                 .await
             }
-            (None, _) => {
+            (None, None, _) => {
+                let sql = if self.reindex_stored_bytes_cap {
+                    REINDEX_SINCE_CAPPED_INITIAL_STORED_SQL
+                } else {
+                    REINDEX_SINCE_CAPPED_INITIAL_SQL
+                };
                 query_cached(
                     &client,
-                    REINDEX_SINCE_CAPPED_INITIAL_SQL,
+                    sql,
                     &[
                         &tenant_id,
                         &resource_type,
@@ -7368,16 +8111,89 @@ impl PostgresBackend {
                 )
                 .await
             }
-            (Some((ts, id)), _) => {
+            (None, Some((ts, id)), _) => {
+                let sql = if self.reindex_stored_bytes_cap {
+                    REINDEX_SINCE_CAPPED_CONTINUATION_STORED_SQL
+                } else {
+                    REINDEX_SINCE_CAPPED_CONTINUATION_SQL
+                };
                 query_cached(
                     &client,
-                    REINDEX_SINCE_CAPPED_CONTINUATION_SQL,
+                    sql,
                     &[
                         &tenant_id,
                         &resource_type,
                         ts,
                         &id.as_str(),
                         &since,
+                        &lookahead,
+                        &count_limit,
+                        &byte_cap,
+                    ],
+                )
+                .await
+            }
+            (Some(until), None, 0) => {
+                query_cached(
+                    &client,
+                    REINDEX_WINDOW_INITIAL_SQL,
+                    &[&tenant_id, &resource_type, &since, &until, &count_limit],
+                )
+                .await
+            }
+            (Some(until), Some((ts, id)), 0) => {
+                query_cached(
+                    &client,
+                    REINDEX_WINDOW_CONTINUATION_SQL,
+                    &[
+                        &tenant_id,
+                        &resource_type,
+                        ts,
+                        &id.as_str(),
+                        &since,
+                        &until,
+                        &count_limit,
+                    ],
+                )
+                .await
+            }
+            (Some(until), None, _) => {
+                let sql = if self.reindex_stored_bytes_cap {
+                    REINDEX_WINDOW_CAPPED_INITIAL_STORED_SQL
+                } else {
+                    REINDEX_WINDOW_CAPPED_INITIAL_SQL
+                };
+                query_cached(
+                    &client,
+                    sql,
+                    &[
+                        &tenant_id,
+                        &resource_type,
+                        &since,
+                        &until,
+                        &lookahead,
+                        &count_limit,
+                        &byte_cap,
+                    ],
+                )
+                .await
+            }
+            (Some(until), Some((ts, id)), _) => {
+                let sql = if self.reindex_stored_bytes_cap {
+                    REINDEX_WINDOW_CAPPED_CONTINUATION_STORED_SQL
+                } else {
+                    REINDEX_WINDOW_CAPPED_CONTINUATION_SQL
+                };
+                query_cached(
+                    &client,
+                    sql,
+                    &[
+                        &tenant_id,
+                        &resource_type,
+                        ts,
+                        &id.as_str(),
+                        &since,
+                        &until,
                         &lookahead,
                         &count_limit,
                         &byte_cap,
@@ -7412,12 +8228,14 @@ impl PostgresBackend {
     }
 }
 
-/// A time-scoped view of a [`PostgresBackend`] (#945 L3): its count and
-/// pages read only rows whose `last_updated` is at or after `since`, in the
+/// A time-scoped view of a [`PostgresBackend`] (#945 L3): its count, its
+/// estimate and its pages read only rows whose `last_updated` falls in
+/// `[since, until)` (or `[since, +inf)` when `until` is `None`), in the
 /// unranged walk's own `(last_updated, id)` order with its own cursor.
 struct SincePostgresReindexSource {
     backend: Arc<PostgresBackend>,
     since: DateTime<Utc>,
+    until: Option<DateTime<Utc>>,
 }
 
 #[async_trait]
@@ -7432,7 +8250,17 @@ impl ReindexSource for SincePostgresReindexSource {
         resource_type: &str,
     ) -> StorageResult<u64> {
         self.backend
-            .count_reindex_since(tenant, resource_type, self.since)
+            .count_reindex_since(tenant, resource_type, self.since, self.until)
+            .await
+    }
+
+    async fn estimate_resources(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+    ) -> StorageResult<Option<u64>> {
+        self.backend
+            .estimate_reindex_since(tenant, resource_type, self.since)
             .await
     }
 
@@ -7456,8 +8284,107 @@ impl ReindexSource for SincePostgresReindexSource {
         max_bytes: u64,
     ) -> StorageResult<ResourcePage> {
         self.backend
-            .fetch_reindex_since_page(tenant, resource_type, cursor, limit, max_bytes, self.since)
+            .fetch_reindex_since_page(
+                tenant,
+                resource_type,
+                cursor,
+                limit,
+                max_bytes,
+                self.since,
+                self.until,
+            )
             .await
+    }
+
+    /// Prefetches as the unranged source does, but only in an operation that
+    /// opted into `HFS_REINDEX_TIME_SCOPED_PARALLEL`: this view's
+    /// `may_prefetch_page` stays at the trait's `false`, so without the opt-in
+    /// its pages are fetched one after another, as they always were.
+    fn may_prefetch_time_scoped_page(&self, cursor: &str) -> bool {
+        self.backend.may_prefetch_page(cursor)
+    }
+
+    async fn covers_all_since(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        since: DateTime<Utc>,
+    ) -> StorageResult<Option<bool>> {
+        if self.until.is_some() {
+            return Ok(None);
+        }
+        self.backend
+            .covers_all_reindex_since(tenant, resource_type, since)
+            .await
+            .map(Some)
+    }
+
+    async fn covers_all_store_since(
+        &self,
+        tenant: &TenantContext,
+        resource_types: &[String],
+        since: DateTime<Utc>,
+    ) -> StorageResult<Option<bool>> {
+        if self.until.is_some() {
+            return Ok(None);
+        }
+        self.backend
+            .covers_all_store_reindex_since(tenant, resource_types, since)
+            .await
+            .map(Some)
+    }
+
+    /// Partitions `[since, +inf)` into up to `streams` disjoint half-open
+    /// timestamp windows `[since, b_0), [b_0, b_1), ..., [b_k, +inf)` on
+    /// `idx_resources_search`, keeping sequential `last_updated` heap locality
+    /// instead of scattering reads across random UUID `id` ranges.
+    ///
+    /// A slice of fewer than `streams * min_per_stream` rows is not split.
+    /// A larger one is cut evenly in time across the span
+    /// [`Self::split_span`] finds. When every row of the slice shares one
+    /// microsecond there is no time to cut, and the type is split by id
+    /// range instead ([`Self::id_range_partitions`]).
+    async fn stream_partitions(
+        self: Arc<Self>,
+        tenant: &TenantContext,
+        resource_type: &str,
+        streams: usize,
+        min_per_stream: u64,
+    ) -> StorageResult<Vec<Arc<dyn ReindexSource>>> {
+        if streams < 2 || self.until.is_some() {
+            return Ok(Vec::new());
+        }
+        // The row that makes the slice large enough to split. Its timestamp
+        // is also where the dense part of the slice starts.
+        let threshold = (streams as u64).saturating_mul(min_per_stream).max(1);
+        let Some(dense_start) = self
+            .timestamp_at(tenant, resource_type, threshold.saturating_sub(1), false)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let Some((lo, hi)) = self
+            .split_span(tenant, resource_type, dense_start, min_per_stream)
+            .await?
+        else {
+            return self
+                .id_range_partitions(tenant, resource_type, streams, min_per_stream)
+                .await;
+        };
+
+        let boundaries =
+            crate::search::reindex_split::time_window_boundaries(self.since, lo, hi, streams);
+        if boundaries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut partitions: Vec<Arc<dyn ReindexSource>> = Vec::with_capacity(boundaries.len() + 1);
+        let mut lower = self.since;
+        for upper in boundaries {
+            partitions.push(self.window(lower, Some(upper)));
+            lower = upper;
+        }
+        partitions.push(self.window(lower, None));
+        Ok(partitions)
     }
 
     async fn fetch_resources_by_ids(
@@ -7469,6 +8396,99 @@ impl ReindexSource for SincePostgresReindexSource {
         self.backend
             .fetch_resources_by_ids(tenant, resource_type, ids)
             .await
+    }
+}
+
+impl SincePostgresReindexSource {
+    /// This view's backend narrowed to `[since, until)` instead.
+    fn window(&self, since: DateTime<Utc>, until: Option<DateTime<Utc>>) -> Arc<dyn ReindexSource> {
+        Arc::new(Self {
+            backend: self.backend.clone(),
+            since,
+            until,
+        })
+    }
+
+    /// The `last_updated` of the row `offset` places from the start of this
+    /// view's slice, or from its end when `descending`. `None` when the slice
+    /// has no such row.
+    async fn timestamp_at(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        offset: u64,
+        descending: bool,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        self.backend
+            .probe_reindex_since_timestamp(tenant, resource_type, self.since, offset, descending)
+            .await
+    }
+
+    /// The span of time [`ReindexSource::stream_partitions`] cuts into even
+    /// windows. It runs from `dense_start`, the timestamp of the slice's
+    /// `streams * min_per_stream`-th row, to the timestamp `min_per_stream`
+    /// rows before the slice's end. Leaving the two ends out keeps a few
+    /// early or late rows (an earlier manifest inside the `since` margin,
+    /// say) from stretching the span until most windows are empty; the first
+    /// and last windows are open-ended, so those rows are still read.
+    ///
+    /// When that span is empty, the slice's first and last timestamps are
+    /// used. `None` when those are equal too: every row shares one
+    /// microsecond.
+    async fn split_span(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        dense_start: DateTime<Utc>,
+        min_per_stream: u64,
+    ) -> StorageResult<Option<(DateTime<Utc>, DateTime<Utc>)>> {
+        let dense_end = self
+            .timestamp_at(
+                tenant,
+                resource_type,
+                min_per_stream.saturating_sub(1),
+                true,
+            )
+            .await?;
+        if let Some(dense_end) = dense_end
+            && dense_end > dense_start
+        {
+            return Ok(Some((dense_start, dense_end)));
+        }
+        let first = self.timestamp_at(tenant, resource_type, 0, false).await?;
+        let last = self.timestamp_at(tenant, resource_type, 0, true).await?;
+        Ok(match (first, last) {
+            (Some(first), Some(last)) if last > first => Some((first, last)),
+            _ => None,
+        })
+    }
+
+    /// The type split by id range, for a slice with no span of time to cut.
+    /// Id-range views have no time floor, so they stand in for this view
+    /// only when its slice is the whole type. Empty otherwise, and when the
+    /// type offers no split points.
+    async fn id_range_partitions(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        streams: usize,
+        min_per_stream: u64,
+    ) -> StorageResult<Vec<Arc<dyn ReindexSource>>> {
+        if !self
+            .backend
+            .covers_all_reindex_since(tenant, resource_type, self.since)
+            .await?
+        {
+            return Ok(Vec::new());
+        }
+        let boundaries = self
+            .backend
+            .id_range_boundaries(tenant, resource_type, streams, min_per_stream)
+            .await?;
+        crate::search::reindex::id_ranges_from_boundaries(boundaries, streams)
+            .into_iter()
+            .map(|range| self.backend.clone().with_id_range(range))
+            .collect()
     }
 }
 
@@ -8697,9 +9717,11 @@ impl ReindexTarget for PostgresBackend {
             .collect()
     }
 
-    /// Drops the `search_index` value indexes for the run and builds them
-    /// sorted at its end; see `bulk_index_rebuild.rs` for what is kept, the
-    /// bookkeeping that survives a crash, and the cross-process protocol.
+    /// Drops the `search_index` value indexes for the run (and, with
+    /// `HFS_PG_BULK_INDEX_REBUILD_FTS`, the two `resource_fts` GIN indexes)
+    /// and builds them sorted at its end; see `bulk_index_rebuild.rs` for
+    /// what is kept, the bookkeeping that survives a crash, and the
+    /// cross-process protocol.
     async fn begin_bulk_index_rebuild(&self) -> StorageResult<()> {
         self.begin_bulk_index_rebuild_pg().await
     }
