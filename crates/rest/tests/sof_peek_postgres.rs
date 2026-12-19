@@ -872,7 +872,7 @@ mod sof_peek_postgres_tests {
                 super::sof_peek_library::parse_rfc8941_dict(header)
                     .into_iter()
                     .collect();
-            map.remove("ms");
+            map.remove("elapsed-ms");
             map
         }
 
