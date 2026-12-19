@@ -42,7 +42,7 @@ use super::errors::{self, ErrorKind};
 use super::walk::{
     SchemaSet, WalkCtx, add_schemas_to_set, conforms_to, is_slice_match, validate_node,
 };
-use crate::schema::{Match, Slice, Slicing};
+use crate::schema::{FhirSchema, Match, Slice, Slicing, kind};
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -377,8 +377,13 @@ fn is_capitalized(suffix: &str, type_code: &str) -> bool {
     }
 }
 
-fn profile_leaf(ctx: Option<&WalkCtx<'_>>, item: &Value, expected: &str, _: Reached<'_>) -> bool {
-    profile_matches(ctx, item, expected)
+fn profile_leaf(
+    ctx: Option<&WalkCtx<'_>>,
+    item: &Value,
+    expected: &str,
+    reached: Reached<'_>,
+) -> bool {
+    profile_matches(ctx, item, expected, reached)
 }
 
 fn binding_leaf(ctx: Option<&WalkCtx<'_>>, item: &Value, expected: &str, _: Reached<'_>) -> bool {
@@ -686,7 +691,12 @@ fn json_fhir_types(item: &Value) -> Vec<String> {
     }
 }
 
-fn profile_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, profile: &str) -> bool {
+fn profile_matches(
+    ctx: Option<&WalkCtx<'_>>,
+    item: &Value,
+    profile: &str,
+    reached: Reached<'_>,
+) -> bool {
     if let Some(profiles) = item
         .get("meta")
         .and_then(|m| m.get("profile"))
@@ -715,20 +725,39 @@ fn profile_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, profile: &str) -> bo
         ctx.slice_undecided.set(true);
         return false;
     };
-    let resource_type = item.get("resourceType").and_then(Value::as_str);
-    let of_type = schema.type_.as_deref().is_some_and(|ty| {
-        resource_type == Some(ty) || json_fhir_types(item).iter().any(|t| t == ty)
-    }) || schema
-        .name
-        .as_deref()
-        .is_some_and(|name| resource_type == Some(name));
-    if !of_type {
+    if !profile_type_fits(&schema, item, reached) {
         return false;
     }
     if schema.derivation.as_deref() != Some("constraint") {
         return true;
     }
     conforms_to(ctx, schema, profile, item)
+}
+
+/// Is `item` of the type the profile `schema` constrains?
+///
+/// A resource names its type in `resourceType`. A data type value reached
+/// through a choice key (`valueQuantity`) has the type the key names. Any
+/// other data type value sits in an element with one declared type, which is
+/// where the converter took the profile from (`type.profile`), so a data type
+/// profile is of its type there. Guessing the type from the JSON shape would
+/// read a Quantity with only `system` and `code` as a Coding (#3978); the
+/// guess is left for schemas whose kind is unknown.
+fn profile_type_fits(schema: &FhirSchema, item: &Value, reached: Reached<'_>) -> bool {
+    if let Some(resource_type) = item.get("resourceType").and_then(Value::as_str) {
+        return schema.type_.as_deref() == Some(resource_type)
+            || schema.name.as_deref() == Some(resource_type);
+    }
+    let Some(ty) = schema.type_.as_deref() else {
+        return false;
+    };
+    if let Reached::ChoiceSuffix(suffix) = reached {
+        return is_capitalized(suffix, ty);
+    }
+    match schema.kind.as_deref() {
+        Some(kind::COMPLEX_TYPE | kind::PRIMITIVE_TYPE) => true,
+        _ => json_fhir_types(item).iter().any(|t| t == ty),
+    }
 }
 
 /// A ValueSet canonical (`http://…`, `https://…`, `urn:oid:…`) as opposed to an
@@ -824,6 +853,79 @@ mod slice_match_tests {
             &json!({ "system": "http://x", "value": "1" })
         ));
         assert!(!slice_matches(&s, &json!({ "system": "http://y" })));
+    }
+
+    fn data_type_profile(ty: &str) -> FhirSchema {
+        FhirSchema {
+            kind: Some(kind::COMPLEX_TYPE.to_string()),
+            type_: Some(ty.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// #3978: a Quantity with only `system` and `code` looks like a Coding.
+    /// In an element declared Quantity it is a Quantity all the same.
+    #[test]
+    fn a_data_type_profile_takes_its_declared_type_not_the_json_shape() {
+        let quantity = data_type_profile("Quantity");
+        let ucum_only = json!({ "system": "http://unitsofmeasure.org", "code": "mg" });
+        assert!(profile_type_fits(&quantity, &ucum_only, Reached::Direct));
+        assert!(profile_type_fits(
+            &quantity,
+            &ucum_only,
+            Reached::Key("low")
+        ));
+        assert!(profile_type_fits(
+            &quantity,
+            &ucum_only,
+            Reached::ChoiceSuffix("Quantity")
+        ));
+    }
+
+    #[test]
+    fn a_choice_key_decides_the_type_of_a_data_type_value() {
+        let quantity = data_type_profile("Quantity");
+        // `valueCoding` is a Coding even when it could pass for a Quantity.
+        assert!(!profile_type_fits(
+            &quantity,
+            &json!({ "system": "http://unitsofmeasure.org", "code": "mg" }),
+            Reached::ChoiceSuffix("Coding")
+        ));
+        assert!(!profile_type_fits(
+            &quantity,
+            &json!("5 mg"),
+            Reached::ChoiceSuffix("String")
+        ));
+    }
+
+    #[test]
+    fn a_resource_profile_needs_the_resource_type() {
+        let patient = FhirSchema {
+            kind: Some(kind::RESOURCE.to_string()),
+            type_: Some("Patient".to_string()),
+            ..Default::default()
+        };
+        assert!(profile_type_fits(
+            &patient,
+            &json!({ "resourceType": "Patient" }),
+            Reached::Direct
+        ));
+        assert!(!profile_type_fits(
+            &patient,
+            &json!({ "resourceType": "Group" }),
+            Reached::Direct
+        ));
+        assert!(!profile_type_fits(
+            &patient,
+            &json!({ "reference": "Patient/1" }),
+            Reached::Key("subject")
+        ));
+        // A data type profile does not take a resource either.
+        assert!(!profile_type_fits(
+            &data_type_profile("Quantity"),
+            &json!({ "resourceType": "Patient" }),
+            Reached::Direct
+        ));
     }
 
     #[test]
