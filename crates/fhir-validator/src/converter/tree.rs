@@ -436,6 +436,12 @@ fn apply_choice(parent: &mut Node, base_name: &str, ed: &Ed, warnings: &mut Vec<
             .or_insert_with(|| Node::new(branch_name));
         branch.schema.type_ = Some(code);
         branch.schema.choice_of = Some(base_name.to_string());
+        // A profile discriminator reads `type.profile` off the branch. A
+        // choice element (`value[x]`) is the usual place an extension value
+        // is constrained, and that profile never reaches a non-choice element.
+        if !t.profile.is_empty() {
+            branch.type_profiles = t.profile.clone();
+        }
         if !t.target_profile.is_empty() {
             branch.schema.refers = Some(t.target_profile.clone());
         }

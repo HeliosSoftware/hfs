@@ -3185,14 +3185,6 @@
       "reason": "Genuine defect in the published example, not an engine bug: `ImagingStudy.procedure.reference` points to type Procedure, and the element allows only PlanDefinition, ActivityDefinition. Reported since #3612 enforces reference target types."
     },
     {
-      "file": "questionnaireresponse-example-f201-lifelines.json",
-      "issues": 1,
-      "kinds": [
-        "required"
-      ],
-      "reason": "Genuine defect in the published example, not an engine bug: R5 makes `QuestionnaireResponse.questionnaire` 1..1 and the example omits it."
-    },
-    {
       "file": "transport-example.json",
       "issues": 2,
       "kinds": [
