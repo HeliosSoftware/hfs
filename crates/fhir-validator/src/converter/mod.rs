@@ -25,7 +25,7 @@
 //! | extension slice + type profile | parent `extensions` sugar |
 //! | `binding` | `{valueSet, strength}` carried for all strengths |
 //! | `constraint[]` | `constraints` map (`ele-1`/`ext-1` dropped off non-root elements — they are enforced once via the `Element`/`Extension` type schemas) |
-//! | `fixed[x]` / `pattern[x]` | `fixed` / `pattern` |
+//! | `fixed[x]` / `pattern[x]` | `fixed` / `pattern` (on a multi-type choice, only the branches of the keyword's type stay in `choices`) |
 //! | `type[].targetProfile` | `refers` |
 //! | primitive `<t>.value` regex extension | schema `regex` |
 //!
