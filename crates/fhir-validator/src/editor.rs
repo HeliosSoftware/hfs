@@ -197,7 +197,22 @@ fn merged_elements_at(
 
     if let Some(elements) = &schema.elements {
         for (name, element) in elements {
-            out.insert(name.clone(), Arc::clone(element));
+            // A profile that constrains a choice group without restating its
+            // types has a declarer with no `choices`; the branch list stays
+            // the inherited one.
+            let inherited_choices = match out.get(name) {
+                Some(inherited) if element.choices.is_none() => inherited.choices.clone(),
+                _ => None,
+            };
+            let element = match inherited_choices {
+                Some(choices) => {
+                    let mut merged = (**element).clone();
+                    merged.choices = Some(choices);
+                    Arc::new(merged)
+                }
+                None => Arc::clone(element),
+            };
+            out.insert(name.clone(), element);
         }
     }
 
