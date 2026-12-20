@@ -44,8 +44,8 @@ use helios_persistence::core::patient_compartment::PatientCompartmentMatcher;
 use helios_persistence::error::{ResourceError, StorageError};
 use helios_persistence::search::SearchParameterRegistry;
 use helios_persistence::types::{
-    CompartmentMembership, SearchParamType, SearchParameter, SearchPrefix, SearchQuery,
-    SearchValue, StoredResource,
+    CompartmentMembership, ContainedMode, SearchParamType, SearchParameter, SearchPrefix,
+    SearchQuery, SearchValue, StoredResource,
 };
 use parking_lot::RwLock;
 use serde_json::Value;
@@ -223,8 +223,7 @@ impl PatientCompartment {
             return Ok(());
         };
         if query.resource_type == "Patient" {
-            pin_to_patient(query, patient_id);
-            return Ok(());
+            return self.pin_to_patient(query, patient_id);
         }
         let params = helios_fhir::get_compartment_params(version, "Patient", &query.resource_type);
         if params.is_empty() {
@@ -277,8 +276,31 @@ impl PatientCompartment {
             ));
         }
         if query.resource_type == "Patient" {
-            pin_to_patient(query, patient_id);
+            self.pin_to_patient(query, patient_id)?;
         }
+        Ok(())
+    }
+
+    /// Pins a Patient query to the launch patient's id. The extra `_id`
+    /// parameter is ANDed with any the client sent, so `_id=<other>` matches
+    /// nothing rather than leaking.
+    ///
+    /// A `_contained` search is refused with `403`: there `_id` names a
+    /// contained resource by its *local* id, so the pin would select whichever
+    /// contained Patient happens to carry the launch patient's id, in any
+    /// resource of the tenant, and no contained Patient is the launch patient.
+    fn pin_to_patient(&self, query: &mut SearchQuery, patient_id: &str) -> RestResult<()> {
+        if query.contained != ContainedMode::Off {
+            return Err(self.outside_compartment(
+                "search on contained Patient resources is not permitted: the token's patient/ scope is confined to the launch patient, which is not a contained resource".to_string(),
+            ));
+        }
+        query.parameters.push(SearchParameter {
+            name: "_id".to_string(),
+            param_type: SearchParamType::Token,
+            values: vec![SearchValue::new(SearchPrefix::Eq, patient_id)],
+            ..Default::default()
+        });
         Ok(())
     }
 
@@ -306,18 +328,6 @@ impl PatientCompartment {
     pub fn outside_compartment(&self, message: String) -> RestError {
         RestError::Forbidden { message }
     }
-}
-
-/// Pins a Patient query to one patient's id. The extra `_id` parameter is
-/// ANDed with any the client sent, so `_id=<other>` matches nothing rather
-/// than leaking.
-fn pin_to_patient(query: &mut SearchQuery, patient_id: &str) {
-    query.parameters.push(SearchParameter {
-        name: "_id".to_string(),
-        param_type: SearchParamType::Token,
-        values: vec![SearchValue::new(SearchPrefix::Eq, patient_id)],
-        ..Default::default()
-    });
 }
 
 impl<S> FromRequestParts<S> for PatientCompartment

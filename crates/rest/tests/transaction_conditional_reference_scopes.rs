@@ -386,3 +386,48 @@ async fn an_unrestricted_caller_resolves_a_has_reference() {
         .json();
     assert_eq!(created["subject"]["reference"], "Patient/p1", "{created}");
 }
+
+/// `_contained` is a result parameter: a conditional reference names a
+/// top-level resource of its type, never the resource of another type that
+/// contains a match (GHSA-hjqv-wmqg-j54h).
+#[tokio::test]
+async fn contained_does_not_resolve_a_reference_to_the_container() {
+    let server = server();
+    let response = server
+        .put("/Organization/org1")
+        .add_header(AUTHORIZATION, bearer(SYSTEM))
+        .json(&json!({
+            "resourceType": "Organization",
+            "id": "org1",
+            "name": "Container",
+            "contained": [{
+                "resourceType": "Patient",
+                "id": "c1",
+                "identifier": [{"system": "https://example.org/mrn", "value": "77777"}],
+                "managingOrganization": {"reference": "#"}
+            }]
+        }))
+        .await;
+    assert!(response.status_code().is_success(), "{}", response.text());
+
+    for token in [OBS_CREATE_PATIENT_SEARCH, SYSTEM] {
+        let response = post_transaction(
+            &server,
+            token,
+            "Patient?identifier=https://example.org/mrn|77777&_contained=true",
+        )
+        .await;
+        assert_eq!(
+            response.status_code(),
+            StatusCode::BAD_REQUEST,
+            "{token}: {}",
+            response.text()
+        );
+        assert!(
+            response.text().contains("matches no existing resource"),
+            "{token}: {}",
+            response.text()
+        );
+    }
+    assert_eq!(observation_count(&server).await, 0);
+}

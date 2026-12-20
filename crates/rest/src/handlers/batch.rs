@@ -4246,6 +4246,13 @@ where
         };
         // Confined before the chains are resolved, as a type search is.
         let mut query = query;
+        // A conditional reference names a top-level resource of its type.
+        // `_contained` would resolve it to whatever resource contains a
+        // match, of any type and outside the token's grants
+        // (GHSA-hjqv-wmqg-j54h); it is a result parameter, ignored here as
+        // the other conditional criteria ignore it.
+        query.contained = helios_persistence::types::ContainedMode::Off;
+        query.contained_return = helios_persistence::types::ContainedReturn::Container;
         compartments
             .get(resource_type)
             .expect("judged above")
