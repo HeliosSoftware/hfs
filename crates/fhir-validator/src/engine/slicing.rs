@@ -42,7 +42,7 @@ use super::errors::{self, ErrorKind};
 use super::walk::{
     SchemaSet, WalkCtx, add_schemas_to_set, conforms_to, is_slice_match, validate_node,
 };
-use crate::schema::{Match, Slice, Slicing};
+use crate::schema::{FhirSchema, Match, Slice, Slicing, kind};
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -68,10 +68,15 @@ struct LayerMark {
 
 /// Run the slicing pass over an array element. Returns the indices of items
 /// that were already fully validated (consumed) here.
+///
+/// `sidecar` is the parallel `_name` array when the element is a primitive:
+/// in JSON a primitive item's `id` and `extension` live there, at the same
+/// index, so the `extension` and `exists` matchers read them from it (#3974).
 pub(super) fn validate_slices(
     ctx: &mut WalkCtx<'_>,
     elset: &SchemaSet,
     items: &[Value],
+    sidecar: Option<&[Value]>,
 ) -> HashSet<usize> {
     let slicings: Vec<Slicing> = elset.schemas().filter_map(|s| s.slicing.clone()).collect();
     if slicings.is_empty() {
@@ -87,6 +92,10 @@ pub(super) fn validate_slices(
         let mut undecided_slices: HashSet<String> = HashSet::new();
         let mut undecided_items: Vec<bool> = vec![false; items.len()];
         for (index, item) in items.iter().enumerate() {
+            let item = SliceItem {
+                value: item,
+                element: sidecar.and_then(|side| side.get(index)),
+            };
             for (name, slice) in &slicing.slices {
                 if name == DEFAULT_SLICE {
                     continue;
@@ -250,7 +259,7 @@ fn slice_matches_with_reslice(
     ctx: &WalkCtx<'_>,
     slicing: &Slicing,
     slice: &Slice,
-    item: &Value,
+    item: SliceItem<'_>,
 ) -> bool {
     if let Some(parent) = &slice.reslice {
         let Some(parent_slice) = slicing.slices.get(parent) else {
@@ -275,11 +284,39 @@ fn slice_matches_with_reslice(
 /// Editor and tests: match without a walk context (no profile-schema lookup,
 /// no `resolve-ref`).
 pub(crate) fn slice_matches(slice: &Slice, item: &Value) -> bool {
-    slice_matches_opt(None, slice, item)
+    slice_matches_opt(
+        None,
+        slice,
+        SliceItem {
+            value: item,
+            element: None,
+        },
+    )
 }
 
-fn slice_matches_ctx(ctx: &WalkCtx<'_>, slice: &Slice, item: &Value) -> bool {
+fn slice_matches_ctx(ctx: &WalkCtx<'_>, slice: &Slice, item: SliceItem<'_>) -> bool {
     slice_matches_opt(Some(ctx), slice, item)
+}
+
+/// One item of a sliced array, with the `_name` sidecar entry at its index
+/// when the element is a primitive.
+#[derive(Clone, Copy)]
+struct SliceItem<'a> {
+    value: &'a Value,
+    element: Option<&'a Value>,
+}
+
+impl<'a> SliceItem<'a> {
+    /// Where the item's Element part (`id`, `extension`) lives: the item
+    /// itself when it is an object, else its sidecar entry. A primitive
+    /// with no sidecar entry has none (`null`).
+    fn element_part(self) -> &'a Value {
+        if self.value.is_object() {
+            self.value
+        } else {
+            self.element.unwrap_or(&Value::Null)
+        }
+    }
 }
 
 /// Does an item belong to a slice?
@@ -288,7 +325,8 @@ fn slice_matches_ctx(ctx: &WalkCtx<'_>, slice: &Slice, item: &Value) -> bool {
 /// schema carries `pattern`/`fixed`. A `match` with no `value` matches
 /// everything (lodash `_.isMatch` semantics for an empty source). `type_`
 /// defaults to `pattern` when absent.
-fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, item: &Value) -> bool {
+fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, slice_item: SliceItem<'_>) -> bool {
+    let item = slice_item.value;
     if let Some(match_) = &slice.match_ {
         let resolve_ref = match_.resolve_ref == Some(true);
         let Some(value) = match_.value.as_ref() else {
@@ -302,9 +340,9 @@ fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, item: &Value) -> 
             "type" => typed_match(ctx, item, value, resolve_ref, type_leaf, Reached::Direct),
             "profile" => typed_match(ctx, item, value, resolve_ref, profile_leaf, Reached::Direct),
             "binding" => typed_match(ctx, item, value, resolve_ref, binding_leaf, Reached::Direct),
-            "exists" => exists_matches(item, value),
-            "extension" => extension_matches(item, value),
-            "all" => all_matches(ctx, value, item),
+            "exists" => exists_matches(slice_item, value),
+            "extension" => extension_matches(slice_item.element_part(), value),
+            "all" => all_matches(ctx, value, slice_item),
             _ => false,
         };
     }
@@ -377,15 +415,20 @@ fn is_capitalized(suffix: &str, type_code: &str) -> bool {
     }
 }
 
-fn profile_leaf(ctx: Option<&WalkCtx<'_>>, item: &Value, expected: &str, _: Reached<'_>) -> bool {
-    profile_matches(ctx, item, expected)
+fn profile_leaf(
+    ctx: Option<&WalkCtx<'_>>,
+    item: &Value,
+    expected: &str,
+    reached: Reached<'_>,
+) -> bool {
+    profile_matches(ctx, item, expected, reached)
 }
 
 fn binding_leaf(ctx: Option<&WalkCtx<'_>>, item: &Value, expected: &str, _: Reached<'_>) -> bool {
     binding_matches(ctx, item, expected)
 }
 
-fn all_matches(ctx: Option<&WalkCtx<'_>>, spec: &Value, item: &Value) -> bool {
+fn all_matches(ctx: Option<&WalkCtx<'_>>, spec: &Value, item: SliceItem<'_>) -> bool {
     let Some(parts) = spec.as_array() else {
         return false;
     };
@@ -558,7 +601,9 @@ fn reference_hits(reference: &str, candidate: &Value) -> bool {
 }
 
 /// `exists` matcher: every `{path, exists}` entry must hold on the item.
-fn exists_matches(item: &Value, spec: &Value) -> bool {
+/// An empty path tests the item itself; any other path starts at its
+/// Element part, which for a primitive is the sidecar entry.
+fn exists_matches(item: SliceItem<'_>, spec: &Value) -> bool {
     let Some(entries) = spec.as_array() else {
         return false;
     };
@@ -567,7 +612,14 @@ fn exists_matches(item: &Value, spec: &Value) -> bool {
         entry
             .get("path")
             .and_then(Value::as_array)
-            .is_some_and(|path| path_exists(item, path) == expected)
+            .is_some_and(|path| {
+                let start = if path.is_empty() {
+                    item.value
+                } else {
+                    item.element_part()
+                };
+                path_exists(start, path) == expected
+            })
     })
 }
 
@@ -706,7 +758,12 @@ fn json_fhir_types(item: &Value) -> Vec<String> {
     }
 }
 
-fn profile_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, profile: &str) -> bool {
+fn profile_matches(
+    ctx: Option<&WalkCtx<'_>>,
+    item: &Value,
+    profile: &str,
+    reached: Reached<'_>,
+) -> bool {
     if let Some(profiles) = item
         .get("meta")
         .and_then(|m| m.get("profile"))
@@ -735,20 +792,39 @@ fn profile_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, profile: &str) -> bo
         ctx.slice_undecided.set(true);
         return false;
     };
-    let resource_type = item.get("resourceType").and_then(Value::as_str);
-    let of_type = schema.type_.as_deref().is_some_and(|ty| {
-        resource_type == Some(ty) || json_fhir_types(item).iter().any(|t| t == ty)
-    }) || schema
-        .name
-        .as_deref()
-        .is_some_and(|name| resource_type == Some(name));
-    if !of_type {
+    if !profile_type_fits(&schema, item, reached) {
         return false;
     }
     if schema.derivation.as_deref() != Some("constraint") {
         return true;
     }
     conforms_to(ctx, schema, profile, item)
+}
+
+/// Is `item` of the type the profile `schema` constrains?
+///
+/// A resource names its type in `resourceType`. A data type value reached
+/// through a choice key (`valueQuantity`) has the type the key names. Any
+/// other data type value sits in an element with one declared type, which is
+/// where the converter took the profile from (`type.profile`), so a data type
+/// profile is of its type there. Guessing the type from the JSON shape would
+/// read a Quantity with only `system` and `code` as a Coding (#3978); the
+/// guess is left for schemas whose kind is unknown.
+fn profile_type_fits(schema: &FhirSchema, item: &Value, reached: Reached<'_>) -> bool {
+    if let Some(resource_type) = item.get("resourceType").and_then(Value::as_str) {
+        return schema.type_.as_deref() == Some(resource_type)
+            || schema.name.as_deref() == Some(resource_type);
+    }
+    let Some(ty) = schema.type_.as_deref() else {
+        return false;
+    };
+    if let Reached::ChoiceSuffix(suffix) = reached {
+        return is_capitalized(suffix, ty);
+    }
+    match schema.kind.as_deref() {
+        Some(kind::COMPLEX_TYPE | kind::PRIMITIVE_TYPE) => true,
+        _ => json_fhir_types(item).iter().any(|t| t == ty),
+    }
 }
 
 /// A ValueSet canonical (`http://…`, `https://…`, `urn:oid:…`) as opposed to an
@@ -844,6 +920,79 @@ mod slice_match_tests {
             &json!({ "system": "http://x", "value": "1" })
         ));
         assert!(!slice_matches(&s, &json!({ "system": "http://y" })));
+    }
+
+    fn data_type_profile(ty: &str) -> FhirSchema {
+        FhirSchema {
+            kind: Some(kind::COMPLEX_TYPE.to_string()),
+            type_: Some(ty.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// #3978: a Quantity with only `system` and `code` looks like a Coding.
+    /// In an element declared Quantity it is a Quantity all the same.
+    #[test]
+    fn a_data_type_profile_takes_its_declared_type_not_the_json_shape() {
+        let quantity = data_type_profile("Quantity");
+        let ucum_only = json!({ "system": "http://unitsofmeasure.org", "code": "mg" });
+        assert!(profile_type_fits(&quantity, &ucum_only, Reached::Direct));
+        assert!(profile_type_fits(
+            &quantity,
+            &ucum_only,
+            Reached::Key("low")
+        ));
+        assert!(profile_type_fits(
+            &quantity,
+            &ucum_only,
+            Reached::ChoiceSuffix("Quantity")
+        ));
+    }
+
+    #[test]
+    fn a_choice_key_decides_the_type_of_a_data_type_value() {
+        let quantity = data_type_profile("Quantity");
+        // `valueCoding` is a Coding even when it could pass for a Quantity.
+        assert!(!profile_type_fits(
+            &quantity,
+            &json!({ "system": "http://unitsofmeasure.org", "code": "mg" }),
+            Reached::ChoiceSuffix("Coding")
+        ));
+        assert!(!profile_type_fits(
+            &quantity,
+            &json!("5 mg"),
+            Reached::ChoiceSuffix("String")
+        ));
+    }
+
+    #[test]
+    fn a_resource_profile_needs_the_resource_type() {
+        let patient = FhirSchema {
+            kind: Some(kind::RESOURCE.to_string()),
+            type_: Some("Patient".to_string()),
+            ..Default::default()
+        };
+        assert!(profile_type_fits(
+            &patient,
+            &json!({ "resourceType": "Patient" }),
+            Reached::Direct
+        ));
+        assert!(!profile_type_fits(
+            &patient,
+            &json!({ "resourceType": "Group" }),
+            Reached::Direct
+        ));
+        assert!(!profile_type_fits(
+            &patient,
+            &json!({ "reference": "Patient/1" }),
+            Reached::Key("subject")
+        ));
+        // A data type profile does not take a resource either.
+        assert!(!profile_type_fits(
+            &data_type_profile("Quantity"),
+            &json!({ "resourceType": "Patient" }),
+            Reached::Direct
+        ));
     }
 
     #[test]

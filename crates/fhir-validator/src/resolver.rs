@@ -9,8 +9,25 @@ use crate::schema::FhirSchema;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Drop a FHIR `|version` suffix (`url|4.0.1` → `url`).
+///
+/// The IG Publisher's `pin-canonicals` parameter rewrites a canonical to
+/// `url|version` when an IG is published with `pin-all` (the tools IG
+/// recommends it; the default is `pin-none`). The registry indexes the core
+/// packs under the unversioned canonical, so lookup accepts both. An exact
+/// key still wins. A `#fragment` with no `|` is left intact; a fragment after
+/// the version is dropped with it, because the registry keys schemas rather
+/// than elements.
+pub fn strip_canonical_version(reference: &str) -> &str {
+    match reference.split_once('|') {
+        Some((url, _)) => url,
+        None => reference,
+    }
+}
+
 /// Resolves a schema reference — a bare name (`"Patient"`) or a canonical URL
-/// (`"http://hl7.org/fhir/StructureDefinition/Patient"`) — to a schema.
+/// (`"http://hl7.org/fhir/StructureDefinition/Patient"`, with or without a
+/// `|version` suffix) — to a schema.
 pub trait SchemaResolver: Send + Sync {
     /// Returns the schema, or `None` if the reference is unknown.
     fn resolve(&self, reference: &str) -> Option<Arc<FhirSchema>>;
@@ -138,7 +155,15 @@ impl SchemaRegistry {
 
 impl SchemaResolver for SchemaRegistry {
     fn resolve(&self, reference: &str) -> Option<Arc<FhirSchema>> {
-        self.map.get(reference).cloned()
+        if let Some(schema) = self.map.get(reference) {
+            return Some(Arc::clone(schema));
+        }
+        let bare = strip_canonical_version(reference);
+        if bare != reference {
+            self.map.get(bare).cloned()
+        } else {
+            None
+        }
     }
 }
 
@@ -188,6 +213,51 @@ mod tests {
         assert!(Arc::ptr_eq(&by_key, &by_url));
         assert!(Arc::ptr_eq(&by_key, &by_name));
         assert!(reg.resolve("nope").is_none());
+    }
+
+    #[test]
+    fn resolves_versioned_canonical_to_unversioned_url() {
+        let mut reg = SchemaRegistry::new();
+        reg.insert(named("Patient"));
+        let bare = reg
+            .resolve("http://example.org/Patient")
+            .expect("unversioned");
+        let versioned = reg
+            .resolve("http://example.org/Patient|4.0.1")
+            .expect("versioned canonical");
+        assert!(Arc::ptr_eq(&bare, &versioned));
+        // `url|version#fragment` names an element of the pinned definition.
+        // The registry keys schemas, so the fragment is dropped with the version.
+        assert!(
+            reg.resolve("http://example.org/Patient|4.0.1#Patient.id")
+                .is_some()
+        );
+        assert!(reg.resolve("http://example.org/missing|4.0.1").is_none());
+        // A fragment with no version is a different key, not a version suffix.
+        assert!(
+            reg.resolve("http://example.org/Patient#Patient.id")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_exact_versioned_key_wins_over_the_unversioned_fallback() {
+        let mut reg = SchemaRegistry::new();
+        reg.insert(named("Patient"));
+        assert!(reg.insert_by_url(FhirSchema {
+            name: Some("Patient401".to_string()),
+            url: Some("http://example.org/Patient|4.0.1".to_string()),
+            ..Default::default()
+        }));
+        assert_eq!(
+            reg.resolve("http://example.org/Patient|4.0.1")
+                .and_then(|s| s.name.clone())
+                .as_deref(),
+            Some("Patient401")
+        );
+        let bare = reg.resolve("http://example.org/Patient").unwrap();
+        let other = reg.resolve("http://example.org/Patient|4.0.2").unwrap();
+        assert!(Arc::ptr_eq(&bare, &other));
     }
 
     #[test]
