@@ -68,10 +68,15 @@ struct LayerMark {
 
 /// Run the slicing pass over an array element. Returns the indices of items
 /// that were already fully validated (consumed) here.
+///
+/// `sidecar` is the parallel `_name` array when the element is a primitive:
+/// in JSON a primitive item's `id` and `extension` live there, at the same
+/// index, so the `extension` and `exists` matchers read them from it (#3974).
 pub(super) fn validate_slices(
     ctx: &mut WalkCtx<'_>,
     elset: &SchemaSet,
     items: &[Value],
+    sidecar: Option<&[Value]>,
 ) -> HashSet<usize> {
     let slicings: Vec<Slicing> = elset.schemas().filter_map(|s| s.slicing.clone()).collect();
     if slicings.is_empty() {
@@ -87,6 +92,10 @@ pub(super) fn validate_slices(
         let mut undecided_slices: HashSet<String> = HashSet::new();
         let mut undecided_items: Vec<bool> = vec![false; items.len()];
         for (index, item) in items.iter().enumerate() {
+            let item = SliceItem {
+                value: item,
+                element: sidecar.and_then(|side| side.get(index)),
+            };
             for (name, slice) in &slicing.slices {
                 if name == DEFAULT_SLICE {
                     continue;
@@ -250,7 +259,7 @@ fn slice_matches_with_reslice(
     ctx: &WalkCtx<'_>,
     slicing: &Slicing,
     slice: &Slice,
-    item: &Value,
+    item: SliceItem<'_>,
 ) -> bool {
     if let Some(parent) = &slice.reslice {
         let Some(parent_slice) = slicing.slices.get(parent) else {
@@ -275,11 +284,39 @@ fn slice_matches_with_reslice(
 /// Editor and tests: match without a walk context (no profile-schema lookup,
 /// no `resolve-ref`).
 pub(crate) fn slice_matches(slice: &Slice, item: &Value) -> bool {
-    slice_matches_opt(None, slice, item)
+    slice_matches_opt(
+        None,
+        slice,
+        SliceItem {
+            value: item,
+            element: None,
+        },
+    )
 }
 
-fn slice_matches_ctx(ctx: &WalkCtx<'_>, slice: &Slice, item: &Value) -> bool {
+fn slice_matches_ctx(ctx: &WalkCtx<'_>, slice: &Slice, item: SliceItem<'_>) -> bool {
     slice_matches_opt(Some(ctx), slice, item)
+}
+
+/// One item of a sliced array, with the `_name` sidecar entry at its index
+/// when the element is a primitive.
+#[derive(Clone, Copy)]
+struct SliceItem<'a> {
+    value: &'a Value,
+    element: Option<&'a Value>,
+}
+
+impl<'a> SliceItem<'a> {
+    /// Where the item's Element part (`id`, `extension`) lives: the item
+    /// itself when it is an object, else its sidecar entry. A primitive
+    /// with no sidecar entry has none (`null`).
+    fn element_part(self) -> &'a Value {
+        if self.value.is_object() {
+            self.value
+        } else {
+            self.element.unwrap_or(&Value::Null)
+        }
+    }
 }
 
 /// Does an item belong to a slice?
@@ -288,7 +325,8 @@ fn slice_matches_ctx(ctx: &WalkCtx<'_>, slice: &Slice, item: &Value) -> bool {
 /// schema carries `pattern`/`fixed`. A `match` with no `value` matches
 /// everything (lodash `_.isMatch` semantics for an empty source). `type_`
 /// defaults to `pattern` when absent.
-fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, item: &Value) -> bool {
+fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, slice_item: SliceItem<'_>) -> bool {
+    let item = slice_item.value;
     if let Some(match_) = &slice.match_ {
         let resolve_ref = match_.resolve_ref == Some(true);
         let Some(value) = match_.value.as_ref() else {
@@ -302,9 +340,9 @@ fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, item: &Value) -> 
             "type" => typed_match(ctx, item, value, resolve_ref, type_leaf, Reached::Direct),
             "profile" => typed_match(ctx, item, value, resolve_ref, profile_leaf, Reached::Direct),
             "binding" => typed_match(ctx, item, value, resolve_ref, binding_leaf, Reached::Direct),
-            "exists" => exists_matches(item, value),
-            "extension" => extension_matches(item, value),
-            "all" => all_matches(ctx, value, item),
+            "exists" => exists_matches(slice_item, value),
+            "extension" => extension_matches(slice_item.element_part(), value),
+            "all" => all_matches(ctx, value, slice_item),
             _ => false,
         };
     }
@@ -390,7 +428,7 @@ fn binding_leaf(ctx: Option<&WalkCtx<'_>>, item: &Value, expected: &str, _: Reac
     binding_matches(ctx, item, expected)
 }
 
-fn all_matches(ctx: Option<&WalkCtx<'_>>, spec: &Value, item: &Value) -> bool {
+fn all_matches(ctx: Option<&WalkCtx<'_>>, spec: &Value, item: SliceItem<'_>) -> bool {
     let Some(parts) = spec.as_array() else {
         return false;
     };
@@ -543,7 +581,9 @@ fn reference_hits(reference: &str, candidate: &Value) -> bool {
 }
 
 /// `exists` matcher: every `{path, exists}` entry must hold on the item.
-fn exists_matches(item: &Value, spec: &Value) -> bool {
+/// An empty path tests the item itself; any other path starts at its
+/// Element part, which for a primitive is the sidecar entry.
+fn exists_matches(item: SliceItem<'_>, spec: &Value) -> bool {
     let Some(entries) = spec.as_array() else {
         return false;
     };
@@ -552,7 +592,14 @@ fn exists_matches(item: &Value, spec: &Value) -> bool {
         entry
             .get("path")
             .and_then(Value::as_array)
-            .is_some_and(|path| path_exists(item, path) == expected)
+            .is_some_and(|path| {
+                let start = if path.is_empty() {
+                    item.value
+                } else {
+                    item.element_part()
+                };
+                path_exists(start, path) == expected
+            })
     })
 }
 
