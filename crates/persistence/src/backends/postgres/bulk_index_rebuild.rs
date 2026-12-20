@@ -343,6 +343,81 @@ impl PostgresBackend {
         result
     }
 
+    /// Coordinates startup deferred-index healing and the opt-in covering
+    /// reference index upgrade (`HFS_PG_COVERING_REFERENCE_INDEX`) under one
+    /// exclusive bulk-index-rebuild advisory lock.
+    ///
+    /// - If another process holds the bulk-rebuild window (shared or exclusive
+    ///   lock), logs a warning and returns `Ok(None)` so startup skips the
+    ///   covering upgrade without interfering with the active rebuild.
+    /// - If the exclusive lock is acquired and `search_index_deferred_indexes`
+    ///   has pending rows (for example from a crashed rebuild or an
+    ///   end-of-rebuild interleaving), rebuilds those deferred indexes while
+    ///   still holding the exclusive lock, releases the session, logs a
+    ///   warning, and returns `Ok(None)` so the covering upgrade is skipped
+    ///   for this startup without stranding deferred indexes.
+    /// - Otherwise returns `Ok(Some(session))`; the caller holds that session
+    ///   across schema initialization so no bulk index rebuild can drop
+    ///   `search_index` indexes concurrently with the covering upgrade.
+    ///   Dropping the returned `ClientWrapper` closes the out-of-pool session
+    ///   and structurally releases the lock on every exit path.
+    pub(super) async fn prepare_covering_reference_index_upgrade(
+        &self,
+    ) -> StorageResult<Option<deadpool_postgres::ClientWrapper>> {
+        let session = self.bulk_rebuild_session().await?;
+        if !Self::try_exclusive_bulk_rebuild_lock(&*session).await? {
+            tracing::warn!(
+                "covering reference index skipped: another bulk index rebuild holds the \
+                 search_index window"
+            );
+            drop(session);
+            return Ok(None);
+        }
+
+        let table_exists: bool = session
+            .query_one(
+                "SELECT to_regclass('search_index_deferred_indexes') IS NOT NULL",
+                &[],
+            )
+            .await
+            .map_err(|e| internal_error(format!("covering reference index lock check: {e}")))?
+            .get(0);
+
+        if table_exists {
+            let has_pending: bool = session
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM search_index_deferred_indexes)",
+                    &[],
+                )
+                .await
+                .map_err(|e| {
+                    internal_error(format!("covering reference index deferred check: {e}"))
+                })?
+                .get(0);
+
+            if has_pending {
+                let started = std::time::Instant::now();
+                let rebuilt = self.rebuild_deferred_search_indexes().await;
+                let _ = session.batch_execute(&lock_sql("pg_advisory_unlock")).await;
+                drop(session);
+                return match rebuilt {
+                    Ok(built) => {
+                        tracing::warn!(
+                            built,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "bulk index rebuild: rebuilt pending deferred search_index indexes; \
+                             skipping covering reference index upgrade for this startup"
+                        );
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+        }
+
+        Ok(Some(session))
+    }
+
     /// `ReindexTarget::begin_bulk_index_rebuild` for PostgreSQL.
     pub(crate) async fn begin_bulk_index_rebuild_pg(&self) -> StorageResult<()> {
         if self.is_search_offloaded() {
