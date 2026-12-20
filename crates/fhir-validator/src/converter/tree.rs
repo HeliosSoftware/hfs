@@ -415,6 +415,8 @@ pub(super) fn apply_constraints(schema: &mut FhirSchema, constraints: &[EdConstr
 
 /// Expand `foo[x]`: parent gets a `choices` declarer plus one branch element
 /// per type, each carrying the value-level keywords of the `[x]` ED.
+/// An ED without `type` (the types are inherited) narrows nothing: its
+/// keywords land on the declarer and apply to the branch that is present.
 fn apply_choice(parent: &mut Node, base_name: &str, ed: &Ed, warnings: &mut Vec<String>) {
     if ed.max.as_deref() == Some("0") {
         push_unique(&mut parent.schema.excluded, base_name);
@@ -422,6 +424,20 @@ fn apply_choice(parent: &mut Node, base_name: &str, ed: &Ed, warnings: &mut Vec<
     }
     if ed.min.unwrap_or(0) >= 1 {
         push_unique(&mut parent.schema.required, base_name);
+    }
+
+    // No `type` on the ED: a differential that constrains the choice without
+    // restating the types it inherits. The branches are unknown here, so the
+    // value-level keywords go on the declarer, which the engine joins to
+    // whichever branch the data carries. No `choices` list is written: an
+    // empty one would exclude every branch (#4007).
+    if ed.types.is_empty() {
+        let declarer = parent
+            .children
+            .entry(base_name.to_string())
+            .or_insert_with(|| Node::new(base_name.to_string()));
+        apply_value_keywords(&mut declarer.schema, ed, warnings);
+        return;
     }
 
     let mut branch_names = Vec::new();

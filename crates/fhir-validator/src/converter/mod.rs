@@ -17,6 +17,7 @@
 //! | `min >= 1` | parent `required` (choice base name for `foo[x]`) |
 //! | `base.max` (else `max`) `*`/`>1` | `array: true` + numeric `min`/`max` |
 //! | multi-type / `foo[x]` | `choices` declarer + one `choiceOf` branch per type |
+//! | `foo[x]` without `type` (types inherited) | value-level keywords on the declarer, no `choices` list |
 //! | `contentReference: "#A.b"` | `elementReference: ["A", "elements", "b"]` |
 //! | `contentReference: "<url>#A.b"` | `elementReference: ["<url>", "elements", "b"]` |
 //! | `slicing.discriminator` | `slicing.slices[].match` (pattern) — see `slicing` |
