@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::core::sof_runner::{SofError, ViewFilters, ViewSlice};
 
-use super::compile_view::build_plan_with_version_pin;
+use super::compile_view::{PlanOptions, build_plan_with_options};
 use super::compiler::{CompileTarget, CompiledQuery, OutputLimitStrategy, SqlDialect, dialect_for};
 use super::decode::ColumnDecode;
 use super::emit::emit_plan;
@@ -64,13 +64,30 @@ impl SqlRunPlan {
         fhir_version: FhirVersion,
         version_pinned: bool,
     ) -> Result<Self, SofError> {
+        Self::compile_with_options(
+            view,
+            dialect,
+            fhir_version,
+            PlanOptions {
+                version_pinned,
+                scalar_foreach_fusion: false,
+            },
+        )
+    }
+
+    pub(super) fn compile_with_options(
+        view: &Value,
+        dialect: SqlDialect,
+        fhir_version: FhirVersion,
+        options: PlanOptions,
+    ) -> Result<Self, SofError> {
         let target = match dialect {
             SqlDialect::Sqlite => CompileTarget::Sqlite,
             SqlDialect::Postgres => CompileTarget::Postgres,
         };
         let dial = dialect_for(dialect);
         let (plan, constants) =
-            build_plan_with_version_pin(view, dial.as_ref(), target, fhir_version, version_pinned)?;
+            build_plan_with_options(view, dial.as_ref(), target, fhir_version, options)?;
         // Emission can reject a computed source (#1862). Check before any
         // group I/O and before an empty-group result could bypass that error.
         let validated = emit_plan(&plan, dial.as_ref())?;
@@ -236,7 +253,24 @@ pub(super) async fn prepare_sql_run_plan<F, Fut>(
     view: &Value,
     dialect: SqlDialect,
     fhir_version: FhirVersion,
+    filters: ViewFilters,
+    load_groups: F,
+) -> Result<Option<(SqlRunPlan, ViewFilters)>, SofError>
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<Value>, SofError>>,
+{
+    prepare_sql_run_plan_with_fusion(view, dialect, fhir_version, filters, false, load_groups).await
+}
+
+/// Like [`prepare_sql_run_plan`], with `scalar_foreach_fusion` enabling
+/// opt-in PostgreSQL scalar-prefix `forEach` fusion.
+pub(super) async fn prepare_sql_run_plan_with_fusion<F, Fut>(
+    view: &Value,
+    dialect: SqlDialect,
+    fhir_version: FhirVersion,
     mut filters: ViewFilters,
+    scalar_foreach_fusion: bool,
     load_groups: F,
 ) -> Result<Option<(SqlRunPlan, ViewFilters)>, SofError>
 where
@@ -247,7 +281,15 @@ where
     // version too: its field types and compartment definitions apply.
     let version_pinned = filters.fhir_version.is_some();
     let fhir_version = filters.fhir_version.unwrap_or(fhir_version);
-    let plan = SqlRunPlan::compile_with_version_pin(view, dialect, fhir_version, version_pinned)?;
+    let plan = SqlRunPlan::compile_with_options(
+        view,
+        dialect,
+        fhir_version,
+        PlanOptions {
+            version_pinned,
+            scalar_foreach_fusion,
+        },
+    )?;
     if !filters.group.is_empty() {
         let documents = load_groups(filters.group.clone()).await?;
         if !resolve_group_filter(&mut filters, &documents) {
@@ -283,13 +325,41 @@ where
 
 /// [`prepare_sql_run`] for one page of an id-ordered export read; see
 /// [`SqlRunPlan::finish_paged`] for the range slots and limit handling.
-#[allow(dead_code)] // consumed by the paged PostgreSQL export reader
+#[allow(dead_code)] // consumed by the paged PostgreSQL export reader and golden tests
 pub(super) async fn prepare_sql_export_page<F, Fut>(
     view: &Value,
     dialect: SqlDialect,
     fhir_version: FhirVersion,
     tenant_id: &str,
+    filters: ViewFilters,
+    load_groups: F,
+) -> Result<Option<PreparedSqlRun>, SofError>
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<Value>, SofError>>,
+{
+    prepare_sql_export_page_with_fusion(
+        view,
+        dialect,
+        fhir_version,
+        tenant_id,
+        filters,
+        false,
+        load_groups,
+    )
+    .await
+}
+
+/// Like [`prepare_sql_export_page`], with `scalar_foreach_fusion` enabling
+/// opt-in PostgreSQL scalar-prefix `forEach` fusion.
+#[allow(dead_code)] // consumed by the paged PostgreSQL export reader
+pub(super) async fn prepare_sql_export_page_with_fusion<F, Fut>(
+    view: &Value,
+    dialect: SqlDialect,
+    fhir_version: FhirVersion,
+    tenant_id: &str,
     mut filters: ViewFilters,
+    scalar_foreach_fusion: bool,
     load_groups: F,
 ) -> Result<Option<PreparedSqlRun>, SofError>
 where
@@ -300,7 +370,15 @@ where
     // version too: its field types and compartment definitions apply.
     let version_pinned = filters.fhir_version.is_some();
     let fhir_version = filters.fhir_version.unwrap_or(fhir_version);
-    let plan = SqlRunPlan::compile_with_version_pin(view, dialect, fhir_version, version_pinned)?;
+    let plan = SqlRunPlan::compile_with_options(
+        view,
+        dialect,
+        fhir_version,
+        PlanOptions {
+            version_pinned,
+            scalar_foreach_fusion,
+        },
+    )?;
     if !filters.group.is_empty() {
         let documents = load_groups(filters.group.clone()).await?;
         if !resolve_group_filter(&mut filters, &documents) {

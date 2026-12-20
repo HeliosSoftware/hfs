@@ -22,6 +22,8 @@ use serde_json::Value;
 use crate::core::sof_runner::SofError;
 
 use super::compile_view::build_plan;
+#[cfg(test)]
+use super::compile_view::{PlanOptions, build_plan_with_options};
 use super::dialect::{Dialect, PgDialect, SqliteDialect};
 use super::emit::emit_plan;
 use super::ir::PlanNode;
@@ -197,6 +199,39 @@ pub(super) fn compile_view_definition_with_limit_strategy(
         },
         strategy,
     ))
+}
+
+#[cfg(test)]
+pub(super) fn compile_view_definition_with_fusion(
+    view_json: &Value,
+    dialect: SqlDialect,
+    fhir_version: FhirVersion,
+    version_pinned: bool,
+    scalar_foreach_fusion: bool,
+) -> Result<CompiledQuery, SofError> {
+    let target = match dialect {
+        SqlDialect::Sqlite => CompileTarget::Sqlite,
+        SqlDialect::Postgres => CompileTarget::Postgres,
+    };
+    let dial = dialect_for(dialect);
+    let (plan, constants) = build_plan_with_options(
+        view_json,
+        dial.as_ref(),
+        target,
+        fhir_version,
+        PlanOptions {
+            version_pinned,
+            scalar_foreach_fusion,
+        },
+    )?;
+    let emitted = emit_plan(&plan, dial.as_ref())?;
+    Ok(CompiledQuery {
+        sql: emitted.sql,
+        columns: emitted.columns,
+        column_decodes: emitted.column_decodes,
+        constants,
+        reads_resource_data: emitted.reads_resource_data,
+    })
 }
 
 /// Compiles a ViewDefinition for an arbitrary [`CompileTarget`], returning the
@@ -738,6 +773,16 @@ mod tests {
 
     fn compile_pg(view: serde_json::Value) -> Result<CompiledQuery, SofError> {
         compile_view_definition_dialect(&view, SqlDialect::Postgres, FhirVersion::default())
+    }
+
+    fn compile_pg_fused(view: serde_json::Value) -> Result<CompiledQuery, SofError> {
+        compile_view_definition_with_fusion(
+            &view,
+            SqlDialect::Postgres,
+            FhirVersion::default(),
+            false,
+            true,
+        )
     }
 
     #[test]
@@ -2414,6 +2459,523 @@ mod tests {
         assert!(
             !outer_sql.contains("r.data->'component' IS NOT NULL"),
             "forEachOrNull must not pre-filter missing/empty rows:\n{outer_sql}"
+        );
+    }
+
+    /// A view over `resource` whose select list is `select`.
+    fn view_over(resource: &str, select: serde_json::Value) -> serde_json::Value {
+        json!({
+            "resourceType": "ViewDefinition",
+            "resource": resource,
+            "status": "active",
+            "select": select
+        })
+    }
+
+    /// How many `jsonb_array_elements` unnests the PostgreSQL SQL runs.
+    fn pg_unnest_count(sql: &str) -> usize {
+        sql.matches("jsonb_array_elements").count()
+    }
+
+    /// `Condition.code` is `0..1`, so on PostgreSQL `forEach: "code.coding"`
+    /// collapses into one type-guarded `jsonb_array_elements` unnest (direct
+    /// `#>` navigation when `code` is a JSON object, `jsonb_path_query_array`
+    /// fallback when non-conformant data stores an array in `code`). SQLite
+    /// keeps its base per-segment unnests unchanged.
+    #[test]
+    fn test_scalar_prefix_of_foreach_path_fuses_into_one_guarded_unnest() {
+        let view = view_over(
+            "Condition",
+            json!([
+                {"column": [
+                    {"name": "id", "path": "id"},
+                    {"name": "code_text", "path": "code.text"}
+                ]},
+                {"forEach": "code.coding", "column": [
+                    {"name": "coding_system", "path": "system"},
+                    {"name": "coding_code", "path": "code"},
+                    {"name": "coding_display", "path": "display"}
+                ]}
+            ]),
+        );
+        let (sqlite, pg_default) = compile_both(view.clone());
+        // With fusion off by default, PostgreSQL emits two separate lateral unnests.
+        assert_eq!(pg_unnest_count(&pg_default.sql), 2, "{}", pg_default.sql);
+        assert!(
+            !pg_default.sql.contains("jsonb_path_query_array("),
+            "default path must not fuse:\n{}",
+            pg_default.sql
+        );
+        // Opting in fuses `code.coding` into one type-guarded unnest.
+        let pg = compile_pg_fused(view).unwrap();
+        assert_eq!(pg_unnest_count(&pg.sql), 1, "{}", pg.sql);
+        assert!(
+            pg.sql.contains("jsonb_typeof(r.data->'code') = 'object'"),
+            "conformant object fast path:\n{}",
+            pg.sql
+        );
+        assert!(pg.sql.contains("r.data#>'{code,coding}'"), "{}", pg.sql);
+        assert!(
+            pg.sql.contains("jsonb_typeof(r.data->'code') = 'array'"),
+            "non-conformant array fallback guard:\n{}",
+            pg.sql
+        );
+        assert!(
+            pg.sql.contains("jsonb_path_query_array("),
+            "non-conformant array fallback:\n{}",
+            pg.sql
+        );
+        assert!(
+            pg.sql.contains("exists(@.\"coding\")"),
+            "strict fallback must guard missing keys with exists():\n{}",
+            pg.sql
+        );
+        // SQLite keeps base per-segment unnests unchanged even when fusion is enabled.
+        let sqlite_fused = compile_view_definition_with_fusion(
+            &view_over(
+                "Condition",
+                json!([
+                    {"column": [
+                        {"name": "id", "path": "id"},
+                        {"name": "code_text", "path": "code.text"}
+                    ]},
+                    {"forEach": "code.coding", "column": [
+                        {"name": "coding_system", "path": "system"},
+                        {"name": "coding_code", "path": "code"},
+                        {"name": "coding_display", "path": "display"}
+                    ]}
+                ]),
+            ),
+            SqlDialect::Sqlite,
+            FhirVersion::default(),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(sqlite_fused.sql, sqlite.sql);
+        assert_eq!(sqlite.sql.matches("json_each").count(), 2, "{}", sqlite.sql);
+    }
+
+    #[test]
+    fn test_scalar_prefix_of_several_steps_fuses_into_one_guarded_unnest() {
+        // Cross-version-uniform 4-step path fuses in both single-version and
+        // multi-version unpinned builds when opted in.
+        let uniform_view = view_over(
+            "Condition",
+            json!([{
+                "forEach": "subject.identifier.type.coding",
+                "column": [{"name": "code", "path": "code"}]
+            }]),
+        );
+        let uniform_pg = compile_pg_fused(uniform_view).unwrap();
+        assert_eq!(pg_unnest_count(&uniform_pg.sql), 1, "{}", uniform_pg.sql);
+        assert!(
+            uniform_pg
+                .sql
+                .contains("r.data#>'{subject,identifier,type,coding}'"),
+            "{}",
+            uniform_pg.sql
+        );
+        assert!(
+            uniform_pg
+                .sql
+                .contains("jsonb_typeof(r.data->'subject') = 'object'"),
+            "{}",
+            uniform_pg.sql
+        );
+        assert!(
+            uniform_pg
+                .sql
+                .contains("jsonb_typeof(r.data#>'{subject,identifier}') = 'object'"),
+            "{}",
+            uniform_pg.sql
+        );
+        assert!(
+            uniform_pg.sql.contains("jsonb_path_query_array("),
+            "{}",
+            uniform_pg.sql
+        );
+
+        // `Encounter.hospitalization` is absent in R5/R6: it fuses when the
+        // scan is version-pinned to R4 (or in an R4-only build), and stays
+        // unfused on an unpinned multi-version scan that includes R5/R6.
+        let enc_view = view_over(
+            "Encounter",
+            json!([{
+                "forEach": "hospitalization.dischargeDisposition.coding",
+                "column": [{"name": "code", "path": "code"}]
+            }]),
+        );
+        let pinned_sql = compile_view_definition_with_fusion(
+            &enc_view,
+            SqlDialect::Postgres,
+            FhirVersion::R4,
+            true,
+            true,
+        )
+        .unwrap()
+        .sql;
+        assert_eq!(pg_unnest_count(&pinned_sql), 1, "{pinned_sql}");
+        assert!(
+            pinned_sql.contains("r.data#>'{hospitalization,dischargeDisposition,coding}'"),
+            "{pinned_sql}"
+        );
+        assert!(
+            pinned_sql.contains("jsonb_typeof(r.data->'hospitalization') = 'object'"),
+            "{pinned_sql}"
+        );
+        assert!(
+            pinned_sql.contains(
+                "jsonb_typeof(r.data#>'{hospitalization,dischargeDisposition}') = 'object'"
+            ),
+            "{pinned_sql}"
+        );
+        assert!(
+            pinned_sql.contains("jsonb_path_query_array("),
+            "{pinned_sql}"
+        );
+
+        let unpinned_pg = compile_pg_fused(enc_view).unwrap();
+        let all_versions_have_hosp = crate::sof::enabled_fhir_versions()
+            .iter()
+            .all(|&v| crate::sof::lookup_field_type(v, "Encounter", "hospitalization").is_some());
+        if all_versions_have_hosp {
+            assert_eq!(pg_unnest_count(&unpinned_pg.sql), 1, "{}", unpinned_pg.sql);
+        } else {
+            assert_eq!(pg_unnest_count(&unpinned_pg.sql), 3, "{}", unpinned_pg.sql);
+        }
+    }
+
+    /// With the scalar prefix fused on PostgreSQL, `forEachOrNull: "code.coding"`
+    /// is a single-step path: one LEFT JOIN with the type-guarded fast/fallback
+    /// expression, and no flattened `ChainArray` (`jsonb_agg`).
+    #[test]
+    fn test_for_each_or_null_over_scalar_prefix_is_one_left_join() {
+        let view = view_over(
+            "Condition",
+            json!([{
+                "forEachOrNull": "code.coding",
+                "column": [{"name": "coding_code", "path": "code"}]
+            }]),
+        );
+        let (sqlite, pg_default) = compile_both(view.clone());
+        assert!(pg_default.sql.contains("jsonb_agg"), "{}", pg_default.sql);
+        let pg = compile_pg_fused(view).unwrap();
+        assert_eq!(pg_unnest_count(&pg.sql), 1, "{}", pg.sql);
+        assert!(
+            pg.sql.contains("LEFT JOIN LATERAL jsonb_array_elements("),
+            "{}",
+            pg.sql
+        );
+        assert!(!pg.sql.contains("jsonb_agg"), "{}", pg.sql);
+        assert!(pg.sql.contains("jsonb_path_query_array("), "{}", pg.sql);
+        // SQLite keeps base ChainArray lowering (no unguarded two-arg json_each).
+        assert!(
+            !sqlite
+                .sql
+                .contains("json_each(CAST(r.data AS TEXT), '$.code.coding')"),
+            "{}",
+            sqlite.sql
+        );
+    }
+
+    /// Standalone `0..1` `forEach` / `forEachOrNull` steps and trailing scalar
+    /// steps after a repeating step keep their lateral unnest so non-conformant
+    /// arrays and JSON `null` values preserve base row counts on every dialect.
+    #[test]
+    fn test_standalone_and_trailing_scalar_foreach_keep_base_unnest() {
+        let foreach_code = compile_pg_fused(view_over(
+            "Condition",
+            json!([{
+                "forEach": "code",
+                "column": [
+                    {"name": "text", "path": "text"},
+                    {"name": "idx", "path": "%rowIndex"}
+                ]
+            }]),
+        ))
+        .unwrap();
+        assert_eq!(
+            pg_unnest_count(&foreach_code.sql),
+            1,
+            "{}",
+            foreach_code.sql
+        );
+        assert!(
+            !foreach_code.sql.contains("'null'::jsonb"),
+            "must preserve JSON null rows like base:\n{}",
+            foreach_code.sql
+        );
+
+        let foreach_or_null_code = compile_pg_fused(view_over(
+            "Condition",
+            json!([{
+                "forEachOrNull": "code",
+                "column": [{"name": "text", "path": "text"}]
+            }]),
+        ))
+        .unwrap();
+        assert_eq!(
+            pg_unnest_count(&foreach_or_null_code.sql),
+            1,
+            "{}",
+            foreach_or_null_code.sql
+        );
+
+        let contact_name = compile_pg_fused(view_over(
+            "Patient",
+            json!([{
+                "forEach": "contact.name",
+                "column": [{"name": "family", "path": "family"}]
+            }]),
+        ))
+        .unwrap();
+        assert_eq!(
+            pg_unnest_count(&contact_name.sql),
+            2,
+            "{}",
+            contact_name.sql
+        );
+    }
+
+    /// A first step that repeats, or that the schema does not know, keeps its
+    /// unnest.
+    #[test]
+    fn test_repeating_or_unknown_prefix_of_foreach_path_stays_unnested() {
+        for (resource, path) in [
+            ("Observation", "category.coding"),
+            ("Encounter", "type.coding"),
+            ("Patient", "name.given"),
+            ("Condition", "customUnknownObj.coding"),
+        ] {
+            let view = view_over(
+                resource,
+                json!([{
+                    "forEach": path,
+                    "column": [{"name": "val", "path": "code"}]
+                }]),
+            );
+            let pg = compile_pg_fused(view).unwrap();
+            assert_eq!(
+                pg_unnest_count(&pg.sql),
+                2,
+                "{resource}.{path}:\n{}",
+                pg.sql
+            );
+        }
+    }
+
+    /// `List.subject` is `0..1` in R4 and `0..*` in R5: a scan that reads both
+    /// versions keeps separate unnests for `subject.reference`, while a scan
+    /// pinned to R4 fuses `subject` into one type-guarded unnest when opted in.
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    #[test]
+    fn test_scalar_foreach_stays_unnested_until_version_pinned() {
+        let view = view_over(
+            "List",
+            json!([{
+                "forEach": "subject.reference",
+                "column": [{"name": "ref", "path": "$this"}]
+            }]),
+        );
+        let unnests_when = |version_pinned: bool, fusion: bool| {
+            let compiled = compile_view_definition_with_fusion(
+                &view,
+                SqlDialect::Postgres,
+                FhirVersion::R4,
+                version_pinned,
+                fusion,
+            )
+            .unwrap();
+            pg_unnest_count(&compiled.sql)
+        };
+        assert_eq!(unnests_when(false, false), 2, "default off unpinned");
+        assert_eq!(unnests_when(true, false), 2, "default off pinned");
+        assert_eq!(unnests_when(false, true), 2, "unpinned R4+R5 scan");
+        assert_eq!(unnests_when(true, true), 1, "scan pinned to R4");
+    }
+
+    #[test]
+    fn test_pg_fused_unnest_escapes_hostile_field_names() {
+        let hostile = "x'\"\\) OR 1=1 --";
+        let sql =
+            super::super::emit::emit_pg_plain_path_unnest_expr("r.data", &[hostile, "coding"], "");
+        assert!(
+            !sql.contains("x'\"\\) OR"),
+            "hostile quote escaped SQL string literal:\n{sql}"
+        );
+        assert!(
+            sql.contains("jsonb_path_query_array("),
+            "expected jsonb_path_query_array fallback:\n{sql}"
+        );
+        assert!(
+            sql.contains("exists(@.\"coding\")"),
+            "expected exists() key guard in fallback:\n{sql}"
+        );
+    }
+
+    /// Any `forEach` / `forEachOrNull` whose clause or nested subtree reads
+    /// `%rowIndex` keeps separate per-segment unnests so `WITH ORDINALITY`
+    /// still restarts per intermediate element on non-conformant arrays,
+    /// including nested zero-step `$this` clauses (CE-5).
+    #[test]
+    fn test_foreach_reading_row_index_skips_scalar_fusion() {
+        // Direct `%rowIndex` column.
+        let direct = compile_pg_fused(view_over(
+            "Condition",
+            json!([{
+                "forEach": "code.coding",
+                "column": [
+                    {"name": "c", "path": "code"},
+                    {"name": "idx", "path": "%rowIndex"}
+                ]
+            }]),
+        ))
+        .unwrap();
+        assert_eq!(pg_unnest_count(&direct.sql), 2, "{}", direct.sql);
+
+        // Compound expression and delimited identifier `%`rowIndex``.
+        for expr in ["%rowIndex + 1", "%`rowIndex`"] {
+            let compiled = compile_pg_fused(view_over(
+                "Condition",
+                json!([{
+                    "forEach": "code.coding",
+                    "column": [{"name": "idx", "path": expr}]
+                }]),
+            ))
+            .unwrap();
+            assert_eq!(
+                pg_unnest_count(&compiled.sql),
+                2,
+                "{expr}:\n{}",
+                compiled.sql
+            );
+        }
+
+        // Trailing `where(...)` referencing `%rowIndex`.
+        let in_where = compile_pg_fused(view_over(
+            "Condition",
+            json!([{
+                "forEach": "code.coding.where(%rowIndex = 0)",
+                "column": [{"name": "c", "path": "code"}]
+            }]),
+        ))
+        .unwrap();
+        assert_eq!(pg_unnest_count(&in_where.sql), 2, "{}", in_where.sql);
+
+        // Non-iterating nested `select` inherits the `forEach` focus and `%rowIndex`.
+        let in_nested_select = compile_pg_fused(view_over(
+            "Condition",
+            json!([{
+                "forEach": "code.coding",
+                "select": [{"column": [
+                    {"name": "c", "path": "code"},
+                    {"name": "idx", "path": "%rowIndex"}
+                ]}]
+            }]),
+        ))
+        .unwrap();
+        assert_eq!(
+            pg_unnest_count(&in_nested_select.sql),
+            2,
+            "{}",
+            in_nested_select.sql
+        );
+
+        // `forEachOrNull` reading `%rowIndex` also stays unfused (base `ChainArray`).
+        let or_null = compile_pg_fused(view_over(
+            "Condition",
+            json!([{
+                "forEachOrNull": "code.coding",
+                "column": [
+                    {"name": "c", "path": "code"},
+                    {"name": "idx", "path": "%rowIndex"}
+                ]
+            }]),
+        ))
+        .unwrap();
+        assert!(
+            or_null.sql.contains("jsonb_agg"),
+            "forEachOrNull with %rowIndex should keep base ChainArray:\n{}",
+            or_null.sql
+        );
+
+        // Any `%rowIndex` anywhere in a nested clause (including zero-step
+        // `forEach: "$this"`, `($this)`, `$this.where(...)`, or an inner
+        // iterating clause) conservatively skips outer fusion so no zero-step
+        // nested iteration can observe a flattened `%rowIndex` (CE-5).
+        let nested_iter = compile_pg_fused(view_over(
+            "Condition",
+            json!([{
+                "forEach": "code.coding",
+                "column": [{"name": "c", "path": "code"}],
+                "select": [{
+                    "forEach": "extension",
+                    "column": [
+                        {"name": "u", "path": "url"},
+                        {"name": "eidx", "path": "%rowIndex"}
+                    ]
+                }]
+            }]),
+        ))
+        .unwrap();
+        assert_eq!(pg_unnest_count(&nested_iter.sql), 3, "{}", nested_iter.sql);
+
+        for nested_expr in ["$this", "($this)", "$this.where(true)"] {
+            let nested_this = compile_pg_fused(view_over(
+                "Condition",
+                json!([{
+                    "forEach": "code.coding",
+                    "select": [{
+                        "forEach": nested_expr,
+                        "column": [
+                            {"name": "i", "path": "%rowIndex"},
+                            {"name": "c", "path": "code"}
+                        ]
+                    }]
+                }]),
+            ))
+            .unwrap();
+            assert_eq!(
+                pg_unnest_count(&nested_this.sql),
+                2,
+                "{nested_expr}:\n{}",
+                nested_this.sql
+            );
+        }
+
+        // Choice-type `ofType(CodeableConcept).coding` fuses without `%rowIndex`
+        // and stays unfused when `%rowIndex` is read.
+        let of_type_fused = compile_pg_fused(view_over(
+            "Observation",
+            json!([{
+                "forEach": "value.ofType(CodeableConcept).coding",
+                "column": [{"name": "c", "path": "code"}]
+            }]),
+        ))
+        .unwrap();
+        assert_eq!(
+            pg_unnest_count(&of_type_fused.sql),
+            1,
+            "{}",
+            of_type_fused.sql
+        );
+        let of_type_row_index = compile_pg_fused(view_over(
+            "Observation",
+            json!([{
+                "forEach": "value.ofType(CodeableConcept).coding",
+                "column": [
+                    {"name": "c", "path": "code"},
+                    {"name": "idx", "path": "%rowIndex"}
+                ]
+            }]),
+        ))
+        .unwrap();
+        assert_eq!(
+            pg_unnest_count(&of_type_row_index.sql),
+            2,
+            "{}",
+            of_type_row_index.sql
         );
     }
 }

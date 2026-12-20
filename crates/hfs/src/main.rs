@@ -1370,6 +1370,7 @@ async fn create_postgres_backend(
     };
     backend_config.fhir_version = config.default_fhir_version;
     backend_config.data_dir = config.data_dir.clone();
+    backend_config.sof_scalar_foreach_fusion = config.sof_pg_scalar_foreach_fusion;
     if let Some(message) = count_budget_race_warning(&backend_config, config.request_timeout) {
         warn!("{message}");
     }

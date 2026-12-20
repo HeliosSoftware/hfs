@@ -2774,6 +2774,21 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_SOF_SQLQUERY_TIMEOUT_SECS", default_value = "30")]
     pub sof_sqlquery_timeout_secs: u64,
 
+    /// PostgreSQL only, off by default: fuse statically `0..1` scalar prefixes
+    /// of ViewDefinition `forEach` / `forEachOrNull` paths (such as
+    /// `code.coding` on `Condition`) into a single type-guarded
+    /// `LATERAL jsonb_array_elements(...)` unnest instead of one unnest per
+    /// segment. Set to `true` to enable; unset or `false`, every
+    /// ViewDefinition compiles to the default per-segment lateral unnests.
+    #[arg(
+        long,
+        env = "HFS_SOF_PG_SCALAR_FOREACH_FUSION",
+        default_value = "false",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub sof_pg_scalar_foreach_fusion: bool,
+
     /// Add an `X-HFS-Runner` response header naming the SQL-on-FHIR runner
     /// that served a `$sql-run` ViewDefinition request (e.g. `sqlite-indb`,
     /// `postgres-indb`, `in-process`).
@@ -2958,6 +2973,7 @@ impl fmt::Debug for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd,
             sof_sqlquery_max_vds,
             sof_sqlquery_timeout_secs,
+            sof_pg_scalar_foreach_fusion,
             sof_runner_header,
             sof_peek_enabled,
             sof_peek_default_wait_secs,
@@ -3106,6 +3122,7 @@ impl fmt::Debug for ServerConfig {
             )
             .field("sof_sqlquery_max_vds", sof_sqlquery_max_vds)
             .field("sof_sqlquery_timeout_secs", sof_sqlquery_timeout_secs)
+            .field("sof_pg_scalar_foreach_fusion", sof_pg_scalar_foreach_fusion)
             .field("sof_runner_header", sof_runner_header)
             .field("sof_peek_enabled", sof_peek_enabled)
             .field("sof_peek_default_wait_secs", sof_peek_default_wait_secs)
@@ -3329,6 +3346,7 @@ impl Default for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_pg_scalar_foreach_fusion: false,
             sof_runner_header: false,
             sof_peek_enabled: true,
             sof_peek_default_wait_secs: 5,
@@ -3762,6 +3780,7 @@ impl ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_pg_scalar_foreach_fusion: false,
             sof_runner_header: false,
             sof_peek_enabled: true,
             sof_peek_default_wait_secs: 5,
@@ -4812,6 +4831,47 @@ mod tests {
         let parsed = ServerConfig::try_parse_from(["rest-server"]).unwrap();
         for config in [parsed, ServerConfig::default(), ServerConfig::for_testing()] {
             assert_eq!(config.max_body_size, 128 * 1024 * 1024);
+        }
+    }
+
+    /// Scalar-prefix `forEach` fusion is opt-in on every construction path, so
+    /// a server that never sets `HFS_SOF_PG_SCALAR_FOREACH_FUSION` compiles
+    /// ViewDefinitions with per-segment lateral unnests.
+    #[test]
+    fn test_sof_pg_scalar_foreach_fusion_is_off_unless_asked_for() {
+        let parsed = ServerConfig::try_parse_from(["rest-server"]).unwrap();
+        for config in [parsed, ServerConfig::default(), ServerConfig::for_testing()] {
+            assert!(!config.sof_pg_scalar_foreach_fusion);
+        }
+
+        for truthy in ["true", "TRUE", "1", "yes", "y", "t", "on"] {
+            let opted_in = ServerConfig::try_parse_from([
+                "rest-server",
+                "--sof-pg-scalar-foreach-fusion",
+                truthy,
+            ])
+            .unwrap_or_else(|e| panic!("expected '{truthy}' to parse as true: {e}"));
+            assert!(opted_in.sof_pg_scalar_foreach_fusion, "{truthy}");
+        }
+        for falsy in ["false", "FALSE", "0", "no", "n", "f", "off"] {
+            let opted_out = ServerConfig::try_parse_from([
+                "rest-server",
+                "--sof-pg-scalar-foreach-fusion",
+                falsy,
+            ])
+            .unwrap_or_else(|e| panic!("expected '{falsy}' to parse as false: {e}"));
+            assert!(!opted_out.sof_pg_scalar_foreach_fusion, "{falsy}");
+        }
+        for invalid in ["", "maybe", "2", "disabled"] {
+            assert!(
+                ServerConfig::try_parse_from([
+                    "rest-server",
+                    "--sof-pg-scalar-foreach-fusion",
+                    invalid
+                ])
+                .is_err(),
+                "expected invalid value '{invalid}' to be rejected"
+            );
         }
     }
 
