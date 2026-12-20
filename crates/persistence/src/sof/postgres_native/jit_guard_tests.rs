@@ -13,6 +13,7 @@
 //!   and runtime errors.
 
 use super::*;
+use crate::core::sof_runner::NativeRelationSource;
 use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
@@ -475,12 +476,12 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         );
     }
 
-    // 3. `RepeatableRead` + `compose_with_prefilter` branch (`has_non_sliced_view_where == true`):
+    // 3. `RepeatableRead` + `compose_with_prefilter` branch (`query_may_prefilter == true`):
     //    both `explain_sql_query` and `run_sql_query` apply the exact same PG 18+ guard.
     let mut prefilter_branch_join = base_join.clone();
     prefilter_branch_join.relations[1].source = NativeRelationSource::View(obs_view_with_where);
     assert!(
-        has_non_sliced_view_where(&prefilter_branch_join),
+        query_may_prefilter(SqlDialect::Postgres, &prefilter_branch_join),
         "prefilter branch test must have a non-sliced view where"
     );
     let prefilter_plan = explain_sql_query(

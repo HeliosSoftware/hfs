@@ -177,6 +177,27 @@ fn selective_code_param(field_name: &str) -> Option<(&'static str, &'static str)
     }
 }
 
+/// Extracts a selective clinical token prefilter candidate from a single-table
+/// SQL `WHERE` clause over `view`, parsed strictly in the running backend's
+/// `dialect`, without mutating `view`.
+pub(super) fn extract_single_table_sql_code_prefilter(
+    view: &serde_json::Value,
+    sql: &str,
+    table: &str,
+    dialect: helios_sof::sqlquery::NativeDialect,
+) -> Option<TokenPrefilterCandidate> {
+    let resource_type = view.get("resource").and_then(serde_json::Value::as_str)?;
+    let (field_name, param_name, code) =
+        helios_sof::sqlquery::single_table_selective_code_filter(view, sql, table, dialect)?;
+    Some(TokenPrefilterCandidate {
+        resource_type: resource_type.to_string(),
+        field_name,
+        param_name,
+        code,
+        system: None,
+    })
+}
+
 /// Extracts a selective clinical token prefilter candidate from a compiled
 /// ViewDefinition plan, if one exists in its top-level `where` filters.
 pub(super) fn extract_token_prefilter(

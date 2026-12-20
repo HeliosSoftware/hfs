@@ -66,6 +66,8 @@ deduplicating `UNION` → `estimate`, `UNION ALL` stays monotone, volatile and
 on SQLite) and G4 determinism conditions — see the
 [Peek subsection](../../../book/src/ch06-sql-on-fhir.md#peek-prefer-peek).
 
+For selective `search_index` code prefiltering on SQLite and PostgreSQL (dialect-aware single-table SQL `WHERE` extraction inside `native_query.rs` and malformed-code `search_index_dirty` guards), see [Code filters and the search index](../../../book/src/ch06-sql-on-fhir.md#code-filters-and-the-search-index). Installations upgrading with pre-existing non-string FHIR `code`/`vaccineCode` values should run `$reindex` on affected resource types before relying on expanded SQL prefiltering (`HFS_SOF_MULTITABLE_PREFILTER`).
+
 Parameter precedence is request body, then query params, then Accept header.
 
 ## `resolve()` in views
