@@ -51,7 +51,9 @@
 //!   `ValidationOptions::resolution_resources`. An unresolved reference does
 //!   not match; the engine does not read storage. `binding` comes from a
 //!   `value`/`pattern` discriminator whose slice has a required binding and no
-//!   constant (the R5/R6 definition; FHIR has no binding discriminator type).
+//!   constant (the R5/R6 definition, applied on every version; FHIR has no
+//!   binding discriminator type). A `type`, `profile`, or `binding` path may
+//!   step through `extension('url')`.
 //!   `binding` and `resolve()` matchers are emitted only with
 //!   `converter::ConvertOptions::{binding_matchers, resolve_matchers}` (off by
 //!   default; they need a terminology source / `resolution_resources` the

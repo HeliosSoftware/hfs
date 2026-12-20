@@ -508,3 +508,104 @@ fn an_extension_slice_on_a_primitive_reads_the_sidecar() {
     );
     assert_eq!(slice_cardinality(&found), 1, "{found:?}");
 }
+
+const EXT_E: &str = "http://example.org/fhir/StructureDefinition/e";
+
+fn ext_e(value_key: &str, value: Value) -> Value {
+    json!({ "extension": [{ "url": EXT_E, value_key: value }] })
+}
+
+/// A `type` discriminator through `extension('url')` on a sliced primitive:
+/// the typed matchers read the `_given` entry at the item's index, as the
+/// `extension` and `exists` matchers do.
+#[test]
+fn a_type_slice_through_an_extension_on_a_primitive_reads_the_sidecar() {
+    let profile = given_sliced_by_extension("type", &format!("extension('{EXT_E}').value"));
+    let check = |name: Value| {
+        issues(
+            std::slice::from_ref(&profile),
+            ConvertOptions::default(),
+            "given-by-extension",
+            &patient_with_given(name),
+        )
+    };
+
+    // The one `given` carries the extension with a string: it is in slice a.
+    let found = check(json!({ "given": ["Al"], "_given": [ext_e("valueString", json!("hi"))] }));
+    assert_eq!(found, vec![]);
+
+    // The extension is on the second item; the first has a null gap.
+    let found = check(json!({
+        "given": ["Al", "Bo"], "_given": [null, ext_e("valueString", json!("hi"))]
+    }));
+    assert_eq!(found, vec![]);
+
+    // No sidecar, a sidecar entry without the extension, or the extension
+    // with a value of another type: slice a is empty.
+    for name in [
+        json!({ "given": ["Al"] }),
+        json!({ "given": ["Al"], "_given": [{ "id": "g1" }] }),
+        json!({ "given": ["Al"], "_given": [ext_e("valueBoolean", json!(true))] }),
+    ] {
+        let found = check(name.clone());
+        assert_eq!(slice_cardinality(&found), 1, "{name} {found:?}");
+    }
+}
+
+/// `Patient.name` sliced by the type of `family.extension('e').value`, one
+/// slice `a` (1..*) whose `family` carries extension `e` with a string.
+fn name_sliced_by_family_extension() -> Value {
+    sd(
+        "name-by-family-extension",
+        "Patient",
+        json!([
+            { "id": "Patient.name", "path": "Patient.name",
+              "slicing": { "discriminator": [{
+                  "type": "type", "path": format!("family.extension('{EXT_E}').value")
+              }], "rules": "open" } },
+            { "id": "Patient.name:a", "path": "Patient.name", "sliceName": "a", "min": 1 },
+            { "id": "Patient.name:a.family.extension:e", "path": "Patient.name.family.extension",
+              "sliceName": "e", "min": 1,
+              "type": [{ "code": "Extension", "profile": [EXT_E] }] },
+            { "id": "Patient.name:a.family.extension:e.value[x]",
+              "path": "Patient.name.family.extension.value[x]",
+              "type": [{ "code": "string" }] }
+        ]),
+    )
+}
+
+/// A path that goes through a primitive before `extension('url')`: the
+/// extensions of `family` are in its `_family` sibling, with or without a
+/// value beside it.
+#[test]
+fn a_type_slice_through_an_extension_of_a_primitive_child_reads_its_sidecar() {
+    let profile = name_sliced_by_family_extension();
+    let check = |name: Value| {
+        issues(
+            std::slice::from_ref(&profile),
+            ConvertOptions::default(),
+            "name-by-family-extension",
+            &patient_with_given(name),
+        )
+    };
+
+    let found = check(json!({
+        "family": "Smith", "_family": ext_e("valueString", json!("hi"))
+    }));
+    assert_eq!(found, vec![]);
+
+    // `family` has no value, only its Element part.
+    let found = check(json!({ "_family": ext_e("valueString", json!("hi")) }));
+    assert_eq!(found, vec![]);
+
+    // No sidecar, a sidecar without the extension, or the extension with a
+    // value of another type: slice a is empty.
+    for name in [
+        json!({ "family": "Smith" }),
+        json!({ "family": "Smith", "_family": { "id": "f1" } }),
+        json!({ "family": "Smith", "_family": ext_e("valueBoolean", json!(true)) }),
+    ] {
+        let found = check(name.clone());
+        assert_eq!(slice_cardinality(&found), 1, "{name} {found:?}");
+    }
+}

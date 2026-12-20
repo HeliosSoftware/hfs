@@ -337,9 +337,30 @@ fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, slice_item: Slice
             // is_slice_match, not is_partial_match: a path through a repeating
             // element matches when one array item does (#3402).
             "pattern" => is_slice_match(item, value),
-            "type" => typed_match(ctx, item, value, resolve_ref, type_leaf, Reached::Direct),
-            "profile" => typed_match(ctx, item, value, resolve_ref, profile_leaf, Reached::Direct),
-            "binding" => typed_match(ctx, item, value, resolve_ref, binding_leaf, Reached::Direct),
+            "type" => typed_match(
+                ctx,
+                slice_item,
+                value,
+                resolve_ref,
+                type_leaf,
+                Reached::Direct,
+            ),
+            "profile" => typed_match(
+                ctx,
+                slice_item,
+                value,
+                resolve_ref,
+                profile_leaf,
+                Reached::Direct,
+            ),
+            "binding" => typed_match(
+                ctx,
+                slice_item,
+                value,
+                resolve_ref,
+                binding_leaf,
+                Reached::Direct,
+            ),
             "exists" => exists_matches(slice_item, value),
             "extension" => extension_matches(slice_item.element_part(), value),
             "all" => all_matches(ctx, value, slice_item),
@@ -458,9 +479,15 @@ fn all_matches(ctx: Option<&WalkCtx<'_>>, spec: &Value, item: SliceItem<'_>) -> 
 /// Walk a converter-nested expected value (`{resource: "Patient"}`) or a
 /// `$this` scalar. `resolve-ref` runs at the focused leaf against the instance
 /// graph plus any prefetched `resolution_resources`.
+///
+/// `item` carries the `_name` sidecar entry of a primitive along the walk, so
+/// an `extension('url')` step reads a primitive's extensions from where JSON
+/// keeps them: the sliced item's own (`given` / `_given`), or those of a
+/// primitive the path went through (`family.extension('url')`, read from
+/// `_family`).
 fn typed_match(
     ctx: Option<&WalkCtx<'_>>,
-    item: &Value,
+    item: SliceItem<'_>,
     expected: &Value,
     resolve_ref: bool,
     leaf: Leaf,
@@ -476,44 +503,127 @@ fn typed_match(
                 let Some(ctx) = ctx else {
                     return false;
                 };
-                return local_resolve(ctx.root, ctx.resolution_resources, item)
+                return local_resolve(ctx.root, ctx.resolution_resources, item.value)
                     .is_some_and(|resolved| leaf(Some(ctx), resolved, want, Reached::Direct));
             }
-            leaf(ctx, item, want, reached)
+            leaf(ctx, item.value, want, reached)
         }
         Value::Object(map) => map.iter().all(|(key, nested)| {
-            let Some((child, reached)) = focus_child(item, key) else {
+            // `extension('url')`: the converter's spelling of an extension
+            // step. Any extension with that url satisfying the rest will do.
+            if let Some(url) = extension_step(key) {
+                return item
+                    .element_part()
+                    .get("extension")
+                    .and_then(Value::as_array)
+                    .is_some_and(|exts| {
+                        exts.iter()
+                            .filter(|e| e.get("url").and_then(Value::as_str) == Some(url))
+                            .any(|e| {
+                                let e = SliceItem {
+                                    value: e,
+                                    element: None,
+                                };
+                                typed_match(ctx, e, nested, resolve_ref, leaf, Reached::Direct)
+                            })
+                    });
+            }
+            let Some(child) = focus_child(item.value, key) else {
                 return false;
             };
-            // A type/profile/binding path through a repeating element: one
-            // item satisfying the nested expectation is enough, same as a
-            // pattern discriminator (#3402).
-            if let Value::Array(items) = child {
-                items
+            let reached = child.reached;
+            let step = |value: &Value, element: Option<&Value>| {
+                typed_match(
+                    ctx,
+                    SliceItem { value, element },
+                    nested,
+                    resolve_ref,
+                    leaf,
+                    reached,
+                )
+            };
+            match (child.value, child.sidecar) {
+                // A type/profile/binding path through a repeating element: one
+                // item satisfying the nested expectation is enough, same as a
+                // pattern discriminator (#3402). A primitive array's sidecar
+                // is parallel to it, index for index.
+                (Some(Value::Array(items)), sidecar) => items
                     .iter()
-                    .any(|el| typed_match(ctx, el, nested, resolve_ref, leaf, reached))
-            } else {
-                typed_match(ctx, child, nested, resolve_ref, leaf, reached)
+                    .enumerate()
+                    .any(|(index, el)| step(el, sidecar.and_then(|side| side.get(index)))),
+                (Some(value), sidecar) => step(value, sidecar),
+                // A primitive with no value, only its Element part
+                // (`_family` without `family`). There is nothing for a leaf to
+                // judge, but a further step can still read its extensions.
+                (None, Some(sidecar)) if nested.is_object() => match sidecar {
+                    Value::Array(sides) => sides.iter().any(|side| step(&Value::Null, Some(side))),
+                    side => step(&Value::Null, Some(side)),
+                },
+                (None, _) => false,
             }
         }),
         _ => false,
     }
 }
 
-fn focus_child<'a>(item: &'a Value, key: &'a str) -> Option<(&'a Value, Reached<'a>)> {
-    if let Some(v) = item.get(key) {
-        return Some((v, Reached::Key(key)));
+/// `extension('http://x')` → `Some("http://x")`. No element is named like
+/// this, so it cannot collide with a plain key.
+fn extension_step(key: &str) -> Option<&str> {
+    key.strip_prefix("extension('")?.strip_suffix("')")
+}
+
+/// What a typed matcher finds under one key of its path.
+struct Focus<'a> {
+    /// The value under the key, absent for a primitive that has only its
+    /// Element part.
+    value: Option<&'a Value>,
+    /// The `_key` sibling: a primitive's Element part (`id`, `extension`),
+    /// or the parallel array of them when the element repeats.
+    sidecar: Option<&'a Value>,
+    reached: Reached<'a>,
+}
+
+/// The child of `item` a matcher key names: the key itself, or a choice key
+/// it is the stem of (`value` reaching `valueQuantity`), each with its `_key`
+/// sidecar. A primitive present only as its sidecar is found too.
+fn focus_child<'a>(item: &'a Value, key: &'a str) -> Option<Focus<'a>> {
+    let map = item.as_object()?;
+    let value = map.get(key);
+    let sidecar = map.get(&format!("_{key}"));
+    if value.is_some() || sidecar.is_some() {
+        return Some(Focus {
+            value,
+            sidecar,
+            reached: Reached::Key(key),
+        });
     }
-    item.as_object().and_then(|map| {
-        map.iter().find_map(|(k, v)| {
-            let suffix = k.strip_prefix(key)?;
-            suffix
-                .chars()
-                .next()
-                .is_some_and(char::is_uppercase)
-                .then_some((v, Reached::ChoiceSuffix(suffix)))
+    let choice_suffix = |name: &'a str| {
+        let suffix = name.strip_prefix(key)?;
+        suffix
+            .chars()
+            .next()
+            .is_some_and(char::is_uppercase)
+            .then_some(suffix)
+    };
+    map.iter()
+        .find_map(|(k, v)| {
+            let suffix = choice_suffix(k)?;
+            Some(Focus {
+                value: Some(v),
+                sidecar: map.get(&format!("_{k}")),
+                reached: Reached::ChoiceSuffix(suffix),
+            })
         })
-    })
+        .or_else(|| {
+            map.iter().find_map(|(k, v)| {
+                let suffix = choice_suffix(k.strip_prefix('_')?)?;
+                Some(Focus {
+                    value: None,
+                    sidecar: Some(v),
+                    reached: Reached::ChoiceSuffix(suffix),
+                })
+            })
+        })
 }
 
 /// Resolve a Reference (or reference string) against `root` plus `extra`:
@@ -1018,6 +1128,52 @@ mod slice_match_tests {
         assert!(!slice_matches(
             &s,
             &json!({ "valueCodeableConcept": { "text": "x" } })
+        ));
+    }
+
+    #[test]
+    fn a_typed_matcher_selects_extensions_by_url() {
+        let s = slice(json!({
+            "match": { "type": "type", "value": { "extension('http://x/e')": {
+                "valueString": "string"
+            } } }
+        }));
+        let item = |ext: serde_json::Value| json!({ "extension": [ext] });
+        assert!(slice_matches(
+            &s,
+            &item(json!({ "url": "http://x/e", "valueString": "a" }))
+        ));
+        assert!(!slice_matches(
+            &s,
+            &item(json!({ "url": "http://x/f", "valueString": "a" }))
+        ));
+        assert!(!slice_matches(
+            &s,
+            &item(json!({ "url": "http://x/e", "valueBoolean": true }))
+        ));
+        // Not read as the item's own `valueString`.
+        assert!(!slice_matches(&s, &json!({ "valueString": "a" })));
+    }
+
+    #[test]
+    fn a_typed_matcher_reads_a_primitive_childs_extensions_from_its_sidecar() {
+        let s = slice(json!({
+            "match": { "type": "type", "value": { "given": { "extension('http://x/e')": {
+                "valueString": "string"
+            } } } }
+        }));
+        let ext = json!({ "extension": [{ "url": "http://x/e", "valueString": "a" }] });
+        // A repeating primitive: the sidecar is parallel, index for index.
+        assert!(slice_matches(
+            &s,
+            &json!({ "given": ["Al", "Bo"], "_given": [null, ext.clone()] })
+        ));
+        // Only the Element part, no value.
+        assert!(slice_matches(&s, &json!({ "_given": [ext] })));
+        assert!(!slice_matches(&s, &json!({ "given": ["Al", "Bo"] })));
+        assert!(!slice_matches(
+            &s,
+            &json!({ "given": ["Al"], "_given": [{ "id": "g" }] })
         ));
     }
 
