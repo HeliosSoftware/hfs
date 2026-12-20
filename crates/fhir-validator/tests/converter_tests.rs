@@ -2367,3 +2367,150 @@ fn the_binding_and_resolve_flags_are_independent() {
     assert!(slices["lab"].get("match").is_none(), "{slices}");
     assert!(slices["lab"].get("min").is_none(), "{slices}");
 }
+
+// ── issue #4008: fixed[x] / pattern[x] on a multi-type choice ──────────────
+
+/// An Observation profile whose differential is one `value[x]` element.
+fn choice_profile(types: &[&str], keywords: Value) -> Value {
+    let mut value = json!({
+        "id": "Observation.value[x]",
+        "path": "Observation.value[x]",
+        "type": types.iter().map(|code| json!({ "code": code })).collect::<Vec<_>>()
+    });
+    for (key, keyword) in keywords.as_object().expect("keywords object") {
+        value[key] = keyword.clone();
+    }
+    json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/ChoicePattern",
+        "name": "ChoicePattern",
+        "kind": "resource",
+        "derivation": "constraint",
+        "type": "Observation",
+        "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Observation",
+        "differential": { "element": [{ "path": "Observation" }, value] }
+    })
+}
+
+/// A pattern fixes the type too: the branches of other types leave the
+/// choice instead of carrying a pattern no value of theirs can match.
+#[test]
+fn a_pattern_on_a_multi_type_choice_keeps_only_its_own_type() {
+    for keyword in ["patternString", "fixedString"] {
+        let sd = choice_profile(&["dateTime", "string", "integer"], json!({ keyword: "x" }));
+        let conversion = convert(&sd).expect("conversion");
+        let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+        let field = keyword.strip_suffix("String").unwrap();
+
+        assert_eq!(elements["value"]["choices"], json!(["valueString"]));
+        assert_eq!(elements["valueString"][field], json!("x"));
+        assert_eq!(elements["valueDateTime"], Value::Null, "{elements}");
+        assert_eq!(elements["valueInteger"], Value::Null, "{elements}");
+        assert_eq!(
+            conversion.warnings,
+            vec![
+                format!(
+                    "Observation.value[x]: {keyword} leaves valueDateTime (type dateTime) out of the choice"
+                ),
+                format!(
+                    "Observation.value[x]: {keyword} leaves valueInteger (type integer) out of the choice"
+                ),
+            ]
+        );
+    }
+}
+
+/// `Age`, `Duration` and the other Quantity-derived types have no keyword of
+/// their own: a `patternQuantity` is theirs.
+#[test]
+fn a_quantity_pattern_keeps_the_quantity_derived_types() {
+    let pattern = json!({ "system": "http://unitsofmeasure.org", "code": "a" });
+    let sd = choice_profile(
+        &["Age", "Quantity", "string"],
+        json!({ "patternQuantity": pattern }),
+    );
+    let conversion = convert(&sd).expect("conversion");
+    let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+
+    assert_eq!(
+        elements["value"]["choices"],
+        json!(["valueAge", "valueQuantity"])
+    );
+    assert_eq!(elements["valueAge"]["pattern"], pattern);
+    assert_eq!(elements["valueQuantity"]["pattern"], pattern);
+    assert_eq!(elements["valueString"], Value::Null, "{elements}");
+}
+
+/// A keyword that matches none of the listed types, or a choice that lists
+/// one type, is converted as before: every branch carries the keyword.
+#[test]
+fn a_pattern_that_matches_no_listed_type_stays_on_every_branch() {
+    let sd = choice_profile(&["dateTime", "integer"], json!({ "patternString": "x" }));
+    let conversion = convert(&sd).expect("conversion");
+    let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+    assert_eq!(
+        elements["value"]["choices"],
+        json!(["valueDateTime", "valueInteger"])
+    );
+    assert_eq!(elements["valueDateTime"]["pattern"], json!("x"));
+    assert_eq!(elements["valueInteger"]["pattern"], json!("x"));
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+
+    let sd = choice_profile(&["positiveInt"], json!({ "fixedInteger": 5 }));
+    let conversion = convert(&sd).expect("conversion");
+    let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+    assert_eq!(elements["valuePositiveInt"]["fixed"], json!(5));
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+}
+
+/// The other branches are reported as an excluded choice, not as a pattern
+/// mismatch, and the matching branch is still judged by the pattern.
+#[test]
+fn a_value_of_another_type_is_an_excluded_choice() {
+    use helios_fhir::FhirVersion;
+    use helios_fhir_validator::packs::core_registry;
+    use helios_fhir_validator::{
+        CompositeResolver, SchemaRegistry, UnknownProfilePolicy, ValidationOptions, Validator,
+    };
+    use std::sync::Arc;
+
+    let sd = choice_profile(&["dateTime", "string"], json!({ "patternString": "x" }));
+    let mut overlay = SchemaRegistry::new();
+    assert!(overlay.insert(convert(&sd).expect("conversion").schema));
+    let validator = Validator::new(Arc::new(CompositeResolver::new(vec![
+        Arc::new(overlay),
+        core_registry(FhirVersion::R4),
+    ])));
+    let opts = ValidationOptions {
+        profiles: vec!["http://example.org/StructureDefinition/ChoicePattern".to_string()],
+        use_meta_profiles: true,
+        unknown_profile: UnknownProfilePolicy::Error,
+        ..Default::default()
+    };
+    let kinds = |key: &str, value: &str| -> Vec<String> {
+        let observation = json!({
+            "resourceType": "Observation",
+            "status": "final",
+            "code": { "text": "c" },
+            key: value
+        });
+        validator
+            .validate_sync(&observation, &opts)
+            .errors
+            .iter()
+            .map(|e| {
+                serde_json::to_value(e).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    assert!(kinds("valueString", "x").is_empty());
+    assert_eq!(kinds("valueString", "y"), vec!["pattern-value"]);
+    assert_eq!(
+        kinds("valueDateTime", "2020-01-01"),
+        vec!["choice-excluded"]
+    );
+}
