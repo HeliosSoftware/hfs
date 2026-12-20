@@ -477,7 +477,11 @@ pub(super) struct FinalizeCx<'a> {
 /// The schema stays on the heap from the node to the returned box: a frame
 /// of this function is on the stack once per id segment and twice per slice
 /// segment, so [`MAX_ID_SEGMENTS`] bounds the stack only while a frame is
-/// small.
+/// small. It keeps just the recursion; the work between the recursive calls
+/// is done by out-of-line helpers, whose locals are off the stack again before
+/// the next level begins. Debug builds give every local its own slot, so the
+/// test that converts the deepest id on half a worker stack fails on Windows
+/// first when this frame grows.
 pub(super) fn finalize(node: Node, cx: &mut FinalizeCx<'_>) -> Option<Box<FhirSchema>> {
     let Node {
         element_name: _,
@@ -498,23 +502,14 @@ pub(super) fn finalize(node: Node, cx: &mut FinalizeCx<'_>) -> Option<Box<FhirSc
 
     // Slices on this node (non-sugar) become a slicing definition.
     if !slices.is_empty() {
-        let sugar: Vec<&String> = slices
-            .iter()
-            .filter(|(_, s)| s.extension_profile.is_some())
-            .map(|(n, _)| n)
-            .collect();
-        debug_assert!(
-            sugar.is_empty(),
-            "extension-sugar slices are lifted by the parent"
-        );
-        let slicing = super::slicing::build_slicing(
+        debug_assert_no_sugar(&slices);
+        if let Some(slicing) = super::slicing::build_slicing(
             slices,
             &discriminators,
             slicing_rules,
             slicing_ordered,
             cx,
-        );
-        if let Some(slicing) = slicing {
+        ) {
             schema.slicing = Some(slicing);
         }
     }
@@ -525,38 +520,110 @@ pub(super) fn finalize(node: Node, cx: &mut FinalizeCx<'_>) -> Option<Box<FhirSc
     for (name, mut child) in children {
         // Extension sugar: slices on an extension child with a type profile
         // become entries in *this* schema's `extensions` map.
-        if matches!(
-            child.element_name.as_str(),
-            "extension" | "modifierExtension"
-        ) {
-            let mut remaining: IndexMap<String, SliceNode> = IndexMap::new();
-            for (slice_name, slice) in std::mem::take(&mut child.slices) {
-                match &slice.extension_profile {
-                    Some(profile) => {
-                        let mut entry = finalize(slice.node, cx).unwrap_or_default();
-                        entry.url = Some(profile.clone());
-                        entry.min = slice.min;
-                        entry.max = slice.max;
-                        schema
-                            .extensions
-                            .get_or_insert_with(IndexMap::new)
-                            .insert(slice_name, Arc::from(entry));
-                    }
-                    None => {
-                        remaining.insert(slice_name, slice);
-                    }
-                }
-            }
-            child.slices = remaining;
+        for (node, sugar) in take_extension_sugar(&mut child) {
+            let entry = finalize(node, cx);
+            insert_extension(&mut schema, sugar, entry);
         }
         if let Some(child_schema) = finalize(child, cx) {
-            elements.insert(name, Arc::from(child_schema));
+            insert_element(&mut elements, name, child_schema);
         }
     }
+    finish(schema, elements)
+}
+
+/// Extension-sugar slices are lifted by the parent, so none may reach
+/// [`super::slicing::build_slicing`].
+#[inline(never)]
+fn debug_assert_no_sugar(slices: &IndexMap<String, SliceNode>) {
+    debug_assert!(
+        slices.values().all(|s| s.extension_profile.is_none()),
+        "extension-sugar slices are lifted by the parent"
+    );
+}
+
+/// An extension-sugar slice's entry fields, boxed so that a pointer moves
+/// through [`finalize`]'s frame.
+struct Sugar {
+    slice_name: String,
+    profile: String,
+    min: Option<u64>,
+    max: Option<u64>,
+}
+
+/// Take the extension-sugar slices (those with a type profile) off an
+/// `extension`/`modifierExtension` child, leaving its other slices in place.
+#[inline(never)]
+fn take_extension_sugar(child: &mut Node) -> Vec<(Node, Box<Sugar>)> {
+    if !matches!(
+        child.element_name.as_str(),
+        "extension" | "modifierExtension"
+    ) {
+        return Vec::new();
+    }
+    let mut sugar = Vec::new();
+    let mut remaining: IndexMap<String, SliceNode> = IndexMap::new();
+    for (slice_name, slice) in std::mem::take(&mut child.slices) {
+        match slice.extension_profile {
+            Some(profile) => sugar.push((
+                slice.node,
+                Box::new(Sugar {
+                    slice_name,
+                    profile,
+                    min: slice.min,
+                    max: slice.max,
+                }),
+            )),
+            None => {
+                remaining.insert(slice_name, slice);
+            }
+        }
+    }
+    child.slices = remaining;
+    sugar
+}
+
+/// Record a finalized extension-sugar slice in `schema.extensions`.
+#[inline(never)]
+#[expect(
+    clippy::boxed_local,
+    reason = "boxed so that finalize's frame holds a pointer, not the fields"
+)]
+fn insert_extension(schema: &mut FhirSchema, sugar: Box<Sugar>, entry: Option<Box<FhirSchema>>) {
+    let Sugar {
+        slice_name,
+        profile,
+        min,
+        max,
+    } = *sugar;
+    let mut entry = entry.unwrap_or_default();
+    entry.url = Some(profile);
+    entry.min = min;
+    entry.max = max;
+    schema
+        .extensions
+        .get_or_insert_with(IndexMap::new)
+        .insert(slice_name, Arc::from(entry));
+}
+
+#[inline(never)]
+fn insert_element(
+    elements: &mut IndexMap<String, Arc<FhirSchema>>,
+    name: String,
+    schema: Box<FhirSchema>,
+) {
+    elements.insert(name, Arc::from(schema));
+}
+
+/// Attach the finalized children, then prune the schema if nothing was
+/// recorded on it.
+#[inline(never)]
+fn finish(
+    mut schema: Box<FhirSchema>,
+    elements: IndexMap<String, Arc<FhirSchema>>,
+) -> Option<Box<FhirSchema>> {
     if !elements.is_empty() {
         schema.elements = Some(elements);
     }
-
     if is_empty(&schema) {
         None
     } else {
