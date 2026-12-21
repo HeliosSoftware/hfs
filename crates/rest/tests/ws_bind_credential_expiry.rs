@@ -10,7 +10,9 @@
 //!
 //! The routes are served without the authentication middleware; a layer puts
 //! the `Principal` that middleware would have produced into the request
-//! extensions.
+//! extensions. The layer builds that principal when each request arrives, so a
+//! token's lifetime starts at the WebSocket upgrade, not before the server's
+//! setup: a slow runner cannot use up a short lifetime before the bind (#4060).
 #![cfg(feature = "subscriptions")]
 
 use std::sync::Arc;
@@ -61,17 +63,20 @@ fn principal(expires_in: chrono::Duration) -> Principal {
 }
 
 /// Serves the FHIR routes with a subscription engine on a loopback port. Every
-/// request carries `principal`, as it would behind the authentication
-/// middleware; `None` serves them as with authentication disabled.
-async fn serve(principal: Option<Principal>) -> (std::net::SocketAddr, Arc<SubscriptionEngine>) {
+/// request carries a principal whose token expires `token_lifetime` after the
+/// request arrives, as it would behind the authentication middleware; `None`
+/// serves them as with authentication disabled.
+async fn serve(
+    token_lifetime: Option<chrono::Duration>,
+) -> (std::net::SocketAddr, Arc<SubscriptionEngine>) {
     let default_lifetime = SubscriptionConfig::default().ws_max_stream_lifetime;
-    serve_with_stream_lifetime(principal, default_lifetime).await
+    serve_with_stream_lifetime(token_lifetime, default_lifetime).await
 }
 
 /// Like [`serve`], with `max_stream_lifetime` as the longest a bound stream
 /// may live.
 async fn serve_with_stream_lifetime(
-    principal: Option<Principal>,
+    token_lifetime: Option<chrono::Duration>,
     max_stream_lifetime: Duration,
 ) -> (std::net::SocketAddr, Arc<SubscriptionEngine>) {
     let backend = Arc::new(SqliteBackend::in_memory().expect("in-memory sqlite"));
@@ -88,8 +93,13 @@ async fn serve_with_stream_lifetime(
     let state = AppState::new(backend, ServerConfig::for_testing())
         .with_subscription_engine(Arc::clone(&engine));
     let app = helios_rest::routing::fhir_routes::create_routes(state);
-    let app = match principal {
-        Some(principal) => app.layer(axum::Extension(principal)),
+    let app = match token_lifetime {
+        Some(lifetime) => app.layer(axum::middleware::map_request(
+            move |mut request: axum::extract::Request| async move {
+                request.extensions_mut().insert(principal(lifetime));
+                request
+            },
+        )),
         None => app,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -235,7 +245,7 @@ async fn no_client_is_bound(engine: &SubscriptionEngine) {
 
 #[tokio::test]
 async fn a_bound_stream_is_closed_when_its_token_expires() {
-    let (addr, engine) = serve(Some(principal(chrono::Duration::seconds(2)))).await;
+    let (addr, engine) = serve(Some(chrono::Duration::seconds(2))).await;
     let token = binding_token(&engine).await;
     let mut socket = connect(addr).await;
 
@@ -260,7 +270,7 @@ async fn a_bound_stream_is_closed_when_its_token_expires() {
 
 #[tokio::test]
 async fn a_bind_with_an_expired_token_is_refused() {
-    let (addr, engine) = serve(Some(principal(chrono::Duration::seconds(-1)))).await;
+    let (addr, engine) = serve(Some(chrono::Duration::seconds(-1))).await;
     let token = binding_token(&engine).await;
     let mut socket = connect(addr).await;
 
@@ -287,8 +297,8 @@ async fn a_bind_with_an_expired_token_is_refused() {
 
 #[tokio::test]
 async fn a_stream_stays_open_while_its_token_is_valid_or_there_is_none() {
-    for principal in [Some(principal(chrono::Duration::hours(1))), None] {
-        let (addr, engine) = serve(principal).await;
+    for token_lifetime in [Some(chrono::Duration::hours(1)), None] {
+        let (addr, engine) = serve(token_lifetime).await;
         let token = binding_token(&engine).await;
         let mut socket = connect(addr).await;
 
@@ -309,11 +319,9 @@ async fn a_stream_stays_open_while_its_token_is_valid_or_there_is_none() {
 
 #[tokio::test]
 async fn a_stream_whose_token_outlives_the_longest_lifetime_is_closed_at_that_lifetime() {
-    let (addr, engine) = serve_with_stream_lifetime(
-        Some(principal(chrono::Duration::hours(1))),
-        Duration::from_millis(700),
-    )
-    .await;
+    let (addr, engine) =
+        serve_with_stream_lifetime(Some(chrono::Duration::hours(1)), Duration::from_millis(700))
+            .await;
     let token = binding_token(&engine).await;
     let mut socket = connect(addr).await;
 
@@ -338,11 +346,9 @@ async fn a_stream_whose_token_outlives_the_longest_lifetime_is_closed_at_that_li
 
 #[tokio::test]
 async fn a_token_that_expires_before_the_longest_lifetime_closes_the_stream_as_expired() {
-    let (addr, engine) = serve_with_stream_lifetime(
-        Some(principal(chrono::Duration::seconds(2))),
-        Duration::from_secs(30),
-    )
-    .await;
+    let (addr, engine) =
+        serve_with_stream_lifetime(Some(chrono::Duration::seconds(2)), Duration::from_secs(30))
+            .await;
     let token = binding_token(&engine).await;
     let mut socket = connect(addr).await;
 
