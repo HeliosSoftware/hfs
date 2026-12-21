@@ -38,10 +38,11 @@ use crate::import::LanguageFilter;
 use crate::import::bundle_builder::{
     BuilderConcept, BuilderDesignation, BuilderProperty, CodeSystemMeta, build_parsed_code_system,
 };
+use crate::snomed_edition;
 
 // ── SNOMED CT constants ───────────────────────────────────────────────────────
 
-pub(crate) const SNOMED_URL: &str = "http://snomed.info/sct";
+pub(crate) const SNOMED_URL: &str = snomed_edition::SNOMED_URL;
 pub(crate) const SNOMED_ID: &str = "snomed-ct";
 /// Prefix of the canonical URL of an association-refset ConceptMap; the
 /// refset id follows it.
@@ -147,7 +148,18 @@ struct SnomedParseResult {
     /// refset_id → Vec<(source_concept_id, target_concept_id)> from association refset files.
     association_refsets: RoleProps,
     release_version: Option<String>,
+    /// SCTID of the edition's module (see [`detect_edition_module`]).
+    edition_module: String,
     parse_errors: Vec<String>,
+}
+
+/// Options for [`import_snomed_rf2_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct SnomedImportOptions {
+    /// SCTID of the edition's module, overriding the detection from the
+    /// archive (see [`detect_edition_module`]). It becomes part of the stored
+    /// version, `http://snomed.info/sct/{edition}/version/{date}`.
+    pub edition: Option<String>,
 }
 
 /// Import a SNOMED CT RF2 distribution ZIP through the given backend.
@@ -156,6 +168,10 @@ struct SnomedParseResult {
 /// designations (see [`LanguageFilter`]). English descriptions are always
 /// retained because concept display selection and the `en-US`/`en-GB`
 /// preference chain depend on them.
+///
+/// The release is stored with the version
+/// `http://snomed.info/sct/{edition}/version/{date}`, the edition detected
+/// from the archive. [`import_snomed_rf2_with_options`] can name it instead.
 pub async fn import_snomed_rf2(
     backend: &dyn BundleImportBackend,
     ctx: &TenantContext,
@@ -164,14 +180,50 @@ pub async fn import_snomed_rf2(
     dry_run: bool,
     languages: &LanguageFilter,
 ) -> Result<ImportStats, HtsError> {
+    import_snomed_rf2_with_options(
+        backend,
+        ctx,
+        path,
+        batch_size,
+        dry_run,
+        languages,
+        &SnomedImportOptions::default(),
+    )
+    .await
+}
+
+/// [`import_snomed_rf2`] with [`SnomedImportOptions`].
+pub async fn import_snomed_rf2_with_options(
+    backend: &dyn BundleImportBackend,
+    ctx: &TenantContext,
+    path: &Path,
+    batch_size: usize,
+    dry_run: bool,
+    languages: &LanguageFilter,
+    options: &SnomedImportOptions,
+) -> Result<ImportStats, HtsError> {
     const FORMAT: &str = "snomed-rf2";
     let batch_size = batch_size.max(1);
+
+    let edition_override = match options.edition.as_deref().map(str::trim) {
+        Some(edition) if !snomed_edition::is_sctid(edition) => {
+            return Err(HtsError::InvalidRequest(format!(
+                "SNOMED CT edition must be a module id (6-18 digits), got '{edition}'"
+            )));
+        }
+        edition => edition.map(str::to_owned),
+    };
 
     let path_owned = path.to_path_buf();
     let languages = languages.clone();
     let parsed = tokio::task::spawn_blocking(move || -> Result<SnomedParseResult, HtsError> {
         let (concept_path, desc_paths, rel_path, assoc_refset_paths, lang_refset_paths) =
             find_rf2_paths(&path_owned, &languages)?;
+
+        let edition_module = match edition_override {
+            Some(edition) => edition,
+            None => detect_edition_module(&path_owned, &concept_path, &desc_paths)?,
+        };
 
         tracing::info!(
             concept_file = %concept_path,
@@ -253,6 +305,7 @@ pub async fn import_snomed_rf2(
             role_relationships,
             association_refsets,
             release_version,
+            edition_module,
             parse_errors,
         })
     })
@@ -265,8 +318,21 @@ pub async fn import_snomed_rf2(
         role_relationships,
         association_refsets,
         release_version,
+        edition_module,
         parse_errors,
     } = parsed;
+
+    // The edition's version URI. An archive whose file names carry no release
+    // date keeps the old `current` label: an edition URI needs a date.
+    let meta_version = match release_version.as_deref() {
+        Some(date) => snomed_edition::version_uri(&edition_module, date),
+        None => "current".to_owned(),
+    };
+    tracing::info!(
+        edition = %edition_module,
+        version = %meta_version,
+        "SNOMED CT edition of the archive"
+    );
 
     let concept_count = concept_terms.len() as u32;
     let edge_count = is_a_edges.len();
@@ -283,7 +349,8 @@ pub async fn import_snomed_rf2(
         stats.concepts = concept_count;
         eprintln!(
             "[{FORMAT}] dry-run — would import {concept_count} concepts, {edge_count} Is-a edges, \
-             {role_count} role relationships, {assoc_count} association refset mappings"
+             {role_count} role relationships, {assoc_count} association refset mappings \
+             as version {meta_version}"
         );
         return Ok(stats);
     }
@@ -297,7 +364,6 @@ pub async fn import_snomed_rf2(
             .push(parent.clone());
     }
 
-    let meta_version = release_version.clone().unwrap_or_else(|| "current".into());
     let meta = CodeSystemMeta {
         id: SNOMED_ID,
         url: SNOMED_URL,
@@ -310,12 +376,13 @@ pub async fn import_snomed_rf2(
 
     // Probe once before loading: a SNOMED edition is overwhelmingly the largest
     // designation source, so skipping the per-concept delete-before-reinsert on
-    // a fresh load is the biggest single import win. Probe by canonical URL —
-    // when no concepts exist yet this is a first-time load and every concept is
-    // brand-new. A re-import (or a second edition sharing the URL) keeps the
-    // safe replacement path. Probe failure falls back to the safe path.
+    // a fresh load is the biggest single import win. Probe by canonical URL and
+    // version — when this release has no concepts yet every concept is
+    // brand-new, even if other editions or releases are loaded. A re-import of
+    // the same release keeps the safe replacement path. Probe failure falls
+    // back to the safe path.
     let fresh_load = !backend
-        .code_system_has_concepts(ctx, SNOMED_URL)
+        .code_system_version_has_concepts(ctx, SNOMED_URL, &meta_version)
         .await
         .unwrap_or(true);
 
@@ -1038,6 +1105,78 @@ fn build_assoc_refset_concept_map_bundle(
     });
 
     serde_json::to_vec(&bundle).expect("serialise ConceptMap bundle")
+}
+
+/// The edition an RF2 archive is, as the SCTID of its module.
+///
+/// RF2 file names carry a namespace token before the release date
+/// (`sct2_Concept_Snapshot_INT_20250101.txt`,
+/// `sct2_Concept_Snapshot_DE1000274_20251115.txt`). `INT` is the
+/// International Edition. Any other archive is an extension edition, which
+/// carries the International content plus the components of its own modules.
+/// Its edition module is the extension-namespace module (see
+/// [`snomed_edition::has_extension_namespace`]) that owns the most active
+/// concepts and descriptions. That is the national module, ahead of smaller
+/// modules such as a national map module, and it also works for a
+/// translation-only extension, whose module owns descriptions but few concepts.
+/// An archive without extension modules is treated as the International
+/// Edition. The `--edition` import option overrides all of this.
+fn detect_edition_module(
+    archive: &Path,
+    concept_path: &str,
+    desc_paths: &[String],
+) -> Result<String, HtsError> {
+    if rf2_namespace_token(concept_path) == Some("INT") {
+        return Ok(snomed_edition::INTERNATIONAL_EDITION.to_owned());
+    }
+    let mut owned: HashMap<String, u64> = HashMap::new();
+    for path in std::iter::once(concept_path).chain(desc_paths.iter().map(String::as_str)) {
+        let mut zip = open_zip(archive)?;
+        let entry = zip
+            .by_name(path)
+            .map_err(|e| HtsError::InvalidRequest(format!("Cannot open RF2 file {path}: {e}")))?;
+        tally_extension_modules(BufReader::new(entry), &mut owned);
+    }
+    Ok(edition_module_from_tally(&owned))
+}
+
+/// The namespace token of an RF2 file name: `INT`, `DE1000274`, …
+fn rf2_namespace_token(path: &str) -> Option<&str> {
+    let stem = path.rsplit('/').next()?.strip_suffix(".txt")?;
+    let mut tokens = stem.rsplit('_');
+    tokens.next()?; // release date
+    tokens.next()
+}
+
+/// Count the active rows of one RF2 component file per extension-namespace
+/// module (column 4, `moduleId`).
+fn tally_extension_modules(reader: impl BufRead, owned: &mut HashMap<String, u64>) {
+    for line in reader.lines().skip(1).map_while(Result::ok) {
+        let mut columns = line.split('\t');
+        let (Some(_id), Some(_time), Some(active), Some(module)) = (
+            columns.next(),
+            columns.next(),
+            columns.next(),
+            columns.next(),
+        ) else {
+            continue;
+        };
+        let module = module.trim();
+        if active.trim() == "1" && snomed_edition::has_extension_namespace(module) {
+            *owned.entry(module.to_owned()).or_default() += 1;
+        }
+    }
+}
+
+/// The module owning the most rows; ties go to the smaller SCTID so the
+/// choice is deterministic. No extension module means the International
+/// Edition.
+fn edition_module_from_tally(owned: &HashMap<String, u64>) -> String {
+    owned
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(module, _)| module.clone())
+        .unwrap_or_else(|| snomed_edition::INTERNATIONAL_EDITION.to_owned())
 }
 
 fn extract_release_date(path: &str) -> Option<String> {
@@ -1958,6 +2097,376 @@ A1\t20240101\t1\t900000000000207008\t900000000000526001\t999999001\t123456001\r\
             refused.errors
         );
         assert_eq!(stored(&backend).2, "123456001");
+    }
+
+    // ── Editions (#4049) ─────────────────────────────────────────────────────
+
+    const DE_MODULE: &str = "11000274103";
+
+    fn int_version(date: &str) -> String {
+        snomed_edition::version_uri(snomed_edition::INTERNATIONAL_EDITION, date)
+    }
+
+    fn de_version(date: &str) -> String {
+        snomed_edition::version_uri(DE_MODULE, date)
+    }
+
+    /// A two-concept RF2 archive whose file names carry the namespace token
+    /// `token` (`INT`, `DE1000274`) and release `date`. The parent concept
+    /// belongs to the International core module; the child concept and the
+    /// child's description belong to `module`, so an extension archive owns
+    /// part of its content, as a real edition does. Both concepts get the
+    /// English synonym `display`.
+    fn make_edition_zip(token: &str, date: &str, module: &str, display: &str) -> NamedTempFile {
+        let core = snomed_edition::INTERNATIONAL_EDITION;
+        let concepts = format!(
+            "id\teffectiveTime\tactive\tmoduleId\tdefinitionStatusId\r\n\
+             123456001\t{date}\t1\t{core}\t900000000000074008\r\n\
+             789012001\t{date}\t1\t{module}\t900000000000074008\r\n"
+        );
+        let descriptions = format!(
+            "id\teffectiveTime\tactive\tmoduleId\tconceptId\tlanguageCode\ttypeId\tterm\tcaseSignificanceId\r\n\
+             111001\t{date}\t1\t{core}\t123456001\ten\t{TYPE_SYNONYM}\t{display}\t900000000000448009\r\n\
+             111002\t{date}\t1\t{module}\t789012001\ten\t{TYPE_SYNONYM}\t{display} child\t900000000000448009\r\n"
+        );
+        let relationships = format!(
+            "id\teffectiveTime\tactive\tmoduleId\tsourceId\tdestinationId\trelationshipGroup\ttypeId\tcharacteristicTypeId\tmodifierId\r\n\
+             R1\t{date}\t1\t{module}\t789012001\t123456001\t0\t{IS_A_TYPE}\t900000000000011006\t900000000000451002\r\n"
+        );
+        let tmp = NamedTempFile::with_suffix(".zip").unwrap();
+        {
+            let mut zip = zip::ZipWriter::new(tmp.reopen().unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for (kind, content) in [
+                ("Concept", &concepts),
+                ("Description", &descriptions),
+                ("Relationship", &relationships),
+            ] {
+                let name = format!("Snapshot/Terminology/sct2_{kind}_Snapshot_{token}_{date}.txt");
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(content.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        tmp
+    }
+
+    async fn import_edition(
+        backend: &SqliteTerminologyBackend,
+        zip: &NamedTempFile,
+        edition: Option<&str>,
+    ) -> Result<ImportStats, HtsError> {
+        import_snomed_rf2_with_options(
+            backend,
+            &TenantContext::system(),
+            zip.path(),
+            500,
+            false,
+            &LanguageFilter::default(),
+            &SnomedImportOptions {
+                edition: edition.map(str::to_owned),
+            },
+        )
+        .await
+    }
+
+    fn stored_snomed_versions(backend: &SqliteTerminologyBackend) -> Vec<String> {
+        let conn = backend.pool().get().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT version FROM code_systems WHERE url = ?1 ORDER BY version")
+            .unwrap();
+        stmt.query_map([SNOMED_URL], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// `$lookup` of the parent concept; returns (display, resolved version).
+    async fn lookup_parent(
+        backend: &SqliteTerminologyBackend,
+        version: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>), HtsError> {
+        use crate::traits::CodeSystemOperations;
+        use crate::types::LookupRequest;
+
+        let resp = backend
+            .lookup(
+                &TenantContext::system(),
+                LookupRequest {
+                    system: SNOMED_URL.into(),
+                    code: "123456001".into(),
+                    version: version.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok((resp.display, resp.version))
+    }
+
+    #[test]
+    fn rf2_namespace_token_reads_the_file_name() {
+        assert_eq!(
+            rf2_namespace_token("Snapshot/Terminology/sct2_Concept_Snapshot_INT_20250101.txt"),
+            Some("INT")
+        );
+        assert_eq!(
+            rf2_namespace_token("sct2_Concept_Snapshot_DE1000274_20251115.txt"),
+            Some("DE1000274")
+        );
+        assert_eq!(rf2_namespace_token("concepts.csv"), None);
+    }
+
+    #[test]
+    fn edition_module_is_the_largest_extension_module() {
+        let mut owned = HashMap::new();
+        assert_eq!(
+            edition_module_from_tally(&owned),
+            snomed_edition::INTERNATIONAL_EDITION
+        );
+        tally_extension_modules(
+            "id\teffectiveTime\tactive\tmoduleId\n\
+             1\t20250101\t1\t731000124108\n\
+             2\t20250101\t1\t731000124108\n\
+             3\t20250101\t1\t5991000124107\n\
+             4\t20250101\t0\t5991000124107\n\
+             5\t20250101\t0\t5991000124107\n\
+             6\t20250101\t1\t900000000000207008\n\
+             7\t20250101\t1\t900000000000207008\n\
+             8\t20250101\t1\t900000000000207008\n"
+                .as_bytes(),
+            &mut owned,
+        );
+        // Inactive rows and International modules are not counted.
+        assert_eq!(owned.get("5991000124107"), Some(&1));
+        assert!(!owned.contains_key("900000000000207008"));
+        assert_eq!(edition_module_from_tally(&owned), "731000124108");
+    }
+
+    #[tokio::test]
+    async fn import_snomed_rf2_stores_the_edition_version_uri() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let int = make_edition_zip(
+            "INT",
+            "20250101",
+            snomed_edition::INTERNATIONAL_EDITION,
+            "Foo",
+        );
+        import_edition(&backend, &int, None).await.unwrap();
+
+        assert_eq!(stored_snomed_versions(&backend), [int_version("20250101")]);
+        // The CodeSystem resource carries the same version.
+        let (_, version) = lookup_parent(&backend, None).await.unwrap();
+        assert_eq!(version, Some(int_version("20250101")));
+    }
+
+    /// The International and German editions of the same release date are two
+    /// rows, and every form of version request reaches the right one.
+    #[tokio::test]
+    async fn import_snomed_rf2_editions_coexist_and_resolve() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let int = make_edition_zip(
+            "INT",
+            "20250101",
+            snomed_edition::INTERNATIONAL_EDITION,
+            "Foo",
+        );
+        let de = make_edition_zip("DE1000274", "20250101", DE_MODULE, "Foo DE");
+        let de_newer = make_edition_zip("DE1000274", "20251115", DE_MODULE, "Foo DE newer");
+        import_edition(&backend, &int, None).await.unwrap();
+        import_edition(&backend, &de, None).await.unwrap();
+        import_edition(&backend, &de_newer, None).await.unwrap();
+
+        let mut expected = vec![
+            de_version("20250101"),
+            de_version("20251115"),
+            int_version("20250101"),
+        ];
+        expected.sort();
+        assert_eq!(stored_snomed_versions(&backend), expected);
+
+        let found = |display: &str, version: String| {
+            Ok::<_, HtsError>((Some(display.to_owned()), Some(version)))
+        };
+        // No version, `current`, and the bare date: the default edition, even
+        // though a German release is newer.
+        assert_eq!(
+            lookup_parent(&backend, None).await.unwrap(),
+            found("Foo", int_version("20250101")).unwrap()
+        );
+        assert_eq!(
+            lookup_parent(&backend, Some("current")).await.unwrap(),
+            found("Foo", int_version("20250101")).unwrap()
+        );
+        assert_eq!(
+            lookup_parent(&backend, Some("20250101")).await.unwrap(),
+            found("Foo", int_version("20250101")).unwrap()
+        );
+        // A bare date only the German edition has.
+        assert_eq!(
+            lookup_parent(&backend, Some("20251115")).await.unwrap(),
+            found("Foo DE newer", de_version("20251115")).unwrap()
+        );
+        // The full version URI, and the edition URI (newest release).
+        assert_eq!(
+            lookup_parent(&backend, Some(&de_version("20250101")))
+                .await
+                .unwrap(),
+            found("Foo DE", de_version("20250101")).unwrap()
+        );
+        assert_eq!(
+            lookup_parent(&backend, Some(&snomed_edition::edition_uri(DE_MODULE)))
+                .await
+                .unwrap(),
+            found("Foo DE newer", de_version("20251115")).unwrap()
+        );
+        // Unknown releases and editions are not found.
+        for missing in [
+            de_version("20240101"),
+            snomed_edition::edition_uri("731000124108"),
+            "20240101".to_owned(),
+        ] {
+            assert!(
+                matches!(
+                    lookup_parent(&backend, Some(&missing)).await,
+                    Err(HtsError::NotFound(_))
+                ),
+                "{missing}"
+            );
+        }
+    }
+
+    /// The default edition answers an unversioned request even when another
+    /// edition's module id sorts above it, which a plain `version DESC` would
+    /// prefer (the UK module `999000011000000103` > `900000000000207008`).
+    #[tokio::test]
+    async fn import_snomed_rf2_default_edition_wins_over_a_higher_module_id() {
+        const UK_MODULE: &str = "999000011000000103";
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let int = make_edition_zip(
+            "INT",
+            "20250101",
+            snomed_edition::INTERNATIONAL_EDITION,
+            "Foo",
+        );
+        let uk = make_edition_zip("GB1000000", "20250101", UK_MODULE, "Foo UK");
+        import_edition(&backend, &uk, None).await.unwrap();
+        import_edition(&backend, &int, None).await.unwrap();
+
+        assert_eq!(
+            lookup_parent(&backend, None).await.unwrap(),
+            (Some("Foo".to_owned()), Some(int_version("20250101")))
+        );
+        assert_eq!(
+            lookup_parent(&backend, Some(&snomed_edition::edition_uri(UK_MODULE)))
+                .await
+                .unwrap(),
+            (
+                Some("Foo UK".to_owned()),
+                Some(snomed_edition::version_uri(UK_MODULE, "20250101"))
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn import_snomed_rf2_edition_option_overrides_detection() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let zip = make_edition_zip(
+            "INT",
+            "20250101",
+            snomed_edition::INTERNATIONAL_EDITION,
+            "Foo",
+        );
+        import_edition(&backend, &zip, Some(DE_MODULE))
+            .await
+            .unwrap();
+        assert_eq!(stored_snomed_versions(&backend), [de_version("20250101")]);
+
+        let invalid = import_edition(&backend, &zip, Some("german")).await;
+        assert!(matches!(invalid, Err(HtsError::InvalidRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn code_system_version_has_concepts_checks_one_version() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let ctx = TenantContext::system();
+        let zip = make_edition_zip(
+            "INT",
+            "20250101",
+            snomed_edition::INTERNATIONAL_EDITION,
+            "Foo",
+        );
+        import_edition(&backend, &zip, None).await.unwrap();
+
+        assert!(
+            backend
+                .code_system_version_has_concepts(&ctx, SNOMED_URL, &int_version("20250101"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !backend
+                .code_system_version_has_concepts(&ctx, SNOMED_URL, &de_version("20250101"))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// A ValueSet whose include pins SNOMED CT to a bare release date or an
+    /// edition URI expands against the matching edition.
+    #[tokio::test]
+    async fn value_set_include_version_selects_the_edition() {
+        use crate::traits::ValueSetOperations;
+        use crate::types::ExpandRequest;
+
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let ctx = TenantContext::system();
+        let int = make_edition_zip(
+            "INT",
+            "20250101",
+            snomed_edition::INTERNATIONAL_EDITION,
+            "Foo",
+        );
+        let de = make_edition_zip("DE1000274", "20251115", DE_MODULE, "Foo DE");
+        import_edition(&backend, &int, None).await.unwrap();
+        import_edition(&backend, &de, None).await.unwrap();
+
+        for (pin, display, version) in [
+            ("20250101".to_owned(), "Foo", int_version("20250101")),
+            (
+                snomed_edition::edition_uri(DE_MODULE),
+                "Foo DE",
+                de_version("20251115"),
+            ),
+            (de_version("20251115"), "Foo DE", de_version("20251115")),
+        ] {
+            let value_set = serde_json::json!({
+                "resourceType": "ValueSet",
+                "url": "http://example.org/vs/snomed-pinned",
+                "status": "active",
+                "compose": {"include": [{
+                    "system": SNOMED_URL,
+                    "version": pin,
+                    "concept": [{"code": "123456001"}]
+                }]}
+            });
+            let resp = backend
+                .expand(
+                    &ctx,
+                    ExpandRequest {
+                        value_set: Some(value_set),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{pin}: {e}"));
+            assert_eq!(resp.contains.len(), 1, "{pin}");
+            assert_eq!(resp.contains[0].display.as_deref(), Some(display), "{pin}");
+            assert_eq!(
+                resp.contains[0].version.as_deref(),
+                Some(version.as_str()),
+                "{pin}"
+            );
+        }
     }
 
     #[tokio::test]

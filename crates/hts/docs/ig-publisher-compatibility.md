@@ -130,6 +130,10 @@ When `$validate-code` (or backend `validate_code`) receives `version=current`:
    - rows **with concepts** rank before empty stubs
    - rows from the package that **owns** the canonical URL rank before re-published
      copies (`authority_rank` — see §2a)
+   - for `http://snomed.info/sct`, releases of the default edition
+     (`HTS_SNOMED_DEFAULT_EDITION`, International by default) rank before other
+     editions' releases, whose version URIs would otherwise outsort them by module id
+     (#4049)
    - then highest `version` string, then stable `id`
 2. **`resolve_code_system*`** treats `current` as “pick the first candidate after
    ordering” instead of literal string equality.

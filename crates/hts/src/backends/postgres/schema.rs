@@ -405,6 +405,50 @@ BEGIN
         VALUES ('#migration:native-concept-map-authority-rank-3158', '', 0);
     END IF;
 END $$;
+
+-- ── SNOMED CT edition versions (issue #4049) ──────────────────────────────────
+-- The SNOMED CT RF2 importer used to store only the release date as the version
+-- ('20250101'); it now stores the edition's version URI
+-- ('http://snomed.info/sct/{module}/version/{date}'). Rewrite the importer's own
+-- rows (id 'snomed-ct', alone or followed by '|<version>') from a bare date to
+-- the International Edition's URI, so a re-import of the same release updates
+-- the row instead of adding a second copy. Editions could not be told apart
+-- before, so every such row is taken to be the International Edition. A row
+-- whose target version already exists is left alone. The cached expansions of
+-- stored ValueSets carry the resolved version and are rewritten the same way.
+-- Mirrors sqlite/schema.rs::migrate_snomed_edition_versions; a test keeps the
+-- literals in step with the Rust constants.
+DO $$
+DECLARE
+    relabelled integer;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM bootstrap_imports WHERE path = '#migration:snomed-edition-versions-4049'
+    ) THEN
+        UPDATE code_systems cs
+           SET version = 'http://snomed.info/sct/900000000000207008/version/' || cs.version,
+               resource_json = CASE WHEN cs.resource_json IS NULL THEN NULL
+                   ELSE jsonb_set(cs.resource_json, '{version}',
+                       to_jsonb('http://snomed.info/sct/900000000000207008/version/' || cs.version))
+                   END
+         WHERE cs.url = 'http://snomed.info/sct'
+           AND (cs.id = 'snomed-ct' OR cs.id LIKE 'snomed-ct|%')
+           AND cs.version ~ '^[0-9]{8}$'
+           AND NOT EXISTS (
+               SELECT 1 FROM code_systems other
+                WHERE other.url = cs.url
+                  AND other.version = 'http://snomed.info/sct/900000000000207008/version/' || cs.version);
+        GET DIAGNOSTICS relabelled = ROW_COUNT;
+        UPDATE value_set_expansions
+           SET version = 'http://snomed.info/sct/900000000000207008/version/' || version
+         WHERE system_url = 'http://snomed.info/sct' AND version ~ '^[0-9]{8}$';
+        INSERT INTO bootstrap_imports (path, content_hash, size_bytes)
+        VALUES ('#migration:snomed-edition-versions-4049', '', 0);
+        IF relabelled > 0 THEN
+            RAISE WARNING 'Relabelled % SNOMED CT release(s) imported before edition support as the International Edition. If one of them is a national edition, delete it and import its archive again.', relabelled;
+        END IF;
+    END IF;
+END $$;
 ";
 
 #[cfg(test)]
@@ -424,6 +468,33 @@ mod tests {
             let condition = format!("(url = '{url}' AND (id = '{id}' OR id LIKE '{id}|%'))");
             assert!(block.contains(&condition), "{condition} is missing");
         }
+    }
+
+    /// The PostgreSQL edition-version rewrite writes the International
+    /// Edition's version URI prefix and the importer's URL and id as SQL
+    /// literals; they must be the Rust constants.
+    #[test]
+    fn snomed_edition_version_rewrite_uses_the_importer_constants() {
+        use crate::import::snomed_rf2::SNOMED_ID;
+        use crate::snomed_edition::{INTERNATIONAL_EDITION, SNOMED_URL, version_uri};
+
+        let start = super::SCHEMA
+            .find("#migration:snomed-edition-versions-4049")
+            .expect("the SNOMED CT edition version block");
+        let block = &super::SCHEMA[start..];
+        let block = &block[..block.find("END $$;").unwrap()];
+        let prefix = format!("'{}'", version_uri(INTERNATIONAL_EDITION, ""));
+        assert_eq!(block.matches(prefix.as_str()).count(), 4, "{block}");
+        assert!(
+            block.contains(&format!("cs.url = '{SNOMED_URL}'")),
+            "{block}"
+        );
+        assert!(
+            block.contains(&format!("system_url = '{SNOMED_URL}'")),
+            "{block}"
+        );
+        let id_condition = format!("(cs.id = '{SNOMED_ID}' OR cs.id LIKE '{SNOMED_ID}|%')");
+        assert!(block.contains(&id_condition), "{block}");
     }
 
     /// The PostgreSQL ConceptMap backfill writes the SNOMED CT association-map

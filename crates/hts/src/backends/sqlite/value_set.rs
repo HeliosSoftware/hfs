@@ -6341,6 +6341,13 @@ fn resolve_compose_system_id(
         return Ok(None);
     }
 
+    // SNOMED CT edition URIs, edition-only URIs and bare release dates.
+    if let Some(v) = version
+        && let Some(chosen) = crate::snomed_edition::select(&rows, |(_, ver)| ver.as_deref(), v)
+    {
+        return Ok(chosen.cloned());
+    }
+
     // Match exactly the same rules as `resolve_ver_against_candidates`
     // (single-integer "1"/"2" => EXACT, dotted "1.0"/"1.0.0" => prefix/wildcard,
     // ".x"/"x" => wildcard) so the expand path agrees with $validate-code on
@@ -6987,6 +6994,10 @@ fn resolve_ver_against_candidates(
     candidates: &[(String, Option<String>)],
     ver: &str,
 ) -> Option<String> {
+    // SNOMED CT edition URIs, edition-only URIs and bare release dates.
+    if let Some(chosen) = crate::snomed_edition::select(candidates, |(_, v)| v.as_deref(), ver) {
+        return chosen.and_then(|(_, v)| v.clone());
+    }
     if ver.contains(".x") || ver == "x" || ver.contains('.') {
         // Pattern/prefix matching: "1.0" → highest "1.0.x", "1.x" → highest "1.y.z"
         super::code_system_select_version_match(candidates, ver).and_then(|(_, v)| v)

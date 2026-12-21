@@ -161,6 +161,8 @@ LOINC language translations under `AccessoryFiles/LinguisticVariants/`, such as 
 
 SNOMED CT descriptions in all languages — including per-language Description files from national extensions — are imported as `concept.designation` entries tagged with the RF2 language code. Every language refset marks its preferred synonyms with `preferredForLanguage` designations (a bare language tag plus a dialect tag like `en-US`/`da-DK`/`fr-CA` for published national refsets), and `en-US`→`en-GB` preference picks the display. Select language via the `displayLanguage` parameter or the `Accept-Language` header on `$lookup` / `$expand` / `$validate-code`; matching is BCP-47-aware (`de-DE` finds `de`, `fr` accepts `fr-CA`).
 
+SNOMED CT versions are version URIs, `http://snomed.info/sct/{module}/version/{YYYYMMDD}` (#4049), so editions and releases coexist. The importer detects the edition (`*_INT_*` files are International; otherwise the extension module owning the most active rows), or takes `--edition <module SCTID>`. Resolution lives in `src/snomed_edition.rs`: a version URI matches exactly, an edition URI picks that edition's newest release, and a bare date or no version prefers `HTS_SNOMED_DEFAULT_EDITION` (default `900000000000207008`), which `cs_precedence_order_by` also ranks first. A startup migration relabels bare-date rows from older databases as International releases. See the "Editions and releases" section of `crates/hts/README.md`.
+
 ## Format Auto-detection
 
 | Extension or pattern | Detected format |
