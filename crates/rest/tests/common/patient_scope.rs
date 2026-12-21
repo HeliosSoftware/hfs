@@ -55,6 +55,14 @@ const OBSERVATION_ONLY: &str = "observation-only-token";
 /// unrestricted, Observation is confined to p1's compartment.
 const PATIENT_USER_OBSERVATION_P1: &str = "patient-user-observation-p1-token";
 
+/// `user/Observation.rs user/DiagnosticReport.r`: may read a DiagnosticReport
+/// by id, but not search the type.
+const OBSERVATION_REPORT_READ: &str = "observation-report-read-token";
+/// `user/Observation.rs user/DiagnosticReport.rs`.
+const OBSERVATION_REPORT: &str = "observation-report-token";
+/// `patient/Observation.rs` with `patient = p1`: no scope for any other type.
+const P1_OBSERVATION: &str = "p1-observation-token";
+
 struct StubProvider;
 
 #[async_trait]
@@ -74,6 +82,9 @@ impl AuthProvider for StubProvider {
             PATIENT_ONLY => ("user/Patient.rs", None),
             OBSERVATION_ONLY => ("user/Observation.rs", None),
             PATIENT_USER_OBSERVATION_P1 => ("user/Patient.rs patient/Observation.rs", Some("p1")),
+            OBSERVATION_REPORT_READ => ("user/Observation.rs user/DiagnosticReport.r", None),
+            OBSERVATION_REPORT => ("user/Observation.rs user/DiagnosticReport.rs", None),
+            P1_OBSERVATION => ("patient/Observation.rs", Some("p1")),
             _ => return Err(AuthError::InvalidSignature),
         };
         Ok(Principal {
@@ -1808,13 +1819,254 @@ pub async fn patient_export_is_pinned_to_the_launch_patient(server: &TestServer)
 
 // --- Suite -------------------------------------------------------------------
 
+// --- `_contained` searches (GHSA-hjqv-wmqg-j54h) ------------------------------
+//
+// With `_containedType=container` (the default) a `_contained` search returns
+// the resources that *contain* a match, and those can be of any type and
+// belong to any patient. Each one is judged against the token, as an included
+// resource is: its type must be one the token may search, and under a
+// `patient/` scope it must be in the launch patient's compartment.
+
+/// A contained Observation about `patient`, matched by `code=inner`.
+fn inner_observation(patient: &str) -> Value {
+    json!({
+        "resourceType": "Observation",
+        "id": "c1",
+        "status": "final",
+        "code": {"coding": [{"system": "http://example.org/codes", "code": "inner"}]},
+        "subject": {"reference": format!("Patient/{patient}")}
+    })
+}
+
+/// Four containers, each holding one contained Observation about `p1`:
+/// `Observation/own-observation` and `DiagnosticReport/own-report` are
+/// `p1`'s, `Observation/other-observation` and
+/// `DiagnosticReport/other-report` are `p2`'s.
+async fn seed_containers(server: &TestServer) {
+    for (id, patient) in [("own-observation", "p1"), ("other-observation", "p2")] {
+        let body = json!({
+            "resourceType": "Observation",
+            "id": id,
+            "status": "final",
+            "code": {"coding": [{"system": "http://example.org/codes", "code": "outer"}]},
+            "subject": {"reference": format!("Patient/{patient}")},
+            "contained": [inner_observation("p1")],
+            "hasMember": [{"reference": "#c1"}]
+        });
+        let response = put(server, SYSTEM, &format!("/Observation/{id}"), body).await;
+        assert!(
+            response.status_code().is_success(),
+            "seed {id}: {}",
+            response.text()
+        );
+    }
+    for (id, patient) in [("own-report", "p1"), ("other-report", "p2")] {
+        let body = json!({
+            "resourceType": "DiagnosticReport",
+            "id": id,
+            "status": "final",
+            "code": {"text": "panel"},
+            "subject": {"reference": format!("Patient/{patient}")},
+            "contained": [inner_observation("p1")],
+            "result": [{"reference": "#c1"}]
+        });
+        let response = put(server, SYSTEM, &format!("/DiagnosticReport/{id}"), body).await;
+        assert!(
+            response.status_code().is_success(),
+            "seed {id}: {}",
+            response.text()
+        );
+    }
+}
+
+const ALL_CONTAINERS: [&str; 4] = [
+    "DiagnosticReport/other-report",
+    "DiagnosticReport/own-report",
+    "Observation/other-observation",
+    "Observation/own-observation",
+];
+
+/// The `Type/id` of every entry of a `200` search, sorted.
+async fn found(server: &TestServer, token: &str, path: &str) -> Vec<String> {
+    let body = searched(server, token, path).await;
+    let mut found: Vec<String> = body["entry"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{}/{}",
+                        e["resource"]["resourceType"].as_str().unwrap_or("?"),
+                        e["resource"]["id"].as_str().unwrap_or("?")
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found
+}
+
+async fn searched(server: &TestServer, token: &str, path: &str) -> Value {
+    let response = get(server, token, path).await;
+    assert_eq!(
+        response.status_code(),
+        StatusCode::OK,
+        "{token} {path}: {}",
+        response.text()
+    );
+    response.json()
+}
+
+pub async fn contained_search_returns_every_container_to_an_unrestricted_caller(
+    server: &TestServer,
+) {
+    seed_containers(server).await;
+    for path in [
+        "/Observation?_contained=true&code=inner",
+        "/Observation?_contained=true&_containedType=container&code=inner",
+    ] {
+        assert_eq!(found(server, SYSTEM, path).await, ALL_CONTAINERS, "{path}");
+    }
+    let body = searched(
+        server,
+        SYSTEM,
+        "/Observation?_contained=true&code=inner&_total=accurate",
+    )
+    .await;
+    assert_eq!(body["total"], 4, "{body}");
+}
+
+pub async fn contained_search_withholds_containers_of_types_the_token_may_not_search(
+    server: &TestServer,
+) {
+    seed_containers(server).await;
+    for token in [OBSERVATION_ONLY, OBSERVATION_REPORT_READ] {
+        for path in [
+            "/Observation?_contained=true&code=inner",
+            "/Observation?_contained=true&_containedType=container&code=inner",
+            "/Observation?_contained=both&code=inner",
+            // A compartment search is judged the same way.
+            "/Patient/p1/Observation?_contained=true&code=inner",
+        ] {
+            assert_eq!(
+                found(server, token, path).await,
+                [
+                    "Observation/other-observation",
+                    "Observation/own-observation"
+                ],
+                "{token} {path}"
+            );
+        }
+    }
+    assert_eq!(
+        found(
+            server,
+            OBSERVATION_REPORT,
+            "/Observation?_contained=true&code=inner"
+        )
+        .await,
+        ALL_CONTAINERS
+    );
+}
+
+/// The backend's total counts every container, the withheld ones too.
+pub async fn contained_search_gives_no_total_when_containers_can_be_withheld(server: &TestServer) {
+    seed_containers(server).await;
+    for token in [OBSERVATION_ONLY, P1_READ] {
+        for path in [
+            "/Observation?_contained=true&code=inner&_total=accurate",
+            "/Observation?_contained=true&code=inner&_summary=count",
+        ] {
+            let body = searched(server, token, path).await;
+            assert!(body.get("total").is_none(), "{token} {path}: {body}");
+        }
+    }
+    // The contained resources themselves are of the searched type.
+    let body = searched(
+        server,
+        OBSERVATION_ONLY,
+        "/Observation?_contained=true&_containedType=contained&code=inner&_total=accurate",
+    )
+    .await;
+    assert_eq!(body["total"], 4, "{body}");
+}
+
+pub async fn contained_search_confines_containers_to_the_launch_patient(server: &TestServer) {
+    seed_containers(server).await;
+    for path in [
+        "/Observation?_contained=true&code=inner",
+        "/Patient/p1/Observation?_contained=true&code=inner",
+    ] {
+        assert_eq!(
+            found(server, P1_OBSERVATION, path).await,
+            ["Observation/own-observation"],
+            "{path}"
+        );
+        assert_eq!(
+            found(server, P1_READ, path).await,
+            ["DiagnosticReport/own-report", "Observation/own-observation"],
+            "{path}"
+        );
+    }
+    // The searched type is granted by a `user/` scope, the container type
+    // only by a `patient/` scope: each container is judged by its own type's
+    // grant.
+    assert_eq!(
+        found(server, MIXED, "/Observation?_contained=true&code=inner").await,
+        [
+            "DiagnosticReport/own-report",
+            "Observation/other-observation",
+            "Observation/own-observation"
+        ]
+    );
+    // Every member type is searched; each returns its containers.
+    let mut all_types = found(server, P1_READ, "/Patient/p1/*?_contained=true&code=inner").await;
+    all_types.dedup();
+    assert_eq!(
+        all_types,
+        ["DiagnosticReport/own-report", "Observation/own-observation"]
+    );
+}
+
+/// Under `_contained`, `_id` names a contained resource by its local id, so
+/// pinning a Patient search to the launch patient's id would select whichever
+/// contained Patient happens to carry it.
+pub async fn contained_patients_are_not_searchable_under_a_patient_scope(server: &TestServer) {
+    let response = put(
+        server,
+        SYSTEM,
+        "/Observation/holds-a-patient",
+        json!({
+            "resourceType": "Observation",
+            "id": "holds-a-patient",
+            "status": "final",
+            "code": {"text": "x"},
+            "subject": {"reference": "#p1"},
+            "contained": [{"resourceType": "Patient", "id": "p1", "name": [{"family": "Other"}]}]
+        }),
+    )
+    .await;
+    assert!(response.status_code().is_success(), "{}", response.text());
+    for path in [
+        "/Patient?_contained=true",
+        "/Patient?_contained=true&_containedType=contained",
+        "/Patient?_contained=both&_containedType=contained",
+        "/Patient/p1/Patient?_contained=true&_containedType=contained",
+    ] {
+        assert_forbidden(&get(server, P1_READ, path).await, path);
+    }
+    assert_eq!(found(server, P1_READ, "/Patient").await, ["Patient/p1"]);
+}
+
 /// Expands one `#[tokio::test]` per scenario. `$factory` is an
 /// `async fn(&str) -> Option<TestServer>` taking the scenario name (for a
 /// per-test tenant or database); `None` skips the scenario (no Docker).
 #[macro_export]
 macro_rules! patient_scope_suite {
     ($factory:path) => {
-        $crate::patient_scope_suite!(@each $factory; the_issue_repro_is_closed, the_launch_patient_and_its_resources_are_readable, other_patients_resources_are_refused_on_every_read_path, deleted_resources_are_refused_on_every_read_path, deleted_resources_are_refused_on_patch_update_and_history, searches_are_filtered_to_the_compartment_whatever_the_client_asks, includes_outside_the_compartment_are_dropped, included_types_outside_the_scopes_are_dropped, the_omitted_types_outcome_does_not_depend_on_the_data, compartment_search_includes_outside_the_compartment_are_dropped, compartment_search_does_not_return_linked_patients, chained_and_has_hops_are_judged_like_direct_searches, types_outside_the_patient_compartment_are_not_reachable, compartment_paths_are_the_launch_patients_only, endpoints_that_cannot_be_confined_are_refused, writes_stay_inside_the_compartment, bundles_confine_reads_and_refuse_writes, bundle_history_entries_are_confined_like_the_direct_requests, transaction_get_entries_are_confined_by_their_own_scope, a_patient_scope_without_a_usable_launch_patient_is_refused_everywhere, a_wider_context_scope_is_not_confined_but_the_patient_scope_still_is, unrestricted_callers_are_unchanged, patient_export_is_pinned_to_the_launch_patient);
+        $crate::patient_scope_suite!(@each $factory; the_issue_repro_is_closed, the_launch_patient_and_its_resources_are_readable, other_patients_resources_are_refused_on_every_read_path, deleted_resources_are_refused_on_every_read_path, deleted_resources_are_refused_on_patch_update_and_history, searches_are_filtered_to_the_compartment_whatever_the_client_asks, includes_outside_the_compartment_are_dropped, included_types_outside_the_scopes_are_dropped, the_omitted_types_outcome_does_not_depend_on_the_data, compartment_search_includes_outside_the_compartment_are_dropped, compartment_search_does_not_return_linked_patients, chained_and_has_hops_are_judged_like_direct_searches, types_outside_the_patient_compartment_are_not_reachable, compartment_paths_are_the_launch_patients_only, endpoints_that_cannot_be_confined_are_refused, writes_stay_inside_the_compartment, bundles_confine_reads_and_refuse_writes, bundle_history_entries_are_confined_like_the_direct_requests, transaction_get_entries_are_confined_by_their_own_scope, a_patient_scope_without_a_usable_launch_patient_is_refused_everywhere, a_wider_context_scope_is_not_confined_but_the_patient_scope_still_is, unrestricted_callers_are_unchanged, patient_export_is_pinned_to_the_launch_patient, contained_search_returns_every_container_to_an_unrestricted_caller, contained_search_withholds_containers_of_types_the_token_may_not_search, contained_search_gives_no_total_when_containers_can_be_withheld, contained_search_confines_containers_to_the_launch_patient, contained_patients_are_not_searchable_under_a_patient_scope);
     };
     (@each $factory:path; $($name:ident),* $(,)?) => {
         $(

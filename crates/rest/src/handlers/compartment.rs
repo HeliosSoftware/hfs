@@ -23,8 +23,8 @@ use crate::extractors::{
     unknown_search_params,
 };
 use crate::handlers::search::{
-    append_ignored_params_outcome, append_omitted_types_outcome, append_truncation_outcomes,
-    finish_includes, narrow_includes,
+    ContainerAccess, append_ignored_params_outcome, append_omitted_types_outcome,
+    append_truncation_outcomes, finish_includes, narrow_includes,
 };
 use crate::middleware::prefer::PreferHeader;
 use crate::patient_compartment::PatientCompartment;
@@ -213,6 +213,8 @@ where
 
     let mut query = resolve_out_of_band(state, tenant, chains, query, fhir_version).await?;
     let omitted_include_types = narrow_includes(state, tenant, chains, &mut query.includes);
+    // Under `_contained` the matches are containers of any type.
+    let containers = ContainerAccess::for_query(compartment, chains, fhir_version, &mut query);
 
     // Execute the search
     let mut result = state
@@ -223,6 +225,7 @@ where
             tracing::warn!(error = %e, "Compartment search failed");
             RestError::from(e)
         })?;
+    containers.confine(state, tenant, &mut result);
 
     // Resolve the includes the backend did not (only MongoDB resolves them
     // inline), confine them to the patient compartment, and take out the
@@ -423,6 +426,15 @@ where
                     params: ref_params.iter().map(|s| s.to_string()).collect(),
                     reference: compartment_ref.clone(),
                 });
+                // No contained Patient is the launch patient, the only one a
+                // patient/ scope reaches: the member type has no matches,
+                // where a typed search of it is refused.
+                if compartment.is_confined()
+                    && query.resource_type == "Patient"
+                    && query.contained != helios_persistence::types::ContainedMode::Off
+                {
+                    return None;
+                }
                 // Under a patient/ scope the Patient member type is pinned to
                 // the launch patient: the compartment lists other patients
                 // through `link`.
@@ -466,9 +478,16 @@ where
         if collected.len() >= count {
             break;
         }
-        let query = &resolve_out_of_band(state, tenant, chains, query, fhir_version).await?;
+        let mut query = resolve_out_of_band(state, tenant, chains, query, fhir_version).await?;
+        // Under `_contained` each member type's matches are containers of
+        // any type.
+        let containers = ContainerAccess::for_query(compartment, chains, fhir_version, &mut query);
+        let query = &query;
         match state.storage().search(tenant.context(), query).await {
-            Ok(result) => collected.extend(result.resources.items),
+            Ok(mut result) => {
+                containers.retain(state, tenant, &mut result.resources.items);
+                collected.extend(result.resources.items)
+            }
             Err(e) => {
                 tracing::warn!(
                     resource_type = %query.resource_type,
