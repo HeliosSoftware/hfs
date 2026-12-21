@@ -98,9 +98,49 @@ pub async fn initialize_schema_async(
     ensure_login_sessions_indexes(database).await?;
     ensure_tenants_indexes(database).await?;
     ensure_bulk_submit_indexes(database).await?;
+    scrub_finished_manifest_fetch_secrets(database).await?;
     ensure_missing_fingerprint_collection(database).await?;
     ensure_sof_terminology_indexes(database).await?;
     set_schema_version(database, SCHEMA_VERSION).await?;
+    Ok(())
+}
+
+/// Drops the fetch credentials (`fileRequestHeader` values, the
+/// `fileEncryptionKey`) of every `$bulk-submit` manifest that is no longer
+/// pending or processing (GHSA-g93p-8hm6-4f25).
+///
+/// A manifest now loses them as it reaches a terminal state. This clears the
+/// documents that finished under an earlier build, where they stayed, in plain
+/// JSON, for as long as the submission was retained. Run on every startup;
+/// once clean it matches nothing.
+async fn scrub_finished_manifest_fetch_secrets(database: &Database) -> StorageResult<()> {
+    let manifests = database.collection::<Document>(super::bulk_submit::MANIFESTS_COLLECTION);
+    let scrubbed = manifests
+        .update_many(
+            doc! {
+                "status": { "$nin": ["pending", "processing"] },
+                "$or": [
+                    { "file_request_headers": { "$ne": null } },
+                    { "file_encryption_key": { "$ne": null } },
+                ],
+            },
+            doc! { "$set": { "file_request_headers": null, "file_encryption_key": null } },
+        )
+        .await
+        .map_err(|e| {
+            StorageError::Backend(BackendError::Internal {
+                backend_name: "mongodb".to_string(),
+                message: format!("scrub finished manifest fetch credentials: {e}"),
+                source: None,
+            })
+        })?
+        .modified_count;
+    if scrubbed > 0 {
+        tracing::info!(
+            manifests = scrubbed,
+            "Removed the stored file request headers and file encryption keys of finished $bulk-submit manifests"
+        );
+    }
     Ok(())
 }
 

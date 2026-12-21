@@ -13,7 +13,9 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use helios_auth::AuthError;
-use helios_auth::session::{PersistedPending, PersistedSession, SaveOutcome, SessionPersistence};
+use helios_auth::session::{
+    PersistedPending, PersistedSession, STORE_KEY_PREFIX, SaveOutcome, SessionPersistence,
+};
 use mongodb::bson::{Document, doc};
 use serde::de::DeserializeOwned;
 
@@ -232,9 +234,15 @@ impl SessionPersistence for MongoBackend {
 
     async fn sweep(&self, now: DateTime<Utc>) -> Result<u64, AuthError> {
         let collection = self.login_collection().await?;
+        // Also what is not keyed by a current store key: rows from before ids
+        // were hashed and tokens encrypted (GHSA-2h6r-mgq9-fq5g).
+        let current_key = format!("^{}", STORE_KEY_PREFIX.replace('.', "\\."));
         let result = retry_transient(|| async {
             collection
-                .delete_many(doc! { "expires_at": { "$lt": bson_datetime(now) } })
+                .delete_many(doc! { "$or": [
+                    { "expires_at": { "$lt": bson_datetime(now) } },
+                    { "_id": { "$not": { "$regex": current_key.as_str() } } },
+                ] })
                 .await
         })
         .await

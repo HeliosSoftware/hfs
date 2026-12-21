@@ -1265,6 +1265,14 @@ pub struct BulkSubmitConfig {
     /// symmetric key in `fileEncryptionKey.value` and need no configuration.
     /// RSA keys are rejected — see [`crate::jwe`] for why.
     pub decryption_key: Option<String>,
+    /// Key material the server seals each manifest's stored `fileRequestHeader`
+    /// values and `fileEncryptionKey` under before they reach the job store
+    /// (GHSA-g93p-8hm6-4f25): any random secret of at least 32 characters,
+    /// the same on every instance. Unset, they are sealed under a key the
+    /// process keeps in memory only, so a manifest that carries either and is
+    /// unfinished at a restart, or claimed by another instance, fails. See
+    /// [`helios_persistence::core::bulk_submit_secrets`].
+    pub secrets_key: Option<String>,
     /// Read scope requested for the outbound file-retrieval token.
     pub outbound_scope: String,
     /// Origins (`scheme://host[:port]`) trusted as Data Providers: the only
@@ -1406,6 +1414,7 @@ impl fmt::Debug for BulkSubmitConfig {
             private_key,
             signing_alg,
             decryption_key,
+            secrets_key,
             outbound_scope,
             trusted_providers,
             allow_private_networks,
@@ -1487,6 +1496,7 @@ impl fmt::Debug for BulkSubmitConfig {
                 "decryption_key",
                 &decryption_key.as_ref().map(|_| "[redacted]"),
             )
+            .field("secrets_key", &secrets_key.as_ref().map(|_| "[redacted]"))
             .field("outbound_scope", outbound_scope)
             .field("trusted_providers", trusted_providers)
             .field("allow_private_networks", allow_private_networks)
@@ -1565,6 +1575,7 @@ impl Default for BulkSubmitConfig {
             private_key: None,
             signing_alg: "ES384".to_string(),
             decryption_key: None,
+            secrets_key: None,
             outbound_scope: "system/*.rs".to_string(),
             trusted_providers: Vec::new(),
             allow_private_networks: false,
@@ -1838,6 +1849,9 @@ impl BulkSubmitConfig {
             decryption_key: env
                 .string("HFS_BULK_SUBMIT_DECRYPTION_KEY")
                 .filter(|s| !s.trim().is_empty()),
+            secrets_key: env
+                .string("HFS_BULK_SUBMIT_SECRETS_KEY")
+                .filter(|s| !s.trim().is_empty()),
             outbound_scope: env
                 .string("HFS_BULK_SUBMIT_OUTBOUND_SCOPE")
                 .unwrap_or(d.outbound_scope),
@@ -2073,6 +2087,13 @@ impl BulkSubmitConfig {
             // Fail at startup rather than mid-submission on an unusable key.
             if let Err(e) = crate::jwe::load_private_keys(material) {
                 errors.push(format!("HFS_BULK_SUBMIT_DECRYPTION_KEY is invalid: {e}"));
+            }
+        }
+        if let Some(material) = &self.secrets_key {
+            if let Err(e) =
+                helios_persistence::core::bulk_submit_secrets::SecretsKey::from_material(material)
+            {
+                errors.push(format!("HFS_BULK_SUBMIT_SECRETS_KEY {e}"));
             }
         }
         if let Err(e) = crate::bulk_submit_oauth::TrustedProviders::parse(&self.trusted_providers) {
@@ -6464,6 +6485,7 @@ mod tests {
                 client_id: Some("hfs-client".to_string()),
                 private_key: Some("-----BEGIN PRIVATE KEY----- PRIVATE-SECRET".to_string()),
                 decryption_key: Some("{\"d\":\"DECRYPTION-SECRET\"}".to_string()),
+                secrets_key: Some("SEALING-SECRET-0123456789abcdef0123456789".to_string()),
                 ..Default::default()
             },
             ..Default::default()

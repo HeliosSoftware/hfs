@@ -26633,7 +26633,7 @@ mod postgres_integration {
     async fn postgres_integration_login_session_round_trips_with_its_version() {
         use helios_auth::{SaveOutcome, SessionPersistence};
         let backend = create_backend().await;
-        let id = unique_user_key("login-session");
+        let id = format!("v2.{}", unique_user_key("login-session"));
         assert!(backend.load_session(&id).await.unwrap().is_none());
 
         let saved = backend
@@ -26671,7 +26671,7 @@ mod postgres_integration {
     async fn postgres_integration_login_session_stale_version_is_a_conflict() {
         use helios_auth::{SaveOutcome, SessionPersistence};
         let backend = create_backend().await;
-        let id = unique_user_key("login-conflict");
+        let id = format!("v2.{}", unique_user_key("login-conflict"));
         backend
             .save_session(&login_session(&id), Some(0))
             .await
@@ -26698,7 +26698,7 @@ mod postgres_integration {
             "at-1"
         );
         // A version against a row that is not there.
-        let missing = unique_user_key("login-missing");
+        let missing = format!("v2.{}", unique_user_key("login-missing"));
         assert_eq!(
             backend
                 .save_session(&login_session(&missing), Some(1))
@@ -26718,7 +26718,7 @@ mod postgres_integration {
     async fn postgres_integration_pending_login_is_consumed_exactly_once_and_kinds_do_not_cross() {
         use helios_auth::SessionPersistence;
         let backend = create_backend().await;
-        let id = unique_user_key("pending");
+        let id = format!("v2.{}", unique_user_key("pending"));
         backend.save_pending(&pending_login(&id)).await.unwrap();
         let loaded = backend.load_pending(&id).await.unwrap().unwrap();
         assert_eq!(loaded.state, "state-1");
@@ -26736,10 +26736,10 @@ mod postgres_integration {
     async fn postgres_integration_login_sweep_drops_only_what_has_expired() {
         use helios_auth::SessionPersistence;
         let backend = create_backend().await;
-        let idle_id = unique_user_key("sweep-idle");
-        let live_id = unique_user_key("sweep-live");
-        let old_id = unique_user_key("sweep-old");
-        let fresh_id = unique_user_key("sweep-fresh");
+        let idle_id = format!("v2.{}", unique_user_key("sweep-idle"));
+        let live_id = format!("v2.{}", unique_user_key("sweep-live"));
+        let old_id = format!("v2.{}", unique_user_key("sweep-old"));
+        let fresh_id = format!("v2.{}", unique_user_key("sweep-fresh"));
         let mut idle = login_session(&idle_id);
         idle.last_seen = chrono::Utc::now() - chrono::TimeDelta::hours(9);
         backend.save_session(&idle, None).await.unwrap();
@@ -26755,9 +26755,18 @@ mod postgres_integration {
             .await
             .unwrap();
 
+        // A row keyed by a raw cookie value is from before ids were hashed
+        // and tokens encrypted (GHSA-2h6r-mgq9-fq5g): swept though live.
+        let legacy_id = unique_user_key("sweep-legacy");
+        backend
+            .save_session(&login_session(&legacy_id), None)
+            .await
+            .unwrap();
+
         // Other tests share the table, so only what this test planted is
         // asserted on, not the count.
         backend.sweep(chrono::Utc::now()).await.unwrap();
+        assert!(backend.load_session(&legacy_id).await.unwrap().is_none());
         assert!(backend.load_session(&idle_id).await.unwrap().is_none());
         assert!(backend.load_session(&live_id).await.unwrap().is_some());
         assert!(backend.load_pending(&old_id).await.unwrap().is_none());
@@ -27389,6 +27398,90 @@ mod postgres_integration {
             let _ = SubmitClaimStrategy::release(backend, other).await;
         }
         found.expect("never claimed the expected manifest")
+    }
+
+    /// GHSA-g93p-8hm6-4f25: `bulk_manifests` holds a kick-off's
+    /// `fileRequestHeader` values and `fileEncryptionKey` sealed, the worker
+    /// reads them back, and they are gone once the manifest settles.
+    #[tokio::test]
+    async fn postgres_bulk_submit_fetch_credentials_are_sealed_and_cleared() {
+        use helios_persistence::core::bulk_submit_secrets::is_sealed;
+        use helios_persistence::core::{
+            BulkSubmitProvider, ManifestFetchParams, SubmissionId, SubmitWorkerStorage,
+        };
+
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = create_backend().await;
+        let tenant = create_tenant("bulk_submit_sealed");
+        let sub_id = SubmissionId::generate("pg-sealed-test");
+        backend
+            .create_submission(&tenant, &sub_id, None)
+            .await
+            .unwrap();
+        let manifest = backend
+            .add_manifest(&tenant, &sub_id, Some("https://provider/m.json"), None)
+            .await
+            .unwrap();
+        let headers = vec![(
+            "Authorization".to_string(),
+            "Bearer provider-s3cret-token".to_string(),
+        )];
+        let key = json!({"kty": "oct", "k": "c2VjcmV0LWNlay1ieXRlcw"});
+        backend
+            .set_manifest_fetch_params(
+                &tenant,
+                &sub_id,
+                &manifest.manifest_id,
+                ManifestFetchParams {
+                    file_request_headers: &headers,
+                    file_encryption_key: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // What the advisory's SQL View read: the columns as stored.
+        let stored = || async {
+            let client = backend.get_client().await.unwrap();
+            let row = client
+                .query_one(
+                    "SELECT file_request_headers, file_encryption_key FROM bulk_manifests
+                     WHERE tenant_id = $1 AND submission_id = $2",
+                    &[&tenant.tenant_id().as_str(), &sub_id.submission_id],
+                )
+                .await
+                .unwrap();
+            (
+                row.get::<_, Option<String>>(0),
+                row.get::<_, Option<String>>(1),
+            )
+        };
+        let (stored_headers, stored_key) = stored().await;
+        for value in [stored_headers.unwrap(), stored_key.unwrap()] {
+            assert!(is_sealed(&value), "{value}");
+            assert!(!value.contains("s3cret") && !value.contains("Authorization"));
+            assert!(!value.contains("c2VjcmV0LWNlay1ieXRlcw"));
+        }
+
+        let lease = claim_specific_manifest(
+            &backend,
+            &helios_persistence::core::WorkerId::new(format!(
+                "pg-sealed-worker-{}",
+                uuid::Uuid::new_v4()
+            )),
+            &sub_id,
+            &manifest.manifest_id,
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        let view = backend.get_manifest_for_worker(&lease).await.unwrap();
+        assert_eq!(view.fetch_secrets_error, None);
+        assert_eq!(view.file_request_headers, headers);
+        assert_eq!(view.file_encryption_key, Some(key));
+
+        backend.finish_manifest(&lease).await.unwrap();
+        assert_eq!(stored().await, (None, None));
     }
 
     /// The `import` / `metadata` kickoff directives must survive the PostgreSQL

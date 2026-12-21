@@ -264,6 +264,19 @@ is logged at startup and then needs one node or sticky sessions. The user's acce
 stored as they are: they never leave the server, and the IdP's own lifetimes
 bound them.
 
+**What the store holds.** A stored session cannot be used by someone who reads
+the store. The row is keyed by a SHA-256 of the cookie value, not the value,
+so a row cannot be replayed as a cookie. The access, refresh and ID tokens,
+and a pending login's `state` and PKCE verifier, are encrypted with
+AES-256-GCM under a key derived from the cookie value, which the server never
+stores: a node that receives the cookie can read the row, and there is no key
+to configure. The user's name, e-mail and subject, and the timestamps, are
+stored readable. Rows written by v0.2.13 or earlier are keyed by the cookie
+value and hold the tokens in the clear; the first start of a newer version
+deletes them, so every user signs in once more after the upgrade. Until every
+node runs the newer version, a session started on an older node ends when a
+newer node sweeps.
+
 **The user's access token must be one HFS can validate and authorize.** Two
 things the IdP has to put in it:
 

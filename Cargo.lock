@@ -3374,6 +3374,7 @@ dependencies = [
 name = "helios-auth"
 version = "0.2.13"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "base64 0.22.1",
  "bitflags",
@@ -3639,6 +3640,7 @@ dependencies = [
 name = "helios-persistence"
 version = "0.2.13"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "aws-config",
  "aws-credential-types",

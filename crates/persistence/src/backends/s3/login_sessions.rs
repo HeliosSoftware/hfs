@@ -28,7 +28,7 @@ use chrono::{DateTime, Utc};
 use helios_auth::AuthError;
 use helios_auth::session::{
     PENDING_TTL, PersistedPending, PersistedSession, SESSION_IDLE_TTL, SaveOutcome,
-    SessionPersistence, TOUCH_WRITE_INTERVAL,
+    SessionPersistence, TOUCH_WRITE_INTERVAL, is_store_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -297,10 +297,15 @@ impl SessionPersistence for S3Backend {
                 .await
                 .map_err(|e| store_err(format!("list {kind} logins: {e}")))?;
             for item in items {
-                let Some(modified) = item.last_modified else {
-                    continue;
-                };
-                if modified + ttl >= now {
+                // An object not named by a current store key is from before
+                // ids were hashed and tokens encrypted (GHSA-2h6r-mgq9-fq5g):
+                // it goes whatever its age.
+                let current = item.key.strip_prefix(&prefix).is_some_and(is_store_key);
+                if current
+                    && item
+                        .last_modified
+                        .is_none_or(|modified| modified + ttl >= now)
+                {
                     continue;
                 }
                 self.client

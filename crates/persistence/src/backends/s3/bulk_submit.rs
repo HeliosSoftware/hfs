@@ -1632,7 +1632,7 @@ impl S3Backend {
             &state.manifest.manifest_id,
         );
 
-        let payload = self.serialize_json(state)?;
+        let payload = self.serialize_json(state.for_storage().as_ref())?;
         self.put_json_object(&location.bucket, &key, &payload, None, None)
             .await?;
         Ok(())

@@ -114,6 +114,10 @@
 //! - FHIR namespace (`http://hl7.org/fhir`) is added to the root resource element
 //! - XHTML namespace (`http://www.w3.org/1999/xhtml`) is used for `<div>` elements
 //!   containing narrative text
+//! - The narrative is the only string written as markup. The serializer
+//!   rebuilds it from the FHIR narrative allowlist ([`narrative`]), so a
+//!   stored `div` cannot add scripts, event handlers or elements outside
+//!   `<text>` to the document.
 //!
 //! ## Examples
 //!
@@ -134,6 +138,7 @@
 //! ```
 
 pub mod de;
+pub mod narrative;
 pub mod ser;
 mod utils;
 

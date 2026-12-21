@@ -25,6 +25,7 @@ use crate::core::bulk_submit::{
 use crate::core::bulk_submit_publication::{
     ManifestPublicationResult, ManifestPublicationStatus, canonical_publication_files,
 };
+use crate::core::bulk_submit_secrets::{self, FetchSecretScope};
 use crate::core::bulk_submit_worker::split_file_progress;
 use crate::core::bulk_submit_worker::{
     ManifestFetchParams, ManifestLease, ManifestWorkerView, PendingReindex, PollTokenTarget,
@@ -86,6 +87,21 @@ fn file_progress_rows(
         .map_err(|e| internal_error(format!("read file progress: {e}")))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| internal_error(format!("read file progress: {e}")))
+}
+
+/// The scope a manifest's fetch credentials are sealed for
+/// (GHSA-g93p-8hm6-4f25).
+fn fetch_secret_scope<'a>(
+    tenant: &'a TenantContext,
+    id: &'a SubmissionId,
+    manifest_id: &'a str,
+) -> FetchSecretScope<'a> {
+    FetchSecretScope {
+        tenant: tenant.tenant_id().as_str(),
+        submitter: &id.submitter,
+        submission_id: &id.submission_id,
+        manifest_id,
+    }
 }
 
 fn lease_lost(lease: &ManifestLease) -> LeaseError {
@@ -942,7 +958,8 @@ impl BulkSubmitProvider for SqliteBackend {
 
         // Update pending manifests to failed
         conn.execute(
-            "UPDATE bulk_manifests SET status = 'failed'
+            "UPDATE bulk_manifests SET status = 'failed',
+                 file_request_headers = NULL, file_encryption_key = NULL
              WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
              AND status IN ('pending', 'processing')",
             params![tenant_id, &id.submitter, &id.submission_id],
@@ -2638,24 +2655,18 @@ impl SubmitWorkerStorage for SqliteBackend {
                 None => Ok(Value::Array(Vec::new())),
             }
         };
-        let file_request_headers: Vec<(String, String)> = serde_json::from_value(decode_json(
-            "file_request_headers",
+        // Sealed at rest (GHSA-g93p-8hm6-4f25); a value that does not open
+        // fails the manifest rather than fetching without it.
+        let secrets = bulk_submit_secrets::open_fetch_secrets(
+            &fetch_secret_scope(&lease.tenant, &lease.submission_id, &lease.manifest_id),
             headers_json.as_deref(),
-        )?)
-        .map_err(|error| {
-            internal_error(format!("invalid manifest file_request_headers: {error}"))
-        })?;
+            encryption_json.as_deref(),
+        );
         let oauth_metadata_urls: Vec<String> =
             serde_json::from_value(decode_json("oauth_metadata_urls", oauth_json.as_deref())?)
                 .map_err(|error| {
                     internal_error(format!("invalid manifest oauth_metadata_urls: {error}"))
                 })?;
-        let file_encryption_key: Option<Value> = match encryption_json.as_deref() {
-            Some(text) => Some(serde_json::from_str(text).map_err(|error| {
-                internal_error(format!("decode manifest file_encryption_key: {error}"))
-            })?),
-            None => None,
-        };
         let import_directives: Vec<(String, String)> =
             serde_json::from_value(decode_json("import_directives", import_json.as_deref())?)
                 .map_err(|error| {
@@ -2677,9 +2688,9 @@ impl SubmitWorkerStorage for SqliteBackend {
             manifest_url,
             fhir_base_url,
             output_format,
-            file_request_headers,
+            file_request_headers: secrets.file_request_headers,
             oauth_metadata_urls,
-            file_encryption_key,
+            file_encryption_key: secrets.file_encryption_key,
             import_directives,
             metadata,
             last_processed_line: u64::try_from(last_processed_line).map_err(|_| {
@@ -2689,6 +2700,7 @@ impl SubmitWorkerStorage for SqliteBackend {
             completed_output_files,
             fhir_version,
             owner_subject,
+            fetch_secrets_error: secrets.error,
         })
     }
 
@@ -3130,11 +3142,16 @@ impl SubmitWorkerStorage for SqliteBackend {
         fetch: ManifestFetchParams<'_>,
     ) -> StorageResult<()> {
         let conn = self.get_connection()?;
-        let headers_json = serde_json::to_string(fetch.file_request_headers).ok();
+        // Never stored in the clear (GHSA-g93p-8hm6-4f25).
+        let sealed = bulk_submit_secrets::seal_fetch_secrets(
+            &fetch_secret_scope(tenant, id, manifest_id),
+            fetch.file_request_headers,
+            fetch.file_encryption_key,
+        )
+        .map_err(|e| internal_error(format!("seal manifest fetch credentials: {e}")))?;
+        let headers_json = sealed.file_request_headers;
         let oauth_json = serde_json::to_string(fetch.oauth_metadata_urls).ok();
-        let encryption_json = fetch
-            .file_encryption_key
-            .and_then(|v| serde_json::to_string(v).ok());
+        let encryption_json = sealed.file_encryption_key;
         let import_json = serde_json::to_string(fetch.import_directives).ok();
         let metadata_json = serde_json::to_string(fetch.metadata).ok();
         conn.execute(
@@ -3186,7 +3203,8 @@ impl SubmitWorkerStorage for SqliteBackend {
             .filter_map(|r| r.ok())
             .collect();
         conn.execute(
-            "UPDATE bulk_manifests SET status = 'replaced'
+            "UPDATE bulk_manifests SET status = 'replaced',
+                 file_request_headers = NULL, file_encryption_key = NULL
              WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3 AND manifest_url = ?4",
             params![tenant_id, id.submitter, id.submission_id, manifest_url],
         )
@@ -4086,7 +4104,8 @@ fn publish_manifest_artifacts_in_tx(
             "UPDATE bulk_manifests
              SET status = ?5, published_token = ?6, publication_status = ?7,
                  publication_error_message = ?8, publication_worker_id = ?9,
-                 worker_id = NULL, lease_expiry = NULL
+                 worker_id = NULL, lease_expiry = NULL,
+                 file_request_headers = NULL, file_encryption_key = NULL
              WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
                AND manifest_id = ?4 AND status = 'processing'
                AND worker_id = ?10 AND fencing_token = ?11",
@@ -6525,6 +6544,227 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    const SECRET_HEADER_VALUE: &str = "Bearer provider-s3cret-token";
+    const SECRET_CEK: &str = "c2VjcmV0LWNlay1ieXRlcw";
+
+    /// Stores a kick-off's fetch credentials on the seeded manifest.
+    async fn set_secret_fetch_params(
+        backend: &SqliteBackend,
+        tenant: &TenantContext,
+        sub_id: &SubmissionId,
+    ) -> String {
+        let manifest_id = backend.list_manifests(tenant, sub_id).await.unwrap()[0]
+            .manifest_id
+            .clone();
+        let headers = vec![("Authorization".to_string(), SECRET_HEADER_VALUE.to_string())];
+        let key = json!({"kty": "oct", "k": SECRET_CEK});
+        backend
+            .set_manifest_fetch_params(
+                tenant,
+                sub_id,
+                &manifest_id,
+                ManifestFetchParams {
+                    file_request_headers: &headers,
+                    file_encryption_key: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        manifest_id
+    }
+
+    /// The two credential columns exactly as the database holds them.
+    fn stored_fetch_secrets(
+        backend: &SqliteBackend,
+        sub_id: &SubmissionId,
+    ) -> (Option<String>, Option<String>) {
+        backend
+            .get_connection()
+            .unwrap()
+            .query_row(
+                "SELECT file_request_headers, file_encryption_key FROM bulk_manifests
+                 WHERE submission_id = ?1",
+                params![sub_id.submission_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// GHSA-g93p-8hm6-4f25: the kick-off's `fileRequestHeader` values and
+    /// `fileEncryptionKey` are not readable from the table, and the worker
+    /// still gets them back.
+    #[tokio::test]
+    async fn fetch_credentials_are_sealed_at_rest_and_round_trip() {
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        let sub_id = seed_claimable(&backend, &tenant).await;
+        set_secret_fetch_params(&backend, &tenant, &sub_id).await;
+
+        let (headers, key) = stored_fetch_secrets(&backend, &sub_id);
+        let (headers, key) = (headers.unwrap(), key.unwrap());
+        for stored in [&headers, &key] {
+            assert!(bulk_submit_secrets::is_sealed(stored), "{stored}");
+            assert!(!stored.contains("s3cret"));
+            assert!(!stored.contains("Authorization"));
+            assert!(!stored.contains(SECRET_CEK));
+        }
+
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        let view = backend.get_manifest_for_worker(&lease).await.unwrap();
+        assert_eq!(view.fetch_secrets_error, None);
+        assert_eq!(
+            view.file_request_headers,
+            vec![("Authorization".to_string(), SECRET_HEADER_VALUE.to_string())]
+        );
+        assert_eq!(
+            view.file_encryption_key,
+            Some(json!({"kty": "oct", "k": SECRET_CEK}))
+        );
+    }
+
+    /// GHSA-g93p-8hm6-4f25: a value sealed for one manifest does not open on
+    /// another row, and the view says so instead of returning it or nothing.
+    #[tokio::test]
+    async fn fetch_credentials_copied_from_another_manifest_do_not_open() {
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        let donor = seed_claimable(&backend, &tenant).await;
+        set_secret_fetch_params(&backend, &tenant, &donor).await;
+        let (donor_headers, _) = stored_fetch_secrets(&backend, &donor);
+        backend
+            .abort_submission(&tenant, &donor, "done")
+            .await
+            .unwrap();
+
+        let sub_id = seed_claimable(&backend, &tenant).await;
+        backend
+            .get_connection()
+            .unwrap()
+            .execute(
+                "UPDATE bulk_manifests SET file_request_headers = ?1 WHERE submission_id = ?2",
+                params![donor_headers, sub_id.submission_id],
+            )
+            .unwrap();
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        let view = backend.get_manifest_for_worker(&lease).await.unwrap();
+        assert_eq!(
+            view.fetch_secrets_error.as_deref(),
+            Some(bulk_submit_secrets::FETCH_SECRETS_UNREADABLE)
+        );
+        assert!(view.file_request_headers.is_empty());
+    }
+
+    /// GHSA-g93p-8hm6-4f25: every way a manifest settles drops its fetch
+    /// credentials, since nothing fetches for it again.
+    #[tokio::test]
+    async fn fetch_credentials_are_cleared_when_a_manifest_settles() {
+        for how in ["finish", "fail", "abort", "replace"] {
+            let backend = create_test_backend();
+            let tenant = create_test_tenant();
+            let sub_id = seed_claimable(&backend, &tenant).await;
+            set_secret_fetch_params(&backend, &tenant, &sub_id).await;
+            assert!(stored_fetch_secrets(&backend, &sub_id).0.is_some());
+
+            match how {
+                "finish" | "fail" => {
+                    let lease = backend
+                        .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    backend.mark_manifest_processing(&lease).await.unwrap();
+                    // Still needed while the manifest is being fetched.
+                    assert!(stored_fetch_secrets(&backend, &sub_id).0.is_some());
+                    if how == "finish" {
+                        backend.finish_manifest(&lease).await.unwrap();
+                    } else {
+                        backend.fail_manifest(&lease, "gave up").await.unwrap();
+                    }
+                }
+                "abort" => {
+                    backend
+                        .abort_submission(&tenant, &sub_id, "cancelled")
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    backend
+                        .replace_manifest_by_url(
+                            &tenant,
+                            &sub_id,
+                            "http://example.com/manifest.json",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                stored_fetch_secrets(&backend, &sub_id),
+                (None, None),
+                "{how}"
+            );
+        }
+    }
+
+    /// GHSA-g93p-8hm6-4f25: startup removes the plain-JSON credentials an
+    /// earlier build left on finished manifests, and leaves an unfinished
+    /// manifest's alone so it can still be fetched.
+    #[tokio::test]
+    async fn startup_scrubs_plaintext_credentials_of_finished_manifests_only() {
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        let finished = seed_claimable(&backend, &tenant).await;
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        backend.finish_manifest(&lease).await.unwrap();
+        let in_flight = seed_claimable(&backend, &tenant).await;
+        // As a build before the fix wrote them.
+        backend
+            .get_connection()
+            .unwrap()
+            .execute(
+                "UPDATE bulk_manifests
+                 SET file_request_headers = '[[\"Authorization\",\"Bearer old\"]]',
+                     file_encryption_key = '{\"kty\":\"oct\",\"k\":\"b2xk\"}'",
+                [],
+            )
+            .unwrap();
+
+        backend.init_schema().unwrap();
+
+        assert_eq!(stored_fetch_secrets(&backend, &finished), (None, None));
+        assert!(stored_fetch_secrets(&backend, &in_flight).0.is_some());
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        let view = backend.get_manifest_for_worker(&lease).await.unwrap();
+        assert_eq!(view.fetch_secrets_error, None);
+        assert_eq!(
+            view.file_request_headers,
+            vec![("Authorization".to_string(), "Bearer old".to_string())]
+        );
+        assert_eq!(
+            view.file_encryption_key,
+            Some(json!({"kty": "oct", "k": "b2xk"}))
+        );
+        backend.finish_manifest(&lease).await.unwrap();
+        assert_eq!(stored_fetch_secrets(&backend, &in_flight), (None, None));
     }
 
     /// Both writers into a manifest's progress columns add rather than assign,
