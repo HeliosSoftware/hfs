@@ -15,6 +15,13 @@
 //! Unsupported operations return a `400` entry-level OperationOutcome without
 //! failing the overall batch.
 //!
+//! # Limits
+//!
+//! A Bundle may carry at most [`MAX_BATCH_ENTRIES`] entries.  A larger Bundle
+//! is refused as a whole with `422` / `too-costly` before any entry runs, so
+//! one request cannot build an unbounded response in a loop the request
+//! timeout cannot interrupt.
+//!
 //! # FHIR specification
 //! <https://hl7.org/fhir/http.html#transaction>
 
@@ -34,6 +41,14 @@ use super::format::{fhir_respond, negotiate_format};
 use super::params::extract_parameter_array;
 use super::translate::process_translate;
 use super::validate_code::{process_validate_code, process_vs_validate_code};
+
+/// Most `entry` elements one `POST /` batch or transaction Bundle may carry.
+///
+/// Every entry produces a response entry, even one that fails before any
+/// backend call, and entries that fail synchronously never yield to the
+/// runtime, so the request timeout cannot cut the loop short.  Bounding the
+/// count bounds both the work and the size of the `batch-response` Bundle.
+pub const MAX_BATCH_ENTRIES: usize = 1000;
 
 // ── Error helpers ──────────────────────────────────────────────────────────────
 
@@ -90,9 +105,9 @@ fn error_to_outcome(e: &HtsError) -> Value {
 async fn dispatch_entry<B: TerminologyBackend>(
     state: &AppState<B>,
     url: &str,
-    resource: Value,
+    resource: &Value,
 ) -> Result<Value, HtsError> {
-    let params = extract_parameter_array(&resource)?;
+    let params = extract_parameter_array(resource)?;
     match url {
         "CodeSystem/$validate-code" => process_validate_code(state, params).await,
         "ValueSet/$validate-code" => process_vs_validate_code(state, params).await,
@@ -111,6 +126,9 @@ async fn dispatch_entry<B: TerminologyBackend>(
 /// Each `entry` is dispatched independently.  Errors in individual entries do
 /// **not** abort processing of subsequent entries — they are recorded as
 /// `response.status: "4xx"` entries in the `batch-response` Bundle.
+///
+/// A Bundle with more than [`MAX_BATCH_ENTRIES`] entries is refused with
+/// [`HtsError::TooCostly`] before any entry is dispatched.
 pub async fn batch_handler<B: TerminologyBackend>(
     State(state): State<AppState<B>>,
     RawQuery(raw): RawQuery,
@@ -133,12 +151,18 @@ pub async fn batch_handler<B: TerminologyBackend>(
     }
 
     // ── Process entries ───────────────────────────────────────────────────────
-    let entries = body["entry"].as_array().cloned().unwrap_or_default();
+    let entries: &[Value] = body["entry"].as_array().map_or(&[], Vec::as_slice);
+    if entries.len() > MAX_BATCH_ENTRIES {
+        return Err(HtsError::TooCostly(format!(
+            "Batch accepts at most {MAX_BATCH_ENTRIES} entries per request, got {}",
+            entries.len()
+        )));
+    }
     let mut response_entries: Vec<Value> = Vec::with_capacity(entries.len());
 
-    for entry in &entries {
+    for entry in entries {
         let url = entry["request"]["url"].as_str().unwrap_or("");
-        let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
+        let resource = entry.get("resource").unwrap_or(&Value::Null);
 
         let response_entry = match dispatch_entry(&state, url, resource).await {
             Ok(resp_body) => json!({
@@ -475,6 +499,51 @@ mod tests {
 
         let resp = post_json(app, body).await;
         assert_eq!(resp.status(), 400);
+    }
+
+    // ── Entry-count cap ────────────────────────────────────────────────────────
+
+    /// A Bundle of `n` cheap entries; each fails on its own with a 400.
+    fn bundle_of(bundle_type: &str, n: usize) -> Value {
+        json!({
+            "resourceType": "Bundle",
+            "type": bundle_type,
+            "entry": vec![json!({}); n]
+        })
+    }
+
+    #[tokio::test]
+    async fn batch_at_the_entry_cap_is_served() {
+        let resp = post_json(make_app(), bundle_of("batch", MAX_BATCH_ENTRIES)).await;
+        assert_eq!(resp.status(), 200);
+
+        let json = body_json(resp).await;
+        assert_eq!(json["type"], "batch-response");
+        let entries = json["entry"].as_array().unwrap();
+        assert_eq!(entries.len(), MAX_BATCH_ENTRIES);
+        assert_eq!(entries[0]["response"]["status"], "400");
+    }
+
+    #[tokio::test]
+    async fn batch_past_the_entry_cap_is_too_costly() {
+        for bundle_type in ["batch", "transaction"] {
+            let body = bundle_of(bundle_type, MAX_BATCH_ENTRIES + 1);
+            let resp = post_json(make_app(), body).await;
+            assert_eq!(resp.status(), 422, "{bundle_type}");
+
+            let json = body_json(resp).await;
+            assert_eq!(json["resourceType"], "OperationOutcome", "{json}");
+            assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+            let diagnostics = json["issue"][0]["diagnostics"].as_str().unwrap();
+            assert!(
+                diagnostics.contains(&format!("at most {MAX_BATCH_ENTRIES} entries")),
+                "{diagnostics}"
+            );
+            assert!(
+                diagnostics.contains(&format!("got {}", MAX_BATCH_ENTRIES + 1)),
+                "{diagnostics}"
+            );
+        }
     }
 
     // ── transaction type also accepted ────────────────────────────────────────

@@ -147,7 +147,9 @@ can inject a request-scoped ceiling via the `X-TOO-COSTLY-THRESHOLD` header;
 the server clamps it to `HTS_MAX_EXPANSION_SIZE_CEILING` (default 100,000,
 never below `HTS_MAX_EXPANSION_SIZE`). `count` skips the check for flat pages
 (a `count` above the limit is lowered to it) but not for `hierarchical=true`,
-which returns the whole tree.
+which returns the whole tree. A root batch (`POST /`) Bundle with more than
+1000 entries is refused as a whole with 422 `too-costly` (fixed limit), not
+with per-entry outcomes.
 
 ### 4.5 Error model — always parse OperationOutcome
 
