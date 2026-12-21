@@ -182,6 +182,12 @@ pub struct FhirSchema {
     /// Schema; absent from the upstream conformance fixtures.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regex: Option<String>,
+    /// On a primitive element: the schema of its `_name` sidecar, which
+    /// carries the primitive's Element part (`id`, `extension`). A profile
+    /// that expands a primitive (`Patient.birthDate.extension:x`) constrains
+    /// the sidecar, not the primitive value. Not part of upstream FHIR Schema.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element_part: Option<Arc<FhirSchema>>,
 }
 
 impl FhirSchema {

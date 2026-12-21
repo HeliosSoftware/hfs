@@ -88,6 +88,9 @@ pub(super) struct Node {
     /// `max: "0"` — the element is prohibited; recorded on the parent's
     /// `excluded` and the subtree is dropped.
     pub dead: bool,
+    /// A `value` child typed `http://hl7.org/fhirpath/System.*`: the snapshot
+    /// expanded this element as a primitive, whatever its own type says.
+    pub system_value: bool,
 }
 
 /// The type a slice ED declares for the slice root (`Observation.hasMember:x`
@@ -203,6 +206,14 @@ pub(super) fn apply(root: &mut Node, segments: &[Segment], ed: &Ed, warnings: &m
 
     // Plain element.
     let name = last.name.clone();
+    if name == "value"
+        && ed
+            .types
+            .first()
+            .is_some_and(|t| t.code.starts_with(SYSTEM_TYPE_PREFIX))
+    {
+        node.system_value = true;
+    }
     if ed.max.as_deref() == Some("0") {
         push_unique(&mut node.schema.excluded, &name);
         let element = node
@@ -613,6 +624,7 @@ pub(super) fn finalize(node: Node, cx: &mut FinalizeCx<'_>) -> Option<Box<FhirSc
         slicing_rules,
         slicing_ordered,
         dead,
+        system_value,
     } = node;
 
     if dead {
@@ -647,7 +659,7 @@ pub(super) fn finalize(node: Node, cx: &mut FinalizeCx<'_>) -> Option<Box<FhirSc
             insert_element(&mut elements, name, child_schema);
         }
     }
-    finish(schema, elements)
+    finish(schema, elements, system_value)
 }
 
 /// Extension-sugar slices are lifted by the parent, so none may reach
@@ -734,12 +746,17 @@ fn insert_element(
 }
 
 /// Attach the finalized children, then prune the schema if nothing was
-/// recorded on it.
+/// recorded on it. A primitive's children go to its Element part first
+/// ([`split_element_part`]).
 #[inline(never)]
 fn finish(
     mut schema: Box<FhirSchema>,
-    elements: IndexMap<String, Arc<FhirSchema>>,
+    mut elements: IndexMap<String, Arc<FhirSchema>>,
+    system_value: bool,
 ) -> Option<Box<FhirSchema>> {
+    if system_value || schema.type_.as_deref().is_some_and(is_primitive_code) {
+        split_element_part(&mut schema, &mut elements);
+    }
     if !elements.is_empty() {
         schema.elements = Some(elements);
     }
@@ -748,6 +765,61 @@ fn finish(
     } else {
         Some(schema)
     }
+}
+
+/// Move a primitive's `id` and `extension` children, and the extensions
+/// declared on it, to its [`FhirSchema::element_part`], and drop its `value`
+/// child. A snapshot expands a primitive into these children whenever it
+/// slices the primitive's extensions; they describe the `_name` sidecar and
+/// the JSON value, and left in `elements` they would make the primitive an
+/// object (#3723).
+fn split_element_part(schema: &mut FhirSchema, elements: &mut IndexMap<String, Arc<FhirSchema>>) {
+    elements.shift_remove("value");
+    let mut part = FhirSchema {
+        extensions: schema.extensions.take(),
+        ..Default::default()
+    };
+    let mut part_elements = IndexMap::new();
+    for name in ["id", "extension"] {
+        if let Some(element) = elements.shift_remove(name) {
+            part_elements.insert(name.to_string(), element);
+        }
+    }
+    if !part_elements.is_empty() {
+        part.elements = Some(part_elements);
+    }
+    move_element_part_names(&mut schema.required, &mut part.required);
+    move_element_part_names(&mut schema.excluded, &mut part.excluded);
+    if !is_empty(&part) {
+        schema.element_part = Some(Arc::new(part));
+    }
+}
+
+/// Move `id` / `extension` from a primitive's `required` or `excluded` list to
+/// the same list on its Element part, and drop `value`.
+fn move_element_part_names(from: &mut Option<Vec<String>>, to: &mut Option<Vec<String>>) {
+    let Some(names) = from.take() else {
+        return;
+    };
+    let (moved, kept): (Vec<String>, Vec<String>) = names
+        .into_iter()
+        .filter(|name| name != "value")
+        .partition(|name| name == "id" || name == "extension");
+    if !moved.is_empty() {
+        *to = Some(moved);
+    }
+    if !kept.is_empty() {
+        *from = Some(kept);
+    }
+}
+
+/// FHIRPath system types, which a primitive's `value` child is typed with.
+const SYSTEM_TYPE_PREFIX: &str = "http://hl7.org/fhirpath/System.";
+
+/// Whether a type code names a FHIR primitive (`string`, `date`, `code`).
+/// Complex types are capitalized; a logical model's type URL is neither.
+fn is_primitive_code(code: &str) -> bool {
+    code.starts_with(|c: char| c.is_ascii_lowercase()) && !code.contains([':', '/'])
 }
 
 /// Whether nothing was recorded on `schema`. Kept out of line so the default
