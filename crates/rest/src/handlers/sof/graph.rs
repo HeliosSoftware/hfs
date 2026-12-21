@@ -61,8 +61,7 @@ use helios_sof::sqlquery::engine::ColumnSchema;
 use helios_sof::sqlquery::{
     BoundParam, DependencyKind, DependsOnView, InMemorySqlEngine, NativeDialect, QueryResult,
     SqlQueryError, TableSchema, TerminologyKind, TerminologyRelation, project_view_definition,
-    push_down_selective_code_predicates, push_down_view_definition, pushable_predicates,
-    referenced_columns_by_table,
+    push_down_view_definition, pushable_predicates_for_dialect, referenced_columns_by_table,
 };
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -1096,7 +1095,11 @@ pub(crate) async fn execute_plan_counting(
                     .then(|| labels_by_target.get(internal_name))
                     .flatten()
                     .and_then(|labels| match labels.as_slice() {
-                        [label] => pushable_predicates(subject_sql, label),
+                        [label] => pushable_predicates_for_dialect(
+                            subject_sql,
+                            label,
+                            NativeDialect::Sqlite,
+                        ),
                         _ => None,
                     })
                     .and_then(|predicates| push_down_view_definition(view, &predicates));
@@ -1419,10 +1422,6 @@ async fn execute_plan_native(
 ) -> Result<(QueryResult, Vec<TableSchema>), SqlQueryError> {
     let labels_by_target = labels_by_target(plan);
     let referenced = referenced_columns(plan, subject_sql);
-    let subject_only = !plan
-        .nodes
-        .iter()
-        .any(|node| matches!(node, PlanNode::SqlView { .. }));
     let labels_of = |internal_name: &str| -> Vec<String> {
         let mut labels = labels_by_target
             .get(internal_name)
@@ -1463,24 +1462,12 @@ async fn execute_plan_native(
                     },
                     None => (view.clone(), declared),
                 };
-                // In non-peek, bounded-materialization full mode (skipping
-                // `$sql-export` jobs where `bound_materialization` is false),
-                // push selective clinical code equalities (`code` /
-                // `vaccineCode`) from a single-table SQL WHERE into the leaf
-                // ViewDefinition so the native runner can apply its
-                // `search_index` prefilter while keeping the full SQL WHERE.
-                let pushed = (!limits.peek
-                    && limits.bound_materialization
-                    && leaf_slice.is_none()
-                    && subject_only)
-                    .then(|| labels_by_target.get(internal_name))
-                    .flatten()
-                    .and_then(|labels| match labels.as_slice() {
-                        [label] => pushable_predicates(subject_sql, label),
-                        _ => None,
-                    })
-                    .and_then(|predicates| push_down_selective_code_predicates(&view, &predicates));
-                let view = pushed.unwrap_or(view);
+                // Single-table selective code prefiltering is extracted directly
+                // by the native runner in the backend's own SQL dialect without
+                // mutating the leaf ViewDefinition's `where` array (avoiding
+                // SQLite `json_extract` integer-vs-text divergence on malformed
+                // non-string codes and keeping the SQL parsed in the executing
+                // dialect).
                 leaf_schemas.push(reported_schema);
                 relations.push(NativeRelation {
                     name: internal_name.clone(),

@@ -884,6 +884,16 @@ fn collect_schemas_for_element(
         compile_extensions(ctx, &layers, elset);
     }
 
+    // A profile may constrain a choice group without listing its branches
+    // (the types are inherited), so its declarer has no `choices`. The key is
+    // a group declarer when any layer says so.
+    let is_declarer = layers.iter().any(|(_, layer)| {
+        layer
+            .elements
+            .as_ref()
+            .and_then(|els| els.get(key))
+            .is_some_and(|subschema| subschema.choices.is_some())
+    });
     let mut choice_group: Option<String> = None;
     for (layer_name, layer) in &layers {
         let Some(subschema) = layer.elements.as_ref().and_then(|els| els.get(key)) else {
@@ -891,7 +901,7 @@ fn collect_schemas_for_element(
         };
         // Choice-group declarers are not element schemas for their own key:
         // a bare group key in data (e.g. `"choice": ...`) is unknown.
-        if subschema.choices.is_none() {
+        if !is_declarer {
             let subset_key = format!("{layer_name}.{key}");
             add_schemas_to_set(ctx, elset, Arc::clone(subschema), &subset_key);
         }

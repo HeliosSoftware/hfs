@@ -145,6 +145,57 @@ mod sqlite_runner_tests {
         Arc::new(backend)
     }
 
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn sqlite_prefilter_preserves_stringified_codings_in_exists() {
+        let backend = SqliteBackend::with_config(
+            ":memory:",
+            SqliteBackendConfig {
+                data_dir: Some(
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        backend.init_schema().unwrap();
+        let runner = backend.sof_runner().unwrap();
+        for (id, code) in [
+            ("coding", json!({"coding": [r#"{"code":"A"}"#]})),
+            ("concept", json!(r#"{"coding":[{"code":"A"}]}"#)),
+        ] {
+            let tenant = TenantContext::new(TenantId::new(id), TenantPermissions::full_access());
+            backend
+                .create(
+                    &tenant,
+                    "Observation",
+                    json!({
+                        "resourceType": "Observation", "id": id, "status": "final", "code": code
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .unwrap();
+
+            // SQLite json_each returns a string as unquoted text. A subsequent
+            // json_extract can read its fields even though token extraction cannot.
+            for predicate in ["code = 'A' or code = 'A'", "code = 'A'"] {
+                let view = json!({
+                    "resourceType": "ViewDefinition", "resource": "Observation", "status": "active",
+                    "where": [{"path": format!("code.coding.where({predicate}).exists()")}],
+                    "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+                });
+                let mut rows = runner
+                    .run_view(&tenant, view, ViewFilters::default())
+                    .await
+                    .unwrap();
+                let first = rows.next().await.transpose().unwrap();
+                assert_eq!(first, Some(json!({"id": id})), "{predicate}");
+                assert!(rows.next().await.is_none());
+            }
+        }
+    }
+
     async fn seed_patients(backend: &SqliteBackend, patients: &[(&str, &str, &str)]) {
         let tenant = test_tenant();
         for (id, gender, dob) in patients {
@@ -3454,6 +3505,35 @@ mod columnar_parity {
             .expect("w5 query");
         assert_eq!(
             w5_res.rows,
+            vec![
+                vec![Some(json!("obs-rare-1"))],
+                vec![Some(json!("obs-rare-2"))],
+            ]
+        );
+        // Plain view without `where`: native_query extracts the single-table
+        // selective code filter directly in SQLite dialect without mutating
+        // `view.where`.
+        let w5_plain_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "code_code", "path": "code.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let w5_plain_res = runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(
+                    w5_plain_view,
+                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
+                ),
+            )
+            .await
+            .expect("w5 plain query");
+        assert_eq!(
+            w5_plain_res.rows,
             vec![
                 vec![Some(json!("obs-rare-1"))],
                 vec![Some(json!("obs-rare-2"))],

@@ -666,8 +666,12 @@ and resource type. Otherwise the run reads every resource of the type and logs
 the `search_index_dirty` table: after a `$reindex` with `clearOnly`, while
 indexing is deferred or offloaded to a secondary, after a change to a
 SearchParameter, and for a resource whose index entries could not all be
-extracted. A `$reindex` that covers the affected resources and finishes
-without errors removes the record.
+extracted. A malformed Coding in `code` or `vaccineCode` can also leave the
+index incomplete. For example, a view can read a numeric `"code": 123` as
+text, and SQLite can read fields of a Coding or CodeableConcept stored as a
+JSON string. Token indexing skips those codes. Queries scan that resource
+type for the tenant until the malformed resources are corrected or removed
+and a `$reindex` that covers them finishes without errors.
 
 A database written by a release that did not keep this record cannot tell the
 server what happened to its index before the upgrade. The first start of a
@@ -676,6 +680,12 @@ resources as incomplete, and logs how many it marked. Those tenants scan until
 one `$reindex` of the whole tenant finishes without errors: `POST /$reindex`,
 not `POST /{type}/$reindex`, and without `updatedSince`. A new database, and a
 tenant first written after the upgrade, use the index at once.
+
+Installations upgrading with pre-existing non-string FHIR `code` or
+`vaccineCode` values should run `$reindex` on affected resource types before
+relying on expanded SQL prefiltering (`HFS_SOF_MULTITABLE_PREFILTER`), so the
+updated extractor flags any malformed resources in `search_index_dirty` for
+full-scan fallback.
 
 ---
 

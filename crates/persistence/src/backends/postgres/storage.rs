@@ -1115,13 +1115,13 @@ mod reindex_groups_tests {
             .expect("drop database");
     }
 
-    /// The unranged walk's keyset continuation must be an index seek on
-    /// `idx_resources_search`, not a filter over the slice: with the cursor
-    /// 10,000 rows into a 20,000-row type the planner may discard the cursor
-    /// row itself and nothing before it, for the capped and the uncapped
-    /// statement, under both plan-cache modes. Without the redundant
-    /// `last_updated >= $3` conjunct every page re-walked the slice from its
-    /// start (page p cost O(p)).
+    /// A keyset continuation must be an index seek on `idx_resources_search`,
+    /// not a filter over the slice: with the cursor 10,000 rows into a
+    /// 20,000-row type the planner may discard the cursor row itself and
+    /// nothing before it, for the capped and the uncapped statement of the
+    /// unranged and of the time-scoped walk, under both plan-cache modes.
+    /// Without the redundant `last_updated >= $3` conjunct every page
+    /// re-walked the slice from its start (page p cost O(p)).
     #[tokio::test]
     async fn reindex_keyset_continuation_seeks_on_the_search_index() {
         let backend = backend(2).await;
@@ -1144,6 +1144,18 @@ mod reindex_groups_tests {
             .batch_execute("ANALYZE resources")
             .await
             .expect("analyze");
+        // The time-scoped statements' floor is the type's first row, so their
+        // window is the whole type: the floor bounds nothing, and only the
+        // cursor's own bound keeps a page off the rows before the cursor.
+        let since_ts: DateTime<Utc> = client
+            .query_one(
+                "SELECT min(last_updated) FROM resources
+                 WHERE tenant_id = $1 AND resource_type = 'Patient' AND is_deleted = FALSE",
+                &[&tenant],
+            )
+            .await
+            .expect("since row")
+            .get(0);
         let cursor_row = client
             .query_one(
                 "SELECT last_updated, id FROM resources
@@ -1170,6 +1182,24 @@ mod reindex_groups_tests {
         ];
         let uncapped_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
             vec![&tenant_id, &resource_type, &cursor_ts, &cursor_id, &limit];
+        let since_capped_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &cursor_ts,
+            &cursor_id,
+            &since_ts,
+            &lookahead,
+            &limit,
+            &cap,
+        ];
+        let since_uncapped_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+            &tenant_id,
+            &resource_type,
+            &cursor_ts,
+            &cursor_id,
+            &since_ts,
+            &limit,
+        ];
 
         for mode in ["force_custom_plan", "force_generic_plan"] {
             client
@@ -1182,6 +1212,16 @@ mod reindex_groups_tests {
                     "uncapped",
                     REINDEX_UNCAPPED_CONTINUATION_SQL,
                     &uncapped_params,
+                ),
+                (
+                    "since_capped",
+                    REINDEX_SINCE_CAPPED_CONTINUATION_SQL,
+                    &since_capped_params,
+                ),
+                (
+                    "since_uncapped",
+                    REINDEX_SINCE_CONTINUATION_SQL,
+                    &since_uncapped_params,
                 ),
             ] {
                 let plan: Vec<String> = client
@@ -6574,13 +6614,12 @@ WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
   AND last_updated >= $3
   AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
 ORDER BY last_updated ASC, id ASC LIMIT $5";
+
 // The time-scoped walk's statements (#945 L3): the unscoped ones with one
 // more conjunct, `last_updated >= $since`, on every page — the first and each
 // continuation alike. On `idx_resources_search (tenant_id, resource_type,
 // last_updated DESC, id ASC) WHERE is_deleted = FALSE` that bound is an index
-// condition, so a page reads the window's rows and nothing before them; the
-// unscoped continuation's keyset predicate alone is a filter that re-walks
-// the slice from its start on every page.
+// condition, so a page reads the window's rows and nothing before them.
 const REINDEX_SINCE_INITIAL_SQL: &str = r#"
 /* hfs_reindex_since_initial */
 SELECT id, version_id, data, last_updated, fhir_version FROM resources
@@ -6589,11 +6628,25 @@ WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
 ORDER BY last_updated ASC, id ASC LIMIT $4
 "#;
 
+/// The time-scoped keyset continuation. It has two lower bounds on
+/// `last_updated`, the `since` floor (`$5`) and the cursor's timestamp (`$3`),
+/// and needs both as index bounds. With the floor alone every page's scan
+/// starts at `since` and the keyset `OR`, a filter, discards each row up to
+/// the cursor (page p costs O(p)), as [`REINDEX_CAPPED_CONTINUATION_SQL`]
+/// describes for the unscoped walk. With the cursor's bound alone a cursor
+/// older than `since` would read rows from before the window.
+///
+/// They are two plain conjuncts, not `GREATEST($3, $5)`: the B-tree scan
+/// starts at the tighter of the two under a custom and a generic plan alike,
+/// and each parameter takes its type from the column it is compared with.
+/// `GREATEST` over two untyped parameters resolves to `text`, and the
+/// statement does not prepare without a cast.
 const REINDEX_SINCE_CONTINUATION_SQL: &str = r#"
 /* hfs_reindex_since_continuation */
 SELECT id, version_id, data, last_updated, fhir_version FROM resources
 WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
   AND last_updated >= $5
+  AND last_updated >= $3
   AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
 ORDER BY last_updated ASC, id ASC LIMIT $6
 "#;
@@ -6639,12 +6692,15 @@ CROSS JOIN LATERAL (
 ORDER BY a.last_updated ASC, a.id ASC
 "#;
 
+/// The capped time-scoped continuation: its `keys` walk carries the two
+/// `last_updated` bounds of [`REINDEX_SINCE_CONTINUATION_SQL`].
 const REINDEX_SINCE_CAPPED_CONTINUATION_SQL: &str = r#"
 /* hfs_reindex_since_capped_continuation */
 WITH keys AS MATERIALIZED (
     SELECT id, last_updated FROM resources
     WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE
       AND last_updated >= $5
+      AND last_updated >= $3
       AND (last_updated > $3 OR (last_updated = $3 AND id > $4))
     ORDER BY last_updated ASC, id ASC LIMIT $6
 ),
