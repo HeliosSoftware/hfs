@@ -68,6 +68,10 @@ jobs:
   lint:
     name: Linting (clippy, Windows target)
     runs-on: [self-hosted, Linux]
+    # Not for a pull request from a fork: the self-hosted agents keep their
+    # home directory, toolchain and checkout between jobs, and tag runs build
+    # the release on them. See the note on `test-rust` in ci.yml.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 180
     env:
       # Its own dir next to the checkout, kept warm between nights and capped
