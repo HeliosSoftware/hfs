@@ -913,7 +913,7 @@ curl -G http://localhost:8090/ValueSet/\$expand \
 - `(system)<<code` (hierarchy operator without a property) is accepted as `concept<<code`.
 - Supported: `*`, `=`, `<<`, `~<<`, `<`, `<!`, `>>`, `/` (regex), `^{a,b}` / `~^{a,b}`, `^(valueSet)`, `;` `,` `-`, grouping. Parsed but answered with 501: `!!<`, `?`, `.` (of), `^{filter…}`, `prop^URI`.
 - Malformed VCL returns 400 with an `OperationOutcome` naming the 1-based position.
-- Limits: 64 KiB expression (measured after percent-decoding; the `url` value itself may be up to three times that), 32 nesting levels; `$validate-code` over very large sets returns 422 `too-costly`.
+- Limits: 64 KiB expression (measured after percent-decoding; the `url` value itself may be up to three times that), 32 nesting levels, 4096 operands in one `,` or `;` list; an intersection (`,`) that cannot be flattened into at most 64 `include` entries is evaluated through `contained` groups, and one with more than 64 operands to group returns 400; `$validate-code` over very large sets returns 422 `too-costly`.
 
 ### Check Concept Hierarchy
 

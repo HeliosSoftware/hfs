@@ -41,6 +41,10 @@ pub const MAX_EXPRESSION_LEN: usize = 64 * 1024;
 /// Deepest accepted nesting of `( … )` groups and `{ … }` lists.
 pub const MAX_NESTING_DEPTH: usize = 32;
 
+/// Most operands accepted in one `,` or `;` list. Bounds the work the
+/// translator does per list, which the length limit alone does not.
+pub const MAX_LIST_OPERANDS: usize = 4096;
+
 // ── Errors ────────────────────────────────────────────────────────────────────
 
 /// A syntax error with its position in the (already percent-decoded)
@@ -395,7 +399,8 @@ fn lex(input: &str) -> Result<Vec<Tok>, VclError> {
 ///
 /// Returns a [`VclError`] with the 1-based column of the first problem:
 /// lexical errors, grammar violations, an empty expression, input longer than
-/// [`MAX_EXPRESSION_LEN`], or nesting deeper than [`MAX_NESTING_DEPTH`].
+/// [`MAX_EXPRESSION_LEN`], nesting deeper than [`MAX_NESTING_DEPTH`], or a
+/// `,` / `;` list with more than [`MAX_LIST_OPERANDS`] operands.
 pub fn parse(input: &str) -> Result<Expr, VclError> {
     if input.len() > MAX_EXPRESSION_LEN {
         return Err(VclError::new(
@@ -578,6 +583,15 @@ impl Parser {
         let mut items = vec![first];
         while self.kind() == sep {
             self.bump();
+            if items.len() >= MAX_LIST_OPERANDS {
+                return Err(VclError::new(
+                    self.pos(),
+                    format!(
+                        "a '{}' list has more than the maximum of {MAX_LIST_OPERANDS} operands",
+                        if sep == &Kind::Comma { ',' } else { ';' }
+                    ),
+                ));
+            }
             items.push(self.parse_sub_expr()?);
         }
         Ok(items)
@@ -1228,6 +1242,21 @@ mod tests {
 
         let braces = |n: usize| format!("p^{}a{}", "{".repeat(n), "}".repeat(n));
         err(&braces(MAX_NESTING_DEPTH + 1));
+    }
+
+    #[test]
+    fn operand_limit() {
+        for sep in [",", ";"] {
+            let list = |n: usize| vec!["A"; n].join(sep);
+            ok(&list(MAX_LIST_OPERANDS));
+            let e = err(&list(MAX_LIST_OPERANDS + 1));
+            // The column of the first operand past the limit.
+            assert_eq!(e.pos, 2 * MAX_LIST_OPERANDS + 1);
+            assert!(e.message.contains("operands"), "{}", e.message);
+        }
+        // Each nested list has its own budget.
+        let half = vec!["A"; MAX_LIST_OPERANDS].join(",");
+        ok(&format!("({half});({half})"));
     }
 
     #[test]

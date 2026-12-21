@@ -444,3 +444,117 @@ async fn vcl_batch_validate_code_uses_batch_level_url() {
         .collect();
     assert_eq!(results, [Some(true), Some(false)], "{out}");
 }
+
+// ── Oversized expressions (#3984) ──────────────────────────────────────────────
+//
+// Each expression below fits in the 64 KiB expression limit but used to make
+// the translator do work out of proportion to the request: a cross product
+// materialised before its size check, or a flat ',' chain re-copied at every
+// operand. They are now refused with a 400 before any backend work.
+
+/// `(term;term;…)`: `n` copies of `term` in one parenthesised ';' list.
+fn union_of(term: &str, n: usize) -> String {
+    format!("({})", vec![term; n].join(";"))
+}
+
+/// Checks that `expr` is refused with 400 by `$expand`, `$validate-code` and
+/// the batch-level `url` of `$batch-validate-code`, with an OperationOutcome
+/// whose text contains `needle`.
+async fn assert_refused_everywhere(app: &TestApp, expr: &str, needle: &str) {
+    assert!(expr.len() <= helios_hts::vcl::MAX_EXPRESSION_LEN);
+
+    let (status, body) = expand_with(app, expr, &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "$expand: {body}");
+    assert_eq!(body["resourceType"], "OperationOutcome", "{body}");
+    let text = issue_text(&body);
+    assert!(
+        text.contains("Invalid VCL expression at position"),
+        "{text}"
+    );
+    assert!(text.contains(needle), "{text}");
+
+    let (status, body) = validate(app, expr, "arm").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "$validate-code: {body}");
+    assert_eq!(body["resourceType"], "OperationOutcome", "{body}");
+    assert!(issue_text(&body).contains(needle), "{body}");
+
+    let body = json!({
+        "resourceType": "Parameters",
+        "parameter": [
+            { "name": "url", "valueUri": vcl_url(expr) },
+            {
+                "name": "validation",
+                "resource": {
+                    "resourceType": "Parameters",
+                    "parameter": [
+                        { "name": "system", "valueUri": SYS },
+                        { "name": "code", "valueCode": "arm" }
+                    ]
+                }
+            }
+        ]
+    });
+    let (status, out) = app
+        .post_fhir("/ValueSet/$batch-validate-code", body.to_string())
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "$batch-validate-code: {out}"
+    );
+    assert_eq!(out["resourceType"], "OperationOutcome", "{out}");
+    assert!(issue_text(&out).contains(needle), "{out}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn vcl_expand_oversized_operand_list_is_400() {
+    use helios_hts::vcl::MAX_LIST_OPERANDS;
+    let app = app().await;
+
+    let at_limit = format!("({SYS})({})", vec!["arm"; MAX_LIST_OPERANDS].join(";"));
+    assert_eq!(expand_codes(&app, &at_limit).await, ["arm"]);
+
+    for sep in [";", ","] {
+        let over = format!("({SYS})({})", vec!["arm"; MAX_LIST_OPERANDS + 1].join(sep));
+        assert_refused_everywhere(&app, &over, "operands").await;
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn vcl_expand_oversized_intersection_of_filter_groups_is_400() {
+    // The issue's first example: two groups of thousands of filters with no
+    // system. Their cross product (millions of includes) is never built; the
+    // groups are kept apart and rejected for lacking a code system.
+    let app = app().await;
+    let n = 4000;
+    let expr = format!("{},{}", union_of("a=1", n), union_of("b=1", n));
+    assert_refused_everywhere(&app, &expr, "a code system is required").await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn vcl_expand_oversized_chain_of_value_set_operands_is_400() {
+    // The issue's second example: a flat ',' chain of thousands of distinct
+    // `^(vs)` operands, each a 1 x 1 product.
+    let app = app().await;
+    let terms: Vec<String> = (1..=4000).map(|i| format!("^(a:{i:04})")).collect();
+    assert_refused_everywhere(&app, &terms.join(","), "too large to evaluate").await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn vcl_expand_oversized_intersection_with_a_system_is_hoisted() {
+    // With a code system the same shape is still answered: the groups are
+    // evaluated separately instead of as a cross product.
+    let app = app().await;
+    let expr = format!(
+        "({SYS})({},{})",
+        union_of("concept<<limb", 100),
+        union_of("concept<<body", 100)
+    );
+    let (status, body) = expand_with(&app, &expr, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(codes_of(&body), ["arm", "leg", "limb"], "{body}");
+}

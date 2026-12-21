@@ -28,6 +28,14 @@
 //! `vcl-N` and referenced as `#vcl-N`. The backends stop resolving references
 //! at depth 4, so more than [`MAX_REF_DEPTH`] levels of hoisting are rejected.
 //!
+//! The work per expression is bounded before it is done, not after: an
+//! intersection is distributed over unions only while the product of the
+//! operand sizes stays within `MAX_CROSS_PRODUCT` (checked before the product
+//! is built), and a merged `include` carries at most `MAX_CLAUSE_TERMS`
+//! filters plus `valueSet` references. Past either bound the operands are
+//! hoisted instead, and an intersection that would need more than
+//! `MAX_HOISTED_OPERANDS` hoisted groups is rejected as too large.
+//!
 //! Errors: malformed or incomplete expressions (no code system) are
 //! [`HtsError::VsInvalid`] (400); constructs HTS cannot evaluate (`!!<`, `?`,
 //! `of`, `p^URI`, nested filter lists, `concept~^{…}`, hierarchy operators on
@@ -37,6 +45,9 @@
 //! Deviation from the reference parsers: `,` between plain codes
 //! (`(sys)(A,B)`) is a union, as in the published test cases; any other `,` is
 //! an intersection.
+
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -48,8 +59,18 @@ use crate::error::HtsError;
 pub const MAX_REF_DEPTH: usize = 3;
 
 /// Largest number of includes a flattened intersection may produce before the
-/// translator falls back to `contained` groups.
+/// translator falls back to `contained` groups. Checked before each product is
+/// built, so an oversized intersection never allocates its product.
 const MAX_CROSS_PRODUCT: usize = 64;
+
+/// Largest number of filters plus `valueSet` references one merged `include`
+/// may carry. A longer `,` chain is hoisted instead of being merged, which
+/// keeps the merge of a flat chain linear in its length.
+const MAX_CLAUSE_TERMS: usize = 64;
+
+/// Largest number of operands an intersection that cannot be flattened may
+/// hoist into `contained` groups before the expression is rejected.
+const MAX_HOISTED_OPERANDS: usize = 64;
 
 fn invalid(pos: usize, message: impl std::fmt::Display) -> HtsError {
     HtsError::VsInvalid(format!(
@@ -147,78 +168,95 @@ fn same_system(a: &UriRef, b: &UriRef) -> bool {
     a.uri == b.uri && a.version == b.version
 }
 
-fn same_optional_system(a: &Option<UriRef>, b: &Option<UriRef>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => same_system(x, y),
-        _ => false,
-    }
-}
-
 /// The intersection of two clauses as one clause, or `None` when that cannot
 /// be expressed in a single `include` (different systems, a code list next to
-/// a filter, an empty code intersection).
-fn and_clause(a: &Clause, b: &Clause) -> Option<Clause> {
-    let system = match (&a.system, &b.system) {
-        (None, None) => None,
-        (Some(s), None) | (None, Some(s)) => Some(s.clone()),
-        (Some(x), Some(y)) if same_system(x, y) => Some(x.clone()),
+/// a filter, an empty code intersection, more than [`MAX_CLAUSE_TERMS`]
+/// filters and `valueSet` references together).
+///
+/// Takes `a` by value so that a flat `,` chain extends one accumulated clause
+/// instead of copying it at every operand.
+fn and_clause(mut a: Clause, b: &Clause) -> Option<Clause> {
+    let terms = a.filters.len() + b.filters.len() + a.value_sets.len() + b.value_sets.len();
+    if terms > MAX_CLAUSE_TERMS {
+        return None;
+    }
+    match (&a.system, &b.system) {
+        (_, None) => {}
+        (None, Some(s)) => a.system = Some(s.clone()),
+        (Some(x), Some(y)) if same_system(x, y) => {}
         _ => return None,
-    };
-    let mut out = Clause::new(a.pos, system);
+    }
     match (a.concepts.is_empty(), b.concepts.is_empty()) {
         (false, false) => {
             if !a.is_pure_concepts() || !b.is_pure_concepts() {
                 return None;
             }
-            out.concepts = a
-                .concepts
-                .iter()
-                .filter(|c| b.concepts.contains(c))
-                .cloned()
-                .collect();
-            if out.concepts.is_empty() {
+            let keep: HashSet<&str> = b.concepts.iter().map(String::as_str).collect();
+            a.concepts.retain(|c| keep.contains(c.as_str()));
+            if a.concepts.is_empty() {
                 return None;
             }
         }
-        (false, true) | (true, false) => {
-            let (codes, other) = if a.concepts.is_empty() {
-                (b, a)
-            } else {
-                (a, b)
-            };
-            if !other.is_unrestricted() {
+        (false, true) => {
+            if !b.is_unrestricted() {
                 return None;
             }
-            out.concepts = codes.concepts.clone();
+        }
+        (true, false) => {
+            if !a.is_unrestricted() {
+                return None;
+            }
+            a.concepts = b.concepts.clone();
         }
         (true, true) => {}
     }
-    out.filters = a.filters.iter().chain(&b.filters).cloned().collect();
-    for vs in a.value_sets.iter().chain(&b.value_sets) {
-        if !out.value_sets.contains(vs) {
-            out.value_sets.push(vs.clone());
-        }
-    }
-    out.ref_depth = a.ref_depth.max(b.ref_depth);
-    Some(out)
+    a.filters.extend(b.filters.iter().cloned());
+    let value_sets = std::mem::take(&mut a.value_sets);
+    a.value_sets = dedup_in_order(value_sets.into_iter().chain(b.value_sets.iter().cloned()));
+    a.ref_depth = a.ref_depth.max(b.ref_depth);
+    Some(a)
+}
+
+/// `items` without repeats, in first-seen order.
+fn dedup_in_order(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter(|s| seen.insert(s.clone()))
+        .collect()
+}
+
+/// An optional system's URI and version, as a hash key.
+type SystemKey = Option<(String, Option<String>)>;
+
+/// The identity of an optional system: two clauses share a system when both
+/// have none, or both have the same URI and version (see [`same_system`]).
+fn system_key(s: &Option<UriRef>) -> SystemKey {
+    s.as_ref().map(|s| (s.uri.clone(), s.version.clone()))
 }
 
 /// Folds pure code clauses of the same system into one clause.
 fn merge_pure(clauses: Vec<Clause>) -> Vec<Clause> {
     let mut out: Vec<Clause> = Vec::with_capacity(clauses.len());
+    // For each system, the index in `out` of its pure clause and the codes it
+    // already holds.
+    let mut pure: HashMap<SystemKey, (usize, HashSet<String>)> = HashMap::new();
     for c in clauses {
-        if c.is_pure_concepts()
-            && let Some(prev) = out
-                .iter_mut()
-                .find(|p| p.is_pure_concepts() && same_optional_system(&p.system, &c.system))
-        {
-            for code in c.concepts {
-                if !prev.concepts.contains(&code) {
-                    prev.concepts.push(code);
+        if c.is_pure_concepts() {
+            match pure.entry(system_key(&c.system)) {
+                Entry::Occupied(mut e) => {
+                    let (i, seen) = e.get_mut();
+                    for code in c.concepts {
+                        if seen.insert(code.clone()) {
+                            out[*i].concepts.push(code);
+                        }
+                    }
+                    continue;
+                }
+                Entry::Vacant(e) => {
+                    e.insert((out.len(), c.concepts.iter().cloned().collect()));
                 }
             }
-            continue;
         }
         out.push(c);
     }
@@ -341,7 +379,16 @@ impl Translator {
                 excludes: Vec::new(),
             });
         }
+        if ops.len() > MAX_HOISTED_OPERANDS {
+            return Err(invalid(
+                ops[MAX_HOISTED_OPERANDS].pos(),
+                format!(
+                    "an intersection of more than {MAX_HOISTED_OPERANDS} operands that cannot be combined into one include is too large to evaluate"
+                ),
+            ));
+        }
         let mut out = Clause::new(pos, None);
+        let mut seen = HashSet::new();
         for s in ops {
             let clause = match s.includes.as_slice() {
                 [c] if s.excludes.is_empty()
@@ -353,7 +400,7 @@ impl Translator {
                 _ => self.hoist(s, pos)?,
             };
             for r in clause.value_sets {
-                if !out.value_sets.contains(&r) {
+                if seen.insert(r.clone()) {
                     out.value_sets.push(r);
                 }
             }
@@ -398,16 +445,25 @@ impl Clause {
 
 fn cross_product(ops: &[Set]) -> Option<Vec<Clause>> {
     let (first, rest) = ops.split_first()?;
+    if first.includes.len() > MAX_CROSS_PRODUCT {
+        return None;
+    }
     let mut acc = first.includes.clone();
     for next in rest {
-        let mut out = Vec::with_capacity(acc.len() * next.includes.len());
-        for a in &acc {
-            for b in &next.includes {
-                out.push(and_clause(a, b)?);
-            }
-        }
-        if out.len() > MAX_CROSS_PRODUCT {
+        // Bound the product before building it, not after.
+        if acc.len().saturating_mul(next.includes.len()) > MAX_CROSS_PRODUCT {
             return None;
+        }
+        let Some((last, init)) = next.includes.split_last() else {
+            acc.clear();
+            continue;
+        };
+        let mut out = Vec::with_capacity(acc.len() * next.includes.len());
+        for a in acc {
+            for b in init {
+                out.push(and_clause(a.clone(), b)?);
+            }
+            out.push(and_clause(a, last)?);
         }
         acc = out;
     }
@@ -929,5 +985,148 @@ mod tests {
     fn output_is_deterministic() {
         let e = "((http://s)(a=1;b=2),(http://s)(A))-((http://s)(B))";
         assert_eq!(vs(e).to_string(), vs(e).to_string());
+    }
+
+    // ── Size bounds ───────────────────────────────────────────────────────────
+
+    /// `(p=1;p=2;…;p=n)`: a union of `n` distinct filters.
+    fn filter_union(p: &str, n: usize) -> String {
+        let terms: Vec<String> = (1..=n).map(|i| format!("{p}={i}")).collect();
+        format!("({})", terms.join(";"))
+    }
+
+    /// `(http://s)(p=1,p=2,…,p=n)`: a flat chain of `n` filters.
+    fn filter_chain(n: usize) -> String {
+        let terms: Vec<String> = (1..=n).map(|i| format!("p={i}")).collect();
+        format!("(http://s)({})", terms.join(","))
+    }
+
+    fn assert_too_large(expr: &str) {
+        match err(expr) {
+            HtsError::VsInvalid(m) => assert!(m.contains("Invalid VCL expression"), "{m}"),
+            e => panic!("unexpected {e:?}"),
+        }
+    }
+
+    fn assert_hoisted_into_two_groups(v: &Value) {
+        assert_eq!(
+            v["compose"],
+            json!({ "include": [{ "valueSet": ["#vcl-1", "#vcl-2"] }] })
+        );
+        assert_eq!(v["contained"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cross_product_at_the_limit_is_flattened() {
+        let v = vs(&format!(
+            "(http://s)({},{})",
+            filter_union("a", 8),
+            filter_union("b", 8)
+        ));
+        assert_eq!(v["compose"]["include"].as_array().unwrap().len(), 64);
+        assert!(v.get("contained").is_none());
+    }
+
+    #[test]
+    fn cross_product_over_the_limit_is_hoisted() {
+        // 5 x 13 = 65 includes.
+        assert_hoisted_into_two_groups(&vs(&format!(
+            "(http://s)({},{})",
+            filter_union("a", 5),
+            filter_union("b", 13)
+        )));
+        // 65 x 1: the first operand alone is over the limit.
+        assert_hoisted_into_two_groups(&vs(&format!("(http://s)({},b=1)", filter_union("a", 65))));
+        let v = vs(&format!(
+            "(http://s)({},{})",
+            filter_union("a", 100),
+            filter_union("b", 100)
+        ));
+        assert_hoisted_into_two_groups(&v);
+        let groups = v["contained"].as_array().unwrap();
+        assert_eq!(
+            groups[0]["compose"]["include"].as_array().unwrap().len(),
+            100
+        );
+        assert_eq!(
+            groups[1]["compose"]["include"].as_array().unwrap().len(),
+            100
+        );
+    }
+
+    #[test]
+    fn large_intersection_without_a_system_is_rejected_without_the_product() {
+        // Issue #3984: two groups of thousands of filters would give a cross
+        // product of millions of includes. The product is never built; the
+        // hoisted groups have no system and are rejected.
+        let n = 4000;
+        assert_too_large(&format!(
+            "{},{}",
+            filter_union("a", n),
+            filter_union("b", n)
+        ));
+    }
+
+    #[test]
+    fn long_chain_of_value_set_operands_is_rejected() {
+        // Issue #3984: thousands of distinct `^(vs)` operands, each a 1 x 1
+        // product, used to be merged quadratically.
+        let terms: Vec<String> = (1..=4000).map(|i| format!("^(a:{i:04})")).collect();
+        match err(&terms.join(",")) {
+            HtsError::VsInvalid(m) => {
+                assert!(m.contains("too large to evaluate"), "{m}");
+                // Points at the first operand past the limit.
+                let pos = terms[..MAX_HOISTED_OPERANDS]
+                    .iter()
+                    .map(|t| t.len() + 1)
+                    .sum::<usize>()
+                    + 1;
+                assert!(m.contains(&format!("position {pos}:")), "{m}");
+            }
+            e => panic!("unexpected {e:?}"),
+        }
+    }
+
+    #[test]
+    fn filter_chain_is_merged_up_to_the_clause_limit() {
+        let v = vs(&filter_chain(MAX_CLAUSE_TERMS));
+        let includes = v["compose"]["include"].as_array().unwrap();
+        assert_eq!(includes.len(), 1);
+        assert_eq!(
+            includes[0]["filter"].as_array().unwrap().len(),
+            MAX_CLAUSE_TERMS
+        );
+        assert!(v.get("contained").is_none());
+
+        assert_too_large(&filter_chain(MAX_CLAUSE_TERMS + 1));
+    }
+
+    #[test]
+    fn repeated_value_set_is_referenced_once() {
+        assert_eq!(
+            compose("^(http://v/a),^(http://v/a)"),
+            json!({ "include": [{ "valueSet": ["http://v/a"] }] })
+        );
+        // Repeats do not count towards the clause limit.
+        let many = vec!["^(http://v/a)"; MAX_CLAUSE_TERMS + 10].join(",");
+        assert_eq!(
+            compose(&many),
+            json!({ "include": [{ "valueSet": ["http://v/a"] }] })
+        );
+    }
+
+    #[test]
+    fn union_of_many_code_systems_keeps_one_include_per_system() {
+        let terms: Vec<String> = (0..3000)
+            .map(|i| format!("(http://s{})C{i}", i % 3))
+            .collect();
+        let includes = compose(&terms.join(";"))["include"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(includes.len(), 3);
+        assert_eq!(includes[0]["system"], "http://s0");
+        assert_eq!(includes[0]["concept"].as_array().unwrap().len(), 1000);
+        assert_eq!(includes[0]["concept"][1]["code"], "C3");
     }
 }
