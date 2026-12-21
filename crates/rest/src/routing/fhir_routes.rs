@@ -254,7 +254,43 @@ where
             reject_unknown_resource_type::<S>,
         ))
         .layer(no_heuristic_caching())
+        .layer(no_content_sniffing())
+        .layer(inert_document_policy())
         .with_state(state)
+}
+
+/// `X-Content-Type-Options: nosniff` on every FHIR response.
+///
+/// A FHIR body holds strings its author chose. The browser has to treat the
+/// response as the `Content-Type` the server sent and never guess HTML or a
+/// script from what the body looks like.
+fn no_content_sniffing() -> SetResponseHeaderLayer<HeaderValue> {
+    SetResponseHeaderLayer::if_not_present(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    )
+}
+
+/// The `Content-Security-Policy` of every FHIR response.
+pub const FHIR_CONTENT_SECURITY_POLICY: &str =
+    "default-src 'none'; frame-ancestors 'none'; sandbox";
+
+/// A `Content-Security-Policy` that keeps a FHIR response inert when a
+/// browser opens it as a document (GHSA-h2vw-29cv-v5v5).
+///
+/// A browser renders `application/fhir+xml` as an XML document, and XHTML
+/// elements in it are live. The XML serializer writes the narrative from an
+/// allowlist, so there should be no script to run; this policy is the second
+/// barrier. `default-src 'none'` stops scripts and every fetch, and `sandbox`
+/// gives the document an opaque origin, so it is not same-origin with the
+/// server and its requests never carry the web UI's session. It has no effect
+/// on an API client or on `fetch` from the web UI, which read the body and do
+/// not render it.
+fn inert_document_policy() -> SetResponseHeaderLayer<HeaderValue> {
+    SetResponseHeaderLayer::if_not_present(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(FHIR_CONTENT_SECURITY_POLICY),
+    )
 }
 
 /// `Cache-Control: no-cache` on every FHIR response that does not set its own.
@@ -754,6 +790,8 @@ where
         .route("/metadata", get(handlers::capabilities_handler::<S>))
         .route("/{resource_type}/{id}", get(handlers::read_handler::<S>))
         .layer(no_heuristic_caching())
+        .layer(no_content_sniffing())
+        .layer(inert_document_policy())
         .with_state(state)
 }
 

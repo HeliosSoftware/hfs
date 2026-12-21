@@ -316,37 +316,17 @@ impl<W: Write> XmlSerializer<W> {
         Ok(())
     }
 
-    /// Writes a div element with XHTML content as raw XML.
+    /// Writes the narrative `div`.
+    ///
+    /// This is the one string of a resource that is written as markup, so it
+    /// is rebuilt from the narrative allowlist and never copied through: see
+    /// [`sanitize_narrative_div`](crate::xml::narrative::sanitize_narrative_div).
     fn write_div_element(&mut self, field: &FieldBuffer) -> Result<()> {
-        use quick_xml::Reader;
-
         if let Some(xml_content) = &field.value {
-            // Parse the XML content using quick-xml
-            let mut reader = Reader::from_str(xml_content);
-            reader.config_mut().trim_text(false); // Preserve whitespace
-
-            // Copy events from reader to writer
-            loop {
-                match reader.read_event() {
-                    Ok(Event::Eof) => break,
-                    Ok(event) => {
-                        // Clone the event and write it
-                        self.writer.write_event(event)?;
-                    }
-                    Err(e) => {
-                        // XML parsing failed - propagate the error
-                        return Err(SerdeError::Custom(format!(
-                            "Failed to parse XHTML div content: {}",
-                            e
-                        )));
-                    }
-                }
-            }
-            Ok(())
-        } else {
-            // No value, just skip
-            Ok(())
+            let div = crate::xml::narrative::sanitize_narrative_div(xml_content);
+            self.writer.get_mut().write_all(div.as_bytes())?;
         }
+        Ok(())
     }
 
     /// Writes an extension element with proper content serialization.
