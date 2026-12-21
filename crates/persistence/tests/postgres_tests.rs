@@ -1817,7 +1817,13 @@ mod postgres_integration {
         use helios_persistence::core::{BulkSubmitProvider, SubmissionId, SubmitWorkerStorage};
 
         let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
-        let backend = create_backend().await;
+        // A database of its own (#4034). The expiry listing is store-wide and
+        // this test sweeps with a zero TTL, so on the shared database it
+        // aborted and purged other tests' submissions, and theirs lengthened
+        // its pages: an aborted row is listed again as terminal, and with
+        // enough of them the sweep read a fourth page and purged `abandoned`
+        // in the pass that had just aborted it.
+        let (backend, _dbname) = isolated_reindex_backend().await;
         let output_dir = tempfile::tempdir().unwrap();
         let output = LocalFsOutputStore::new(output_dir.path(), "http://localhost");
         let ttl = std::time::Duration::ZERO;
@@ -1921,6 +1927,14 @@ mod postgres_integration {
             .list_expired_submissions(soon(), ttl, 10_000)
             .await
             .unwrap();
+        // 250 terminal + `abandoned`, and nothing from any other test: three
+        // pages of 100, the last one short, so the sweep stops before a row
+        // it aborted can come round again.
+        assert_eq!(
+            listed.len(),
+            251,
+            "the sweep must see only this test's rows"
+        );
         assert!(!listed.iter().any(|e| e.id == live));
         assert!(!listed.iter().any(|e| e.id == running));
         assert!(
