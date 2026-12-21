@@ -24,9 +24,12 @@
 //! ViewDefinition declares: `boolean`, an integer or `decimal` as such,
 //! everything else (dates included: a FHIR date may be partial) as text.
 //!
-//! Caller-written SQL enters only through
-//! [`helios_sof::sqlquery::prepare_native_sql`], which is the check that keeps
-//! it from naming anything but these relations.
+//! Caller-written SQL enters only through the checks that keep it from naming
+//! anything but these relations:
+//! [`helios_sof::sqlquery::prepare_native_sql_view`] for a dependency SQL
+//! View, which may read only the labels defined before it, and
+//! [`helios_sof::sqlquery::prepare_native_sql_with_options`] for the main
+//! query.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
