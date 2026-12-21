@@ -2261,7 +2261,25 @@ impl ResourceStorage for PostgresBackend {
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
 
-        let count: i64 = if let Some(rt) = resource_type {
+        let count: i64 = if self.has_fast_type_counts() {
+            if let Some(rt) = resource_type {
+                let sql = super::schema::fast_type_count_scalar_sql(
+                    "tenant_id = $1 AND resource_type = $2",
+                );
+                let row = client
+                    .query_one(&sql, &[&tenant_id, &rt])
+                    .await
+                    .or_query_error("Failed to count resources")?;
+                row.get(0)
+            } else {
+                let sql = super::schema::fast_type_count_scalar_sql("tenant_id = $1");
+                let row = client
+                    .query_one(&sql, &[&tenant_id])
+                    .await
+                    .or_query_error("Failed to count resources")?;
+                row.get(0)
+            }
+        } else if let Some(rt) = resource_type {
             let row = client
                 .query_one(
                     "SELECT COUNT(*) FROM resources WHERE tenant_id = $1 AND resource_type = $2 AND is_deleted = FALSE",
@@ -2281,7 +2299,7 @@ impl ResourceStorage for PostgresBackend {
             row.get(0)
         };
 
-        Ok(count as u64)
+        Ok(count.max(0) as u64)
     }
 
     async fn count_by_day(
@@ -2486,13 +2504,20 @@ impl ResourceStorage for PostgresBackend {
     async fn count_all_types(&self, tenant: &TenantContext) -> StorageResult<Vec<(String, u64)>> {
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
-        let rows = client
-            .query(
+        let sql: std::borrow::Cow<'static, str> = if self.has_fast_type_counts() {
+            std::borrow::Cow::Owned(super::schema::fast_type_count_grouped_sql(
+                "resource_type",
+                Some("tenant_id = $1"),
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(
                 "SELECT resource_type, COUNT(*)::bigint FROM resources \
                  WHERE tenant_id = $1 AND is_deleted = FALSE \
                  GROUP BY resource_type",
-                &[&tenant_id],
             )
+        };
+        let rows = client
+            .query(sql.as_ref(), &[&tenant_id])
             .await
             .or_query_error("Failed to count all types")?;
         let mut out = Vec::with_capacity(rows.len());
@@ -2515,6 +2540,25 @@ impl ResourceStorage for PostgresBackend {
         }
         let client = self.get_client().await?;
         let tenant_id = tenant.tenant_id().as_str();
+
+        if self.has_fast_type_counts() {
+            let types: Vec<&str> = resource_types.to_vec();
+            let sql = super::schema::fast_type_count_grouped_sql(
+                "resource_type",
+                Some("tenant_id = $1 AND resource_type = ANY($2::text[])"),
+            );
+            let rows = client
+                .query(&sql, &[&tenant_id, &types])
+                .await
+                .or_query_error("Failed to count by types")?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let rt: String = row.get(0);
+                let n: i64 = row.get(1);
+                out.push((rt, n.max(0) as u64));
+            }
+            return Ok(out);
+        }
 
         // Bind tenant_id as $1 and each requested type as $2, $3, ...; the type
         // names are bound as parameters, never interpolated into the SQL text.
@@ -2561,9 +2605,14 @@ impl ResourceStorage for PostgresBackend {
         // caller is dropped first (#1826), and bounds it with the count's own
         // budget, below the HTTP request timeout by default, so REST callers
         // get a `504` rather than a `408` (#1911).
+        let sql = if self.has_fast_type_counts() {
+            super::schema::COUNT_BY_TENANT_FAST_SQL
+        } else {
+            Self::COUNT_BY_TENANT_SQL
+        };
         let rows = self
             .query_owned(
-                Self::COUNT_BY_TENANT_SQL,
+                sql,
                 "Failed to count by tenant",
                 self.config()
                     .effective_count_by_tenant_statement_timeout_ms(),
@@ -2776,6 +2825,26 @@ impl ResourceStorage for PostgresBackend {
             tx.execute(sql, &[&id])
                 .await
                 .or_query_error("purge delete")?;
+        }
+        if self.has_fast_type_counts() {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock($1, 0)",
+                &[&super::schema::FAST_TYPE_COUNTS_COMPACT_LOCK_NAMESPACE],
+            )
+            .await
+            .or_query_error("lock fast type counts compaction for tenant purge")?;
+            tx.execute(
+                "DELETE FROM resource_type_count_deltas WHERE tenant_id = $1",
+                &[&id],
+            )
+            .await
+            .or_query_error("purge resource_type_count_deltas")?;
+            tx.execute(
+                "DELETE FROM resource_type_counts WHERE tenant_id = $1",
+                &[&id],
+            )
+            .await
+            .or_query_error("purge resource_type_counts")?;
         }
         // Per-user settings are keyed by user, not tenant, so they are not swept
         // by the deletes above — but a client stores PHI-derived query strings in
@@ -7199,6 +7268,16 @@ impl ReindexSource for PostgresBackend {
         tenant: &TenantContext,
         resource_type: &str,
     ) -> StorageResult<u64> {
+        if self.has_fast_type_counts() {
+            let client = self.get_client().await?;
+            let sql =
+                super::schema::fast_type_count_scalar_sql("tenant_id = $1 AND resource_type = $2");
+            let row = client
+                .query_one(&sql, &[&tenant.tenant_id().as_str(), &resource_type])
+                .await
+                .or_query_error("Failed to count resources")?;
+            return Ok(row.get::<_, i64>(0).max(0) as u64);
+        }
         // The count only sizes the job's progress, yet a failed count fails the
         // whole rebuild before it indexes anything. Right after a bulk load it
         // visits every freshly written row (`is_deleted` is in no index), and at
