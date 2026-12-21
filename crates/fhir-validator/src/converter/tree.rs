@@ -403,8 +403,10 @@ fn apply_value_keywords(
 
 /// Whether a `minValue[x]` / `maxValue[x]` keyword belongs on this schema.
 /// Plain elements and explicit choice-branch slices (`value[x]:valueDateTime`)
-/// take every bound. A multi-type choice copies the bound only onto the
-/// branch whose type matches the suffix (`DateTime` → `dateTime`).
+/// take every bound, and so does a choice that lists one type. A multi-type
+/// choice copies the bound only onto the branch whose type matches the
+/// suffix (`DateTime` → `dateTime`; `Quantity` → `Quantity`, `Age`,
+/// `Duration` and the other Quantity-derived types).
 fn bound_applies_to_choice_branch(
     suffix: &str,
     choice_branch: Option<(&str, &str)>,
@@ -415,7 +417,7 @@ fn bound_applies_to_choice_branch(
     let Some((type_code, branch_name)) = choice_branch else {
         return true;
     };
-    if suffix == capitalize(type_code) {
+    if keyword_type_matches(suffix, type_code) {
         return true;
     }
     warnings.push(format!(
@@ -501,12 +503,10 @@ fn apply_choice(parent: &mut Node, base_name: &str, ed: &Ed, warnings: &mut Vec<
         if !t.target_profile.is_empty() {
             branch.schema.refers = Some(t.target_profile.clone());
         }
-        apply_value_keywords(
-            &mut branch.schema,
-            ed,
-            warnings,
-            Some((&code, &branch_name)),
-        );
+        // A choice that lists one type has no other branch a bound could
+        // misjudge, so it keeps every bound, as a plain element does.
+        let choice_branch = (ed.types.len() > 1).then_some((code.as_str(), branch_name.as_str()));
+        apply_value_keywords(&mut branch.schema, ed, warnings, choice_branch);
     }
 
     let declarer = parent
@@ -571,8 +571,8 @@ fn types_left_by_a_fixed_value<'a>(
     kept
 }
 
-/// Whether a `fixed[x]` / `pattern[x]` keyword suffix (`String`, `Quantity`)
-/// names the type `code`. The Quantity-derived types have no keyword of
+/// Whether a value keyword suffix (`String` in `patternString`, `Quantity` in
+/// `minValueQuantity`) names the type `code`. The Quantity-derived types have no keyword of
 /// their own and take a `Quantity` value.
 fn keyword_type_matches(suffix: &str, code: &str) -> bool {
     suffix == capitalize(code)

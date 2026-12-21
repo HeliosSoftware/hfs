@@ -408,6 +408,84 @@ fn single_type_choice_keeps_a_matching_bound() {
     assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
 }
 
+/// `Age`, `Duration` and the other Quantity-derived types have no bound
+/// keyword of their own: `maxValueQuantity` is the only way to bound them.
+/// A choice narrowed to one such type keeps the bound, and on a multi-type
+/// choice the bound lands on every Quantity-derived branch.
+#[test]
+fn a_quantity_bound_reaches_the_quantity_derived_types() {
+    let bound = json!({ "value": 120, "system": "http://unitsofmeasure.org", "code": "a" });
+    let condition = |types: Value| {
+        json!({
+            "resourceType": "StructureDefinition",
+            "url": "http://example.org/StructureDefinition/OnsetAge",
+            "name": "OnsetAge",
+            "kind": "resource",
+            "derivation": "constraint",
+            "type": "Condition",
+            "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Condition",
+            "differential": { "element": [
+                { "path": "Condition" },
+                {
+                    "id": "Condition.onset[x]",
+                    "path": "Condition.onset[x]",
+                    "type": types,
+                    "maxValueQuantity": bound
+                }
+            ]}
+        })
+    };
+
+    let conversion = convert(&condition(json!([{ "code": "Age" }]))).expect("conversion");
+    let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+    assert_eq!(elements["onsetAge"]["maxValue"], bound);
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+
+    let conversion = convert(&condition(json!([
+        { "code": "Age" }, { "code": "Range" }, { "code": "string" }
+    ])))
+    .expect("conversion");
+    let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+    assert_eq!(elements["onsetAge"]["maxValue"], bound);
+    assert_eq!(elements["onsetRange"]["maxValue"], Value::Null);
+    assert_eq!(elements["onsetString"]["maxValue"], Value::Null);
+    assert_eq!(
+        conversion.warnings,
+        vec![
+            "Condition.onset[x]: maxValueQuantity dropped from onsetRange (type Range)".to_string(),
+            "Condition.onset[x]: maxValueQuantity dropped from onsetString (type string)"
+                .to_string(),
+        ]
+    );
+}
+
+/// A choice that lists one type keeps a bound whatever its suffix, as a
+/// plain element does: there is no other branch the bound could misjudge.
+#[test]
+fn single_type_choice_keeps_a_bound_of_another_suffix() {
+    let sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/OneTypeChoice",
+        "name": "OneTypeChoice",
+        "kind": "resource",
+        "derivation": "constraint",
+        "type": "Observation",
+        "differential": { "element": [
+            { "path": "Observation" },
+            {
+                "id": "Observation.value[x]",
+                "path": "Observation.value[x]",
+                "type": [{ "code": "positiveInt" }],
+                "minValueInteger": 5
+            }
+        ]}
+    });
+    let conversion = convert(&sd).expect("conversion");
+    let value = serde_json::to_value(&conversion.schema).unwrap();
+    assert_eq!(value["elements"]["valuePositiveInt"]["minValue"], json!(5));
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+}
+
 /// The three rows from #3926, plus an `integer64` bound that would otherwise
 /// reject a digit string: a bound on one choice type must not judge another.
 #[test]
