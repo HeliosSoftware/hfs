@@ -3272,6 +3272,422 @@ mod postgres_integration {
         super::updated_since::assert_since_view_bounds_counts_and_pages(backend).await;
     }
 
+    /// The time-scoped view answers `estimate_resources` from the planner,
+    /// and a `$reindex` with a floor and no estimate of its caller's, which
+    /// starts from that figure, completes with the exact size of its window.
+    #[tokio::test]
+    async fn postgres_reindex_updated_since_estimate_resources() {
+        use helios_persistence::search::{
+            ReindexOperation, ReindexRequest, ReindexSource, ReindexStatus, ReindexTarget,
+        };
+
+        let backend = std::sync::Arc::new(create_backend().await);
+        let tenant = create_tenant(&format!("pg-since-est-{}", uuid::Uuid::new_v4()));
+        let base = chrono::Utc::now() - chrono::Duration::hours(2);
+        let since = base + chrono::Duration::hours(1);
+
+        for i in 0..10 {
+            let id = format!("old-{i:02}");
+            backend
+                .create_or_update(
+                    &tenant,
+                    "Patient",
+                    &id,
+                    json!({"resourceType": "Patient", "id": id, "name": [{"family": "Old"}]}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        // Stamp the first ten an hour before the floor, so the window holds
+        // the ten written after them and nothing else.
+        let client = reindex_test_client().await;
+        client
+            .execute(
+                "UPDATE resources SET last_updated = $1
+                 WHERE tenant_id = $2 AND resource_type = 'Patient'",
+                &[&base, &tenant.tenant_id().as_str()],
+            )
+            .await
+            .unwrap();
+
+        for i in 0..10 {
+            let id = format!("new-{i:02}");
+            backend
+                .create_or_update(
+                    &tenant,
+                    "Patient",
+                    &id,
+                    json!({"resourceType": "Patient", "id": id, "name": [{"family": "New"}]}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        // The estimate is read from the table's statistics.
+        client.batch_execute("ANALYZE resources").await.unwrap();
+
+        let since_source = backend.clone().with_updated_since(since).unwrap();
+        let estimate = since_source
+            .estimate_resources(&tenant, "Patient")
+            .await
+            .expect("estimate_resources should succeed on PostgreSQL")
+            .expect("PostgreSQL time-scoped source supplies a planner estimate");
+        assert!(
+            estimate > 0,
+            "planner estimate should be positive: {estimate}"
+        );
+
+        // Whatever the planner estimated, the finished job reports the ten
+        // resources of the window as both processed and total.
+        let op = ReindexOperation::with_parts(
+            backend.clone() as std::sync::Arc<dyn ReindexSource>,
+            vec![backend.clone() as std::sync::Arc<dyn ReindexTarget>],
+            backend.tenant_registries().clone(),
+        )
+        .with_estimate_total(true);
+        let job_id = op
+            .start(
+                tenant.clone(),
+                ReindexRequest::for_types(["Patient"])
+                    .with_updated_since(Some(since))
+                    .with_batch_size(4),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let current = op.get_progress(&job_id).await.unwrap();
+                if current.status.is_finished() {
+                    break current;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("time-scoped reindex should complete");
+        assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
+        assert_eq!(progress.processed_resources, 10);
+        assert_eq!(progress.total_resources, 10);
+        assert_eq!(progress.percentage(), 100.0);
+    }
+
+    #[tokio::test]
+    async fn postgres_reindex_updated_since_multistream_incremental_50pct() {
+        use chrono::TimeZone;
+        use helios_persistence::search::{
+            ReindexOperation, ReindexRequest, ReindexSource, ReindexStatus,
+        };
+
+        let (backend, dbname) = isolated_reindex_backend_with_max_connections(16).await;
+        let backend = std::sync::Arc::new(backend.with_reindex_concurrency(4));
+        let client = reindex_test_client_for(&dbname).await;
+        let t_old = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let since = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).unwrap();
+
+        let t_s1 = create_tenant("since-ms-s1");
+        let t_s4 = create_tenant("since-ms-s4");
+        for tenant in [&t_s1, &t_s4] {
+            for i in 0..100i64 {
+                let old_id = format!("old-{i:03}");
+                backend
+                    .create(
+                        tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": old_id, "name": [{"family": format!("Old{i}")}]}),
+                        FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap();
+                let new_id = format!("new-{i:03}");
+                backend
+                    .create(
+                        tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": new_id, "name": [{"family": format!("New{i}")}]}),
+                        FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let tid = tenant.tenant_id().as_str();
+            client
+                .execute("DELETE FROM search_index WHERE tenant_id = $1", &[&tid])
+                .await
+                .unwrap();
+            client
+                .execute("DELETE FROM resource_fts WHERE tenant_id = $1", &[&tid])
+                .await
+                .unwrap();
+            for i in 0..100i64 {
+                let old_ts = t_old + chrono::Duration::seconds(i);
+                // Introduce timestamp ties every 5 rows to exercise keyset boundary ties.
+                let new_ts = since + chrono::Duration::seconds((i / 5) * 5);
+                client
+                    .execute(
+                        "UPDATE resources SET last_updated = $1 WHERE tenant_id = $2 AND resource_type = 'Patient' AND id = $3",
+                        &[&old_ts, &tid, &format!("old-{i:03}")],
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .execute(
+                        "UPDATE resources SET last_updated = $1 WHERE tenant_id = $2 AND resource_type = 'Patient' AND id = $3",
+                        &[&new_ts, &tid, &format!("new-{i:03}")],
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // Verify O(1) whole-type probe, default vs opt-in prefetch, and exact disjointness of stream_partitions.
+        let since_view = backend.clone().with_updated_since(since).unwrap();
+        assert!(
+            !since_view.may_prefetch_page("any"),
+            "default time-scoped Postgres view must preserve base's no-prefetch behavior"
+        );
+        assert!(
+            since_view.may_prefetch_time_scoped_page("any"),
+            "opt-in time-scoped parallel Postgres view must allow prefetch"
+        );
+        assert_eq!(
+            since_view
+                .covers_all_since(&t_s4, "Patient", since)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        let partitions = since_view
+            .stream_partitions(&t_s4, "Patient", 4, 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            partitions.len(),
+            4,
+            "expected 4 disjoint time-window streams"
+        );
+        let mut seen = Vec::new();
+        for part in &partitions {
+            let mut cursor = None;
+            loop {
+                let page = part
+                    .fetch_resources_page_capped(
+                        &t_s4,
+                        "Patient",
+                        cursor.as_deref(),
+                        10,
+                        32 * 1024 * 1024,
+                    )
+                    .await
+                    .unwrap();
+                seen.extend(page.resources.iter().map(|r| r.id().to_string()));
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+        }
+        seen.sort();
+        let expected: Vec<String> = (0..100).map(|i| format!("new-{i:03}")).collect();
+        assert_eq!(
+            seen, expected,
+            "4 time-window streams must cover [since, +inf) exactly once"
+        );
+
+        // Run full ReindexOperation with default parity (streams=1, no parallel opt-in)
+        // vs opt-in time_scoped_parallel streams=4 and verify identical index state.
+        let op_default =
+            ReindexOperation::new(backend.clone(), backend.tenant_registries().clone());
+        assert!(!op_default.time_scoped_parallel());
+        let op_parallel =
+            ReindexOperation::new(backend.clone(), backend.tenant_registries().clone())
+                .with_time_scoped_parallel(true);
+        for (op, tenant, streams) in [(&op_default, &t_s1, 4u32), (&op_parallel, &t_s4, 4u32)] {
+            let job = op
+                .start(
+                    tenant.clone(),
+                    ReindexRequest::for_types(["Patient"])
+                        .with_updated_since(Some(since))
+                        .with_batch_size(10)
+                        .with_batch_bytes(32 * 1024 * 1024)
+                        .with_streams(streams),
+                    None,
+                )
+                .await
+                .unwrap();
+            let progress = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                loop {
+                    let p = op.get_progress(&job).await.unwrap();
+                    if p.status.is_finished() {
+                        break p;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("time-scoped reindex timed out");
+            assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
+            assert!(progress.errors.is_empty());
+            assert_eq!(progress.processed_resources, 100);
+        }
+
+        let count_tbl = |table: &'static str, tid: String| {
+            let c = &client;
+            async move {
+                c.query_one(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE tenant_id = $1"),
+                    &[&tid],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+            }
+        };
+        let s1_si = count_tbl("search_index", t_s1.tenant_id().as_str().to_string()).await;
+        let s4_si = count_tbl("search_index", t_s4.tenant_id().as_str().to_string()).await;
+        let s1_fts = count_tbl("resource_fts", t_s1.tenant_id().as_str().to_string()).await;
+        let s4_fts = count_tbl("resource_fts", t_s4.tenant_id().as_str().to_string()).await;
+        assert!(
+            s1_si > 0 && s1_fts == 100,
+            "expected populated search_index and resource_fts (s1_si={s1_si}, s1_fts={s1_fts})"
+        );
+        assert_eq!(s4_si, s1_si, "search_index counts must match streams=1");
+        assert_eq!(s4_fts, s1_fts, "resource_fts counts must match streams=1");
+        let old_indexed: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM search_index WHERE tenant_id = $1 AND resource_id LIKE 'old-%'",
+                &[&t_s4.tenant_id().as_str()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            old_indexed, 0,
+            "older resources before since must remain untouched"
+        );
+
+        drop(client);
+        drop(backend);
+        reindex_test_client()
+            .await
+            .batch_execute(&format!("DROP DATABASE {dbname} WITH (FORCE)"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_reindex_updated_since_multistream_outliers_and_whole_type() {
+        use chrono::TimeZone;
+        use helios_persistence::search::{
+            ReindexOperation, ReindexRequest, ReindexSource, ReindexStatus,
+        };
+
+        let (backend, dbname) = isolated_reindex_backend_with_max_connections(16).await;
+        let backend = std::sync::Arc::new(backend.with_reindex_concurrency(4));
+        let client = reindex_test_client_for(&dbname).await;
+        let since = chrono::Utc.with_ymd_and_hms(2026, 2, 1, 0, 0, 0).unwrap();
+        let tenant = create_tenant("since-ms-outliers");
+        let tid = tenant.tenant_id().as_str();
+
+        // 5 leading outlier rows at +1..5s, then 120 dense rows at +600..720s.
+        for i in 0..125i64 {
+            let id = format!("p-{i:03}");
+            backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({"resourceType": "Patient", "id": id, "name": [{"family": format!("Fam{i}")}]}),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        client
+            .execute("DELETE FROM search_index WHERE tenant_id = $1", &[&tid])
+            .await
+            .unwrap();
+        client
+            .execute("DELETE FROM resource_fts WHERE tenant_id = $1", &[&tid])
+            .await
+            .unwrap();
+        for i in 0..125i64 {
+            let ts = if i < 5 {
+                since + chrono::Duration::seconds(i + 1)
+            } else {
+                since + chrono::Duration::seconds(600 + (i - 5))
+            };
+            client
+                .execute(
+                    "UPDATE resources SET last_updated = $1 WHERE tenant_id = $2 AND resource_type = 'Patient' AND id = $3",
+                    &[&ts, &tid, &format!("p-{i:03}")],
+                )
+                .await
+                .unwrap();
+        }
+
+        let since_view = backend.clone().with_updated_since(since).unwrap();
+        assert_eq!(
+            since_view
+                .covers_all_since(&tenant, "Patient", since)
+                .await
+                .unwrap(),
+            Some(true),
+            "every row is >= since"
+        );
+        let partitions = since_view
+            .stream_partitions(&tenant, "Patient", 4, 20)
+            .await
+            .unwrap();
+        assert_eq!(partitions.len(), 4);
+        let mut counts_per_stream = Vec::new();
+        for part in &partitions {
+            counts_per_stream.push(part.count_resources(&tenant, "Patient").await.unwrap());
+        }
+        assert!(
+            counts_per_stream.iter().all(|&c| c > 0),
+            "leading outliers must not leave streams empty: {counts_per_stream:?}"
+        );
+        assert_eq!(counts_per_stream.iter().sum::<u64>(), 125);
+
+        let op = ReindexOperation::new(backend.clone(), backend.tenant_registries().clone())
+            .with_time_scoped_parallel(true);
+        let job = op
+            .start(
+                tenant.clone(),
+                ReindexRequest::for_types(["Patient"])
+                    .with_updated_since(Some(since))
+                    .with_batch_size(10)
+                    .with_batch_bytes(32 * 1024 * 1024)
+                    .with_streams(4),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let p = op.get_progress(&job).await.unwrap();
+                if p.status.is_finished() {
+                    break p;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("outlier multistream reindex timed out");
+        assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
+        assert!(progress.errors.is_empty());
+        assert_eq!(progress.processed_resources, 125);
+
+        drop(client);
+        drop(backend);
+        reindex_test_client()
+            .await
+            .batch_execute(&format!("DROP DATABASE {dbname} WITH (FORCE)"))
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn postgres_reindex_id_range_bounds_counts_and_pages() {
         let backend = std::sync::Arc::new(create_backend().await);
@@ -21914,17 +22330,41 @@ mod postgres_integration {
         assert_eq!(target.0.load(Ordering::SeqCst), 0);
     }
 
+    /// `len` pseudo-random printable ASCII characters, the same for the same
+    /// `seed`. The capped page measures a body as stored, after TOAST
+    /// compression, and a run of one repeated character compresses to almost
+    /// nothing: a body meant to be large for the byte cap needs text that
+    /// PostgreSQL cannot compress.
+    fn incompressible_ascii(len: usize, seed: u64) -> String {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let byte = b'!' + ((state >> 33) % 90) as u8;
+            // No quote or backslash: nothing JSON would escape.
+            out.push(match byte {
+                b'"' | b'\\' => 'a',
+                b => b as char,
+            });
+        }
+        out
+    }
+
+    /// Four Patients with one `last_updated`, so a page walks them in id
+    /// order; `p03` is far larger than any of the others. Returns each id
+    /// with its decoded JSON text size (`octet_length(data::text)`), which is
+    /// the default measure for `HFS_REINDEX_BATCH_BYTES`.
     async fn capped_reindex_fixture(
         backend: &PostgresBackend,
         dbname: &str,
         tenant: &TenantContext,
     ) -> Vec<(String, i64)> {
-        for (id, size) in [("p01", 1), ("p02", 2), ("p03", 2000), ("p04", 3)] {
+        for (id, note_len) in [("p01", 1), ("p02", 2), ("p03", 2000), ("p04", 3)] {
             backend
                 .create(
                     tenant,
                     "Patient",
-                    json!({"resourceType":"Patient","id":id,"note":"x".repeat(size)}),
+                    json!({"resourceType":"Patient","id":id,"note":"x".repeat(note_len)}),
                     FhirVersion::default(),
                 )
                 .await
@@ -21951,6 +22391,85 @@ mod postgres_integration {
             .into_iter()
             .map(|row| (row.get(0), row.get(1)))
             .collect()
+    }
+
+    /// The text of the one statement cached on `client`'s session that
+    /// carries `marker`, so a test runs and explains the statement a page
+    /// fetch prepared and not a copy of its SQL.
+    async fn cached_capped_reindex_statement(
+        client: &tokio_postgres::Client,
+        marker: &str,
+    ) -> String {
+        let matches = client
+            .query(
+                "SELECT statement FROM pg_prepared_statements WHERE statement LIKE $1",
+                &[&format!("%/* {marker} */%")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), 1, "expected one cached {marker} statement");
+        matches[0].get(0)
+    }
+
+    /// `EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON)` of a capped page
+    /// statement run with `binds`.
+    async fn explain_capped_reindex_page(
+        client: &tokio_postgres::Client,
+        sql: &str,
+        binds: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> serde_json::Value {
+        client
+            .query_one(
+                &format!("EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON) {sql}"),
+                binds,
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// The first node of an `EXPLAIN (FORMAT JSON)` plan, subplans included,
+    /// whose `key` is `value`.
+    fn capped_reindex_plan_node<'a>(
+        plan: &'a serde_json::Value,
+        key: &str,
+        value: &str,
+    ) -> Option<&'a serde_json::Value> {
+        match plan {
+            serde_json::Value::Object(fields) => {
+                if fields.get(key).and_then(|v| v.as_str()) == Some(value) {
+                    return Some(plan);
+                }
+                fields
+                    .values()
+                    .find_map(|v| capped_reindex_plan_node(v, key, value))
+            }
+            serde_json::Value::Array(items) => items
+                .iter()
+                .find_map(|v| capped_reindex_plan_node(v, key, value)),
+            _ => None,
+        }
+    }
+
+    /// A capped page is one fetch: its materialized window holds at most
+    /// `lookahead` rows, and nothing reads `resources` again by primary key.
+    fn assert_capped_reindex_page_is_one_fetch(
+        plan: &serde_json::Value,
+        lookahead: i64,
+        page: &str,
+    ) {
+        let ranked = capped_reindex_plan_node(plan, "Subplan Name", "CTE ranked")
+            .and_then(|node| node.get("Actual Rows"))
+            .and_then(|rows| rows.as_f64())
+            .expect("EXPLAIN must report the materialized ranked CTE");
+        assert!(
+            ranked <= f64::from(lookahead as u32),
+            "{page}: ranked produced {ranked}"
+        );
+        assert!(
+            capped_reindex_plan_node(plan, "Index Name", "resources_pkey").is_none(),
+            "{page}: a capped page must not read resources again by primary key"
+        );
     }
 
     #[tokio::test]
@@ -22193,19 +22712,6 @@ mod postgres_integration {
     async fn postgres_integration_reindex_fetch_capped_server_prefix() {
         use helios_persistence::search::ReindexSource;
 
-        fn keys_actual_rows(plan: &serde_json::Value) -> Option<f64> {
-            match plan {
-                serde_json::Value::Object(fields) => {
-                    if fields.get("Subplan Name").and_then(|v| v.as_str()) == Some("CTE keys") {
-                        return fields.get("Actual Rows").and_then(|v| v.as_f64());
-                    }
-                    fields.values().find_map(keys_actual_rows)
-                }
-                serde_json::Value::Array(items) => items.iter().find_map(keys_actual_rows),
-                _ => None,
-            }
-        }
-
         let (backend, dbname) = isolated_reindex_backend_with_max_connections(1).await;
         let tenant = create_tenant("capped-server-prefix");
         let sizes = capped_reindex_fixture(&backend, &dbname, &tenant).await;
@@ -22230,19 +22736,7 @@ mod postgres_integration {
             .await
             .unwrap()
             .get(0);
-        let matches = client
-            .query(
-                "SELECT statement FROM pg_prepared_statements WHERE statement LIKE $1",
-                &[&"%/* hfs_reindex_capped_initial */%"],
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            matches.len(),
-            1,
-            "expected the actual cached initial statement"
-        );
-        let sql: String = matches[0].get(0);
+        let sql = cached_capped_reindex_statement(&client, "hfs_reindex_capped_initial").await;
         let binds: [&(dyn tokio_postgres::types::ToSql + Sync); 5] =
             [&tenant_id, &"Patient", &lookahead, &limit, &cap_text];
         let rows = client.query(&sql, &binds).await.unwrap();
@@ -22258,16 +22752,8 @@ mod postgres_integration {
             cap
         );
         assert!(rows.iter().all(|r| r.get::<_, bool>(6)));
-        let explain = client
-            .query_one(
-                &format!("EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON) {sql}"),
-                &binds,
-            )
-            .await
-            .unwrap();
-        let plan: serde_json::Value = explain.get(0);
-        let keys = keys_actual_rows(&plan).expect("EXPLAIN must report the materialized keys");
-        assert!(keys <= f64::from(lookahead as u32), "keys produced: {keys}");
+        let plan = explain_capped_reindex_page(&client, &sql, &binds).await;
+        assert_capped_reindex_page_is_one_fetch(&plan, lookahead, "initial");
         assert_eq!(
             client
                 .query_one("SELECT pg_backend_pid()", &[])
@@ -22296,19 +22782,7 @@ mod postgres_integration {
                 .get::<_, i32>(0),
             pid
         );
-        let matches = client
-            .query(
-                "SELECT statement FROM pg_prepared_statements WHERE statement LIKE $1",
-                &[&"%/* hfs_reindex_capped_continuation */%"],
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            matches.len(),
-            1,
-            "expected the actual cached continuation statement"
-        );
-        let sql: String = matches[0].get(0);
+        let sql = cached_capped_reindex_statement(&client, "hfs_reindex_capped_continuation").await;
         let binds: [&(dyn tokio_postgres::types::ToSql + Sync); 7] = [
             &tenant_id, &"Patient", &ts, &cursor_id, &lookahead, &limit, &cap_text,
         ];
@@ -22317,16 +22791,8 @@ mod postgres_integration {
         assert_eq!(rows[0].get::<_, String>(0), "p03");
         assert_eq!(rows[0].get::<_, i64>(5), sizes[2].1);
         assert!(rows[0].get::<_, bool>(6));
-        let explain = client
-            .query_one(
-                &format!("EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON) {sql}"),
-                &binds,
-            )
-            .await
-            .unwrap();
-        let plan: serde_json::Value = explain.get(0);
-        let keys = keys_actual_rows(&plan).expect("EXPLAIN must report the materialized keys");
-        assert!(keys <= f64::from(lookahead as u32), "keys produced: {keys}");
+        let plan = explain_capped_reindex_page(&client, &sql, &binds).await;
+        assert_capped_reindex_page_is_one_fetch(&plan, lookahead, "continuation");
         assert_eq!(
             client
                 .query_one("SELECT pg_backend_pid()", &[])
@@ -22335,6 +22801,171 @@ mod postgres_integration {
                 .get::<_, i32>(0),
             pid
         );
+    }
+
+    /// When opted into `HFS_PG_REINDEX_STORED_BYTES_CAP`, a wide body the byte
+    /// cap leaves out is never read from `pg_toast`: the page sizes it from
+    /// its TOAST pointer, and only an admitted body is detoasted when sent.
+    #[tokio::test]
+    async fn postgres_integration_reindex_fetch_capped_wide_toast() {
+        use helios_persistence::search::ReindexSource;
+
+        const ROWS: u32 = 10;
+
+        let (backend, dbname) = isolated_reindex_backend_with_max_connections(1).await;
+        let backend = backend.with_reindex_stored_bytes_cap(true);
+        let tenant = create_tenant("capped-wide-toast");
+        // About 40 kB each of text PostgreSQL cannot compress, so every body
+        // is stored out of line in `pg_toast`, across about five pages.
+        for n in 0..ROWS {
+            backend
+                .create(
+                    &tenant,
+                    "DocumentReference",
+                    json!({
+                        "resourceType": "DocumentReference",
+                        "id": format!("w{n:02}"),
+                        "payload": incompressible_ascii(40_000, u64::from(n) + 100),
+                    }),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        let client = reindex_test_client_for(&dbname).await;
+        client
+            .execute(
+                "UPDATE resources SET last_updated = '2026-01-01T00:00:00Z'
+                 WHERE tenant_id = $1 AND resource_type = 'DocumentReference'",
+                &[&tenant.tenant_id().as_str()],
+            )
+            .await
+            .unwrap();
+        let sizes: Vec<(String, i64)> = client
+            .query(
+                "SELECT id, pg_column_size(data)::bigint FROM resources
+                 WHERE tenant_id = $1 AND resource_type = 'DocumentReference'
+                 ORDER BY last_updated, id",
+                &[&tenant.tenant_id().as_str()],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(sizes.len(), ROWS as usize);
+        assert!(
+            sizes.iter().all(|(_, size)| *size > 20_000),
+            "expected wide TOASTed rows (>20 KiB stored): {sizes:?}"
+        );
+
+        // A cap of exactly the first row's size admits that row alone.
+        let cap = sizes[0].1 as u64;
+        let page = backend
+            .fetch_resources_page_capped(&tenant, "DocumentReference", None, ROWS, cap)
+            .await
+            .unwrap();
+        assert_eq!(page.resources.len(), 1);
+        assert_eq!(page.resources[0].id(), "w00");
+        assert!(page.next_cursor.is_some());
+
+        // EXPLAIN ANALYZE runs the statement and sends no rows, so not even
+        // the admitted body is detoasted: every buffer it reports was read by
+        // the page's own scan. Detoasting the ten bodies would read 50 or
+        // more `pg_toast` pages; leaving them as pointers reads only the heap
+        // and the index.
+        let cached = backend.get_client().await.unwrap();
+        let sql =
+            cached_capped_reindex_statement(&cached, "hfs_reindex_capped_initial_stored").await;
+        let tenant_id = tenant.tenant_id().as_str();
+        let lookahead = i64::from(ROWS) + 1;
+        let limit = i64::from(ROWS);
+        let cap_text = cap.to_string();
+        let explain = explain_capped_reindex_page(
+            &cached,
+            &sql,
+            &[
+                &tenant_id,
+                &"DocumentReference",
+                &lookahead,
+                &limit,
+                &cap_text,
+            ],
+        )
+        .await;
+        let root = &explain[0]["Plan"];
+        let total_buffers = root["Shared Hit Blocks"].as_i64().unwrap_or(0)
+            + root["Shared Read Blocks"].as_i64().unwrap_or(0);
+        assert!(
+            total_buffers < 25,
+            "expected unadmitted wide TOAST rows not to be detoasted (buffers={total_buffers}): {explain}"
+        );
+    }
+
+    /// Default parity vs opt-in stored-bytes sizing: compressible payloads
+    /// (~4 KiB decoded, ~130 B compressed under TOAST) split at the decoded
+    /// byte cap by default (`octet_length(data::text)`), while opting into
+    /// `with_reindex_stored_bytes_cap(true)` sizes them by `pg_column_size(data)`.
+    #[tokio::test]
+    async fn postgres_integration_capped_reindex_default_decoded_vs_stored_opt_in() {
+        use helios_persistence::search::ReindexSource;
+
+        let (backend, dbname) = isolated_reindex_backend_with_max_connections(1).await;
+        let tenant = create_tenant("capped-decoded-vs-stored");
+        for n in 0..3 {
+            backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({
+                        "resourceType": "Patient",
+                        "id": format!("c{n:02}"),
+                        "text": {"status": "generated", "div": format!("<div>{}</div>", "x".repeat(4000))}
+                    }),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        let client = reindex_test_client_for(&dbname).await;
+        let row = client
+            .query_one(
+                "SELECT octet_length(data::text)::bigint, pg_column_size(data)::bigint
+                 FROM resources WHERE tenant_id = $1 AND id = 'c00'",
+                &[&tenant.tenant_id().as_str()],
+            )
+            .await
+            .unwrap();
+        let decoded_bytes: i64 = row.get(0);
+        let stored_bytes: i64 = row.get(1);
+        assert!(
+            decoded_bytes > 4000 && stored_bytes * 4 < decoded_bytes,
+            "fixture must compress substantially: decoded={decoded_bytes}, stored={stored_bytes}"
+        );
+
+        let cap = (decoded_bytes as u64) + 100;
+        let default_page = backend
+            .fetch_resources_page_capped(&tenant, "Patient", None, 10, cap)
+            .await
+            .unwrap();
+        assert_eq!(
+            default_page.resources.len(),
+            1,
+            "default byte cap must enforce decoded JSON byte length (one 4 KiB row fits under {cap})"
+        );
+        assert!(default_page.next_cursor.is_some());
+
+        let stored_backend = backend.clone().with_reindex_stored_bytes_cap(true);
+        let stored_page = stored_backend
+            .fetch_resources_page_capped(&tenant, "Patient", None, 10, cap)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_page.resources.len(),
+            3,
+            "stored-bytes opt-in must admit all 3 compressed rows under {cap}"
+        );
+        assert!(stored_page.next_cursor.is_none());
     }
 
     /// Inserts a row directly into the search_index table, without depending

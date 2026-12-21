@@ -68,6 +68,22 @@ fn overlay_fingerprint_ttl_from_env() -> Duration {
         .unwrap_or(DEFAULT_OVERLAY_FINGERPRINT_TTL)
 }
 
+/// Whether byte-capped reindex page fetches size rows by stored (compressed)
+/// bytes (`pg_column_size(data)`) instead of decoded JSON text bytes
+/// (`octet_length(data::text)`). Default `false` (decoded bytes, matching
+/// SQLite/MongoDB and preserving `HFS_REINDEX_BATCH_BYTES` decoded-memory
+/// bounds). Opt in with `HFS_PG_REINDEX_STORED_BYTES_CAP=true`.
+fn reindex_stored_bytes_cap_from_env() -> bool {
+    std::env::var("HFS_PG_REINDEX_STORED_BYTES_CAP")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
 /// Whether schema initialization upgrades `idx_search_reference_pattern` online
 /// with `INCLUDE (resource_id)` so reference and cohort-compartment lookups can
 /// run as zero-heap-fetch `Index Only Scan`s (once `VACUUM` / autovacuum has
@@ -168,6 +184,10 @@ pub struct PostgresBackend {
     stored_by_tenant: StoredByTenant,
     /// How long a validated overlay is trusted without a fingerprint probe.
     overlay_fingerprint_ttl: Duration,
+    /// Opt-in (`HFS_PG_REINDEX_STORED_BYTES_CAP`, default `false`): size
+    /// byte-capped reindex pages by `pg_column_size(data)` (compressed stored
+    /// bytes) instead of `octet_length(data::text)` (decoded JSON text bytes).
+    pub(super) reindex_stored_bytes_cap: bool,
     /// Opt-in (`HFS_PG_COVERING_REFERENCE_INDEX`, default `false`): upgrade
     /// `idx_search_reference_pattern` online with `INCLUDE (resource_id)` at
     /// schema init so reference and cohort lookups avoid `search_index` heap
@@ -1259,6 +1279,7 @@ impl PostgresBackend {
             registries,
             stored_by_tenant,
             overlay_fingerprint_ttl: overlay_fingerprint_ttl_from_env(),
+            reindex_stored_bytes_cap: reindex_stored_bytes_cap_from_env(),
             covering_reference_index: covering_reference_index_from_env(),
             index_layout: Arc::new(std::sync::OnceLock::new()),
             patient_export_index_ready: Arc::new(AtomicBool::new(false)),
@@ -1307,6 +1328,15 @@ impl PostgresBackend {
     #[doc(hidden)]
     pub fn with_overlay_fingerprint_ttl(mut self, ttl: Duration) -> Self {
         self.overlay_fingerprint_ttl = ttl;
+        self
+    }
+
+    /// Selects whether byte-capped reindex page fetches measure rows by
+    /// `pg_column_size(data)` (stored/compressed bytes) instead of the default
+    /// `octet_length(data::text)` (decoded JSON text bytes). See
+    /// `HFS_PG_REINDEX_STORED_BYTES_CAP`.
+    pub fn with_reindex_stored_bytes_cap(mut self, enabled: bool) -> Self {
+        self.reindex_stored_bytes_cap = enabled;
         self
     }
 
