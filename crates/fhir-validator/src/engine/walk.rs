@@ -724,6 +724,46 @@ fn eval_element(
     } else {
         validate_node(ctx, &elset, value);
     }
+
+    report_element_part_required(ctx, &elset, key, parent);
+}
+
+/// What a primitive's Element part requires lives in its `_key` sidecar,
+/// which [`handle_sidecar`] judges only when it is present. With the value
+/// present and no sidecar, report each required name under `_key`.
+///
+/// Most elements have no Element part, so the sidecar key is only built once
+/// some layer's part requires something.
+fn report_element_part_required(
+    ctx: &mut WalkCtx<'_>,
+    elset: &SchemaSet,
+    key: &str,
+    parent: &serde_json::Map<String, Value>,
+) {
+    let mut missing: Vec<&str> = Vec::new();
+    for part in elset.schemas().filter_map(|s| s.element_part.as_ref()) {
+        for name in part.required.iter().flatten() {
+            if !missing.contains(&name.as_str()) {
+                missing.push(name);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    let sidecar_key = format!("_{key}");
+    if parent.contains_key(&sidecar_key) {
+        return;
+    }
+    ctx.path.pop();
+    ctx.path.push_key(&sidecar_key);
+    for name in missing {
+        ctx.path.push_key(name);
+        ctx.error(ErrorKind::Required, errors::msg_required(name));
+        ctx.path.pop();
+    }
+    ctx.path.pop();
+    ctx.path.push_key(key);
 }
 
 /// Warn when an extension item is used outside its declared context (#615).
@@ -792,7 +832,8 @@ fn check_extension_context(ctx: &mut WalkCtx<'_>, items: &[Value]) {
 /// The sidecar pairs with the base element `foo`: it is only legal when some
 /// layer declares `foo` with a primitive type, it mirrors `foo`'s
 /// array-vs-singular shape, and its content (per item for arrays, with
-/// `null` gaps allowed) validates against the resolver's `Element` schema.
+/// `null` gaps allowed) validates against the resolver's `Element` schema
+/// together with every layer's [`FhirSchema::element_part`] for `foo`.
 ///
 /// `has_value` says whether `foo` itself is in the data. When it is not, the
 /// sidecar is the whole element and an array's `min`/`max` count its non-null
@@ -845,6 +886,14 @@ fn handle_sidecar(
     };
     let mut element_set = SchemaSet::new();
     add_schemas_to_set(ctx, &mut element_set, element_schema, "Element");
+    // Keyed per layer: the set is a map by name, so one shared key would keep
+    // only the last layer's part.
+    for (layer_name, schema) in base_elset.iter() {
+        if let Some(part) = &schema.element_part {
+            let part_key = format!("{layer_name}.elementPart");
+            add_schemas_to_set(ctx, &mut element_set, Arc::clone(part), &part_key);
+        }
+    }
 
     match value {
         Value::Array(items) => {
