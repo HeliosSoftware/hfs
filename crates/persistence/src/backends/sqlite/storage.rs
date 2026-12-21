@@ -715,7 +715,8 @@ impl ResourceStorage for SqliteBackend {
             SqliteInDbRunner::new(self.pool())
                 .with_fhir_version(fhir_version)
                 .with_search_offloaded(self.is_search_offloaded())
-                .with_search_registries(std::sync::Arc::clone(self.tenant_registries())),
+                .with_search_registries(std::sync::Arc::clone(self.tenant_registries()))
+                .with_multitable_prefilter(self.config().sof_multitable_prefilter),
         ))
     }
 

@@ -70,6 +70,22 @@ pub mod mongodb;
 
 use helios_fhir::FhirVersion;
 
+/// Default value for extended multi-table / `IN` / `OR` clinical code
+/// prefiltering (`HFS_SOF_MULTITABLE_PREFILTER`).
+///
+/// Off: with the variable unset only the default single-table / view-`where`
+/// equality path (cap 2,000) runs.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(crate) const DEFAULT_SOF_MULTITABLE_PREFILTER: bool = false;
+
+/// Default value for PostgreSQL SELECT-subquery decorrelation
+/// (`HFS_SOF_PG_DECORRELATE`).
+///
+/// Off: with the variable unset a SQL Query runs exactly the statement it ran
+/// before decorrelation existed, with no rewrite and no savepoint.
+#[cfg(feature = "postgres")]
+pub(crate) const DEFAULT_SOF_PG_DECORRELATE: bool = false;
+
 /// Default value for PostgreSQL scalar-prefix `forEach` / `forEachOrNull`
 /// unnest fusion (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`).
 ///

@@ -44,7 +44,7 @@ use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::native_query::{
-    ComposedQuery, NativeParam, compose, compose_with_prefilter, query_may_prefilter,
+    ComposeOptions, ComposedQuery, NativeParam, compose, compose_with_options, query_may_prefilter,
 };
 use super::prefilter::{PrefilterContext, PrefilterOutcome, resolve_sqlite_prefilter};
 use super::sqlite::{
@@ -131,7 +131,7 @@ pub(super) async fn run_sql_query(
     let requested_version = query.filters.fhir_version;
     let stored_version = requested_version.map(|v| v.as_mime_param());
 
-    if query_may_prefilter(SqlDialect::Sqlite, &query) {
+    if query_may_prefilter(SqlDialect::Sqlite, &query, prefilter.multitable_prefilter) {
         let pool = pool.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
@@ -172,11 +172,15 @@ pub(super) async fn run_sql_query(
                         ))
                     })?;
                 let conn_ref: &rusqlite::Connection = guard.0;
-                futures::executor::block_on(compose_with_prefilter(
+                futures::executor::block_on(compose_with_options(
                     SqlDialect::Sqlite,
                     fhir_version,
                     &tenant_id,
                     &query,
+                    ComposeOptions {
+                        multitable_prefilter: prefilter.multitable_prefilter,
+                        ..ComposeOptions::default()
+                    },
                     |refs| {
                         std::future::ready(query_group_documents_on_conn(
                             conn_ref,
@@ -222,6 +226,7 @@ pub(super) async fn run_sql_query(
                 sql: wrap_peek_order(composed.sql, query.peek_order, max_rows),
                 params: composed.params,
                 has_join: composed.has_join,
+                decorrelated: composed.decorrelated,
             };
             debug!(runner = "sqlite-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
             trace!(runner = "sqlite-indb", sql = %composed.sql, "composed SQL query");
@@ -283,6 +288,7 @@ pub(super) async fn run_sql_query(
         sql: wrap_peek_order(composed.sql, query.peek_order, max_rows),
         params: composed.params,
         has_join: composed.has_join,
+        decorrelated: composed.decorrelated,
     };
     debug!(runner = "sqlite-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
     trace!(runner = "sqlite-indb", sql = %composed.sql, "composed SQL query");
@@ -542,6 +548,7 @@ mod tests {
                 sql: sql.to_string(),
                 params: Vec::new(),
                 has_join: false,
+                decorrelated: false,
             },
             1000,
             Duration::from_secs(30),
@@ -1067,6 +1074,7 @@ mod tests {
                 sql: "SELECT 1".to_string(),
                 params: Vec::new(),
                 has_join: false,
+                decorrelated: false,
             },
             10,
             Duration::from_secs(1),
@@ -1095,6 +1103,7 @@ mod tests {
             ),
             params: Vec::new(),
             has_join: false,
+            decorrelated: false,
         }
     }
 

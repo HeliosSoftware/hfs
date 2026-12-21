@@ -12,6 +12,9 @@
 //! - pooled connections retain default settings after both clean completion
 //!   and runtime errors.
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use super::super::{DEFAULT_SOF_PG_DECORRELATE, DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION};
 use super::*;
 use crate::core::sof_runner::NativeRelationSource;
 use testcontainers::ImageExt;
@@ -63,6 +66,30 @@ async fn show(client: &tokio_postgres::Client, setting: &str) -> String {
         .await
         .expect("SHOW")
         .get(0)
+}
+
+/// The `statement_timeout` in force on `tx`, in milliseconds, or `-1` when it
+/// cannot be read. PostgreSQL prints the setting with its unit (`1500ms`,
+/// `1s`), and a bare number is milliseconds.
+async fn statement_timeout_ms(tx: &tokio_postgres::Transaction<'_>) -> i64 {
+    let Ok(row) = tx
+        .query_one(
+            "SELECT pg_catalog.current_setting('statement_timeout', false)",
+            &[],
+        )
+        .await
+    else {
+        return -1;
+    };
+    let shown: String = row.get(0);
+    let millis = if let Some(ms) = shown.strip_suffix("ms") {
+        ms.trim().parse::<i64>().ok()
+    } else if let Some(secs) = shown.strip_suffix('s') {
+        secs.trim().parse::<i64>().ok().map(|v| v * 1_000)
+    } else {
+        shown.trim().parse::<i64>().ok()
+    };
+    millis.unwrap_or(-1)
 }
 
 /// `enable_nestloop`, `jit`, `jit_*_above_cost`, and
@@ -418,7 +445,8 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         &tenant,
         base_join.clone(),
         prefilter.clone(),
-        false,
+        DEFAULT_SOF_PG_DECORRELATE,
+        DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION,
     )
     .await
     .expect("explain full join");
@@ -454,7 +482,8 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         &tenant,
         parallel_join,
         prefilter.clone(),
-        false,
+        DEFAULT_SOF_PG_DECORRELATE,
+        DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION,
     )
     .await
     .expect("explain parallel join");
@@ -481,8 +510,8 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
     let mut prefilter_branch_join = base_join.clone();
     prefilter_branch_join.relations[1].source = NativeRelationSource::View(obs_view_with_where);
     assert!(
-        query_may_prefilter(SqlDialect::Postgres, &prefilter_branch_join),
-        "prefilter branch test must have a non-sliced view where"
+        query_may_prefilter(SqlDialect::Postgres, &prefilter_branch_join, false),
+        "prefilter branch test must satisfy query_may_prefilter"
     );
     let prefilter_plan = explain_sql_query(
         &pool,
@@ -490,7 +519,8 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         &tenant,
         prefilter_branch_join.clone(),
         prefilter.clone(),
-        false,
+        DEFAULT_SOF_PG_DECORRELATE,
+        DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION,
     )
     .await
     .expect("explain prefilter-branch join");
@@ -519,7 +549,8 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         &tenant,
         prefilter_branch_join,
         prefilter.clone(),
-        false,
+        DEFAULT_SOF_PG_DECORRELATE,
+        DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION,
     )
     .await
     .expect("run prefilter-branch join");
@@ -547,7 +578,8 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         &tenant,
         sql_view_join,
         prefilter.clone(),
-        false,
+        DEFAULT_SOF_PG_DECORRELATE,
+        DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION,
     )
     .await
     .expect("explain sql-view join");
@@ -588,9 +620,17 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         ("patient-filtered", patient_join),
         ("group-filtered", group_join),
     ] {
-        let plan = explain_sql_query(&pool, fhir_version, &tenant, q, prefilter.clone(), false)
-            .await
-            .unwrap_or_else(|e| panic!("PG {tag} explain {label}: {e}"));
+        let plan = explain_sql_query(
+            &pool,
+            fhir_version,
+            &tenant,
+            q,
+            prefilter.clone(),
+            DEFAULT_SOF_PG_DECORRELATE,
+            DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("PG {tag} explain {label}: {e}"));
         assert!(
             !explain_has_disabled_node(&plan),
             "PG {tag}: {label} query must leave enable_nestloop=on:\n{plan}"
@@ -609,7 +649,8 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
         &tenant,
         failing_join,
         prefilter,
-        false,
+        DEFAULT_SOF_PG_DECORRELATE,
+        DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION,
     )
     .await
     else {
@@ -654,4 +695,258 @@ async fn jit_guard_holds_for_statement_and_leaves_nestloop_on_pg16() {
 #[tokio::test]
 async fn jit_guard_holds_for_statement_and_disables_join_nestloop_on_pg18() {
     assert_jit_guard_behavior("18-alpine", true).await;
+}
+
+/// A statement the composer marked as decorrelated, as `run_sql_query` hands
+/// it to [`execute_attempt_in_savepoint`].
+fn decorrelated_statement(sql: &str) -> ComposedQuery {
+    ComposedQuery {
+        sql: sql.into(),
+        params: Vec::new(),
+        has_join: false,
+        decorrelated: true,
+    }
+}
+
+async fn start_read_only_tx(
+    conn: &mut deadpool_postgres::Object,
+) -> deadpool_postgres::Transaction<'_> {
+    conn.build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .expect("start ro tx")
+}
+
+/// Runs `statement` as a decorrelated attempt with the full planner guards.
+async fn attempt_in_savepoint(
+    tx: &mut tokio_postgres::Transaction<'_>,
+    statement: ComposedQuery,
+    query: &NativeSqlQuery,
+    deadline: Instant,
+    timeout_secs: u64,
+) -> Result<QueryResult, AttemptError> {
+    execute_attempt_in_savepoint(
+        tx,
+        statement,
+        query,
+        Some(deadline),
+        false,
+        timeout_secs,
+        GuardKind::Full,
+    )
+    .await
+}
+
+/// Asserts that `attempt` rolled back its savepoint and asked for the
+/// fallback because of `expected`.
+#[track_caller]
+fn assert_fallback_eligible(attempt: Result<QueryResult, AttemptError>, expected: &SqlState) {
+    match attempt {
+        Err(AttemptError::FallbackEligible(pg_err)) => {
+            assert_eq!(pg_err.as_db_error().map(|d| d.code()), Some(expected));
+        }
+        Ok(_) => panic!("statement must fail with {}", expected.code()),
+        Err(AttemptError::Final(_)) => {
+            panic!("{} must be FallbackEligible", expected.code())
+        }
+    }
+}
+
+/// Exercises the decorrelation savepoint fallback helper directly on a real
+/// PostgreSQL `READ ONLY` transaction:
+/// 1. A decorrelated attempt that fails with a SQL/data error (`42703` or
+///    `22012`) rolls back its savepoint and returns `FallbackEligible`, leaving
+///    the outer `READ ONLY` transaction healthy to execute the original SQL.
+/// 2. A decorrelated attempt that hits `QUERY_CANCELED` (`statement_timeout`)
+///    returns `Final` and is NEVER retried.
+#[tokio::test]
+async fn decorrelate_savepoint_fallback_recovers_on_sql_error_and_never_retries_timeout() {
+    // One pooled connection, so every case and the final check use the
+    // session the earlier cases left behind.
+    let (_container, _client, pool) = start_pg("16-alpine").await;
+
+    let dummy_query = NativeSqlQuery {
+        relations: Vec::new(),
+        sql: "SELECT 1 AS ok".into(),
+        bindings: Vec::new(),
+        filters: crate::core::sof_runner::ViewFilters::default(),
+        max_rows: 10,
+        timeout: Duration::from_secs(10),
+        peek: false,
+        peek_order: PeekOrder::Preserve,
+        export: false,
+    };
+
+    // Case 1: broken decorrelated SQL (SQLSTATE 42703 undefined_column) rolls
+    // back its savepoint and lets the original SQL succeed in the SAME tx.
+    {
+        let mut conn = pool.get().await.expect("pool conn");
+        let mut tx = start_read_only_tx(&mut conn).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let attempt = attempt_in_savepoint(
+            &mut tx,
+            decorrelated_statement("SELECT nonexistent_col FROM (SELECT 1 AS ok) AS t"),
+            &dummy_query,
+            deadline,
+            10,
+        )
+        .await;
+        assert_fallback_eligible(attempt, &SqlState::UNDEFINED_COLUMN);
+
+        // Same READ ONLY transaction is still alive after savepoint rollback!
+        apply_planner_guards(&tx, &dummy_query, false)
+            .await
+            .expect("apply guards on fallback");
+        let qr = execute(
+            &tx,
+            "SELECT 42 AS answer",
+            Vec::new(),
+            10,
+            Duration::from_secs(10),
+            Some(deadline),
+            false,
+            10,
+            PeekOrder::Preserve,
+        )
+        .await
+        .expect("fallback original SQL must succeed on same tx");
+        assert_eq!(qr.columns, vec!["answer"]);
+        assert_eq!(qr.rows, vec![vec![Some(serde_json::json!(42))]]);
+        tx.rollback().await.expect("rollback ro tx");
+    }
+
+    // Case 2: division by zero (SQLSTATE 22012) is also FallbackEligible.
+    {
+        let mut conn = pool.get().await.expect("pool conn");
+        let mut tx = start_read_only_tx(&mut conn).await;
+        let attempt = attempt_in_savepoint(
+            &mut tx,
+            decorrelated_statement("SELECT 1 / 0 AS boom"),
+            &dummy_query,
+            Instant::now() + Duration::from_secs(10),
+            10,
+        )
+        .await;
+        assert_fallback_eligible(attempt, &SqlState::DIVISION_BY_ZERO);
+        tx.rollback().await.expect("rollback ro tx");
+    }
+
+    // Case 3: QUERY_CANCELED (statement_timeout) is Final, NEVER retried.
+    {
+        let mut conn = pool.get().await.expect("pool conn");
+        let mut tx = start_read_only_tx(&mut conn).await;
+        let mut short_query = dummy_query.clone();
+        short_query.timeout = Duration::from_millis(100);
+        let attempt = attempt_in_savepoint(
+            &mut tx,
+            decorrelated_statement("SELECT 1 AS z FROM pg_sleep(5)"),
+            &short_query,
+            Instant::now() + Duration::from_millis(100),
+            1,
+        )
+        .await;
+        match attempt {
+            Err(AttemptError::Final(Failure::Postgres(pg_err))) => {
+                assert_eq!(
+                    pg_err.as_db_error().map(|d| d.code()),
+                    Some(&SqlState::QUERY_CANCELED)
+                );
+            }
+            Err(AttemptError::Final(Failure::Query(SqlQueryError::Timeout { .. }))) => {}
+            Err(AttemptError::FallbackEligible(e)) => {
+                panic!("timeout must NEVER be FallbackEligible: {e}");
+            }
+            other => panic!("unexpected result for timeout case: {}", other.is_ok()),
+        }
+        tx.rollback().await.expect("rollback ro tx");
+    }
+
+    // Case 4: `run_original_after_rollback` re-applies `SET LOCAL statement_timeout`
+    // to the remaining request budget BEFORE re-composition runs group/prefilter
+    // lookups on `tx` (since `ROLLBACK TO SAVEPOINT` reverted the attempt's timeout).
+    {
+        let mut conn = pool.get().await.expect("pool conn");
+        // Verify session default is unbounded (`0`), so an unbudgeted lookup
+        // after rollback would observe `0` instead of the remaining budget.
+        assert_eq!(show(&conn, "statement_timeout").await, "0");
+
+        let mut tx = start_read_only_tx(&mut conn).await;
+        let budget = Duration::from_millis(1_500);
+        let deadline = Instant::now() + budget;
+        let attempt = attempt_in_savepoint(
+            &mut tx,
+            decorrelated_statement("SELECT nonexistent_col FROM (SELECT 1 AS ok) AS t"),
+            &dummy_query,
+            deadline,
+            2,
+        )
+        .await;
+        assert_fallback_eligible(attempt, &SqlState::UNDEFINED_COLUMN);
+        // Immediately after savepoint rollback, `statement_timeout` reverted to `0`.
+        let reverted: String = tx
+            .query_one("SHOW statement_timeout", &[])
+            .await
+            .expect("show reverted timeout")
+            .get(0);
+        assert_eq!(reverted, "0", "savepoint rollback must revert timeout to 0");
+
+        let mut group_query = dummy_query.clone();
+        group_query.relations = vec![crate::core::sof_runner::NativeRelation {
+            name: "__sof_node_0".into(),
+            display: "obs".into(),
+            labels: vec!["obs".into()],
+            source: NativeRelationSource::View(serde_json::json!({
+                "resourceType": "ViewDefinition",
+                "status": "active",
+                "resource": "Observation",
+                "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+            })),
+            slice: None,
+        }];
+        group_query.filters.group = vec!["Group/g-1".into()];
+        group_query.sql = "SELECT 42 AS answer".into();
+
+        // What the group lookup sees; `-1` until the lookup has run.
+        let observed_timeout_ms = AtomicI64::new(-1);
+        let fallback_res = run_original_after_rollback(
+            &tx,
+            FhirVersion::default_enabled(),
+            "t",
+            &group_query,
+            ComposeOptions::default(),
+            deadline,
+            false,
+            2,
+            GuardKind::Full,
+            |_refs| {
+                let tx: &tokio_postgres::Transaction<'_> = &tx;
+                let observed = &observed_timeout_ms;
+                async move {
+                    observed.store(statement_timeout_ms(tx).await, Ordering::SeqCst);
+                    Ok(Vec::new())
+                }
+            },
+            |_| async { Ok(None) },
+        )
+        .await
+        .expect("fallback after savepoint rollback must succeed");
+        assert_eq!(fallback_res.columns, vec!["answer"]);
+        assert_eq!(fallback_res.rows, vec![vec![Some(serde_json::json!(42))]]);
+        let seen_ms = observed_timeout_ms.load(Ordering::SeqCst);
+        assert!(
+            (1..=1_500).contains(&seen_ms),
+            "fallback lookup must run under remaining budget (1..=1500 ms), saw {seen_ms} ms"
+        );
+        tx.rollback().await.expect("rollback ro tx");
+    }
+
+    // Verify sole pooled connection is completely clean and reusable.
+    let conn = pool.get().await.expect("reuse pooled conn");
+    let v: i32 = conn
+        .query_one("SELECT 7", &[])
+        .await
+        .expect("pooled conn healthy")
+        .get(0);
+    assert_eq!(v, 7);
 }
