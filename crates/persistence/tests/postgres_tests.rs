@@ -26810,6 +26810,25 @@ mod postgres_integration {
 
         backend.finish_manifest(&lease).await.unwrap();
         assert_eq!(stored().await, (None, None));
+
+        // Leave nothing behind: the expiry sweep tests scan every tenant of
+        // this shared database, and a leftover in-progress submission shifts
+        // the pages `postgres_expired_sweep_purges_terminal_and_spares_live_work`
+        // counts on.
+        backend
+            .abort_submission(&tenant, &sub_id, "test")
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .purge_submission(
+                    &tenant,
+                    &sub_id,
+                    chrono::Utc::now() + chrono::Duration::seconds(5)
+                )
+                .await
+                .unwrap()
+        );
     }
 
     /// The `import` / `metadata` kickoff directives must survive the PostgreSQL
