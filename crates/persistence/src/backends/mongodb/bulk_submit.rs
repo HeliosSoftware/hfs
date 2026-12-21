@@ -58,6 +58,7 @@ use crate::core::bulk_submit::{
 use crate::core::bulk_submit_publication::{
     ManifestPublicationResult, ManifestPublicationStatus, canonical_publication_files,
 };
+use crate::core::bulk_submit_secrets::{self, FetchSecretScope};
 use crate::core::bulk_submit_stream::BatchTicket;
 use crate::core::bulk_submit_worker::split_file_progress;
 use crate::core::bulk_submit_worker::{
@@ -155,6 +156,21 @@ fn opt_json<T: serde::de::DeserializeOwned>(doc: &Document, key: &str) -> Option
 /// arbitrary JSON is not stored as a BSON sub-document).
 fn json_string<T: serde::Serialize + ?Sized>(value: &T) -> StorageResult<String> {
     serde_json::to_string(value).map_err(|e| internal_error(format!("encode JSON field: {e}")))
+}
+
+/// The scope a manifest's fetch credentials are sealed for
+/// (GHSA-g93p-8hm6-4f25).
+fn fetch_secret_scope<'a>(
+    tenant: &'a TenantContext,
+    id: &'a SubmissionId,
+    manifest_id: &'a str,
+) -> FetchSecretScope<'a> {
+    FetchSecretScope {
+        tenant: tenant.tenant_id().as_str(),
+        submitter: &id.submitter,
+        submission_id: &id.submission_id,
+        manifest_id,
+    }
 }
 
 /// Builds a `LeaseError::LeaseLost` for a submit manifest (the shared variant
@@ -1397,7 +1413,13 @@ impl BulkSubmitProvider for MongoBackend {
         manifests
             .update_many(
                 pending_filter,
-                doc! { "$set": { "status": ManifestStatus::Failed.to_string() } },
+                // An aborted manifest is never fetched for again, so its
+                // fetch credentials go with it (GHSA-g93p-8hm6-4f25).
+                doc! { "$set": {
+                    "status": ManifestStatus::Failed.to_string(),
+                    "file_request_headers": null,
+                    "file_encryption_key": null,
+                }},
             )
             .await
             .map_err(|e| internal_error(format!("fail pending manifests: {e}")))?;
@@ -2589,21 +2611,29 @@ impl SubmitWorkerStorage for MongoBackend {
         let output_format = opt_str(&document, "output_format");
         let (completed_output_files, file_resume_lines) =
             split_file_progress(&file_progress_rows(&document));
+        // Sealed at rest (GHSA-g93p-8hm6-4f25); a value that does not open
+        // fails the manifest rather than fetching without it.
+        let secrets = bulk_submit_secrets::open_fetch_secrets(
+            &fetch_secret_scope(&lease.tenant, &lease.submission_id, &lease.manifest_id),
+            document.get_str("file_request_headers").ok(),
+            document.get_str("file_encryption_key").ok(),
+        );
         Ok(ManifestWorkerView {
             manifest_id: lease.manifest_id.clone(),
             manifest_url: opt_str(&document, "manifest_url"),
             fhir_base_url: opt_str(&document, "fhir_base_url"),
             fhir_version: fhir_version_from_output_format(output_format.as_deref()),
             output_format,
-            file_request_headers: opt_json(&document, "file_request_headers").unwrap_or_default(),
+            file_request_headers: secrets.file_request_headers,
             oauth_metadata_urls: opt_json(&document, "oauth_metadata_urls").unwrap_or_default(),
-            file_encryption_key: opt_json(&document, "file_encryption_key"),
+            file_encryption_key: secrets.file_encryption_key,
             import_directives: opt_json(&document, "import_directives").unwrap_or_default(),
             metadata: opt_json(&document, "submission_metadata").unwrap_or_default(),
             last_processed_line: document.get_i64("last_processed_line").unwrap_or(0).max(0) as u64,
             file_resume_lines,
             completed_output_files,
             owner_subject,
+            fetch_secrets_error: secrets.error,
         })
     }
 
@@ -2868,6 +2898,9 @@ impl SubmitWorkerStorage for MongoBackend {
                 "status": ManifestStatus::Completed.to_string(),
                 "worker_id": null,
                 "lease_expiry": null,
+                // Nothing fetches for a finished manifest (GHSA-g93p-8hm6-4f25).
+                "file_request_headers": null,
+                "file_encryption_key": null,
             }},
         )
         .await
@@ -2886,6 +2919,8 @@ impl SubmitWorkerStorage for MongoBackend {
                 "error_message": error_message,
                 "worker_id": null,
                 "lease_expiry": null,
+                "file_request_headers": null,
+                "file_encryption_key": null,
             }},
         )
         .await
@@ -2898,10 +2933,13 @@ impl SubmitWorkerStorage for MongoBackend {
         manifest_id: &str,
         params: ManifestFetchParams<'_>,
     ) -> StorageResult<()> {
-        let file_encryption_key = match params.file_encryption_key {
-            Some(v) => Some(json_string(v)?),
-            None => None,
-        };
+        // Never stored in the clear (GHSA-g93p-8hm6-4f25).
+        let sealed = bulk_submit_secrets::seal_fetch_secrets(
+            &fetch_secret_scope(tenant, id, manifest_id),
+            params.file_request_headers,
+            params.file_encryption_key,
+        )
+        .map_err(|e| internal_error(format!("seal manifest fetch credentials: {e}")))?;
         self.manifests()
             .await?
             .update_one(
@@ -2909,9 +2947,9 @@ impl SubmitWorkerStorage for MongoBackend {
                 doc! { "$set": {
                     "fhir_base_url": params.fhir_base_url,
                     "output_format": params.output_format,
-                    "file_request_headers": json_string(params.file_request_headers)?,
+                    "file_request_headers": sealed.file_request_headers,
                     "oauth_metadata_urls": json_string(params.oauth_metadata_urls)?,
-                    "file_encryption_key": file_encryption_key,
+                    "file_encryption_key": sealed.file_encryption_key,
                     "import_directives": json_string(params.import_directives)?,
                     "submission_metadata": json_string(params.metadata)?,
                 }},
@@ -2949,7 +2987,11 @@ impl SubmitWorkerStorage for MongoBackend {
         manifests
             .update_many(
                 filter,
-                doc! { "$set": { "status": ManifestStatus::Replaced.to_string() } },
+                doc! { "$set": {
+                    "status": ManifestStatus::Replaced.to_string(),
+                    "file_request_headers": null,
+                    "file_encryption_key": null,
+                }},
             )
             .await
             .map_err(|e| internal_error(format!("mark manifests replaced: {e}")))?;

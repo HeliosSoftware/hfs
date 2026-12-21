@@ -239,6 +239,12 @@ pub struct ManifestWorkerView {
     /// the fetcher so HFS uses its outbound identity at a client-restricted
     /// Data Provider location only for a listed owner (#3249).
     pub owner_subject: Option<String>,
+    /// Set when the stored `file_request_headers` or `file_encryption_key`
+    /// could not be opened
+    /// ([`crate::core::bulk_submit_secrets::open_fetch_secrets`]); both are
+    /// then empty, and the worker fails the manifest with this text instead
+    /// of fetching without them.
+    pub fetch_secrets_error: Option<String>,
 }
 
 /// The kickoff-supplied parameters a worker needs to fetch and ingest a manifest.
@@ -289,6 +295,7 @@ impl std::fmt::Debug for ManifestWorkerView {
             completed_output_files,
             fhir_version,
             owner_subject,
+            fetch_secrets_error,
         } = self;
         let file_resume_lines: Vec<(String, u64)> = file_resume_lines
             .iter()
@@ -316,6 +323,7 @@ impl std::fmt::Debug for ManifestWorkerView {
             .field("completed_output_files", &completed_output_files)
             .field("fhir_version", fhir_version)
             .field("owner_subject", owner_subject)
+            .field("fetch_secrets_error", fetch_secrets_error)
             .finish()
     }
 }
@@ -2640,6 +2648,15 @@ where
                     &abandoned_manifest_message(attempts),
                     abandoned_manifest_message(attempts),
                 )
+                .await;
+        }
+
+        // The stored fetch credentials could not be opened (sealed under a key
+        // this process does not hold). Fetching without them would fail at the
+        // provider with a less clear error, on every reclaim.
+        if let Some(message) = view.fetch_secrets_error.clone() {
+            return self
+                .fail_before_ingest(&lease, keeper, &manifest_url, &message, message.clone())
                 .await;
         }
 
@@ -5084,6 +5101,7 @@ mod tests {
             completed_output_files: vec!["https://p.example/b.ndjson?sig=done-s3cret".to_string()],
             fhir_version: FhirVersion::default(),
             owner_subject: Some("client-a".to_string()),
+            fetch_secrets_error: None,
         };
         let params = ManifestFetchParams {
             file_request_headers: &headers,
@@ -11699,6 +11717,74 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    /// GHSA-g93p-8hm6-4f25: fetch credentials sealed under a key this process
+    /// does not hold fail the manifest on its first claim, with a message that
+    /// names no key, and the provider is never contacted without them.
+    #[tokio::test]
+    async fn test_worker_fails_a_manifest_whose_fetch_credentials_cannot_be_opened() {
+        use crate::core::bulk_submit_secrets::{
+            FETCH_SECRETS_UNREADABLE, FetchSecretScope, SecretsKey,
+        };
+
+        let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+        backend.init_schema().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let output = Arc::new(LocalFsOutputStore::new(
+            tmp.path().to_path_buf(),
+            "http://x",
+        ));
+        let tenant = tenant();
+        let sub_id = seed(&backend, &tenant).await;
+        let manifest_id = backend.list_manifests(&tenant, &sub_id).await.unwrap()[0]
+            .manifest_id
+            .clone();
+
+        // What another instance with a different key would have stored.
+        let foreign = SecretsKey::random()
+            .seal_fetch_secrets(
+                &FetchSecretScope {
+                    tenant: tenant.tenant_id().as_str(),
+                    submitter: &sub_id.submitter,
+                    submission_id: &sub_id.submission_id,
+                    manifest_id: &manifest_id,
+                },
+                &[("Authorization".to_string(), "Bearer t".to_string())],
+                None,
+            )
+            .unwrap();
+        backend
+            .get_connection()
+            .unwrap()
+            .execute(
+                "UPDATE bulk_manifests SET file_request_headers = ?1",
+                params![foreign.file_request_headers],
+            )
+            .unwrap();
+
+        let worker = DefaultSubmitWorker::new(
+            backend.clone(),
+            Arc::new(UnreachableFetcher),
+            output,
+            WorkerId::new("w"),
+        );
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.attempt, 1);
+        worker.run_job(lease).await.unwrap();
+
+        let manifests = backend.list_manifests(&tenant, &sub_id).await.unwrap();
+        assert_eq!(manifests[0].status, ManifestStatus::Failed);
+        assert_eq!(
+            publication_error_message(&backend, &tenant, &sub_id).as_deref(),
+            Some(FETCH_SECRETS_UNREADABLE)
+        );
+        let files = backend.list_submit_files(&tenant, &sub_id).await.unwrap();
+        assert!(files.iter().any(|f| f.file_type == "error"));
     }
 
     /// A manifest past its attempt cap goes terminal on that claim even when

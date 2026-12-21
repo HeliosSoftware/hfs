@@ -109,6 +109,7 @@ pub(crate) mod bulk_submit_legacy;
 pub mod bulk_submit_output;
 pub mod bulk_submit_publication;
 pub(crate) mod bulk_submit_receipts;
+pub mod bulk_submit_secrets;
 pub mod bulk_submit_stream;
 pub mod bulk_submit_worker;
 pub mod bundle_conditionals;

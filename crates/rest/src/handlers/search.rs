@@ -747,6 +747,7 @@ where
     // Before the backend sees them: MongoDB resolves hop 1 inside `search()`.
     let mut query = query;
     let omitted_include_types = narrow_includes(state, tenant, chains, &mut query.includes);
+    let containers = ContainerAccess::for_query(compartment, chains, fhir_version, &mut query);
 
     // Execute the search
     let mut result = state
@@ -757,6 +758,7 @@ where
             warn!(error = %e, "Search failed");
             RestError::from(e)
         })?;
+    containers.confine(state, tenant, &mut result);
 
     // Resolve the includes the backend did not, confine them to the patient
     // compartment, and take the #1061 truncation markers out of `included`.
@@ -1050,31 +1052,198 @@ where
     if let Some(principal) = chains.principal() {
         let mut registry = None;
         result.included.retain(|resource| {
-            match helios_auth::SmartScopePolicy::check(
+            granted_by_its_type(
+                state,
+                tenant,
+                compartment,
                 principal,
-                resource.resource_type(),
                 helios_auth::FhirOperation::Read,
-            ) {
-                Ok(helios_auth::AccessScope::Unrestricted) => true,
-                Ok(helios_auth::AccessScope::PatientCompartment { patient_id }) => {
-                    compartment.patient_id() == Some(patient_id.as_str())
-                        || PatientCompartment::confined_to(patient_id).is_member(
-                            || {
-                                registry
-                                    .get_or_insert_with(|| {
-                                        state.storage().search_param_registry(tenant.context())
-                                    })
-                                    .clone()
-                            },
-                            resource.fhir_version(),
-                            resource.content(),
-                        )
-                }
-                Err(_) => false,
-            }
+                &mut registry,
+                resource,
+            )
         });
     }
     Ok(IncludeReport { truncation })
+}
+
+/// Whether the token's grant on `resource`'s own type covers `resource`, for
+/// a resource a search reached that is not of the searched type and that
+/// `compartment`, the searched type's grant, has already been applied to.
+///
+/// A `user/` or `system/` grant covers every resource of the type. A
+/// `patient/` grant covers the members of its launch patient's compartment:
+/// `compartment` has settled that when it is confined to the same patient,
+/// and the payload is tested when the searched type's grant is not confined
+/// (`user/Patient.rs patient/Observation.rs`). `registry` caches the tenant's
+/// search parameter registry across the resources of one result.
+fn granted_by_its_type<S>(
+    state: &AppState<S>,
+    tenant: &TenantExtractor,
+    compartment: &PatientCompartment,
+    principal: &helios_auth::Principal,
+    operation: helios_auth::FhirOperation,
+    registry: &mut Option<
+        std::sync::Arc<parking_lot::RwLock<helios_persistence::search::SearchParameterRegistry>>,
+    >,
+    resource: &StoredResource,
+) -> bool
+where
+    S: ResourceStorage + SearchProvider + Send + Sync,
+{
+    match helios_auth::SmartScopePolicy::check(principal, resource.resource_type(), operation) {
+        Ok(helios_auth::AccessScope::Unrestricted) => true,
+        Ok(helios_auth::AccessScope::PatientCompartment { patient_id }) => {
+            compartment.patient_id() == Some(patient_id.as_str())
+                || PatientCompartment::confined_to(patient_id).is_member(
+                    || {
+                        registry
+                            .get_or_insert_with(|| {
+                                state.storage().search_param_registry(tenant.context())
+                            })
+                            .clone()
+                    },
+                    resource.fhir_version(),
+                    resource.content(),
+                )
+        }
+        Err(_) => false,
+    }
+}
+
+/// The token's access to the *container* resources a `_contained` search
+/// returns (GHSA-hjqv-wmqg-j54h).
+///
+/// With `_containedType=container` (the default) the matches of a
+/// `_contained=true|both` search are the resources that contain a match.
+/// They can be of any type and belong to any patient, while the middleware
+/// has authorized a search on the path's type only and the compartment
+/// filter of a `patient/` scope has been applied to the contained resource,
+/// not to its container. Each container is therefore judged after the
+/// search, as an included resource is ([`finish_includes`]):
+///
+/// - under a `patient/` grant on the searched type, it must be a member of
+///   the launch patient's compartment, whatever its type;
+/// - when it is of another type than the searched one, the token must be
+///   granted a *search* on that type (it is a match of this search, not a
+///   resource read by id), and a `patient/` grant on that type confines it
+///   to the launch patient too.
+///
+/// A withheld container is not reported: naming its type would tell the
+/// token that it exists. `_contained` results are paged by `_offset` alone
+/// and carry no `next` link, so a page can come back short without any
+/// later match being lost.
+///
+/// `_containedType=contained` returns resources of the searched type, which
+/// the query already confines; nothing is withheld there.
+pub(crate) struct ContainerAccess<'a> {
+    compartment: &'a PatientCompartment,
+    principal: Option<&'a helios_auth::Principal>,
+    /// The searched type, when the search returns containers.
+    searched_type: Option<String>,
+}
+
+impl<'a> ContainerAccess<'a> {
+    /// Reads `query` before it is run, and takes the total out of it when
+    /// containers can be withheld from this token: the backend's total counts
+    /// every container, the withheld ones too. Whether that happens depends
+    /// on the token alone, never on what is stored.
+    pub(crate) fn for_query(
+        compartment: &'a PatientCompartment,
+        chains: &'a ChainAccess,
+        fhir_version: FhirVersion,
+        query: &mut helios_persistence::types::SearchQuery,
+    ) -> Self {
+        let returns_containers = query.contained != helios_persistence::types::ContainedMode::Off
+            && query.contained_return == helios_persistence::types::ContainedReturn::Container;
+        let access = Self {
+            compartment,
+            principal: chains.principal(),
+            searched_type: returns_containers.then(|| query.resource_type.clone()),
+        };
+        if access.can_withhold(fhir_version) {
+            query.total = None;
+        }
+        access
+    }
+
+    /// True when some container could be withheld from this token.
+    fn can_withhold(&self, fhir_version: FhirVersion) -> bool {
+        let Some(searched_type) = self.searched_type.as_deref() else {
+            return false;
+        };
+        if self.compartment.is_confined() {
+            return true;
+        }
+        self.principal.is_some_and(|principal| {
+            crate::fhir_types::get_resource_type_names_for_version(fhir_version)
+                .iter()
+                .any(|resource_type| {
+                    *resource_type != searched_type
+                        && !matches!(
+                            helios_auth::SmartScopePolicy::check(
+                                principal,
+                                resource_type,
+                                helios_auth::FhirOperation::Search,
+                            ),
+                            Ok(helios_auth::AccessScope::Unrestricted)
+                        )
+                })
+        })
+    }
+
+    /// Withholds, from the matches of a search that has run, the containers
+    /// the token may not see. Call it before the includes are resolved, so
+    /// nothing is included for a withheld container.
+    pub(crate) fn confine<S>(
+        &self,
+        state: &AppState<S>,
+        tenant: &TenantExtractor,
+        result: &mut SearchResult,
+    ) where
+        S: ResourceStorage + SearchProvider + Send + Sync,
+    {
+        let before = result.resources.items.len();
+        self.retain(state, tenant, &mut result.resources.items);
+        if result.resources.items.len() != before {
+            // Unreachable for a query that went through `for_query`, which
+            // asks for no total whenever anything can be withheld.
+            result.total = None;
+        }
+    }
+
+    /// [`Self::confine`] for a bare list of matches.
+    pub(crate) fn retain<S>(
+        &self,
+        state: &AppState<S>,
+        tenant: &TenantExtractor,
+        matches: &mut Vec<StoredResource>,
+    ) where
+        S: ResourceStorage + SearchProvider + Send + Sync,
+    {
+        let Some(searched_type) = self.searched_type.as_deref() else {
+            return;
+        };
+        self.compartment.retain_members(
+            || state.storage().search_param_registry(tenant.context()),
+            matches,
+        );
+        let Some(principal) = self.principal else {
+            return;
+        };
+        let mut registry = None;
+        matches.retain(|resource| {
+            resource.resource_type() == searched_type
+                || granted_by_its_type(
+                    state,
+                    tenant,
+                    self.compartment,
+                    principal,
+                    helios_auth::FhirOperation::Search,
+                    &mut registry,
+                    resource,
+                )
+        });
+    }
 }
 
 /// Appends one `information` outcome naming the included resource types the

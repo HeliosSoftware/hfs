@@ -25,6 +25,7 @@ use crate::core::bulk_submit::{
 use crate::core::bulk_submit_publication::{
     ManifestPublicationResult, ManifestPublicationStatus, canonical_publication_files,
 };
+use crate::core::bulk_submit_secrets::{self, FetchSecretScope};
 use crate::core::bulk_submit_stream::BatchTicket;
 use crate::core::bulk_submit_worker::split_file_progress;
 use crate::core::bulk_submit_worker::{
@@ -243,6 +244,21 @@ fn planned_batch_keys(entries: &[NdjsonEntry]) -> Option<Vec<(String, String)>> 
                 .then(|| (entry.resource_type.clone(), id.to_string()))
         })
         .collect()
+}
+
+/// The scope a manifest's fetch credentials are sealed for
+/// (GHSA-g93p-8hm6-4f25).
+fn fetch_secret_scope<'a>(
+    tenant: &'a TenantContext,
+    id: &'a SubmissionId,
+    manifest_id: &'a str,
+) -> FetchSecretScope<'a> {
+    FetchSecretScope {
+        tenant: tenant.tenant_id().as_str(),
+        submitter: &id.submitter,
+        submission_id: &id.submission_id,
+        manifest_id,
+    }
 }
 
 /// Builds a `LeaseError::LeaseLost` for a submit manifest.
@@ -705,7 +721,8 @@ impl BulkSubmitProvider for PostgresBackend {
         // Update pending manifests to failed
         client
             .execute(
-                "UPDATE bulk_manifests SET status = 'failed'
+                "UPDATE bulk_manifests SET status = 'failed',
+                     file_request_headers = NULL, file_encryption_key = NULL
                  WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
                  AND status IN ('pending', 'processing')",
                 &[
@@ -3093,17 +3110,17 @@ impl SubmitWorkerStorage for PostgresBackend {
         let metadata_json: Option<String> = row.get(8);
         let owner_subject: Option<String> = row.get(9);
 
-        let file_request_headers: Vec<(String, String)> = headers_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
+        // Sealed at rest (GHSA-g93p-8hm6-4f25); a value that does not open
+        // fails the manifest rather than fetching without it.
+        let secrets = bulk_submit_secrets::open_fetch_secrets(
+            &fetch_secret_scope(&lease.tenant, &lease.submission_id, &lease.manifest_id),
+            headers_json.as_deref(),
+            encryption_json.as_deref(),
+        );
         let oauth_metadata_urls: Vec<String> = oauth_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
-        let file_encryption_key: Option<Value> = encryption_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
         let import_directives: Vec<(String, String)> = import_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -3144,9 +3161,9 @@ impl SubmitWorkerStorage for PostgresBackend {
             manifest_url,
             fhir_base_url,
             output_format,
-            file_request_headers,
+            file_request_headers: secrets.file_request_headers,
             oauth_metadata_urls,
-            file_encryption_key,
+            file_encryption_key: secrets.file_encryption_key,
             import_directives,
             metadata,
             last_processed_line: last_processed_line.max(0) as u64,
@@ -3154,6 +3171,7 @@ impl SubmitWorkerStorage for PostgresBackend {
             completed_output_files,
             fhir_version,
             owner_subject,
+            fetch_secrets_error: secrets.error,
         })
     }
 
@@ -3454,11 +3472,16 @@ impl SubmitWorkerStorage for PostgresBackend {
         let client = self.get_client().await?;
         let fhir_base_url = fetch.fhir_base_url.map(|s| s.to_string());
         let output_format = fetch.output_format.map(|s| s.to_string());
-        let headers_json = serde_json::to_string(fetch.file_request_headers).ok();
+        // Never stored in the clear (GHSA-g93p-8hm6-4f25).
+        let sealed = bulk_submit_secrets::seal_fetch_secrets(
+            &fetch_secret_scope(tenant, id, manifest_id),
+            fetch.file_request_headers,
+            fetch.file_encryption_key,
+        )
+        .map_err(|e| internal_error(format!("seal manifest fetch credentials: {e}")))?;
+        let headers_json = sealed.file_request_headers;
         let oauth_json = serde_json::to_string(fetch.oauth_metadata_urls).ok();
-        let encryption_json = fetch
-            .file_encryption_key
-            .and_then(|v| serde_json::to_string(v).ok());
+        let encryption_json = sealed.file_encryption_key;
         let import_json = serde_json::to_string(fetch.import_directives).ok();
         let metadata_json = serde_json::to_string(fetch.metadata).ok();
         client
@@ -3508,7 +3531,8 @@ impl SubmitWorkerStorage for PostgresBackend {
         let ids: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
         client
             .execute(
-                "UPDATE bulk_manifests SET status = 'replaced'
+                "UPDATE bulk_manifests SET status = 'replaced',
+                     file_request_headers = NULL, file_encryption_key = NULL
                  WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3 AND manifest_url = $4",
                 &[&tenant_id, &id.submitter, &id.submission_id, &manifest_url],
             )
@@ -5046,7 +5070,8 @@ async fn publish_manifest_artifacts_in_tx(
             "UPDATE bulk_manifests
              SET status = $5, published_token = $6, publication_status = $7,
                  publication_error_message = $8, publication_worker_id = $9,
-                 worker_id = NULL, lease_expiry = NULL
+                 worker_id = NULL, lease_expiry = NULL,
+                 file_request_headers = NULL, file_encryption_key = NULL
              WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
                AND manifest_id = $4 AND status = 'processing'
                AND worker_id = $10 AND fencing_token = $11",

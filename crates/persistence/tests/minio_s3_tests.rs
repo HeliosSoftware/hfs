@@ -1616,7 +1616,7 @@ async fn test_minio_login_session_round_trip_and_conflict() {
     }
     let harness = make_prefix_backend("login-session").await;
     let backend = &harness.backend;
-    let id = format!("s-{}", Uuid::new_v4().simple());
+    let id = format!("v2.s-{}", Uuid::new_v4().simple());
     assert!(backend.load_session(&id).await.unwrap().is_none());
 
     assert_eq!(
@@ -1641,7 +1641,7 @@ async fn test_minio_login_session_round_trip_and_conflict() {
         backend.save_session(&stale, Some(7)).await.unwrap(),
         SaveOutcome::Conflict { current: 1 }
     );
-    let missing = format!("s-{}", Uuid::new_v4().simple());
+    let missing = format!("v2.s-{}", Uuid::new_v4().simple());
     assert_eq!(
         backend
             .save_session(&login_session(&missing), Some(1))
@@ -1670,9 +1670,17 @@ async fn test_minio_login_session_round_trip_and_conflict() {
         "at-2"
     );
 
-    // A fresh object survives the sweep.
+    // A fresh object survives the sweep. One named by a raw cookie value
+    // does not, fresh or not: it is from before ids were hashed and tokens
+    // encrypted (GHSA-2h6r-mgq9-fq5g).
+    let legacy_id = format!("s-{}", Uuid::new_v4().simple());
+    backend
+        .save_session(&login_session(&legacy_id), None)
+        .await
+        .unwrap();
     backend.sweep(chrono::Utc::now()).await.unwrap();
     assert!(backend.load_session(&id).await.unwrap().is_some());
+    assert!(backend.load_session(&legacy_id).await.unwrap().is_none());
 
     backend.delete_session(&id).await.unwrap();
     assert!(backend.load_session(&id).await.unwrap().is_none());
@@ -1687,7 +1695,7 @@ async fn test_minio_pending_login_is_consumed_exactly_once() {
     }
     let harness = make_prefix_backend("login-pending").await;
     let backend = &harness.backend;
-    let id = format!("p-{}", Uuid::new_v4().simple());
+    let id = format!("v2.p-{}", Uuid::new_v4().simple());
     assert!(!backend.delete_pending(&id).await.unwrap());
 
     backend.save_pending(&pending_login(&id)).await.unwrap();

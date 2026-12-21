@@ -24,6 +24,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -237,24 +239,28 @@ struct TokenResponse {
 
 /// A [`Session`] as it is kept outside the process: wall-clock instants in
 /// place of [`Instant`], so another node, or this one after a restart, can
-/// read it back. The tokens are stored as they are — they never leave the
-/// server, and the IdP's own lifetimes bound them.
+/// read it back.
 ///
-/// `Debug` prints the session id (the cookie value) and every token as
-/// `[redacted]` (#2149).
+/// Nothing in it lets a reader of the store act as the user
+/// (GHSA-2h6r-mgq9-fq5g). `id` is a hash of the cookie value, so a row cannot
+/// be replayed as a cookie, and every token is encrypted under a key derived
+/// from the cookie value, which the store never holds: see [`Seal`].
+///
+/// `Debug` prints the store key and every token as `[redacted]` (#2149).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedSession {
-    /// The session id — the cookie value.
+    /// The key the row is stored under: a hash of the session id (the cookie
+    /// value), never the id itself.
     pub id: String,
     /// Who is logged in.
     pub principal: SessionPrincipal,
-    /// The bearer used for FHIR calls on this user's behalf.
+    /// The bearer used for FHIR calls on this user's behalf, encrypted.
     pub access_token: String,
     /// When `access_token` expires.
     pub access_expires_at: DateTime<Utc>,
-    /// The refresh token, when the IdP issued one.
+    /// The refresh token, when the IdP issued one, encrypted.
     pub refresh_token: Option<String>,
-    /// The ID token, kept for RP-initiated logout.
+    /// The ID token, kept for RP-initiated logout, encrypted.
     pub id_token: Option<String>,
     /// Last time the session was used; the idle expiry counts from here.
     pub last_seen: DateTime<Utc>,
@@ -269,33 +275,40 @@ pub struct PersistedSession {
 
 impl PersistedSession {
     /// Snapshots `session` for the store, tagged with the row version the
-    /// caller last saw.
-    pub fn from_session(session: &Session, version: i64) -> Self {
-        Self {
-            id: session.id.clone(),
+    /// caller last saw: keyed by the hash of its id, tokens encrypted.
+    pub fn from_session(session: &Session, version: i64) -> Result<Self, AuthError> {
+        let seal = Seal::new(SealKind::Session, &session.id);
+        Ok(Self {
             principal: session.principal.clone(),
-            access_token: session.access_token.clone(),
+            access_token: seal.seal(FIELD_ACCESS_TOKEN, &session.access_token)?,
             access_expires_at: wall_clock(session.access_expires_at),
-            refresh_token: session.refresh_token.clone(),
-            id_token: session.id_token.clone(),
+            refresh_token: seal.seal_opt(FIELD_REFRESH_TOKEN, session.refresh_token.as_deref())?,
+            id_token: seal.seal_opt(FIELD_ID_TOKEN, session.id_token.as_deref())?,
             last_seen: wall_clock(session.last_seen),
             created_at: session.created_at,
             version,
-        }
+            id: seal.store_key,
+        })
     }
 
-    /// Rebuilds the in-process [`Session`].
-    pub fn into_session(self) -> Session {
-        Session {
-            id: self.id,
+    /// Rebuilds the in-process [`Session`] for `session_id`, the cookie value
+    /// the row was looked up with. Fails when the row is not the one that
+    /// cookie value sealed: read under another key, or altered in the store.
+    pub fn into_session(self, session_id: &str) -> Result<Session, AuthError> {
+        let seal = Seal::new(SealKind::Session, session_id);
+        if self.id != seal.store_key {
+            return Err(unreadable_row());
+        }
+        Ok(Session {
+            id: session_id.to_string(),
             principal: self.principal,
-            access_token: self.access_token,
+            access_token: seal.open(FIELD_ACCESS_TOKEN, &self.access_token)?,
             access_expires_at: monotonic(self.access_expires_at),
-            refresh_token: self.refresh_token,
-            id_token: self.id_token,
+            refresh_token: seal.open_opt(FIELD_REFRESH_TOKEN, self.refresh_token.as_deref())?,
+            id_token: seal.open_opt(FIELD_ID_TOKEN, self.id_token.as_deref())?,
             last_seen: monotonic(self.last_seen),
             created_at: self.created_at,
-        }
+        })
     }
 
     /// When the store may discard this row: the idle expiry, counted from
@@ -308,15 +321,20 @@ impl PersistedSession {
 /// A pending login as it is kept outside the process, so the IdP's callback
 /// may land on a node other than the one that started the login.
 ///
-/// `Debug` prints the pending id (the cookie value), the `state` and the PKCE
-/// verifier as `[redacted]` (#2149).
+/// Like a [`PersistedSession`], keyed by a hash of the cookie value with its
+/// secrets encrypted under a key derived from that value.
+///
+/// `Debug` prints the store key, the `state` and the PKCE verifier as
+/// `[redacted]` (#2149).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedPending {
-    /// The pending id — the [`PENDING_COOKIE`] value.
+    /// The key the row is stored under: a hash of the pending id (the
+    /// [`PENDING_COOKIE`] value), never the id itself.
     pub id: String,
-    /// CSRF `state` the IdP must echo back.
+    /// CSRF `state` the IdP must echo back, encrypted.
     pub state: String,
-    /// PKCE verifier whose S256 challenge went out with the authorize request.
+    /// PKCE verifier whose S256 challenge went out with the authorize
+    /// request, encrypted.
     pub code_verifier: String,
     /// Where to land after login.
     pub next: String,
@@ -348,10 +366,14 @@ pub enum SaveOutcome {
 /// process — a table in the primary store. Implemented per storage backend;
 /// attached to the store with [`SessionStore::attach_persistence`].
 ///
-/// A row is one JSON document plus a monotonic `version`, keyed by the opaque
-/// session or pending id, with an `expires_at` for the sweep. Sessions and
-/// pending logins never share an id (both are 32 random bytes), but an
-/// implementation keeps them apart so a pending id is never read as a session.
+/// A row is one JSON document plus a monotonic `version`, keyed by an opaque
+/// store key, with an `expires_at` for the sweep. Sessions and pending logins
+/// never share a key, but an implementation keeps them apart so a pending
+/// login is never read as a session.
+///
+/// Every `id` an implementation is given is a store key: a hash of the cookie
+/// value, starting with [`STORE_KEY_PREFIX`]. It never sees a cookie value or
+/// a token in the clear (GHSA-2h6r-mgq9-fq5g).
 #[async_trait]
 pub trait SessionPersistence: Send + Sync {
     /// The session stored under `id`, with its current `version`.
@@ -380,7 +402,10 @@ pub trait SessionPersistence: Send + Sync {
     /// across nodes: only the callback whose delete removed the row proceeds.
     async fn delete_pending(&self, id: &str) -> Result<bool, AuthError>;
 
-    /// Drops every row whose `expires_at` is before `now`. Returns how many.
+    /// Drops every row whose `expires_at` is before `now`, and every row
+    /// whose key is not a current store key ([`is_store_key`]): those were
+    /// written before keys were hashed and tokens encrypted, and nothing
+    /// reads them any more. Returns how many.
     async fn sweep(&self, now: DateTime<Utc>) -> Result<u64, AuthError>;
 }
 
@@ -438,11 +463,22 @@ impl SessionStore {
     /// session established on another node — or before a restart — resolves
     /// here. Attached late because the store exists before any storage
     /// backend does; every handle to the store sees the attachment.
+    ///
+    /// Sweeps the store once in the background when called on a Tokio
+    /// runtime, so the rows an earlier version left there in the clear are
+    /// gone at startup instead of at the next login.
     pub fn attach_persistence(&self, persistence: Arc<dyn SessionPersistence>) {
-        *write(&self.persistence) = Some(persistence);
+        *write(&self.persistence) = Some(persistence.clone());
         tracing::info!(
             "web login sessions are store-backed: shared across nodes, kept over restarts"
         );
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(err) = persistence.sweep(Utc::now()).await {
+                    tracing::warn!(error = %err, "could not sweep the login session store at startup");
+                }
+            });
+        }
     }
 
     /// Whether a persistence is attached.
@@ -487,14 +523,11 @@ impl SessionStore {
             persisted: false,
         };
         if let Some(persistence) = self.persistence() {
-            let persisted = PersistedPending {
-                id: pending_id.clone(),
-                state: pending.state.clone(),
-                code_verifier: pending.code_verifier.clone(),
-                next: pending.next.clone(),
-                started_at: wall_clock(pending.started_at),
+            let saved = match seal_pending(&pending_id, &pending) {
+                Ok(persisted) => persistence.save_pending(&persisted).await,
+                Err(err) => Err(err),
             };
-            match persistence.save_pending(&persisted).await {
+            match saved {
                 Ok(()) => pending.persisted = true,
                 Err(err) => tracing::warn!(
                     error = %err,
@@ -655,7 +688,10 @@ impl SessionStore {
             return Some(session);
         }
         let persistence = self.persistence()?;
-        let persisted = match persistence.load_session(session_id).await {
+        let persisted = match persistence
+            .load_session(&session_store_key(session_id))
+            .await
+        {
             Ok(persisted) => persisted?,
             Err(err) => {
                 tracing::warn!(error = %err, "could not read the session store; treating the cookie as unknown");
@@ -665,7 +701,13 @@ impl SessionStore {
         if persisted.expires_at() <= Utc::now() {
             return None;
         }
-        Some(self.adopt(persisted))
+        match self.adopt(session_id, persisted) {
+            Ok(session) => Some(session),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not read the stored session; treating the cookie as unknown");
+                None
+            }
+        }
     }
 
     /// Takes the pending login for `pending_id` out of wherever it is —
@@ -681,14 +723,15 @@ impl SessionStore {
         if let Some(local) = local.as_ref().filter(|local| !local.persisted) {
             return Ok(local.clone());
         }
-        let remote = match persistence.load_pending(pending_id).await {
+        let store_key = Seal::new(SealKind::Pending, pending_id).store_key;
+        let remote = match persistence.load_pending(&store_key).await {
             Ok(remote) => remote,
             Err(err) => {
                 tracing::warn!(error = %err, "could not read the pending login from the store");
                 None
             }
         };
-        match persistence.delete_pending(pending_id).await {
+        match persistence.delete_pending(&store_key).await {
             Ok(true) => {}
             Ok(false) => {
                 if remote.is_none() && local.is_none() {
@@ -703,22 +746,18 @@ impl SessionStore {
                 return local.ok_or_else(not_pending);
             }
         }
-        Ok(local.unwrap_or_else(|| {
-            let remote = remote.expect("a deleted row was loaded first");
-            PendingLogin {
-                state: remote.state,
-                code_verifier: remote.code_verifier,
-                next: remote.next,
-                started_at: monotonic(remote.started_at),
-                persisted: true,
-            }
-        }))
+        match local {
+            Some(local) => Ok(local),
+            None => open_pending(pending_id, remote.expect("a deleted row was loaded first")),
+        }
     }
 
-    /// Holds `persisted` on this node, replacing whatever copy it had.
-    fn adopt(&self, persisted: PersistedSession) -> Session {
+    /// Holds `persisted`, the store's row for `session_id`, on this node,
+    /// replacing whatever copy it had. Fails, holding nothing new, when the
+    /// row cannot be read with that session id.
+    fn adopt(&self, session_id: &str, persisted: PersistedSession) -> Result<Session, AuthError> {
         let version = persisted.version;
-        let session = persisted.into_session();
+        let session = persisted.into_session(session_id)?;
         write(&self.sessions).insert(
             session.id.clone(),
             Held {
@@ -727,7 +766,7 @@ impl SessionStore {
                 last_written: Instant::now(),
             },
         );
-        session
+        Ok(session)
     }
 
     /// Writes a brand-new session through; returns the version it landed at
@@ -737,10 +776,11 @@ impl SessionStore {
         let Some(persistence) = self.persistence() else {
             return 0;
         };
-        match persistence
-            .save_session(&PersistedSession::from_session(session, 0), Some(0))
-            .await
-        {
+        let saved = match PersistedSession::from_session(session, 0) {
+            Ok(persisted) => persistence.save_session(&persisted, Some(0)).await,
+            Err(err) => Err(err),
+        };
+        match saved {
             Ok(SaveOutcome::Saved(version)) => version,
             Ok(SaveOutcome::Conflict { current }) => {
                 tracing::warn!(current, "a fresh session id already exists in the store");
@@ -769,6 +809,13 @@ impl SessionStore {
             };
             PersistedSession::from_session(&held.session, held.version)
         };
+        let persisted = match persisted {
+            Ok(persisted) => persisted,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not write the session through to the store");
+                return WriteThrough::Kept;
+            }
+        };
         match persistence
             .save_session(&persisted, Some(persisted.version))
             .await
@@ -780,8 +827,15 @@ impl SessionStore {
                 }
                 WriteThrough::Kept
             }
-            Ok(SaveOutcome::Conflict { .. }) => match persistence.load_session(session_id).await {
-                Ok(Some(theirs)) => WriteThrough::Superseded(self.adopt(theirs)),
+            Ok(SaveOutcome::Conflict { .. }) => match persistence.load_session(&persisted.id).await
+            {
+                Ok(Some(theirs)) => match self.adopt(session_id, theirs) {
+                    Ok(theirs) => WriteThrough::Superseded(theirs),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not read the session after a write conflict");
+                        WriteThrough::Kept
+                    }
+                },
                 Ok(None) => {
                     write(&self.sessions).remove(session_id);
                     WriteThrough::Gone
@@ -808,9 +862,11 @@ impl SessionStore {
         // token it may have rotated away.
         let mut refresh_token = refresh_token.map(str::to_string);
         if let Some(persistence) = self.persistence()
-            && let Ok(Some(theirs)) = persistence.load_session(session_id).await
+            && let Ok(Some(theirs)) = persistence
+                .load_session(&session_store_key(session_id))
+                .await
+            && let Ok(theirs) = self.adopt(session_id, theirs)
         {
-            let theirs = self.adopt(theirs);
             if is_fresh(&theirs) {
                 return Ok(theirs.access_token);
             }
@@ -941,17 +997,18 @@ impl SessionStore {
         let Some(persistence) = self.persistence() else {
             return local;
         };
+        let store_key = session_store_key(session_id);
         let remote = if local.is_none() {
             persistence
-                .load_session(session_id)
+                .load_session(&store_key)
                 .await
                 .ok()
                 .flatten()
-                .map(PersistedSession::into_session)
+                .and_then(|persisted| persisted.into_session(session_id).ok())
         } else {
             None
         };
-        if let Err(err) = persistence.delete_session(session_id).await {
+        if let Err(err) = persistence.delete_session(&store_key).await {
             tracing::warn!(error = %err, "could not remove the session from the store");
         }
         local.or(remote)
@@ -1003,6 +1060,174 @@ fn monotonic(at: DateTime<Utc>) -> Instant {
 
 fn chrono_duration(duration: Duration) -> chrono::TimeDelta {
     chrono::TimeDelta::from_std(duration).unwrap_or(chrono::TimeDelta::MAX)
+}
+
+/// What every store key, and every encrypted field, starts with. It names
+/// the format: a key without it is a row from before keys were hashed
+/// (GHSA-2h6r-mgq9-fq5g), which [`SessionPersistence::sweep`] removes.
+pub const STORE_KEY_PREFIX: &str = "v2.";
+
+/// Whether `id` is a store key of the current format, as opposed to the raw
+/// cookie value earlier versions stored rows under.
+pub fn is_store_key(id: &str) -> bool {
+    id.starts_with(STORE_KEY_PREFIX)
+}
+
+const FIELD_ACCESS_TOKEN: &str = "access_token";
+const FIELD_REFRESH_TOKEN: &str = "refresh_token";
+const FIELD_ID_TOKEN: &str = "id_token";
+const FIELD_STATE: &str = "state";
+const FIELD_CODE_VERIFIER: &str = "code_verifier";
+
+/// AES-GCM nonce length, in bytes.
+const NONCE_LEN: usize = 12;
+
+/// Which kind of row a [`Seal`] is for. The two derive unrelated keys, so a
+/// pending login's row is no use as a session's.
+#[derive(Clone, Copy)]
+enum SealKind {
+    Session,
+    Pending,
+}
+
+impl SealKind {
+    fn label(self) -> &'static str {
+        match self {
+            SealKind::Session => "session",
+            SealKind::Pending => "pending",
+        }
+    }
+}
+
+/// How one session or pending login is kept in the store without the store
+/// learning anything that lets its reader act as the user
+/// (GHSA-2h6r-mgq9-fq5g).
+///
+/// Both halves come from the cookie value, which is 32 random bytes that the
+/// server never stores:
+///
+/// - the **store key**, a SHA-256 of it. The row is found by it, and it
+///   cannot be turned back into the cookie value.
+/// - the **encryption key**, another SHA-256 of it under a different label,
+///   so neither can be computed from the other. Each secret field is sealed
+///   with AES-256-GCM under a fresh random nonce, bound to its row and field
+///   name, so a ciphertext moved to another row or field does not open.
+///
+/// So a node that receives the cookie can read the row, with no key to
+/// configure or share, and a reader of the store alone can do neither.
+struct Seal {
+    store_key: String,
+    cipher: Aes256Gcm,
+}
+
+impl Seal {
+    fn new(kind: SealKind, secret: &str) -> Self {
+        let derive = |purpose: &str| {
+            let mut hasher = Sha256::new();
+            hasher.update(format!("hfs-login/v2/{}/{purpose}\0", kind.label()));
+            hasher.update(secret.as_bytes());
+            hasher.finalize()
+        };
+        let store_key = format!(
+            "{STORE_KEY_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(derive("store-key"))
+        );
+        let cipher = Aes256Gcm::new_from_slice(&derive("encryption-key"))
+            .expect("a SHA-256 digest is an AES-256 key");
+        Self { store_key, cipher }
+    }
+
+    fn aad(&self, field: &str) -> Vec<u8> {
+        format!("{}/{field}", self.store_key).into_bytes()
+    }
+
+    fn seal(&self, field: &str, plaintext: &str) -> Result<String, AuthError> {
+        let mut nonce = [0u8; NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: &self.aad(field),
+                },
+            )
+            .map_err(|_| AuthError::InternalError(format!("could not encrypt the {field}")))?;
+        let mut sealed = nonce.to_vec();
+        sealed.extend_from_slice(&ciphertext);
+        Ok(format!(
+            "{STORE_KEY_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(sealed)
+        ))
+    }
+
+    fn seal_opt(&self, field: &str, plaintext: Option<&str>) -> Result<Option<String>, AuthError> {
+        plaintext.map(|value| self.seal(field, value)).transpose()
+    }
+
+    fn open(&self, field: &str, sealed: &str) -> Result<String, AuthError> {
+        let bytes = sealed
+            .strip_prefix(STORE_KEY_PREFIX)
+            .and_then(|encoded| URL_SAFE_NO_PAD.decode(encoded).ok())
+            .filter(|bytes| bytes.len() > NONCE_LEN)
+            .ok_or_else(unreadable_row)?;
+        let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
+        let plaintext = self
+            .cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &self.aad(field),
+                },
+            )
+            .map_err(|_| unreadable_row())?;
+        String::from_utf8(plaintext).map_err(|_| unreadable_row())
+    }
+
+    fn open_opt(&self, field: &str, sealed: Option<&str>) -> Result<Option<String>, AuthError> {
+        sealed.map(|value| self.open(field, value)).transpose()
+    }
+}
+
+/// The key the store holds the session `session_id` (a cookie value) under.
+fn session_store_key(session_id: &str) -> String {
+    Seal::new(SealKind::Session, session_id).store_key
+}
+
+/// A stored row that the cookie value it was looked up with does not open.
+/// Says nothing of the row: the detail would be a key or a ciphertext.
+fn unreadable_row() -> AuthError {
+    AuthError::InternalError("a stored login row could not be decrypted".to_string())
+}
+
+/// `pending`, the login started under the cookie value `pending_id`, as the
+/// store keeps it.
+fn seal_pending(pending_id: &str, pending: &PendingLogin) -> Result<PersistedPending, AuthError> {
+    let seal = Seal::new(SealKind::Pending, pending_id);
+    Ok(PersistedPending {
+        state: seal.seal(FIELD_STATE, &pending.state)?,
+        code_verifier: seal.seal(FIELD_CODE_VERIFIER, &pending.code_verifier)?,
+        next: pending.next.clone(),
+        started_at: wall_clock(pending.started_at),
+        id: seal.store_key,
+    })
+}
+
+/// The pending login the store kept for the cookie value `pending_id`.
+fn open_pending(pending_id: &str, stored: PersistedPending) -> Result<PendingLogin, AuthError> {
+    let seal = Seal::new(SealKind::Pending, pending_id);
+    if stored.id != seal.store_key {
+        return Err(unreadable_row());
+    }
+    Ok(PendingLogin {
+        state: seal.open(FIELD_STATE, &stored.state)?,
+        code_verifier: seal.open(FIELD_CODE_VERIFIER, &stored.code_verifier)?,
+        next: stored.next,
+        started_at: monotonic(stored.started_at),
+        persisted: true,
+    })
 }
 
 /// A store's fixed-width RFC 3339 rendering of `at` (millisecond precision,
@@ -2570,13 +2795,13 @@ mod persistence_tests {
 
         async fn sweep(&self, now: DateTime<Utc>) -> Result<u64, AuthError> {
             let mut removed = 0;
-            Self::lock(&self.sessions).retain(|_, s| {
-                let keep = s.expires_at() >= now;
+            Self::lock(&self.sessions).retain(|id, s| {
+                let keep = s.expires_at() >= now && is_store_key(id);
                 removed += u64::from(!keep);
                 keep
             });
-            Self::lock(&self.pending).retain(|_, p| {
-                let keep = p.expires_at() >= now;
+            Self::lock(&self.pending).retain(|id, p| {
+                let keep = p.expires_at() >= now && is_store_key(id);
                 removed += u64::from(!keep);
                 keep
             });
@@ -2603,9 +2828,10 @@ mod persistence_tests {
             if_version: Option<i64>,
         ) -> Result<SaveOutcome, AuthError> {
             if self.armed.swap(false, Ordering::SeqCst) {
+                let seal = Seal::new(SealKind::Session, "s1");
                 let mut theirs = session.clone();
-                theirs.access_token = "at-theirs".to_string();
-                theirs.refresh_token = Some("rt-theirs".to_string());
+                theirs.access_token = seal.seal(FIELD_ACCESS_TOKEN, "at-theirs")?;
+                theirs.refresh_token = Some(seal.seal(FIELD_REFRESH_TOKEN, "rt-theirs")?);
                 theirs.access_expires_at = Utc::now() + chrono::TimeDelta::minutes(5);
                 self.inner.save_session(&theirs, None).await?;
             }
@@ -2707,9 +2933,9 @@ mod persistence_tests {
             .to_string()
     }
 
+    /// The row another node would have written for the session `id`.
     fn stored(id: &str, access_token: &str, expires_in: Duration) -> PersistedSession {
-        let now = Utc::now();
-        PersistedSession {
+        let session = Session {
             id: id.to_string(),
             principal: SessionPrincipal {
                 subject: "demo-sub".to_string(),
@@ -2720,13 +2946,27 @@ mod persistence_tests {
                 picture: None,
             },
             access_token: access_token.to_string(),
-            access_expires_at: now + chrono_duration(expires_in),
+            access_expires_at: Instant::now() + expires_in,
             refresh_token: Some("rt-1".to_string()),
             id_token: Some("id-1".to_string()),
-            last_seen: now,
-            created_at: now,
-            version: 0,
-        }
+            last_seen: Instant::now(),
+            created_at: Utc::now(),
+        };
+        PersistedSession::from_session(&session, 0).unwrap()
+    }
+
+    /// The store's row for the session `id`, as that session reads it back.
+    async fn row(persistence: &Memory, id: &str) -> Option<(Session, i64)> {
+        let row = persistence
+            .load_session(&session_store_key(id))
+            .await
+            .unwrap()?;
+        let version = row.version;
+        Some((row.into_session(id).expect("opens with its id"), version))
+    }
+
+    fn pending_store_key(pending_id: &str) -> String {
+        Seal::new(SealKind::Pending, pending_id).store_key
     }
 
     async fn mount_code_exchange(server: &MockServer, access_token: &str) {
@@ -2756,7 +2996,7 @@ mod persistence_tests {
         let state = state_of(&authorize_url);
         assert!(
             persistence
-                .load_pending(&pending_id)
+                .load_pending(&pending_store_key(&pending_id))
                 .await
                 .unwrap()
                 .is_some()
@@ -2770,7 +3010,7 @@ mod persistence_tests {
         assert_eq!(session.access_token, "at-1");
         assert!(
             persistence
-                .load_pending(&pending_id)
+                .load_pending(&pending_store_key(&pending_id))
                 .await
                 .unwrap()
                 .is_none()
@@ -2784,15 +3024,7 @@ mod persistence_tests {
             .unwrap_err();
         assert!(err.to_string().contains("already completed"), "{err}");
         assert!(a.get(&session.id).is_none(), "not on A yet");
-        assert_eq!(
-            persistence
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .version,
-            1
-        );
+        assert_eq!(row(&persistence, &session.id).await.unwrap().1, 1);
     }
 
     #[tokio::test]
@@ -2910,12 +3142,7 @@ mod persistence_tests {
         assert_eq!(held.access_token, "at-theirs");
         assert_eq!(held.refresh_token.as_deref(), Some("rt-theirs"));
         assert_eq!(
-            memory
-                .load_session("s1")
-                .await
-                .unwrap()
-                .unwrap()
-                .access_token,
+            row(&memory, "s1").await.unwrap().0.access_token,
             "at-theirs",
             "the loser's tokens never reached the store"
         );
@@ -2943,10 +3170,10 @@ mod persistence_tests {
             AccessOutcome::Token(token) => assert_eq!(token, "at-2"),
             other => panic!("{other:?}"),
         }
-        let row = persistence.load_session("s1").await.unwrap().unwrap();
-        assert_eq!(row.version, 2);
-        assert_eq!(row.access_token, "at-2");
-        assert_eq!(row.refresh_token.as_deref(), Some("rt-2"));
+        let (session, version) = row(&persistence, "s1").await.unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(session.access_token, "at-2");
+        assert_eq!(session.refresh_token.as_deref(), Some("rt-2"));
     }
 
     #[tokio::test]
@@ -2961,7 +3188,7 @@ mod persistence_tests {
         let (endpoint, hint) = here.logout("s1").await.expect("end-session configured");
         assert!(endpoint.ends_with("/logout"));
         assert_eq!(hint.as_deref(), Some("id-1"));
-        assert!(persistence.load_session("s1").await.unwrap().is_none());
+        assert!(row(&persistence, "s1").await.is_none());
         let elsewhere = node(&server, persistence);
         assert!(matches!(
             elsewhere.access_token("s1").await,
@@ -2988,7 +3215,10 @@ mod persistence_tests {
         let _ = here.resolve("s1").await.expect("read through");
         // The user signs out on another node; this node still holds a copy
         // and, its token about to lapse, tries to refresh.
-        persistence.delete_session("s1").await.unwrap();
+        persistence
+            .delete_session(&session_store_key("s1"))
+            .await
+            .unwrap();
         assert!(matches!(
             here.access_token("s1").await,
             AccessOutcome::NoSession
@@ -3014,7 +3244,7 @@ mod persistence_tests {
             .await
             .expect("completes from this node's copy");
         assert_eq!(session.access_token, "at-1");
-        assert!(memory.load_session(&session.id).await.unwrap().is_some());
+        assert!(row(&memory, &session.id).await.is_some());
     }
 
     #[tokio::test]
@@ -3041,7 +3271,7 @@ mod persistence_tests {
         let server = MockServer::start().await;
         let persistence = Arc::new(Memory::default());
         let mut old = PersistedPending {
-            id: "old".to_string(),
+            id: pending_store_key("old"),
             state: "s".to_string(),
             code_verifier: "v".to_string(),
             next: "/ui".to_string(),
@@ -3051,7 +3281,118 @@ mod persistence_tests {
         persistence.save_pending(&old).await.unwrap();
         let here = node(&server, persistence.clone());
         here.begin("/ui").await;
-        assert!(persistence.load_pending("old").await.unwrap().is_none());
+        assert!(
+            persistence
+                .load_pending(&pending_store_key("old"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// GHSA-2h6r-mgq9-fq5g: what a reader of the store sees of a login. No
+    /// row is keyed by a cookie value, and no row holds a token, the `state`
+    /// or the PKCE verifier in the clear.
+    #[tokio::test]
+    async fn the_store_holds_no_cookie_value_and_no_token_in_the_clear() {
+        let server = MockServer::start().await;
+        mount_code_exchange(&server, "at-s3cret").await;
+        let persistence = Arc::new(Memory::default());
+        let here = node(&server, persistence.clone());
+
+        let (pending_id, authorize_url) = here.begin("/ui").await;
+        let state = state_of(&authorize_url);
+        let pending_dump = serde_json::to_string(&*Memory::lock(&persistence.pending)).unwrap();
+        assert!(!pending_dump.contains(&pending_id), "{pending_dump}");
+        assert!(!pending_dump.contains(&state), "{pending_dump}");
+        let verifier = read(&here.pending)[&pending_id].code_verifier.clone();
+        assert!(!pending_dump.contains(&verifier), "{pending_dump}");
+
+        let (session, _) = here
+            .complete(&pending_id, &state, "the-code")
+            .await
+            .unwrap();
+        let dump = serde_json::to_string(&*Memory::lock(&persistence.sessions)).unwrap();
+        assert!(dump.contains("demo-sub"), "the row is there: {dump}");
+        for secret in [
+            session.id.as_str(),
+            "at-s3cret",
+            "rt-1",
+            session.id_token.as_deref().unwrap(),
+        ] {
+            assert!(!dump.contains(secret), "{secret} is in the store: {dump}");
+        }
+        assert!(
+            Memory::lock(&persistence.sessions)
+                .keys()
+                .all(|key| is_store_key(key))
+        );
+
+        // The row still serves the cookie's owner, on any node.
+        let elsewhere = node(&server, persistence.clone());
+        match elsewhere.access_token(&session.id).await {
+            AccessOutcome::Token(token) => assert_eq!(token, "at-s3cret"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A row read out of the store is no cookie: presenting its key, or
+    /// another session's id, resolves nothing and opens nothing.
+    #[tokio::test]
+    async fn a_stored_row_does_not_resolve_as_a_cookie_or_open_for_another_session() {
+        let server = MockServer::start().await;
+        let persistence = Arc::new(Memory::default());
+        let row = stored("s1", "at-1", Duration::from_secs(300));
+        persistence.save_session(&row, None).await.unwrap();
+        let here = node(&server, persistence.clone());
+        assert!(matches!(
+            here.access_token(&row.id).await,
+            AccessOutcome::NoSession
+        ));
+
+        // The same row filed under another session's key: the tokens were
+        // sealed for `s1`, so `s2` does not get them.
+        let mut moved = row.clone();
+        moved.id = session_store_key("s2");
+        persistence.save_session(&moved, None).await.unwrap();
+        assert!(matches!(
+            here.access_token("s2").await,
+            AccessOutcome::NoSession
+        ));
+        assert!(row.clone().into_session("s2").is_err());
+
+        // Ciphertexts do not move between fields either.
+        let mut swapped = row.clone();
+        swapped.access_token = row.refresh_token.clone().unwrap();
+        assert!(swapped.into_session("s1").is_err());
+        assert_eq!(row.into_session("s1").unwrap().access_token, "at-1");
+    }
+
+    /// Rows from before the fix, keyed by the raw cookie value with tokens in
+    /// the clear, are neither served nor kept.
+    #[tokio::test]
+    async fn rows_from_before_the_fix_are_not_served_and_are_swept() {
+        let server = MockServer::start().await;
+        let persistence = Arc::new(Memory::default());
+        let mut legacy = stored("s1", "at-1", Duration::from_secs(300));
+        legacy.id = "raw-cookie-value".to_string();
+        legacy.access_token = "at-plain".to_string();
+        persistence.save_session(&legacy, None).await.unwrap();
+        persistence
+            .save_session(&stored("s1", "at-1", Duration::from_secs(300)), None)
+            .await
+            .unwrap();
+        let here = node(&server, persistence.clone());
+        assert!(matches!(
+            here.access_token("raw-cookie-value").await,
+            AccessOutcome::NoSession
+        ));
+        here.sweep().await;
+        let keys: Vec<String> = Memory::lock(&persistence.sessions)
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(keys, vec![session_store_key("s1")]);
     }
 
     #[test]
@@ -3073,7 +3414,7 @@ mod persistence_tests {
             last_seen: Instant::now() - Duration::from_secs(60),
             created_at: Utc::now(),
         };
-        let persisted = PersistedSession::from_session(&session, 3);
+        let persisted = PersistedSession::from_session(&session, 3).unwrap();
         let json = serde_json::to_string(&persisted).unwrap();
         assert!(
             !json.contains("\"version\""),
@@ -3082,7 +3423,9 @@ mod persistence_tests {
         let back: PersistedSession = serde_json::from_str(&json).unwrap();
         assert_eq!(back.version, 0);
         assert_eq!(back.principal, session.principal);
-        let restored = back.into_session();
+        let restored = back.into_session("s1").unwrap();
+        assert_eq!(restored.id, "s1");
+        assert_eq!(restored.access_token, "at");
         let expires_in = restored
             .access_expires_at
             .saturating_duration_since(Instant::now());

@@ -340,6 +340,73 @@ fn test_xml_serialize_with_narrative() -> Result<()> {
     Ok(())
 }
 
+fn narrative_resource(div: &str) -> ResourceWithNarrative {
+    ResourceWithNarrative {
+        resource_type: "Patient".to_string(),
+        text: Some(Text {
+            status: "generated".to_string(),
+            div: div.to_string(),
+        }),
+    }
+}
+
+/// The narrative is the one string written as markup, so a stored `div` must
+/// not be able to add a script to the document (GHSA-h2vw-29cv-v5v5).
+#[test]
+fn test_xml_serialize_narrative_drops_scripts_and_handlers() -> Result<()> {
+    let xml = to_xml_string(&narrative_resource(
+        "<div xmlns=\"http://www.w3.org/1999/xhtml\"><p onclick=\"alert(1)\">Hello</p>\
+         <script>fetch('/Patient')</script>\
+         <a href=\"javascript:alert(1)\">link</a>\
+         <img src=\"x\" onerror=\"alert(1)\"/></div>",
+    ))?;
+
+    assert!(
+        xml.contains(
+            "<text><status value=\"generated\"/>\
+             <div xmlns=\"http://www.w3.org/1999/xhtml\"><p>Hello</p><a>link</a><img src=\"x\"/></div></text>"
+        ),
+        "{xml}"
+    );
+    Ok(())
+}
+
+/// A `div` value cannot close `<text>` and write elements of the resource, or
+/// put a document type or processing instruction into the document. What is
+/// not a single XHTML `div` is written as text.
+#[test]
+fn test_xml_serialize_narrative_cannot_leave_the_div() -> Result<()> {
+    for div in [
+        "</div></text><active value=\"true\"/><text><div>",
+        "<div xmlns=\"http://www.w3.org/1999/xhtml\">a</div><active value=\"true\"/>",
+        "<!DOCTYPE x [<!ENTITY e \"v\">]><div>&e;</div>",
+        "<?xml-stylesheet href=\"https://evil.example/x.xsl\"?><div/>",
+        "<script xmlns=\"http://www.w3.org/1999/xhtml\">alert(1)</script>",
+        "<div><p>unclosed",
+    ] {
+        let xml = to_xml_string(&narrative_resource(div))?;
+
+        // The only elements of the document are the ones the serializer
+        // writes itself.
+        let mut reader = quick_xml::Reader::from_str(&xml);
+        let mut elements = Vec::new();
+        loop {
+            match reader.read_event().expect("well-formed document") {
+                quick_xml::events::Event::Eof => break,
+                quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e) => {
+                    elements.push(String::from_utf8(e.name().as_ref().to_vec()).unwrap());
+                }
+                quick_xml::events::Event::PI(_) | quick_xml::events::Event::DocType(_) => {
+                    panic!("declaration from the narrative in {xml}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(elements, ["Patient", "text", "status", "div"], "{xml}");
+    }
+    Ok(())
+}
+
 #[test]
 fn test_xml_roundtrip_with_narrative() -> Result<()> {
     let original = ResourceWithNarrative {

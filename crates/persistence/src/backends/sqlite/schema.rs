@@ -318,6 +318,7 @@ pub fn initialize_schema(conn: &Connection) -> StorageResult<()> {
     // self-heals such databases and is a no-op for correctly-migrated ones.
     ensure_tenants_table(conn)?;
     ensure_search_index_dirty_table(conn)?;
+    scrub_finished_manifest_fetch_secrets(conn)?;
 
     // Self-heal after a bulk index rebuild that never finished (see
     // `ensure_search_value_indexes`). A healthy database creates nothing.
@@ -329,6 +330,34 @@ pub fn initialize_schema(conn: &Connection) -> StorageResult<()> {
         );
     }
 
+    Ok(())
+}
+
+/// Drops the fetch credentials (`fileRequestHeader` values, the
+/// `fileEncryptionKey`) of every `$bulk-submit` manifest that is no longer
+/// pending or processing (GHSA-g93p-8hm6-4f25).
+///
+/// A manifest now loses them as it reaches a terminal state. This clears the
+/// rows that finished under an earlier build, where they stayed, in plain
+/// JSON, for as long as the submission was retained. Run on every startup
+/// rather than as a versioned migration, so it needs no `SCHEMA_VERSION` bump;
+/// once clean it matches nothing.
+fn scrub_finished_manifest_fetch_secrets(conn: &Connection) -> StorageResult<()> {
+    let scrubbed = conn
+        .execute(
+            "UPDATE bulk_manifests
+             SET file_request_headers = NULL, file_encryption_key = NULL
+             WHERE status NOT IN ('pending', 'processing')
+               AND (file_request_headers IS NOT NULL OR file_encryption_key IS NOT NULL)",
+            [],
+        )
+        .map_err(|e| migration_err(format!("scrub finished manifest fetch credentials: {e}")))?;
+    if scrubbed > 0 {
+        tracing::info!(
+            manifests = scrubbed,
+            "Removed the stored file request headers and file encryption keys of finished $bulk-submit manifests"
+        );
+    }
     Ok(())
 }
 

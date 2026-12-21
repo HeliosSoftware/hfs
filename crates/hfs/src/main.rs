@@ -2341,6 +2341,16 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(1);
     }
 
+    // The key $bulk-submit fetch credentials are sealed under at rest
+    // (GHSA-g93p-8hm6-4f25), installed before any handler or worker can store
+    // or claim a manifest. `validate()` has already refused unusable material.
+    if let Err(error) = helios_persistence::core::bulk_submit_secrets::configure(
+        config.bulk_submit.secrets_key.as_deref(),
+    ) {
+        eprintln!("Configuration error: HFS_BULK_SUBMIT_SECRETS_KEY {error}");
+        std::process::exit(1);
+    }
+
     let mut env_value_errors = AuditConfig::env_value_errors();
     env_value_errors.extend(env_values::startup_env_value_errors(|name| {
         std::env::var(name).ok()

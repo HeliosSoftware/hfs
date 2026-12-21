@@ -63,6 +63,7 @@ use crate::core::bulk_submit::{
 use crate::core::bulk_submit_publication::{
     ManifestPublicationResult, ManifestPublicationStatus, canonical_publication_files,
 };
+use crate::core::bulk_submit_secrets::{self, FetchSecretScope};
 use crate::core::bulk_submit_worker::{
     ManifestFetchParams, ManifestLease, ManifestWorkerView, PollTokenTarget, SubmitClaimStrategy,
     SubmitFileRecord, SubmitFileRow, SubmitWorkerStorage,
@@ -106,6 +107,21 @@ pub(super) fn internal_error(message: impl Into<String>) -> StorageError {
 
 /// Builds a `LeaseError::LeaseLost` for a submit manifest (the shared variant
 /// carries an `ExportJobId`, so we encode `submission/manifest` into it).
+/// The scope a manifest's fetch credentials are sealed for
+/// (GHSA-g93p-8hm6-4f25).
+fn fetch_secret_scope<'a>(
+    tenant: &'a TenantContext,
+    id: &'a SubmissionId,
+    manifest_id: &'a str,
+) -> FetchSecretScope<'a> {
+    FetchSecretScope {
+        tenant: tenant.tenant_id().as_str(),
+        submitter: &id.submitter,
+        submission_id: &id.submission_id,
+        manifest_id,
+    }
+}
+
 fn lease_lost(lease: &ManifestLease) -> LeaseError {
     LeaseError::LeaseLost {
         job_id: ExportJobId::from_string(format!("{}/{}", lease.submission_id, lease.manifest_id)),
@@ -357,7 +373,7 @@ impl S3Backend {
             &id.submission_id,
             &state.manifest.manifest_id,
         );
-        let payload = self.serialize_json(state)?;
+        let payload = self.serialize_json(state.for_storage().as_ref())?;
         // No ETag means the object was absent when read, so the write must fail
         // if anyone created it since.
         let (if_match, if_none_match) = match etag {
@@ -1108,21 +1124,37 @@ impl SubmitWorkerStorage for S3Backend {
             .map_err(LeaseError::Storage)?
             .and_then(|(submission, _)| submission.owner_subject);
 
+        // Sealed at rest (GHSA-g93p-8hm6-4f25); a value that does not open
+        // fails the manifest rather than fetching without it. A state object
+        // written before sealing carries the values in the clear instead.
+        let sealed = state.sealed_file_request_headers.is_some()
+            || state.sealed_file_encryption_key.is_some();
+        let mut secrets = bulk_submit_secrets::open_fetch_secrets(
+            &fetch_secret_scope(&lease.tenant, &lease.submission_id, &lease.manifest_id),
+            state.sealed_file_request_headers.as_deref(),
+            state.sealed_file_encryption_key.as_deref(),
+        );
+        if !sealed {
+            secrets.file_request_headers = state.file_request_headers;
+            secrets.file_encryption_key = state.file_encryption_key;
+        }
+
         Ok(ManifestWorkerView {
             manifest_id: lease.manifest_id.clone(),
             manifest_url: state.manifest.manifest_url.clone(),
             fhir_base_url: state.fhir_base_url.clone(),
             fhir_version: fhir_version_from_output_format(state.output_format.as_deref()),
             output_format: state.output_format,
-            file_request_headers: state.file_request_headers,
+            file_request_headers: secrets.file_request_headers,
             oauth_metadata_urls: state.oauth_metadata_urls,
-            file_encryption_key: state.file_encryption_key,
+            file_encryption_key: secrets.file_encryption_key,
             import_directives: state.import_directives,
             metadata: state.submission_metadata,
             last_processed_line: state.last_processed_line,
             file_resume_lines: Vec::new(),
             completed_output_files: state.completed_output_files,
             owner_subject,
+            fetch_secrets_error: secrets.error,
         })
     }
 
@@ -1312,6 +1344,13 @@ impl SubmitWorkerStorage for S3Backend {
         params: ManifestFetchParams<'_>,
     ) -> StorageResult<()> {
         let location = self.tenant_location(tenant)?;
+        // Never stored in the clear (GHSA-g93p-8hm6-4f25).
+        let sealed = bulk_submit_secrets::seal_fetch_secrets(
+            &fetch_secret_scope(tenant, id, manifest_id),
+            params.file_request_headers,
+            params.file_encryption_key,
+        )
+        .map_err(|e| internal_error(format!("seal manifest fetch credentials: {e}")))?;
 
         for attempt in 0..CAS_ATTEMPTS {
             if attempt > 0 {
@@ -1331,9 +1370,11 @@ impl SubmitWorkerStorage for S3Backend {
 
             state.fhir_base_url = params.fhir_base_url.map(str::to_string);
             state.output_format = params.output_format.map(str::to_string);
-            state.file_request_headers = params.file_request_headers.to_vec();
+            state.file_request_headers = Vec::new();
+            state.sealed_file_request_headers = sealed.file_request_headers.clone();
             state.oauth_metadata_urls = params.oauth_metadata_urls.to_vec();
-            state.file_encryption_key = params.file_encryption_key.cloned();
+            state.file_encryption_key = None;
+            state.sealed_file_encryption_key = sealed.file_encryption_key.clone();
             state.import_directives = params.import_directives.to_vec();
             state.submission_metadata = params.metadata.to_vec();
 
