@@ -91,6 +91,14 @@ fn check_scalar_params(params: &[Value], allow_vcl_url: bool) -> Result<(), HtsE
                 "The name of parameter {index} is longer than {MAX_SCALAR_PARAM_BYTES} bytes"
             )));
         }
+        if let Some(key) = non_primitive_typed_value(param) {
+            return Err(HtsError::InvalidRequest(match name {
+                Some(name) => {
+                    format!("Parameter '{name}' carries a {key} that is not a JSON primitive")
+                }
+                None => format!("Parameter {index} carries a {key} that is not a JSON primitive"),
+            }));
+        }
         let exceeded = match name {
             Some("url") if allow_vcl_url => vcl_url_param_exceeded_limit(param),
             _ => None,
@@ -140,6 +148,31 @@ fn has_oversized_scalar(value: &Value) -> bool {
             key.len() > MAX_SCALAR_PARAM_BYTES || (!exempt && has_oversized_scalar(child))
         }),
         _ => false,
+    }
+}
+
+/// Keys whose value must be a JSON number or boolean. Their value is read as
+/// text by [`extract_any_string_value`], so an array or object under one of
+/// them would be serialised whole and escape [`MAX_SCALAR_PARAM_BYTES`],
+/// which bounds each nested string but not their total.
+const NON_STRING_PRIMITIVE_KEYS: [&str; 3] = ["valueBoolean", "valueInteger", "valueDecimal"];
+
+/// The first key of [`NON_STRING_PRIMITIVE_KEYS`] anywhere in `value` (inline
+/// resources excepted) that carries an array or an object, if any.
+fn non_primitive_typed_value(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Array(items) => items.iter().find_map(non_primitive_typed_value),
+        Value::Object(map) => map.iter().find_map(|(key, child)| {
+            if key == "resource" && is_inline_resource(child) {
+                return None;
+            }
+            let typed = NON_STRING_PRIMITIVE_KEYS
+                .into_iter()
+                .find(|k| k == key)
+                .filter(|_| child.is_array() || child.is_object());
+            typed.or_else(|| non_primitive_typed_value(child))
+        }),
+        _ => None,
     }
 }
 
@@ -262,9 +295,11 @@ fn extract_any_string_value(param: &Value) -> Option<String> {
         }
     }
 
-    // For non-string primitives (boolean, integer, decimal) convert to string.
-    for key in &["valueBoolean", "valueInteger", "valueDecimal"] {
-        if let Some(v) = param.get(key) {
+    // For non-string primitives (boolean, integer, decimal) convert to string,
+    // but only when the value really is a JSON number or boolean: anything
+    // else would be serialised whole and escape the scalar length limit.
+    for key in NON_STRING_PRIMITIVE_KEYS {
+        if let Some(v) = param.get(key).filter(|v| v.is_number() || v.is_boolean()) {
             return Some(v.to_string());
         }
     }
@@ -337,7 +372,7 @@ fn assemble_coding_from_parts(parts: &[Value]) -> Option<Value> {
         }
         if let Some(s) = extract_any_string_value(part) {
             obj.insert(name.to_string(), Value::String(s));
-        } else if let Some(v) = part.get("valueBoolean") {
+        } else if let Some(v) = part.get("valueBoolean").filter(|v| v.is_boolean()) {
             obj.insert(name.to_string(), v.clone());
         }
     }
@@ -716,6 +751,155 @@ mod tests {
             "resource": {"resourceType": "Coding", "system": "http://example.org", "code": too_long()}
         })];
         assert!(rejection(&params).contains("'coding'"));
+    }
+
+    #[test]
+    fn scalar_limit_refuses_the_issue_3995_payload() {
+        // Many strings, each under the limit, under a non-string primitive key.
+        let chunk = "x".repeat(MAX_SCALAR_PARAM_BYTES);
+        let params = vec![
+            json!({"name": "url", "valueUri": "http://example.org/vs"}),
+            json!({"name": "filter", "valueInteger": [chunk.clone(), chunk.clone(), chunk]}),
+        ];
+        let message = rejection(&params);
+        assert!(message.contains("'filter'"), "{message}");
+        assert!(message.contains("valueInteger"), "{message}");
+        assert!(message.len() < 200, "the value must not be echoed");
+        let message = match ensure_value_set_scalar_params_within_limit(&params) {
+            Err(HtsError::InvalidRequest(message)) => message,
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        };
+        assert!(message.contains("'filter'"), "{message}");
+    }
+
+    #[test]
+    fn scalar_limit_refuses_arrays_and_objects_under_every_non_string_primitive_key() {
+        for key in ["valueBoolean", "valueInteger", "valueDecimal"] {
+            for value in [json!(["a"]), json!([]), json!({"a": "b"}), json!({})] {
+                let mut param = serde_json::Map::new();
+                param.insert("name".into(), json!("count"));
+                param.insert(key.into(), value.clone());
+                let message = rejection(&[Value::Object(param)]);
+                assert!(message.contains("'count'"), "{key} {value}: {message}");
+                assert!(message.contains(key), "{key} {value}: {message}");
+            }
+        }
+        let unnamed = vec![json!({"valueDecimal": [1, 2]})];
+        assert!(rejection(&unnamed).contains("Parameter 0"));
+    }
+
+    #[test]
+    fn scalar_limit_refuses_a_non_primitive_value_inside_a_part() {
+        let params = vec![json!({
+            "name": "coding",
+            "part": [
+                {"name": "system", "valueUri": "http://example.org"},
+                {"name": "code", "valueInteger": ["a", "b"]}
+            ]
+        })];
+        assert!(rejection(&params).contains("'coding'"));
+
+        let nested = vec![json!({
+            "name": "property",
+            "part": [{"name": "value", "part": [{"name": "x", "valueBoolean": {"a": 1}}]}]
+        })];
+        assert!(rejection(&nested).contains("'property'"));
+    }
+
+    #[test]
+    fn scalar_limit_refuses_a_non_primitive_value_beside_a_vcl_url() {
+        let params = vec![json!({
+            "name": "url",
+            "valueUri": vcl_url(9000),
+            "valueInteger": ["a"]
+        })];
+        assert!(ensure_value_set_scalar_params_within_limit(&params).is_err());
+    }
+
+    #[test]
+    fn scalar_limit_accepts_primitives_and_strings_under_non_string_keys() {
+        let params = vec![
+            json!({"name": "count", "valueInteger": 10}),
+            json!({"name": "hierarchical", "valueBoolean": false}),
+            json!({"name": "score", "valueDecimal": 1.5}),
+            // A string is bounded by the ordinary limit; it is ignored on read.
+            json!({"name": "offset", "valueInteger": "10"}),
+            json!({"name": "excludeNested", "valueBoolean": null}),
+        ];
+        assert!(ensure_scalar_params_within_limit(&params).is_ok());
+    }
+
+    #[test]
+    fn scalar_limit_leaves_non_primitive_values_in_inline_resources_alone() {
+        let params = vec![json!({
+            "name": "tx-resource",
+            "resource": {
+                "resourceType": "CodeSystem",
+                "extension": [{"url": "http://example.org", "valueInteger": ["a"]}]
+            }
+        })];
+        assert!(ensure_scalar_params_within_limit(&params).is_ok());
+
+        let coding = vec![json!({
+            "name": "coding",
+            "resource": {"resourceType": "Coding", "code": "a", "valueInteger": ["a"]}
+        })];
+        assert!(rejection(&coding).contains("'coding'"));
+    }
+
+    #[test]
+    fn find_str_param_reads_numbers_and_booleans_as_text() {
+        let params = vec![
+            json!({"name": "count", "valueInteger": 10}),
+            json!({"name": "hierarchical", "valueBoolean": true}),
+            json!({"name": "score", "valueDecimal": 1.5}),
+        ];
+        assert_eq!(find_str_param(&params, "count").as_deref(), Some("10"));
+        assert_eq!(
+            find_str_param(&params, "hierarchical").as_deref(),
+            Some("true")
+        );
+        assert_eq!(find_str_param(&params, "score").as_deref(), Some("1.5"));
+    }
+
+    #[test]
+    fn find_str_param_ignores_other_shapes_under_non_string_keys() {
+        for key in ["valueBoolean", "valueInteger", "valueDecimal"] {
+            for value in [
+                json!(["a", "b"]),
+                json!({"a": "b"}),
+                json!("10"),
+                Value::Null,
+            ] {
+                let mut param = serde_json::Map::new();
+                param.insert("name".into(), json!("filter"));
+                param.insert(key.into(), value.clone());
+                let params = vec![Value::Object(param)];
+                assert_eq!(find_str_param(&params, "filter"), None, "{key} {value}");
+                assert!(
+                    collect_str_params(&params, "filter").is_empty(),
+                    "{key} {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_coding_part_keeps_only_a_real_boolean() {
+        let parts = vec![
+            json!({"name": "code", "valueCode": "a"}),
+            json!({"name": "display", "valueInteger": ["x"]}),
+            json!({"name": "userSelected", "valueBoolean": ["x"]}),
+        ];
+        let coding = assemble_coding_from_parts(&parts).expect("a coding with a code");
+        assert_eq!(coding, json!({"code": "a"}));
+
+        let parts = vec![
+            json!({"name": "code", "valueCode": "a"}),
+            json!({"name": "userSelected", "valueBoolean": true}),
+        ];
+        let coding = assemble_coding_from_parts(&parts).expect("a coding with a code");
+        assert_eq!(coding["userSelected"], json!("true"));
     }
 
     fn vcl_url(len: usize) -> String {

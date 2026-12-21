@@ -150,6 +150,65 @@ async fn each_operation_refuses_an_over_long_scalar_in_a_post_body() {
 }
 
 #[tokio::test]
+async fn each_operation_refuses_an_array_or_object_under_a_non_string_primitive_key() {
+    // #3995: each string is under the limit, but the value used as text is not.
+    let app = seeded_app().await;
+    let chunk = "x".repeat(MAX_SCALAR_PARAM_BYTES);
+    let chunks = json!([chunk.clone(), chunk.clone(), chunk]);
+    let cases: Vec<(&str, &str, Value)> = vec![
+        (
+            "/ValueSet/$expand",
+            "filter",
+            json!([
+                {"name": "url", "valueUri": bundles::LIMBS_VS_URL},
+                {"name": "filter", "valueInteger": chunks}
+            ]),
+        ),
+        (
+            "/ValueSet/$expand",
+            "count",
+            json!([
+                {"name": "url", "valueUri": bundles::LIMBS_VS_URL},
+                {"name": "count", "valueDecimal": {"a": "b"}}
+            ]),
+        ),
+        (
+            "/CodeSystem/$lookup",
+            "code",
+            json!([
+                {"name": "system", "valueUri": bundles::ANATOMY_CS_URL},
+                {"name": "code", "valueBoolean": ["arm"]}
+            ]),
+        ),
+        (
+            "/ValueSet/$validate-code",
+            "coding",
+            json!([
+                {"name": "url", "valueUri": bundles::LIMBS_VS_URL},
+                {"name": "coding", "part": [
+                    {"name": "system", "valueUri": bundles::ANATOMY_CS_URL},
+                    {"name": "code", "valueInteger": ["arm"]}
+                ]}
+            ]),
+        ),
+        (
+            "/ConceptMap/$translate",
+            "code",
+            json!([
+                {"name": "url", "valueUri": bundles::CM_URL_R4},
+                {"name": "system", "valueUri": bundles::ANATOMY_CS_URL},
+                {"name": "code", "valueInteger": ["arm"]}
+            ]),
+        ),
+    ];
+
+    for (path, param, parameter) in cases {
+        let (status, body) = app.post_fhir(path, parameters(parameter)).await;
+        assert_refused(status, &body, param, &format!("POST {path} ({param})"));
+    }
+}
+
+#[tokio::test]
 async fn query_string_parameters_are_refused_too() {
     let app = seeded_app().await;
     let long = too_long();
