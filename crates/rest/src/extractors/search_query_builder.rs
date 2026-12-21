@@ -10,9 +10,9 @@ use helios_persistence::search::{
     split_unescaped_commas, validate_modifier,
 };
 use helios_persistence::types::{
-    CompositeSearchComponent, ContainedMode, ContainedReturn, IncludeDirective, IncludeType,
-    ReverseChainedParameter, SearchModifier, SearchParamType, SearchParameter, SearchQuery,
-    SearchValue, SortDirective, SummaryMode, TotalMode,
+    ChainConfig, CompositeSearchComponent, ContainedMode, ContainedReturn, IncludeDirective,
+    IncludeType, ReverseChainedParameter, SearchModifier, SearchParamType, SearchParameter,
+    SearchQuery, SearchValue, SortDirective, SummaryMode, TotalMode,
 };
 
 use super::SearchParams;
@@ -452,29 +452,64 @@ fn is_known_param(resource_type: &str, code: &str, registry: &SearchParameterReg
 /// `Type:reference-param:search-param[:modifier-or-value]`, the part after
 /// `_has:` — is known on its source type, at every nesting level.
 ///
-/// A malformed chain or an unknown source type counts as known here:
-/// [`parse_has_level`] refuses those with a more specific error.
+/// A malformed chain, an unknown source type or a chain nested deeper than
+/// [`max_has_depth`] counts as known here: [`parse_has_level`] refuses those
+/// with a more specific error. The levels are walked in a loop, not by
+/// recursion, so a key nested thousands of levels deep cannot exhaust the
+/// stack (#4002).
 fn has_params_known(chain: &str, registry: &SearchParameterRegistry) -> bool {
-    let parts: Vec<&str> = chain.splitn(3, ':').collect();
-    let [source_type, reference_param, rest] = parts[..] else {
-        return true;
-    };
-    // No parameters at all: not a resource type (or a misspelt one), which the
-    // parser names as such rather than as an unknown parameter.
-    if registry.get_all_params(source_type).is_empty() {
-        return true;
+    let max_depth = max_has_depth();
+    let mut chain = chain;
+    let mut depth = 1;
+    loop {
+        let parts: Vec<&str> = chain.splitn(3, ':').collect();
+        let [source_type, reference_param, rest] = parts[..] else {
+            return true;
+        };
+        // No parameters at all: not a resource type (or a misspelt one), which
+        // the parser names as such rather than as an unknown parameter.
+        if registry.get_all_params(source_type).is_empty() {
+            return true;
+        }
+        if !is_known_param(source_type, reference_param, registry) {
+            return false;
+        }
+        if let Some(inner) = rest.strip_prefix("_has:") {
+            if depth >= max_depth {
+                // Too deep: the parser refuses the key with its own error.
+                return true;
+            }
+            chain = inner;
+            depth += 1;
+            continue;
+        }
+        // The search parameter, without its modifier (or, in the
+        // `_has=Type:ref:param:value` form, its value).
+        let search_param = rest.split(':').next().unwrap_or(rest);
+        let search_param = search_param.split('.').next().unwrap_or(search_param);
+        return is_known_param(source_type, search_param, registry);
     }
-    if !is_known_param(source_type, reference_param, registry) {
-        return false;
+}
+
+/// Most levels of `_has` nesting a search may carry: the persistence layer's
+/// [`ChainConfig::max_reverse_depth`]. Checked while the key is read, before
+/// the nested chain is built, so that a key nested thousands of levels deep is
+/// refused before anything recurses over it (#4002).
+fn max_has_depth() -> usize {
+    ChainConfig::default().max_reverse_depth
+}
+
+/// Longest prefix of a too-deep `_has` key that its error repeats: such a key
+/// can run to megabytes, and the error names the parameter it refuses.
+const MAX_ECHOED_KEY_CHARS: usize = 100;
+
+/// `key`, cut to [`MAX_ECHOED_KEY_CHARS`] characters with a trailing `…` when
+/// it is longer.
+fn echoed_key(key: &str) -> String {
+    match key.char_indices().nth(MAX_ECHOED_KEY_CHARS) {
+        Some((at, _)) => format!("{}…", &key[..at]),
+        None => key.to_string(),
     }
-    if let Some(inner) = rest.strip_prefix("_has:") {
-        return has_params_known(inner, registry);
-    }
-    // The search parameter, without its modifier (or, in the
-    // `_has=Type:ref:param:value` form, its value).
-    let search_param = rest.split(':').next().unwrap_or(rest);
-    let search_param = search_param.split('.').next().unwrap_or(search_param);
-    is_known_param(source_type, search_param, registry)
 }
 
 /// The search-parameter type a `_sort` key is sorted by, or `None` when it
@@ -812,7 +847,7 @@ fn parse_chain_in<'a>(
                         .to_string(),
                 });
             }
-            parse_has_level(name, rest, value, types)?.map(Box::new)
+            parse_has_level(name, rest, value, types, 1)?.map(Box::new)
         } else {
             None
         };
@@ -923,17 +958,20 @@ fn parse_has_parameter_in(
     value: &str,
     types: TypeScope,
 ) -> Result<Option<ReverseChainedParameter>, RestError> {
-    parse_has_level(name, name, value, types)
+    parse_has_level(name, name, value, types, 1)
 }
 
 /// One level of a `_has` key. `name` is this level (`_has:C:d:code` for the
 /// inner level of `_has:A:b:_has:C:d:code`); `key` is the whole key as the
-/// client wrote it, which is what every error names.
+/// client wrote it, which is what every error names. `depth` is this level's,
+/// 1 for the outermost: a level that would nest past [`max_has_depth`] is
+/// refused before it recurses, so the recursion is bounded (#4002).
 fn parse_has_level(
     key: &str,
     name: &str,
     value: &str,
     types: TypeScope,
+    depth: usize,
 ) -> Result<Option<ReverseChainedParameter>, RestError> {
     // Handle both _has:... format and _has key with value containing the chain
     let chain_str = if name == "_has" {
@@ -1009,8 +1047,15 @@ fn parse_has_level(
     // Everything after `source_type:reference_param:` is itself a `_has:...`
     // expression, which we parse recursively.
     if search_param == "_has" {
+        let max_depth = max_has_depth();
+        if depth >= max_depth {
+            return Err(RestError::InvalidParameter {
+                param: echoed_key(key),
+                message: format!("_has is nested more than the maximum of {max_depth} levels"),
+            });
+        }
         let inner = &chain_str[parts[0].len() + parts[1].len() + 2..];
-        let nested = parse_has_level(key, inner, value, types)?;
+        let nested = parse_has_level(key, inner, value, types, depth + 1)?;
         if let Some(nested_chain) = nested {
             return Ok(Some(ReverseChainedParameter::nested(
                 source_type,
@@ -2041,6 +2086,114 @@ mod tests {
             Some("prac-1")
         );
         assert!(inner.is_terminal());
+    }
+
+    /// `levels` levels of `_has:Observation:subject:` in front of `code`.
+    fn nested_has_key(levels: usize) -> String {
+        format!("{}code", "_has:Observation:subject:".repeat(levels))
+    }
+
+    /// Levels of nesting a key that overflowed the 2 MiB worker stack used to
+    /// carry (#4002). Tests run on threads of that same default size.
+    const DEEP_LEVELS: usize = 50_000;
+
+    fn assert_too_deep(result: Result<Option<ReverseChainedParameter>, RestError>) {
+        match result {
+            Err(RestError::InvalidParameter { param, message }) => {
+                assert!(
+                    message.contains(&format!("maximum of {} levels", max_has_depth())),
+                    "{message}"
+                );
+                assert!(param.chars().count() <= MAX_ECHOED_KEY_CHARS + 1, "{param}");
+            }
+            other => panic!("expected InvalidParameter, got {other:?}"),
+        }
+    }
+
+    /// #4002: `_has` nesting up to the persistence limit parses, one level
+    /// more is refused while the key is read.
+    #[test]
+    fn test_has_nesting_is_bounded_at_the_maximum() {
+        let max = max_has_depth();
+        assert_eq!(max, ChainConfig::default().max_reverse_depth);
+
+        let chain = parse_has_parameter(&nested_has_key(max), "x")
+            .unwrap()
+            .expect("chain at the limit parses");
+        assert_eq!(chain.depth(), max);
+
+        assert_too_deep(parse_has_parameter(&nested_has_key(max + 1), "x"));
+
+        // The `_has=Type:ref:param:value` form counts its levels the same way.
+        // (Its inner levels read the value's tail as a modifier, so a nested
+        // value form does not parse at any depth; only the bound is checked.)
+        let value_form = format!(
+            "{}Observation:subject:code:x",
+            "Observation:subject:_has:".repeat(max)
+        );
+        assert_too_deep(parse_has_parameter("_has", &value_form));
+    }
+
+    /// #4002: a key nested tens of thousands of levels deep is refused with a
+    /// 400 instead of overflowing the stack and aborting the server, through
+    /// every way into the parser.
+    #[test]
+    fn test_deeply_nested_has_is_refused_without_overflow() {
+        let key = nested_has_key(DEEP_LEVELS);
+
+        assert_too_deep(parse_has_parameter(&key, "x"));
+
+        // The `_has=` form, the nesting carried in the value.
+        let value = format!(
+            "{}Observation:subject:code:x",
+            "Observation:subject:_has:".repeat(DEEP_LEVELS)
+        );
+        assert_too_deep(parse_has_parameter("_has", &value));
+
+        // The whole builder, as a search or a batch entry reaches it.
+        let registry = test_registry();
+        let pairs = vec![(key.clone(), "x".to_string())];
+        match build_search_query_from_pairs("Patient", &pairs, &registry, FhirVersion::default()) {
+            Err(RestError::InvalidParameter { param, message }) => {
+                assert!(message.contains("_has is nested more than"), "{message}");
+                assert!(param.ends_with('…'), "the echoed key is cut: {param}");
+                assert!(key.starts_with(param.trim_end_matches('…')));
+            }
+            other => panic!("expected InvalidParameter, got {other:?}"),
+        }
+
+        // A chain that ends in `_has`.
+        let chained = format!("patient.{key}");
+        let pairs = vec![(chained.clone(), "x".to_string())];
+        assert!(matches!(
+            build_search_query_from_pairs("Observation", &pairs, &registry, FhirVersion::default()),
+            Err(RestError::InvalidParameter { .. })
+        ));
+
+        // The unknown-parameter check runs before the builder on most search
+        // paths: it must not recurse either, and it leaves the refusal to the
+        // parser rather than reporting the key as unknown.
+        for (rt, k, v) in [
+            ("Patient", key.as_str(), "x"),
+            ("Patient", "_has", value.as_str()),
+            ("Observation", chained.as_str(), "x"),
+        ] {
+            let sp = SearchParams::from_pairs(vec![(k.to_string(), v.to_string())]);
+            assert!(unknown_search_params(rt, &sp, &registry).is_empty());
+        }
+    }
+
+    /// The unknown-parameter check still judges every level up to the limit.
+    #[test]
+    fn test_unknown_search_params_judges_has_levels_up_to_the_maximum() {
+        let registry = test_registry();
+        let max = max_has_depth();
+        let key = format!(
+            "{}_has:Observation:bogusref:code",
+            "_has:Observation:subject:".repeat(max - 1)
+        );
+        let sp = SearchParams::from_pairs(vec![(key.clone(), "x".to_string())]);
+        assert_eq!(unknown_search_params("Patient", &sp, &registry), vec![key]);
     }
 
     fn repeated(name: &str, value: &str, count: usize) -> Vec<(String, String)> {
