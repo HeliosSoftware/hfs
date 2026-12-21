@@ -1458,9 +1458,12 @@ impl PatientExportProvider for PostgresBackend {
         // PostgreSQL from choosing the chronological index and evaluating the
         // JSON expression across the whole resources table. `matcher` still
         // applies the exact compartment rules to each candidate.
+        //
+        // Asked before this batch takes its connection: the answer may need a
+        // connection of its own, and in `on_demand` mode it builds the index.
+        let indexed_candidates = !(is_patient && matcher.is_empty())
+            && self.ensure_patient_export_index_for_export().await;
         let client = self.get_client().await?;
-        let indexed_candidates =
-            self.has_patient_export_index() && !(is_patient && matcher.is_empty());
         let mut sql = if indexed_candidates {
             let refs_idx = if is_patient { 4 } else { 3 };
             let mut sql = format!(

@@ -5432,8 +5432,14 @@ impl PurgableStorage for PostgresBackend {
         // The bulk-submit change log keeps this resource's prior body; blank it
         // (the row stays so submission counters remain coherent) (#2279).
         tx.execute(
-            "UPDATE bulk_submission_changes SET previous_content = NULL \
-             WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3",
+            if self.skip_null_purge_updates {
+                "UPDATE bulk_submission_changes SET previous_content = NULL \
+             WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3 \
+               AND previous_content IS NOT NULL"
+            } else {
+                "UPDATE bulk_submission_changes SET previous_content = NULL \
+             WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3"
+            },
             &[&tenant_id, &resource_type, &id],
         )
         .await
@@ -5526,8 +5532,14 @@ impl PurgableStorage for PostgresBackend {
 
         // See `purge`: blank prior bodies kept by the bulk-submit change log.
         tx.execute(
-            "UPDATE bulk_submission_changes SET previous_content = NULL \
-             WHERE tenant_id = $1 AND resource_type = $2",
+            if self.skip_null_purge_updates {
+                "UPDATE bulk_submission_changes SET previous_content = NULL \
+             WHERE tenant_id = $1 AND resource_type = $2 \
+               AND previous_content IS NOT NULL"
+            } else {
+                "UPDATE bulk_submission_changes SET previous_content = NULL \
+             WHERE tenant_id = $1 AND resource_type = $2"
+            },
             &[&tenant_id, &resource_type],
         )
         .await

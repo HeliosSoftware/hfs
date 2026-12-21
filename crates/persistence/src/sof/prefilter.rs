@@ -944,30 +944,59 @@ async fn resolve_pg_prefilter_in_savepoint(
         });
     }
 
-    // 4. Check for an active or incomplete PostgreSQL bulk index rebuild.
-    let has_deferred_table = match tx
-        .query_one(
-            "SELECT to_regclass('search_index_deferred_indexes') IS NOT NULL",
-            &[],
-        )
-        .await
-    {
-        Ok(row) => row.get::<_, bool>(0),
-        Err(e) if is_pg_canceled(&e) => return Err(e),
-        Err(_) => {
-            return Ok(PrefilterOutcome::Fallback {
-                reason: "reindex_check_failed",
-            });
-        }
-    };
+    // 4. Check for an active or incomplete PostgreSQL `search_index` bulk
+    //    index rebuild. Only `scope = 'search_index'` rows drop `search_index`
+    //    value indexes; a deferred `patient_export_index` row only affects the
+    //    patient-reference GIN index on `resources` and leaves `search_index`
+    //    intact. Bookkeeping tables created by older binaries lack `scope`,
+    //    and every row there belongs to `search_index`.
+    //
+    //    Check table existence first with a plain `to_regclass` probe so
+    //    default deployments (where the table is lazily absent) never reference
+    //    or lock `pg_attribute`.
+    let has_deferred_table =
+        match crate::backends::postgres::bulk_index_rebuild::deferred_indexes_table_exists(tx).await
+        {
+            Ok(exists) => exists,
+            Err(e) if is_pg_canceled(&e) => return Err(e),
+            Err(_) => {
+                return Ok(PrefilterOutcome::Fallback {
+                    reason: "reindex_check_failed",
+                });
+            }
+        };
     if has_deferred_table {
-        let reindexing: bool = match tx
-            .query_one(
+        let has_scope_column =
+            match crate::backends::postgres::bulk_index_rebuild::deferred_indexes_has_scope_column(
+                tx,
+            )
+            .await
+            {
+                Ok(has_scope) => has_scope,
+                Err(e) if is_pg_canceled(&e) => return Err(e),
+                Err(_) => {
+                    return Ok(PrefilterOutcome::Fallback {
+                        reason: "reindex_check_failed",
+                    });
+                }
+            };
+        let reindex_check = if has_scope_column {
+            tx.query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM search_index_deferred_indexes
+                     WHERE scope = $1
+                 )",
+                &[&crate::backends::postgres::bulk_index_rebuild::SCOPE_SEARCH_INDEX],
+            )
+            .await
+        } else {
+            tx.query_one(
                 "SELECT EXISTS (SELECT 1 FROM search_index_deferred_indexes)",
                 &[],
             )
             .await
-        {
+        };
+        let reindexing: bool = match reindex_check {
             Ok(row) => row.get(0),
             Err(e) if is_pg_canceled(&e) => return Err(e),
             Err(_) => {
