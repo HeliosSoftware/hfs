@@ -311,9 +311,15 @@ struct Composer<'a> {
     timeout_secs: u64,
     ctes: Vec<String>,
     params: Vec<NativeParam>,
-    /// Lookup keys of every label defined so far, and of all labels of the
-    /// query (what its SQL may name).
+    /// Lookup keys of all labels of the query: what the subject SQL, which
+    /// comes after every dependency, may name.
     labels: HashSet<String>,
+    /// Lookup keys of the labels whose CTE is already in `ctes`: what a
+    /// dependency SQL View may name. A label of the view itself or of a later
+    /// relation has no CTE yet where the view's CTE stands, so PostgreSQL
+    /// (in a `WITH` that is not `RECURSIVE`) would read a stored table of
+    /// that name instead, past the tenant filter of the compiled views.
+    defined: HashSet<String>,
     /// True when the query has only one dependency relation (no cross-view join
     /// whose join selectivity could be skewed by pulling up `resources.id`).
     single_relation: bool,
@@ -541,7 +547,7 @@ impl Composer<'_> {
         let prepared = prepare_native_sql(
             sql,
             native_dialect(self.dialect),
-            &self.labels,
+            &self.defined,
             &[],
             self.params.len() + 1,
         )
@@ -607,6 +613,7 @@ impl Composer<'_> {
             for key in label_keys(self.dialect, label) {
                 self.ctes
                     .push(format!("{} AS (SELECT * FROM {node})", quoted(&key)?));
+                self.defined.insert(key);
             }
         }
         Ok(())
@@ -883,6 +890,7 @@ where
         ctes: Vec::new(),
         params: Vec::new(),
         labels,
+        defined: HashSet::new(),
         single_relation: query.relations.len() == 1 && is_single_unjoined_table_query(&query.sql),
         has_join: false,
         leaf_schemas: HashMap::new(),
@@ -2045,5 +2053,104 @@ mod tests {
             "compose() must not decorrelate:\n{}",
             as_written.sql
         );
+    }
+
+    /// A dependency SQL View may read only labels whose CTE precedes its own.
+    /// Its own label, or a later relation's, is not defined yet where its CTE
+    /// stands, so in a non-recursive `WITH` PostgreSQL would resolve the name
+    /// to a stored table (`login_sessions`, `resource_history`, a catalog
+    /// view) and skip the tenant filter.
+    #[tokio::test]
+    async fn sql_view_cannot_read_its_own_or_a_later_label() {
+        let view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "status": "active",
+            "resource": "Patient",
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let sql_view = |index: usize, label: &str, sql: &str| NativeRelation {
+            name: format!("__sof_node_{index}"),
+            display: label.to_string(),
+            labels: vec![label.to_string()],
+            source: NativeRelationSource::Sql(sql.to_string()),
+            slice: None,
+        };
+        let make = |relations: Vec<NativeRelation>, sql: &str| NativeSqlQuery {
+            relations,
+            sql: sql.to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        };
+        let leaf = || NativeRelation {
+            name: "__sof_node_0".to_string(),
+            display: "p".to_string(),
+            labels: vec!["p".to_string()],
+            source: NativeRelationSource::View(view.clone()),
+            slice: None,
+        };
+        let cases = [
+            // Its own label.
+            make(
+                vec![sql_view(
+                    0,
+                    "login_sessions",
+                    "SELECT * FROM login_sessions",
+                )],
+                "SELECT * FROM login_sessions",
+            ),
+            // The label of a relation after it.
+            make(
+                vec![
+                    sql_view(0, "a", "SELECT * FROM resource_history"),
+                    sql_view(1, "resource_history", "SELECT 1 AS x"),
+                ],
+                "SELECT * FROM a",
+            ),
+            // The same under the subject's WITH RECURSIVE.
+            make(
+                vec![sql_view(0, "tenants", "SELECT * FROM tenants")],
+                "WITH RECURSIVE q AS (SELECT * FROM tenants) SELECT * FROM q",
+            ),
+        ];
+        for dialect in [SqlDialect::Postgres, SqlDialect::Sqlite] {
+            for query in &cases {
+                let error = compose(
+                    dialect,
+                    FhirVersion::default_enabled(),
+                    "t",
+                    query,
+                    |_| async { Ok(Vec::new()) },
+                )
+                .await
+                .expect_err("a self or forward label reference must be refused");
+                assert!(
+                    matches!(&error, SqlQueryError::Unsupported(m) if m.contains("is not a label")),
+                    "{dialect:?}: {error:?}"
+                );
+            }
+            // A label defined before the SQL View is still readable.
+            let composed = compose(
+                dialect,
+                FhirVersion::default_enabled(),
+                "t",
+                &make(
+                    vec![leaf(), sql_view(1, "ids", "SELECT id FROM p")],
+                    "SELECT * FROM ids",
+                ),
+                |_| async { Ok(Vec::new()) },
+            )
+            .await
+            .unwrap();
+            assert!(
+                composed.sql.contains("SELECT id FROM p"),
+                "{}",
+                composed.sql
+            );
+        }
     }
 }
