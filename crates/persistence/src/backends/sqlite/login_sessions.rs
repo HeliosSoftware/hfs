@@ -1,16 +1,22 @@
 //! SQLite implementation of the web UI's [`SessionPersistence`].
 //!
 //! One row per session or pending login in the `login_sessions` table: the
-//! opaque id, a `kind` telling the two apart, the JSON document, a monotonic
+//! store key (a hash of the cookie value, never the value), a `kind` telling the two apart, the JSON document, a monotonic
 //! `version` for conditional writes, and the fixed-width RFC 3339 `expires_at`
 //! the sweep runs on. The store never reads a session under a pending id or
 //! the reverse, so a stray cookie value cannot be promoted across kinds.
+//!
+//! The row holds nothing that lets its reader act as the user
+//! (GHSA-2h6r-mgq9-fq5g): the auth crate hashes the id and encrypts the tokens
+//! before they get here. The sweep also removes rows from before that, which
+//! are keyed by the cookie value and hold the tokens in the clear.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use helios_auth::AuthError;
 use helios_auth::session::{
-    PersistedPending, PersistedSession, SaveOutcome, SessionPersistence, store_timestamp,
+    PersistedPending, PersistedSession, STORE_KEY_PREFIX, SaveOutcome, SessionPersistence,
+    store_timestamp,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -165,8 +171,9 @@ impl SessionPersistence for SqliteBackend {
             .map_err(|e| store_err(e.to_string()))?;
         let removed = conn
             .execute(
-                "DELETE FROM login_sessions WHERE expires_at < ?1",
-                params![store_timestamp(now)],
+                "DELETE FROM login_sessions
+                 WHERE expires_at < ?1 OR substr(id, 1, length(?2)) <> ?2",
+                params![store_timestamp(now), STORE_KEY_PREFIX],
             )
             .map_err(|e| store_err(format!("sweep: {e}")))?;
         Ok(removed as u64)
@@ -311,19 +318,55 @@ mod tests {
     #[tokio::test]
     async fn sweep_drops_only_what_has_expired() {
         let backend = backend();
-        let mut idle = session("idle");
+        let mut idle = session("v2.idle");
         idle.last_seen = Utc::now() - TimeDelta::hours(9);
         backend.save_session(&idle, None).await.unwrap();
-        backend.save_session(&session("live"), None).await.unwrap();
-        let mut old = pending("old");
+        backend
+            .save_session(&session("v2.live"), None)
+            .await
+            .unwrap();
+        let mut old = pending("v2.old");
         old.started_at = Utc::now() - TimeDelta::minutes(11);
         backend.save_pending(&old).await.unwrap();
-        backend.save_pending(&pending("fresh")).await.unwrap();
+        backend.save_pending(&pending("v2.fresh")).await.unwrap();
 
         assert_eq!(backend.sweep(Utc::now()).await.unwrap(), 2);
-        assert!(backend.load_session("idle").await.unwrap().is_none());
-        assert!(backend.load_session("live").await.unwrap().is_some());
-        assert!(backend.load_pending("old").await.unwrap().is_none());
-        assert!(backend.load_pending("fresh").await.unwrap().is_some());
+        assert!(backend.load_session("v2.idle").await.unwrap().is_none());
+        assert!(backend.load_session("v2.live").await.unwrap().is_some());
+        assert!(backend.load_pending("v2.old").await.unwrap().is_none());
+        assert!(backend.load_pending("v2.fresh").await.unwrap().is_some());
+    }
+
+    /// GHSA-2h6r-mgq9-fq5g: a row keyed by a raw cookie value is from before
+    /// ids were hashed and tokens encrypted. The sweep removes it, live or not.
+    #[tokio::test]
+    async fn sweep_drops_rows_keyed_by_a_raw_cookie_value() {
+        let backend = backend();
+        let conn = backend.get_connection().unwrap();
+        for (id, kind) in [
+            ("raw-session-cookie", SESSION),
+            ("raw-pending-cookie", PENDING),
+        ] {
+            conn.execute(
+                "INSERT INTO login_sessions (id, kind, data, version, expires_at, updated_at)
+                 VALUES (?1, ?2, '{}', 1, ?3, ?3)",
+                params![id, kind, store_timestamp(Utc::now() + TimeDelta::hours(1))],
+            )
+            .unwrap();
+        }
+        backend
+            .save_session(&session("v2.live"), None)
+            .await
+            .unwrap();
+
+        assert_eq!(backend.sweep(Utc::now()).await.unwrap(), 2);
+        let left: Vec<String> = conn
+            .prepare("SELECT id FROM login_sessions")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, vec!["v2.live".to_string()]);
     }
 }

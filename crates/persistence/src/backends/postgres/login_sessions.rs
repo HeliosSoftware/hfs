@@ -1,18 +1,25 @@
 //! PostgreSQL implementation of the web UI's [`SessionPersistence`].
 //!
 //! One row per session or pending login in the `login_sessions` table: the
-//! opaque id, a `kind` telling the two apart, the JSONB document, a monotonic
+//! store key (a hash of the cookie value, never the value), a `kind` telling the two apart, the JSONB document, a monotonic
 //! `version` for conditional writes, and a native `expires_at` the sweep runs
 //! on. Every conditional write is a single statement — `INSERT … ON CONFLICT
 //! DO NOTHING` for "must not exist yet", `UPDATE … WHERE version = $expected`
 //! for "at this version" — so two nodes writing the same row need no lock to
 //! be serialised: exactly one of them changes a row, and the other learns it
 //! from the row count.
+//!
+//! The row holds nothing that lets its reader act as the user
+//! (GHSA-2h6r-mgq9-fq5g): the auth crate hashes the id and encrypts the tokens
+//! before they get here. The sweep also removes rows from before that, which
+//! are keyed by the cookie value and hold the tokens in the clear.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use helios_auth::AuthError;
-use helios_auth::session::{PersistedPending, PersistedSession, SaveOutcome, SessionPersistence};
+use helios_auth::session::{
+    PersistedPending, PersistedSession, STORE_KEY_PREFIX, SaveOutcome, SessionPersistence,
+};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -189,7 +196,11 @@ impl SessionPersistence for PostgresBackend {
             .await
             .map_err(|e| store_err(e.to_string()))?;
         client
-            .execute("DELETE FROM login_sessions WHERE expires_at < $1", &[&now])
+            .execute(
+                "DELETE FROM login_sessions
+                 WHERE expires_at < $1 OR left(id, length($2)) <> $2",
+                &[&now, &STORE_KEY_PREFIX],
+            )
             .await
             .map_err(|e| store_err(format!("sweep: {e}")))
     }

@@ -25961,7 +25961,7 @@ mod postgres_integration {
     async fn postgres_integration_login_session_round_trips_with_its_version() {
         use helios_auth::{SaveOutcome, SessionPersistence};
         let backend = create_backend().await;
-        let id = unique_user_key("login-session");
+        let id = format!("v2.{}", unique_user_key("login-session"));
         assert!(backend.load_session(&id).await.unwrap().is_none());
 
         let saved = backend
@@ -25999,7 +25999,7 @@ mod postgres_integration {
     async fn postgres_integration_login_session_stale_version_is_a_conflict() {
         use helios_auth::{SaveOutcome, SessionPersistence};
         let backend = create_backend().await;
-        let id = unique_user_key("login-conflict");
+        let id = format!("v2.{}", unique_user_key("login-conflict"));
         backend
             .save_session(&login_session(&id), Some(0))
             .await
@@ -26026,7 +26026,7 @@ mod postgres_integration {
             "at-1"
         );
         // A version against a row that is not there.
-        let missing = unique_user_key("login-missing");
+        let missing = format!("v2.{}", unique_user_key("login-missing"));
         assert_eq!(
             backend
                 .save_session(&login_session(&missing), Some(1))
@@ -26046,7 +26046,7 @@ mod postgres_integration {
     async fn postgres_integration_pending_login_is_consumed_exactly_once_and_kinds_do_not_cross() {
         use helios_auth::SessionPersistence;
         let backend = create_backend().await;
-        let id = unique_user_key("pending");
+        let id = format!("v2.{}", unique_user_key("pending"));
         backend.save_pending(&pending_login(&id)).await.unwrap();
         let loaded = backend.load_pending(&id).await.unwrap().unwrap();
         assert_eq!(loaded.state, "state-1");
@@ -26064,10 +26064,10 @@ mod postgres_integration {
     async fn postgres_integration_login_sweep_drops_only_what_has_expired() {
         use helios_auth::SessionPersistence;
         let backend = create_backend().await;
-        let idle_id = unique_user_key("sweep-idle");
-        let live_id = unique_user_key("sweep-live");
-        let old_id = unique_user_key("sweep-old");
-        let fresh_id = unique_user_key("sweep-fresh");
+        let idle_id = format!("v2.{}", unique_user_key("sweep-idle"));
+        let live_id = format!("v2.{}", unique_user_key("sweep-live"));
+        let old_id = format!("v2.{}", unique_user_key("sweep-old"));
+        let fresh_id = format!("v2.{}", unique_user_key("sweep-fresh"));
         let mut idle = login_session(&idle_id);
         idle.last_seen = chrono::Utc::now() - chrono::TimeDelta::hours(9);
         backend.save_session(&idle, None).await.unwrap();
@@ -26083,9 +26083,18 @@ mod postgres_integration {
             .await
             .unwrap();
 
+        // A row keyed by a raw cookie value is from before ids were hashed
+        // and tokens encrypted (GHSA-2h6r-mgq9-fq5g): swept though live.
+        let legacy_id = unique_user_key("sweep-legacy");
+        backend
+            .save_session(&login_session(&legacy_id), None)
+            .await
+            .unwrap();
+
         // Other tests share the table, so only what this test planted is
         // asserted on, not the count.
         backend.sweep(chrono::Utc::now()).await.unwrap();
+        assert!(backend.load_session(&legacy_id).await.unwrap().is_none());
         assert!(backend.load_session(&idle_id).await.unwrap().is_none());
         assert!(backend.load_session(&live_id).await.unwrap().is_some());
         assert!(backend.load_pending(&old_id).await.unwrap().is_none());
