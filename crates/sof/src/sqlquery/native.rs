@@ -241,6 +241,45 @@ pub fn prepare_native_sql_with_options(
     first_slot: usize,
     options: NativeSqlOptions<'_>,
 ) -> Result<NativeSql, SqlQueryError> {
+    prepare_checked(sql, dialect, relations, None, bindings, first_slot, options)
+}
+
+/// Like [`prepare_native_sql`], for a dependency SQL View, which may read only
+/// the labels defined before it.
+///
+/// `readable` are the lookup keys of the labels this SQL View may read.
+/// `unreadable` are the lookup keys of the labels the Library declares that
+/// it may not: its own label and the labels of the artifacts after it. Naming
+/// one of those is refused with a message that says so, instead of calling
+/// the label undeclared.
+pub fn prepare_native_sql_view(
+    sql: &str,
+    dialect: NativeDialect,
+    readable: &HashSet<String>,
+    unreadable: &HashSet<String>,
+    bindings: &[BoundParam],
+    first_slot: usize,
+) -> Result<NativeSql, SqlQueryError> {
+    prepare_checked(
+        sql,
+        dialect,
+        readable,
+        Some(unreadable),
+        bindings,
+        first_slot,
+        NativeSqlOptions::default(),
+    )
+}
+
+fn prepare_checked(
+    sql: &str,
+    dialect: NativeDialect,
+    relations: &HashSet<String>,
+    unreadable: Option<&HashSet<String>>,
+    bindings: &[BoundParam],
+    first_slot: usize,
+    options: NativeSqlOptions<'_>,
+) -> Result<NativeSql, SqlQueryError> {
     let mut statements = Parser::parse_sql(dialect.parser_dialect().as_ref(), sql)
         .map_err(|e| rejected(format!("SQL parse error: {e}")))?;
     if statements.len() != 1 {
@@ -258,6 +297,7 @@ pub fn prepare_native_sql_with_options(
     let mut checker = Checker {
         dialect,
         relations,
+        unreadable,
         frames: Vec::new(),
         table_function: false,
     };
@@ -414,6 +454,10 @@ fn query_has_join(query: &Query) -> bool {
 struct Checker<'a> {
     dialect: NativeDialect,
     relations: &'a HashSet<String>,
+    /// Lookup keys of labels the Library declares but this SQL may not read
+    /// (a dependency SQL View's own label, or a later artifact's). `None`
+    /// outside a dependency SQL View.
+    unreadable: Option<&'a HashSet<String>>,
     /// CTE names in scope, one frame per enclosing query.
     frames: Vec<Vec<String>>,
     /// Set between a table function's `FROM` item and its name, which the
@@ -447,6 +491,13 @@ impl Checker<'_> {
         let key = self.dialect.relation_key(ident);
         if self.relations.contains(&key) || self.in_scope(&key) {
             return Ok(());
+        }
+        if self.unreadable.is_some_and(|labels| labels.contains(&key)) {
+            return Err(rejected(format!(
+                "table '{name}' is a label this Library declares, but this SQL View cannot \
+                 read it: it is the SQL View's own label or the label of an artifact that is \
+                 not one of its dependencies; a SQL View can read only its own dependencies"
+            )));
         }
         Err(rejected(format!(
             "table '{name}' is not a label this Library declares in relatedArtifact \
@@ -1197,6 +1248,49 @@ mod tests {
                     "{sql}: {message}"
                 );
             }
+        }
+    }
+
+    /// A dependency SQL View that names a label the Library declares but it
+    /// may not read (its own, or a later artifact's) is told so, not told the
+    /// label is undeclared; an undeclared table keeps the undeclared message.
+    #[test]
+    fn a_declared_but_unreadable_label_is_refused_as_such() {
+        let view = |sql: &str, dialect: NativeDialect| {
+            prepare_native_sql_view(
+                sql,
+                dialect,
+                &labels(&["obs"]),
+                &labels(&["me", "later"]),
+                &[],
+                1,
+            )
+        };
+        for dialect in BOTH {
+            for sql in [
+                "SELECT * FROM me",
+                "SELECT * FROM obs JOIN later l ON true",
+                "SELECT * FROM obs WHERE id IN (SELECT id FROM later)",
+            ] {
+                let message = view(sql, dialect).expect_err(sql).to_string();
+                assert!(
+                    message.contains(
+                        "is a label this Library declares, but this SQL View cannot read it"
+                    ) && message.contains("a SQL View can read only its own dependencies"),
+                    "{sql}: {message}"
+                );
+                assert!(!message.contains("is not a label"), "{sql}: {message}");
+            }
+            let message = view("SELECT * FROM resources", dialect)
+                .expect_err("undeclared")
+                .to_string();
+            assert!(
+                message.contains("'resources' is not a label this Library declares"),
+                "{message}"
+            );
+            // A CTE in scope with the label's name is still the CTE.
+            view("WITH me AS (SELECT * FROM obs) SELECT * FROM me", dialect).unwrap();
+            view("SELECT * FROM obs", dialect).unwrap();
         }
     }
 

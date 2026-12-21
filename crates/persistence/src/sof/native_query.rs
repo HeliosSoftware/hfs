@@ -34,7 +34,7 @@ use std::future::Future;
 use helios_fhir::FhirVersion;
 use helios_sof::sqlquery::{
     ColumnFhirType, NativeDialect, NativeSqlOptions, RESERVED_RELATION_PREFIX, SqlQueryError,
-    SqlValue, TableSchema, is_single_unjoined_table_query, prepare_native_sql,
+    SqlValue, TableSchema, is_single_unjoined_table_query, prepare_native_sql_view,
     prepare_native_sql_with_options,
 };
 use serde_json::Value;
@@ -544,10 +544,15 @@ impl Composer<'_> {
     }
 
     fn add_sql_view(&mut self, relation: &NativeRelation, sql: &str) -> Result<(), SqlQueryError> {
-        let prepared = prepare_native_sql(
+        // Declared but not yet defined here: the view's own label and the
+        // labels of later relations. Passed apart so the refusal says the
+        // label is unreadable from this view rather than undeclared.
+        let unreadable: HashSet<String> = self.labels.difference(&self.defined).cloned().collect();
+        let prepared = prepare_native_sql_view(
             sql,
             native_dialect(self.dialect),
             &self.defined,
+            &unreadable,
             &[],
             self.params.len() + 1,
         )
@@ -2129,10 +2134,38 @@ mod tests {
                 .await
                 .expect_err("a self or forward label reference must be refused");
                 assert!(
-                    matches!(&error, SqlQueryError::Unsupported(m) if m.contains("is not a label")),
+                    matches!(
+                        &error,
+                        SqlQueryError::Unsupported(m)
+                            if m.contains("is a label this Library declares, but this SQL View cannot read it")
+                                && m.contains("a SQL View can read only its own dependencies")
+                                && !m.contains("is not a label")
+                    ),
                     "{dialect:?}: {error:?}"
                 );
             }
+            // A table that is no label at all keeps the undeclared message.
+            let error = compose(
+                dialect,
+                FhirVersion::default_enabled(),
+                "t",
+                &make(
+                    vec![leaf(), sql_view(1, "ids", "SELECT * FROM resources")],
+                    "SELECT * FROM ids",
+                ),
+                |_| async { Ok(Vec::new()) },
+            )
+            .await
+            .expect_err("an undeclared table must be refused");
+            assert!(
+                matches!(
+                    &error,
+                    SqlQueryError::Unsupported(m)
+                        if m.starts_with("SQL View 'ids': ")
+                            && m.contains("'resources' is not a label this Library declares")
+                ),
+                "{dialect:?}: {error:?}"
+            );
             // A label defined before the SQL View is still readable.
             let composed = compose(
                 dialect,
