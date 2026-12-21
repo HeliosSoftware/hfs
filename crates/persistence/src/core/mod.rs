@@ -150,8 +150,8 @@ pub use bulk_export_worker::{
 pub use bulk_provider::{BulkProviderStore, StoredProviderSubmission};
 pub use bulk_submit::{
     BatchCommitObserver, BatchCommitted, BatchObserverHandle, BulkEntryOutcome, BulkEntryResult,
-    BulkProcessingOptions, BulkSubmitProvider, BulkSubmitRollbackProvider, ChangeType,
-    EntryCountSummary, EntryResultContinuation, EntryResultCursor, EntryResultPage,
+    BulkProcessingOptions, BulkSubmitProvider, BulkSubmitReceiptMode, BulkSubmitRollbackProvider,
+    ChangeType, EntryCountSummary, EntryResultContinuation, EntryResultCursor, EntryResultPage,
     IMPORT_MODE_PARAMETER_URL, ImportMode, ManifestPhase, ManifestStatus, NdjsonEntry,
     PagedEntryResult, ReceiptListingCursor, StreamProcessingResult, StreamingBulkSubmitProvider,
     SubmissionChange, SubmissionId, SubmissionManifest, SubmissionStatus, SubmissionSummary,

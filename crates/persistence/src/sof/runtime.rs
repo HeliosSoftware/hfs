@@ -123,8 +123,16 @@ impl SqlRunPlan {
 
     /// Extracts a selective clinical token prefilter candidate from this
     /// plan's top-level `where` predicates, if eligible.
-    pub(super) fn token_prefilter_candidate(&self) -> Option<TokenPrefilterCandidate> {
-        extract_token_prefilter(&self.plan, &self.resource_type, &self.constants)
+    pub(super) fn token_prefilter_candidate(
+        &self,
+        allow_or_disjunction: bool,
+    ) -> Option<TokenPrefilterCandidate> {
+        extract_token_prefilter(
+            &self.plan,
+            &self.resource_type,
+            &self.constants,
+            allow_or_disjunction,
+        )
     }
 
     /// Finish a view whose group references have already been folded into

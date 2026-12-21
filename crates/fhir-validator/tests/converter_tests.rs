@@ -322,6 +322,322 @@ fn ignores_a_malformed_max_length() {
     }
 }
 
+/// Issue #3926: a `minValue[x]` / `maxValue[x]` on a multi-type choice lands
+/// only on the branch whose type matches the keyword suffix.
+#[test]
+fn choice_bound_applies_only_to_the_matching_branch() {
+    let sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/ChoiceBound",
+        "name": "ChoiceBound",
+        "kind": "resource",
+        "derivation": "constraint",
+        "type": "Observation",
+        "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Observation",
+        "differential": { "element": [
+            { "path": "Observation" },
+            {
+                "id": "Observation.value[x]",
+                "path": "Observation.value[x]",
+                "type": [
+                    { "code": "dateTime" },
+                    { "code": "string" },
+                    { "code": "integer" }
+                ],
+                "minValueDateTime": "2020-01-01",
+                "maxValueDateTime": "2020-12-31"
+            }
+        ]}
+    });
+    let conversion = convert(&sd).expect("conversion");
+    let value = serde_json::to_value(&conversion.schema).unwrap();
+    let elements = &value["elements"];
+
+    assert_eq!(elements["valueDateTime"]["minValue"], json!("2020-01-01"));
+    assert_eq!(elements["valueDateTime"]["maxValue"], json!("2020-12-31"));
+    assert_eq!(elements["valueString"]["minValue"], Value::Null);
+    assert_eq!(elements["valueString"]["maxValue"], Value::Null);
+    assert_eq!(elements["valueInteger"]["minValue"], Value::Null);
+    assert_eq!(elements["valueInteger"]["maxValue"], Value::Null);
+    assert_eq!(
+        conversion.warnings,
+        vec![
+            "Observation.value[x]: minValueDateTime dropped from valueString (type string)"
+                .to_string(),
+            "Observation.value[x]: maxValueDateTime dropped from valueString (type string)"
+                .to_string(),
+            "Observation.value[x]: minValueDateTime dropped from valueInteger (type integer)"
+                .to_string(),
+            "Observation.value[x]: maxValueDateTime dropped from valueInteger (type integer)"
+                .to_string(),
+        ]
+    );
+}
+
+/// A bound on a choice that lists one type still lands on that branch, with
+/// no warning: the suffix matches.
+#[test]
+fn single_type_choice_keeps_a_matching_bound() {
+    let sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/OneTypeChoice",
+        "name": "OneTypeChoice",
+        "kind": "resource",
+        "derivation": "constraint",
+        "type": "Observation",
+        "differential": { "element": [
+            { "path": "Observation" },
+            {
+                "id": "Observation.value[x]",
+                "path": "Observation.value[x]",
+                "type": [{ "code": "Quantity" }],
+                "minValueQuantity": {
+                    "value": 1,
+                    "system": "http://unitsofmeasure.org",
+                    "code": "mg"
+                }
+            }
+        ]}
+    });
+    let conversion = convert(&sd).expect("conversion");
+    let value = serde_json::to_value(&conversion.schema).unwrap();
+    assert_eq!(
+        value["elements"]["valueQuantity"]["minValue"]["code"],
+        json!("mg")
+    );
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+}
+
+/// `Age`, `Duration` and the other Quantity-derived types have no bound
+/// keyword of their own: `maxValueQuantity` is the only way to bound them.
+/// A choice narrowed to one such type keeps the bound, and on a multi-type
+/// choice the bound lands on every Quantity-derived branch.
+#[test]
+fn a_quantity_bound_reaches_the_quantity_derived_types() {
+    let bound = json!({ "value": 120, "system": "http://unitsofmeasure.org", "code": "a" });
+    let condition = |types: Value| {
+        json!({
+            "resourceType": "StructureDefinition",
+            "url": "http://example.org/StructureDefinition/OnsetAge",
+            "name": "OnsetAge",
+            "kind": "resource",
+            "derivation": "constraint",
+            "type": "Condition",
+            "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Condition",
+            "differential": { "element": [
+                { "path": "Condition" },
+                {
+                    "id": "Condition.onset[x]",
+                    "path": "Condition.onset[x]",
+                    "type": types,
+                    "maxValueQuantity": bound
+                }
+            ]}
+        })
+    };
+
+    let conversion = convert(&condition(json!([{ "code": "Age" }]))).expect("conversion");
+    let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+    assert_eq!(elements["onsetAge"]["maxValue"], bound);
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+
+    let conversion = convert(&condition(json!([
+        { "code": "Age" }, { "code": "Range" }, { "code": "string" }
+    ])))
+    .expect("conversion");
+    let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+    assert_eq!(elements["onsetAge"]["maxValue"], bound);
+    assert_eq!(elements["onsetRange"]["maxValue"], Value::Null);
+    assert_eq!(elements["onsetString"]["maxValue"], Value::Null);
+    assert_eq!(
+        conversion.warnings,
+        vec![
+            "Condition.onset[x]: maxValueQuantity dropped from onsetRange (type Range)".to_string(),
+            "Condition.onset[x]: maxValueQuantity dropped from onsetString (type string)"
+                .to_string(),
+        ]
+    );
+}
+
+/// A choice that lists one type keeps a bound whatever its suffix, as a
+/// plain element does: there is no other branch the bound could misjudge.
+#[test]
+fn single_type_choice_keeps_a_bound_of_another_suffix() {
+    let sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/OneTypeChoice",
+        "name": "OneTypeChoice",
+        "kind": "resource",
+        "derivation": "constraint",
+        "type": "Observation",
+        "differential": { "element": [
+            { "path": "Observation" },
+            {
+                "id": "Observation.value[x]",
+                "path": "Observation.value[x]",
+                "type": [{ "code": "positiveInt" }],
+                "minValueInteger": 5
+            }
+        ]}
+    });
+    let conversion = convert(&sd).expect("conversion");
+    let value = serde_json::to_value(&conversion.schema).unwrap();
+    assert_eq!(value["elements"]["valuePositiveInt"]["minValue"], json!(5));
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+}
+
+/// The three rows from #3926, plus an `integer64` bound that would otherwise
+/// reject a digit string: a bound on one choice type must not judge another.
+#[test]
+fn choice_bound_does_not_reject_a_value_of_another_type() {
+    use helios_fhir_validator::{
+        FhirSchema, SchemaRegistry, UnknownProfilePolicy, ValidationOptions, Validator,
+    };
+    use std::sync::Arc;
+
+    const PROFILE: &str = "http://example.org/StructureDefinition/ChoiceBound";
+    let sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": PROFILE,
+        "name": "ChoiceBound",
+        "kind": "resource",
+        "derivation": "constraint",
+        "type": "Observation",
+        "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Observation",
+        "differential": { "element": [
+            { "path": "Observation" },
+            {
+                "id": "Observation.value[x]",
+                "path": "Observation.value[x]",
+                "type": [
+                    { "code": "dateTime" },
+                    { "code": "string" },
+                    { "code": "integer" }
+                ],
+                "minValueDateTime": "2020-01-01"
+            }
+        ]}
+    });
+    let profile = convert(&sd).expect("conversion").schema;
+    let named = |v: Value| -> FhirSchema { serde_json::from_value(v).expect("schema parses") };
+    let observation = named(json!({
+        "kind": "resource", "type": "Observation",
+        "elements": {
+            "resourceType": { "type": "code" },
+            "value": { "choices": ["valueDateTime", "valueString", "valueInteger"] },
+            "valueDateTime": { "type": "dateTime", "choiceOf": "value" },
+            "valueString": { "type": "string", "choiceOf": "value" },
+            "valueInteger": { "type": "integer", "choiceOf": "value" }
+        }
+    }));
+    let mut registry = SchemaRegistry::new();
+    registry.insert_named("Observation", observation.clone());
+    registry.insert_named(
+        "http://hl7.org/fhir/StructureDefinition/Observation",
+        observation,
+    );
+    registry.insert_named("code", named(json!({ "kind": "primitive-type" })));
+    registry.insert_named("dateTime", named(json!({ "kind": "primitive-type" })));
+    registry.insert_named("string", named(json!({ "kind": "primitive-type" })));
+    registry.insert_named("integer", named(json!({ "kind": "primitive-type" })));
+    registry.insert_named(PROFILE, profile);
+
+    let validator = Validator::new(Arc::new(registry));
+    let opts = ValidationOptions {
+        profiles: vec![PROFILE.to_string()],
+        use_meta_profiles: true,
+        unknown_profile: UnknownProfilePolicy::Error,
+        ..Default::default()
+    };
+    let kinds = |data: &Value| -> Vec<String> {
+        validator
+            .validate_sync(data, &opts)
+            .errors
+            .iter()
+            .map(|e| {
+                serde_json::to_value(e).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        kinds(&json!({ "resourceType": "Observation", "valueDateTime": "1999" })),
+        vec!["min-value"]
+    );
+    assert!(kinds(&json!({ "resourceType": "Observation", "valueString": "hello" })).is_empty());
+    assert!(
+        kinds(&json!({ "resourceType": "Observation", "valueString": "1999-01-01" })).is_empty(),
+        "a string that looks like a date must not be judged by minValueDateTime"
+    );
+    assert!(kinds(&json!({ "resourceType": "Observation", "valueInteger": 1 })).is_empty());
+
+    const I64_PROFILE: &str = "http://example.org/StructureDefinition/Integer64Bound";
+    let i64_sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": I64_PROFILE,
+        "name": "Integer64Bound",
+        "kind": "resource",
+        "derivation": "specialization",
+        "type": "Count",
+        "snapshot": { "element": [
+            { "path": "Count", "min": 0, "max": "*" },
+            {
+                "path": "Count.value[x]",
+                "min": 0, "max": "1",
+                "type": [{ "code": "integer64" }, { "code": "string" }],
+                "minValueInteger64": "10"
+            }
+        ]}
+    });
+    let i64_profile = convert(&i64_sd).expect("conversion").schema;
+    let count = named(json!({
+        "kind": "resource", "type": "Count",
+        "elements": {
+            "resourceType": { "type": "code" },
+            "value": { "choices": ["valueInteger64", "valueString"] },
+            "valueInteger64": { "type": "integer64", "choiceOf": "value" },
+            "valueString": { "type": "string", "choiceOf": "value" }
+        }
+    }));
+    let mut i64_registry = SchemaRegistry::new();
+    i64_registry.insert_named("Count", count);
+    i64_registry.insert_named("code", named(json!({ "kind": "primitive-type" })));
+    i64_registry.insert_named("integer64", named(json!({ "kind": "primitive-type" })));
+    i64_registry.insert_named("string", named(json!({ "kind": "primitive-type" })));
+    i64_registry.insert_named(I64_PROFILE, i64_profile);
+    let i64_validator = Validator::new(Arc::new(i64_registry));
+    let i64_opts = ValidationOptions {
+        profiles: vec![I64_PROFILE.to_string()],
+        use_meta_profiles: true,
+        unknown_profile: UnknownProfilePolicy::Error,
+        ..Default::default()
+    };
+    let i64_kinds = |data: &Value| -> Vec<String> {
+        i64_validator
+            .validate_sync(data, &i64_opts)
+            .errors
+            .iter()
+            .map(|e| {
+                serde_json::to_value(e).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+    assert_eq!(
+        i64_kinds(&json!({ "resourceType": "Count", "valueInteger64": "9" })),
+        vec!["min-value"]
+    );
+    assert!(
+        i64_kinds(&json!({ "resourceType": "Count", "valueString": "9" })).is_empty(),
+        "a digit string must not be judged by minValueInteger64"
+    );
+}
+
 // ── issue #424: Element.id-derived ids are `string`, not `id` ──────────────
 //
 // The FHIRPath `System.String` code carries a `structuredefinition-fhir-type`
@@ -2366,4 +2682,151 @@ fn the_binding_and_resolve_flags_are_independent() {
     let slices = slices_of(&binding, only(true, false), "category");
     assert!(slices["lab"].get("match").is_none(), "{slices}");
     assert!(slices["lab"].get("min").is_none(), "{slices}");
+}
+
+// ── issue #4008: fixed[x] / pattern[x] on a multi-type choice ──────────────
+
+/// An Observation profile whose differential is one `value[x]` element.
+fn choice_profile(types: &[&str], keywords: Value) -> Value {
+    let mut value = json!({
+        "id": "Observation.value[x]",
+        "path": "Observation.value[x]",
+        "type": types.iter().map(|code| json!({ "code": code })).collect::<Vec<_>>()
+    });
+    for (key, keyword) in keywords.as_object().expect("keywords object") {
+        value[key] = keyword.clone();
+    }
+    json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/ChoicePattern",
+        "name": "ChoicePattern",
+        "kind": "resource",
+        "derivation": "constraint",
+        "type": "Observation",
+        "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Observation",
+        "differential": { "element": [{ "path": "Observation" }, value] }
+    })
+}
+
+/// A pattern fixes the type too: the branches of other types leave the
+/// choice instead of carrying a pattern no value of theirs can match.
+#[test]
+fn a_pattern_on_a_multi_type_choice_keeps_only_its_own_type() {
+    for keyword in ["patternString", "fixedString"] {
+        let sd = choice_profile(&["dateTime", "string", "integer"], json!({ keyword: "x" }));
+        let conversion = convert(&sd).expect("conversion");
+        let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+        let field = keyword.strip_suffix("String").unwrap();
+
+        assert_eq!(elements["value"]["choices"], json!(["valueString"]));
+        assert_eq!(elements["valueString"][field], json!("x"));
+        assert_eq!(elements["valueDateTime"], Value::Null, "{elements}");
+        assert_eq!(elements["valueInteger"], Value::Null, "{elements}");
+        assert_eq!(
+            conversion.warnings,
+            vec![
+                format!(
+                    "Observation.value[x]: {keyword} leaves valueDateTime (type dateTime) out of the choice"
+                ),
+                format!(
+                    "Observation.value[x]: {keyword} leaves valueInteger (type integer) out of the choice"
+                ),
+            ]
+        );
+    }
+}
+
+/// `Age`, `Duration` and the other Quantity-derived types have no keyword of
+/// their own: a `patternQuantity` is theirs.
+#[test]
+fn a_quantity_pattern_keeps_the_quantity_derived_types() {
+    let pattern = json!({ "system": "http://unitsofmeasure.org", "code": "a" });
+    let sd = choice_profile(
+        &["Age", "Quantity", "string"],
+        json!({ "patternQuantity": pattern }),
+    );
+    let conversion = convert(&sd).expect("conversion");
+    let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+
+    assert_eq!(
+        elements["value"]["choices"],
+        json!(["valueAge", "valueQuantity"])
+    );
+    assert_eq!(elements["valueAge"]["pattern"], pattern);
+    assert_eq!(elements["valueQuantity"]["pattern"], pattern);
+    assert_eq!(elements["valueString"], Value::Null, "{elements}");
+}
+
+/// A keyword that matches none of the listed types, or a choice that lists
+/// one type, is converted as before: every branch carries the keyword.
+#[test]
+fn a_pattern_that_matches_no_listed_type_stays_on_every_branch() {
+    let sd = choice_profile(&["dateTime", "integer"], json!({ "patternString": "x" }));
+    let conversion = convert(&sd).expect("conversion");
+    let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+    assert_eq!(
+        elements["value"]["choices"],
+        json!(["valueDateTime", "valueInteger"])
+    );
+    assert_eq!(elements["valueDateTime"]["pattern"], json!("x"));
+    assert_eq!(elements["valueInteger"]["pattern"], json!("x"));
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+
+    let sd = choice_profile(&["positiveInt"], json!({ "fixedInteger": 5 }));
+    let conversion = convert(&sd).expect("conversion");
+    let elements = serde_json::to_value(&conversion.schema).unwrap()["elements"].clone();
+    assert_eq!(elements["valuePositiveInt"]["fixed"], json!(5));
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+}
+
+/// The other branches are reported as an excluded choice, not as a pattern
+/// mismatch, and the matching branch is still judged by the pattern.
+#[test]
+fn a_value_of_another_type_is_an_excluded_choice() {
+    use helios_fhir::FhirVersion;
+    use helios_fhir_validator::packs::core_registry;
+    use helios_fhir_validator::{
+        CompositeResolver, SchemaRegistry, UnknownProfilePolicy, ValidationOptions, Validator,
+    };
+    use std::sync::Arc;
+
+    let sd = choice_profile(&["dateTime", "string"], json!({ "patternString": "x" }));
+    let mut overlay = SchemaRegistry::new();
+    assert!(overlay.insert(convert(&sd).expect("conversion").schema));
+    let validator = Validator::new(Arc::new(CompositeResolver::new(vec![
+        Arc::new(overlay),
+        core_registry(FhirVersion::R4),
+    ])));
+    let opts = ValidationOptions {
+        profiles: vec!["http://example.org/StructureDefinition/ChoicePattern".to_string()],
+        use_meta_profiles: true,
+        unknown_profile: UnknownProfilePolicy::Error,
+        ..Default::default()
+    };
+    let kinds = |key: &str, value: &str| -> Vec<String> {
+        let observation = json!({
+            "resourceType": "Observation",
+            "status": "final",
+            "code": { "text": "c" },
+            key: value
+        });
+        validator
+            .validate_sync(&observation, &opts)
+            .errors
+            .iter()
+            .map(|e| {
+                serde_json::to_value(e).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    assert!(kinds("valueString", "x").is_empty());
+    assert_eq!(kinds("valueString", "y"), vec!["pattern-value"]);
+    assert_eq!(
+        kinds("valueDateTime", "2020-01-01"),
+        vec!["choice-excluded"]
+    );
 }

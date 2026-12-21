@@ -12,10 +12,12 @@
 //! - The original FHIRPath `WHERE` predicate always remains in the compiled SQL
 //!   so exact FHIRPath semantics (including `first()`, multi-coding rules, and
 //!   primitive types) are enforced on every returned row.
-//! - Only selective clinical concept code fields (`code`, `vaccineCode`) with
-//!   non-empty string equality literals are eligible; low-cardinality token
-//!   fields (`status`, `category`, `class`, `gender`, …) are excluded so
-//!   unselective filters never pay index-probe overhead.
+//! - Only selective clinical concept code fields (`code`, `vaccineCode`)
+//!   compared with one non-empty string literal, or with a short list of them
+//!   (`IN (...)` in a query's SQL, an `or` of equalities in a view's `where`),
+//!   are eligible; low-cardinality token fields (`status`, `category`,
+//!   `class`, `gender`, …) are excluded so unselective filters never pay
+//!   index-probe overhead.
 //! - Before probing, the runner verifies inside the same read-only snapshot as
 //!   the query itself that:
 //!   1. Search indexing is local (`!search_offloaded`).
@@ -59,14 +61,27 @@ use crate::search::{SearchParameterRegistry, TenantSearchRegistries};
 
 use super::ir::{BinOp, LitValue, PathStep, PlanNode, SqlExpr};
 
-/// Maximum number of `search_index` rows a prefilter probe may collect before
-/// falling back to a full table scan. Keeping this tight ensures common codes
-/// (e.g. 10% of Observations) never trade a parallel sequential scan for tens
-/// of thousands of random primary-key probes.
+/// Default maximum number of `search_index` rows a prefilter probe may collect
+/// before falling back to a full table scan (when `HFS_SOF_MULTITABLE_PREFILTER`
+/// is unset / `false`). Keeping this tight ensures common codes never trade a
+/// parallel sequential scan for tens of thousands of random primary-key probes.
 pub(super) const PREFILTER_MAX_IDS: usize = 2_000;
 
-/// A selective clinical token/code equality extracted from a ViewDefinition's
-/// top-level `where` predicates.
+/// Extended candidate cap used only when `HFS_SOF_MULTITABLE_PREFILTER=true`.
+/// Calibrated on a store of millions of resources: there, reading up to ~20k
+/// rows by `id = ANY(...)` beats the scan, and the random-I/O crossover lies at
+/// ~40k–100k rows. The cap is a count, not a share of the table: on a small
+/// store a filter that matches close to 20k rows covers a large part of the
+/// table, and the scan can be the faster of the two.
+pub(super) const PREFILTER_MAX_IDS_OPTIN: usize = 20_000;
+
+/// Maximum number of deduplicated token codes accepted in a single prefilter
+/// candidate (`IN (...)` / `or` disjunction).
+const PREFILTER_MAX_CODES: usize = 32;
+
+/// A selective clinical token/code equality (or bounded `IN` / `or` list)
+/// extracted from a ViewDefinition's top-level `where` predicates, or from the
+/// SQL of a query that reads the view ([`extract_sql_code_prefilter`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TokenPrefilterCandidate {
     pub resource_type: String,
@@ -74,10 +89,11 @@ pub(super) struct TokenPrefilterCandidate {
     pub field_name: &'static str,
     /// Standard FHIR SearchParameter code (e.g. `"code"` or `"vaccine-code"`).
     pub param_name: &'static str,
-    /// Non-empty token code value to match against `search_index.value_token_code`.
-    pub code: String,
+    /// Non-empty, deduplicated token code values to match against
+    /// `search_index.value_token_code`.
+    pub codes: Vec<String>,
     /// Optional non-empty token system value proven to come from the same
-    /// `Coding` element as `code`.
+    /// `Coding` element as `codes` (only populated for single-code `where()`).
     pub system: Option<String>,
 }
 
@@ -101,6 +117,10 @@ pub(crate) struct PrefilterContext {
     pub(crate) search_offloaded: bool,
     pub(crate) export_mode: bool,
     pub(crate) registries: Option<Arc<TenantSearchRegistries>>,
+    /// Opt-in flag (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`). When
+    /// `false`, only the base single-table / view-`where` equality prefilter
+    /// path runs with [`PREFILTER_MAX_IDS`] (`2,000`).
+    pub(crate) multitable_prefilter: bool,
 }
 
 impl PrefilterContext {
@@ -111,6 +131,16 @@ impl PrefilterContext {
             search_offloaded: false,
             export_mode: false,
             registries: None,
+            multitable_prefilter: false,
+        }
+    }
+
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub(super) fn max_ids(&self) -> usize {
+        if self.multitable_prefilter {
+            PREFILTER_MAX_IDS_OPTIN
+        } else {
+            PREFILTER_MAX_IDS
         }
     }
 }
@@ -177,28 +207,83 @@ fn selective_code_param(field_name: &str) -> Option<(&'static str, &'static str)
     }
 }
 
+/// Extracts a selective clinical token prefilter candidate from a native SQL
+/// query's `WHERE` / `INNER JOIN ON` clause for a single-reference dependency
+/// ViewDefinition `view` bound under `label`, without mutating `view.where`.
+///
+/// When `search_index` prefiltering falls back (`exceeded_cap`, `index_pending`,
+/// etc.), the dependency plan stays untouched and compiles to the exact
+/// unprefiltered SQL while the outer SQL enforces the original `WHERE`.
+pub(super) fn extract_sql_code_prefilter(
+    view: &serde_json::Value,
+    sql: &str,
+    label: &str,
+    dialect: helios_sof::sqlquery::NativeDialect,
+) -> Option<TokenPrefilterCandidate> {
+    let resource_type = view.get("resource")?.as_str()?.to_string();
+    let (field_name, param_name, codes) =
+        helios_sof::sqlquery::selective_code_filter_from_sql(view, sql, label, dialect)?;
+    if codes.is_empty() || codes.len() > PREFILTER_MAX_CODES {
+        return None;
+    }
+    Some(TokenPrefilterCandidate {
+        resource_type,
+        field_name,
+        param_name,
+        codes,
+        system: None,
+    })
+}
+
+/// Extracts a selective clinical token prefilter candidate from a single-table
+/// SQL `WHERE` clause over `view`, parsed strictly in the running backend's
+/// `dialect`, without mutating `view`.
+pub(super) fn extract_single_table_sql_code_prefilter(
+    view: &serde_json::Value,
+    sql: &str,
+    table: &str,
+    dialect: helios_sof::sqlquery::NativeDialect,
+) -> Option<TokenPrefilterCandidate> {
+    let resource_type = view.get("resource").and_then(serde_json::Value::as_str)?;
+    let (field_name, param_name, code) =
+        helios_sof::sqlquery::single_table_selective_code_filter(view, sql, table, dialect)?;
+    Some(TokenPrefilterCandidate {
+        resource_type: resource_type.to_string(),
+        field_name,
+        param_name,
+        codes: vec![code],
+        system: None,
+    })
+}
+
 /// Extracts a selective clinical token prefilter candidate from a compiled
 /// ViewDefinition plan, if one exists in its top-level `where` filters.
+///
+/// Multi-code `or` disjunctions in `ViewDefinition.where` (Form 3) are only
+/// extracted when `allow_or_disjunction` (`HFS_SOF_MULTITABLE_PREFILTER`) is
+/// enabled; when `false`, only the base single-code Form 1 and Form 2 shapes
+/// are extracted.
 pub(super) fn extract_token_prefilter(
     plan: &PlanNode,
     resource_type: &str,
     constants: &[LitValue],
+    allow_or_disjunction: bool,
 ) -> Option<TokenPrefilterCandidate> {
     match plan {
         PlanNode::Union(branches) => {
-            let first = branches
-                .first()
-                .and_then(|b| extract_from_branch(b, resource_type, constants))?;
-            if branches[1..]
-                .iter()
-                .all(|b| extract_from_branch(b, resource_type, constants).as_ref() == Some(&first))
-            {
+            let first = branches.first().and_then(|b| {
+                extract_from_branch(b, resource_type, constants, allow_or_disjunction)
+            })?;
+            if branches[1..].iter().all(|b| {
+                extract_from_branch(b, resource_type, constants, allow_or_disjunction).as_ref()
+                    == Some(&first)
+            }) {
                 Some(first)
             } else {
                 None
             }
         }
-        other => extract_from_branch(other, resource_type, constants),
+        other => extract_from_branch(other, resource_type, constants, allow_or_disjunction),
     }
 }
 
@@ -206,6 +291,7 @@ fn extract_from_branch(
     node: &PlanNode,
     resource_type: &str,
     constants: &[LitValue],
+    allow_or_disjunction: bool,
 ) -> Option<TokenPrefilterCandidate> {
     // Walk down to the chain of `Filter` nodes sitting directly on top of
     // `PlanNode::Scan` (where `compile_view` attaches `ViewDefinition.where[]`).
@@ -236,7 +322,8 @@ fn extract_from_branch(
         let mut conjuncts = Vec::new();
         collect_and_conjuncts(predicate, &mut conjuncts);
         for conj in conjuncts {
-            if let Some(cand) = match_conjunct(conj, resource_type, constants) {
+            if let Some(cand) = match_conjunct(conj, resource_type, constants, allow_or_disjunction)
+            {
                 // Prefer a candidate that carries both system and code.
                 if cand.system.is_some() {
                     return Some(cand);
@@ -289,6 +376,7 @@ fn match_conjunct(
     expr: &SqlExpr,
     resource_type: &str,
     constants: &[LitValue],
+    allow_or_disjunction: bool,
 ) -> Option<TokenPrefilterCandidate> {
     match expr {
         // Form 1: `code.coding.where(code = 'X' [and system = 'S']).exists()`
@@ -350,7 +438,7 @@ fn match_conjunct(
                 resource_type: resource_type.to_string(),
                 field_name,
                 param_name,
-                code,
+                codes: vec![code],
                 system,
             })
         }
@@ -365,43 +453,110 @@ fn match_conjunct(
             lhs,
             rhs,
         } => {
-            let (path_expr, val) = match (
-                resolve_non_empty_string(rhs, constants),
-                resolve_non_empty_string(lhs, constants),
-            ) {
-                (Some(val), _) => (lhs.as_ref(), val),
-                (_, Some(val)) => (rhs.as_ref(), val),
-                _ => return None,
-            };
-            let SqlExpr::JsonPath { root, path, .. } = path_expr else {
-                return None;
-            };
-            if root != "r.data" {
-                return None;
-            }
-            let (field_name, param_name) = match path.0.as_slice() {
-                [
-                    PathStep::Field(f),
-                    PathStep::Field(c),
-                    PathStep::Index(_),
-                    PathStep::Field(leaf),
-                ] if c == "coding" && leaf == "code" => selective_code_param(f)?,
-                [PathStep::Field(f), PathStep::Field(leaf)] if leaf == "code" => {
-                    selective_code_param(f)?
-                }
-                _ => return None,
-            };
+            let (field_name, param_name, val) = match_scalar_code_eq(lhs, rhs, constants)?;
             Some(TokenPrefilterCandidate {
                 resource_type: resource_type.to_string(),
                 field_name,
                 param_name,
-                code: val.to_string(),
+                codes: vec![val.to_string()],
+                system: None,
+            })
+        }
+
+        // Form 3: `((code.coding.first().code) = 'A' or (code.coding.first().code) = 'B' ...)`
+        // written in the view's own `where`. Every leaf of the `OR` tree must
+        // be a Form 2 equality on the exact same selective clinical field
+        // (`code` or `vaccineCode`). An `IN (...)` list of a query's SQL does
+        // not come through here: `extract_sql_code_prefilter` reads it from
+        // the SQL and leaves the view's `where` alone.
+        SqlExpr::BinOp { op: BinOp::Or, .. } if allow_or_disjunction => {
+            let mut leaves = Vec::new();
+            collect_or_disjuncts(expr, &mut leaves);
+            let mut field_param: Option<(&'static str, &'static str)> = None;
+            let mut codes: Vec<String> = Vec::with_capacity(leaves.len());
+            for leaf in leaves {
+                let SqlExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs,
+                    rhs,
+                } = leaf
+                else {
+                    return None;
+                };
+                let (field_name, param_name, val) = match_scalar_code_eq(lhs, rhs, constants)?;
+                match field_param {
+                    None => field_param = Some((field_name, param_name)),
+                    Some(prev) if prev != (field_name, param_name) => return None,
+                    Some(_) => {}
+                }
+                if !codes.iter().any(|c| c == val) {
+                    codes.push(val.to_string());
+                    if codes.len() > PREFILTER_MAX_CODES {
+                        return None;
+                    }
+                }
+            }
+            let (field_name, param_name) = field_param?;
+            if codes.is_empty() {
+                return None;
+            }
+            Some(TokenPrefilterCandidate {
+                resource_type: resource_type.to_string(),
+                field_name,
+                param_name,
+                codes,
                 system: None,
             })
         }
 
         _ => None,
     }
+}
+
+fn collect_or_disjuncts<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
+    match expr {
+        SqlExpr::BinOp {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } => {
+            collect_or_disjuncts(lhs, out);
+            collect_or_disjuncts(rhs, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn match_scalar_code_eq<'a>(
+    lhs: &'a SqlExpr,
+    rhs: &'a SqlExpr,
+    constants: &'a [LitValue],
+) -> Option<(&'static str, &'static str, &'a str)> {
+    let (path_expr, val) = match (
+        resolve_non_empty_string(rhs, constants),
+        resolve_non_empty_string(lhs, constants),
+    ) {
+        (Some(val), _) => (lhs, val),
+        (_, Some(val)) => (rhs, val),
+        _ => return None,
+    };
+    let SqlExpr::JsonPath { root, path, .. } = path_expr else {
+        return None;
+    };
+    if root != "r.data" {
+        return None;
+    }
+    let (field_name, param_name) = match path.0.as_slice() {
+        [
+            PathStep::Field(f),
+            PathStep::Field(c),
+            PathStep::Index(_),
+            PathStep::Field(leaf),
+        ] if c == "coding" && leaf == "code" => selective_code_param(f)?,
+        [PathStep::Field(f), PathStep::Field(leaf)] if leaf == "code" => selective_code_param(f)?,
+        _ => return None,
+    };
+    Some((field_name, param_name, val))
 }
 
 fn match_iter_field_eq<'a>(
@@ -789,30 +944,59 @@ async fn resolve_pg_prefilter_in_savepoint(
         });
     }
 
-    // 4. Check for an active or incomplete PostgreSQL bulk index rebuild.
-    let has_deferred_table = match tx
-        .query_one(
-            "SELECT to_regclass('search_index_deferred_indexes') IS NOT NULL",
-            &[],
-        )
-        .await
-    {
-        Ok(row) => row.get::<_, bool>(0),
-        Err(e) if is_pg_canceled(&e) => return Err(e),
-        Err(_) => {
-            return Ok(PrefilterOutcome::Fallback {
-                reason: "reindex_check_failed",
-            });
-        }
-    };
+    // 4. Check for an active or incomplete PostgreSQL `search_index` bulk
+    //    index rebuild. Only `scope = 'search_index'` rows drop `search_index`
+    //    value indexes; a deferred `patient_export_index` row only affects the
+    //    patient-reference GIN index on `resources` and leaves `search_index`
+    //    intact. Bookkeeping tables created by older binaries lack `scope`,
+    //    and every row there belongs to `search_index`.
+    //
+    //    Check table existence first with a plain `to_regclass` probe so
+    //    default deployments (where the table is lazily absent) never reference
+    //    or lock `pg_attribute`.
+    let has_deferred_table =
+        match crate::backends::postgres::bulk_index_rebuild::deferred_indexes_table_exists(tx).await
+        {
+            Ok(exists) => exists,
+            Err(e) if is_pg_canceled(&e) => return Err(e),
+            Err(_) => {
+                return Ok(PrefilterOutcome::Fallback {
+                    reason: "reindex_check_failed",
+                });
+            }
+        };
     if has_deferred_table {
-        let reindexing: bool = match tx
-            .query_one(
+        let has_scope_column =
+            match crate::backends::postgres::bulk_index_rebuild::deferred_indexes_has_scope_column(
+                tx,
+            )
+            .await
+            {
+                Ok(has_scope) => has_scope,
+                Err(e) if is_pg_canceled(&e) => return Err(e),
+                Err(_) => {
+                    return Ok(PrefilterOutcome::Fallback {
+                        reason: "reindex_check_failed",
+                    });
+                }
+            };
+        let reindex_check = if has_scope_column {
+            tx.query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM search_index_deferred_indexes
+                     WHERE scope = $1
+                 )",
+                &[&crate::backends::postgres::bulk_index_rebuild::SCOPE_SEARCH_INDEX],
+            )
+            .await
+        } else {
+            tx.query_one(
                 "SELECT EXISTS (SELECT 1 FROM search_index_deferred_indexes)",
                 &[],
             )
             .await
-        {
+        };
+        let reindexing: bool = match reindex_check {
             Ok(row) => row.get(0),
             Err(e) if is_pg_canceled(&e) => return Err(e),
             Err(_) => {
@@ -843,9 +1027,10 @@ async fn resolve_pg_prefilter_in_savepoint(
     }
 
     // 6. Bounded Index-Only probe on `idx_search_token_code`.
-    let limit = (PREFILTER_MAX_IDS + 1) as i64;
-    let rows = match candidate.system.as_deref() {
-        Some(system) => {
+    let max_ids = ctx.max_ids();
+    let limit = (max_ids + 1) as i64;
+    let rows = match (candidate.codes.as_slice(), candidate.system.as_deref()) {
+        ([single], Some(system)) => {
             tx.query(
                 "SELECT resource_id FROM search_index \
                  WHERE tenant_id = $1 \
@@ -859,14 +1044,14 @@ async fn resolve_pg_prefilter_in_savepoint(
                     &tenant_id,
                     &candidate.resource_type,
                     &candidate.param_name,
-                    &candidate.code,
+                    single,
                     &system,
                     &limit,
                 ],
             )
             .await
         }
-        None => {
+        ([single], None) => {
             tx.query(
                 "SELECT resource_id FROM search_index \
                  WHERE tenant_id = $1 \
@@ -879,11 +1064,37 @@ async fn resolve_pg_prefilter_in_savepoint(
                     &tenant_id,
                     &candidate.resource_type,
                     &candidate.param_name,
-                    &candidate.code,
+                    single,
                     &limit,
                 ],
             )
             .await
+        }
+        // A system is only ever extracted together with one code (form 1), so
+        // a list never carries one.
+        (codes, None) if !codes.is_empty() => {
+            tx.query(
+                "SELECT resource_id FROM search_index \
+                 WHERE tenant_id = $1 \
+                   AND resource_type = $2 \
+                   AND param_name = $3 \
+                   AND value_token_code = ANY($4::text[]) \
+                   AND value_token_code IS NOT NULL \
+                 LIMIT $5",
+                &[
+                    &tenant_id,
+                    &candidate.resource_type,
+                    &candidate.param_name,
+                    &candidate.codes,
+                    &limit,
+                ],
+            )
+            .await
+        }
+        _ => {
+            return Ok(PrefilterOutcome::Fallback {
+                reason: "unsupported_candidate",
+            });
         }
     };
 
@@ -896,7 +1107,7 @@ async fn resolve_pg_prefilter_in_savepoint(
             });
         }
     };
-    if rows.len() > PREFILTER_MAX_IDS {
+    if rows.len() > max_ids {
         return Ok(PrefilterOutcome::Fallback {
             reason: "exceeded_cap",
         });
@@ -1154,57 +1365,77 @@ fn resolve_sqlite_prefilter_inner(
     }
 
     // 6. Bounded probe on `idx_search_token`.
-    let limit = (PREFILTER_MAX_IDS + 1) as i64;
-    let probe_result: rusqlite::Result<Vec<String>> = match candidate.system.as_deref() {
-        Some(system) => conn
-            .prepare(
-                "SELECT resource_id FROM search_index \
-                 WHERE tenant_id = ?1 \
-                   AND resource_type = ?2 \
-                   AND param_name = ?3 \
-                   AND value_token_code = ?4 \
-                   AND value_token_system = ?5 \
-                   AND (value_token_system IS NOT NULL OR value_token_code IS NOT NULL) \
-                 LIMIT ?6",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map(
-                    rusqlite::params![
-                        tenant_id,
-                        candidate.resource_type,
-                        candidate.param_name,
-                        candidate.code,
-                        system,
-                        limit,
-                    ],
-                    |r| r.get::<_, String>(0),
-                )?
-                .collect()
-            }),
-        None => conn
-            .prepare(
-                "SELECT resource_id FROM search_index \
-                 WHERE tenant_id = ?1 \
-                   AND resource_type = ?2 \
-                   AND param_name = ?3 \
-                   AND value_token_code = ?4 \
-                   AND (value_token_system IS NOT NULL OR value_token_code IS NOT NULL) \
-                 LIMIT ?5",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map(
-                    rusqlite::params![
-                        tenant_id,
-                        candidate.resource_type,
-                        candidate.param_name,
-                        candidate.code,
-                        limit,
-                    ],
-                    |r| r.get::<_, String>(0),
-                )?
-                .collect()
-            }),
+    if candidate.codes.is_empty() {
+        return Ok(PrefilterOutcome::Fallback {
+            reason: "empty_codes",
+        });
+    }
+    let max_ids = ctx.max_ids();
+    let limit = (max_ids + 1) as i64;
+    let code_placeholders: String = (0..candidate.codes.len())
+        .map(|i| format!("?{}", 4 + i))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let code_pred = if candidate.codes.len() == 1 {
+        "value_token_code = ?4".to_string()
+    } else {
+        format!("value_token_code IN ({code_placeholders})")
     };
+    let next_slot = 4 + candidate.codes.len();
+    let (sql, params_vec): (String, Vec<rusqlite::types::Value>) = match candidate.system.as_deref()
+    {
+        Some(system) => {
+            let sql = format!(
+                "SELECT resource_id FROM search_index \
+                 WHERE tenant_id = ?1 \
+                   AND resource_type = ?2 \
+                   AND param_name = ?3 \
+                   AND {code_pred} \
+                   AND value_token_system = ?{next_slot} \
+                   AND (value_token_system IS NOT NULL OR value_token_code IS NOT NULL) \
+                 LIMIT ?{}",
+                next_slot + 1
+            );
+            let mut p: Vec<rusqlite::types::Value> = vec![
+                rusqlite::types::Value::Text(tenant_id.to_string()),
+                rusqlite::types::Value::Text(candidate.resource_type.clone()),
+                rusqlite::types::Value::Text(candidate.param_name.to_string()),
+            ];
+            for code in &candidate.codes {
+                p.push(rusqlite::types::Value::Text(code.clone()));
+            }
+            p.push(rusqlite::types::Value::Text(system.to_string()));
+            p.push(rusqlite::types::Value::Integer(limit));
+            (sql, p)
+        }
+        None => {
+            let sql = format!(
+                "SELECT resource_id FROM search_index \
+                 WHERE tenant_id = ?1 \
+                   AND resource_type = ?2 \
+                   AND param_name = ?3 \
+                   AND {code_pred} \
+                   AND (value_token_system IS NOT NULL OR value_token_code IS NOT NULL) \
+                 LIMIT ?{next_slot}"
+            );
+            let mut p: Vec<rusqlite::types::Value> = vec![
+                rusqlite::types::Value::Text(tenant_id.to_string()),
+                rusqlite::types::Value::Text(candidate.resource_type.clone()),
+                rusqlite::types::Value::Text(candidate.param_name.to_string()),
+            ];
+            for code in &candidate.codes {
+                p.push(rusqlite::types::Value::Text(code.clone()));
+            }
+            p.push(rusqlite::types::Value::Integer(limit));
+            (sql, p)
+        }
+    };
+    let probe_result: rusqlite::Result<Vec<String>> = conn.prepare(&sql).and_then(|mut stmt| {
+        stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect()
+    });
 
     let mut ids = match probe_result {
         Ok(ids) => ids,
@@ -1215,7 +1446,7 @@ fn resolve_sqlite_prefilter_inner(
             });
         }
     };
-    if ids.len() > PREFILTER_MAX_IDS {
+    if ids.len() > max_ids {
         return Ok(PrefilterOutcome::Fallback {
             reason: "exceeded_cap",
         });
@@ -1234,6 +1465,13 @@ mod tests {
     use serde_json::json;
 
     fn extract(view: serde_json::Value) -> Option<TokenPrefilterCandidate> {
+        extract_with_or(view, false)
+    }
+
+    fn extract_with_or(
+        view: serde_json::Value,
+        allow_or_disjunction: bool,
+    ) -> Option<TokenPrefilterCandidate> {
         let rt = view["resource"].as_str().unwrap().to_string();
         let (plan, constants) = build_plan(
             &view,
@@ -1242,7 +1480,7 @@ mod tests {
             FhirVersion::default_enabled(),
         )
         .unwrap();
-        extract_token_prefilter(&plan, &rt, &constants)
+        extract_token_prefilter(&plan, &rt, &constants, allow_or_disjunction)
     }
 
     #[test]
@@ -1258,7 +1496,7 @@ mod tests {
         assert_eq!(cand.resource_type, "Observation");
         assert_eq!(cand.field_name, "code");
         assert_eq!(cand.param_name, "code");
-        assert_eq!(cand.code, "5905-5");
+        assert_eq!(cand.codes, vec!["5905-5".to_string()]);
         assert_eq!(cand.system.as_deref(), Some("http://loinc.org"));
     }
 
@@ -1273,8 +1511,43 @@ mod tests {
         }))
         .expect("should extract");
         assert_eq!(cand.param_name, "code");
-        assert_eq!(cand.code, "5905-5");
+        assert_eq!(cand.codes, vec!["5905-5".to_string()]);
         assert_eq!(cand.system, None);
+    }
+
+    #[test]
+    fn extracts_pushed_down_in_list_or_disjunction() {
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "DiagnosticReport",
+            "status": "active",
+            "where": [{"path": "((code.coding.first().code) = '600-7' or (code.coding.first().code) = '580-1')"}],
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+        // Default-off path keeps base behaviour and does not extract OR disjunctions.
+        assert!(
+            extract_with_or(view.clone(), false).is_none(),
+            "OR disjunction must stay off by default"
+        );
+        let cand = extract_with_or(view, true).expect("should extract multi-code OR disjunction");
+        assert_eq!(cand.resource_type, "DiagnosticReport");
+        assert_eq!(cand.field_name, "code");
+        assert_eq!(cand.param_name, "code");
+        assert_eq!(cand.codes, vec!["600-7".to_string(), "580-1".to_string()]);
+        assert_eq!(cand.system, None);
+
+        // Mixed field in OR must NOT extract even when opted in.
+        let mixed = extract_with_or(
+            json!({
+                "resourceType": "Observation",
+                "resource": "Observation",
+                "status": "active",
+                "where": [{"path": "((code.coding.first().code) = '600-7' or status = 'final')"}],
+                "select": [{"column": [{"name": "id", "path": "id"}]}]
+            }),
+            true,
+        );
+        assert!(mixed.is_none(), "mixed OR must not extract: {mixed:?}");
     }
 
     #[test]
@@ -1341,7 +1614,7 @@ mod tests {
         assert_eq!(cand.resource_type, "Immunization");
         assert_eq!(cand.field_name, "vaccineCode");
         assert_eq!(cand.param_name, "vaccine-code");
-        assert_eq!(cand.code, "140");
+        assert_eq!(cand.codes, vec!["140".to_string()]);
         assert_eq!(cand.system, None);
     }
 
@@ -1355,7 +1628,7 @@ mod tests {
             resource_type: "Observation".to_string(),
             field_name: "code",
             param_name: "code",
-            code: "5905-5".to_string(),
+            codes: vec!["5905-5".to_string()],
             system: None,
         };
 
@@ -1365,6 +1638,7 @@ mod tests {
             search_offloaded: false,
             export_mode: true,
             registries: None,
+            multitable_prefilter: false,
         };
         assert_eq!(
             check_static_gates(&exporting, None, &cand),
@@ -1377,6 +1651,7 @@ mod tests {
             search_offloaded: true,
             export_mode: false,
             registries: None,
+            multitable_prefilter: false,
         };
         assert_eq!(
             check_static_gates(&offloaded, None, &cand),
@@ -1411,7 +1686,15 @@ mod tests {
             search_offloaded: false,
             export_mode: false,
             registries: Some(Arc::clone(&registries)),
+            multitable_prefilter: false,
         };
         assert_eq!(check_static_gates(&ok_ctx, None, &cand), Ok(()));
+        #[cfg(any(feature = "postgres", feature = "sqlite"))]
+        {
+            assert_eq!(ok_ctx.max_ids(), PREFILTER_MAX_IDS);
+            let mut optin_ctx = ok_ctx.clone();
+            optin_ctx.multitable_prefilter = true;
+            assert_eq!(optin_ctx.max_ids(), PREFILTER_MAX_IDS_OPTIN);
+        }
     }
 }

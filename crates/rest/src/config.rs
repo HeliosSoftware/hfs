@@ -1334,6 +1334,17 @@ pub struct BulkSubmitConfig {
     pub poll_rate_limit: u32,
     /// Sliding window for [`Self::poll_rate_limit`], in seconds.
     pub poll_rate_window_secs: u64,
+    /// Per-entry receipt persistence mode (`HFS_BULK_SUBMIT_RECEIPT_MODE`):
+    /// `"all"` (default) or `"errors_only"`.
+    pub receipt_mode: String,
+    /// Whether PostgreSQL bulk submit records per-entry rollback entries in
+    /// `bulk_submission_changes` (`HFS_BULK_SUBMIT_RECORD_CHANGES`). Defaults
+    /// to `true`.
+    pub record_changes: bool,
+    /// Whether PostgreSQL resource purges skip already-blank change rows.
+    pub skip_null_purge_updates: bool,
+    /// Whether PostgreSQL expires submissions in separately committed chunks.
+    pub chunked_purge: bool,
 }
 
 /// Prints the keys as `[redacted]` (#2149). Destructures every field, so a
@@ -1401,6 +1412,10 @@ impl fmt::Debug for BulkSubmitConfig {
             manifest_page_size,
             poll_rate_limit,
             poll_rate_window_secs,
+            receipt_mode,
+            record_changes,
+            skip_null_purge_updates,
+            chunked_purge,
         } = self;
         f.debug_struct("BulkSubmitConfig")
             .field("enabled", enabled)
@@ -1481,6 +1496,10 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("manifest_page_size", manifest_page_size)
             .field("poll_rate_limit", poll_rate_limit)
             .field("poll_rate_window_secs", poll_rate_window_secs)
+            .field("receipt_mode", receipt_mode)
+            .field("record_changes", record_changes)
+            .field("skip_null_purge_updates", skip_null_purge_updates)
+            .field("chunked_purge", chunked_purge)
             .finish()
     }
 }
@@ -1555,7 +1574,20 @@ impl Default for BulkSubmitConfig {
             // and only bites on a hammering loop.
             poll_rate_limit: 10,
             poll_rate_window_secs: 60,
+            receipt_mode: "all".to_string(),
+            record_changes: true,
+            skip_null_purge_updates: false,
+            chunked_purge: false,
         }
+    }
+}
+
+impl BulkSubmitConfig {
+    /// Parses [`Self::receipt_mode`] into [`helios_persistence::core::BulkSubmitReceiptMode`],
+    /// defaulting to `All` when invalid (callers invoke [`Self::validate`] at startup).
+    pub fn parsed_receipt_mode(&self) -> helios_persistence::core::BulkSubmitReceiptMode {
+        helios_persistence::core::BulkSubmitReceiptMode::from_env_value(&self.receipt_mode)
+            .unwrap_or_default()
     }
 }
 
@@ -1860,6 +1892,15 @@ impl BulkSubmitConfig {
             poll_rate_limit: env.u32("HFS_BULK_SUBMIT_POLL_RATE_LIMIT", d.poll_rate_limit),
             poll_rate_window_secs: env
                 .u64("HFS_BULK_SUBMIT_POLL_RATE_WINDOW", d.poll_rate_window_secs),
+            receipt_mode: env
+                .string("HFS_BULK_SUBMIT_RECEIPT_MODE")
+                .unwrap_or(d.receipt_mode),
+            record_changes: env.flag("HFS_BULK_SUBMIT_RECORD_CHANGES", d.record_changes),
+            skip_null_purge_updates: env.flag(
+                "HFS_BULK_SUBMIT_SKIP_NULL_PURGE_UPDATES",
+                d.skip_null_purge_updates,
+            ),
+            chunked_purge: env.flag("HFS_BULK_SUBMIT_CHUNKED_PURGE", d.chunked_purge),
         }
     }
 
@@ -1880,6 +1921,14 @@ impl BulkSubmitConfig {
             errors.push(format!(
                 "HFS_BULK_SUBMIT_OUTPUT_BACKEND '{}' invalid (expected local-fs|s3)",
                 self.output_backend
+            ));
+        }
+        if helios_persistence::core::BulkSubmitReceiptMode::from_env_value(&self.receipt_mode)
+            .is_none()
+        {
+            errors.push(format!(
+                "HFS_BULK_SUBMIT_RECEIPT_MODE '{}' invalid (expected all|errors_only)",
+                self.receipt_mode
             ));
         }
         if self.output_backend == "s3" && self.s3_bucket.is_none() {
@@ -2769,10 +2818,56 @@ pub struct ServerConfig {
     pub sof_sqlquery_max_vds: usize,
 
     /// Hard timeout (seconds) for a SQL Query in `$sql-run` and `$sql-export`
-    /// alike: the one statement it is on SQLite and PostgreSQL, or each
-    /// statement it runs (its own SQL and each SQL View's) on MongoDB and S3.
+    /// alike: the one statement it is on SQLite and PostgreSQL (with
+    /// `HFS_SOF_PG_DECORRELATE=true`, a fallback retry on an eligible, settled
+    /// SQL or data error shares the remaining budget; timeouts, cancellations,
+    /// and read-only violations are never retried, and an exhausted deadline
+    /// prevents the retry from running), or each statement it runs (its own
+    /// SQL and each SQL View's) on MongoDB and S3.
     #[arg(long, env = "HFS_SOF_SQLQUERY_TIMEOUT_SECS", default_value = "30")]
     pub sof_sqlquery_timeout_secs: u64,
+
+    /// SQLite and PostgreSQL only, off by default: extend selective
+    /// `search_index` clinical code prefiltering (`code` / `vaccineCode`) to
+    /// multi-table joins, CTEs, subqueries, `IN (...)` lists, and ViewDefinition
+    /// `where` `or` disjunctions, raising the candidate cap from 2,000 to
+    /// 20,000. Unset or `false`, only the default single-table / view-`where`
+    /// equality path (cap 2,000) runs.
+    ///
+    /// Known limits when enabled: row order without `ORDER BY` may differ;
+    /// relies on `search_index` completeness (a store written without
+    /// SearchParameter definitions or upgraded with pre-existing non-string
+    /// codes must be reindexed first); a row the prefilter excludes is never
+    /// evaluated, so an expression error that only that row would raise (such
+    /// as division by zero) does not occur (on the default path, whether it
+    /// occurs already depends on the plan).
+    #[arg(long, env = "HFS_SOF_MULTITABLE_PREFILTER", default_value = "false")]
+    pub sof_multitable_prefilter: bool,
+
+    /// PostgreSQL only, off by default: decorrelate eligible correlated
+    /// `EXISTS` and scalar aggregate subqueries in full-mode (non-peek,
+    /// non-export, non-sliced) SQL Query `SELECT` projections into
+    /// hash-joinable CTEs. Set to `true` to enable it; unset or `false`, every
+    /// SQL Query runs as written. A rewrite can raise a data error the
+    /// original would not; on an eligible, settled SQL or data error HFS rolls
+    /// back a savepoint and re-runs the original statement once within the
+    /// same read-only transaction and remaining timeout (timeouts,
+    /// cancellations, and read-only violations are never retried, and an
+    /// exhausted deadline prevents the retry from running), so results are
+    /// unchanged but that query costs a retry. Without an explicit `ORDER BY`,
+    /// decorrelated queries may return rows in a different order, so a
+    /// different subset may appear when truncated by
+    /// `HFS_SOF_SQLQUERY_MAX_ROWS`. Requires PostgreSQL's default
+    /// `NAMEDATALEN = 64` (`max_identifier_length = 63`); servers compiled
+    /// with a smaller `NAMEDATALEN` are unsupported.
+    #[arg(
+        long,
+        env = "HFS_SOF_PG_DECORRELATE",
+        default_value = "false",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub sof_pg_decorrelate: bool,
 
     /// PostgreSQL only, off by default: fuse statically `0..1` scalar prefixes
     /// of ViewDefinition `forEach` / `forEachOrNull` paths (such as
@@ -2973,6 +3068,8 @@ impl fmt::Debug for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd,
             sof_sqlquery_max_vds,
             sof_sqlquery_timeout_secs,
+            sof_multitable_prefilter,
+            sof_pg_decorrelate,
             sof_pg_scalar_foreach_fusion,
             sof_runner_header,
             sof_peek_enabled,
@@ -3122,6 +3219,8 @@ impl fmt::Debug for ServerConfig {
             )
             .field("sof_sqlquery_max_vds", sof_sqlquery_max_vds)
             .field("sof_sqlquery_timeout_secs", sof_sqlquery_timeout_secs)
+            .field("sof_multitable_prefilter", sof_multitable_prefilter)
+            .field("sof_pg_decorrelate", sof_pg_decorrelate)
             .field("sof_pg_scalar_foreach_fusion", sof_pg_scalar_foreach_fusion)
             .field("sof_runner_header", sof_runner_header)
             .field("sof_peek_enabled", sof_peek_enabled)
@@ -3346,6 +3445,8 @@ impl Default for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_multitable_prefilter: false,
+            sof_pg_decorrelate: false,
             sof_pg_scalar_foreach_fusion: false,
             sof_runner_header: false,
             sof_peek_enabled: true,
@@ -3780,6 +3881,8 @@ impl ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_multitable_prefilter: false,
+            sof_pg_decorrelate: false,
             sof_pg_scalar_foreach_fusion: false,
             sof_runner_header: false,
             sof_peek_enabled: true,
@@ -4834,6 +4937,90 @@ mod tests {
         }
     }
 
+    /// Multi-table clinical code prefiltering is opt-in on every construction
+    /// path, and `HFS_SOF_MULTITABLE_PREFILTER` parses boolean values identically
+    /// to its `HFS_SOF_*` siblings (`HFS_SOF_ENABLED`, `HFS_SOF_RUNNER_HEADER`,
+    /// `HFS_SOF_PEEK_ENABLED`: accepting only `"true"` and `"false"`).
+    #[test]
+    fn test_sof_multitable_prefilter_is_off_unless_asked_for() {
+        use clap::CommandFactory;
+        use std::ffi::OsStr;
+
+        let parsed = ServerConfig::try_parse_from(["rest-server"]).unwrap();
+        for config in [parsed, ServerConfig::default(), ServerConfig::for_testing()] {
+            assert!(!config.sof_multitable_prefilter);
+        }
+
+        let cli_on =
+            ServerConfig::try_parse_from(["rest-server", "--sof-multitable-prefilter"]).unwrap();
+        assert!(cli_on.sof_multitable_prefilter);
+
+        let cmd = ServerConfig::command();
+        let multitable_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "sof_multitable_prefilter")
+            .expect("sof_multitable_prefilter arg");
+        let sibling_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "sof_runner_header")
+            .expect("sof_runner_header arg");
+        assert_eq!(
+            multitable_arg.get_env(),
+            Some(OsStr::new("HFS_SOF_MULTITABLE_PREFILTER"))
+        );
+        assert_eq!(
+            format!("{:?}", multitable_arg.get_action()),
+            format!("{:?}", sibling_arg.get_action()),
+            "HFS_SOF_MULTITABLE_PREFILTER action must match HFS_SOF_RUNNER_HEADER"
+        );
+        assert_eq!(
+            multitable_arg.get_value_parser().type_id(),
+            sibling_arg.get_value_parser().type_id(),
+            "HFS_SOF_MULTITABLE_PREFILTER value parser must match HFS_SOF_RUNNER_HEADER"
+        );
+
+        let parse_with_same_value_parser = |arg_id: &'static str, flag: &str, raw: &str| {
+            cmd.clone()
+                .mut_arg(arg_id, |a| a.action(clap::ArgAction::Set))
+                .try_get_matches_from(["rest-server", flag, raw])
+                .map(|m| m.get_flag(arg_id))
+        };
+
+        for (raw, expected) in [("true", true), ("false", false)] {
+            let val = parse_with_same_value_parser(
+                "sof_multitable_prefilter",
+                "--sof-multitable-prefilter",
+                raw,
+            )
+            .unwrap_or_else(|e| panic!("expected '{raw}' to parse as {expected}: {e}"));
+            assert_eq!(val, expected, "raw={raw:?}");
+
+            let sibling =
+                parse_with_same_value_parser("sof_runner_header", "--sof-runner-header", raw)
+                    .unwrap_or_else(|e| panic!("sibling '{raw}' failed: {e}"));
+            assert_eq!(val, sibling, "raw={raw:?} must match sibling");
+        }
+        for rejected in [
+            "TRUE", "FALSE", "1", "0", "yes", "no", "y", "n", "t", "f", "on", "off", "", "maybe",
+            "2", "disabled",
+        ] {
+            assert!(
+                parse_with_same_value_parser(
+                    "sof_multitable_prefilter",
+                    "--sof-multitable-prefilter",
+                    rejected,
+                )
+                .is_err(),
+                "expected '{rejected}' to be rejected like other HFS_SOF_* bool flags"
+            );
+            assert!(
+                parse_with_same_value_parser("sof_runner_header", "--sof-runner-header", rejected)
+                    .is_err(),
+                "sibling HFS_SOF_RUNNER_HEADER should also reject '{rejected}'"
+            );
+        }
+    }
+
     /// Scalar-prefix `forEach` fusion is opt-in on every construction path, so
     /// a server that never sets `HFS_SOF_PG_SCALAR_FOREACH_FUSION` compiles
     /// ViewDefinitions with per-segment lateral unnests.
@@ -4870,6 +5057,37 @@ mod tests {
                     invalid
                 ])
                 .is_err(),
+                "expected invalid value '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    /// SELECT-subquery decorrelation is opt-in on every construction path, so
+    /// a server that never sets `HFS_SOF_PG_DECORRELATE` runs each SQL Query
+    /// as written.
+    #[test]
+    fn test_sof_pg_decorrelate_is_off_unless_asked_for() {
+        let parsed = ServerConfig::try_parse_from(["rest-server"]).unwrap();
+        for config in [parsed, ServerConfig::default(), ServerConfig::for_testing()] {
+            assert!(!config.sof_pg_decorrelate);
+        }
+
+        for truthy in ["true", "TRUE", "1", "yes", "y", "t", "on"] {
+            let opted_in =
+                ServerConfig::try_parse_from(["rest-server", "--sof-pg-decorrelate", truthy])
+                    .unwrap_or_else(|e| panic!("expected '{truthy}' to parse as true: {e}"));
+            assert!(opted_in.sof_pg_decorrelate, "{truthy}");
+        }
+        for falsy in ["false", "FALSE", "0", "no", "n", "f", "off"] {
+            let opted_out =
+                ServerConfig::try_parse_from(["rest-server", "--sof-pg-decorrelate", falsy])
+                    .unwrap_or_else(|e| panic!("expected '{falsy}' to parse as false: {e}"));
+            assert!(!opted_out.sof_pg_decorrelate, "{falsy}");
+        }
+        for invalid in ["", "maybe", "2", "disabled"] {
+            assert!(
+                ServerConfig::try_parse_from(["rest-server", "--sof-pg-decorrelate", invalid])
+                    .is_err(),
                 "expected invalid value '{invalid}' to be rejected"
             );
         }
@@ -5434,6 +5652,53 @@ mod tests {
         };
         let errs = cfg.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("OUTPUT_BACKEND")));
+    }
+
+    #[test]
+    fn test_bulk_submit_config_receipt_mode() {
+        use helios_persistence::core::BulkSubmitReceiptMode;
+
+        let default = BulkSubmitConfig::default();
+        assert_eq!(default.receipt_mode, "all");
+        assert_eq!(default.parsed_receipt_mode(), BulkSubmitReceiptMode::All);
+
+        let cfg = BulkSubmitConfig {
+            receipt_mode: "errors_only".to_string(),
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.parsed_receipt_mode(), BulkSubmitReceiptMode::ErrorsOnly);
+
+        let cfg = BulkSubmitConfig {
+            receipt_mode: "none".to_string(),
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("RECEIPT_MODE")));
+    }
+
+    #[test]
+    fn test_bulk_submit_config_record_changes_default_and_env() {
+        let default = BulkSubmitConfig::default();
+        assert!(default.record_changes);
+
+        assert!(!default.chunked_purge);
+        assert!(!default.skip_null_purge_updates);
+        let mut env = EnvSettings::from_pairs([
+            ("HFS_BULK_SUBMIT_RECORD_CHANGES", "false"),
+            ("HFS_BULK_SUBMIT_CHUNKED_PURGE", "true"),
+            ("HFS_BULK_SUBMIT_SKIP_NULL_PURGE_UPDATES", "true"),
+        ]);
+        let cfg = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
+        assert!(!cfg.record_changes);
+        assert!(cfg.chunked_purge);
+        assert!(cfg.skip_null_purge_updates);
+        assert!(cfg.validate().is_ok());
+
+        let mut env_unset = EnvSettings::from_pairs([] as [(&str, &str); 0]);
+        assert!(
+            BulkSubmitConfig::read_env(&mut env_unset, BulkSubmitConfig::default()).record_changes
+        );
     }
 
     #[test]

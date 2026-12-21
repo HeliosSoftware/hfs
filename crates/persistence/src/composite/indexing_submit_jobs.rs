@@ -899,6 +899,14 @@ impl SubmitWorkerStorage for IndexingSubmitJobs {
         self.inner.checkpoint_after_file().await;
     }
 
+    async fn begin_bulk_ingest(&self, estimated_resources: Option<u64>) -> StorageResult<bool> {
+        self.inner.begin_bulk_ingest(estimated_resources).await
+    }
+
+    async fn end_bulk_ingest(&self) -> StorageResult<()> {
+        self.inner.end_bulk_ingest().await
+    }
+
     // The #1125 rebuild ledger lives on the inner store's manifest rows. The
     // trait defaults are no-ops, so without these forwards a marker set when
     // the sink rejected a type would be dropped, and a restart would never

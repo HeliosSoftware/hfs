@@ -17,6 +17,7 @@
 //! | `min >= 1` | parent `required` (choice base name for `foo[x]`) |
 //! | `base.max` (else `max`) `*`/`>1` | `array: true` + numeric `min`/`max` |
 //! | multi-type / `foo[x]` | `choices` declarer + one `choiceOf` branch per type |
+//! | `foo[x]` without `type` (types inherited) | value-level keywords on the declarer, no `choices` list |
 //! | `contentReference: "#A.b"` | `elementReference: ["A", "elements", "b"]` |
 //! | `contentReference: "<url>#A.b"` | `elementReference: ["<url>", "elements", "b"]` |
 //! | `slicing.discriminator` | `slicing.slices[].match` (pattern) — see `slicing` |
@@ -24,7 +25,8 @@
 //! | extension slice + type profile | parent `extensions` sugar |
 //! | `binding` | `{valueSet, strength}` carried for all strengths |
 //! | `constraint[]` | `constraints` map (`ele-1`/`ext-1` dropped off non-root elements — they are enforced once via the `Element`/`Extension` type schemas) |
-//! | `fixed[x]` / `pattern[x]` | `fixed` / `pattern` |
+//! | `fixed[x]` / `pattern[x]` | `fixed` / `pattern` (on a multi-type choice, only the branches of the keyword's type stay in `choices`) |
+//! | `minValue[x]` / `maxValue[x]` | `minValue` / `maxValue` (on a multi-type choice, only the branch whose type matches the keyword suffix) |
 //! | `type[].targetProfile` | `refers` |
 //! | primitive `<t>.value` regex extension | schema `regex` |
 //!
