@@ -358,3 +358,254 @@ fn a_profile_slice_on_a_profile_that_is_not_loaded_is_not_enforced() {
     assert_eq!(cardinality.len(), 1, "{found:?}");
     assert!(cardinality[0].contains("min cardinality"), "{found:?}");
 }
+
+/// `Observation.referenceRange` sliced by the profile of `low`, one slice
+/// (1..*) whose `low` is a SimpleQuantity (#3978).
+fn reference_range_by_low_profile() -> Value {
+    sd(
+        "low-profiled-range",
+        "Observation",
+        json!([
+            { "id": "Observation.referenceRange", "path": "Observation.referenceRange",
+              "slicing": { "discriminator": [{ "type": "profile", "path": "low" }], "rules": "open" } },
+            { "id": "Observation.referenceRange:a", "path": "Observation.referenceRange",
+              "sliceName": "a", "min": 1 },
+            { "id": "Observation.referenceRange:a.low", "path": "Observation.referenceRange.low",
+              "type": [{ "code": "Quantity",
+                         "profile": ["http://hl7.org/fhir/StructureDefinition/SimpleQuantity"] }] }
+        ]),
+    )
+}
+
+fn low_issues(low: Value) -> Vec<(ErrorKind, String)> {
+    issues(
+        &[reference_range_by_low_profile()],
+        ConvertOptions::default(),
+        "low-profiled-range",
+        &json!({
+            "resourceType": "Observation", "status": "final", "code": { "text": "o" },
+            "referenceRange": [{ "low": low }]
+        }),
+    )
+}
+
+/// Every Quantity element is optional, so a `low` with only `system` and
+/// `code` is a SimpleQuantity, though its shape is that of a Coding.
+#[test]
+fn a_profile_slice_takes_a_data_type_value_whatever_its_shape() {
+    for low in [
+        json!({ "value": 1, "unit": "mg" }),
+        json!({ "system": "http://unitsofmeasure.org", "code": "mg" }),
+        json!({ "code": "mg" }),
+    ] {
+        assert_eq!(low_issues(low.clone()), vec![], "low = {low}");
+    }
+}
+
+/// The profile is still checked: a `comparator` is not allowed in a
+/// SimpleQuantity, so that `low` is outside the slice.
+#[test]
+fn a_profile_slice_leaves_out_a_data_type_value_that_breaks_the_profile() {
+    let found = low_issues(json!({ "value": 1, "comparator": "<", "code": "mg" }));
+    assert!(
+        found
+            .iter()
+            .any(|(kind, message)| *kind == ErrorKind::SliceCardinality
+                && message.contains("min cardinality")),
+        "{found:?}"
+    );
+}
+
+/// `Patient.name.given` sliced by `discriminator` (of type `disc_type`) on
+/// `path`, one slice `a` (1..*) whose items carry extension `e`, fixed to
+/// `"hi"` (#3974).
+fn given_sliced_by_extension(disc_type: &str, path: &str) -> Value {
+    let url = "http://example.org/fhir/StructureDefinition/e";
+    sd(
+        "given-by-extension",
+        "Patient",
+        json!([
+            { "id": "Patient.name.given", "path": "Patient.name.given",
+              "slicing": { "discriminator": [{ "type": disc_type, "path": path }], "rules": "open" } },
+            { "id": "Patient.name.given:a", "path": "Patient.name.given", "sliceName": "a", "min": 1 },
+            { "id": "Patient.name.given:a.extension:e", "path": "Patient.name.given.extension",
+              "sliceName": "e", "min": 1,
+              "type": [{ "code": "Extension", "profile": [url] }] },
+            { "id": "Patient.name.given:a.extension:e.value[x]",
+              "path": "Patient.name.given.extension.value[x]",
+              "min": 1, "type": [{ "code": "string" }], "fixedString": "hi" }
+        ]),
+    )
+}
+
+fn patient_with_given(name: Value) -> Value {
+    json!({ "resourceType": "Patient", "name": [name] })
+}
+
+fn given_ext(value: &str) -> Value {
+    json!({ "extension": [{
+        "url": "http://example.org/fhir/StructureDefinition/e", "valueString": value
+    }] })
+}
+
+fn slice_cardinality(found: &[(ErrorKind, String)]) -> usize {
+    found
+        .iter()
+        .filter(|(kind, _)| *kind == ErrorKind::SliceCardinality)
+        .count()
+}
+
+/// In JSON the extensions of a repeating primitive live in the parallel
+/// `_given` array: the matcher reads the entry at the item's index there.
+#[test]
+fn an_extension_slice_on_a_primitive_reads_the_sidecar() {
+    let profiles = [
+        given_sliced_by_extension(
+            "value",
+            "extension('http://example.org/fhir/StructureDefinition/e').value",
+        ),
+        given_sliced_by_extension(
+            "exists",
+            "extension('http://example.org/fhir/StructureDefinition/e').value",
+        ),
+    ];
+    for profile in profiles {
+        let check = |name: Value| {
+            issues(
+                std::slice::from_ref(&profile),
+                ConvertOptions::default(),
+                "given-by-extension",
+                &patient_with_given(name),
+            )
+        };
+
+        // The one `given` carries the extension: it is in slice a.
+        let found = check(json!({ "given": ["Al"], "_given": [given_ext("hi")] }));
+        assert_eq!(found, vec![], "{profile}");
+
+        // The extension is on the second item; the first has a null gap.
+        let found = check(json!({ "given": ["Al", "Bo"], "_given": [null, given_ext("hi")] }));
+        assert_eq!(found, vec![], "{profile}");
+
+        // No sidecar: slice a is empty.
+        let found = check(json!({ "given": ["Al"] }));
+        assert_eq!(slice_cardinality(&found), 1, "{profile} {found:?}");
+
+        // A sidecar entry without the extension: slice a is empty.
+        let found = check(json!({ "given": ["Al"], "_given": [{ "id": "g1" }] }));
+        assert_eq!(slice_cardinality(&found), 1, "{profile} {found:?}");
+    }
+
+    // The value discriminator also reads the extension's value.
+    let found = issues(
+        &[given_sliced_by_extension(
+            "value",
+            "extension('http://example.org/fhir/StructureDefinition/e').value",
+        )],
+        ConvertOptions::default(),
+        "given-by-extension",
+        &patient_with_given(json!({ "given": ["Al"], "_given": [given_ext("bye")] })),
+    );
+    assert_eq!(slice_cardinality(&found), 1, "{found:?}");
+}
+
+const EXT_E: &str = "http://example.org/fhir/StructureDefinition/e";
+
+fn ext_e(value_key: &str, value: Value) -> Value {
+    json!({ "extension": [{ "url": EXT_E, value_key: value }] })
+}
+
+/// A `type` discriminator through `extension('url')` on a sliced primitive:
+/// the typed matchers read the `_given` entry at the item's index, as the
+/// `extension` and `exists` matchers do.
+#[test]
+fn a_type_slice_through_an_extension_on_a_primitive_reads_the_sidecar() {
+    let profile = given_sliced_by_extension("type", &format!("extension('{EXT_E}').value"));
+    let check = |name: Value| {
+        issues(
+            std::slice::from_ref(&profile),
+            ConvertOptions::default(),
+            "given-by-extension",
+            &patient_with_given(name),
+        )
+    };
+
+    // The one `given` carries the extension with a string: it is in slice a.
+    let found = check(json!({ "given": ["Al"], "_given": [ext_e("valueString", json!("hi"))] }));
+    assert_eq!(found, vec![]);
+
+    // The extension is on the second item; the first has a null gap.
+    let found = check(json!({
+        "given": ["Al", "Bo"], "_given": [null, ext_e("valueString", json!("hi"))]
+    }));
+    assert_eq!(found, vec![]);
+
+    // No sidecar, a sidecar entry without the extension, or the extension
+    // with a value of another type: slice a is empty.
+    for name in [
+        json!({ "given": ["Al"] }),
+        json!({ "given": ["Al"], "_given": [{ "id": "g1" }] }),
+        json!({ "given": ["Al"], "_given": [ext_e("valueBoolean", json!(true))] }),
+    ] {
+        let found = check(name.clone());
+        assert_eq!(slice_cardinality(&found), 1, "{name} {found:?}");
+    }
+}
+
+/// `Patient.name` sliced by the type of `family.extension('e').value`, one
+/// slice `a` (1..*) whose `family` carries extension `e` with a string.
+fn name_sliced_by_family_extension() -> Value {
+    sd(
+        "name-by-family-extension",
+        "Patient",
+        json!([
+            { "id": "Patient.name", "path": "Patient.name",
+              "slicing": { "discriminator": [{
+                  "type": "type", "path": format!("family.extension('{EXT_E}').value")
+              }], "rules": "open" } },
+            { "id": "Patient.name:a", "path": "Patient.name", "sliceName": "a", "min": 1 },
+            { "id": "Patient.name:a.family.extension:e", "path": "Patient.name.family.extension",
+              "sliceName": "e", "min": 1,
+              "type": [{ "code": "Extension", "profile": [EXT_E] }] },
+            { "id": "Patient.name:a.family.extension:e.value[x]",
+              "path": "Patient.name.family.extension.value[x]",
+              "type": [{ "code": "string" }] }
+        ]),
+    )
+}
+
+/// A path that goes through a primitive before `extension('url')`: the
+/// extensions of `family` are in its `_family` sibling, with or without a
+/// value beside it.
+#[test]
+fn a_type_slice_through_an_extension_of_a_primitive_child_reads_its_sidecar() {
+    let profile = name_sliced_by_family_extension();
+    let check = |name: Value| {
+        issues(
+            std::slice::from_ref(&profile),
+            ConvertOptions::default(),
+            "name-by-family-extension",
+            &patient_with_given(name),
+        )
+    };
+
+    let found = check(json!({
+        "family": "Smith", "_family": ext_e("valueString", json!("hi"))
+    }));
+    assert_eq!(found, vec![]);
+
+    // `family` has no value, only its Element part.
+    let found = check(json!({ "_family": ext_e("valueString", json!("hi")) }));
+    assert_eq!(found, vec![]);
+
+    // No sidecar, a sidecar without the extension, or the extension with a
+    // value of another type: slice a is empty.
+    for name in [
+        json!({ "family": "Smith" }),
+        json!({ "family": "Smith", "_family": { "id": "f1" } }),
+        json!({ "family": "Smith", "_family": ext_e("valueBoolean", json!(true)) }),
+    ] {
+        let found = check(name.clone());
+        assert_eq!(slice_cardinality(&found), 1, "{name} {found:?}");
+    }
+}

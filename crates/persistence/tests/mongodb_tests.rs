@@ -56,6 +56,10 @@ mod sof_pr410_views;
 #[path = "common/sof_peek.rs"]
 mod sof_peek;
 
+#[cfg(feature = "R4")]
+#[path = "common/sof_scalar_foreach.rs"]
+mod sof_scalar_foreach;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -27023,4 +27027,64 @@ async fn mongodb_integration_sof_peek_slice_fhir_version_contract() {
     };
     let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
     sof_peek::run_fhir_version_slice_suite(&backend, runner, "mongo-peek-ver").await;
+}
+
+/// Runs the shared scalar-`forEach` / `forEachOrNull` parity suite (conformant
+/// and non-conformant stored shapes) against MongoDB.
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn mongodb_integration_sof_scalar_foreach_and_for_each_or_null_rows() {
+    use helios_persistence::core::sof_runner::ViewFilters;
+    use sof_scalar_foreach::sorted_rows;
+    use tokio_stream::StreamExt;
+
+    let Some(backend) = create_backend("sof_scalar_foreach").await else {
+        eprintln!(
+            "Skipping mongodb_integration_sof_scalar_foreach_and_for_each_or_null_rows (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let tenant = create_tenant("tenant-sof-scalar-foreach");
+    for (resource_type, resource) in sof_scalar_foreach::resources() {
+        backend
+            .create(&tenant, &resource_type, resource, FhirVersion::R4)
+            .await
+            .expect("seed resource");
+    }
+    let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
+    for case in sof_scalar_foreach::cases() {
+        let want = sorted_rows(case.expected_for_mongo());
+        let mut stream = runner
+            .run_view(&tenant, case.view, ViewFilters::default())
+            .await
+            .unwrap_or_else(|e| panic!("{} failed: {e}", case.name));
+        let mut got = Vec::new();
+        while let Some(row) = stream.next().await {
+            got.push(row.unwrap_or_else(|e| panic!("{} row error: {e}", case.name)));
+        }
+        assert_eq!(sorted_rows(&got), want, "{}", case.name);
+    }
+
+    let obj_tenant = create_tenant("tenant-sof-scalar-foreach-obj");
+    for (resource_type, resource) in sof_scalar_foreach::object_coding_resources() {
+        backend
+            .create(&obj_tenant, &resource_type, resource, FhirVersion::R4)
+            .await
+            .expect("seed object-coding resource");
+    }
+    for obj_case in [
+        sof_scalar_foreach::object_coding_for_each_or_null_case(),
+        sof_scalar_foreach::object_coding_for_each_case(),
+    ] {
+        let want = sorted_rows(obj_case.expected_for_mongo());
+        let mut stream = runner
+            .run_view(&obj_tenant, obj_case.view, ViewFilters::default())
+            .await
+            .unwrap_or_else(|e| panic!("{} failed: {e}", obj_case.name));
+        let mut got = Vec::new();
+        while let Some(row) = stream.next().await {
+            got.push(row.unwrap_or_else(|e| panic!("{} row error: {e}", obj_case.name)));
+        }
+        assert_eq!(sorted_rows(&got), want, "{}", obj_case.name);
+    }
 }

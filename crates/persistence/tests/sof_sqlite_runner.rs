@@ -23,6 +23,10 @@ mod sof_columnar;
 mod sof_fhir_version_filter;
 
 #[cfg(all(feature = "sqlite", feature = "R4"))]
+#[path = "common/sof_scalar_foreach.rs"]
+mod sof_scalar_foreach;
+
+#[cfg(all(feature = "sqlite", feature = "R4"))]
 #[path = "common/sof_native_sql.rs"]
 mod sof_native_sql;
 
@@ -139,6 +143,57 @@ mod sqlite_runner_tests {
             .expect("failed to create SQLite backend");
         backend.init_schema().expect("failed to init schema");
         Arc::new(backend)
+    }
+
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn sqlite_prefilter_preserves_stringified_codings_in_exists() {
+        let backend = SqliteBackend::with_config(
+            ":memory:",
+            SqliteBackendConfig {
+                data_dir: Some(
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        backend.init_schema().unwrap();
+        let runner = backend.sof_runner().unwrap();
+        for (id, code) in [
+            ("coding", json!({"coding": [r#"{"code":"A"}"#]})),
+            ("concept", json!(r#"{"coding":[{"code":"A"}]}"#)),
+        ] {
+            let tenant = TenantContext::new(TenantId::new(id), TenantPermissions::full_access());
+            backend
+                .create(
+                    &tenant,
+                    "Observation",
+                    json!({
+                        "resourceType": "Observation", "id": id, "status": "final", "code": code
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .unwrap();
+
+            // SQLite json_each returns a string as unquoted text. A subsequent
+            // json_extract can read its fields even though token extraction cannot.
+            for predicate in ["code = 'A' or code = 'A'", "code = 'A'"] {
+                let view = json!({
+                    "resourceType": "ViewDefinition", "resource": "Observation", "status": "active",
+                    "where": [{"path": format!("code.coding.where({predicate}).exists()")}],
+                    "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+                });
+                let mut rows = runner
+                    .run_view(&tenant, view, ViewFilters::default())
+                    .await
+                    .unwrap();
+                let first = rows.next().await.transpose().unwrap();
+                assert_eq!(first, Some(json!({"id": id})), "{predicate}");
+                assert!(rows.next().await.is_none());
+            }
+        }
     }
 
     async fn seed_patients(backend: &SqliteBackend, patients: &[(&str, &str, &str)]) {
@@ -463,6 +518,49 @@ mod sqlite_runner_tests {
         assert_eq!(indb_rows.len(), 1, "expected 1 row from forEach");
         assert_eq!(indb_rows[0]["family"], "Family-p1");
         assert_eq!(indb_rows[0]["use_code"], "official");
+    }
+
+    /// A `forEach` / `forEachOrNull` path that crosses a `0..1` element returns
+    /// the rows one unnest per step returns, on conformant resources and on
+    /// stored shapes that put an array or JSON `null` where one object belongs.
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn test_scalar_foreach_and_for_each_or_null_rows() {
+        use super::sof_scalar_foreach as suite;
+        let backend = make_backend().await;
+        let tenant = test_tenant();
+        for (resource_type, resource) in suite::resources() {
+            backend
+                .create(&tenant, &resource_type, resource, FhirVersion::R4)
+                .await
+                .expect("seed resource");
+        }
+        let runner = backend.sof_runner().expect("sqlite runner");
+        for case in suite::cases() {
+            let got = collect_rows(runner.as_ref(), &tenant, case.view).await;
+            assert_eq!(got, suite::sorted_rows(&case.expected), "{}", case.name);
+        }
+
+        // Non-conformant object-valued `coding` under `forEachOrNull: code.coding`
+        // must succeed without hitting SQLite's unguarded two-arg `json_each`.
+        let obj_tenant = TenantContext::new(
+            TenantId::new("scalar-foreach-obj-coding"),
+            TenantPermissions::full_access(),
+        );
+        for (resource_type, resource) in suite::object_coding_resources() {
+            backend
+                .create(&obj_tenant, &resource_type, resource, FhirVersion::R4)
+                .await
+                .expect("seed object-coding resource");
+        }
+        let obj_case = suite::object_coding_for_each_or_null_case();
+        let got = collect_rows(runner.as_ref(), &obj_tenant, obj_case.view).await;
+        assert_eq!(
+            got,
+            suite::sorted_rows(&obj_case.expected),
+            "{}",
+            obj_case.name
+        );
     }
 
     #[tokio::test]
@@ -3407,6 +3505,35 @@ mod columnar_parity {
             .expect("w5 query");
         assert_eq!(
             w5_res.rows,
+            vec![
+                vec![Some(json!("obs-rare-1"))],
+                vec![Some(json!("obs-rare-2"))],
+            ]
+        );
+        // Plain view without `where`: native_query extracts the single-table
+        // selective code filter directly in SQLite dialect without mutating
+        // `view.where`.
+        let w5_plain_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "code_code", "path": "code.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let w5_plain_res = runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(
+                    w5_plain_view,
+                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
+                ),
+            )
+            .await
+            .expect("w5 plain query");
+        assert_eq!(
+            w5_plain_res.rows,
             vec![
                 vec![Some(json!("obs-rare-1"))],
                 vec![Some(json!("obs-rare-2"))],
