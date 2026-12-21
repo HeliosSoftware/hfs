@@ -184,6 +184,63 @@ fn is_composite_representable(value: &IndexValue) -> bool {
     }
 }
 
+/// Returns `true` when a resource's selective clinical code fields (`code` or
+/// `vaccineCode`, matching `sof::prefilter::selective_code_param`) contain a
+/// non-string, non-null JSON value (e.g. a JSON number, boolean, array, or
+/// object) or a non-array `coding` element that token indexing does not record.
+fn resource_has_unindexed_selective_code(resource: &Value) -> bool {
+    const SELECTIVE_FIELDS: [&str; 2] = ["code", "vaccineCode"];
+    SELECTIVE_FIELDS
+        .iter()
+        .any(|field| resource.get(*field).is_some_and(value_has_unindexed_code))
+}
+
+fn value_has_unindexed_code(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::String(_) => false,
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::Array(items) => items.iter().any(value_has_unindexed_code),
+        Value::Object(obj) => {
+            if obj.contains_key("code") && obj.contains_key("coding") {
+                return true;
+            }
+            if obj
+                .get("code")
+                .is_some_and(|v| !v.is_string() && !v.is_null())
+            {
+                return true;
+            }
+            if obj
+                .get("system")
+                .is_some_and(|v| !v.is_string() && !v.is_null())
+            {
+                return true;
+            }
+            if let Some(coding) = obj.get("coding") {
+                match coding {
+                    Value::Null => {}
+                    Value::Array(codings) => {
+                        if codings.iter().any(|c| {
+                            c.as_object().is_some_and(|c_obj| {
+                                c_obj
+                                    .get("code")
+                                    .is_some_and(|v| !v.is_string() && !v.is_null())
+                                    || c_obj
+                                        .get("system")
+                                        .is_some_and(|v| !v.is_string() && !v.is_null())
+                            })
+                        }) {
+                            return true;
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+            false
+        }
+    }
+}
+
 /// Removes the composite groups that can never match a composite search.
 ///
 /// A composite search matches only when every component matches, so an
@@ -855,6 +912,26 @@ impl SearchParameterExtractor {
                 "Search value extraction ran past its time limit; the remaining parameters \
                  of this resource are not indexed"
             );
+        }
+
+        // Token indexing only records string codes (`Value::String`). When a
+        // resource stores a non-string JSON value in one of the selective
+        // clinical code fields (`code` or `vaccineCode`, matching
+        // `sof::prefilter::selective_code_param`), SQL-on-FHIR JSON text
+        // projections still match that row while `search_index` does not.
+        // Mark `incomplete` so the caller records `search_index_dirty` and
+        // SQL-on-FHIR falls back to a full scan on this type, without changing
+        // extracted index rows, HTTP write status, `$reindex` error counts, or
+        // emitting per-write warnings.
+        if let Some(flag) = incomplete
+            && resource_has_unindexed_selective_code(resource)
+        {
+            tracing::debug!(
+                resource_type,
+                "Resource carries a non-string selective clinical code value; \
+                 marking search_index_dirty for SQL-on-FHIR prefilter fallback"
+            );
+            *flag = true;
         }
 
         Ok(results)
@@ -4362,5 +4439,101 @@ mod expression_cache_tests {
         let first = extractor.prepared_component(short);
         let second = extractor.prepared_component(short);
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn extract_checked_marks_incomplete_for_non_string_selective_codes_without_failures() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        use tracing::Level;
+
+        #[derive(Clone, Default)]
+        struct WarnSubscriber(Arc<Mutex<Vec<String>>>);
+        impl tracing::Subscriber for WarnSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= Level::WARN
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() <= Level::WARN {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", event.metadata()));
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let warns = WarnSubscriber::default();
+        let _guard = tracing::subscriber::set_default(warns.clone());
+
+        let extractor = extractor();
+        let malformed_cases = [
+            json!({"resourceType": "Observation", "id": "o1", "code": {"coding": [{"system": "http://loinc.org", "code": 123}]}}),
+            serde_json::from_str::<Value>(r#"{"resourceType":"Observation","id":"o2","code":{"coding":[{"system":"http://loinc.org","code":1.00}]}}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"resourceType":"Observation","id":"o3","code":{"coding":[{"system":"http://loinc.org","code":1e2}]}}"#).unwrap(),
+            json!({"resourceType": "Observation", "id": "o4", "code": {"coding": [{"system": "http://loinc.org", "code": true}]}}),
+            json!({"resourceType": "Observation", "id": "o5", "code": {"coding": [{"system": "http://loinc.org", "code": [1]}]}}),
+            json!({"resourceType": "Observation", "id": "o6", "code": {"coding": [{"system": "http://loinc.org", "code": {}}]}}),
+            json!({"resourceType": "Observation", "id": "o7", "code": {"coding": [{"system": 123, "code": "A"}]}}),
+            json!({"resourceType": "Observation", "id": "o8", "code": {"coding": {"code": "A"}}}),
+            json!({"resourceType": "Observation", "id": "o9", "code": {"code": 123}}),
+            json!({"resourceType": "Observation", "id": "o10", "code": true}),
+            json!({"resourceType": "Observation", "id": "o11", "code": {"code": "X", "coding": []}}),
+            json!({"resourceType": "Immunization", "id": "i1", "vaccineCode": {"coding": [{"code": 140}]}}),
+        ];
+        for resource in &malformed_cases {
+            let rt = resource["resourceType"].as_str().unwrap();
+            let (checked_vals, incomplete) = extractor
+                .extract_checked(resource, rt)
+                .expect("extract_checked must succeed");
+            let plain_vals = extractor.extract(resource, rt).expect("extract");
+            assert!(
+                incomplete,
+                "expected incomplete=true for non-string code in {resource}"
+            );
+            assert_eq!(
+                checked_vals.len(),
+                plain_vals.len(),
+                "extracted search_index values must be unchanged for {resource}"
+            );
+            let with_missing = extractor
+                .extract_with_missing(resource, rt)
+                .expect("extract_with_missing");
+            assert!(
+                with_missing.failures.is_empty(),
+                "non-string code must not record an extraction failure: {:?}",
+                with_missing.failures
+            );
+        }
+
+        let valid_cases = [
+            json!({"resourceType": "Observation", "id": "v1", "code": {"coding": [{"system": "http://loinc.org", "code": "123"}]}}),
+            json!({"resourceType": "Observation", "id": "v2", "code": {"coding": [{"system": "http://loinc.org", "code": null}]}}),
+            json!({"resourceType": "Immunization", "id": "v3", "vaccineCode": {"coding": [{"code": "140"}]}}),
+            json!({"resourceType": "SearchParameter", "id": "v4", "code": "patient"}),
+        ];
+        for resource in &valid_cases {
+            let rt = resource["resourceType"].as_str().unwrap();
+            let (_, incomplete) = extractor
+                .extract_checked(resource, rt)
+                .expect("extract_checked");
+            assert!(
+                !incomplete,
+                "valid string/null code must not mark incomplete: {resource}"
+            );
+        }
+        assert!(
+            warns.0.lock().unwrap().is_empty(),
+            "non-string selective codes must not emit WARN logs: {:?}",
+            warns.0.lock().unwrap()
+        );
     }
 }

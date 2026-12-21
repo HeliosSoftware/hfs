@@ -138,6 +138,9 @@ pub struct NativeSql {
     /// `IN (SELECT ...)`, `ANY`/`SOME`/`ALL (SELECT ...)`) anywhere in its
     /// CTEs, body, or subqueries.
     pub has_join: bool,
+    /// Whether [`super::decorrelate::decorrelate_select_subqueries`] rewrote at
+    /// least one correlated subquery in this statement.
+    pub decorrelated: bool,
 }
 
 fn rejected(message: impl Into<String>) -> SqlQueryError {
@@ -155,9 +158,17 @@ pub struct NativeSqlOptions<'a> {
     ///
     /// Callers must leave this `false` for peek, sliced, and `$sql-export` runs.
     pub materialize_expensive_join_ctes: bool,
+    /// When `true` on PostgreSQL, decorrelate strictly-gated correlated `EXISTS`
+    /// and scalar aggregate subqueries inside `SELECT` projection lists into
+    /// hash-joinable CTEs. Opt-in: `false` (the default) skips the pass, so the
+    /// statement is the caller's SQL re-serialized as before.
+    ///
+    /// Callers must leave this `false` for peek, sliced, and `$sql-export` runs.
+    pub decorrelate_select_subqueries: bool,
     /// When `Some` on PostgreSQL, maps leaf ViewDefinition relation lookup keys
     /// to their declared [`TableSchema`]s so strictly-gated grouped `COUNT(*)`
-    /// inner equi-joins can apply double eager aggregation.
+    /// inner equi-joins can apply double eager aggregation (and decorrelation
+    /// can safely expand wildcards over leaf ViewDefinitions).
     ///
     /// Callers must leave this `None` for peek, sliced, and `$sql-export` runs.
     pub eager_agg_schemas: Option<&'a HashMap<String, TableSchema>>,
@@ -264,7 +275,14 @@ pub fn prepare_native_sql_with_options(
         return Err(error);
     }
 
+    let mut decorrelated = false;
     if dialect == NativeDialect::Postgres {
+        if options.decorrelate_select_subqueries {
+            decorrelated = super::decorrelate::decorrelate_select_subqueries(
+                &mut query,
+                options.eager_agg_schemas,
+            );
+        }
         if options.materialize_expensive_join_ctes {
             super::cte_materialize::materialize_expensive_join_ctes(&mut query);
         }
@@ -296,6 +314,7 @@ pub fn prepare_native_sql_with_options(
         statement,
         parameters: binder.parameters,
         has_join,
+        decorrelated,
     })
 }
 
