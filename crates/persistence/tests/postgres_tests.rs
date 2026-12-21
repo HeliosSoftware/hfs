@@ -41178,11 +41178,74 @@ mod postgres_integration {
             "trigger:hfs_sof_views_update",
         ];
 
-        struct CaptureEvents(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+        const LEGACY_CLEANUP_LOG_TARGET: &str = "helios_persistence::backends::postgres::schema";
+
+        /// Keeps `tracing-core`'s callsite interest cache in dynamic
+        /// (`sometimes`) mode for legacy-cleanup log callsites for the
+        /// lifetime of the test binary.
+        ///
+        /// While at most one scoped `Dispatch` is live, `tracing-core`'s
+        /// `has_just_one` fast path evaluates a newly registered callsite
+        /// against the registering thread's dispatcher alone. A parallel test
+        /// without a subscriber (such as `..._crud_and_bulk_submit_succeed_after_cleanup`)
+        /// reaching `tracing::info!("Removed legacy 0.2.12...")` first then
+        /// caches `Interest::never()` globally, hiding the event from a
+        /// sibling thread using `tracing::subscriber::set_default`. Holding
+        /// two live `Dispatch`es clears `has_just_one` without claiming the
+        /// global default.
+        struct KeepLegacyCleanupCallsitesEnabled;
+
+        impl tracing::Subscriber for KeepLegacyCleanupCallsitesEnabled {
+            fn register_callsite(
+                &self,
+                meta: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                if meta.target() == LEGACY_CLEANUP_LOG_TARGET {
+                    tracing::subscriber::Interest::sometimes()
+                } else {
+                    tracing::subscriber::Interest::never()
+                }
+            }
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                false
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        fn pin_legacy_cleanup_callsite_interest() {
+            static PINNED: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+            PINNED.get_or_init(|| {
+                [
+                    tracing::Dispatch::new(KeepLegacyCleanupCallsitesEnabled),
+                    tracing::Dispatch::new(KeepLegacyCleanupCallsitesEnabled),
+                ]
+            });
+        }
+
+        type CapturedEvents = Arc<Mutex<Vec<(tracing::Level, String)>>>;
+
+        struct CaptureEvents(CapturedEvents);
 
         impl tracing::Subscriber for CaptureEvents {
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
+            fn register_callsite(
+                &self,
+                meta: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                if meta.target() == LEGACY_CLEANUP_LOG_TARGET {
+                    tracing::subscriber::Interest::sometimes()
+                } else {
+                    tracing::subscriber::Interest::never()
+                }
+            }
+            fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+                meta.target() == LEGACY_CLEANUP_LOG_TARGET && *meta.level() <= tracing::Level::INFO
             }
             fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
                 tracing::span::Id::from_u64(1)
@@ -41190,6 +41253,9 @@ mod postgres_integration {
             fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
             fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
             fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() != LEGACY_CLEANUP_LOG_TARGET {
+                    return;
+                }
                 struct Text(String);
                 impl tracing::field::Visit for Text {
                     fn record_debug(
@@ -41209,6 +41275,14 @@ mod postgres_integration {
             }
             fn enter(&self, _: &tracing::span::Id) {}
             fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        fn capture_legacy_cleanup_events() -> (tracing::subscriber::DefaultGuard, CapturedEvents) {
+            pin_legacy_cleanup_callsite_interest();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+            tracing::callsite::rebuild_interest_cache();
+            (guard, events)
         }
 
         async fn create_isolated_current_database(prefix: &str) -> (PostgresConfig, String) {
@@ -41371,8 +41445,7 @@ mod postgres_integration {
                 EXPECTED_LEGACY_OBJECTS
             );
 
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+            let (guard, events) = capture_legacy_cleanup_events();
             let backend = PostgresBackend::new(config).await.unwrap();
             backend
                 .init_schema()
@@ -41639,8 +41712,7 @@ mod postgres_integration {
                 .await
                 .expect("lock resources in ACCESS SHARE mode");
 
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+            let (guard, events) = capture_legacy_cleanup_events();
 
             let backend = PostgresBackend::new(config)
                 .await
@@ -41720,8 +41792,7 @@ mod postgres_integration {
                 .await
                 .expect("lock resources in ACCESS SHARE mode");
 
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+            let (guard, events) = capture_legacy_cleanup_events();
 
             let backend = PostgresBackend::new(config)
                 .await
@@ -41816,8 +41887,7 @@ mod postgres_integration {
                 .await
                 .expect("acquire 0.2.12 install advisory lock");
 
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+            let (guard, events) = capture_legacy_cleanup_events();
 
             let backend = PostgresBackend::new(config)
                 .await
@@ -41878,8 +41948,7 @@ mod postgres_integration {
             let (config, dbname) = create_isolated_current_database("hfs_legacy_sof_clean").await;
             let blocker = reindex_test_client_for(&dbname).await;
 
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+            let (guard, events) = capture_legacy_cleanup_events();
 
             let backend = PostgresBackend::new(config)
                 .await

@@ -2160,4 +2160,219 @@ mod sof_sqlquery_tests {
         let total_rows: usize = reader.map(|b| b.expect("batch").num_rows()).sum();
         assert_eq!(total_rows, 0);
     }
+
+    /// Storing a non-string JSON value at `Coding.code` (`123`, `1.00`, `1e2`,
+    /// `true`, `[1]`, `{}`) must keep SQLite single-table `$sql-run` results
+    /// identical to an unprefiltered scan (`CAST(c AS TEXT)`), without
+    /// altering write responses or `$reindex` status.
+    #[tokio::test]
+    async fn sqlite_sql_run_single_table_non_string_codes() {
+        use helios_persistence::backends::sqlite::SqliteBackendConfig;
+        use std::path::PathBuf;
+
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        // Note: REST write paths strip empty JSON objects `{}` (#2554), so
+        // `obj_empty` is written via the storage API while `obj_nonempty` and
+        // the other shapes go through HTTP PUT.
+        let cases: &[(&str, &str, &str, bool)] = &[
+            ("int_123", "123", "123", false),
+            ("dec_1_00", "1.00", "1.0", false),
+            ("exp_1e2", "1e2", "100.0", false),
+            ("bool_true", "true", "1", false),
+            ("arr_1", "[1]", "[1]", false),
+            ("obj_nonempty", r#"{"k":1}"#, r#"{"k":1}"#, false),
+            ("obj_empty", "{}", "{}", true),
+        ];
+
+        let mut failures = Vec::new();
+        for &(case_name, raw_json_code, expected_text, via_storage) in cases {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let db_path = tmp.path().join(format!("sqlite-{case_name}.db"));
+            let mut cfg = SqliteBackendConfig::default();
+            cfg.data_dir = Some(data_dir.clone());
+            let backend = SqliteBackend::with_config(db_path.to_str().unwrap(), cfg)
+                .expect("create SQLite backend");
+            backend.init_schema().expect("init schema");
+            let backend = Arc::new(backend);
+            let runner = backend
+                .sof_runner()
+                .expect("SqliteBackend must provide an in-DB SOF runner");
+            let reindex = Arc::new(helios_persistence::search::ReindexOperation::new(
+                Arc::clone(&backend),
+                backend.tenant_registries().clone(),
+            ));
+            let state =
+                helios_rest::AppState::new(Arc::clone(&backend), ServerConfig::for_testing())
+                    .with_sof_runner(runner)
+                    .with_reindex(reindex);
+            let server = TestServer::new(helios_rest::routing::fhir_routes::create_routes(state))
+                .expect("test server");
+
+            let tenant_id = format!("sqlite-nonstring-{case_name}");
+            let obs_url = format!("http://example.org/sof/vd/sqlite-obs-{case_name}");
+            let vd = json!({
+                "resourceType": "ViewDefinition",
+                "id": format!("obs-{case_name}"),
+                "url": obs_url,
+                "name": format!("obs_{case_name}"),
+                "status": "active",
+                "resource": "Observation",
+                "select": [{
+                    "column": [
+                        {"name": "id", "path": "id", "type": "id"},
+                        {"name": "code", "path": "code.coding.first().code", "type": "code"}
+                    ]
+                }]
+            });
+            let tenant =
+                TenantContext::new(TenantId::new(&tenant_id), TenantPermissions::full_access());
+            backend
+                .create(&tenant, "ViewDefinition", vd, FhirVersion::R4)
+                .await
+                .expect("seed vd");
+
+            let raw_body = format!(
+                r#"{{"resourceType":"Observation","id":"o-bad","status":"final","code":{{"coding":[{{"system":"http://loinc.org","code":{raw_json_code}}}]}}}}"#
+            );
+            if via_storage {
+                let parsed: Value = serde_json::from_str(&raw_body).expect("parse raw obs");
+                backend
+                    .create(&tenant, "Observation", parsed, FhirVersion::R4)
+                    .await
+                    .expect("create malformed obs via storage");
+            } else {
+                let put_bad = server
+                    .put("/Observation/o-bad")
+                    .add_header(X_TENANT_ID, HeaderValue::from_str(&tenant_id).unwrap())
+                    .content_type("application/fhir+json")
+                    .bytes(raw_body.into_bytes().into())
+                    .await;
+                put_bad.assert_status(StatusCode::CREATED);
+            }
+
+            let put_str = server
+                .put("/Observation/o-str")
+                .add_header(X_TENANT_ID, HeaderValue::from_str(&tenant_id).unwrap())
+                .add_header(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/fhir+json"),
+                )
+                .json(&json!({
+                    "resourceType": "Observation",
+                    "id": "o-str",
+                    "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": expected_text}]}
+                }))
+                .await;
+            put_str.assert_status(StatusCode::CREATED);
+
+            let sql = format!("SELECT id FROM obs WHERE code = '{expected_text}' ORDER BY id");
+            let lib = library_with_canonical_vd(&sql, &obs_url, "obs", vec![]);
+            let run = || {
+                server
+                    .post("/$sql-run")
+                    .add_header(X_TENANT_ID, HeaderValue::from_str(&tenant_id).unwrap())
+                    .add_header(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("application/fhir+json"),
+                    )
+                    .json(&json!({
+                        "resourceType": "Parameters",
+                        "parameter": [
+                            {"name": "_format", "valueCode": "json"},
+                            {"name": "subjectResource", "resource": lib.clone()},
+                        ]
+                    }))
+            };
+
+            let resp = run().await;
+            resp.assert_status(StatusCode::OK);
+            let ids: Vec<String> = resp
+                .json::<Vec<Value>>()
+                .into_iter()
+                .map(|r| r["id"].as_str().expect("id").to_string())
+                .collect();
+            let expected_ids = vec!["o-bad".to_string(), "o-str".to_string()];
+            if ids != expected_ids {
+                failures.push(format!(
+                    "SQLite single-table {case_name} (raw {raw_json_code}): got {ids:?}, expected {expected_ids:?}"
+                ));
+            }
+
+            // Verify `$reindex` completes cleanly with errorCount=0 and preserves
+            // fallback while o-bad stays malformed.
+            if case_name == "int_123" {
+                fn find_param<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
+                    body.get("parameter")?
+                        .as_array()?
+                        .iter()
+                        .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+                }
+                let kickoff = server
+                    .post("/Observation/$reindex")
+                    .add_header(X_TENANT_ID, HeaderValue::from_str(&tenant_id).unwrap())
+                    .await;
+                kickoff.assert_status(StatusCode::ACCEPTED);
+                let kickoff_body: Value = kickoff.json();
+                let job_id = find_param(&kickoff_body, "jobId")
+                    .and_then(|p| p.get("valueString"))
+                    .and_then(Value::as_str)
+                    .expect("jobId")
+                    .to_string();
+                let mut final_body = Value::Null;
+                for _ in 0..200 {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    let st = server
+                        .get(&format!("/$reindex-status/{job_id}"))
+                        .add_header(X_TENANT_ID, HeaderValue::from_str(&tenant_id).unwrap())
+                        .await;
+                    if st.status_code() != StatusCode::OK {
+                        continue;
+                    }
+                    let body: Value = st.json();
+                    let state = find_param(&body, "status")
+                        .and_then(|p| p.get("valueCode"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if matches!(state, "completed" | "failed" | "cancelled") {
+                        final_body = body;
+                        break;
+                    }
+                }
+                assert_eq!(
+                    find_param(&final_body, "status")
+                        .and_then(|p| p.get("valueCode"))
+                        .and_then(Value::as_str),
+                    Some("completed"),
+                    "SQLite reindex did not complete cleanly: {final_body}"
+                );
+                let error_count = find_param(&final_body, "errorCount")
+                    .and_then(|p| p.get("valueInteger"))
+                    .and_then(Value::as_i64);
+                assert_eq!(
+                    error_count,
+                    Some(0),
+                    "SQLite reindex must have 0 failures: {final_body}"
+                );
+
+                let resp2 = run().await;
+                resp2.assert_status(StatusCode::OK);
+                let ids2: Vec<String> = resp2
+                    .json::<Vec<Value>>()
+                    .into_iter()
+                    .map(|r| r["id"].as_str().expect("id").to_string())
+                    .collect();
+                if ids2 != expected_ids {
+                    failures.push(format!(
+                        "SQLite post-reindex {case_name}: got {ids2:?}, expected {expected_ids:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "SQLite non-string code failures:\n{}",
+            failures.join("\n")
+        );
+    }
 }

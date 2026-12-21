@@ -11,11 +11,13 @@ on:
 
 jobs:
   claude-review:
-    # Optional: Filter by PR author
-    # if: |
-    #   github.event.pull_request.user.login == 'external-contributor' ||
-    #   github.event.pull_request.user.login == 'new-developer' ||
-    #   github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR'
+    # Skip pull requests opened by bots (Dependabot and the like):
+    # claude-code-action refuses a run whose actor is a bot unless it is in
+    # `allowed_bots`, and a Dependabot-triggered run does not get
+    # CLAUDE_CODE_OAUTH_TOKEN anyway (it sees only Dependabot secrets), so
+    # allowing the bot would just move the failure to authentication.
+    # A manual run (workflow_dispatch) can still review a bot's PR.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.user.type != 'Bot'
 
     # GitHub-hosted, unlike most workflows here: this job holds
     # CLAUDE_CODE_OAUTH_TOKEN, and claude-code-action writes credentials and
@@ -38,7 +40,7 @@ jobs:
 
       - name: Run Claude Code Review
         id: claude-review
-        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # The marketplace is a directory of this repository, and its one

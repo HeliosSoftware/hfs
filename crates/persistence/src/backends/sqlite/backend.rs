@@ -277,6 +277,12 @@ pub struct SqliteBackendConfig {
     /// with `SQLITE_FULL`. Ignored for a file database.
     #[serde(default)]
     pub memory_max_mb: Option<u64>,
+
+    /// Opt-in flag (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`) enabling
+    /// extended multi-table / `IN` / `OR` clinical code `search_index`
+    /// prefiltering with a 20,000-row candidate cap.
+    #[serde(default = "default_sof_multitable_prefilter")]
+    pub sof_multitable_prefilter: bool,
 }
 
 fn default_max_connections() -> u32 {
@@ -306,6 +312,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_sof_multitable_prefilter() -> bool {
+    crate::sof::DEFAULT_SOF_MULTITABLE_PREFILTER
+}
+
 impl Default for SqliteBackendConfig {
     fn default() -> Self {
         Self {
@@ -319,6 +329,7 @@ impl Default for SqliteBackendConfig {
             data_dir: None,
             search_offloaded: false,
             memory_max_mb: None,
+            sof_multitable_prefilter: default_sof_multitable_prefilter(),
         }
     }
 }

@@ -109,6 +109,13 @@ mod sof_peek_postgres_tests {
     }
 
     async fn create_backend(max_connections: usize) -> Arc<PostgresBackend> {
+        create_backend_with_fusion(max_connections, false).await
+    }
+
+    async fn create_backend_with_fusion(
+        max_connections: usize,
+        sof_scalar_foreach_fusion: bool,
+    ) -> Arc<PostgresBackend> {
         let pg = shared_pg().await;
         let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -123,6 +130,7 @@ mod sof_peek_postgres_tests {
             password: Some("postgres".to_string()),
             max_connections,
             data_dir: Some(data_dir),
+            sof_scalar_foreach_fusion,
             ..Default::default()
         };
         Arc::new(
@@ -852,6 +860,267 @@ mod sof_peek_postgres_tests {
         assert!(
             has_id_index_scan(&ids_plan_json),
             "expected PostgreSQL EXPLAIN on ViewSlice::Ids CTE to use an index scan with an Index Cond on `id`, got:\n{ids_plan_json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_rest_peek_prefix_and_cohort_scalar_foreach_fusion_parity() {
+        use std::collections::BTreeMap;
+
+        fn receipt_without_ms(header: &str) -> BTreeMap<String, String> {
+            let mut map: BTreeMap<String, String> =
+                super::sof_peek_library::parse_rfc8941_dict(header)
+                    .into_iter()
+                    .collect();
+            map.remove("elapsed-ms");
+            map
+        }
+
+        assert!(
+            !PostgresConfig::default().sof_scalar_foreach_fusion,
+            "PostgresConfig must default to sof_scalar_foreach_fusion = false"
+        );
+        let default_backend = create_backend_with_fusion(5, false).await;
+        let fused_backend = create_backend_with_fusion(5, true).await;
+
+        let tid = format!("pg-peek-fusion-{}", Uuid::new_v4().simple());
+        let ctx = tenant(&tid);
+        for i in 0..10 {
+            default_backend
+                .create(
+                    &ctx,
+                    "Patient",
+                    json!({
+                        "resourceType": "Patient",
+                        "id": format!("pf-{i:04}"),
+                        "gender": if i % 2 == 0 { "female" } else { "male" }
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed patient");
+
+            let condition = match i % 4 {
+                0 => json!({
+                    "resourceType": "Condition",
+                    "id": format!("cf-{i:04}"),
+                    "subject": {"reference": format!("Patient/pf-{i:04}")},
+                    "code": {"coding": [
+                        {"system": "http://snomed.info/sct", "code": format!("44054006-{i}")},
+                        {"system": "http://hl7.org/fhir/sid/icd-10-cm", "code": "E11.9"}
+                    ]}
+                }),
+                1 => json!({
+                    "resourceType": "Condition",
+                    "id": format!("cf-{i:04}"),
+                    "subject": {"reference": format!("Patient/pf-{i:04}")},
+                    "code": {"coding": [
+                        {"system": "http://hl7.org/fhir/sid/icd-10-cm", "code": "I10"}
+                    ]}
+                }),
+                2 => json!({
+                    "resourceType": "Condition",
+                    "id": format!("cf-{i:04}"),
+                    "subject": {"reference": format!("Patient/pf-{i:04}")},
+                    "code": {"coding": []}
+                }),
+                _ => json!({
+                    "resourceType": "Condition",
+                    "id": format!("cf-{i:04}"),
+                    "subject": {"reference": format!("Patient/pf-{i:04}")}
+                }),
+            };
+            default_backend
+                .create(&ctx, "Condition", condition, FhirVersion::R4)
+                .await
+                .expect("seed condition");
+        }
+
+        let make_server = |backend: Arc<PostgresBackend>| {
+            let mut config = ServerConfig::for_testing();
+            config.request_timeout = 30;
+            config.sof_peek_first_page_size = Some(3);
+            create_test_server(backend, config)
+        };
+        let default_server = make_server(Arc::clone(&default_backend));
+        let fused_server = make_server(Arc::clone(&fused_backend));
+        let tenant_hdr = HeaderValue::from_str(&tid).unwrap();
+
+        let cond_view = |url: &str, mode: &str| {
+            json!({
+                "resourceType": "ViewDefinition",
+                "url": url,
+                "name": "conditions_coding",
+                "status": "active",
+                "resource": "Condition",
+                "select": [
+                    {
+                        "column": [
+                            {"name": "cond_id", "path": "id", "type": "id"},
+                            {"name": "patient_id", "path": "subject.getReferenceKey(Patient)", "type": "string"}
+                        ]
+                    },
+                    {
+                        mode: "code.coding",
+                        "column": [
+                            {"name": "code", "path": "code", "type": "code"},
+                            {"name": "system", "path": "system", "type": "uri"}
+                        ]
+                    }
+                ]
+            })
+        };
+
+        // 1. Prefix peek parity on direct ViewDefinitions (`forEach` and `forEachOrNull`
+        //    over `code.coding`, both paginated `stop=rows` and full `stop=end`).
+        for (mode, limit, expected_stop) in [
+            ("forEach", 5, "rows"),
+            ("forEach", 100, "end"),
+            ("forEachOrNull", 5, "rows"),
+            ("forEachOrNull", 100, "end"),
+        ] {
+            let vd = cond_view(
+                &format!("http://example.org/ViewDefinition/pg-peek-fusion-{mode}"),
+                mode,
+            );
+            let url = format!("/$sql-run?_format=json&_limit={limit}");
+            let def_resp = default_server
+                .post(&url)
+                .add_header(X_TENANT_ID, tenant_hdr.clone())
+                .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=5"))
+                .json(&vd)
+                .await;
+            let fused_resp = fused_server
+                .post(&url)
+                .add_header(X_TENANT_ID, tenant_hdr.clone())
+                .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=5"))
+                .json(&vd)
+                .await;
+            def_resp.assert_status(StatusCode::OK);
+            fused_resp.assert_status(StatusCode::OK);
+            assert_eq!(
+                fused_resp.text(),
+                def_resp.text(),
+                "prefix peek row mismatch for {mode} limit={limit}"
+            );
+            assert_eq!(
+                fused_resp.headers().get(&PREFERENCE_APPLIED),
+                def_resp.headers().get(&PREFERENCE_APPLIED),
+                "prefix peek Preference-Applied mismatch for {mode} limit={limit}"
+            );
+            let def_peek = def_resp
+                .headers()
+                .get(&X_HFS_PEEK)
+                .expect("default X-HFS-Peek")
+                .to_str()
+                .unwrap();
+            let fused_peek = fused_resp
+                .headers()
+                .get(&X_HFS_PEEK)
+                .expect("fused X-HFS-Peek")
+                .to_str()
+                .unwrap();
+            let def_dict = receipt_without_ms(def_peek);
+            let fused_dict = receipt_without_ms(fused_peek);
+            assert_eq!(
+                fused_dict.get("stop").map(String::as_str),
+                Some(expected_stop),
+                "unexpected stop for {mode} limit={limit}: {fused_peek}"
+            );
+            assert_eq!(
+                fused_dict, def_dict,
+                "prefix peek X-HFS-Peek receipt mismatch for {mode} limit={limit}"
+            );
+        }
+
+        // 2. Cohort peek parity on an inline sql-query Library joining Patient
+        //    with the `forEach: "code.coding"` Condition view.
+        let pt_vd = super::sof_peek_library::patient_view(
+            "http://example.org/ViewDefinition/pg-peek-fusion-pts",
+        );
+        let cond_vd = cond_view(
+            "http://example.org/ViewDefinition/pg-peek-fusion-conds",
+            "forEach",
+        );
+        let cohort_body = super::sof_peek_library::inline_library_parameters(
+            "SELECT p.patient_id, c.cond_id, c.code \
+             FROM pts p INNER JOIN conds c ON p.patient_id = c.patient_id \
+             ORDER BY p.patient_id, c.cond_id, c.code",
+            &[("pts", pt_vd.clone()), ("conds", cond_vd.clone())],
+            "json",
+            Some(100),
+        );
+        let def_cohort = default_server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, tenant_hdr.clone())
+            .add_header(
+                PREFER,
+                HeaderValue::from_static("peek=cohort; patients=4, wait=5"),
+            )
+            .json(&cohort_body)
+            .await;
+        let fused_cohort = fused_server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, tenant_hdr.clone())
+            .add_header(
+                PREFER,
+                HeaderValue::from_static("peek=cohort; patients=4, wait=5"),
+            )
+            .json(&cohort_body)
+            .await;
+        def_cohort.assert_status(StatusCode::OK);
+        fused_cohort.assert_status(StatusCode::OK);
+        assert_eq!(
+            fused_cohort.text(),
+            def_cohort.text(),
+            "cohort peek row mismatch with sof_scalar_foreach_fusion=true"
+        );
+        let cohort_rows: Vec<Value> = serde_json::from_str(&fused_cohort.text()).unwrap();
+        assert!(
+            !cohort_rows.is_empty(),
+            "cohort peek over 4 patients must return Condition coding rows"
+        );
+        assert_eq!(
+            fused_cohort.headers().get(&PREFERENCE_APPLIED),
+            def_cohort.headers().get(&PREFERENCE_APPLIED),
+            "cohort peek Preference-Applied mismatch"
+        );
+        let pref_applied = fused_cohort
+            .headers()
+            .get(&PREFERENCE_APPLIED)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            pref_applied.contains("peek=cohort"),
+            "expected peek=cohort in Preference-Applied, got: {pref_applied}"
+        );
+        let def_cohort_dict = receipt_without_ms(
+            def_cohort
+                .headers()
+                .get(&X_HFS_PEEK)
+                .expect("default cohort X-HFS-Peek")
+                .to_str()
+                .unwrap(),
+        );
+        let fused_cohort_dict = receipt_without_ms(
+            fused_cohort
+                .headers()
+                .get(&X_HFS_PEEK)
+                .expect("fused cohort X-HFS-Peek")
+                .to_str()
+                .unwrap(),
+        );
+        assert_eq!(
+            fused_cohort_dict.get("basis").map(String::as_str),
+            Some("cohort")
+        );
+        assert_eq!(
+            fused_cohort_dict.get("patients").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            fused_cohort_dict, def_cohort_dict,
+            "cohort peek X-HFS-Peek receipt mismatch"
         );
     }
 }

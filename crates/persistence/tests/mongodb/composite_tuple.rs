@@ -2630,8 +2630,15 @@ async fn mongodb_a_check_out_of_time_records_a_time_budget_negative() {
 
     let (ids, operations) = profiled(&db, search_and_settle(&backend, &tenant)).await;
     assert_eq!(ids, sorted(tall.clone()));
+    // Every check read the profiler kept carries the 1 ms. That one was kept
+    // is not asserted (#4010): a read that runs out of its `maxTimeMS` has an
+    // expired deadline when mongod 9.0 writes its profile entry, which is then
+    // dropped unless the profiler's lock is free at once; on a loaded host
+    // that drops some of them, and on a slow one every read runs out. The
+    // budget reaching the wire is pinned by
+    // `mongodb_the_check_of_a_clean_tenant_reads_no_document`, whose reads
+    // finish and so are always profiled.
     let reads = coverage_check_reads(&operations, name);
-    assert!(!reads.is_empty(), "no check read");
     assert!(
         reads
             .iter()

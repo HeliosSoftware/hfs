@@ -195,6 +195,18 @@ impl std::fmt::Display for WideDbFile {
     }
 }
 
+#[cfg(unix)]
+fn companion_base(path: &Path) -> PathBuf {
+    let names_a_symlink = std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    if names_a_symlink {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Returns the database file at `path` and its `-wal` and `-shm` files that
 /// exist and are readable or writable by group or others on Unix.
 ///
@@ -209,10 +221,11 @@ pub fn wide_db_files(path: &Path) -> Vec<WideDbFile> {
         let Some(target) = db_file_target(path) else {
             return Vec::new();
         };
+        let base = companion_base(&target.path);
         ["", "-wal", "-shm"]
             .into_iter()
             .filter_map(|suffix| {
-                let mut file = target.path.as_os_str().to_owned();
+                let mut file = base.as_os_str().to_owned();
                 file.push(suffix);
                 let file = PathBuf::from(file);
                 let metadata = std::fs::metadata(&file).ok()?;
@@ -366,6 +379,27 @@ mod tests {
             wide_db_files(&path),
             vec![WideDbFile {
                 path: shm,
+                mode: 0o604
+            }]
+        );
+    }
+
+    #[test]
+    fn a_wide_companion_of_a_database_named_by_a_link_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("links")).unwrap();
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        let link = dir.path().join("links").join("hfs.db");
+        let target = dir.path().join("data").join("real.db");
+        std::os::unix::fs::symlink("../data/real.db", &link).unwrap();
+        write_with_mode(&target, 0o600);
+        write_with_mode(&companion(&target, "-shm"), 0o604);
+
+        let resolved = std::fs::canonicalize(&link).unwrap();
+        assert_eq!(
+            wide_db_files(&link),
+            vec![WideDbFile {
+                path: companion(&resolved, "-shm"),
                 mode: 0o604
             }]
         );

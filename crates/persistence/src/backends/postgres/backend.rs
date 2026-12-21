@@ -406,6 +406,26 @@ pub struct PostgresConfig {
     /// When true, search indexing is offloaded to a secondary backend.
     #[serde(default)]
     pub search_offloaded: bool,
+
+    /// Opt-in flag (`HFS_SOF_MULTITABLE_PREFILTER`, default `false`) enabling
+    /// extended multi-table / `IN` / `OR` clinical code `search_index`
+    /// prefiltering with a 20,000-row candidate cap.
+    #[serde(default = "default_sof_multitable_prefilter")]
+    pub sof_multitable_prefilter: bool,
+
+    /// Whether full-mode PostgreSQL SELECT-subquery decorrelation is enabled
+    /// (wired from `ServerConfig::sof_pg_decorrelate` / `HFS_SOF_PG_DECORRELATE`,
+    /// default `false`).
+    #[serde(default = "default_sof_decorrelate")]
+    pub sof_decorrelate: bool,
+
+    /// Opt-in flag (`HFS_SOF_PG_SCALAR_FOREACH_FUSION`, default `false`) that
+    /// fuses statically `0..1` scalar prefixes of PostgreSQL ViewDefinition
+    /// `forEach` / `forEachOrNull` paths into a single type-guarded
+    /// `LATERAL jsonb_array_elements(...)` step instead of chaining one unnest
+    /// per segment.
+    #[serde(default = "default_sof_scalar_foreach_fusion")]
+    pub sof_scalar_foreach_fusion: bool,
 }
 
 /// `HFS_PG_SSL_MODE`: the minimum `sslmode` for every PostgreSQL connection
@@ -706,6 +726,18 @@ fn default_pool_wait_timeout_secs() -> u64 {
     10
 }
 
+fn default_sof_multitable_prefilter() -> bool {
+    crate::sof::DEFAULT_SOF_MULTITABLE_PREFILTER
+}
+
+fn default_sof_decorrelate() -> bool {
+    crate::sof::DEFAULT_SOF_PG_DECORRELATE
+}
+
+fn default_sof_scalar_foreach_fusion() -> bool {
+    crate::sof::DEFAULT_SOF_PG_SCALAR_FOREACH_FUSION
+}
+
 impl Debug for PostgresConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Destructured without `..` so a new field fails to compile until it
@@ -735,6 +767,9 @@ impl Debug for PostgresConfig {
             fhir_version,
             data_dir,
             search_offloaded,
+            sof_multitable_prefilter,
+            sof_decorrelate,
+            sof_scalar_foreach_fusion,
         } = self;
         f.debug_struct("PostgresConfig")
             .field("host", host)
@@ -764,6 +799,9 @@ impl Debug for PostgresConfig {
             .field("fhir_version", fhir_version)
             .field("data_dir", data_dir)
             .field("search_offloaded", search_offloaded)
+            .field("sof_multitable_prefilter", sof_multitable_prefilter)
+            .field("sof_decorrelate", sof_decorrelate)
+            .field("sof_scalar_foreach_fusion", sof_scalar_foreach_fusion)
             .finish()
     }
 }
@@ -795,6 +833,9 @@ impl Default for PostgresConfig {
             fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_offloaded: false,
+            sof_multitable_prefilter: default_sof_multitable_prefilter(),
+            sof_decorrelate: default_sof_decorrelate(),
+            sof_scalar_foreach_fusion: default_sof_scalar_foreach_fusion(),
         }
     }
 }
@@ -2200,6 +2241,7 @@ impl PostgresBackend {
             search_offloaded: self.is_search_offloaded(),
             export_mode: false,
             registries: Some(Arc::clone(self.tenant_registries())),
+            multitable_prefilter: self.config.sof_multitable_prefilter,
         };
         crate::sof::postgres_native::explain_sql_query(
             &self.pool,
@@ -2207,6 +2249,8 @@ impl PostgresBackend {
             tenant,
             query,
             prefilter,
+            self.config.sof_decorrelate,
+            self.config.sof_scalar_foreach_fusion,
         )
         .await
     }

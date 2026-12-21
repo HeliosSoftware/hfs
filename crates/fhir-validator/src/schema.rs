@@ -287,7 +287,9 @@ pub struct Match {
     pub type_: Option<String>,
     /// The pattern / binding / profile / type / exists / extension payload. A
     /// `type`, `profile` or `binding` leaf is a string, or an array of strings
-    /// that match when any one does.
+    /// that match when any one does. A `type`, `profile`, or `binding` path
+    /// may use the key `extension('url')` to step into the extensions with
+    /// that url.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
     /// Match against the resolved reference target instead of the reference
