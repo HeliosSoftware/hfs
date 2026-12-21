@@ -16689,6 +16689,78 @@ mod bulk_submit {
         eprintln!("Verified MongoDB receipt pages walk an index without a blocking sort");
     }
 
+    /// GHSA-g93p-8hm6-4f25: the manifest document holds a kick-off's
+    /// `fileRequestHeader` values and `fileEncryptionKey` sealed, the worker
+    /// reads them back, and they are gone once the manifest settles.
+    #[tokio::test]
+    async fn test_fetch_credentials_are_sealed_and_cleared() {
+        use helios_persistence::core::ManifestFetchParams;
+        use helios_persistence::core::bulk_submit_secrets::is_sealed;
+
+        let Some(backend) = create_backend("submit_fetch_secrets_sealed").await else {
+            return;
+        };
+        let tenant = create_tenant("submit-tenant");
+        let (id, manifest_id) = seed(&backend, &tenant).await;
+        let headers = vec![(
+            "Authorization".to_string(),
+            "Bearer provider-s3cret-token".to_string(),
+        )];
+        let key = json!({"kty": "oct", "k": "c2VjcmV0LWNlay1ieXRlcw"});
+        backend
+            .set_manifest_fetch_params(
+                &tenant,
+                &id,
+                &manifest_id,
+                ManifestFetchParams {
+                    file_request_headers: &headers,
+                    file_encryption_key: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let stored = || async {
+            backend
+                .get_database()
+                .await
+                .unwrap()
+                .collection::<Document>("bulk_manifests")
+                .find_one(doc! { "manifest_id": &manifest_id })
+                .await
+                .unwrap()
+                .expect("manifest document")
+        };
+        let document = stored().await;
+        for field in ["file_request_headers", "file_encryption_key"] {
+            let value = document.get_str(field).expect("sealed string");
+            assert!(is_sealed(value), "{field}: {value}");
+            assert!(!value.contains("s3cret") && !value.contains("Authorization"));
+            assert!(!value.contains("c2VjcmV0LWNlay1ieXRlcw"));
+        }
+
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+            .await
+            .unwrap()
+            .expect("the seeded manifest is claimable");
+        let view = backend.get_manifest_for_worker(&lease).await.unwrap();
+        assert_eq!(view.fetch_secrets_error, None);
+        assert_eq!(view.file_request_headers, headers);
+        assert_eq!(view.file_encryption_key, Some(key));
+
+        backend.finish_manifest(&lease).await.unwrap();
+        let document = stored().await;
+        for field in ["file_request_headers", "file_encryption_key"] {
+            assert!(
+                matches!(document.get(field), None | Some(mongodb::bson::Bson::Null)),
+                "{field} survives the manifest: {:?}",
+                document.get(field)
+            );
+        }
+    }
+
     /// The manifest counters are cumulative across every run of a manifest, so
     /// both writers into them — the worker's `add_manifest_progress` and the
     /// ingestion engine's per-batch bookkeeping — must add rather than assign.

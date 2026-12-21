@@ -102,15 +102,28 @@ pub struct SubmissionManifestState {
     /// The kickoff `outputFormat` (MIME), used to derive the FHIR version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_format: Option<String>,
-    /// Headers the Data Provider asked us to send when fetching its files.
+    /// Headers the Data Provider asked us to send when fetching its files, in
+    /// the clear. Read only: written by builds before the credentials were
+    /// sealed (GHSA-g93p-8hm6-4f25), and still honoured so a manifest in
+    /// flight across the upgrade finishes. New writes use
+    /// `sealed_file_request_headers`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_request_headers: Vec<(String, String)>,
+    /// The `fileRequestHeader` list, sealed by
+    /// [`crate::core::bulk_submit_secrets`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_file_request_headers: Option<String>,
     /// OAuth 2.0 metadata endpoints for acquiring file-retrieval tokens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oauth_metadata_urls: Vec<String>,
-    /// JWE file-encryption key descriptor, if the provider encrypts files.
+    /// JWE file-encryption key descriptor, in the clear. Read only, as
+    /// `file_request_headers` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_encryption_key: Option<Value>,
+    /// The `fileEncryptionKey`, sealed by
+    /// [`crate::core::bulk_submit_secrets`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_file_encryption_key: Option<String>,
     /// Pre-coordinated `import` directives as `(parameterUrl, parameterValue)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_directives: Vec<(String, String)>,
@@ -140,13 +153,41 @@ impl SubmissionManifestState {
             fhir_base_url: None,
             output_format: None,
             file_request_headers: Vec::new(),
+            sealed_file_request_headers: None,
             oauth_metadata_urls: Vec::new(),
             file_encryption_key: None,
+            sealed_file_encryption_key: None,
             import_directives: Vec::new(),
             submission_metadata: Vec::new(),
             last_processed_line: 0,
             completed_output_files: Vec::new(),
             error_message: None,
+        }
+    }
+
+    /// Whether any fetch credential, sealed or in the clear, is held.
+    fn holds_fetch_secrets(&self) -> bool {
+        !self.file_request_headers.is_empty()
+            || self.sealed_file_request_headers.is_some()
+            || self.file_encryption_key.is_some()
+            || self.sealed_file_encryption_key.is_some()
+    }
+
+    /// The state as it is written to S3: a manifest that has reached a
+    /// terminal status is stored without its fetch credentials, because
+    /// nothing fetches for it again (GHSA-g93p-8hm6-4f25). Applied by every
+    /// write of a manifest state, so no path that settles a manifest has to
+    /// remember to clear them.
+    pub fn for_storage(&self) -> std::borrow::Cow<'_, Self> {
+        if self.manifest.status.is_terminal() && self.holds_fetch_secrets() {
+            let mut scrubbed = self.clone();
+            scrubbed.file_request_headers = Vec::new();
+            scrubbed.sealed_file_request_headers = None;
+            scrubbed.file_encryption_key = None;
+            scrubbed.sealed_file_encryption_key = None;
+            std::borrow::Cow::Owned(scrubbed)
+        } else {
+            std::borrow::Cow::Borrowed(self)
         }
     }
 }

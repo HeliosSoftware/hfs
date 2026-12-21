@@ -3640,6 +3640,7 @@ dependencies = [
 name = "helios-persistence"
 version = "0.2.13"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "aws-config",
  "aws-credential-types",

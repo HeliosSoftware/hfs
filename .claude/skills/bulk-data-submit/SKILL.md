@@ -136,6 +136,7 @@ status-only kick-off (no `manifestUrl`) they have nothing to attach to and are i
 | `HFS_BULK_SUBMIT_POLL_RATE_WINDOW` | `60` | Sliding window for the poll rate limit, in seconds |
 | `HFS_BULK_SUBMIT_BLOCK_CONCURRENT_SUBMISSION` | `false` | Reject a new submission while one is in-progress; returns `429` |
 | `HFS_BULK_SUBMIT_DECRYPTION_KEY` | none | P-256/P-384 private key(s) for `ECDH-ES*` `fileEncryptionKey` unwrapping — PEM (PKCS#8/SEC1) or a JWK / JWK Set |
+| `HFS_BULK_SUBMIT_SECRETS_KEY` | none | Key material (any random secret of 32+ characters, e.g. `openssl rand -base64 32`) the stored `fileRequestHeader` values and `fileEncryptionKey` are sealed under; same value on every instance. Unset: sealed under a per-process in-memory key, so such a manifest fails if unfinished at a restart or claimed by another instance |
 
 `HFS_COMPOSITE_SYNC_MODE` (documented in `/run-hfs-server`) also affects bulk submit on composite deployments: `asynchronous` (default) queues the secondary sync; the bulk-submit receipt then cannot reflect search-index failures and the drift check is skipped.
 
@@ -166,6 +167,7 @@ The backend capability splits into `BulkSubmitIngest` (the synchronous `BulkSubm
 - Supported `enc`: `A128GCM`/`A192GCM`/`A256GCM`, `A128CBC-HS256`/`A192CBC-HS384`/`A256CBC-HS512`. `zip: "DEF"` is inflated. Compact plus flattened/general JSON serializations are accepted.
 - `RSA-OAEP`/`RSA-OAEP-256` are deliberately rejected: the only pure-Rust RSA implementation carries RUSTSEC-2023-0071 (Marvin Attack timing sidechannel) with no fix. Use `ECDH-ES` for asymmetric CEK delivery. RSA private keys are rejected by the config loader too.
 - `RSA1_5` and `PBES2-*` are also rejected; every error names the algorithm and the reason.
+- `fileRequestHeader` values and `fileEncryptionKey` are sealed at rest on every backend (AES-256-GCM, `crates/persistence/src/core/bulk_submit_secrets.rs`, bound to tenant/submitter/submission/manifest) and dropped in the write that makes a manifest terminal. A backend must store them through `seal_fetch_secrets` / read through `open_fetch_secrets`, never as plain JSON; a value that does not open sets `ManifestWorkerView::fetch_secrets_error` and the worker fails the manifest before fetching.
 - `fileEncryptionKey.value` may be base64url key material, an `oct` JWK, or itself a JWE delivering the CEK. The last form needs `HFS_BULK_SUBMIT_DECRYPTION_KEY` (P-256/P-384 PEM or JWK/JWK Set) — as do `ECDH-ES*` files.
 - Status `link` and pagination: the status manifest is paginated at `HFS_BULK_SUBMIT_MANIFEST_PAGE_SIZE`
   entries (`output` + `outcome` + `deleted` combined). When more remain, `link` carries a single

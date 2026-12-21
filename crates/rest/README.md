@@ -598,6 +598,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_SUBMITTERS` | *(none)* | Comma-separated `client=system\|value` entries: the submitter Identifiers each authenticated client may use. The client is the access token's `sub`; list a client once per Identifier. Set, a `$bulk-submit` or `$bulk-submit-status` kick-off whose `submitter` the client is not mapped to is refused with `403` before any submission is looked up or created (#2701). Unset, any `system/bulk-submit` client may name any submitter, as before, and the server warns at startup when authentication is on. A malformed entry fails startup. No effect with authentication disabled. See [Binding submitters to clients](#binding-submitters-to-clients). |
 | `HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH` | `false` | Lets the outbound client identity be used while authentication is disabled (`HFS_AUTH_ENABLED`). Off, a server with `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set and authentication disabled refuses to start (**breaking change**, see below): the tenant of a request is then whatever the caller sends, so `HFS_BULK_SUBMIT_PROVIDER_TENANTS` confines nothing. On, the server starts and logs a warning. For local development and CI only. No effect with authentication enabled or without outbound OAuth. |
 | `HFS_BULK_SUBMIT_DECRYPTION_KEY` | *(none)* | P-256/P-384 private key(s) for `ECDH-ES*` JWE key management — PEM (PKCS#8/SEC1) or a JWK / JWK Set. |
+| `HFS_BULK_SUBMIT_SECRETS_KEY` | *(none)* | Key material the server seals each manifest's stored `fileRequestHeader` values and `fileEncryptionKey` under (AES-256-GCM): any random secret of at least 32 characters, for example the output of `openssl rand -base64 32`. Set the same value on every instance and keep it across restarts. Unset, they are sealed under a key the process keeps in memory only, and the server warns the first time it stores one: a manifest that carries either and is unfinished at a restart, or is claimed by another instance, fails and must be submitted again (**behaviour change**). A value shorter than 32 characters fails startup. See [Stored fetch credentials](#stored-fetch-credentials). |
 
 ##### `$bulk-submit` indexing mode per storage backend
 
@@ -1054,6 +1055,41 @@ provider-supplied symmetric key alone and need no configuration.
 A file that arrives in cleartext despite a `fileEncryptionKey` is rejected. A
 cleartext *manifest* is accepted with a warning, since manifests carry URLs
 rather than PHI and providers commonly leave them unencrypted.
+
+#### Stored fetch credentials
+
+A kick-off's `fileRequestHeader` values (for example an `Authorization` bearer
+for the Data Provider's file server) and its `fileEncryptionKey` (which may be
+the raw content-encryption key of the submitted files) are kept with the
+manifest until a worker has fetched it, possibly on another instance. On every
+storage backend (SQLite, PostgreSQL, MongoDB, S3) they are:
+
+- **Sealed at rest.** Each value is encrypted with AES-256-GCM under a key
+  derived from `HFS_BULK_SUBMIT_SECRETS_KEY`, which is never written to the job
+  store, and is bound to its tenant, submitter, submission and manifest: a
+  sealed value copied onto another manifest does not open there. A read of the
+  `bulk_manifests` table, collection or state objects no longer yields a
+  provider's credentials or a file key.
+- **Dropped when the manifest settles.** A manifest that completes, fails, is
+  aborted or is replaced loses both values in the same write. On SQLite,
+  PostgreSQL and MongoDB, startup also removes the values earlier releases
+  left, in plain JSON, on manifests that had already finished. An S3 state
+  object of a manifest that finished under an earlier release keeps them until
+  the submission is purged (`HFS_BULK_SUBMIT_OUTPUT_TTL`).
+
+Set `HFS_BULK_SUBMIT_SECRETS_KEY` to the same random value on every instance.
+Without it each process seals under its own in-memory key: nothing is stored in
+the clear, but a manifest carrying a header or a key that is still unfinished
+when the process stops, or that another instance claims, cannot be opened. It
+fails with "the file request headers or file encryption key stored for this
+manifest can no longer be read by the server; submit the manifest again", and
+the server log names the manifest. Changing the key has the same effect on the
+manifests in flight at that moment. Manifests without either parameter are not
+affected.
+
+A manifest that was accepted by an earlier release and is still unfinished at
+the upgrade keeps its plain-JSON values until it settles; the worker reads them
+as before.
 
 ### SQL-on-FHIR Async Export
 

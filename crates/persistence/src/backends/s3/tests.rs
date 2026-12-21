@@ -8496,6 +8496,99 @@ mod bulk_submit_worker {
         assert_eq!(view.import_directives, import);
         assert_eq!(view.metadata, metadata);
         assert_eq!(view.fhir_version, FhirVersion::R4);
+        assert_eq!(view.fetch_secrets_error, None);
+
+        // GHSA-g93p-8hm6-4f25: the state object holds the two credentials
+        // sealed, never in the clear...
+        let location = backend.tenant_location(&t).expect("location");
+        let stored = |backend: &S3Backend| {
+            let backend = backend.clone();
+            let location = location.clone();
+            let (id, manifest_id) = (id.clone(), manifest_id.clone());
+            async move {
+                backend
+                    .load_manifest_for_cas(&location, &id, &manifest_id)
+                    .await
+                    .expect("load state")
+                    .expect("state exists")
+                    .0
+            }
+        };
+        let state = stored(&backend).await;
+        assert!(state.file_request_headers.is_empty() && state.file_encryption_key.is_none());
+        for sealed in [
+            state.sealed_file_request_headers.as_deref(),
+            state.sealed_file_encryption_key.as_deref(),
+        ] {
+            let sealed = sealed.expect("sealed value stored");
+            assert!(crate::core::bulk_submit_secrets::is_sealed(sealed));
+        }
+        let object = serde_json::to_string(&state).expect("serialize state");
+        assert!(!object.contains("Bearer x") && !object.contains("\"abc\""));
+
+        // ...and loses them when the manifest settles.
+        backend.finish_manifest(&lease).await.expect("finish");
+        let state = stored(&backend).await;
+        assert_eq!(state.manifest.status, ManifestStatus::Completed);
+        assert!(
+            state.sealed_file_request_headers.is_none()
+                && state.sealed_file_encryption_key.is_none()
+                && state.file_request_headers.is_empty()
+                && state.file_encryption_key.is_none()
+        );
+    }
+
+    /// GHSA-g93p-8hm6-4f25: a state object written before sealing carries the
+    /// credentials in the clear. The worker still reads them, so a manifest in
+    /// flight across the upgrade finishes, and they go when it settles.
+    #[tokio::test]
+    async fn plaintext_fetch_params_from_an_earlier_build_are_read_then_dropped() {
+        let backend = make_prefix_backend(Arc::new(MockS3Client::with_buckets(&["test-bucket"])));
+        let t = tenant("tenant-a");
+        let (id, manifest_id) = seed(&backend, &t).await;
+        let location = backend.tenant_location(&t).expect("location");
+        let headers = vec![("Authorization".to_string(), "Bearer old".to_string())];
+        let key = json!({"alg": "dir", "value": "old"});
+
+        let (mut state, etag) = backend
+            .load_manifest_for_cas(&location, &id, &manifest_id)
+            .await
+            .expect("load state")
+            .expect("state exists");
+        state.file_request_headers = headers.clone();
+        state.file_encryption_key = Some(key.clone());
+        assert!(
+            backend
+                .save_manifest_if_unchanged(&location, &id, &state, etag.as_deref())
+                .await
+                .expect("save state")
+        );
+
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+            .await
+            .expect("claim")
+            .expect("claimable");
+        let view = backend
+            .get_manifest_for_worker(&lease)
+            .await
+            .expect("worker view");
+        assert_eq!(view.fetch_secrets_error, None);
+        assert_eq!(view.file_request_headers, headers);
+        assert_eq!(view.file_encryption_key, Some(key));
+
+        backend
+            .fail_manifest(&lease, "gave up")
+            .await
+            .expect("fail");
+        let state = backend
+            .load_manifest_for_cas(&location, &id, &manifest_id)
+            .await
+            .expect("load state")
+            .expect("state exists")
+            .0;
+        assert_eq!(state.manifest.status, ManifestStatus::Failed);
+        assert!(state.file_request_headers.is_empty() && state.file_encryption_key.is_none());
     }
 
     /// A file the worker walked to its end is recorded on the manifest state

@@ -26728,6 +26728,90 @@ mod postgres_integration {
         found.expect("never claimed the expected manifest")
     }
 
+    /// GHSA-g93p-8hm6-4f25: `bulk_manifests` holds a kick-off's
+    /// `fileRequestHeader` values and `fileEncryptionKey` sealed, the worker
+    /// reads them back, and they are gone once the manifest settles.
+    #[tokio::test]
+    async fn postgres_bulk_submit_fetch_credentials_are_sealed_and_cleared() {
+        use helios_persistence::core::bulk_submit_secrets::is_sealed;
+        use helios_persistence::core::{
+            BulkSubmitProvider, ManifestFetchParams, SubmissionId, SubmitWorkerStorage,
+        };
+
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = create_backend().await;
+        let tenant = create_tenant("bulk_submit_sealed");
+        let sub_id = SubmissionId::generate("pg-sealed-test");
+        backend
+            .create_submission(&tenant, &sub_id, None)
+            .await
+            .unwrap();
+        let manifest = backend
+            .add_manifest(&tenant, &sub_id, Some("https://provider/m.json"), None)
+            .await
+            .unwrap();
+        let headers = vec![(
+            "Authorization".to_string(),
+            "Bearer provider-s3cret-token".to_string(),
+        )];
+        let key = json!({"kty": "oct", "k": "c2VjcmV0LWNlay1ieXRlcw"});
+        backend
+            .set_manifest_fetch_params(
+                &tenant,
+                &sub_id,
+                &manifest.manifest_id,
+                ManifestFetchParams {
+                    file_request_headers: &headers,
+                    file_encryption_key: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // What the advisory's SQL View read: the columns as stored.
+        let stored = || async {
+            let client = backend.get_client().await.unwrap();
+            let row = client
+                .query_one(
+                    "SELECT file_request_headers, file_encryption_key FROM bulk_manifests
+                     WHERE tenant_id = $1 AND submission_id = $2",
+                    &[&tenant.tenant_id().as_str(), &sub_id.submission_id],
+                )
+                .await
+                .unwrap();
+            (
+                row.get::<_, Option<String>>(0),
+                row.get::<_, Option<String>>(1),
+            )
+        };
+        let (stored_headers, stored_key) = stored().await;
+        for value in [stored_headers.unwrap(), stored_key.unwrap()] {
+            assert!(is_sealed(&value), "{value}");
+            assert!(!value.contains("s3cret") && !value.contains("Authorization"));
+            assert!(!value.contains("c2VjcmV0LWNlay1ieXRlcw"));
+        }
+
+        let lease = claim_specific_manifest(
+            &backend,
+            &helios_persistence::core::WorkerId::new(format!(
+                "pg-sealed-worker-{}",
+                uuid::Uuid::new_v4()
+            )),
+            &sub_id,
+            &manifest.manifest_id,
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        let view = backend.get_manifest_for_worker(&lease).await.unwrap();
+        assert_eq!(view.fetch_secrets_error, None);
+        assert_eq!(view.file_request_headers, headers);
+        assert_eq!(view.file_encryption_key, Some(key));
+
+        backend.finish_manifest(&lease).await.unwrap();
+        assert_eq!(stored().await, (None, None));
+    }
+
     /// The `import` / `metadata` kickoff directives must survive the PostgreSQL
     /// round-trip and reach the worker, and `merge` must actually merge.
     ///
