@@ -157,7 +157,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 # Observe the SQL executed by the SQLite preview regression test.
 rusqlite = { version = "0.41", features = ["trace"] }
 tokio = { version = "1", features = ["full", "test-util"] }
-tokio-test = "0.4"
 criterion = { version = "0.5", features = ["async_tokio"] }
 testcontainers-modules = { version = "0.15", features = ["postgres", "elastic_search", "minio", "mongo"] }
 paste = "1.0"
