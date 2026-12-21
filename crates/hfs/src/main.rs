@@ -3426,15 +3426,29 @@ where
     feature = "sqlite",
     feature = "postgres",
     feature = "mongodb",
-    feature = "elasticsearch"
+    feature = "elasticsearch",
+    feature = "s3"
 ))]
 fn reindex_env_flag(name: &str) -> bool {
-    std::env::var(name).ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
+    let Ok(raw) = std::env::var(name) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => true,
+        "0" | "false" | "off" | "no" => false,
+        _ => {
+            tracing::warn!(
+                env_var = name,
+                value = trimmed,
+                "unrecognized boolean value for reindex opt-in flag; defaulting to false"
+            );
+            false
+        }
+    }
 }
 
 /// Attaches the audit sink to a reindex driver and hands back a shared handle.
@@ -3452,7 +3466,10 @@ fn wire_reindex(
 ) -> Arc<ReindexOperation> {
     let op = op
         .with_estimate_total(reindex_env_flag("HFS_REINDEX_ESTIMATE_TOTAL"))
-        .with_time_scoped_parallel(reindex_env_flag("HFS_REINDEX_TIME_SCOPED_PARALLEL"));
+        .with_time_scoped_parallel(reindex_env_flag("HFS_REINDEX_TIME_SCOPED_PARALLEL"))
+        .with_bulk_index_rebuild_since(reindex_env_flag(
+            "HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE",
+        ));
     let op = match audit_state {
         Some(state) => op.with_audit(
             Arc::clone(&state.sink),
@@ -3496,7 +3513,8 @@ fn build_automatic_reindex_hook(
     .with_batch_size(config.reindex_batch_size)
     .with_batch_bytes(config.reindex_batch_bytes)
     .with_streams(config.reindex_streams)
-    .with_bulk_index_rebuild(config.bulk_submit.bulk_index_rebuild);
+    .with_bulk_index_rebuild(config.bulk_submit.bulk_index_rebuild)
+    .with_bulk_index_rebuild_since(reindex_env_flag("HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE"));
     match ledger {
         Some(ledger) => hook.with_ledger(ledger),
         None => hook,
@@ -5366,7 +5384,10 @@ async fn start_s3(
                     helios_persistence::search::ReindexOnFinish::new(op)
                         .with_batch_size(config.reindex_batch_size)
                         .with_batch_bytes(config.reindex_batch_bytes)
-                        .with_bulk_index_rebuild(config.bulk_submit.bulk_index_rebuild),
+                        .with_bulk_index_rebuild(config.bulk_submit.bulk_index_rebuild)
+                        .with_bulk_index_rebuild_since(reindex_env_flag(
+                            "HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE",
+                        )),
                 ) as Arc<dyn helios_persistence::core::DeferredReindexHook>
             }),
             observability.observers.clone(),

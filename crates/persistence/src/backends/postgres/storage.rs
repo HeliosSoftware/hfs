@@ -7022,6 +7022,36 @@ SELECT NOT EXISTS (
 )
 "#;
 
+/// Conformance resource types seeded into the default tenant at server first
+/// start. Exempted from the whole-store coverage check of a time-scoped bulk
+/// index rebuild (`HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE`): ordinary
+/// manifests never name them and may arrive long after first start, and while
+/// indexes are dropped searches on them merely run unindexed (slower, never
+/// wrong), just like every other type in the window.
+const STORE_COVERAGE_SEEDED_TYPES: &[&str] = &["CompartmentDefinition", "SearchParameter"];
+
+/// `true` iff a live non-seeded row exists in a tenant other than `$1`.
+/// `tenant_id` is `NOT NULL`, so each scalar subquery is `NULL` exactly when
+/// no such row exists on its side.
+const STORE_COVERAGE_OTHER_TENANT_SQL: &str = r#"
+/* hfs_reindex_other_tenant_exists */
+SELECT (
+    SELECT tenant_id FROM resources
+    WHERE is_deleted = FALSE
+      AND tenant_id < $1
+      AND resource_type NOT IN ('CompartmentDefinition', 'SearchParameter')
+    ORDER BY tenant_id DESC
+    LIMIT 1
+) IS NOT NULL OR (
+    SELECT tenant_id FROM resources
+    WHERE is_deleted = FALSE
+      AND tenant_id > $1
+      AND resource_type NOT IN ('CompartmentDefinition', 'SearchParameter')
+    ORDER BY tenant_id ASC
+    LIMIT 1
+) IS NOT NULL
+"#;
+
 /// Bounded index-only probes on `idx_resources_search` for timestamp-window
 /// stream splitting: read the `last_updated` at a small offset from the bottom
 /// or top of `[since, +inf)`.
@@ -7118,6 +7148,17 @@ impl ReindexSource for PostgresBackend {
         since: DateTime<Utc>,
     ) -> StorageResult<Option<bool>> {
         self.covers_all_reindex_since(tenant, resource_type, since)
+            .await
+            .map(Some)
+    }
+
+    async fn covers_all_store_since(
+        &self,
+        tenant: &TenantContext,
+        resource_types: &[String],
+        since: DateTime<Utc>,
+    ) -> StorageResult<Option<bool>> {
+        self.covers_all_store_reindex_since(tenant, resource_types, since)
             .await
             .map(Some)
     }
@@ -7686,6 +7727,126 @@ impl PostgresBackend {
         Ok(row.first().is_some_and(|r| r.get::<_, bool>(0)))
     }
 
+    /// Checks whether `(tenant, resource_types, since)` covers every live
+    /// non-seeded row across EVERY resource type and EVERY tenant in
+    /// `resources`, using O(#types) seeks on the indexes that lead with
+    /// `tenant_id` (`idx_resources_search` among them) and no scan of the
+    /// table, whether or not it has been analyzed since the load:
+    ///
+    /// 1. No live non-seeded row exists in any other tenant (`tenant_id < $1`
+    ///    or `> $1`).
+    /// 2. At least one non-seeded live type exists in `tenant` (found via a
+    ///    recursive skip-scan over `(tenant_id, resource_type)`), and every
+    ///    non-seeded live type in `tenant` is present in `resource_types`.
+    /// 3. For every non-seeded live type in `tenant`, no live row has
+    ///    `last_updated < since`.
+    ///
+    /// Server-seeded conformance types ([`STORE_COVERAGE_SEEDED_TYPES`]:
+    /// `SearchParameter`, `CompartmentDefinition`) are exempted from all three
+    /// checks so ordinary initial manifests qualify even without naming them
+    /// or arriving within the `updatedSince` margin of first start.
+    async fn covers_all_store_reindex_since(
+        &self,
+        tenant: &TenantContext,
+        resource_types: &[String],
+        since: DateTime<Utc>,
+    ) -> StorageResult<bool> {
+        if resource_types.is_empty() {
+            return Ok(false);
+        }
+        let client = self.get_client().await?;
+        let tenant_id = tenant.tenant_id().as_str();
+        // 1. Any live non-seeded row in another tenant? Each subquery reads the
+        //    nearest live `tenant_id` on either side of `$1` from an index that
+        //    leads with it. They are scalar subqueries and not `EXISTS (...)`:
+        //    the planner drops `ORDER BY` and `LIMIT` inside `EXISTS`, and on a
+        //    table with no statistics yet (the rebuild follows the load at
+        //    once) it then reads the whole table twice to find no row.
+        let other_tenant_exists: bool =
+            query_cached(&client, STORE_COVERAGE_OTHER_TENANT_SQL, &[&tenant_id])
+                .await
+                .map_err(|e| {
+                    internal_error(format!("Failed to probe cross-tenant store coverage: {e}"))
+                })?
+                .first()
+                .is_some_and(|r| r.get::<_, bool>(0));
+        if other_tenant_exists {
+            return Ok(false);
+        }
+
+        // 2. Discover every live resource type in `tenant` with an O(#types)
+        //    loose index scan over `(tenant_id, resource_type)`, then exempt
+        //    server-seeded conformance types.
+        let live_type_rows = query_cached(
+            &client,
+            "/* hfs_reindex_live_types_skip_scan */
+             WITH RECURSIVE live_types(rt) AS (
+                 (
+                     SELECT resource_type
+                     FROM resources
+                     WHERE tenant_id = $1 AND is_deleted = FALSE
+                     ORDER BY resource_type ASC
+                     LIMIT 1
+                 )
+                 UNION ALL
+                 SELECT next_rt.resource_type
+                 FROM live_types lt
+                 CROSS JOIN LATERAL (
+                     SELECT resource_type
+                     FROM resources
+                     WHERE tenant_id = $1
+                       AND is_deleted = FALSE
+                       AND resource_type > lt.rt
+                     ORDER BY resource_type ASC
+                     LIMIT 1
+                 ) AS next_rt
+             )
+             SELECT rt FROM live_types",
+            &[&tenant_id],
+        )
+        .await
+        .map_err(|e| {
+            internal_error(format!(
+                "Failed to probe live types for store coverage: {e}"
+            ))
+        })?;
+        let non_seeded_live_types: Vec<String> = live_type_rows
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .filter(|rt| !STORE_COVERAGE_SEEDED_TYPES.contains(&rt.as_str()))
+            .collect();
+        if non_seeded_live_types.is_empty() {
+            return Ok(false);
+        }
+        let requested: std::collections::HashSet<&str> =
+            resource_types.iter().map(String::as_str).collect();
+        if !non_seeded_live_types
+            .iter()
+            .all(|rt| requested.contains(rt.as_str()))
+        {
+            return Ok(false);
+        }
+
+        // 3. Every non-seeded live type in `tenant` must have all live rows at
+        //    or after `since`.
+        for rt in &non_seeded_live_types {
+            let rt_str = rt.as_str();
+            let covered = query_cached(
+                &client,
+                REINDEX_COVERS_ALL_SINCE_SQL,
+                &[&tenant_id, &rt_str, &since],
+            )
+            .await
+            .map_err(|e| internal_error(format!("Failed to probe since coverage: {e}")))?
+            .first()
+            .is_some_and(|r| r.get::<_, bool>(0));
+            if !covered {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Probes the `last_updated` timestamp at `offset` rows from the start
     /// (`descending = false`) or end (`descending = true`) of `[since, +inf)`
     /// on `idx_resources_search`.
@@ -8078,6 +8239,21 @@ impl ReindexSource for SincePostgresReindexSource {
         }
         self.backend
             .covers_all_reindex_since(tenant, resource_type, since)
+            .await
+            .map(Some)
+    }
+
+    async fn covers_all_store_since(
+        &self,
+        tenant: &TenantContext,
+        resource_types: &[String],
+        since: DateTime<Utc>,
+    ) -> StorageResult<Option<bool>> {
+        if self.until.is_some() {
+            return Ok(None);
+        }
+        self.backend
+            .covers_all_store_reindex_since(tenant, resource_types, since)
             .await
             .map(Some)
     }
@@ -9465,9 +9641,11 @@ impl ReindexTarget for PostgresBackend {
             .collect()
     }
 
-    /// Drops the `search_index` value indexes for the run and builds them
-    /// sorted at its end; see `bulk_index_rebuild.rs` for what is kept, the
-    /// bookkeeping that survives a crash, and the cross-process protocol.
+    /// Drops the `search_index` value indexes for the run (and, with
+    /// `HFS_PG_BULK_INDEX_REBUILD_FTS`, the two `resource_fts` GIN indexes)
+    /// and builds them sorted at its end; see `bulk_index_rebuild.rs` for
+    /// what is kept, the bookkeeping that survives a crash, and the
+    /// cross-process protocol.
     async fn begin_bulk_index_rebuild(&self) -> StorageResult<()> {
         self.begin_bulk_index_rebuild_pg().await
     }

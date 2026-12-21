@@ -68,20 +68,45 @@ fn overlay_fingerprint_ttl_from_env() -> Duration {
         .unwrap_or(DEFAULT_OVERLAY_FINGERPRINT_TTL)
 }
 
+/// Parses a boolean `HFS_PG_*` opt-in flag (`1`/`true`/`on`/`yes`), default
+/// `false`. Warns on non-empty unrecognized values so typos are visible in logs.
+fn pg_opt_in_flag_from_env(name: &str) -> bool {
+    let Ok(raw) = std::env::var(name) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => true,
+        "0" | "false" | "off" | "no" => false,
+        _ => {
+            tracing::warn!(
+                env_var = name,
+                value = trimmed,
+                "unrecognized boolean value for PostgreSQL opt-in flag; defaulting to false"
+            );
+            false
+        }
+    }
+}
+
 /// Whether byte-capped reindex page fetches size rows by stored (compressed)
 /// bytes (`pg_column_size(data)`) instead of decoded JSON text bytes
 /// (`octet_length(data::text)`). Default `false` (decoded bytes, matching
 /// SQLite/MongoDB and preserving `HFS_REINDEX_BATCH_BYTES` decoded-memory
 /// bounds). Opt in with `HFS_PG_REINDEX_STORED_BYTES_CAP=true`.
 fn reindex_stored_bytes_cap_from_env() -> bool {
-    std::env::var("HFS_PG_REINDEX_STORED_BYTES_CAP")
-        .ok()
-        .is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on" | "yes"
-            )
-        })
+    pg_opt_in_flag_from_env("HFS_PG_REINDEX_STORED_BYTES_CAP")
+}
+
+/// Whether PostgreSQL bulk index rebuild also defers `resource_fts` GIN indexes
+/// (`idx_fts_content`, `idx_fts_narrative`) alongside `search_index` value
+/// indexes. Default `false` (keeps the `resource_fts` GIN indexes live). Opt
+/// in with `HFS_PG_BULK_INDEX_REBUILD_FTS=true`.
+fn bulk_index_rebuild_fts_from_env() -> bool {
+    pg_opt_in_flag_from_env("HFS_PG_BULK_INDEX_REBUILD_FTS")
 }
 
 /// Whether schema initialization upgrades `idx_search_reference_pattern` online
@@ -188,6 +213,9 @@ pub struct PostgresBackend {
     /// byte-capped reindex pages by `pg_column_size(data)` (compressed stored
     /// bytes) instead of `octet_length(data::text)` (decoded JSON text bytes).
     pub(super) reindex_stored_bytes_cap: bool,
+    /// Opt-in (`HFS_PG_BULK_INDEX_REBUILD_FTS`, default `false`): also defer
+    /// `resource_fts` GIN indexes during PostgreSQL bulk index rebuild.
+    pub(super) bulk_index_rebuild_fts: bool,
     /// Opt-in (`HFS_PG_COVERING_REFERENCE_INDEX`, default `false`): upgrade
     /// `idx_search_reference_pattern` online with `INCLUDE (resource_id)` at
     /// schema init so reference and cohort lookups avoid `search_index` heap
@@ -1280,6 +1308,7 @@ impl PostgresBackend {
             stored_by_tenant,
             overlay_fingerprint_ttl: overlay_fingerprint_ttl_from_env(),
             reindex_stored_bytes_cap: reindex_stored_bytes_cap_from_env(),
+            bulk_index_rebuild_fts: bulk_index_rebuild_fts_from_env(),
             covering_reference_index: covering_reference_index_from_env(),
             index_layout: Arc::new(std::sync::OnceLock::new()),
             patient_export_index_ready: Arc::new(AtomicBool::new(false)),
@@ -1337,6 +1366,14 @@ impl PostgresBackend {
     /// `HFS_PG_REINDEX_STORED_BYTES_CAP`.
     pub fn with_reindex_stored_bytes_cap(mut self, enabled: bool) -> Self {
         self.reindex_stored_bytes_cap = enabled;
+        self
+    }
+
+    /// Opts into deferring `resource_fts` GIN indexes alongside `search_index`
+    /// value indexes during PostgreSQL bulk index rebuild. See
+    /// `HFS_PG_BULK_INDEX_REBUILD_FTS`.
+    pub fn with_bulk_index_rebuild_fts(mut self, enabled: bool) -> Self {
+        self.bulk_index_rebuild_fts = enabled;
         self
     }
 

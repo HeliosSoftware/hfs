@@ -16016,6 +16016,7 @@ mod postgres_integration {
         let (first, dbname) = isolated_reindex_backend().await;
         let client = reindex_test_client_for(&dbname).await;
         let before = search_index_definitions(&client).await;
+        let fts_before = fts_index_definitions(&client).await;
         assert!(
             before.len() > 5,
             "fixture schema has value indexes: {before:?}"
@@ -16028,11 +16029,16 @@ mod postgres_integration {
 
         first.begin_bulk_index_rebuild().await.unwrap();
         let during = search_index_definitions(&client).await;
+        let fts_during = fts_index_definitions(&client).await;
         let during_names = kept(&during);
         assert!(during_names.contains(&"idx_search_resource".to_string()));
         assert!(
             during.len() < before.len(),
             "value indexes dropped: {during_names:?}"
+        );
+        assert_eq!(
+            fts_during, fts_before,
+            "default bulk index rebuild keeps resource_fts GIN indexes live unless HFS_PG_BULK_INDEX_REBUILD_FTS is enabled"
         );
         for (name, definition) in &during {
             assert!(
@@ -16043,7 +16049,7 @@ mod postgres_integration {
         assert_eq!(
             deferred_index_rows(&client).await as usize,
             before.len() - during.len(),
-            "every dropped index is recorded"
+            "every dropped search_index index is recorded"
         );
 
         // The writer works inside the window.
@@ -16107,6 +16113,672 @@ mod postgres_integration {
         }
         assert!(healed, "startup heal rebuilds the recorded indexes");
         assert_eq!(deferred_index_rows(&client).await, 0);
+    }
+
+    async fn fts_index_definitions(client: &tokio_postgres::Client) -> Vec<(String, String)> {
+        client
+            .query(
+                "SELECT indexname::text, indexdef FROM pg_indexes
+                 WHERE tablename = 'resource_fts' ORDER BY indexname",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn postgres_integration_bulk_index_rebuild_fts_gin_and_updated_since() {
+        use helios_persistence::search::{
+            ReindexOperation, ReindexRequest, ReindexSource, ReindexStatus, ReindexTarget,
+        };
+        use helios_persistence::types::SearchParamType;
+
+        let (backend, dbname) = isolated_reindex_backend().await;
+        let backend = std::sync::Arc::new(backend.with_bulk_index_rebuild_fts(true));
+        let client = reindex_test_client_for(&dbname).await;
+        let tenant = create_tenant("bulk-rebuild-fts-since");
+
+        let fts_before = fts_index_definitions(&client).await;
+        let fts_names: Vec<String> = fts_before.iter().map(|(n, _)| n.clone()).collect();
+        assert!(
+            fts_names.contains(&"idx_fts_content".to_string()),
+            "{fts_names:?}"
+        );
+        assert!(
+            fts_names.contains(&"idx_fts_narrative".to_string()),
+            "{fts_names:?}"
+        );
+        assert!(
+            fts_names.contains(&"idx_fts_lookup".to_string()),
+            "{fts_names:?}"
+        );
+        let si_before = search_index_definitions(&client).await;
+
+        let since = chrono::Utc::now() - chrono::Duration::minutes(5);
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({
+                    "resourceType": "Patient",
+                    "id": "fts-since-1",
+                    "name": [{"family": "Granite"}],
+                    "text": {"status": "generated", "div": "<div>ObsidianNarrativeToken</div>"}
+                }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        // 1. Entering bulk index rebuild drops both search_index value indexes
+        //    and resource_fts GIN indexes, keeping idx_fts_lookup (UNIQUE).
+        backend.begin_bulk_index_rebuild().await.unwrap();
+        let fts_during = fts_index_definitions(&client).await;
+        let fts_during_names: Vec<String> = fts_during.iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(
+            fts_during_names,
+            vec!["idx_fts_lookup".to_string()],
+            "only unique idx_fts_lookup should remain during bulk index rebuild"
+        );
+        backend.end_bulk_index_rebuild().await.unwrap();
+        assert_eq!(fts_index_definitions(&client).await, fts_before);
+        assert_eq!(search_index_definitions(&client).await, si_before);
+        assert_eq!(deferred_index_rows(&client).await, 0);
+
+        // 2. Crash recovery (`init_schema` -> `heal_deferred_search_indexes`)
+        //    rebuilds dropped resource_fts GIN indexes alongside search_index.
+        let crashed = PostgresBackend::new(backend.config().clone())
+            .await
+            .unwrap()
+            .with_bulk_index_rebuild_fts(true);
+        crashed.begin_bulk_index_rebuild().await.unwrap();
+        assert_eq!(fts_index_definitions(&client).await.len(), 1);
+        drop(crashed);
+        let recovered = PostgresBackend::new(backend.config().clone())
+            .await
+            .unwrap();
+        let mut healed = false;
+        for _ in 0..50 {
+            recovered.init_schema().await.unwrap();
+            if fts_index_definitions(&client).await == fts_before
+                && search_index_definitions(&client).await == si_before
+            {
+                healed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            healed,
+            "startup heal must rebuild both search_index and resource_fts GIN indexes"
+        );
+        assert_eq!(deferred_index_rows(&client).await, 0);
+
+        struct CountingBulkTarget {
+            inner: std::sync::Arc<PostgresBackend>,
+            begun: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl ReindexTarget for CountingBulkTarget {
+            async fn delete_search_entries(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                resource_id: &str,
+            ) -> helios_persistence::error::StorageResult<u64> {
+                self.inner
+                    .delete_search_entries(tenant, resource_type, resource_id)
+                    .await
+            }
+            async fn write_search_entries(
+                &self,
+                tenant: &TenantContext,
+                resource: &helios_persistence::types::StoredResource,
+            ) -> helios_persistence::error::StorageResult<usize> {
+                self.inner.write_search_entries(tenant, resource).await
+            }
+            async fn clear_search_index(
+                &self,
+                tenant: &TenantContext,
+            ) -> helios_persistence::error::StorageResult<u64> {
+                self.inner.clear_search_index(tenant).await
+            }
+            async fn write_search_entries_page(
+                &self,
+                tenant: &TenantContext,
+                resources: &[helios_persistence::types::StoredResource],
+            ) -> Vec<helios_persistence::error::StorageResult<usize>> {
+                self.inner
+                    .write_search_entries_page(tenant, resources)
+                    .await
+            }
+            async fn begin_bulk_index_rebuild(
+                &self,
+            ) -> helios_persistence::error::StorageResult<()> {
+                self.begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.begin_bulk_index_rebuild().await
+            }
+            async fn end_bulk_index_rebuild(&self) -> helios_persistence::error::StorageResult<()> {
+                self.inner.end_bulk_index_rebuild().await
+            }
+        }
+
+        let run_since_bulk = |target_tenant: TenantContext,
+                              types: Vec<&'static str>,
+                              floor: chrono::DateTime<chrono::Utc>| {
+            let backend = backend.clone();
+            async move {
+                let begun = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let op = ReindexOperation::with_parts(
+                    backend.clone() as std::sync::Arc<dyn ReindexSource>,
+                    vec![std::sync::Arc::new(CountingBulkTarget {
+                        inner: backend.clone(),
+                        begun: begun.clone(),
+                    }) as std::sync::Arc<dyn ReindexTarget>],
+                    backend.tenant_registries().clone(),
+                )
+                .with_bulk_index_rebuild_since(true);
+                let job_id = op
+                    .start(
+                        target_tenant,
+                        ReindexRequest::for_types(types)
+                            .with_updated_since(Some(floor))
+                            .with_bulk_index_rebuild(true),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let progress = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    loop {
+                        let p = op.get_progress(&job_id).await.unwrap();
+                        if p.status.is_finished() {
+                            break p;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("updated_since + bulk_index_rebuild should complete");
+                assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
+                (progress, begun.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        };
+
+        // 3. Whole-store single-tenant time-scoped (`updated_since`) reindex with
+        //    `bulk_index_rebuild=true`: enters bulk index rebuild (begun == 1),
+        //    rebuilds search_index and resource_fts cleanly, and preserves search + FTS.
+        client
+            .batch_execute("TRUNCATE search_index, resource_fts")
+            .await
+            .unwrap();
+        let (progress, begun_whole) = run_since_bulk(tenant.clone(), vec!["Patient"], since).await;
+        assert_eq!(progress.processed_resources, 1);
+        assert_eq!(
+            begun_whole, 1,
+            "whole-store single-tenant time-scoped run must enter bulk index rebuild"
+        );
+        assert_eq!(fts_index_definitions(&client).await, fts_before);
+        assert_eq!(search_index_definitions(&client).await, si_before);
+        assert_eq!(
+            search_hits(
+                &backend,
+                &tenant,
+                "family",
+                SearchParamType::String,
+                "Granite"
+            )
+            .await,
+            vec!["fts-since-1"]
+        );
+        assert_eq!(
+            search_hits(
+                &backend,
+                &tenant,
+                "_content",
+                SearchParamType::Special,
+                "Granite"
+            )
+            .await,
+            vec!["fts-since-1"]
+        );
+        assert_eq!(
+            search_hits(
+                &backend,
+                &tenant,
+                "_text",
+                SearchParamType::Special,
+                "ObsidianNarrativeToken"
+            )
+            .await,
+            vec!["fts-since-1"]
+        );
+
+        // 4. Second live resource type (`Observation`) in the same tenant:
+        //    requesting only `["Patient"]` must NOT drop global indexes, while
+        //    requesting both `["Patient", "Observation"]` covers the whole store
+        //    and DOES enter bulk index rebuild.
+        backend
+            .create(
+                &tenant,
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "fts-obs-1",
+                    "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "8302-2"}]}
+                }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        let (p_subset, begun_subset) = run_since_bulk(tenant.clone(), vec!["Patient"], since).await;
+        assert_eq!(p_subset.processed_resources, 1);
+        assert_eq!(
+            begun_subset, 0,
+            "unrequested live Observation type in same tenant must keep global indexes live"
+        );
+        let (p_both, begun_both) =
+            run_since_bulk(tenant.clone(), vec!["Patient", "Observation"], since).await;
+        assert_eq!(p_both.processed_resources, 2);
+        assert_eq!(
+            begun_both, 1,
+            "requesting all live types in the sole tenant must enter bulk index rebuild"
+        );
+
+        // 5. Second populated tenant (both sorting before and after `tenant`):
+        //    even when requesting every live type of `tenant`, any live row in
+        //    another tenant must keep global indexes live.
+        let tenant_before = create_tenant("aaa-other-tenant");
+        let tenant_after = create_tenant("zzz-other-tenant");
+        for other in [&tenant_before, &tenant_after] {
+            backend
+                .create(
+                    other,
+                    "Patient",
+                    json!({
+                        "resourceType": "Patient",
+                        "id": "other-p-1",
+                        "name": [{"family": "Neighbor"}]
+                    }),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+            let (p_other, begun_other) =
+                run_since_bulk(tenant.clone(), vec!["Patient", "Observation"], since).await;
+            assert_eq!(p_other.processed_resources, 2);
+            assert_eq!(
+                begun_other,
+                0,
+                "live row in another tenant ({}) must keep global indexes live",
+                other.tenant_id()
+            );
+            backend.delete(other, "Patient", "other-p-1").await.unwrap();
+        }
+
+        // 6. Older live resource before `since` in the sole live tenant:
+        //    even after other tenants' rows are deleted, an incremental window
+        //    that excludes an older live row must NOT drop global indexes.
+        let older_ts = chrono::Utc::now() - chrono::Duration::hours(2);
+        let newer_since = chrono::Utc::now() - chrono::Duration::minutes(1);
+        client
+            .execute(
+                "UPDATE resources SET last_updated = $1
+                 WHERE tenant_id = $2 AND resource_type = 'Patient' AND id = 'fts-since-1'",
+                &[&older_ts, &tenant.tenant_id().as_str()],
+            )
+            .await
+            .unwrap();
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({
+                    "resourceType": "Patient",
+                    "id": "fts-since-2",
+                    "name": [{"family": "Basalt"}]
+                }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        let (p_partial, begun_partial) =
+            run_since_bulk(tenant.clone(), vec!["Patient", "Observation"], newer_since).await;
+        assert_eq!(p_partial.processed_resources, 2);
+        assert_eq!(
+            begun_partial, 0,
+            "partial updated_since window on a populated store must not drop indexes"
+        );
+    }
+
+    /// The whole-store coverage probe of a time-scoped bulk index rebuild
+    /// (`HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE`) runs right after a load,
+    /// when `resources` may not have been analyzed yet. None of its three
+    /// statements may read the table whole then: on a large store that
+    /// outlasts the statement timeout, so the probe fails and the run never
+    /// qualifies.
+    #[tokio::test]
+    async fn postgres_integration_reindex_store_coverage_probe_seeks_without_statistics() {
+        use helios_persistence::search::ReindexSource;
+
+        const ROWS: u32 = 20_000;
+        let (backend, dbname) = isolated_reindex_backend_with_max_connections(1).await;
+        let admin = reindex_test_client_for(&dbname).await;
+        admin
+            .batch_execute(&format!(
+                "ALTER TABLE resources SET (autovacuum_enabled = false);
+                 INSERT INTO resources
+                 (tenant_id, resource_type, id, version_id, data, last_updated)
+                 SELECT 'store-probe', 'T' || (g % 7), 'r' || g, '1', '{{}}'::jsonb, now()
+                 FROM generate_series(1, {ROWS}) g"
+            ))
+            .await
+            .unwrap();
+        let analyzed_columns: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stats WHERE tablename = 'resources'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            analyzed_columns, 0,
+            "the fixture needs a table that was never analyzed"
+        );
+
+        let tenant = TenantContext::new(
+            TenantId::new("store-probe"),
+            TenantPermissions::full_access(),
+        );
+        let types: Vec<String> = (0..7).map(|n| format!("T{n}")).collect();
+        let since = chrono::Utc::now() - chrono::Duration::hours(1);
+        assert_eq!(
+            backend
+                .covers_all_store_since(&tenant, &types, since)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+
+        // The pool holds one connection, so the session that ran the probe is
+        // the one handed out here, with the probe's statements cached on it.
+        let client = backend.get_client().await.unwrap();
+        for (marker, args) in [
+            ("hfs_reindex_other_tenant_exists", "'store-probe'"),
+            ("hfs_reindex_live_types_skip_scan", "'store-probe'"),
+            ("hfs_reindex_covers_all_since", "'store-probe', 'T0', now()"),
+        ] {
+            let name: String = client
+                .query_one(
+                    "SELECT name FROM pg_prepared_statements
+                     WHERE statement LIKE '%' || $1 || '%'",
+                    &[&marker],
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{marker}: no cached probe statement: {e}"))
+                .get(0);
+            for mode in ["force_custom_plan", "force_generic_plan"] {
+                let plan = explain_cached_date_walk_statement(&client, &name, args, mode).await;
+                let mut nodes = vec![];
+                date_walk_plan_nodes(&plan[0]["Plan"], &mut nodes);
+                assert!(
+                    !nodes
+                        .iter()
+                        .any(|n| n["Node Type"] == "Seq Scan" && n["Relation Name"] == "resources"),
+                    "{marker} ({mode}): sequential scan of resources: {plan}"
+                );
+                let blocks = plan[0]["Plan"]["Shared Hit Blocks"].as_u64().unwrap_or(0)
+                    + plan[0]["Plan"]["Shared Read Blocks"].as_u64().unwrap_or(0);
+                assert!(
+                    blocks <= 100,
+                    "{marker} ({mode}): read {blocks} blocks of a {ROWS}-row table: {plan}"
+                );
+            }
+        }
+    }
+
+    /// Server-seeded conformance types (`SearchParameter`,
+    /// `CompartmentDefinition`) are exempted from the whole-store coverage
+    /// check of `HFS_BULK_SUBMIT_BULK_INDEX_REBUILD_SINCE`, so a fresh store
+    /// carrying those seeded rows still drops and rebuilds global indexes on
+    /// an ordinary `Patient`-only manifest (in either the default tenant or a
+    /// named tenant) even when the seeded rows predate `updatedSince`, while
+    /// an older live `Patient` row in another tenant still refuses.
+    #[tokio::test]
+    async fn postgres_integration_bulk_index_rebuild_since_exempts_seeded_types() {
+        use helios_persistence::search::{
+            ReindexOperation, ReindexRequest, ReindexSource, ReindexStatus, ReindexTarget,
+        };
+        use helios_persistence::types::SearchParamType;
+
+        let (backend, dbname) = isolated_reindex_backend().await;
+        let backend = std::sync::Arc::new(backend.with_bulk_index_rebuild_fts(true));
+        let client = reindex_test_client_for(&dbname).await;
+
+        let default_tenant =
+            TenantContext::new(TenantId::new("default"), TenantPermissions::full_access());
+        let acme_tenant =
+            TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        let seeded_ts = chrono::Utc::now() - chrono::Duration::hours(2);
+        let since = chrono::Utc::now() - chrono::Duration::minutes(5);
+
+        // Seed conformance resources in `default` backdated well before `since`
+        // (simulating server first start long before an initial bulk manifest).
+        backend
+            .create(
+                &default_tenant,
+                "SearchParameter",
+                json!({
+                    "resourceType": "SearchParameter",
+                    "id": "seeded-sp-1",
+                    "url": "http://example.org/SearchParameter/seeded-sp-1",
+                    "name": "seeded-sp",
+                    "status": "active",
+                    "code": "seeded-sp",
+                    "base": ["Patient"],
+                    "type": "token"
+                }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        backend
+            .create(
+                &default_tenant,
+                "CompartmentDefinition",
+                json!({
+                    "resourceType": "CompartmentDefinition",
+                    "id": "seeded-cd-1",
+                    "url": "http://example.org/CompartmentDefinition/seeded-cd-1",
+                    "name": "seeded-cd",
+                    "status": "active",
+                    "code": "Patient",
+                    "search": true
+                }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "UPDATE resources SET last_updated = $1
+                 WHERE tenant_id = 'default'
+                   AND resource_type IN ('SearchParameter', 'CompartmentDefinition')",
+                &[&seeded_ts],
+            )
+            .await
+            .unwrap();
+
+        struct CountingBulkTarget {
+            inner: std::sync::Arc<PostgresBackend>,
+            begun: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl ReindexTarget for CountingBulkTarget {
+            async fn delete_search_entries(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                resource_id: &str,
+            ) -> helios_persistence::error::StorageResult<u64> {
+                self.inner
+                    .delete_search_entries(tenant, resource_type, resource_id)
+                    .await
+            }
+            async fn write_search_entries(
+                &self,
+                tenant: &TenantContext,
+                resource: &helios_persistence::types::StoredResource,
+            ) -> helios_persistence::error::StorageResult<usize> {
+                self.inner.write_search_entries(tenant, resource).await
+            }
+            async fn clear_search_index(
+                &self,
+                tenant: &TenantContext,
+            ) -> helios_persistence::error::StorageResult<u64> {
+                self.inner.clear_search_index(tenant).await
+            }
+            async fn write_search_entries_page(
+                &self,
+                tenant: &TenantContext,
+                resources: &[helios_persistence::types::StoredResource],
+            ) -> Vec<helios_persistence::error::StorageResult<usize>> {
+                self.inner
+                    .write_search_entries_page(tenant, resources)
+                    .await
+            }
+            async fn begin_bulk_index_rebuild(
+                &self,
+            ) -> helios_persistence::error::StorageResult<()> {
+                self.begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.begin_bulk_index_rebuild().await
+            }
+            async fn end_bulk_index_rebuild(&self) -> helios_persistence::error::StorageResult<()> {
+                self.inner.end_bulk_index_rebuild().await
+            }
+        }
+
+        let run_patient_since_bulk = |target_tenant: TenantContext| {
+            let backend = backend.clone();
+            async move {
+                let begun = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let op = ReindexOperation::with_parts(
+                    backend.clone() as std::sync::Arc<dyn ReindexSource>,
+                    vec![std::sync::Arc::new(CountingBulkTarget {
+                        inner: backend.clone(),
+                        begun: begun.clone(),
+                    }) as std::sync::Arc<dyn ReindexTarget>],
+                    backend.tenant_registries().clone(),
+                )
+                .with_bulk_index_rebuild_since(true);
+                let job_id = op
+                    .start(
+                        target_tenant,
+                        ReindexRequest::for_types(["Patient"])
+                            .with_updated_since(Some(since))
+                            .with_bulk_index_rebuild(true),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let progress = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    loop {
+                        let p = op.get_progress(&job_id).await.unwrap();
+                        if p.status.is_finished() {
+                            break p;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("time-scoped Patient bulk rebuild should complete");
+                assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
+                (progress, begun.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        };
+
+        // 1. Fresh store with seeded SearchParameter + CompartmentDefinition in
+        //    `default` (older than `since`) + a Patient-only manifest in `default`:
+        //    drops and rebuilds global indexes (`begun == 1`) and preserves search.
+        backend
+            .create(
+                &default_tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "seed-def-p1", "name": [{"family": "Quartz"}]}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        let (p_def, begun_def) = run_patient_since_bulk(default_tenant.clone()).await;
+        assert_eq!(p_def.processed_resources, 1);
+        assert_eq!(
+            begun_def, 1,
+            "Patient-only manifest on a freshly seeded default tenant must drop and rebuild"
+        );
+        assert_eq!(
+            search_hits(
+                &backend,
+                &default_tenant,
+                "family",
+                SearchParamType::String,
+                "Quartz"
+            )
+            .await,
+            vec!["seed-def-p1"]
+        );
+
+        // 2. Fresh named tenant `acme` while `default` holds only the older
+        //    seeded SearchParameter + CompartmentDefinition rows: drops and
+        //    rebuilds (`begun == 1`).
+        backend
+            .delete(&default_tenant, "Patient", "seed-def-p1")
+            .await
+            .unwrap();
+        backend
+            .create(
+                &acme_tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "seed-acme-p1", "name": [{"family": "Feldspar"}]}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        let (p_acme, begun_acme) = run_patient_since_bulk(acme_tenant.clone()).await;
+        assert_eq!(p_acme.processed_resources, 1);
+        assert_eq!(
+            begun_acme, 1,
+            "Patient-only manifest on a fresh named tenant with only seeded rows in default must drop and rebuild"
+        );
+
+        // 3. An older live Patient row in another tenant (`default`) still
+        //    refuses (`begun == 0`), keeping global indexes live.
+        backend
+            .create(
+                &default_tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "older-other-p1", "name": [{"family": "Mica"}]}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "UPDATE resources SET last_updated = $1
+                 WHERE tenant_id = 'default' AND resource_type = 'Patient' AND id = 'older-other-p1'",
+                &[&seeded_ts],
+            )
+            .await
+            .unwrap();
+        let (p_refused, begun_refused) = run_patient_since_bulk(acme_tenant.clone()).await;
+        assert_eq!(p_refused.processed_resources, 1);
+        assert_eq!(
+            begun_refused, 0,
+            "an older live Patient row in another tenant must refuse bulk index rebuild"
+        );
     }
 
     #[tokio::test]
@@ -46246,5 +46918,296 @@ mod postgres_integration {
             search_index_atts("idx_search_reference_pattern").await,
             Some((4, 5, true))
         );
+    }
+
+    #[tokio::test]
+    async fn postgres_integration_bulk_index_rebuild_preserves_covering_ref_fts_and_isolates_patient_export_scope()
+     {
+        use helios_persistence::backends::postgres::PostgresPatientExportIndexMode;
+        use helios_persistence::core::SubmitWorkerStorage;
+        use helios_persistence::search::ReindexTarget;
+
+        let (default_backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+
+        let search_index_atts = async |name: &str| -> Option<(i16, i16, bool)> {
+            client
+                .query_opt(
+                    "SELECT i.indnkeyatts, i.indnatts, i.indisvalid
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = $1
+                       AND i.indrelid = 'search_index'::regclass",
+                    &[&name],
+                )
+                .await
+                .unwrap()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+        };
+
+        let patient_export_index_exists = async || -> bool {
+            client
+                .query_opt(
+                    "SELECT i.indisvalid
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_index i ON i.indexrelid = c.oid
+                     WHERE n.nspname = current_schema()
+                       AND c.relname = 'idx_resources_patient_refs_v1'
+                       AND i.indrelid = 'resources'::regclass",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .is_some_and(|r| r.get::<_, bool>(0))
+        };
+
+        let deferred_rows_for_scope = async |scope: &str| -> i64 {
+            client
+                .query_one(
+                    "SELECT CASE WHEN to_regclass('search_index_deferred_indexes') IS NULL THEN 0
+                            ELSE (SELECT count(*) FROM search_index_deferred_indexes WHERE scope = $1) END",
+                    &[&scope],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        };
+
+        let deferred_names_for_scope = async |scope: &str| -> Vec<String> {
+            client
+                .query(
+                    "SELECT index_name FROM search_index_deferred_indexes
+                     WHERE scope = $1 ORDER BY index_name",
+                    &[&scope],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.get(0))
+                .collect()
+        };
+
+        let mut deferred_cfg = default_backend.config().clone();
+        deferred_cfg.patient_export_index = PostgresPatientExportIndexMode::Deferred;
+
+        // Upgrade `idx_search_reference_pattern` to INCLUDE (resource_id) and
+        // opt into FTS bulk index rebuild.
+        let backend = PostgresBackend::new(deferred_cfg.clone())
+            .await
+            .unwrap()
+            .with_covering_reference_index(true)
+            .with_bulk_index_rebuild_fts(true);
+        backend
+            .init_schema()
+            .await
+            .expect("covering reference index upgrade succeeds");
+
+        // Add a custom non-unique index on `resource_fts` to verify the FTS
+        // drop allowlist only touches `idx_fts_content` and `idx_fts_narrative`.
+        client
+            .batch_execute("CREATE INDEX idx_fts_custom_keep ON resource_fts (tenant_id)")
+            .await
+            .unwrap();
+
+        let si_before = search_index_definitions(&client).await;
+        let fts_before = fts_index_definitions(&client).await;
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true)),
+            "covering idx_search_reference_pattern must be upgraded before rebuild"
+        );
+        assert!(
+            si_before
+                .iter()
+                .any(|(name, def)| name == "idx_search_reference_pattern"
+                    && def.contains("INCLUDE (resource_id)")),
+            "recorded search_index schema must include INCLUDE (resource_id): {si_before:?}"
+        );
+        assert!(
+            patient_export_index_exists().await,
+            "idx_resources_patient_refs_v1 must exist before deferring"
+        );
+
+        // Open an active `patient_export_index` defer window on another
+        // backend instance so its lock and scope stay active throughout both
+        // normal rebuild and startup crash recovery.
+        let ingest_holder = PostgresBackend::new(deferred_cfg.clone()).await.unwrap();
+        assert!(
+            ingest_holder.begin_bulk_ingest(Some(1000)).await.unwrap(),
+            "deferred bulk ingest must drop idx_resources_patient_refs_v1"
+        );
+        assert!(!patient_export_index_exists().await);
+        assert_eq!(deferred_rows_for_scope("patient_export_index").await, 1);
+        assert_eq!(deferred_rows_for_scope("search_index").await, 0);
+
+        // 1. Normal bulk index rebuild with FTS enabled drops search_index
+        //    value indexes (including the covering ref index) plus only the
+        //    two allowlisted FTS GIN indexes, rebuilds all of them intact, and
+        //    leaves the active `patient_export_index` scope isolated.
+        backend.begin_bulk_index_rebuild().await.unwrap();
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            None,
+            "idx_search_reference_pattern is dropped during bulk index rebuild"
+        );
+        let fts_during_names: Vec<String> = fts_index_definitions(&client)
+            .await
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            fts_during_names,
+            vec![
+                "idx_fts_custom_keep".to_string(),
+                "idx_fts_lookup".to_string()
+            ],
+            "only idx_fts_content and idx_fts_narrative may be dropped on resource_fts"
+        );
+        let search_deferred_names = deferred_names_for_scope("search_index").await;
+        assert!(
+            search_deferred_names.contains(&"idx_search_reference_pattern".to_string()),
+            "{search_deferred_names:?}"
+        );
+        assert!(
+            search_deferred_names.contains(&"idx_fts_content".to_string()),
+            "{search_deferred_names:?}"
+        );
+        assert!(
+            search_deferred_names.contains(&"idx_fts_narrative".to_string()),
+            "{search_deferred_names:?}"
+        );
+        assert!(
+            !search_deferred_names.contains(&"idx_fts_custom_keep".to_string()),
+            "{search_deferred_names:?}"
+        );
+        assert_eq!(deferred_rows_for_scope("patient_export_index").await, 1);
+
+        backend.end_bulk_index_rebuild().await.unwrap();
+        assert_eq!(
+            search_index_definitions(&client).await,
+            si_before,
+            "covering idx_search_reference_pattern with INCLUDE (resource_id) must survive normal rebuild"
+        );
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true))
+        );
+        assert_eq!(
+            fts_index_definitions(&client).await,
+            fts_before,
+            "idx_fts_content and idx_fts_narrative must be rebuilt alongside custom FTS index"
+        );
+        assert_eq!(deferred_rows_for_scope("search_index").await, 0);
+        assert_eq!(
+            deferred_rows_for_scope("patient_export_index").await,
+            1,
+            "search_index rebuild must not consume or rebuild patient_export_index scope"
+        );
+        assert!(
+            !patient_export_index_exists().await,
+            "patient_export_index must stay deferred while ingest_holder holds its window"
+        );
+
+        // 2. Crash recovery with `with_covering_reference_index(true)`
+        //    (`prepare_covering_reference_index_upgrade`) rebuilds the
+        //    covering ref index + FTS GIN indexes while keeping
+        //    `patient_export_index` isolated.
+        let crashed_covering = PostgresBackend::new(deferred_cfg.clone())
+            .await
+            .unwrap()
+            .with_bulk_index_rebuild_fts(true);
+        crashed_covering.begin_bulk_index_rebuild().await.unwrap();
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            None
+        );
+        assert_eq!(fts_index_definitions(&client).await.len(), 2);
+        drop(crashed_covering);
+
+        let recovered_covering = PostgresBackend::new(deferred_cfg.clone())
+            .await
+            .unwrap()
+            .with_covering_reference_index(true);
+        let mut healed_covering = false;
+        for _ in 0..50 {
+            recovered_covering.init_schema().await.unwrap();
+            if deferred_rows_for_scope("search_index").await == 0 {
+                healed_covering = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            healed_covering,
+            "covering-upgrade startup recovery must rebuild deferred search_index and FTS rows"
+        );
+        assert_eq!(search_index_definitions(&client).await, si_before);
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true)),
+            "covering idx_search_reference_pattern with INCLUDE (resource_id) must survive covering-mode crash recovery"
+        );
+        assert_eq!(fts_index_definitions(&client).await, fts_before);
+        assert_eq!(deferred_rows_for_scope("patient_export_index").await, 1);
+        assert!(!patient_export_index_exists().await);
+
+        // 3. Crash recovery with default `with_covering_reference_index(false)`
+        //    (`heal_deferred_indexes`) also preserves the covering ref index +
+        //    rebuilds FTS GIN indexes while keeping `patient_export_index`
+        //    isolated.
+        let crashed_default = PostgresBackend::new(deferred_cfg.clone())
+            .await
+            .unwrap()
+            .with_bulk_index_rebuild_fts(true);
+        crashed_default.begin_bulk_index_rebuild().await.unwrap();
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            None
+        );
+        assert_eq!(fts_index_definitions(&client).await.len(), 2);
+        drop(crashed_default);
+
+        let recovered_default = PostgresBackend::new(deferred_cfg.clone()).await.unwrap();
+        let mut healed_default = false;
+        for _ in 0..50 {
+            recovered_default.init_schema().await.unwrap();
+            if deferred_rows_for_scope("search_index").await == 0 {
+                healed_default = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            healed_default,
+            "default startup recovery must rebuild deferred search_index and FTS rows"
+        );
+        assert_eq!(search_index_definitions(&client).await, si_before);
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true)),
+            "covering idx_search_reference_pattern with INCLUDE (resource_id) must survive default crash recovery"
+        );
+        assert_eq!(fts_index_definitions(&client).await, fts_before);
+        assert_eq!(deferred_rows_for_scope("patient_export_index").await, 1);
+        assert!(!patient_export_index_exists().await);
+
+        // 4. Closing the `patient_export_index` defer window rebuilds only
+        //    `idx_resources_patient_refs_v1`, leaving all search_index and
+        //    resource_fts indexes intact and the bookkeeping table empty.
+        ingest_holder.end_bulk_ingest().await.unwrap();
+        assert!(
+            patient_export_index_exists().await,
+            "closing patient_export_index defer window must rebuild idx_resources_patient_refs_v1"
+        );
+        assert_eq!(deferred_index_rows(&client).await, 0);
+        assert_eq!(search_index_definitions(&client).await, si_before);
+        assert_eq!(
+            search_index_atts("idx_search_reference_pattern").await,
+            Some((4, 5, true))
+        );
+        assert_eq!(fts_index_definitions(&client).await, fts_before);
     }
 }
