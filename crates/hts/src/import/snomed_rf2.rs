@@ -2284,6 +2284,30 @@ A1\t20240101\t1\t900000000000207008\t900000000000526001\t999999001\t123456001\r\
         expected.sort();
         assert_eq!(stored_snomed_versions(&backend), expected);
 
+        // The storage ids, which every concept and closure row repeats, carry
+        // the module and the date (the date alone for the International
+        // Edition), not the whole version URI. They keep the
+        // `snomed-ct|` prefix the migrations select the importer's rows by.
+        let mut ids: Vec<String> = {
+            let conn = backend.pool().get().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id FROM code_systems WHERE url = ?1")
+                .unwrap();
+            stmt.query_map([SNOMED_URL], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        ids.sort();
+        assert_eq!(
+            ids,
+            [
+                format!("{SNOMED_ID}|{DE_MODULE}/20250101"),
+                format!("{SNOMED_ID}|{DE_MODULE}/20251115"),
+                format!("{SNOMED_ID}|20250101"),
+            ]
+        );
+
         let found = |display: &str, version: String| {
             Ok::<_, HtsError>((Some(display.to_owned()), Some(version)))
         };
