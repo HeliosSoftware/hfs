@@ -17,7 +17,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
 use crate::error::HtsError;
@@ -102,6 +102,10 @@ impl ComposeExpansions {
     /// Removes the entries used longest ago until `entries` more entries and
     /// `rows` more rows fit, or nothing is left to evict. The caller drops
     /// what is returned after it releases the lock: freeing it can be slow.
+    ///
+    /// Finding the oldest entries reads all of them, so this then removes a few
+    /// more, at most 1/[`EVICTION_BATCH`] of what the cache may hold: a full
+    /// cache is read once for many new results and not for each one.
     #[must_use]
     fn make_room(&mut self, entries: usize, rows: usize) -> Vec<ComposeExpansion> {
         let fits = |cache: &Self| {
@@ -122,6 +126,19 @@ impl ComposeExpansions {
         while !fits(self)
             && let Some(Reverse((_, key))) = oldest_first.pop()
         {
+            evicted.extend(self.remove(key));
+        }
+        let mut spare_entries = self.max_entries / EVICTION_BATCH;
+        let mut spare_rows = self.max_rows / EVICTION_BATCH;
+        while spare_entries > 0
+            && let Some(Reverse((_, key))) = oldest_first.pop()
+        {
+            let rows = self.entries.get(&key).and_then(|e| e.rows).unwrap_or(0);
+            if rows > spare_rows {
+                break;
+            }
+            spare_entries -= 1;
+            spare_rows -= rows;
             evicted.extend(self.remove(key));
         }
         evicted
@@ -170,6 +187,10 @@ pub type TranslateResponseCache = Arc<RwLock<HashMap<String, Arc<TranslateRespon
 /// previous 4096 was being filled by the first two systems' keys, leaving
 /// later systems (LK04 RxNorm, etc.) entirely uncached.
 pub const PG_COMPOSE_CACHE_MAX: usize = 16384;
+
+/// The part of the `inline_compose_cache`, 1/64 of its entries and of its rows,
+/// that one eviction may free beyond what it needs.
+const EVICTION_BATCH: usize = 64;
 
 /// Cap on the expansion rows that all entries of the `inline_compose_cache`
 /// hold together. [`PG_COMPOSE_CACHE_MAX`] alone does not bound memory: one
@@ -402,6 +423,10 @@ pub struct PostgresTerminologyBackend {
     maintenance: Arc<AtomicUsize>,
     /// Bounds how many pooled connections uncached ValueSet expansions hold.
     pub(super) expansion_slots: ExpansionSlots,
+    /// Text filters over large cached expansions run in these. They are apart
+    /// from `expansion_slots` so that a cached set is not kept waiting for
+    /// slow expansions.
+    pub(super) filter_slots: ExpansionSlots,
     /// Process-local inline-compose expansion cache. Hot path for repeated
     /// POST $expand requests with identical compose bodies — k6 EX02/04/05/06
     /// pool entries hit the same compose hundreds of times during a 30s run.
@@ -479,6 +504,7 @@ impl PostgresTerminologyBackend {
             store_generation: Arc::default(),
             maintenance: Arc::new(AtomicUsize::new(0)),
             expansion_slots: ExpansionSlots::new(EXPANSION_SLOTS, EXPANSION_SLOT_WAIT),
+            filter_slots: ExpansionSlots::new(EXPANSION_SLOTS, EXPANSION_SLOT_WAIT),
             inline_compose_cache: Arc::new(RwLock::new(ComposeExpansions::new(
                 PG_COMPOSE_CACHE_MAX,
                 PG_COMPOSE_CACHE_MAX_ROWS,
@@ -746,6 +772,7 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             store_generation,
             // Not a cache: the slots uncached expansions run in.
             expansion_slots: _,
+            filter_slots: _,
             // Not a cache: the count of live maintenance guards.
             maintenance: _,
             inline_compose_cache,
@@ -866,7 +893,7 @@ pub(super) struct ExpansionSlots {
 }
 
 impl ExpansionSlots {
-    fn new(slots: usize, wait: Duration) -> Self {
+    pub(super) fn new(slots: usize, wait: Duration) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(slots)),
             wait,
@@ -874,15 +901,16 @@ impl ExpansionSlots {
     }
 
     /// A slot if one is free right now.
-    pub(super) fn try_acquire(&self) -> Option<SemaphorePermit<'_>> {
-        self.semaphore.try_acquire().ok()
+    pub(super) fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.semaphore).try_acquire_owned().ok()
     }
 
     /// Waits for a slot, and refuses with [`HtsError::Busy`] when none frees
     /// up in time. Call it without a pooled connection in hand, so that
     /// waiting requests do not occupy the pool.
-    pub(super) async fn acquire(&self) -> Result<SemaphorePermit<'_>, HtsError> {
-        match tokio::time::timeout(self.wait, self.semaphore.acquire()).await {
+    pub(super) async fn acquire(&self) -> Result<OwnedSemaphorePermit, HtsError> {
+        let permit = Arc::clone(&self.semaphore).acquire_owned();
+        match tokio::time::timeout(self.wait, permit).await {
             Ok(Ok(permit)) => Ok(permit),
             _ => Err(HtsError::Busy(
                 "Too many ValueSet expansions are being computed; retry shortly".into(),

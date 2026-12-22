@@ -240,7 +240,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         };
         if let Some(k) = warm_cache_key {
             if let Some(arc) = cache_get_initialized(&self.inline_compose_cache, k) {
-                return serve_from_cached(&arc, &req);
+                return serve_cached(&self.filter_slots, &arc, &req).await;
             }
         }
 
@@ -483,7 +483,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Ok::<_, HtsError>(std::sync::Arc::new(codes))
                         })
                         .await?;
-                    return serve_from_cached(arc, &req);
+                    return serve_cached(&self.filter_slots, arc, &req).await;
                 }
                 // Cache at capacity OR cache_eligible=false (hierarchical):
                 // unprotected compute, no caching.
@@ -622,7 +622,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                     Ok::<_, HtsError>(std::sync::Arc::new(codes))
                                 })
                                 .await?;
-                            return serve_from_cached(arc, &req);
+                            return serve_cached(&self.filter_slots, arc, &req).await;
                         }
 
                         // Non-cacheable branch (multi_version / has_vs_pin /
@@ -905,7 +905,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Ok::<_, HtsError>(std::sync::Arc::new(codes))
                         })
                         .await?;
-                    return serve_from_cached(arc, &req);
+                    return serve_cached(&self.filter_slots, arc, &req).await;
                 }
                 // Non-cacheable branch (hierarchical / tx_resources) or
                 // cache at capacity: unprotected compute, no caching.
@@ -6001,6 +6001,42 @@ impl Drop for CachedCell<'_> {
     }
 }
 
+/// Most cached rows that a text filter reads on the thread of the request;
+/// that takes about a millisecond.
+const INLINE_FILTER_ROWS: usize = 10_000;
+
+/// Answers `req` from the cached expansion `codes`; see [`serve_from_cached`].
+///
+/// A text filter reads the whole set, up to millions of codes. Over
+/// [`INLINE_FILTER_ROWS`] that runs on a blocking thread, so it does not hold up
+/// other requests, and in one of `slots`, so there are only so many at once.
+async fn serve_cached(
+    slots: &super::ExpansionSlots,
+    codes: &Arc<Vec<ExpansionContains>>,
+    req: &ExpandRequest,
+) -> Result<ExpandResponse, HtsError> {
+    if req.filter.is_none() || codes.len() <= INLINE_FILTER_ROWS {
+        return serve_from_cached(codes, req);
+    }
+    let slot = slots.acquire().await?;
+    let codes = Arc::clone(codes);
+    // Only what `serve_from_cached` reads: `req` may hold a large value set.
+    let req = ExpandRequest {
+        filter: req.filter.clone(),
+        count: req.count,
+        offset: req.offset,
+        max_expansion_size: req.max_expansion_size,
+        ..Default::default()
+    };
+    tokio::task::spawn_blocking(move || {
+        // Held until the work ends, also when the request is gone by then.
+        let _slot = slot;
+        serve_from_cached(&codes, &req)
+    })
+    .await
+    .map_err(|e| HtsError::Internal(format!("filtering a cached expansion failed: {e}")))?
+}
+
 /// Apply request-level filter (substring on code|display) + offset + count to
 /// a cached, unfiltered code list. Returns a fresh `ExpandResponse` whose
 /// `contains` holds at most `count` entries, or refuses a request whose answer
@@ -6193,6 +6229,85 @@ mod compose_cache_tests {
 
         cache.write().unwrap().clear();
         assert_eq!(contents(&cache), (vec![], 0));
+    }
+
+    /// Finding what to evict reads every entry, so a full cache frees room for
+    /// several results at once, but never more than 1/64 of what it may hold.
+    #[tokio::test]
+    async fn a_full_cache_evicts_a_batch() {
+        // Full by entries, then by rows.
+        for (max_entries, max_rows) in [(640, 10_000), (10_000, 640)] {
+            let cache = cache_with(max_entries, max_rows);
+            for key in 0..640 {
+                request(&cache, key, 1).await;
+            }
+            assert_eq!(contents(&cache).1, 640);
+            // The one it needs and 10 more, those used longest ago.
+            request(&cache, 640, 1).await;
+            assert_eq!(contents(&cache), ((11..=640).collect(), 630));
+            // The next ones fit without another search.
+            for key in 641..651 {
+                request(&cache, key, 1).await;
+            }
+            assert_eq!(contents(&cache), ((11..=650).collect(), 640));
+        }
+
+        // A large result is not evicted to free more than is needed.
+        let cache = cache_with(10_000, 640);
+        request(&cache, 1, 5).await;
+        request(&cache, 2, 600).await;
+        request(&cache, 3, 35).await;
+        request(&cache, 4, 5).await;
+        assert_eq!(contents(&cache), (vec![2, 3, 4], 640));
+    }
+
+    #[tokio::test]
+    async fn a_filter_over_a_large_cached_set_takes_a_slot_and_a_blocking_thread() {
+        let slots = super::super::ExpansionSlots::new(1, std::time::Duration::from_millis(20));
+        let request = |filter: Option<&str>| ExpandRequest {
+            filter: filter.map(str::to_owned),
+            count: Some(3),
+            offset: Some(1),
+            ..Default::default()
+        };
+        let small = codes(INLINE_FILTER_ROWS);
+        let large = codes(INLINE_FILTER_ROWS + 1);
+
+        let held = slots.acquire().await.unwrap();
+        for (set, filter) in [(&small, Some("1")), (&large, None)] {
+            let answer = serve_cached(&slots, set, &request(filter)).await.unwrap();
+            assert_eq!(answer.contains.len(), 3);
+        }
+        let refused = serve_cached(&slots, &large, &request(Some("1"))).await;
+        assert!(matches!(refused, Err(HtsError::Busy(_))), "{refused:?}");
+        drop(held);
+
+        // This runtime has one thread, which serves others in the meantime.
+        let filtering = std::cell::Cell::new(true);
+        let filter = request(Some("1"));
+        let (answer, ()) = tokio::join!(
+            biased;
+            async {
+                let answer = serve_cached(&slots, &large, &filter).await;
+                filtering.set(false);
+                answer
+            },
+            async { assert!(filtering.get(), "filtered on the runtime thread") }
+        );
+        assert_eq!(answer.unwrap(), serve_from_cached(&large, &filter).unwrap());
+        assert!(slots.try_acquire().is_some());
+
+        // The expansion limit applies there too.
+        let unpaged = ExpandRequest {
+            count: None,
+            max_expansion_size: Some(3),
+            ..filter
+        };
+        let refused = serve_cached(&slots, &large, &unpaged).await;
+        assert!(
+            matches!(refused, Err(HtsError::TooCostly(_))),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]

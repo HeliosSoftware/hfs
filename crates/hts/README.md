@@ -935,7 +935,7 @@ These apply to any `compose`, whether it comes from VCL, an inline ValueSet or a
 - `$batch-validate-code` evaluates the ValueSet of the batch once for all the items that use it. When that is too costly, each of those items reports it (issue code `too-costly`); an item with a `url` or `valueSet` of its own is still answered, until the total above is spent.
 - `$batch-validate-code` accepts at most 10,000 `validation` parameters (400 beyond).
 
-On PostgreSQL evaluated value sets are kept in memory, so that later pages and text filters over the same set do not evaluate it again. They hold at most 2,000,000 rows together, and one inline `compose` at most 1,000,000; a new set takes the place of those used longest ago. Both numbers are fixed: `HTS_MAX_COMPOSE_ROWS` does not change them.
+On PostgreSQL evaluated value sets are kept in memory, so that later pages and text filters over the same set do not evaluate it again. They hold at most 2,000,000 rows together, and one inline `compose` at most 1,000,000; a new set takes the place of those used longest ago. Both numbers are fixed: `HTS_MAX_COMPOSE_ROWS` does not change them. All callers share this memory: one that expands many or large sets can displace the sets of others, whose next request is then slower but gets the same answer. A text filter over a kept set of more than 10,000 codes runs in one of 8 slots; one that finds no free slot within 5 seconds is answered 503 with `Retry-After`.
 
 ### Check Concept Hierarchy
 
