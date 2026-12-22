@@ -218,3 +218,24 @@ async fn later_pages_of_a_set_over_the_expansion_limit_are_not_read_again() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["issue"][0]["code"], "too-costly", "{body}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_expansion_limit_does_not_depend_on_earlier_requests() {
+    let app = TestAppPg::with_max_expansion_size(2).await;
+    common::assert_the_expansion_limit_ignores_earlier_requests(
+        "http://pg-3984.example/cs/limit",
+        async |path: &str, body: String| app.post_fhir(path, body).await,
+    )
+    .await;
+
+    // A server that starts now reads the stored expansion from its table.
+    let app = TestAppPg::with_max_expansion_size(2).await;
+    for paged_first in [false, true] {
+        let url = format!("http://pg-3984.example/cs/limit/stored-{paged_first}/vs");
+        let body = json!({ "resourceType": "Parameters", "parameter": [
+            { "name": "url", "valueUri": url }
+        ]});
+        let (status, body) = app.post_fhir("/ValueSet/$expand", body.to_string()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+}

@@ -391,3 +391,13 @@ async fn property_includes_with_a_version_read_that_version() {
         assert_eq!(body["expansion"]["total"], expected.len(), "{body}");
     }
 }
+
+#[tokio::test]
+async fn the_expansion_limit_does_not_depend_on_earlier_requests() {
+    let app = TestApp::with_max_expansion_size(2);
+    common::assert_the_expansion_limit_ignores_earlier_requests(
+        "http://hts.test/cs/limit",
+        async |path: &str, body: String| app.post_fhir(path, body).await,
+    )
+    .await;
+}

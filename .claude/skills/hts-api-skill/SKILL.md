@@ -147,7 +147,7 @@ can inject a request-scoped ceiling via the `X-TOO-COSTLY-THRESHOLD` header;
 the server clamps it to `HTS_MAX_EXPANSION_SIZE_CEILING` (default 100,000,
 never below `HTS_MAX_EXPANSION_SIZE`). `count` skips the check for flat pages
 (a `count` above the limit is lowered to it) but not for `hierarchical=true`,
-which returns the whole tree.
+which returns the whole tree. With `filter`, the codes it leaves are counted.
 
 ### 4.5 Error model — always parse OperationOutcome
 

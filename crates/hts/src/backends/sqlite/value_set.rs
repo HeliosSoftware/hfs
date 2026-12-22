@@ -304,17 +304,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             None
                         } else {
                             let n = count_in_memory(&concept_idx, filter_lower.as_deref());
-                            if req.count.is_none() {
-                                if let Some(cap) = req.max_expansion_size {
-                                    if u64::from(n) > u64::from(cap) {
-                                        return Err(HtsError::expansion_too_costly(
-                                            "ValueSet expansion",
-                                            n,
-                                            cap,
-                                        ));
-                                    }
-                                }
-                            }
+                            req.check_expansion_size(n as usize, false)?;
                             Some(n)
                         };
                         let page = page_in_memory(
@@ -363,17 +353,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         let sql_offset = i64::from(req.offset.unwrap_or(0));
                         let sql_limit = req.count.map(i64::from).unwrap_or(-1);
                         let n = count_in_memory(&concept_idx, None);
-                        if req.count.is_none() {
-                            if let Some(cap) = req.max_expansion_size {
-                                if u64::from(n) > u64::from(cap) {
-                                    return Err(HtsError::expansion_too_costly(
-                                        "ValueSet expansion",
-                                        n,
-                                        cap,
-                                    ));
-                                }
-                            }
-                        }
+                        req.check_expansion_size(n as usize, false)?;
                         let page = page_in_memory(&concept_idx, None, sql_offset, sql_limit);
                         tracing::debug!(
                             target: "hts::probe",
@@ -411,6 +391,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         let sql_offset = i64::from(req.offset.unwrap_or(0));
                         let sql_limit = req.count.map(i64::from).unwrap_or(-1);
                         let total = count_in_memory(&concept_idx, filter_lower.as_deref());
+                        req.check_expansion_size(total as usize, false)?;
                         let page = page_in_memory(
                             &concept_idx,
                             filter_lower.as_deref(),
@@ -468,6 +449,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                         let sql_limit = req.count.map(i64::from).unwrap_or(-1);
                                         let total =
                                             count_in_memory(&concept_idx, Some(&filter_lower));
+                                        req.check_expansion_size(total as usize, false)?;
                                         let page = page_in_memory(
                                             &concept_idx,
                                             Some(&filter_lower),
@@ -555,7 +537,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             // excludeNested=false.
             let compose_is_enumerated: bool;
 
-            let all_codes = if let Some(vs_resource) = req.value_set {
+            let all_codes = if let Some(vs_resource) = &req.value_set {
                 // Inline ValueSet: extract compose and expand directly.
                 // Systems not in the DB push a warning and are skipped; callers
                 // receive partial results plus `expansion.parameter` warnings.
@@ -595,7 +577,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 // `compose.include[].valueSet[]` lookup can find `#contained`
                 // refs in the request body and `tx-resource` shadowed VS bodies.
                 let mut inline_ctx =
-                    InlineResolutionContext::from_inline(Some(&vs_resource), &req.tx_resources, budget);
+                    InlineResolutionContext::from_inline(Some(vs_resource), &req.tx_resources, budget);
                 inline_ctx
                     .force_system_versions
                     .clone_from(&req.force_system_versions);
@@ -1166,11 +1148,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                     resolve_implicit_vs(&conn, url, req.date.as_deref())?;
                                 let n = implicit_vs_size(&conn, &system_id, &pattern)?;
                                 if n > i64::from(cap) {
-                                    return Err(HtsError::expansion_too_costly(
-                                        "ValueSet expansion",
-                                        n,
-                                        cap,
-                                    ));
+                                    return Err(HtsError::expansion_too_costly(n, cap));
                                 }
                             }
                         }
@@ -1194,17 +1172,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             None
                         } else {
                             let n = count_in_memory(&concept_idx, filter_lower.as_deref());
-                            if req.count.is_none() {
-                                if let Some(cap) = req.max_expansion_size {
-                                    if u64::from(n) > u64::from(cap) {
-                                        return Err(HtsError::expansion_too_costly(
-                                            "ValueSet expansion",
-                                            n,
-                                            cap,
-                                        ));
-                                    }
-                                }
-                            }
+                            req.check_expansion_size(n as usize, false)?;
                             Some(n)
                         };
                         let page = page_in_memory(
@@ -1257,18 +1225,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             let total = filtered.len() as u32;
             let want_tree = req.hierarchical == Some(true) && !compose_is_enumerated;
 
-            // Enforce the expansion size cap only when no explicit count (page size) was
-            // requested. When count is set, the response is already bounded and the limit
-            // would only reject valid paginated requests against large code systems.
-            // A tree expansion ignores count and offset and returns every code, so it is
-            // subject to the cap whether or not count was sent.
-            if req.count.is_none() || want_tree {
-                if let Some(limit) = req.max_expansion_size {
-                    if u64::from(total) > u64::from(limit) {
-                        return Err(HtsError::expansion_too_costly("ValueSet expansion", total, limit));
-                    }
-                }
-            }
+            req.check_expansion_size(filtered.len(), want_tree)?;
 
             if want_tree {
                 let tree =

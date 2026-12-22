@@ -193,16 +193,6 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             ));
         }
 
-        // The `max_expansion_size` cap is intended as a guardrail against
-        // unbounded materialisation: when the caller has already bounded the
-        // request via `count`, SQLite's expand skips the cap (see
-        // crates/hts/src/backends/sqlite/value_set.rs — `req.count.is_none()`
-        // gates the same TooCostly branch). PG used to enforce the cap
-        // regardless of `count`, which made bench scenarios EX02/EX04/EX07
-        // 422 even though the caller only wanted a 10-200 code page. Gate the
-        // check the same way SQLite does so a paginating client gets its page.
-        let cap_enforced = req.count.is_none();
-
         // ── Pool-free warm-hit fast path ─────────────────────────────────
         // Check the in-memory inline_compose_cache before acquiring a pool
         // connection. The bench's warm path (90%+ of requests once caches
@@ -250,11 +240,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         };
         if let Some(k) = warm_cache_key {
             if let Some(arc) = cache_get_initialized(&self.inline_compose_cache, k) {
-                // A paged request may have cached a set over the limit.
-                if req.url.is_none() {
-                    enforce_cap(&arc, cap_enforced, req.max_expansion_size, false)?;
-                }
-                return Ok(serve_from_cached(&arc, &req));
+                return serve_from_cached(&arc, &req);
             }
         }
 
@@ -296,6 +282,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
 
         let mut compose_is_enumerated = false;
+        let mut pre_expanded = false;
         let all_codes: Vec<ExpansionContains> = if let Some(url) = req.url.as_deref() {
             // ── `?fhir_vs` implicit ValueSet short-circuit (FHIR R4 §4.8.7) ──
             // A CodeSystem URL with `?fhir_vs` or `?fhir_vs=isa/<code>` is an
@@ -477,7 +464,6 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     let force_sv = &req.force_system_versions;
                     let sysv = &req.system_version_defaults;
                     let defvs = &req.default_value_set_versions;
-                    let max_size = req.max_expansion_size;
                     let client_ref = &client;
                     let cs_url_ref = &cs_url;
                     let pattern_ref = &pattern;
@@ -494,17 +480,16 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 budget,
                             )
                             .await?;
-                            enforce_cap(&codes, cap_enforced, max_size, /*implicit=*/ true)?;
                             Ok::<_, HtsError>(std::sync::Arc::new(codes))
                         })
                         .await?;
-                    return Ok(serve_from_cached(arc, &req));
+                    return serve_from_cached(arc, &req);
                 }
                 // Cache at capacity OR cache_eligible=false (hierarchical):
                 // unprotected compute, no caching.
                 let compose_val = build_implicit_compose_value(&cs_url, &pattern);
                 let compose_str = compose_val.to_string();
-                let codes = compute_expansion(
+                compute_expansion(
                     &client,
                     Some(&compose_str),
                     &req.force_system_versions,
@@ -512,14 +497,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     &req.default_value_set_versions,
                     budget,
                 )
-                .await?;
-                enforce_cap(
-                    &codes,
-                    cap_enforced,
-                    req.max_expansion_size,
-                    /*implicit=*/ true,
-                )?;
-                codes
+                .await?
             } else {
                 // ── URL-based path (unchanged) ───────────────────────────────────
                 match resolve_selected_value_set(
@@ -613,7 +591,6 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             let force_sv = &req.force_system_versions;
                             let sysv = &req.system_version_defaults;
                             let defvs = &req.default_value_set_versions;
-                            let max_size = req.max_expansion_size;
                             let client_ref = &mut client;
                             let vs_id_ref = vs_id.as_str();
                             let compose_json_ref = compose_json.as_deref();
@@ -634,12 +611,6 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                             budget,
                                         )
                                         .await?;
-                                        enforce_cap(
-                                            &computed,
-                                            cap_enforced,
-                                            max_size,
-                                            /*implicit=*/ false,
-                                        )?;
                                         if !bypass_persistent_cache {
                                             populate_cache(client_ref, vs_id_ref, &computed)
                                                 .await?;
@@ -651,7 +622,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                     Ok::<_, HtsError>(std::sync::Arc::new(codes))
                                 })
                                 .await?;
-                            return Ok(serve_from_cached(arc, &req));
+                            return serve_from_cached(arc, &req);
                         }
 
                         // Non-cacheable branch (multi_version / has_vs_pin /
@@ -671,12 +642,6 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 budget,
                             )
                             .await?;
-                            enforce_cap(
-                                &codes,
-                                cap_enforced,
-                                req.max_expansion_size,
-                                /*implicit=*/ false,
-                            )?;
                             if !bypass_persistent_cache {
                                 populate_cache(&mut client, &vs_id, &codes).await?;
                             }
@@ -692,7 +657,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             "include": [{ "system": cs_url }]
                         })
                         .to_string();
-                        let codes = compute_expansion(
+                        compute_expansion(
                             &client,
                             Some(&compose),
                             &req.force_system_versions,
@@ -700,19 +665,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             &req.default_value_set_versions,
                             budget,
                         )
-                        .await?;
-                        if cap_enforced {
-                            if let Some(limit) = req.max_expansion_size {
-                                if codes.len() as u64 > u64::from(limit) {
-                                    return Err(HtsError::expansion_too_costly(
-                                        "Implicit ValueSet expansion",
-                                        codes.len(),
-                                        limit,
-                                    ));
-                                }
-                            }
-                        }
-                        codes
+                        .await?
                     }
                     Err(e) => return Err(e),
                 }
@@ -952,19 +905,11 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Ok::<_, HtsError>(std::sync::Arc::new(codes))
                         })
                         .await?;
-                    // Checked here and not above: a set too large for one
-                    // response stays cached for requests that page through it.
-                    enforce_cap(
-                        arc,
-                        cap_enforced,
-                        req.max_expansion_size,
-                        /*implicit=*/ false,
-                    )?;
-                    return Ok(serve_from_cached(arc, &req));
+                    return serve_from_cached(arc, &req);
                 }
                 // Non-cacheable branch (hierarchical / tx_resources) or
                 // cache at capacity: unprotected compute, no caching.
-                let codes = compute_expansion_with_contained(
+                compute_expansion_with_contained(
                     &client,
                     Some(&compose_str),
                     &req.force_system_versions,
@@ -973,14 +918,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     &contained_vec,
                     budget,
                 )
-                .await?;
-                enforce_cap(
-                    &codes,
-                    cap_enforced,
-                    req.max_expansion_size,
-                    /*implicit=*/ false,
-                )?;
-                codes
+                .await?
             } else if let Some(pre) = vs.get("expansion").and_then(|e| e.get("contains")) {
                 // Inline VS carries only a pre-expanded `expansion.contains[]`
                 // — adopt it directly. Surfaces in `expansion-by-fragment`-style
@@ -988,6 +926,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 // TODO: parity — SQLite does NOT special-case this branch
                 // (returns empty for missing compose). Keep an eye on whether
                 // this causes a divergence; if so, revert.
+                pre_expanded = true;
                 let arr = pre.as_array().cloned().unwrap_or_default();
                 arr.into_iter()
                     .filter_map(|item| {
@@ -1042,15 +981,8 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // requested it. The IG `parameters/parameters-expand-enum-*`
         // fixtures rely on this. Mirrors sqlite/value_set.rs:1144.
         if req.hierarchical == Some(true) && !compose_is_enumerated {
-            // A tree ignores count and offset and returns every code, so the
-            // cap applies even when count was sent (`cap_enforced` is false
-            // then, and the checks above let the full set through).
-            enforce_cap(
-                &filtered,
-                true,
-                req.max_expansion_size,
-                /*implicit=*/ false,
-            )?;
+            // A tree ignores count and offset and returns every code.
+            req.check_expansion_size(filtered.len(), true)?;
             let total = filtered.len() as u32;
             let tree =
                 build_hierarchical_expansion(&client, filtered, req.max_expansion_size).await?;
@@ -1062,6 +994,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             });
         }
 
+        // A caller that sends the codes themselves had nothing expanded.
+        if !pre_expanded {
+            req.check_expansion_size(filtered.len(), false)?;
+        }
         let total = filtered.len() as u32;
         let offset = req.offset.unwrap_or(0) as usize;
         let count = req.count.map(|c| c as usize).unwrap_or(usize::MAX);
@@ -5741,7 +5677,6 @@ fn build_implicit_compose_value(cs_url: &str, pattern: &FhirVsPattern) -> serde_
     }
 }
 
-/// Apply the `max_expansion_size` guardrail to a freshly-computed code list.
 /// Cold-page fast path for purely extensional ValueSets.
 ///
 /// When a `compose` only carries `include[].concept[]` lists (no `filter[]`,
@@ -5920,32 +5855,6 @@ async fn compose_page_fast_pg(
     Ok(Some((result, total)))
 }
 
-/// Only fires when `cap_enforced` (i.e. `req.count.is_none()` — see
-/// `expand()` for why count-bounded requests skip the cap to match SQLite's
-/// behaviour). `implicit` toggles the diagnostic message phrasing to match
-/// the prior call-site error texts byte-for-byte.
-fn enforce_cap(
-    codes: &[ExpansionContains],
-    cap_enforced: bool,
-    max_expansion_size: Option<u32>,
-    implicit: bool,
-) -> Result<(), HtsError> {
-    if !cap_enforced {
-        return Ok(());
-    }
-    if let Some(limit) = max_expansion_size {
-        if codes.len() as u64 > u64::from(limit) {
-            let prefix = if implicit {
-                "Implicit ValueSet expansion"
-            } else {
-                "ValueSet expansion"
-            };
-            return Err(HtsError::expansion_too_costly(prefix, codes.len(), limit));
-        }
-    }
-    Ok(())
-}
-
 /// Fast-path cache read — looks up `key` under the HashMap's read lock and
 /// returns the cached `Arc<Vec<…>>` only when the cell exists AND has been
 /// fully initialized. Never creates a new cell. Used to skip pool
@@ -6094,48 +6003,50 @@ impl Drop for CachedCell<'_> {
 
 /// Apply request-level filter (substring on code|display) + offset + count to
 /// a cached, unfiltered code list. Returns a fresh `ExpandResponse` whose
-/// `contains` holds at most `count` entries.
-fn serve_from_cached(codes: &[ExpansionContains], req: &ExpandRequest) -> ExpandResponse {
-    let filter_lower = req.filter.as_deref().map(str::to_lowercase);
+/// `contains` holds at most `count` entries, or refuses a request whose answer
+/// is over the expansion limit: the list may have been cached for a page.
+fn serve_from_cached(
+    codes: &[ExpansionContains],
+    req: &ExpandRequest,
+) -> Result<ExpandResponse, HtsError> {
     let offset = req.offset.unwrap_or(0) as usize;
     let count = req.count.map(|c| c as usize).unwrap_or(usize::MAX);
 
-    if let Some(lower) = filter_lower.as_deref() {
-        // Two-pass: count total matching, then page. Single allocator pass via
-        // an iterator over indices keeps memory bounded by `count`.
-        let mut total: u32 = 0;
+    let (total, page) = if let Some(filter) = req.filter.as_deref() {
+        let lower = filter.to_lowercase();
+        // Without a count, a page over the limit is refused below: do not copy
+        // more of it than that.
+        let keep = match (req.count, req.max_expansion_size) {
+            (None, Some(limit)) => limit as usize,
+            _ => count,
+        };
+        let mut total: usize = 0;
         let mut page: Vec<ExpansionContains> = Vec::new();
-        let mut seen: usize = 0;
-        for c in codes.iter() {
-            let m = c.code.to_lowercase().contains(lower)
+        for c in codes {
+            let m = c.code.to_lowercase().contains(&lower)
                 || c.display
                     .as_deref()
-                    .map(|d| d.to_lowercase().contains(lower))
-                    .unwrap_or(false);
+                    .is_some_and(|d| d.to_lowercase().contains(&lower));
             if m {
-                total = total.saturating_add(1);
-                if seen >= offset && page.len() < count {
+                if total >= offset && page.len() < keep {
                     page.push(c.clone());
                 }
-                seen += 1;
+                total += 1;
             }
         }
-        ExpandResponse {
-            total: Some(total),
-            offset: req.offset,
-            contains: page,
-            warnings: vec![],
-        }
+        req.check_expansion_size(total, false)?;
+        (total, page)
     } else {
-        let total = codes.len() as u32;
-        let page: Vec<ExpansionContains> = codes.iter().skip(offset).take(count).cloned().collect();
-        ExpandResponse {
-            total: Some(total),
-            offset: req.offset,
-            contains: page,
-            warnings: vec![],
-        }
-    }
+        req.check_expansion_size(codes.len(), false)?;
+        let page = codes.iter().skip(offset).take(count).cloned().collect();
+        (codes.len(), page)
+    };
+    Ok(ExpandResponse {
+        total: Some(total as u32),
+        offset: req.offset,
+        contains: page,
+        warnings: vec![],
+    })
 }
 
 #[cfg(test)]

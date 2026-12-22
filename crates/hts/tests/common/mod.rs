@@ -152,10 +152,21 @@ impl TestApp {
     /// Like [`Self::new`], with `HTS_MAX_COMPOSE_ROWS` set to `rows`.
     #[cfg(feature = "sqlite")]
     pub fn with_max_compose_rows(rows: usize) -> Self {
+        Self::with_limits(rows, HtsConfig::default().max_expansion_size)
+    }
+
+    /// Like [`Self::new`], with `HTS_MAX_EXPANSION_SIZE` set to `codes`.
+    #[cfg(feature = "sqlite")]
+    pub fn with_max_expansion_size(codes: u32) -> Self {
+        Self::with_limits(HtsConfig::default().max_compose_rows, codes)
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn with_limits(max_compose_rows: usize, max_expansion_size: u32) -> Self {
         let backend = SqliteTerminologyBackend::in_memory()
             .expect("failed to create in-memory HTS backend")
-            .with_max_compose_rows(rows);
-        let state = AppState::new(backend);
+            .with_max_compose_rows(max_compose_rows);
+        let state = AppState::new(backend).with_max_expansion_size(max_expansion_size);
         let config = HtsConfig::default();
         let router = helios_hts::server::create_app(&config, state);
         TestApp { router }
@@ -660,5 +671,154 @@ impl TestAppPg {
     /// Build a FHIR Parameters JSON body from a slice of `(name, value_key, value)` triples.
     pub fn params(entries: &[(&str, &str, &str)]) -> String {
         build_params(entries)
+    }
+}
+
+/// Checks, on a server with `HTS_MAX_EXPANSION_SIZE` set to 2, that what
+/// becomes of a request over a value set of five codes does not depend on
+/// which requests came before it, and so not on what they left in a cache.
+/// `post` sends a body to a path; `base` starts the canonical URLs used.
+pub async fn assert_the_expansion_limit_ignores_earlier_requests(
+    base: &str,
+    post: impl AsyncFn(&str, String) -> (StatusCode, Value),
+) {
+    use serde_json::json;
+
+    const EXPAND: &str = "/ValueSet/$expand";
+    let parameters = |parameter: Vec<Value>| {
+        json!({ "resourceType": "Parameters", "parameter": parameter }).to_string()
+    };
+    let too_costly = |body: &Value| body["issue"][0]["code"] == "too-costly";
+    let coding = |system: &str| json!({ "name": "coding", "valueCoding": { "system": system, "code": "c0" }});
+
+    // Whether the paged requests come first, or the unpaged ones do.
+    for paged_first in [false, true] {
+        for shape in ["stored", "implicit", "inline filter", "inline system"] {
+            let case = format!("{shape}, paged first: {paged_first}");
+            // A code system for each case, so that they share no cache entry.
+            let system = format!("{base}/{}-{paged_first}", shape.replace(' ', "-"));
+            let concepts: Vec<Value> = ["one", "two", "three", "four", "five"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    json!({ "code": format!("c{i}"), "display": format!("Concept {name}"),
+                            "property": [{ "code": "kind", "valueString": "x" }] })
+                })
+                .collect();
+            let code_system = json!({
+                "resourceType": "CodeSystem", "url": system, "version": "1.0",
+                "status": "active", "content": "complete",
+                "property": [{ "code": "kind", "type": "string" }], "concept": concepts
+            });
+
+            let mut include = json!({ "system": system });
+            if shape != "inline system" {
+                include["filter"] = json!([{ "property": "kind", "op": "=", "value": "x" }]);
+            }
+            let vs = json!({
+                "resourceType": "ValueSet", "url": format!("{system}/vs"), "status": "active",
+                "compose": { "include": [include] }
+            });
+            let mut entry = vec![json!({ "resource": code_system })];
+            let value_set = match shape {
+                "stored" => {
+                    entry.push(json!({ "resource": vs }));
+                    json!({ "name": "url", "valueUri": vs["url"] })
+                }
+                "implicit" => json!({ "name": "url", "valueUri": format!("{system}?fhir_vs") }),
+                _ => json!({ "name": "valueSet", "resource": vs }),
+            };
+            let bundle = json!({ "resourceType": "Bundle", "type": "collection", "entry": entry });
+            let (status, body) = post("/import", bundle.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+
+            let expand = async |extra: &[(&str, Value)], pinned: bool| {
+                let mut parameter = vec![
+                    value_set.clone(),
+                    json!({ "name": "excludeNested", "valueBoolean": true }),
+                ];
+                for (name, value) in extra {
+                    let key = if value.is_string() {
+                        "valueString"
+                    } else {
+                        "valueInteger"
+                    };
+                    parameter.push(json!({ "name": name, key: value }));
+                }
+                if pinned {
+                    parameter.push(json!({
+                        "name": "system-version", "valueUri": format!("{system}|1.0")
+                    }));
+                }
+                post(EXPAND, parameters(parameter)).await
+            };
+            let paged = async || {
+                for extra in [
+                    vec![("count", json!(1))],
+                    vec![("count", json!(2)), ("offset", json!(2))],
+                    vec![("count", json!(1)), ("filter", json!("concept"))],
+                    vec![("count", json!(0))],
+                ] {
+                    let (status, body) = expand(&extra, false).await;
+                    assert_eq!(status, StatusCode::OK, "{case}, {extra:?}: {body}");
+                }
+            };
+
+            if paged_first {
+                paged().await;
+            }
+            for round in 0..2 {
+                for pinned in [false, true] {
+                    let case = format!("{case}, round {round}, pinned: {pinned}");
+                    let (status, body) = expand(&[], pinned).await;
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}: {body}");
+                    assert!(too_costly(&body), "{case}: {body}");
+
+                    // The limit applies to the codes that a text filter leaves.
+                    let filter = [("filter", json!("concept"))];
+                    let (status, body) = expand(&filter, pinned).await;
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}: {body}");
+                    assert!(too_costly(&body), "{case}: {body}");
+
+                    let filter = [("filter", json!("three"))];
+                    let (status, body) = expand(&filter, pinned).await;
+                    assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                    let contains = body["expansion"]["contains"].as_array().unwrap();
+                    assert_eq!(contains.len(), 1, "{case}: {body}");
+                    assert_eq!(contains[0]["code"], "c2", "{case}: {body}");
+                }
+
+                // Validating expands an inline value set, so that is limited;
+                // looking a code up in a stored one is not.
+                let inline = value_set["name"] == "valueSet";
+                let request = parameters(vec![value_set.clone(), coding(&system)]);
+                let (status, body) = post("/ValueSet/$validate-code", request).await;
+                assert_eq!(status != StatusCode::OK, inline, "{case}: {body}");
+                assert_eq!(too_costly(&body), inline, "{case}: {body}");
+
+                let mut item = vec![coding(&system)];
+                let mut batch = vec![];
+                if inline {
+                    batch.push(json!({ "name": "tx-resource", "resource": vs }));
+                } else {
+                    item.push(value_set.clone());
+                }
+                let item: Value = serde_json::from_str(&parameters(item)).unwrap();
+                batch.resize(
+                    batch.len() + 2,
+                    json!({ "name": "validation", "resource": item }),
+                );
+                let (status, body) =
+                    post("/ValueSet/$batch-validate-code", parameters(batch)).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                let results = body["parameter"].as_array().unwrap();
+                assert_eq!(results.len(), 2, "{case}: {body}");
+                for result in results {
+                    assert_eq!(too_costly(&result["resource"]), inline, "{case}: {body}");
+                }
+
+                paged().await;
+            }
+        }
     }
 }
