@@ -2910,7 +2910,7 @@ cargo test -p helios-persistence --test s3_tests --features s3
 - [x] History provider traits (instance, type, system)
 - [x] Search provider traits (basic, chained, \_include, terminology)
 - [x] Transaction traits (ACID, bundles)
-- [x] `CapabilityProvider` summary trait (not what `/metadata` is built from: the REST layer reads `SearchProvider::supports_search`, `SearchProvider::serves_search_param`, `ConditionalStorage::supports_conditional` and the other per-capability methods)
+- [x] Per-capability methods that `/metadata` is built from (`SearchProvider::supports_search`, `SearchProvider::serves_search_param`, `ConditionalStorage::supports_conditional`, `BundleProvider::supports_atomic_transactions`); the unused `CapabilityProvider` summary trait was removed (#514)
 
 ### Phase 3: Tenant Isolation
 

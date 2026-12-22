@@ -8,8 +8,6 @@
 //! - [`InstanceHistoryProvider`], [`TypeHistoryProvider`], [`SystemHistoryProvider`] - History access
 //! - [`SearchProvider`], [`MultiTypeSearchProvider`] - Search capability
 //! - [`Transaction`] - ACID transaction support
-//! - [`CapabilityProvider`] - Summary of a storage's capabilities (not the
-//!   source of `GET /metadata`; see below)
 //!
 //! # Trait Hierarchy
 //!
@@ -60,9 +58,6 @@
 //!     }
 //! }
 //! ```
-//!
-//! [`CapabilityProvider`] is a separate summary type. The REST layer does not
-//! read it, so it does not change what `/metadata` says.
 //!
 //! # Example: Implementing a Storage Backend
 //!
@@ -181,9 +176,8 @@ pub use bundle_conditionals::{
     resolve_conditional_targets, unsupported_conditional_entry,
 };
 pub use capabilities::{
-    CapabilityProvider, GlobalSearchCapabilities, Interaction, ResourceCapabilities,
-    ResourceSearchCapabilities, SearchCapabilityProvider, SearchParamCapability,
-    StorageCapabilities, SystemInteraction, UnsupportedFeatureType, UnsupportedSearchFeature,
+    GlobalSearchCapabilities, ResourceSearchCapabilities, SearchCapabilityProvider,
+    UnsupportedFeatureType, UnsupportedSearchFeature,
 };
 pub use empty_elements::drop_empty_elements;
 pub use history::{
