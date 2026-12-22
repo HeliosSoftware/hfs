@@ -45,7 +45,9 @@ use super::format::{fhir_respond, negotiate_format};
 use super::params::{
     extract_codeable_concept, extract_coding_full, extract_parameter_array, find_str_param,
 };
-use super::validate_code::process_vs_validate_code;
+use super::validate_code::{
+    SharedExpansion, process_vs_validate_code, process_vs_validate_code_shared,
+};
 
 /// Per-validation Parameters keys that, when present at the batch level, are
 /// forwarded into each delegated `$validate-code` call. Per-validation params
@@ -65,6 +67,10 @@ const BATCH_INHERITED_KEYS: &[&str] = &[
     "check-system-version",
     "date",
 ];
+
+/// Most `validation` parameters one request may carry. Each one is a complete
+/// `$validate-code` against the principal ValueSet.
+pub const MAX_BATCH_VALIDATIONS: usize = 10_000;
 
 /// IG-pinned text for the "no coding/code/codeableConcept supplied" error.
 /// Matches the reference tx.fhir.org behaviour and the IG
@@ -107,6 +113,11 @@ fn principal_value_set(params: &[Value]) -> Option<Value> {
     first_vs
 }
 
+/// Whether `param` is one of the batch's `validation` parameters.
+fn is_validation(param: &Value) -> bool {
+    param.get("name").and_then(|v| v.as_str()) == Some("validation")
+}
+
 /// Returns true if the per-validation Parameters carries a usable code input —
 /// `coding`, `codeableConcept`, or bare `code` (with or without `system`).
 /// Mirrors the discovery rules in `process_inline_vs_validate_code`.
@@ -145,6 +156,7 @@ fn err_to_outcome(err: &HtsError) -> Value {
         HtsError::InvalidRequest(m) => ("error", "invalid", m.clone()),
         HtsError::NotFound(m) => ("error", "not-found", m.clone()),
         HtsError::VsInvalid(m) => ("error", "invalid", m.clone()),
+        HtsError::TooCostly(m) => ("error", "too-costly", m.clone()),
         HtsError::Internal(_) | HtsError::StorageError(_) => {
             ("error", "exception", err.client_message().to_string())
         }
@@ -202,11 +214,39 @@ fn build_delegated_params(
     out
 }
 
+/// Whether an item names a ValueSet of its own, which then takes the place of
+/// the batch's.
+fn names_a_value_set(v_params: &[Value]) -> bool {
+    find_str_param(v_params, "url").is_some()
+        || v_params
+            .iter()
+            .any(|p| p.get("name").and_then(|v| v.as_str()) == Some("valueSet"))
+}
+
 /// Process a `$batch-validate-code` request body.
+///
+/// The batch's ValueSet is evaluated once for all the items that use it; when
+/// it is too costly, each of them reports that. An item with a ValueSet of
+/// its own succeeds or fails on its own, but the rows of all of them count
+/// towards one total, and the items after it is spent are too costly as well.
 pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
+    crate::backends::request_rows::with_total(validate_batch(state, params)).await
+}
+
+async fn validate_batch<B: TerminologyBackend>(
+    state: &AppState<B>,
+    params: Vec<Value>,
+) -> Result<Value, HtsError> {
+    let validations = params.iter().filter(|p| is_validation(p)).count();
+    if validations > MAX_BATCH_VALIDATIONS {
+        return Err(HtsError::InvalidRequest(format!(
+            "$batch-validate-code carries {validations} 'validation' parameters; \
+             at most {MAX_BATCH_VALIDATIONS} are accepted per request"
+        )));
+    }
     super::params::ensure_value_set_scalar_params_within_limit(&params)?;
     // A batch-level VCL `url` is translated once into the principal ValueSet
     // that every item validates against.
@@ -215,12 +255,22 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
         None => principal_value_set(&params),
     };
 
-    let mut output_validations: Vec<Value> = Vec::new();
-
-    for v in params
+    // What every item inherits, picked out once: scanning the whole batch for
+    // each of its items would cost the square of its length.
+    let inherited: Vec<Value> = params
         .iter()
-        .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("validation"))
-    {
+        .filter(|p| {
+            p.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|name| name == "useSupplement" || BATCH_INHERITED_KEYS.contains(&name))
+        })
+        .cloned()
+        .collect();
+
+    let shared = SharedExpansion::default();
+    let mut output_validations: Vec<Value> = Vec::with_capacity(validations);
+
+    for v in params.iter().filter(|p| is_validation(p)) {
         let v_params: Vec<Value> = v
             .get("resource")
             .and_then(|r| r.get("parameter"))
@@ -239,9 +289,14 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
             continue;
         }
 
-        let delegated_params = build_delegated_params(&params, &v_params, principal_vs.as_ref());
+        let delegated_params = build_delegated_params(&inherited, &v_params, principal_vs.as_ref());
 
-        let result_resource = match process_vs_validate_code(state, delegated_params).await {
+        let result = if principal_vs.is_some() && !names_a_value_set(&v_params) {
+            process_vs_validate_code_shared(state, delegated_params, &shared).await
+        } else {
+            process_vs_validate_code(state, delegated_params).await
+        };
+        let result_resource = match result {
             Ok(value) => value,
             Err(err) => err_to_outcome(&err),
         };

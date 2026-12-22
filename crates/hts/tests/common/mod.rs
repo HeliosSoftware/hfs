@@ -146,8 +146,15 @@ impl TestApp {
     /// Create a new `TestApp` with a fresh, empty in-memory SQLite store.
     #[cfg(feature = "sqlite")]
     pub fn new() -> Self {
-        let backend =
-            SqliteTerminologyBackend::in_memory().expect("failed to create in-memory HTS backend");
+        Self::with_max_compose_rows(HtsConfig::default().max_compose_rows)
+    }
+
+    /// Like [`Self::new`], with `HTS_MAX_COMPOSE_ROWS` set to `rows`.
+    #[cfg(feature = "sqlite")]
+    pub fn with_max_compose_rows(rows: usize) -> Self {
+        let backend = SqliteTerminologyBackend::in_memory()
+            .expect("failed to create in-memory HTS backend")
+            .with_max_compose_rows(rows);
         let state = AppState::new(backend);
         let config = HtsConfig::default();
         let router = helios_hts::server::create_app(&config, state);
@@ -282,6 +289,24 @@ impl TestApp {
     }
 }
 
+/// A `$batch-validate-code` request with one item for each of `codes` in
+/// `system`, each naming the stored value set `url` itself.
+pub fn batch_by_url(url: &str, system: &str, codes: &[String]) -> String {
+    let items: Vec<Value> = codes
+        .iter()
+        .map(|code| {
+            serde_json::json!({
+                "name": "validation",
+                "resource": { "resourceType": "Parameters", "parameter": [
+                    { "name": "url", "valueUri": url },
+                    { "name": "coding", "valueCoding": { "system": system, "code": code } }
+                ] }
+            })
+        })
+        .collect();
+    serde_json::json!({ "resourceType": "Parameters", "parameter": items }).to_string()
+}
+
 // ── Shared Parameters builder ──────────────────────────────────────────────────
 
 /// Build a FHIR Parameters JSON body from a slice of `(name, value_key, value)` triples.
@@ -368,12 +393,24 @@ impl TestAppPg {
     }
 
     async fn connect(url: &str) -> Self {
+        Self::connect_with(url, PgHtsConfig::default().max_compose_rows).await
+    }
+
+    /// Like [`Self::new`], with `HTS_MAX_COMPOSE_ROWS` set to `rows`.
+    pub async fn with_max_compose_rows(rows: usize) -> Self {
+        let url = pg_http_url().await;
+        ensure_pg_schemas(url).await;
+        Self::connect_with(url, rows).await
+    }
+
+    async fn connect_with(url: &str, max_compose_rows: usize) -> Self {
         use helios_hts::backends::PostgresTerminologyBackend;
         use helios_persistence::backends::postgres::PostgresBackend;
 
         let backend = PostgresTerminologyBackend::new(url)
             .await
-            .expect("Failed to create PostgresTerminologyBackend");
+            .expect("Failed to create PostgresTerminologyBackend")
+            .with_max_compose_rows(max_compose_rows);
 
         let resource_store = PostgresBackend::from_connection_string(url)
             .await

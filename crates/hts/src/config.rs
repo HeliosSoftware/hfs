@@ -119,6 +119,13 @@ pub struct HtsConfig {
     #[arg(long, env = "HTS_MAX_EXPANSION_SIZE_CEILING", default_value = "100000")]
     pub max_expansion_size_ceiling: u32,
 
+    /// Maximum number of rows one evaluation of a ValueSet `compose` may read
+    /// across its include, exclude and `valueSet` clauses. Applies with or
+    /// without `count`; past it the request receives HTTP 422 with issue code
+    /// `too-costly`.
+    #[arg(long, env = "HTS_MAX_COMPOSE_ROWS", default_value = "2000000")]
+    pub max_compose_rows: usize,
+
     /// Directory of terminology distribution files to auto-import on first
     /// run. When set and pointing at an existing directory, the server
     /// checks whether the target database already contains any code
@@ -185,6 +192,7 @@ impl fmt::Debug for HtsConfig {
             max_search_page_bytes,
             max_expansion_size,
             max_expansion_size_ceiling,
+            max_compose_rows,
             bootstrap_dir,
             bootstrap_batch_size,
             import_languages,
@@ -207,6 +215,7 @@ impl fmt::Debug for HtsConfig {
             .field("max_search_page_bytes", max_search_page_bytes)
             .field("max_expansion_size", max_expansion_size)
             .field("max_expansion_size_ceiling", max_expansion_size_ceiling)
+            .field("max_compose_rows", max_compose_rows)
             .field("bootstrap_dir", bootstrap_dir)
             .field("bootstrap_batch_size", bootstrap_batch_size)
             .field("import_languages", import_languages)
@@ -231,6 +240,10 @@ impl HtsConfig {
 /// Default for `HTS_MAX_SEARCH_PAGE_BYTES`: 10 MiB.
 pub const DEFAULT_MAX_SEARCH_PAGE_BYTES: usize = 10 * 1024 * 1024;
 
+/// Default for `HTS_MAX_COMPOSE_ROWS`. Admits a value set of the whole of
+/// SNOMED CT, RxNorm, LOINC and ICD-10-CM, about 1.1 million concepts.
+pub const DEFAULT_MAX_COMPOSE_ROWS: usize = 2_000_000;
+
 impl Default for HtsConfig {
     fn default() -> Self {
         Self {
@@ -246,6 +259,7 @@ impl Default for HtsConfig {
             max_search_page_bytes: DEFAULT_MAX_SEARCH_PAGE_BYTES,
             max_expansion_size: 10_000,
             max_expansion_size_ceiling: 100_000,
+            max_compose_rows: DEFAULT_MAX_COMPOSE_ROWS,
             bootstrap_dir: String::new(),
             bootstrap_batch_size: 5000,
             import_languages: String::new(),
@@ -569,6 +583,20 @@ impl fmt::Debug for ImportArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_compose_rows_can_be_set_and_defaults_to_two_million() {
+        let parse = |args: &[&str]| HtsConfig::try_parse_from(args).map(|c| c.max_compose_rows);
+        assert_eq!(
+            parse(&["hts", "--max-compose-rows", "5000000"]).unwrap(),
+            5_000_000
+        );
+        assert_eq!(HtsConfig::default().max_compose_rows, 2_000_000);
+        // clap's default is a literal of its own.
+        if std::env::var_os("HTS_MAX_COMPOSE_ROWS").is_none() {
+            assert_eq!(parse(&["hts"]).unwrap(), DEFAULT_MAX_COMPOSE_ROWS);
+        }
+    }
 
     #[test]
     fn detect_tgz_extension() {

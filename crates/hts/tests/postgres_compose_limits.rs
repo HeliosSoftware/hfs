@@ -1,0 +1,165 @@
+//! Limits on the rows one ValueSet request can read (PostgreSQL backend).
+//!
+//! Run with:
+//!   `cargo test -p helios-hts --features postgres --test postgres_compose_limits`
+
+#![cfg(feature = "postgres")]
+
+mod common;
+
+use axum::http::StatusCode;
+use common::TestAppPg;
+use serde_json::{Value, json};
+
+/// A code system of three concepts under this URL. All have the property
+/// `kind=x`, and `a` has `rare=x` too.
+async fn import(app: &TestAppPg, url: &str) {
+    let kind = json!({ "code": "kind", "valueString": "x" });
+    let rare = json!({ "code": "rare", "valueString": "x" });
+    let cs = json!({
+        "resourceType": "CodeSystem", "url": url, "version": "1.0",
+        "name": "ComposeLimits", "status": "active", "content": "complete",
+        "property": [
+            { "code": "kind", "type": "string" }, { "code": "rare", "type": "string" }
+        ],
+        "concept": [
+            { "code": "a", "property": [kind, rare] },
+            { "code": "b", "property": [kind] },
+            { "code": "c", "property": [kind] }
+        ]
+    });
+    let (status, body) = app.post_fhir("/CodeSystem", cs.to_string()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+async fn expand(app: &TestAppPg, include: Value) -> (StatusCode, Value) {
+    let body = json!({
+        "resourceType": "Parameters",
+        "parameter": [{ "name": "valueSet", "resource": {
+            "resourceType": "ValueSet", "status": "active",
+            "compose": { "include": [include] }
+        } }]
+    });
+    app.post_fhir("/ValueSet/$expand", body.to_string()).await
+}
+
+fn filters(filters: &[(&str, &str, &str)]) -> Value {
+    filters
+        .iter()
+        .map(|(p, op, v)| json!({ "property": p, "op": op, "value": v }))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_set_read_for_each_filter_counts_towards_the_limit() {
+    let url = "http://pg-3984.example/cs/filters";
+    let system = |filter: Value| json!({ "system": url, "filter": filter });
+    let kind = ("kind", "=", "x");
+    let rare = ("rare", "=", "x");
+    let none = ("kind", "=", "y");
+    let codes = json!([{ "code": "a" }, { "code": "b" }, { "code": "c" }]);
+    // (include, rows it reads, codes it yields)
+    let cases = [
+        (system(filters(&[kind; 4])), 12, 3),
+        (system(filters(&[rare, kind])), 4, 1),
+        // Nothing is read once no concept is left.
+        (system(filters(&[none, kind, kind, kind, kind, kind])), 1, 0),
+        // The codes are looked up in what the filter read, which counts once.
+        (
+            json!({ "system": url, "concept": codes, "filter": filters(&[kind]) }),
+            3,
+            3,
+        ),
+    ];
+    import(&TestAppPg::new().await, url).await;
+    for (include, reads, yields) in cases {
+        let app = TestAppPg::with_max_compose_rows(reads).await;
+        let (status, body) = expand(&app, include.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{include}: {body}");
+        let found = body["expansion"]["contains"].as_array().map_or(0, Vec::len);
+        assert_eq!(found, yields, "{include}: {body}");
+
+        if reads > 1 {
+            let app = TestAppPg::with_max_compose_rows(reads - 1).await;
+            let (status, body) = expand(&app, include.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{include}: {body}"
+            );
+            assert_eq!(body["issue"][0]["code"], "too-costly", "{body}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_filter_is_reported_after_the_result_is_empty() {
+    let url = "http://pg-3984.example/cs/invalid";
+    let app = TestAppPg::new().await;
+    import(&app, url).await;
+    let none = ("kind", "=", "y");
+    for invalid in [
+        ("code", "regex", "("),
+        ("kind", "regex", "("),
+        ("concept", "is-a", ""),
+        ("concept", "child-of", ""),
+    ] {
+        let include = json!({ "system": url, "filter": filters(&[none, invalid]) });
+        let (status, body) = expand(&app, include).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid:?}: {body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_reference_is_read_once() {
+    let url = "http://pg-3984.example/cs/reference";
+    import(&TestAppPg::new().await, url).await;
+    let body = json!({
+        "resourceType": "Parameters",
+        "parameter": [{ "name": "valueSet", "resource": {
+            "resourceType": "ValueSet", "status": "active",
+            "contained": [{
+                "resourceType": "ValueSet", "id": "all", "status": "active",
+                "compose": { "include": [{ "system": url }] }
+            }],
+            "compose": {
+                "include": [{ "valueSet": ["#all"] }],
+                "exclude": [{ "valueSet": ["#all"] }]
+            }
+        } }]
+    })
+    .to_string();
+    for (limit, expected) in [(3, StatusCode::OK), (2, StatusCode::UNPROCESSABLE_ENTITY)] {
+        let app = TestAppPg::with_max_compose_rows(limit).await;
+        let (status, body) = app.post_fhir("/ValueSet/$expand", body.clone()).await;
+        assert_eq!(status, expected, "limit {limit}: {body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_reads_a_stored_value_set_once() {
+    let system = "http://pg-3984.example/cs/stored";
+    let url = "http://pg-3984.example/vs/stored";
+    // The value set has three rows, and ten times that is the total.
+    let app = TestAppPg::with_max_compose_rows(3).await;
+    import(&app, system).await;
+    let vs = json!({
+        "resourceType": "ValueSet", "url": url, "status": "active",
+        "compose": { "include": [{ "system": system }] }
+    });
+    let (status, body) = app.post_fhir("/ValueSet", vs.to_string()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let codes: Vec<String> = (0..40).map(|i| format!("none-{i}")).collect();
+    let request = common::batch_by_url(url, system, &codes);
+    // The second batch starts with the expansion already stored.
+    for _ in 0..2 {
+        let (status, body) = app
+            .post_fhir("/ValueSet/$batch-validate-code", request.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for item in body["parameter"].as_array().unwrap() {
+            assert_eq!(item["resource"]["resourceType"], "Parameters", "{item}");
+        }
+    }
+}

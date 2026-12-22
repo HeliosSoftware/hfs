@@ -411,6 +411,8 @@ Options:
                                    [default: 10485760]
       --max-expansion-size <N>     Max codes in a ValueSet expansion [env: HTS_MAX_EXPANSION_SIZE=]
                                    [default: 3500]
+      --max-compose-rows <N>       Max rows read to evaluate a ValueSet [env: HTS_MAX_COMPOSE_ROWS=]
+                                   [default: 2000000]
       --api-token <API_TOKEN>      Shared bearer token for the routes that change content
                                    [env: HTS_API_TOKEN]
   -h, --help                       Print help
@@ -436,6 +438,7 @@ Options:
 | `HTS_MAX_SEARCH_PAGE_BYTES` | 10485760 | Max size in bytes of the entries on one search page (`GET /CodeSystem`, `/ValueSet`, `/ConceptMap`). A page that would exceed it ends early, with fewer entries than `_count`, and carries a `next` link for the rest. A page always holds at least one entry, so a single resource larger than the limit is still returned, alone. |
 | `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. A request that sets `count` is served a page instead: the total is not checked, and a `count` above the limit in force for the request is lowered to it (`expansion.parameter` reports the page size served). A tree (`hierarchical=true`) expansion ignores `count` and is always checked. A tree lists a concept under each of its parents, so it can hold more entries than `expansion.total` reports; the limit applies to the entries of the tree as well as to the total. |
 | `HTS_MAX_EXPANSION_SIZE_CEILING` | 100000 | Largest value a request may set the limit to through the `X-TOO-COSTLY-THRESHOLD` header. The header lowers the limit for its own request or raises it up to this ceiling, never beyond. A ceiling below `HTS_MAX_EXPANSION_SIZE` is treated as `HTS_MAX_EXPANSION_SIZE`, with a warning at startup. The built-in web UI offers thresholds up to this value. |
+| `HTS_MAX_COMPOSE_ROWS` | 2000000 | Most rows one evaluation of a ValueSet may read across the `include`, `exclude` and `valueSet` clauses of its `compose`, with or without `count`. Past it the request returns HTTP 422 with issue code `too-costly`. See [Request Limits](#request-limits) for what counts. |
 | `HTS_BOOTSTRAP_DIR` | (none) | Directory of terminology files synchronized into the database on startup. The Docker image sets this to `/app/terminology-data`. |
 | `HTS_BOOTSTRAP_BATCH_SIZE` | 5000 | Concepts per import batch during bootstrap sync. Larger batches amortize per-batch transaction/bookkeeping overhead for big terminologies (SNOMED CT, LOINC) at the cost of peak memory. |
 | `HTS_IMPORT_LANGUAGES` | (all) | Comma-separated BCP-47 tags restricting which translation languages are imported from multilingual distributions (SNOMED RF2 descriptions, LOINC linguistic variants), e.g. `de,fr-FR`. Matching is BCP-47-aware and *best-tier*: a specific `es-ES` imports only `es-ES` (not the siblings `es-AR`/`es-MX`), while a bare `es` imports every `es-*`. English is always retained. Also available as `--languages` on `hts import`. Changing it re-triggers bootstrap imports of affected files. |
@@ -913,7 +916,21 @@ curl -G http://localhost:8090/ValueSet/\$expand \
 - `(system)<<code` (hierarchy operator without a property) is accepted as `concept<<code`.
 - Supported: `*`, `=`, `<<`, `~<<`, `<`, `<!`, `>>`, `/` (regex), `^{a,b}` / `~^{a,b}`, `^(valueSet)`, `;` `,` `-`, grouping. Parsed but answered with 501: `!!<`, `?`, `.` (of), `^{filter…}`, `prop^URI`.
 - Malformed VCL returns 400 with an `OperationOutcome` naming the 1-based position.
-- Limits: 64 KiB expression (measured after percent-decoding; the `url` value itself may be up to three times that), 32 nesting levels, 4096 operands in one `,` or `;` list; an intersection (`,`) that cannot be flattened into at most 64 `include` entries is evaluated through `contained` groups, and one with more than 64 operands to group returns 400; `$validate-code` over very large sets returns 422 `too-costly`.
+- Limits on the expression: 64 KiB (measured after percent-decoding; the `url` value itself may be up to three times that), 32 nesting levels, a 2048-byte code system URI.
+- Limits on the ValueSet it produces (400 beyond): 1000 `include` plus `exclude` entries, 64 `contained` groups, 256 `valueSet` references. An intersection (`,`) is flattened into `include` entries while that stays within 64 entries and 64 filters plus `^(valueSet)` each; otherwise its operands are evaluated through `contained` groups. Operands without a code system then take the only one the others name, provided one of those operands lies wholly in it (`(system)a;^(valueSet)` does not); otherwise the answer is 400.
+- `$validate-code` over very large sets returns 422 `too-costly`.
+
+### Request Limits
+
+These apply to any `compose`, whether it comes from VCL, an inline ValueSet or a stored one:
+
+- Evaluating one ValueSet may read at most `HTS_MAX_COMPOSE_ROWS` rows (default 2,000,000) across its `include`, `exclude` and referenced value sets; beyond that the answer is 422 `too-costly`, with or without `count`. The set read for each `filter` counts, not only what is left once all of them are combined, and a clause that matches nothing counts as one row.
+- A value set referenced several times in one evaluation is read, and counted, once. The rows its later uses add are held to the same number separately.
+- `$validate-code` and `$batch-validate-code` may evaluate several value sets for one request. Together they may read 10 times `HTS_MAX_COMPOSE_ROWS`. A stored ValueSet that several of them use is loaded and counted once per request, as long as those kept for the request hold at most `HTS_MAX_COMPOSE_ROWS` rows together.
+- `$batch-validate-code` evaluates the ValueSet of the batch once for all the items that use it. When that is too costly, each of those items reports it (issue code `too-costly`); an item with a `url` or `valueSet` of its own is still answered, until the total above is spent.
+- `$batch-validate-code` accepts at most 10,000 `validation` parameters (400 beyond).
+
+On PostgreSQL the evaluated `compose` bodies kept in memory hold at most 2,000,000 rows together. That number is fixed: `HTS_MAX_COMPOSE_ROWS` does not change it.
 
 ### Check Concept Hierarchy
 

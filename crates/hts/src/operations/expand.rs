@@ -42,6 +42,7 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
+use futures::stream::{self, StreamExt};
 use helios_persistence::tenant::TenantContext;
 use serde_json::{Value, json};
 
@@ -329,6 +330,25 @@ fn first_in_level(level: &[ExpansionContains]) -> Vec<bool> {
         .collect()
 }
 
+/// Most per-system lookups one request keeps in flight. The caller chooses how
+/// many code systems a request names, and each lookup holds a pooled
+/// connection.
+const MAX_CONCURRENT_SYSTEM_LOOKUPS: usize = 8;
+
+type BoundedLookups<F> = stream::Collect<
+    stream::Buffered<stream::Iter<std::vec::IntoIter<F>>>,
+    Vec<<F as Future>::Output>,
+>;
+
+/// Runs `lookups`, at most [`MAX_CONCURRENT_SYSTEM_LOOKUPS`] at a time, and
+/// yields their results in the order given.
+fn join_bounded<F: Future>(lookups: impl IntoIterator<Item = F>) -> BoundedLookups<F> {
+    let lookups: Vec<F> = lookups.into_iter().collect();
+    stream::iter(lookups)
+        .buffered(MAX_CONCURRENT_SYSTEM_LOOKUPS)
+        .collect()
+}
+
 /// Resolve `is_abstract` / `inactive` flags on each expansion entry via a
 /// per-system batched lookup. Backends construct ExpansionContains entries
 /// with both flags as `None`; this fills them so $expand responses surface
@@ -359,7 +379,7 @@ fn populate_concept_flags<'a, B: TerminologyBackend>(
                 (system_owned, res)
             }
         });
-        let results = futures::future::join_all(queries).await;
+        let results = join_bounded(queries).await;
         let mut flag_map: HashMap<(String, String), crate::traits::ConceptExpansionFlags> =
             HashMap::new();
         for (system, flags_opt) in results {
@@ -416,7 +436,7 @@ fn populate_designations<'a, B: TerminologyBackend>(
                 (system_owned, res)
             }
         });
-        let results = futures::future::join_all(queries).await;
+        let results = join_bounded(queries).await;
         let mut map: HashMap<(String, String), Vec<ExpansionContainsDesignation>> = HashMap::new();
         for (system, ds_opt) in results {
             if let Some(ds) = ds_opt {
@@ -479,7 +499,7 @@ fn populate_properties<'a, B: TerminologyBackend>(
         let mut prop_types_by_system: HashMap<String, HashMap<String, String>> = HashMap::new();
         // Per-system: issue (property-values, CS-search) concurrently inside
         // each task via `tokio::join!`, and fan all per-system tasks out via
-        // `join_all` so multi-system VS expansions don't pay N×serialised
+        // `join_bounded` so multi-system VS expansions don't pay N×serialised
         // round-trips. Same correctness: the order of insertion into the
         // shared HashMaps is irrelevant — keys uniquely identify each entry.
         let queries = by_system.iter().map(|(system, codes)| {
@@ -501,7 +521,7 @@ fn populate_properties<'a, B: TerminologyBackend>(
                 (system_owned, pv_res.ok(), cs_res.ok())
             }
         });
-        let results = futures::future::join_all(queries).await;
+        let results = join_bounded(queries).await;
         for (system, pv_opt, cs_opt) in results {
             if let Some(props) = pv_opt {
                 for (code, list) in props {
@@ -2776,16 +2796,11 @@ async fn process_expand_inner<B: TerminologyBackend>(
     use std::collections::HashMap;
     let mut cs_by_url: HashMap<String, Option<Value>> = HashMap::new();
     {
-        // Collect systems from expansion items first.
-        let mut systems: Vec<String> = resp.contains.iter().map(|c| c.system.clone()).fold(
-            Vec::<String>::new(),
-            |mut acc, s| {
-                if !acc.contains(&s) {
-                    acc.push(s);
-                }
-                acc
-            },
-        );
+        // Collect systems from expansion items first. The set also bounds the
+        // cost of removing duplicates: an inline compose can name a different
+        // system in each of its clauses.
+        let mut systems: std::collections::BTreeSet<String> =
+            resp.contains.iter().map(|c| c.system.clone()).collect();
         // Also add systems from compose.include[] so that empty expansions
         // (e.g. count=0 or filter matched nothing) still populate cs_by_url,
         // enabling used-codesystem to carry the |version suffix.
@@ -2797,18 +2812,13 @@ async fn process_expand_inner<B: TerminologyBackend>(
             {
                 for inc in includes {
                     if let Some(sys) = inc.get("system").and_then(|s| s.as_str()) {
-                        let s = sys.to_string();
-                        if !systems.contains(&s) {
-                            systems.push(s);
-                        }
+                        systems.insert(sys.to_string());
                     }
                 }
             }
         }
-        systems.sort();
-        // Fan out per-system CS searches concurrently so total latency is
-        // O(1) round-trip instead of O(N). For VSAC's typical 5+ systems
-        // this collapses ~50ms of serialised waits into ~10ms.
+        // Fan out per-system CS searches concurrently: for VSAC's typical 5+
+        // systems this collapses ~50ms of serialised waits into ~10ms.
         let cs_searches = systems.iter().map(|system_url| {
             let url = system_url.clone();
             let backend = state.backend();
@@ -2829,7 +2839,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 (url, cs)
             }
         });
-        for (url, cs) in futures::future::join_all(cs_searches).await {
+        for (url, cs) in join_bounded(cs_searches).await {
             cs_by_url.insert(url, cs);
         }
     }
@@ -4864,6 +4874,35 @@ pub async fn get_expand_by_id<B: TerminologyBackend>(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn bounded_lookups_keep_their_order_and_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let lookups = (0..100usize).map(|i| {
+            let (running, peak) = (&running, &peak);
+            async move {
+                peak.fetch_max(
+                    running.fetch_add(1, Ordering::Relaxed) + 1,
+                    Ordering::Relaxed,
+                );
+                // Later lookups finish first within a window.
+                for _ in 0..(8 - i % 8) {
+                    tokio::task::yield_now().await;
+                }
+                running.fetch_sub(1, Ordering::Relaxed);
+                i
+            }
+        });
+        let results = super::join_bounded(lookups).await;
+        assert_eq!(results, (0..100).collect::<Vec<_>>());
+        assert_eq!(
+            peak.load(Ordering::Relaxed),
+            super::MAX_CONCURRENT_SYSTEM_LOOKUPS
+        );
+    }
 
     #[test]
     fn negative_cache_does_not_remember_an_oversized_key() {

@@ -407,12 +407,11 @@ async fn vcl_validate_code_malformed_is_400() {
 
 // ── $batch-validate-code ───────────────────────────────────────────────────────
 
-#[cfg(feature = "sqlite")]
-#[tokio::test]
-async fn vcl_batch_validate_code_uses_batch_level_url() {
-    let app = app().await;
-    let url = vcl_url(&format!("({SYS})concept<<limb"));
-    let validation = |code: &str| {
+/// Validates `codes` of the anatomy system against `expr`, given as the
+/// batch-level `url`.
+async fn batch_validate(app: &TestApp, expr: &str, codes: &[&str]) -> (StatusCode, Value) {
+    let mut parameter = vec![json!({ "name": "url", "valueUri": vcl_url(expr) })];
+    parameter.extend(codes.iter().map(|code| {
         json!({
             "name": "validation",
             "resource": {
@@ -423,18 +422,18 @@ async fn vcl_batch_validate_code_uses_batch_level_url() {
                 ]
             }
         })
-    };
-    let body = json!({
-        "resourceType": "Parameters",
-        "parameter": [
-            { "name": "url", "valueUri": url },
-            validation("arm"),
-            validation("head")
-        ]
-    });
-    let (status, out) = app
-        .post_fhir("/ValueSet/$batch-validate-code", body.to_string())
-        .await;
+    }));
+    let body = json!({ "resourceType": "Parameters", "parameter": parameter });
+    app.post_fhir("/ValueSet/$batch-validate-code", body.to_string())
+        .await
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn vcl_batch_validate_code_uses_batch_level_url() {
+    let app = app().await;
+    let expr = format!("({SYS})concept<<limb");
+    let (status, out) = batch_validate(&app, &expr, &["arm", "head"]).await;
     assert_eq!(status, StatusCode::OK, "{out}");
     let results: Vec<Option<bool>> = out["parameter"]
         .as_array()
@@ -447,10 +446,10 @@ async fn vcl_batch_validate_code_uses_batch_level_url() {
 
 // ── Oversized expressions (#3984) ──────────────────────────────────────────────
 //
-// Each expression below fits in the 64 KiB expression limit but used to make
-// the translator do work out of proportion to the request: a cross product
-// materialised before its size check, or a flat ',' chain re-copied at every
-// operand. They are now refused with a 400 before any backend work.
+// Each expression below fits in the 64 KiB expression limit but is large enough
+// that translating or evaluating it naively takes work out of proportion to the
+// request. Those whose value set stays within the translator's limits are
+// answered; the others are refused with a 400 before any backend work.
 
 /// `(term;term;…)`: `n` copies of `term` in one parenthesised ';' list.
 fn union_of(term: &str, n: usize) -> String {
@@ -478,25 +477,7 @@ async fn assert_refused_everywhere(app: &TestApp, expr: &str, needle: &str) {
     assert_eq!(body["resourceType"], "OperationOutcome", "{body}");
     assert!(issue_text(&body).contains(needle), "{body}");
 
-    let body = json!({
-        "resourceType": "Parameters",
-        "parameter": [
-            { "name": "url", "valueUri": vcl_url(expr) },
-            {
-                "name": "validation",
-                "resource": {
-                    "resourceType": "Parameters",
-                    "parameter": [
-                        { "name": "system", "valueUri": SYS },
-                        { "name": "code", "valueCode": "arm" }
-                    ]
-                }
-            }
-        ]
-    });
-    let (status, out) = app
-        .post_fhir("/ValueSet/$batch-validate-code", body.to_string())
-        .await;
+    let (status, out) = batch_validate(app, expr, &["arm"]).await;
     assert_eq!(
         status,
         StatusCode::BAD_REQUEST,
@@ -508,22 +489,51 @@ async fn assert_refused_everywhere(app: &TestApp, expr: &str, needle: &str) {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
-async fn vcl_expand_oversized_operand_list_is_400() {
-    use helios_hts::vcl::MAX_LIST_OPERANDS;
+async fn vcl_expand_too_many_compose_entries_is_400() {
     let app = app().await;
-
-    let at_limit = format!("({SYS})({})", vec!["arm"; MAX_LIST_OPERANDS].join(";"));
-    assert_eq!(expand_codes(&app, &at_limit).await, ["arm"]);
-
-    for sep in [";", ","] {
-        let over = format!("({SYS})({})", vec!["arm"; MAX_LIST_OPERANDS + 1].join(sep));
-        assert_refused_everywhere(&app, &over, "operands").await;
-    }
+    let expr = format!("({SYS}){}", union_of("*", 1001));
+    assert_refused_everywhere(&app, &expr, "more than 1000 include and exclude entries").await;
 }
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
-async fn vcl_expand_oversized_intersection_of_filter_groups_is_400() {
+async fn vcl_expand_long_code_system_uri_is_400() {
+    // The value set would repeat the URI in every include.
+    let app = app().await;
+    let system = format!("http://{}", "s".repeat(32 * 1024));
+    let expr = format!("({system}){}", union_of("*", 1000));
+    assert_refused_everywhere(
+        &app,
+        &expr,
+        "at position 2: code system URI exceeds the maximum length of 2048 bytes",
+    )
+    .await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn vcl_expand_large_union_of_codes_is_answered() {
+    // Codes of one system share one include, whatever their number.
+    let app = app().await;
+    let expr = format!("({SYS}){}", union_of("arm", 6500));
+    assert_eq!(expand_codes(&app, &expr).await, ["arm"]);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn vcl_expand_long_filter_chain_is_answered() {
+    // More filters than one include may carry: split into contained groups.
+    let app = app().await;
+    let expr = format!(
+        "({SYS})({},paired=true)",
+        vec!["region=upper"; 64].join(",")
+    );
+    assert_eq!(expand_codes(&app, &expr).await, ["arm"]);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn vcl_expand_oversized_intersection_without_a_system_is_400() {
     // The issue's first example: two groups of thousands of filters with no
     // system. Their cross product (millions of includes) is never built; the
     // groups are kept apart and rejected for lacking a code system.
@@ -540,12 +550,12 @@ async fn vcl_expand_oversized_chain_of_value_set_operands_is_400() {
     // `^(vs)` operands, each a 1 x 1 product.
     let app = app().await;
     let terms: Vec<String> = (1..=4000).map(|i| format!("^(a:{i:04})")).collect();
-    assert_refused_everywhere(&app, &terms.join(","), "too large to evaluate").await;
+    assert_refused_everywhere(&app, &terms.join(","), "more than 256 valueSet references").await;
 }
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
-async fn vcl_expand_oversized_intersection_with_a_system_is_hoisted() {
+async fn vcl_expand_oversized_intersection_with_a_system_is_answered() {
     // With a code system the same shape is still answered: the groups are
     // evaluated separately instead of as a cross product.
     let app = app().await;

@@ -47,8 +47,8 @@ use crate::error::HtsError;
 use crate::operations::params::find_str_param;
 
 pub use parser::{
-    Expr, ExprKind, Filter, FilterOp, FilterValue, MAX_EXPRESSION_LEN, MAX_LIST_OPERANDS,
-    MAX_NESTING_DEPTH, UriRef, VclError, parse,
+    Expr, ExprKind, Filter, FilterOp, FilterValue, MAX_EXPRESSION_LEN, MAX_NESTING_DEPTH, UriRef,
+    VclError, parse,
 };
 pub use translate::{MAX_REF_DEPTH, to_value_set};
 

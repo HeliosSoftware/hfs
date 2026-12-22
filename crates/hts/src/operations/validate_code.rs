@@ -3707,6 +3707,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
     vs_resource: Value,
+    shared: Option<&SharedExpansion>,
 ) -> Result<Value, HtsError> {
     let ctx = TenantContext::system();
 
@@ -3897,7 +3898,10 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
         system_version_defaults: std::collections::HashMap::new(),
         default_value_set_versions: std::collections::HashMap::new(),
     };
-    let expansion = ValueSetOperations::expand(state.backend(), &ctx, expand_req).await?;
+    let expansion = match shared {
+        Some(shared) => shared.get_or_expand(state, &ctx, expand_req).await?,
+        None => Arc::new(ValueSetOperations::expand(state.backend(), &ctx, expand_req).await?),
+    };
 
     // Try each coding attempt (first-to-last for CodeableConcept) until one
     // is found in the inline VS expansion.
@@ -4175,13 +4179,60 @@ pub(crate) async fn process_vs_validate_code<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
-    process_vs_validate_code_selected(state, params, None).await
+    process_vs_validate_code_selected(state, params, None, None).await
+}
+
+/// [`process_vs_validate_code`] for an item of a batch that is validated
+/// against the batch's own ValueSet. `params` carry it as `valueSet` and name
+/// no other value set.
+pub(crate) async fn process_vs_validate_code_shared<B: TerminologyBackend>(
+    state: &AppState<B>,
+    params: Vec<Value>,
+    shared: &SharedExpansion,
+) -> Result<Value, HtsError> {
+    process_vs_validate_code_selected(state, params, None, Some(shared)).await
+}
+
+/// The expansion of an inline ValueSet that several validations of one
+/// request use, evaluated by the first of them.
+#[derive(Default)]
+pub(crate) struct SharedExpansion {
+    /// Also set when the expansion is too costly: evaluating it again would
+    /// read as many rows to be refused again.
+    outcome: std::sync::OnceLock<Result<Arc<crate::types::ExpandResponse>, String>>,
+}
+
+impl SharedExpansion {
+    async fn get_or_expand<B: TerminologyBackend>(
+        &self,
+        state: &AppState<B>,
+        ctx: &TenantContext,
+        request: crate::types::ExpandRequest,
+    ) -> Result<Arc<crate::types::ExpandResponse>, HtsError> {
+        if let Some(outcome) = self.outcome.get() {
+            return outcome.clone().map_err(HtsError::TooCostly);
+        }
+        let outcome = ValueSetOperations::expand(state.backend(), ctx, request)
+            .await
+            .map(Arc::new);
+        match &outcome {
+            Ok(expansion) => {
+                let _ = self.outcome.set(Ok(Arc::clone(expansion)));
+            }
+            Err(HtsError::TooCostly(message)) => {
+                let _ = self.outcome.set(Err(message.clone()));
+            }
+            Err(_) => {}
+        }
+        outcome
+    }
 }
 
 async fn process_vs_validate_code_selected<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
     instance: Option<&Value>,
+    shared: Option<&SharedExpansion>,
 ) -> Result<Value, HtsError> {
     super::params::ensure_value_set_scalar_params_within_limit(&params)?;
     // ── Handler-level response cache (VS path) ───────────────────────────────
@@ -4222,7 +4273,11 @@ async fn process_vs_validate_code_selected<B: TerminologyBackend>(
     );
     // Taken before the store is read; see `CacheEpoch`.
     let epoch = state.cache_epoch();
-    let result = process_vs_validate_code_inner(state, params, instance).await;
+    // The codings of a codeableConcept are validated one by one.
+    let result = crate::backends::request_rows::with_total(process_vs_validate_code_inner(
+        state, params, instance, shared,
+    ))
+    .await;
     if let (Ok(value), Some(key)) = (&result, cache_key) {
         validate_code_cache_put(
             &state.vs_validate_code_handler_cache,
@@ -4292,6 +4347,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
     instance: Option<&Value>,
+    shared: Option<&SharedExpansion>,
 ) -> Result<Value, HtsError> {
     // ValueSet/$validate-code accepts either `url` (canonical URL of a stored
     // ValueSet) or `valueSet` (an inline ValueSet resource). The IG
@@ -4340,7 +4396,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                     return Ok(unresolved_import_response(&params, &unresolved));
                 }
             }
-            return process_inline_vs_validate_code(state, params, vs_resource).await;
+            return process_inline_vs_validate_code(state, params, vs_resource, shared).await;
         }
     }
     // ValueSet/$validate-code requires `url` (the ValueSet canonical URL) when
@@ -4421,7 +4477,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 {
                     return Ok(unresolved_import_response(&params, &unresolved_vs_url));
                 }
-                return process_inline_vs_validate_code(state, params, vs).await;
+                return process_inline_vs_validate_code(state, params, vs, None).await;
             }
         }
     }
@@ -6370,7 +6426,7 @@ pub async fn vs_validate_by_id_post<B: TerminologyBackend>(
     let mut params = instance_validate_params(raw_params, &instance)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code_selected(&state, params, Some(&instance)).await?,
+        process_vs_validate_code_selected(&state, params, Some(&instance), None).await?,
         format,
     ))
 }
@@ -6394,7 +6450,7 @@ pub async fn get_vs_validate_by_id<B: TerminologyBackend>(
     let mut params = instance_validate_params(params, &instance)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code_selected(&state, params, Some(&instance)).await?,
+        process_vs_validate_code_selected(&state, params, Some(&instance), None).await?,
         format,
     ))
 }

@@ -41,9 +41,10 @@ use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::backends::compose_budget::{MAX_REFERENCE_DEPTH, RowBudget, stored_expansion_key};
 use crate::backends::hierarchy::ConceptKey;
 use crate::ecl;
 use crate::error::HtsError;
@@ -517,6 +518,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         let backend = self.clone();
 
         let probe_url_inner = probe_url_short_owned.clone();
+        let budget = RowBudget::new(self.max_compose_rows);
         super::request_blocking(move || {
             let probe_t_in_blocking = std::time::Instant::now();
             let probe_pre_spawn_ms =
@@ -593,7 +595,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 // `compose.include[].valueSet[]` lookup can find `#contained`
                 // refs in the request body and `tx-resource` shadowed VS bodies.
                 let mut inline_ctx =
-                    InlineResolutionContext::from_inline(Some(&vs_resource), &req.tx_resources);
+                    InlineResolutionContext::from_inline(Some(&vs_resource), &req.tx_resources, budget);
                 inline_ctx
                     .force_system_versions
                     .clone_from(&req.force_system_versions);
@@ -620,6 +622,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         compose,
                         filter,
                         limit_hint,
+                        &inline_ctx.budget,
                         &mut warnings,
                         Some((&prop_key, &property_result_cache)),
                         Some((&plain_key, &plain_fts_cache)),
@@ -751,6 +754,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 compose,
                                 count as usize,
                                 bfs_offset,
+                                &inline_ctx.budget,
                                 &mut warnings,
                             )? {
                                 return Ok(ExpandResponse {
@@ -971,6 +975,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                             &compose,
                                             filter,
                                             limit_hint,
+                                            &budget,
                                             &mut warnings,
                                             Some((&prop_key, &property_result_cache)),
                                             Some((&plain_key, &plain_fts_cache)),
@@ -984,6 +989,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                             &req.force_system_versions,
                                             &req.system_version_defaults,
                                             &req.default_value_set_versions,
+                                            &budget,
                                         )?
                                     }
                                 } else {
@@ -995,6 +1001,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                         &req.force_system_versions,
                                         &req.system_version_defaults,
                                         &req.default_value_set_versions,
+                                        &budget,
                                     )?
                                 }
                             } else {
@@ -1006,6 +1013,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                     &req.force_system_versions,
                                     &req.system_version_defaults,
                                     &req.default_value_set_versions,
+                                    &budget,
                                 )?
                             };
                             // Cache only when no version overrides were
@@ -1039,6 +1047,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 &req.force_system_versions,
                                 &req.system_version_defaults,
                                 &req.default_value_set_versions,
+                                &budget,
                             )?
                         } else {
                             cached
@@ -1388,6 +1397,11 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         let backend = self.clone();
         let cache_key_owned = cache_key.clone();
         let validate_cache = self.validate_code_response_cache().clone();
+        let budget = RowBudget::new(self.max_compose_rows);
+        // Taken before the store is read.
+        let generation = self
+            .store_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
 
         super::request_blocking(move || {
             // Inner closure so we can capture the assembled response on every
@@ -1436,8 +1450,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     req.date.as_deref(),
                 )
             };
-            let (all_codes, compose_json_for_version): (Vec<ExpansionContains>, Option<String>) =
-                match resolution {
+            let (all_codes, compose_json_for_version): (
+                Arc<Vec<ExpansionContains>>,
+                Option<String>,
+            ) = match resolution {
                     Ok((vs_id, compose_json)) => {
                         if let Some(response) = crate::bcp13::validate_stored_mimetypes_code(
                             &url,
@@ -1456,6 +1472,15 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             }
                         }
                         let saved = compose_json.clone();
+                        let stored_key = stored_expansion_key(
+                            generation,
+                            &vs_id,
+                            &req.default_value_set_versions,
+                        );
+                        let codes = if let Some(codes) = budget.stored(&stored_key) {
+                            codes
+                        } else {
+                        budget.ensure_request_rows_left()?;
                         // Bypass the `value_set_expansions` cache when the
                         // compose describes a multi-version overload — the
                         // legacy PRIMARY KEY `(vs_id, system_url, code)`
@@ -1496,6 +1521,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 &std::collections::HashMap::new(),
                                 &std::collections::HashMap::new(),
                                 &req.default_value_set_versions,
+                                &budget,
                             ) {
                                 Ok(c) => c,
                                 Err(HtsError::NotFound(msg))
@@ -1510,7 +1536,12 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             }
                             codes
                         } else {
+                            budget.charge_request(cached.len())?;
                             cached
+                        };
+                        let codes = Arc::new(codes);
+                        budget.keep_stored(stored_key, &codes);
+                        codes
                         };
                         (codes, saved)
                     }
@@ -2631,11 +2662,13 @@ fn expand_inline_plain_fts(
 /// evaluated by `apply_compose_filters` and the text filter is then applied in
 /// Rust over the (already bounded) result set.  Explicit `concept[]` lists are
 /// also filtered in Rust since they are already small.
+#[allow(clippy::too_many_arguments)]
 fn expand_inline_filtered(
     conn: &Connection,
     compose: &serde_json::Value,
     text_filter: &str,
     limit_hint: Option<usize>,
+    budget: &RowBudget,
     warnings: &mut Vec<String>,
     prop_cache: Option<(&str, &super::PropertyResultCache)>,
     plain_fts_cache: Option<(&str, &super::PlainFtsCache)>,
@@ -2721,6 +2754,7 @@ fn expand_inline_filtered(
                 );
                 tracing::warn!(%system_url, "{msg}");
                 warnings.push(msg);
+                budget.charge(0)?;
                 continue;
             }
         };
@@ -2796,12 +2830,14 @@ fn expand_inline_filtered(
                 &filter_lower,
                 limit_hint,
             )?;
+            budget.charge(candidates.len())?;
             if !candidates.is_empty() {
                 candidates = apply_compose_filters_to_candidates(
                     conn,
                     &system_id,
                     compose_filters,
                     candidates,
+                    budget,
                 )?;
                 sort_typeahead_candidates(&mut candidates, &filter_lower);
                 results.extend(candidates);
@@ -2810,7 +2846,7 @@ fn expand_inline_filtered(
         }
 
         if let Some(filter_result) =
-            apply_compose_filters(conn, system_url, &system_id, inc, sql_text)?
+            apply_compose_filters(conn, system_url, &system_id, inc, sql_text, budget)?
         {
             // sql_text.is_some(): SQL already applied the text filter via instr().
             // all_prop_cacheable: accumulate the full unfiltered set; text filter
@@ -2830,6 +2866,7 @@ fn expand_inline_filtered(
             }
         } else if let Some(explicit_codes) = inc["concept"].as_array() {
             // Explicit code list — filter in Rust (bounded by the list length).
+            budget.charge(explicit_codes.len())?;
             let mut stmt = conn
                 .prepare_cached("SELECT display FROM concepts WHERE system_id = ?1 AND code = ?2")
                 .map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -2912,6 +2949,7 @@ fn expand_inline_filtered(
                     .map_err(|e| HtsError::StorageError(e.to_string()))?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| HtsError::StorageError(e.to_string()))?;
+                budget.charge(rows.len())?;
                 results.extend(rows);
             } else {
                 let per_sys_limit =
@@ -2948,6 +2986,7 @@ fn expand_inline_filtered(
                     .map_err(|e| HtsError::StorageError(e.to_string()))?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| HtsError::StorageError(e.to_string()))?;
+                budget.charge(rows.len())?;
                 results.extend(rows);
             }
         }
@@ -2982,7 +3021,7 @@ fn expand_inline_filtered(
 /// expanded so a self-reference such as
 /// `vs1.compose.include.valueSet = ["vs1"]` does not infinite-loop. The
 /// depth counter is enforced separately by `compute_expansion_depth_inner`.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct InlineResolutionContext<'a> {
     contained: Vec<&'a serde_json::Value>,
     tx_resources: Vec<&'a serde_json::Value>,
@@ -3008,13 +3047,31 @@ struct InlineResolutionContext<'a> {
     /// `VALUESET_CIRCULAR_REFERENCE` outcome instead of swallowing it
     /// as a warning.  `None` outside any exclude path.
     exclude_chain: Option<(String, Vec<String>)>,
+    /// Rows read so far and references resolved so far. Clones of the
+    /// context share both.
+    budget: RowBudget,
 }
 
 impl<'a> InlineResolutionContext<'a> {
+    /// A context without inline resources or version pins.
+    fn new(budget: RowBudget) -> Self {
+        Self {
+            contained: Vec::new(),
+            tx_resources: Vec::new(),
+            visited: std::collections::BTreeSet::new(),
+            force_system_versions: std::collections::HashMap::new(),
+            system_version_defaults: std::collections::HashMap::new(),
+            default_value_set_versions: std::collections::HashMap::new(),
+            exclude_chain: None,
+            budget,
+        }
+    }
+
     /// Build a context from an inline ValueSet body and an optional tx-resource list.
     fn from_inline(
         inline_vs: Option<&'a serde_json::Value>,
         tx_resources: &'a [serde_json::Value],
+        budget: RowBudget,
     ) -> Self {
         let contained = inline_vs
             .and_then(|vs| vs.get("contained"))
@@ -3028,11 +3085,7 @@ impl<'a> InlineResolutionContext<'a> {
         Self {
             contained,
             tx_resources: tx_refs,
-            visited: std::collections::BTreeSet::new(),
-            force_system_versions: std::collections::HashMap::new(),
-            system_version_defaults: std::collections::HashMap::new(),
-            default_value_set_versions: std::collections::HashMap::new(),
-            exclude_chain: None,
+            ..Self::new(budget)
         }
     }
 
@@ -3114,6 +3167,28 @@ impl<'a> InlineResolutionContext<'a> {
     }
 }
 
+/// Like [`compute_expansion_with_ctx`] but seeds the resolution context with the
+/// request's `force-system-version` / `system-version` overrides so they
+/// apply transitively through any nested `compose.include[].valueSet[]`
+/// references encountered during the expansion.
+#[allow(clippy::too_many_arguments)]
+fn compute_expansion_with_versions(
+    backend: &SqliteTerminologyBackend,
+    conn: &Connection,
+    compose_json: Option<&str>,
+    warnings: &mut Vec<String>,
+    force: &std::collections::HashMap<String, String>,
+    defaults: &std::collections::HashMap<String, String>,
+    default_vs_versions: &std::collections::HashMap<String, String>,
+    budget: &RowBudget,
+) -> Result<Vec<ExpansionContains>, HtsError> {
+    let mut ctx = InlineResolutionContext::new(budget.clone());
+    ctx.force_system_versions = force.clone();
+    ctx.system_version_defaults = defaults.clone();
+    ctx.default_value_set_versions = default_vs_versions.clone();
+    compute_expansion_with_ctx(backend, conn, compose_json, warnings, &ctx)
+}
+
 /// Compute an expansion from the raw `compose_json`.
 ///
 /// Supports:
@@ -3124,44 +3199,8 @@ impl<'a> InlineResolutionContext<'a> {
 ///   the include's local conditions; multiple entries are intersected.
 /// - `compose.exclude[]` — removes the (system, code) pairs that match the
 ///   same conditions, including `valueSet[]` references.
-#[allow(dead_code)]
-fn compute_expansion(
-    backend: &SqliteTerminologyBackend,
-    conn: &Connection,
-    compose_json: Option<&str>,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<ExpansionContains>, HtsError> {
-    compute_expansion_with_ctx(
-        backend,
-        conn,
-        compose_json,
-        warnings,
-        &InlineResolutionContext::default(),
-    )
-}
-
-/// Like [`compute_expansion`] but seeds the resolution context with the
-/// request's `force-system-version` / `system-version` overrides so they
-/// apply transitively through any nested `compose.include[].valueSet[]`
-/// references encountered during the expansion.
-fn compute_expansion_with_versions(
-    backend: &SqliteTerminologyBackend,
-    conn: &Connection,
-    compose_json: Option<&str>,
-    warnings: &mut Vec<String>,
-    force: &std::collections::HashMap<String, String>,
-    defaults: &std::collections::HashMap<String, String>,
-    default_vs_versions: &std::collections::HashMap<String, String>,
-) -> Result<Vec<ExpansionContains>, HtsError> {
-    let mut ctx = InlineResolutionContext::default();
-    ctx.force_system_versions = force.clone();
-    ctx.system_version_defaults = defaults.clone();
-    ctx.default_value_set_versions = default_vs_versions.clone();
-    compute_expansion_with_ctx(backend, conn, compose_json, warnings, &ctx)
-}
-
-/// Variant of [`compute_expansion`] that threads an inline-resolution context
-/// through nested `compose.include[].valueSet[]` lookups.
+///
+/// `ctx` is threaded through nested `compose.include[].valueSet[]` lookups.
 fn compute_expansion_with_ctx(
     backend: &SqliteTerminologyBackend,
     conn: &Connection,
@@ -3169,6 +3208,7 @@ fn compute_expansion_with_ctx(
     warnings: &mut Vec<String>,
     ctx: &InlineResolutionContext<'_>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
+    ctx.budget.ensure_request_rows_left()?;
     compute_expansion_depth_inner(backend, conn, compose_json, warnings, 0, ctx)
 }
 
@@ -3179,6 +3219,11 @@ fn compute_expansion_with_ctx(
 /// The visited-URL set guards against cycles (e.g. `vsA` references `vsB`
 /// which references `vsA`); a re-entry pushes a `vs-invalid` warning instead
 /// of recursing.
+///
+/// A reference resolved before in the same evaluation is answered from
+/// `ctx.budget`, without reading its rows again. One that added a warning is
+/// resolved each time, so that the warning is repeated and a cycle is judged
+/// from where the reference is made.
 fn expand_vs_reference(
     backend: &SqliteTerminologyBackend,
     conn: &Connection,
@@ -3186,7 +3231,7 @@ fn expand_vs_reference(
     warnings: &mut Vec<String>,
     depth: u8,
     ctx: &InlineResolutionContext<'_>,
-) -> Result<Vec<ExpansionContains>, HtsError> {
+) -> Result<Arc<Vec<ExpansionContains>>, HtsError> {
     if ctx.visited.contains(ref_url) {
         // When the cycle is detected while resolving an `exclude.valueSet[]`
         // reference, the FHIR IG `big/expand-circle` outcome fixture expects a
@@ -3215,9 +3260,37 @@ fn expand_vs_reference(
         warnings.push(format!(
             "Cyclic ValueSet reference detected for {ref_url}; excluded from expansion (vs-invalid)"
         ));
-        return Ok(vec![]);
+        ctx.budget.charge(0)?;
+        return Ok(Arc::default());
     }
 
+    if let Some(known) = ctx.budget.reuse_reference(ref_url, depth)? {
+        return Ok(known);
+    }
+    let warnings_before = warnings.len();
+    let outer = ctx.budget.enter_reference(depth);
+    let codes = Arc::new(resolve_vs_reference(
+        backend, conn, ref_url, warnings, depth, ctx,
+    )?);
+    if codes.is_empty() {
+        ctx.budget.charge(0)?;
+    }
+    let complete = warnings.len() == warnings_before;
+    ctx.budget
+        .keep_reference(ref_url, depth, outer, &codes, complete);
+    Ok(codes)
+}
+
+/// Resolves a reference for [`expand_vs_reference`], which has checked that
+/// `ref_url` is not being resolved already.
+fn resolve_vs_reference(
+    backend: &SqliteTerminologyBackend,
+    conn: &Connection,
+    ref_url: &str,
+    warnings: &mut Vec<String>,
+    depth: u8,
+    ctx: &InlineResolutionContext<'_>,
+) -> Result<Vec<ExpansionContains>, HtsError> {
     let mut child_ctx = ctx.clone();
     child_ctx.visited.insert(ref_url.to_owned());
     // Extend the exclude chain (if any) so a downstream cycle detected during
@@ -3265,6 +3338,7 @@ fn expand_vs_reference(
         Ok((ref_vs_id, ref_compose)) => {
             let cached = fetch_cache(conn, &ref_vs_id)?;
             if !cached.is_empty() {
+                ctx.budget.charge(cached.len())?;
                 return Ok(cached);
             }
             // Recurse with the child context so further refs inside the
@@ -3353,14 +3427,32 @@ fn compute_expansion_depth_inner(
     let any_vs_ref = includes
         .iter()
         .any(|inc| inc["valueSet"].as_array().is_some_and(|a| !a.is_empty()));
-    let mut included: Vec<ExpansionContains> = if !any_vs_ref {
-        if let Some(result) = try_multi_include_property_only(conn, includes, warnings)? {
-            result
-        } else {
-            expand_includes_per_clause(backend, conn, includes, warnings, depth, ctx)?
-        }
+    let union_system = if any_vs_ref {
+        None
     } else {
-        expand_includes_per_clause(backend, conn, includes, warnings, depth, ctx)?
+        multi_include_property_system(includes)
+    };
+    let mut included: Vec<ExpansionContains> = match union_system {
+        Some(system_url) => {
+            if includes.iter().all(|inc| inc["version"].is_null()) {
+                expand_multi_include_property_only(
+                    conn,
+                    system_url,
+                    includes,
+                    &ctx.budget,
+                    warnings,
+                )?
+            } else {
+                // That query reads only one version of the system. Clause by
+                // clause a concept can be found twice; list it once as well.
+                let mut codes =
+                    expand_includes_per_clause(backend, conn, includes, warnings, depth, ctx)?;
+                let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+                codes.retain(|c| seen.insert((c.version.clone(), c.code.clone())));
+                codes
+            }
+        }
+        None => expand_includes_per_clause(backend, conn, includes, warnings, depth, ctx)?,
     };
 
     // Apply excludes — each clause may carry concept[], filter[], and/or
@@ -3479,11 +3571,13 @@ fn expand_includes_per_clause(
         // are intersected with the ref expansions. When the include has only
         // valueSet[] entries, the result is the intersection of the refs.
         if vs_refs_present {
-            if depth >= 4 {
+            ctx.budget.note_reference_depth(depth);
+            if depth >= MAX_REFERENCE_DEPTH {
                 warnings.push(
                     "Max ValueSet include depth (4) reached; skipping nested valueSet references"
                         .to_owned(),
                 );
+                ctx.budget.charge(0)?;
                 continue;
             }
 
@@ -3507,7 +3601,7 @@ fn expand_includes_per_clause(
                 };
                 let codes = expand_vs_reference(backend, conn, ref_url, warnings, depth, ctx)?;
                 let mut set: HashSet<(String, String)> = HashSet::new();
-                for c in codes {
+                for c in codes.iter() {
                     let key = (c.system.clone(), c.code.clone());
                     display_index
                         .entry(key.clone())
@@ -3545,6 +3639,7 @@ fn expand_includes_per_clause(
                     warnings,
                     &mut system_id_cache,
                     depth,
+                    &ctx.budget,
                 )?;
                 let mut bs: HashSet<(String, String)> = HashSet::new();
                 for c in &base_codes {
@@ -3585,8 +3680,15 @@ fn expand_includes_per_clause(
 
         // No `valueSet[]` reference on this include — fall through to the
         // local single-include expansion (system + concept + filter).
-        let local =
-            expand_single_include_local(backend, conn, inc, warnings, &mut system_id_cache, depth)?;
+        let local = expand_single_include_local(
+            backend,
+            conn,
+            inc,
+            warnings,
+            &mut system_id_cache,
+            depth,
+            &ctx.budget,
+        )?;
         included.extend(local);
     }
 
@@ -3598,7 +3700,8 @@ fn expand_includes_per_clause(
 /// references. Used both as the per-include path inside
 /// `expand_includes_per_clause` and as the "base set" computation when an
 /// include carries both local conditions and `valueSet[]` references that need
-/// to be intersected together.
+/// to be intersected together. Charges the rows it reads to `budget`.
+#[allow(clippy::too_many_arguments)]
 fn expand_single_include_local(
     backend: &SqliteTerminologyBackend,
     conn: &Connection,
@@ -3606,10 +3709,14 @@ fn expand_single_include_local(
     warnings: &mut Vec<String>,
     system_id_cache: &mut HashMap<String, (String, Option<String>)>,
     depth: u8,
+    budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let system_url = match inc["system"].as_str() {
         Some(s) if !s.is_empty() => s,
-        _ => return Ok(vec![]),
+        _ => {
+            budget.charge(0)?;
+            return Ok(vec![]);
+        }
     };
     let inc_version = inc["version"].as_str();
 
@@ -3664,12 +3771,14 @@ fn expand_single_include_local(
                 );
                 tracing::warn!(%system_url, ?inc_version, "{msg}");
                 warnings.push(msg);
+                budget.charge(0)?;
                 return Ok(vec![]);
             }
         },
     };
 
-    if let Some(mut filter_result) = apply_compose_filters(conn, system_url, &system_id, inc, None)?
+    if let Some(mut filter_result) =
+        apply_compose_filters(conn, system_url, &system_id, inc, None, budget)?
     {
         for item in &mut filter_result {
             item.version = cs_version.clone();
@@ -3780,6 +3889,7 @@ fn expand_single_include_local(
                 }
             }
         }
+        budget.charge(out.len())?;
         return Ok(out);
     }
 
@@ -3813,6 +3923,7 @@ fn expand_single_include_local(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
+    budget.charge(rows.len())?;
     Ok(rows)
 }
 
@@ -3871,11 +3982,13 @@ fn build_exclude_sets(
         let vs_refs_present = exc["valueSet"].as_array().is_some_and(|a| !a.is_empty());
 
         if vs_refs_present {
-            if depth >= 4 {
+            ctx.budget.note_reference_depth(depth);
+            if depth >= MAX_REFERENCE_DEPTH {
                 warnings.push(
                     "Max ValueSet exclude depth (4) reached; skipping nested valueSet references"
                         .to_owned(),
                 );
+                ctx.budget.charge(0)?;
                 continue;
             }
             let mut ref_sets: Vec<HashSet<(String, String)>> = Vec::new();
@@ -3895,10 +4008,10 @@ fn build_exclude_sets(
                 }
                 let resolved =
                     expand_vs_reference(backend, conn, ref_url, warnings, depth, &excl_ctx)?;
-                let mut set = HashSet::new();
-                for c in resolved {
-                    set.insert((c.system, c.code));
-                }
+                let set = resolved
+                    .iter()
+                    .map(|c| (c.system.clone(), c.code.clone()))
+                    .collect();
                 ref_sets.push(set);
             }
             let mut intersected: HashSet<(String, String)> = match ref_sets.first() {
@@ -3923,6 +4036,7 @@ fn build_exclude_sets(
                     warnings,
                     &mut system_id_cache,
                     depth,
+                    &ctx.budget,
                 )?;
                 let local_set: HashSet<(String, String)> =
                     local.into_iter().map(|c| (c.system, c.code)).collect();
@@ -3954,6 +4068,7 @@ fn build_exclude_sets(
             // the VS doesn't carry the `versionsMatch=false` extension that
             // turns whole-system version-aware exclude on.
             if let Some(codes) = exc["concept"].as_array() {
+                ctx.budget.charge(codes.len())?;
                 for entry in codes {
                     if let Some(code) = entry["code"].as_str() {
                         match &exc_version {
@@ -3980,8 +4095,15 @@ fn build_exclude_sets(
         // these codes that exist in v" rather than "remove only this code at
         // this version" — collapsed to version-blind by the caller unless
         // the VS sets versionsMatch=false.
-        let local =
-            expand_single_include_local(backend, conn, exc, warnings, &mut system_id_cache, depth)?;
+        let local = expand_single_include_local(
+            backend,
+            conn,
+            exc,
+            warnings,
+            &mut system_id_cache,
+            depth,
+            &ctx.budget,
+        )?;
         for c in local {
             match &exc_version {
                 Some(v) => {
@@ -4036,12 +4158,19 @@ fn build_exclude_sets(
 /// (O(depth × N_candidates)) rather than expanding the full subtree downward
 /// (O(N_descendants)).  For large hierarchies such as SNOMED CT this can reduce
 /// work from O(350 000) to O(50 × 15).
+///
+/// # Rows read
+///
+/// Every set read for a filter is charged to `budget`, and so is a candidate
+/// set each time a filter tests it. Once the intersection is empty the
+/// remaining filters read nothing; an invalid one is still reported.
 fn apply_compose_filters(
     conn: &Connection,
     system_url: &str,
     system_id: &str,
     inc: &serde_json::Value,
     text_filter: Option<&str>,
+    budget: &RowBudget,
 ) -> Result<Option<Vec<ExpansionContains>>, HtsError> {
     let filters_raw = match inc["filter"].as_array() {
         Some(f) if !f.is_empty() => f,
@@ -4190,6 +4319,9 @@ fn apply_compose_filters(
 
         let mut result: Option<Vec<ExpansionContains>> = None;
         for f in &property_filters {
+            if result.as_ref().is_some_and(Vec::is_empty) {
+                break;
+            }
             let property = f["property"].as_str().unwrap_or("");
             let value = f["value"].as_str().unwrap_or("");
             let concepts = query_subtree_with_property(
@@ -4202,6 +4334,7 @@ fn apply_compose_filters(
                 value,
                 text_filter,
             )?;
+            budget.charge(concepts.len())?;
             match result.as_mut() {
                 Some(prev) => {
                     let keep: HashSet<String> = concepts.iter().map(|c| c.code.clone()).collect();
@@ -4218,10 +4351,14 @@ fn apply_compose_filters(
 
     // ── Phase 1: property equality filters ────────────────────────────────────
     for f in &property_filters {
+        if result.as_ref().is_some_and(Vec::is_empty) {
+            break;
+        }
         let property = f["property"].as_str().unwrap_or("");
         let value = f["value"].as_str().unwrap_or("");
         any_filter_seen = true;
         let concepts = query_property_eq(conn, system_url, system_id, property, value)?;
+        budget.charge(concepts.len())?;
         match result.as_mut() {
             Some(prev) => {
                 let keep: HashSet<String> = concepts.iter().map(|c| c.code.clone()).collect();
@@ -4233,10 +4370,13 @@ fn apply_compose_filters(
 
     // ── Phase 1.2: `in` filters (multi-value, or on the concept identifier) ───
     for f in &property_in_filters {
+        if result.as_ref().is_some_and(Vec::is_empty) {
+            break;
+        }
         let property = f["property"].as_str().unwrap_or("");
         let value = f["value"].as_str().unwrap_or("");
         any_filter_seen = true;
-        let concepts = query_property_in(conn, system_url, system_id, property, value)?;
+        let concepts = query_property_in(conn, system_url, system_id, property, value, budget)?;
         match result.as_mut() {
             Some(prev) => {
                 let keep: HashSet<String> = concepts.iter().map(|c| c.code.clone()).collect();
@@ -4253,13 +4393,18 @@ fn apply_compose_filters(
     // (or absent entirely)". We compute that as: all concepts in the CS
     // MINUS those returned by `query_property_eq` for the same (prop, val).
     for f in &property_ne_filters {
+        if result.as_ref().is_some_and(Vec::is_empty) {
+            break;
+        }
         let property = f["property"].as_str().unwrap_or("");
         let value = f["value"].as_str().unwrap_or("");
         any_filter_seen = true;
         let excluded: HashSet<String> = if f["op"].as_str() == Some("not-in") {
-            query_property_in(conn, system_url, system_id, property, value)?
+            query_property_in(conn, system_url, system_id, property, value, budget)?
         } else {
-            query_property_eq(conn, system_url, system_id, property, value)?
+            let concepts = query_property_eq(conn, system_url, system_id, property, value)?;
+            budget.charge(concepts.len())?;
+            concepts
         }
         .into_iter()
         .map(|c| c.code)
@@ -4271,6 +4416,7 @@ fn apply_compose_filters(
             None => {
                 // No prior bounded set — start from the full CS and exclude.
                 let all = query_all_concepts_in_system(conn, system_url, system_id)?;
+                budget.charge(all.len())?;
                 let kept: Vec<ExpansionContains> = all
                     .into_iter()
                     .filter(|c| !excluded.contains(&c.code))
@@ -4300,12 +4446,14 @@ fn apply_compose_filters(
                 if prev.is_empty() {
                     continue;
                 }
+                budget.charge(prev.len())?;
                 let codes: Vec<String> = prev.iter().map(|c| c.code.clone()).collect();
                 let valid = batch_direct_children_in_set(conn, system_id, value, &codes)?;
                 prev.retain(|c| valid.contains(&c.code));
                 continue;
             }
             let children = query_direct_children(conn, system_url, system_id, value)?;
+            budget.charge(children.len())?;
             result = Some(children);
             continue;
         }
@@ -4319,6 +4467,9 @@ fn apply_compose_filters(
                 ));
             }
             any_filter_seen = true;
+            if result.as_ref().is_some_and(Vec::is_empty) {
+                continue;
+            }
             // Evaluate the closure on the AST rather than an `<< {value}` ECL
             // string so non-SNOMED codes (e.g. `E11.6`) survive (#2114).
             let closure: HashSet<String> = ecl::evaluate_hierarchy(
@@ -4330,10 +4481,12 @@ fn apply_compose_filters(
             .into_iter()
             .map(|c| c.code)
             .collect();
+            budget.charge(closure.len())?;
             match result.as_mut() {
                 Some(prev) => prev.retain(|c| !closure.contains(&c.code)),
                 None => {
                     let all = query_all_concepts_in_system(conn, system_url, system_id)?;
+                    budget.charge(all.len())?;
                     result = Some(
                         all.into_iter()
                             .filter(|c| !closure.contains(&c.code))
@@ -4384,6 +4537,7 @@ fn apply_compose_filters(
             if prev.is_empty() {
                 continue;
             }
+            budget.charge(prev.len())?;
             match (property_norm, op) {
                 ("concept", "is-a") => {
                     let codes: Vec<String> = prev.iter().map(|c| c.code.clone()).collect();
@@ -4413,6 +4567,7 @@ fn apply_compose_filters(
         // than full ECL evaluation which resolves the entire ancestor chain.
         if (property == "concept" || property == "code") && op == "generalizes" {
             let ancestors = query_ancestors_full(conn, system_url, system_id, value)?;
+            budget.charge(ancestors.len())?;
             match result.as_mut() {
                 Some(prev) => {
                     let keep: HashSet<String> = ancestors.iter().map(|c| c.code.clone()).collect();
@@ -4428,6 +4583,7 @@ fn apply_compose_filters(
             Some(hierarchy_op) => ecl::evaluate_hierarchy(conn, system_id, hierarchy_op, value)?,
             None => ecl::parse_and_evaluate(conn, system_id, value)?,
         };
+        budget.charge(resolved.len())?;
         let concepts: Vec<ExpansionContains> = resolved
             .into_iter()
             .map(|c| ExpansionContains {
@@ -4472,6 +4628,7 @@ fn apply_compose_filters(
             if prev.is_empty() {
                 continue;
             }
+            budget.charge(prev.len())?;
             if is_concept_prop(property) || property.is_empty() {
                 retain_regex_code_matches(prev, &regex)?;
             } else {
@@ -4500,7 +4657,7 @@ fn apply_compose_filters(
             continue;
         }
 
-        let concepts = query_regex_match(conn, system_url, system_id, property, value)?;
+        let concepts = query_regex_match(conn, system_url, system_id, property, value, budget)?;
         result = Some(concepts);
     }
 
@@ -4534,8 +4691,135 @@ fn is_property_only_include(inc: &serde_json::Value) -> bool {
         })
 }
 
+/// Most include clauses [`query_property_union`] joins into one query. SQLite
+/// refuses a compound SELECT of more than 500 terms.
+const MAX_PROPERTY_UNION_INCLUDES: usize = 100;
+
+/// Most filters in one such query. SQLite refuses an expression nested more
+/// than 1 000 deep, which one include reaches with 492 filters, and more than
+/// 32 766 parameters.
+const MAX_PROPERTY_UNION_FILTERS: usize = 400;
+
+/// The code system shared by two or more includes that all carry nothing but
+/// property-equality filters: the shape that
+/// [`expand_multi_include_property_only`] evaluates, unless one of them names a
+/// `version`. `None` for any other.
+fn multi_include_property_system(includes: &[serde_json::Value]) -> Option<&str> {
+    if includes.len() < 2 {
+        return None;
+    }
+    let system = includes[0]["system"].as_str().filter(|s| !s.is_empty())?;
+    includes
+        .iter()
+        .all(|inc| inc["system"].as_str() == Some(system) && is_property_only_include(inc))
+        .then_some(system)
+}
+
+/// The filters of one include clause.
+type PropertyFilters<'a> = &'a [serde_json::Value];
+
+/// Splits the filters of each include into the groups that
+/// [`query_property_union`] can answer in one query, in order. An include with
+/// too many filters for any query is a group of its own.
+fn property_union_groups<'a>(includes: &'a [serde_json::Value]) -> Vec<Vec<PropertyFilters<'a>>> {
+    let mut groups: Vec<Vec<PropertyFilters<'a>>> = Vec::new();
+    let mut filters_in_group = 0;
+    for inc in includes {
+        let filters = inc["filter"].as_array().map_or(&[][..], Vec::as_slice);
+        match groups.last_mut() {
+            Some(group)
+                if group.len() < MAX_PROPERTY_UNION_INCLUDES
+                    && filters_in_group + filters.len() <= MAX_PROPERTY_UNION_FILTERS =>
+            {
+                group.push(filters);
+                filters_in_group += filters.len();
+            }
+            _ => {
+                groups.push(vec![filters]);
+                filters_in_group = filters.len();
+            }
+        }
+    }
+    groups
+}
+
 /// Fast path for multi-include composes where every include uses the **same**
 /// CodeSystem and carries only property-equality (`op = "="`) filters.
+///
+/// Answers them with [`query_property_union`], in as many queries as the
+/// statement limits need. Concepts are merged by id, so each is listed once
+/// and in definition order however many queries there were.
+///
+/// `first_system` is what [`multi_include_property_system`] returned for
+/// `includes`.
+fn expand_multi_include_property_only(
+    conn: &Connection,
+    first_system: &str,
+    includes: &[serde_json::Value],
+    budget: &RowBudget,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ExpansionContains>, HtsError> {
+    let system_id = match resolve_system_id_cached(conn, first_system)? {
+        Some(id) => id,
+        None => {
+            let msg = format!(
+                "CodeSystem {first_system} was not found and has been excluded from the expansion"
+            );
+            tracing::warn!(%first_system, "{msg}");
+            warnings.push(msg);
+            budget.charge(0)?;
+            return Ok(vec![]);
+        }
+    };
+
+    let mut matched: BTreeMap<i64, (String, Option<String>)> = BTreeMap::new();
+    for group in property_union_groups(includes) {
+        let rows = match group.as_slice() {
+            // An include that needs several queries: the concepts found by all.
+            [filters] if filters.len() > MAX_PROPERTY_UNION_FILTERS => {
+                let mut parts = filters.chunks(MAX_PROPERTY_UNION_FILTERS);
+                let first = parts.next().unwrap_or_default();
+                let mut rows = query_property_union(conn, &system_id, &[first])?;
+                budget.charge(rows.len())?;
+                for part in parts {
+                    if rows.is_empty() {
+                        break;
+                    }
+                    let also = query_property_union(conn, &system_id, &[part])?;
+                    budget.charge(also.len())?;
+                    let ids: HashSet<i64> = also.into_iter().map(|(id, _)| id).collect();
+                    rows.retain(|(id, _)| ids.contains(id));
+                }
+                rows
+            }
+            group => {
+                let rows = query_property_union(conn, &system_id, group)?;
+                budget.charge(rows.len())?;
+                rows
+            }
+        };
+        matched.extend(rows);
+    }
+
+    Ok(matched
+        .into_values()
+        .map(|(code, display)| ExpansionContains {
+            system: first_system.to_owned(),
+            version: None,
+            code,
+            display,
+            is_abstract: None,
+            inactive: None,
+            designations: vec![],
+            properties: vec![],
+            extensions: vec![],
+            contains: vec![],
+        })
+        .collect())
+}
+
+/// The concepts (row id, then code and display) of `system_id` that carry
+/// every property of at least one of `includes`.
 ///
 /// Collapses all includes into a single query using a UNION of driver-+EXISTS
 /// sub-selects instead of N×M individual round-trips or an INTERSECT CTE
@@ -4544,8 +4828,8 @@ fn is_property_only_include(inc: &serde_json::Value) -> bool {
 /// numbered sequentially: ?1..?8 for the 4×2 filter params, ?9 for system_id):
 ///
 /// ```sql
-/// SELECT c.code, c.display FROM concepts c
-/// WHERE c.system_id = ?9
+/// SELECT c.id, c.code, c.display FROM concepts c
+/// WHERE +c.system_id = ?9
 /// AND c.id IN (
 ///     SELECT cp0.concept_id FROM concept_properties cp0
 ///     WHERE cp0.property = ?1 AND cp0.value = ?2
@@ -4562,118 +4846,66 @@ fn is_property_only_include(inc: &serde_json::Value) -> bool {
 /// The driver scan uses `idx_concept_properties_value(property, value, concept_id)`;
 /// each EXISTS check uses `idx_concept_properties_lookup(concept_id, property, value)`.
 /// No large temp sets are sorted — SQLite short-circuits EXISTS on the first hit.
+/// The `+` keeps SQLite from walking the whole system by its index, which it
+/// prefers to a lookup of each matched id until `ANALYZE` has run.
 ///
-/// Returns `None` when the fast path does not apply (single include, mixed
-/// systems, non-property filters, explicit concept lists, etc.) so the caller
-/// can fall back to the generic per-include loop.
-fn try_multi_include_property_only(
+/// The caller keeps `includes` within [`MAX_PROPERTY_UNION_INCLUDES`] and
+/// [`MAX_PROPERTY_UNION_FILTERS`]; each has at least one filter.
+#[allow(clippy::type_complexity)]
+fn query_property_union(
     conn: &Connection,
-    includes: &[serde_json::Value],
-    warnings: &mut Vec<String>,
-) -> Result<Option<Vec<ExpansionContains>>, HtsError> {
-    if includes.len() < 2 {
-        return Ok(None);
-    }
-
-    let first_system = match includes[0]["system"].as_str() {
-        Some(s) if !s.is_empty() => s,
-        _ => return Ok(None),
-    };
-
-    if !includes
-        .iter()
-        .all(|inc| inc["system"].as_str() == Some(first_system) && is_property_only_include(inc))
-    {
-        return Ok(None);
-    }
-
-    let system_id = match resolve_system_id_cached(conn, first_system)? {
-        Some(id) => id,
-        None => {
-            let msg = format!(
-                "CodeSystem {first_system} was not found and has been excluded from the expansion"
-            );
-            tracing::warn!(%first_system, "{msg}");
-            warnings.push(msg);
-            return Ok(Some(vec![]));
-        }
-    };
-
+    system_id: &str,
+    includes: &[PropertyFilters<'_>],
+) -> Result<Vec<(i64, (String, Option<String>))>, HtsError> {
     // Build one sub-select per include clause, joined with UNION.
     // Each sub-select drives from the FIRST filter (uses idx_concept_properties_value),
     // then ANDs every subsequent filter as a correlated EXISTS (uses
     // idx_concept_properties_lookup).  This avoids materialising and sorting
     // the large intermediate sets that INTERSECT requires.
     let mut union_parts: Vec<String> = Vec::new();
-    let mut params: Vec<String> = Vec::new();
+    let mut params: Vec<&str> = Vec::new();
 
-    for inc in includes {
-        let filters = inc["filter"].as_array().unwrap();
-
-        // Driver: first filter
-        let f0 = &filters[0];
-        let p0_idx = params.len() + 1;
-        let v0_idx = params.len() + 2;
-        params.push(f0["property"].as_str().unwrap_or("").to_string());
-        params.push(f0["value"].as_str().unwrap_or("").to_string());
-
-        // EXISTS clauses for additional filters (idx_concept_properties_lookup)
-        let mut exists_clauses = String::new();
-        for f in &filters[1..] {
-            let ep_idx = params.len() + 1;
-            let ev_idx = params.len() + 2;
-            params.push(f["property"].as_str().unwrap_or("").to_string());
-            params.push(f["value"].as_str().unwrap_or("").to_string());
-            exists_clauses.push_str(&format!(
-                "\n      AND EXISTS (SELECT 1 FROM concept_properties \
-                 WHERE concept_id = cp0.concept_id AND property = ?{ep_idx} AND value = ?{ev_idx})"
-            ));
+    for filters in includes {
+        let mut sub_select = String::new();
+        for (i, f) in filters.iter().enumerate() {
+            params.push(f["property"].as_str().unwrap_or(""));
+            params.push(f["value"].as_str().unwrap_or(""));
+            let (property, value) = (params.len() - 1, params.len());
+            if i == 0 {
+                sub_select.push_str(&format!(
+                    "SELECT cp0.concept_id FROM concept_properties cp0 \
+                     WHERE cp0.property = ?{property} AND cp0.value = ?{value}"
+                ));
+            } else {
+                sub_select.push_str(&format!(
+                    "\n      AND EXISTS (SELECT 1 FROM concept_properties \
+                     WHERE concept_id = cp0.concept_id AND property = ?{property} \
+                     AND value = ?{value})"
+                ));
+            }
         }
-
-        union_parts.push(format!(
-            "SELECT cp0.concept_id FROM concept_properties cp0 \
-             WHERE cp0.property = ?{p0_idx} AND cp0.value = ?{v0_idx}{exists_clauses}"
-        ));
+        union_parts.push(sub_select);
     }
 
-    let sid_idx = params.len() + 1;
     params.push(system_id);
-
+    let sid_idx = params.len();
     let union_sql = union_parts.join("\n    UNION\n    ");
     let sql = format!(
-        "SELECT c.code, c.display\n\
+        "SELECT c.id, c.code, c.display\n\
          FROM concepts c\n\
-         WHERE c.system_id = ?{sid_idx}\n\
+         WHERE +c.system_id = ?{sid_idx}\n\
          AND c.id IN (\n    {union_sql}\n)"
     );
 
     let mut stmt = conn
         .prepare_cached(&sql)
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-    let results = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            Ok(ExpansionContains {
-                system: first_system.to_owned(),
-                version: None,
-                code: row.get(0)?,
-                display: row.get(1)?,
-                is_abstract: None,
-
-                inactive: None,
-
-                designations: vec![],
-
-                properties: vec![],
-                extensions: vec![],
-                contains: vec![],
-            })
-        })
-        .map_err(|e| HtsError::StorageError(e.to_string()))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-    Ok(Some(results))
+    stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+        Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+    })
+    .map_err(|e| HtsError::StorageError(e.to_string()))?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .map_err(|e| HtsError::StorageError(e.to_string()))
 }
 
 /// Expand the subtree of `root_code` downward and immediately filter by
@@ -4785,12 +5017,14 @@ fn is_concept_prop(property: &str) -> bool {
 
 /// Concepts matching any of the comma-separated `values` for `property`
 /// (the `in` operator). On the concept identifier the values are codes.
+/// Charges the rows it reads to `budget`.
 fn query_property_in(
     conn: &Connection,
     system_url: &str,
     system_id: &str,
     property: &str,
     values: &str,
+    budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let wanted: Vec<&str> = values
         .split(',')
@@ -4798,16 +5032,42 @@ fn query_property_in(
         .filter(|v| !v.is_empty())
         .collect();
     if is_concept_prop(property) {
-        let set: HashSet<&str> = wanted.into_iter().collect();
-        return Ok(query_all_concepts_in_system(conn, system_url, system_id)?
-            .into_iter()
-            .filter(|c| set.contains(c.code.as_str()))
-            .collect());
+        let json_codes =
+            serde_json::to_string(&wanted).map_err(|e| HtsError::StorageError(e.to_string()))?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT code, display FROM concepts
+                 WHERE system_id = ?1 AND code IN (SELECT value FROM json_each(?2))
+                 ORDER BY code",
+            )
+            .map_err(|e| HtsError::StorageError(e.to_string()))?;
+        let concepts = stmt
+            .query_map([system_id, &json_codes], |row| {
+                Ok(ExpansionContains {
+                    system: system_url.to_owned(),
+                    version: None,
+                    code: row.get(0)?,
+                    display: row.get(1)?,
+                    is_abstract: None,
+                    inactive: None,
+                    designations: vec![],
+                    properties: vec![],
+                    extensions: vec![],
+                    contains: vec![],
+                })
+            })
+            .map_err(|e| HtsError::StorageError(e.to_string()))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| HtsError::StorageError(e.to_string()))?;
+        budget.charge(concepts.len())?;
+        return Ok(concepts);
     }
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for v in wanted {
-        for c in query_property_eq(conn, system_url, system_id, property, v)? {
+        let concepts = query_property_eq(conn, system_url, system_id, property, v)?;
+        budget.charge(concepts.len())?;
+        for c in concepts {
             if seen.insert(c.code.clone()) {
                 out.push(c);
             }
@@ -5120,6 +5380,7 @@ fn query_regex_match(
     system_id: &str,
     property: &str,
     pattern: &str,
+    budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let regex = compile_vs_regex(pattern)?;
 
@@ -5139,6 +5400,7 @@ fn query_regex_match(
             .map_err(|e| HtsError::StorageError(e.to_string()))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| HtsError::StorageError(e.to_string()))?;
+        budget.charge(rows.len())?;
         let mut out: Vec<ExpansionContains> = Vec::new();
         for (code, display) in rows {
             if regex_row_matches(&regex, &code)? {
@@ -5180,6 +5442,7 @@ fn query_regex_match(
             .map_err(|e| HtsError::StorageError(e.to_string()))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| HtsError::StorageError(e.to_string()))?;
+        budget.charge(rows.len())?;
         // A concept may have multiple values for the same property; keep it if
         // any value matches.  Dedupe by code in case more than one value matches.
         let mut seen: HashSet<String> = HashSet::new();
@@ -5460,11 +5723,13 @@ fn apply_compose_filters_to_candidates(
     system_id: &str,
     filters: &[serde_json::Value],
     mut candidates: Vec<ExpansionContains>,
+    budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     for f in filters {
         if candidates.is_empty() {
             break;
         }
+        budget.charge(candidates.len())?;
         let property = f["property"].as_str().unwrap_or("");
         let op = f["op"].as_str().unwrap_or("");
         let value = f["value"].as_str().unwrap_or("");
@@ -5568,6 +5833,7 @@ fn apply_compose_filters_to_candidates(
                     if property_norm == "concept" {
                         excluded.insert(v.to_owned());
                     } else {
+                        budget.charge(codes.len())?;
                         excluded.extend(batch_property_eq_in_set(
                             conn, system_id, property, v, &codes,
                         )?);
@@ -5582,6 +5848,7 @@ fn apply_compose_filters_to_candidates(
                     if property_norm == "concept" {
                         keep.insert(v.to_owned());
                     } else {
+                        budget.charge(codes.len())?;
                         keep.extend(batch_property_eq_in_set(
                             conn, system_id, property, v, &codes,
                         )?);
@@ -5648,6 +5915,7 @@ fn try_multiinclude_hierarchy_page(
     compose: &serde_json::Value,
     count: usize,
     offset: usize,
+    budget: &RowBudget,
     warnings: &mut Vec<String>,
 ) -> Result<Option<Vec<ExpansionContains>>, HtsError> {
     if compose_needs_general_path(compose) {
@@ -5745,6 +6013,7 @@ fn try_multiinclude_hierarchy_page(
                 None,
             )?
         };
+        budget.charge(concepts.len())?;
         for c in concepts {
             if seen.insert(c.code.clone()) {
                 all.push(c);
@@ -11908,7 +12177,7 @@ mod tests {
     /// Multi-include property filter uses OR semantics across includes (EX06 pattern).
     ///
     /// Two includes each with a single property= filter: the result should be the
-    /// union of concepts matching either filter, exercising `try_multi_include_property_only`.
+    /// union of concepts matching either filter, exercising `expand_multi_include_property_only`.
     #[tokio::test]
     async fn expand_multi_include_property_or_semantics() {
         let b = backend();
@@ -11988,6 +12257,239 @@ mod tests {
         assert!(codes.contains(&"SCD1"), "SCD1 matches tty=SCD");
         assert!(!codes.contains(&"IN1"), "IN1 has tty=IN, not included");
         assert_eq!(codes.len(), 3, "exactly 3 concepts across both includes");
+    }
+
+    /// Each query stays under SQLite's limits on compound SELECT terms and
+    /// bound parameters.
+    #[test]
+    fn property_unions_are_split_at_the_statement_limits() {
+        let include = |filters: usize| {
+            serde_json::json!({
+                "system": "http://example.org/cs",
+                "filter": vec![
+                    serde_json::json!({ "property": "p", "op": "=", "value": "v" });
+                    filters
+                ]
+            })
+        };
+        // The number of includes in each query.
+        let groups = |includes: &[serde_json::Value]| -> Vec<usize> {
+            assert_eq!(
+                multi_include_property_system(includes),
+                Some("http://example.org/cs")
+            );
+            property_union_groups(includes)
+                .iter()
+                .map(Vec::len)
+                .collect()
+        };
+        assert_eq!(groups(&vec![include(1); 100]), [100]);
+        assert_eq!(groups(&vec![include(1); 201]), [100, 100, 1]);
+        assert_eq!(groups(&[include(200), include(200)]), [2]);
+        assert_eq!(groups(&[include(200), include(201)]), [1, 1]);
+        assert_eq!(groups(&[include(1), include(401), include(1)]), [1, 1, 1]);
+        assert_eq!(multi_include_property_system(&[include(1)]), None);
+    }
+
+    const BUDGET_CS: &str = "http://example.org/cs-budget";
+
+    /// A backend holding [`BUDGET_CS`], a code system of three concepts. All
+    /// have the property `kind=x`, `a` has `rare=x` too, and `c` is under `b`.
+    async fn budget_backend() -> SqliteTerminologyBackend {
+        let b = backend();
+        let kind = serde_json::json!({ "code": "kind", "valueString": "x" });
+        let rare = serde_json::json!({ "code": "rare", "valueString": "x" });
+        let bundle = serde_json::json!({
+            "resourceType": "Bundle", "type": "collection",
+            "entry": [{ "resource": {
+                "resourceType": "CodeSystem", "id": "cs-budget", "url": BUDGET_CS,
+                "status": "active", "content": "complete",
+                "concept": [
+                    { "code": "a", "property": [kind, rare] },
+                    { "code": "b", "property": [kind],
+                      "concept": [{ "code": "c", "property": [kind] }] }
+                ]
+            }}]
+        });
+        b.import_bundle(&ctx(), bundle.to_string().as_bytes())
+            .await
+            .unwrap();
+        b
+    }
+
+    /// Evaluates `compose` with a budget of `limit` rows, beside a contained
+    /// value set `#all` holding the whole of [`BUDGET_CS`] and `#none` that
+    /// matches nothing.
+    fn compose_within(
+        b: &SqliteTerminologyBackend,
+        compose: serde_json::Value,
+        limit: usize,
+    ) -> Result<usize, HtsError> {
+        let conn = b.pool().get().unwrap();
+        let vs = serde_json::json!({
+            "resourceType": "ValueSet",
+            "contained": [
+                { "resourceType": "ValueSet", "id": "all",
+                  "compose": { "include": [{ "system": BUDGET_CS }] } },
+                { "resourceType": "ValueSet", "id": "none", "compose": { "include": [] } },
+                { "resourceType": "ValueSet", "id": "also-none", "compose": { "include": [] } }
+            ]
+        });
+        let ctx = InlineResolutionContext::from_inline(Some(&vs), &[], RowBudget::new(limit));
+        compute_expansion_with_ctx(b, &conn, Some(&compose.to_string()), &mut vec![], &ctx)
+            .map(|codes| codes.len())
+    }
+
+    #[tokio::test]
+    async fn the_row_budget_covers_includes_excludes_and_references() {
+        let b = budget_backend().await;
+        let system = serde_json::json!({ "system": BUDGET_CS });
+        let all = serde_json::json!({ "valueSet": ["#all"] });
+        // (compose, rows it reads, codes it yields)
+        let cases = [
+            (serde_json::json!({ "include": [system] }), 3, 3),
+            (serde_json::json!({ "include": [system, system] }), 6, 6),
+            (
+                serde_json::json!({ "include": [system], "exclude": [system] }),
+                6,
+                0,
+            ),
+            // Read once, however many clauses refer to it.
+            (
+                serde_json::json!({ "include": [all], "exclude": [all] }),
+                3,
+                0,
+            ),
+            (serde_json::json!({ "include": [system, all, all] }), 6, 9),
+            (
+                serde_json::json!({ "include": [system], "exclude": [all] }),
+                6,
+                0,
+            ),
+            (
+                serde_json::json!({ "include": [{ "valueSet": ["#none", "#also-none"] }] }),
+                2,
+                0,
+            ),
+        ];
+        for (compose, reads, yields) in cases {
+            assert_eq!(
+                compose_within(&b, compose.clone(), reads).unwrap(),
+                yields,
+                "{compose}"
+            );
+            let err = compose_within(&b, compose.clone(), reads - 1).unwrap_err();
+            assert!(matches!(err, HtsError::TooCostly(_)), "{compose}: {err:?}");
+        }
+    }
+
+    /// An include whose filters are `(property, op, value)`.
+    fn budget_include(filters: &[(&str, &str, &str)]) -> serde_json::Value {
+        let filters: Vec<serde_json::Value> = filters
+            .iter()
+            .map(|(p, op, v)| serde_json::json!({ "property": p, "op": op, "value": v }))
+            .collect();
+        serde_json::json!({ "system": BUDGET_CS, "filter": filters })
+    }
+
+    #[tokio::test]
+    async fn the_row_budget_covers_the_set_read_for_each_filter() {
+        let b = budget_backend().await;
+        let kind = ("kind", "=", "x");
+        let rare = ("rare", "=", "x");
+        let none = ("kind", "=", "y");
+        // (filters, rows they read, codes they yield)
+        let cases: [(&[_], usize, usize); 9] = [
+            (&[kind], 3, 3),
+            (&[kind; 50], 150, 3),
+            (&[rare, kind], 4, 1),
+            // Nothing is read once no concept is left.
+            (&[none, kind, kind, kind], 1, 0),
+            (&[none, ("kind", "in", "x,z"), ("rare", "!=", "x")], 1, 0),
+            // `in` reads one set for each value.
+            (&[kind, ("kind", "in", "x,z")], 7, 3),
+            (&[kind, ("rare", "!=", "x")], 4, 2),
+            (&[("rare", "!=", "x")], 4, 2),
+            // A regex tests the candidates that are left.
+            (&[kind, ("code", "regex", "[ab]")], 6, 2),
+        ];
+        for (filters, reads, yields) in cases {
+            let compose = serde_json::json!({ "include": [budget_include(filters)] });
+            assert_eq!(
+                compose_within(&b, compose.clone(), reads).unwrap(),
+                yields,
+                "{compose}"
+            );
+            let err = compose_within(&b, compose.clone(), reads - 1).map(|_| ());
+            assert!(
+                reads == 1 || matches!(err, Err(HtsError::TooCostly(_))),
+                "{compose}: {err:?}"
+            );
+        }
+    }
+
+    /// The largest query [`property_union_groups`] can ask for is accepted.
+    #[tokio::test]
+    async fn sqlite_accepts_the_largest_property_union() {
+        let b = budget_backend().await;
+        let conn = b.pool().get().unwrap();
+        let system_id = resolve_system_id_cached(&conn, BUDGET_CS).unwrap().unwrap();
+        let filter = |value| serde_json::json!({ "property": "kind", "op": "=", "value": value });
+
+        let one = vec![filter("x"); MAX_PROPERTY_UNION_FILTERS];
+        let rows = query_property_union(&conn, &system_id, &[&one]).unwrap();
+        assert_eq!(rows.len(), 3);
+
+        let filters_each = MAX_PROPERTY_UNION_FILTERS / MAX_PROPERTY_UNION_INCLUDES;
+        let include = vec![filter("x"); filters_each];
+        let includes = vec![&include[..]; MAX_PROPERTY_UNION_INCLUDES];
+        let rows = query_property_union(&conn, &system_id, &includes).unwrap();
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_filter_is_reported_after_the_result_is_empty() {
+        let b = budget_backend().await;
+        let none = ("kind", "=", "y");
+        for invalid in [
+            ("code", "regex", "("),
+            ("kind", "regex", "("),
+            ("kind", "=", ""),
+            ("concept", "child-of", ""),
+        ] {
+            let compose = serde_json::json!({ "include": [budget_include(&[none, invalid])] });
+            let err = compose_within(&b, compose, 100).unwrap_err();
+            assert!(
+                matches!(err, HtsError::VsInvalid(_)),
+                "{invalid:?}: {err:?}"
+            );
+        }
+    }
+
+    /// The paths taken for a text filter and for a page of a hierarchy spend
+    /// the budget of the request, not one of their own.
+    #[tokio::test]
+    async fn every_expansion_path_spends_the_budget_it_is_given() {
+        let b = budget_backend().await;
+        let conn = b.pool().get().unwrap();
+        let budget = RowBudget::new(4);
+
+        let is_a = budget_include(&[("concept", "is-a", "c")]);
+        let compose = serde_json::json!({ "include": [is_a, is_a] });
+        let page = |budget: &RowBudget| {
+            try_multiinclude_hierarchy_page(&conn, &compose, 10, 0, budget, &mut vec![])
+        };
+        assert_eq!(page(&budget).unwrap().unwrap().len(), 1);
+
+        let compose = serde_json::json!({ "include": [budget_include(&[("rare", "=", "x")])] });
+        let filtered = |budget: &RowBudget| {
+            expand_inline_filtered(&conn, &compose, "a", None, budget, &mut vec![], None, None)
+        };
+        assert_eq!(filtered(&RowBudget::new(4)).unwrap().len(), 1);
+
+        budget.charge(2).unwrap();
+        assert!(matches!(page(&budget), Err(HtsError::TooCostly(_))));
+        assert!(matches!(filtered(&budget), Err(HtsError::TooCostly(_))));
     }
 
     /// Multi-include with AND semantics within each include (EX06 AND pattern).
@@ -12689,8 +13191,10 @@ mod tests {
             .unwrap();
 
         for property in ["code", "kind"] {
+            let budget = RowBudget::new(2);
             let matched =
-                query_regex_match(&conn, system_url, &system_id, property, "A[0-9]").unwrap();
+                query_regex_match(&conn, system_url, &system_id, property, "A[0-9]", &budget)
+                    .unwrap();
             let codes: Vec<&str> = matched.iter().map(|c| c.code.as_str()).collect();
             assert_eq!(codes, ["A1"], "property={property}");
         }
@@ -12698,7 +13202,15 @@ mod tests {
         let _abandoned = super::super::request_scope::abandoned_for_test();
         for property in ["code", "kind"] {
             assert!(
-                query_regex_match(&conn, system_url, &system_id, property, "A[0-9]").is_err(),
+                query_regex_match(
+                    &conn,
+                    system_url,
+                    &system_id,
+                    property,
+                    "A[0-9]",
+                    &RowBudget::new(2)
+                )
+                .is_err(),
                 "property={property}"
             );
         }

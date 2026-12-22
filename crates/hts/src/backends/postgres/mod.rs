@@ -13,7 +13,7 @@ mod value_set;
 use async_trait::async_trait;
 use deadpool_postgres::{Config, GenericClient, Pool, Runtime};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -46,9 +46,43 @@ use helios_persistence::tenant::TenantContext;
 /// and `populate_cache`; the other 49 await the cell's value and clone its
 /// `Arc` in O(1). Without this, the bench's cold-miss stampede burned
 /// 50× redundant 5,975-row INSERTs on a single VSAC VS (EX04). On error the
-/// cell stays empty so the next caller retries cleanly.
-pub type ComposeExpansionCache =
-    Arc<RwLock<HashMap<u64, Arc<tokio::sync::OnceCell<Arc<Vec<ExpansionContains>>>>>>>;
+/// entry is removed, so the next caller retries cleanly and failed requests
+/// take no room; an inline compose over the server's expansion limit is
+/// answered but not kept, and neither is any result that would take the cache
+/// over [`PG_COMPOSE_CACHE_MAX_ROWS`].
+pub type ComposeExpansionCache = Arc<RwLock<ComposeExpansions>>;
+
+/// The entries of a [`ComposeExpansionCache`] and how many rows they hold.
+pub struct ComposeExpansions {
+    entries: HashMap<u64, ComposeExpansion>,
+    /// The sum of [`ComposeExpansion::rows`].
+    rows: usize,
+    /// Most `rows`: [`PG_COMPOSE_CACHE_MAX_ROWS`] outside tests.
+    max_rows: usize,
+}
+
+/// One entry of [`ComposeExpansions`].
+struct ComposeExpansion {
+    cell: Arc<tokio::sync::OnceCell<Arc<Vec<ExpansionContains>>>>,
+    /// Rows counted for this entry; `None` until the first request that used
+    /// its result is done with it.
+    rows: Option<usize>,
+}
+
+impl ComposeExpansions {
+    fn new(max_rows: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            rows: 0,
+            max_rows,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.rows = 0;
+    }
+}
 
 /// `$lookup` response memo. Mirrors SQLite's `lookup_response_cache`
 /// (backends/sqlite/code_system.rs:240+).
@@ -81,6 +115,12 @@ pub type TranslateResponseCache = Arc<RwLock<HashMap<String, Arc<TranslateRespon
 /// previous 4096 was being filled by the first two systems' keys, leaving
 /// later systems (LK04 RxNorm, etc.) entirely uncached.
 pub const PG_COMPOSE_CACHE_MAX: usize = 16384;
+
+/// Cap on the expansion rows that all entries of the `inline_compose_cache`
+/// hold together. [`PG_COMPOSE_CACHE_MAX`] alone does not bound memory: one
+/// entry can be a whole SNOMED CT edition, and clients choose the keys. A
+/// result that does not fit is answered but not kept (warm-set wins).
+pub const PG_COMPOSE_CACHE_MAX_ROWS: usize = 2_000_000;
 
 /// Soft cap on `lookup_response_cache` entries — mirrors SQLite's
 /// `lookup_response_cache_max()` (backends/sqlite/code_system.rs:131-135).
@@ -291,6 +331,12 @@ where
 #[derive(Clone)]
 pub struct PostgresTerminologyBackend {
     pub(super) pool: Pool,
+    /// Most rows one evaluation of a ValueSet `compose` may read.
+    pub(super) max_compose_rows: usize,
+    /// Advanced by every `invalidate_caches`. Part of the key under which a
+    /// request keeps the expansion of a stored value set, so that a write made
+    /// meanwhile is seen.
+    pub(super) store_generation: Arc<AtomicU64>,
     /// How many [`MaintenanceGuard`]s are alive. While any is, imports and
     /// closure rebuilds run without the statement timeout.
     maintenance: Arc<AtomicUsize>,
@@ -369,14 +415,26 @@ impl PostgresTerminologyBackend {
 
         Ok(Self {
             pool,
+            max_compose_rows: crate::config::DEFAULT_MAX_COMPOSE_ROWS,
+            store_generation: Arc::default(),
             maintenance: Arc::new(AtomicUsize::new(0)),
             expansion_slots: ExpansionSlots::new(EXPANSION_SLOTS, EXPANSION_SLOT_WAIT),
-            inline_compose_cache: Arc::new(RwLock::new(HashMap::new())),
+            inline_compose_cache: Arc::new(RwLock::new(ComposeExpansions::new(
+                PG_COMPOSE_CACHE_MAX_ROWS,
+            ))),
             lookup_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
             subsumes_response_cache: Arc::new(RwLock::new(HashMap::new())),
             translate_response_cache: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    /// Sets how many rows one evaluation of a ValueSet `compose` may read
+    /// (`HTS_MAX_COMPOSE_ROWS`). The default is
+    /// [`DEFAULT_MAX_COMPOSE_ROWS`](crate::config::DEFAULT_MAX_COMPOSE_ROWS).
+    pub fn with_max_compose_rows(mut self, rows: usize) -> Self {
+        self.max_compose_rows = rows;
+        self
     }
 
     /// Borrow the underlying `deadpool-postgres` connection pool.
@@ -621,6 +679,10 @@ impl TerminologyCaches for PostgresTerminologyBackend {
         let Self {
             // Not a cache: the connection pool itself.
             pool: _,
+            // Not a cache: a configured limit.
+            max_compose_rows: _,
+            // Not a cache: advanced below.
+            store_generation,
             // Not a cache: the slots uncached expansions run in.
             expansion_slots: _,
             // Not a cache: the count of live maintenance guards.
@@ -631,6 +693,7 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             subsumes_response_cache,
             translate_response_cache,
         } = self;
+        store_generation.fetch_add(1, Ordering::SeqCst);
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
         // cache is already unusable, and failing a write because some unrelated

@@ -79,8 +79,10 @@ mod inner {
     /// counter compared at insert time across ~30 insertion sites, which is a
     /// separate change.
     fn evict_caches_after_write<B: TerminologyBackend>(state: &AppState<B>) {
-        state.clear_expand_cache();
+        // The handler caches last: a request that starts in between has already
+        // been given the new backend state or is refused by the cache epoch.
         state.backend().invalidate_caches();
+        state.clear_expand_cache();
     }
 
     /// Settle the transaction explicitly. No raw resource, history entry or
