@@ -1069,7 +1069,7 @@ Owned by [SNOMED International](https://www.snomed.org) and licensed under the [
 - **United States:** Register at [nlm.nih.gov/healthit/snomedct](https://www.nlm.nih.gov/healthit/snomedct/index.html)
 - **Other member countries:** Register via [MLDS](https://mlds.ihtsdotools.org/) or your [National Release Center](https://www.snomed.org/snomed-ct/get-snomed)
 
-Download the **Snapshot** ZIP (not Full or Delta) - it contains the current state of all concepts without historical versions.
+Download the **Snapshot** ZIP (not Full or Delta) - it contains the current state of all concepts without historical versions. A ZIP that also contains Full files is fine: the Snapshot files are used. A ZIP with only Full files is refused, because retired relationships would be imported as current.
 
 ```bash
 hts import ./SnomedCT_InternationalRF2_PRODUCTION_20250901T120000Z.zip --format snomed-rf2
@@ -1126,11 +1126,15 @@ HTS reads the edition from the archive's Module Dependency reference set. The
 edition is the most dependent extension module, for example `83821000000107`
 for the UK Edition and `449081005` for the Spanish Edition. A module that only
 accompanies a published edition, such as the ICD-10-CM map module of the US
-Edition, is not taken for the edition. A release without extension modules is
-the International Edition (`900000000000207008`), whatever its files are
-called. If the reference set is missing or leaves several modules, the module
-that owns the most active concepts and descriptions is taken, with preference
-for the published editions.
+Edition, is not taken for the edition. If the reference set is missing, names
+no extension module or leaves several, the extension module that owns the most
+active concepts and descriptions is taken, with preference for the published
+editions. A release without extension content is the International Edition
+(`900000000000207008`), whatever its files are called.
+
+The published editions that HTS knows are listed in `src/snomed_edition.rs`.
+An edition that is not listed is detected too. Check it with `--dry-run` if its
+release carries further modules of the same publisher.
 
 Run the import with `--dry-run` to see the version it would store. If the
 edition is wrong, give the module SCTID with `--edition`. For a directory, give
@@ -1148,6 +1152,12 @@ same kind of list. Correcting an edition imports the archive again and stores
 it under the right version, but does not remove the release stored under the
 wrong one: delete that CodeSystem. If the wrong version is also the version of
 an edition you use, import that edition's archive again afterwards.
+
+When an upgrade of HTS changes how editions are detected, the next startup
+checks each unchanged archive in the bootstrap directory once. If the version
+detected now is not stored, the archive is imported again and a warning names
+the version. The release stored under the old version stays: delete it as
+described above.
 
 A requested SNOMED CT version is resolved as follows. This applies to the
 `version` parameter of `$lookup`, `$validate-code` and `$subsumes`, and to
@@ -1168,7 +1178,8 @@ A database written by an earlier HTS stores each SNOMED CT release under its
 bare date. The first start of this version relabels those releases as
 International Edition releases, and logs a warning that names them. A
 national edition imported before then keeps the wrong label: delete it and
-import its archive again. ConceptMaps built from the association refsets keep
+import its archive again (an archive in the bootstrap directory is imported
+again by itself). ConceptMaps built from the association refsets keep
 their old version until SNOMED CT is imported again.
 
 When the requested `displayLanguage` has no designation in that version,

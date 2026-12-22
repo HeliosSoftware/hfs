@@ -39,7 +39,8 @@ static DEFAULT_EDITION: OnceLock<String> = OnceLock::new();
 /// The ids are the default modules in the `codesystem.config.*` entries of
 /// SNOMED International's Snowstorm server. The list only settles cases the
 /// module dependencies leave open (see [`candidate_editions`]); an edition
-/// that is missing here is still detected.
+/// that is missing here is still detected. Raise [`DETECTION_REVISION`] when
+/// the list changes.
 const PUBLISHED_EDITIONS: &[&str] = &[
     "11000221109",        // Argentina
     "11000234105",        // Austria
@@ -71,6 +72,13 @@ const PUBLISHED_EDITIONS: &[&str] = &[
     "5631000179106",      // Uruguay
     "332351000009108",    // Veterinary
 ];
+
+/// Revision of the rules that detect the edition of an archive, this list
+/// included. The server's bootstrap ledger records it: raising it makes the
+/// next startup check whether unchanged archives are stored under the edition
+/// the new rules detect. Raise it with every change that can give an archive
+/// another edition.
+pub const DETECTION_REVISION: u32 = 1;
 
 /// A SNOMED CT edition, and optionally one release of it, parsed from a
 /// version URI.
