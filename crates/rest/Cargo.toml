@@ -175,9 +175,6 @@ axum-test = "18.0"
 # in-process request log the handlers read for per-tenant traffic).
 helios-observability = { path = "../observability" }
 
-# Key generation for the JWE round-trip tests
-rand = "0.8"
-
 
 # Direct SQLite fixture access for legacy-row REST tests. Bounded to the version
 # already used by helios-persistence; no new backend code is exposed.
@@ -195,9 +192,6 @@ tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-test = "0.4"
 futures = "0.3"
-
-# JSON path for test assertions
-jsonpath-rust = "0.7"
 
 # base64url decoding for OAuth assertion inspection in tests
 base64 = "0.22"
