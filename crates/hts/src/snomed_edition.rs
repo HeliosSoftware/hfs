@@ -20,6 +20,7 @@
 //! The default edition is set once at startup from `HTS_SNOMED_DEFAULT_EDITION`
 //! (see [`set_default_edition`]) and is the International Edition otherwise.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 /// Canonical URL of SNOMED CT.
@@ -32,6 +33,44 @@ const URI_PREFIX: &str = "http://snomed.info/sct/";
 const VERSION_SEGMENT: &str = "/version/";
 
 static DEFAULT_EDITION: OnceLock<String> = OnceLock::new();
+
+/// Modules that identify a published edition other than the International one.
+///
+/// The ids are the default modules in the `codesystem.config.*` entries of
+/// SNOMED International's Snowstorm server. The list only settles cases the
+/// module dependencies leave open (see [`candidate_editions`]); an edition
+/// that is missing here is still detected.
+const PUBLISHED_EDITIONS: &[&str] = &[
+    "11000221109",        // Argentina
+    "11000234105",        // Austria
+    "32506021000036107",  // Australia
+    "11000172109",        // Belgium
+    "20621000087109",     // Canada (English)
+    "20611000087101",     // Canada (French)
+    "2011000195101",      // Switzerland
+    "21000325107",        // Chile
+    "11000279109",        // Czech Republic
+    "11000274103",        // Germany
+    "554471000005108",    // Denmark
+    "11000181102",        // Estonia
+    "449081005",          // Spanish Edition (SNOMED International)
+    "900000001000122104", // Spain, national
+    "11000229106",        // Finland
+    "11000315107",        // France
+    "11000220105",        // Ireland
+    "1121000189102",      // India
+    "11000267109",        // Korea
+    "11000318109",        // Jamaica
+    "11000146104",        // Netherlands
+    "51000202101",        // Norway
+    "21000210109",        // New Zealand
+    "45991000052106",     // Sweden
+    "83821000000107",     // United Kingdom
+    "999000021000000109", // United Kingdom, clinical
+    "731000124108",       // United States
+    "5631000179106",      // Uruguay
+    "332351000009108",    // Veterinary
+];
 
 /// A SNOMED CT edition, and optionally one release of it, parsed from a
 /// version URI.
@@ -60,6 +99,157 @@ pub fn is_release_date(s: &str) -> bool {
 /// carry a 7-digit namespace, which every national or local extension has.
 pub fn has_extension_namespace(sctid: &str) -> bool {
     is_sctid(sctid) && sctid.as_bytes()[sctid.len() - 3] == b'1'
+}
+
+/// The 7-digit namespace of an SCTID in the extension format.
+fn namespace(sctid: &str) -> Option<&str> {
+    // item identifier | namespace (7) | partition (2) | check digit (1)
+    let start = sctid.len().checked_sub(10)?;
+    has_extension_namespace(sctid).then(|| &sctid[start..start + 7])
+}
+
+/// `true` when the module identifies a published edition other than the
+/// International Edition.
+pub(crate) fn is_published_edition(module: &str) -> bool {
+    PUBLISHED_EDITIONS.contains(&module)
+}
+
+/// `true` when the module belongs to an extension, not to the International
+/// Edition. The Spanish Edition's module has a short-format id, so the
+/// namespace alone does not tell.
+pub(crate) fn is_extension_module(module: &str) -> bool {
+    has_extension_namespace(module) || is_published_edition(module)
+}
+
+/// The content of a Module Dependency reference set: each module of a
+/// release, and the modules it depends on directly.
+pub(crate) type ModuleDependencies = BTreeMap<String, BTreeSet<String>>;
+
+/// The modules `module` depends on, directly or through others.
+fn dependencies_of<'d>(deps: &'d ModuleDependencies, module: &str) -> BTreeSet<&'d str> {
+    let direct = |m: &str| deps.get(m).into_iter().flatten().map(String::as_str);
+    let mut reached = BTreeSet::new();
+    let mut pending: Vec<&str> = direct(module).collect();
+    while let Some(next) = pending.pop() {
+        if reached.insert(next) {
+            pending.extend(direct(next));
+        }
+    }
+    reached
+}
+
+/// The members of `modules` that no other member depends on. Members that
+/// depend on each other are all kept.
+fn most_dependent<'d>(
+    deps: &'d ModuleDependencies,
+    modules: &BTreeSet<&'d str>,
+) -> BTreeSet<&'d str> {
+    let reach: BTreeMap<&str, BTreeSet<&str>> = modules
+        .iter()
+        .map(|module| (*module, dependencies_of(deps, module)))
+        .collect();
+    modules
+        .iter()
+        .copied()
+        .filter(|module| {
+            !reach.iter().any(|(other, reached)| {
+                other != module && reached.contains(module) && !reach[module].contains(other)
+            })
+        })
+        .collect()
+}
+
+/// The modules that can identify the edition of a release, from its module
+/// dependencies. Empty for a release without extension modules, which is the
+/// International Edition; more than one when the dependencies do not decide.
+///
+/// An edition is identified by its most dependent module. Some releases carry
+/// a module on top of that one, such as the ICD-10-CM map module of the US
+/// Edition or the patient-friendly terms module of the Dutch Edition. It
+/// shares the namespace of the edition, so a published edition's module is
+/// preferred over a module of the same namespace that depends on it. A local
+/// extension of a national edition has a namespace of its own and stays the
+/// identifier.
+pub(crate) fn candidate_editions(deps: &ModuleDependencies) -> Vec<&str> {
+    let modules: BTreeSet<&str> = deps
+        .keys()
+        .map(String::as_str)
+        .filter(|module| is_extension_module(module))
+        .collect();
+
+    let mut candidates = BTreeSet::new();
+    for module in most_dependent(deps, &modules) {
+        let reached = dependencies_of(deps, module);
+        let companions: BTreeSet<&str> = modules
+            .iter()
+            .copied()
+            .filter(|other| {
+                reached.contains(other)
+                    && is_published_edition(other)
+                    && namespace(other) == namespace(module)
+            })
+            .collect();
+        if is_published_edition(module) || companions.is_empty() {
+            candidates.insert(module);
+        } else {
+            candidates.extend(most_dependent(deps, &companions));
+        }
+    }
+
+    let mut candidates = most_dependent(deps, &candidates);
+    if candidates.iter().any(|module| is_published_edition(module)) {
+        candidates.retain(|module| is_published_edition(module));
+    }
+    candidates.into_iter().collect()
+}
+
+/// Editions given by the operator for archives of a directory, by file name.
+///
+/// Written `file=module`, separated by commas:
+/// `uk.zip=83821000000107,es.zip=449081005`. An archive that is not listed
+/// keeps the edition detected from its content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchiveEditions(BTreeMap<String, String>);
+
+impl ArchiveEditions {
+    /// Parse a `file=module` list. An empty string is an empty list.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut editions = BTreeMap::new();
+        for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let (file, module) = entry
+                .rsplit_once('=')
+                .map(|(file, module)| (file.trim(), module.trim()))
+                .filter(|(file, module)| !file.is_empty() && is_sctid(module))
+                .ok_or_else(|| {
+                    format!(
+                        "expected <file name>=<SNOMED CT module id>, separated by commas, \
+                         got '{entry}'"
+                    )
+                })?;
+            if let Some(earlier) = editions.insert(file.to_owned(), module.to_owned())
+                && earlier != module
+            {
+                return Err(format!(
+                    "two SNOMED CT editions given for '{file}': {earlier} and {module}"
+                ));
+            }
+        }
+        Ok(Self(editions))
+    }
+
+    /// The edition given for the archive `file`, if any.
+    pub fn get(&self, file: &str) -> Option<&str> {
+        self.0.get(file).map(String::as_str)
+    }
+
+    /// The listed files that `dir` does not hold.
+    pub fn missing_from(&self, dir: &std::path::Path) -> Vec<&str> {
+        self.0
+            .keys()
+            .map(String::as_str)
+            .filter(|file| !dir.join(file).is_file())
+            .collect()
+    }
 }
 
 /// Parse a SNOMED CT edition or edition-version URI.
@@ -303,6 +493,150 @@ mod tests {
         assert_eq!(pick(&[Some(INT)], "current"), None);
         assert_eq!(pick(&[Some(INT)], "1.0"), None);
         assert_eq!(pick(&[None], "20250101"), None);
+    }
+
+    const CORE: &str = INTERNATIONAL_EDITION;
+    const MODEL: &str = "900000000000012004";
+
+    fn candidates(deps: &[(&str, &[&str])]) -> Vec<String> {
+        let deps: ModuleDependencies = deps
+            .iter()
+            .map(|(module, on)| {
+                let on = on.iter().map(|m| (*m).to_owned()).collect();
+                ((*module).to_owned(), on)
+            })
+            .collect();
+        candidate_editions(&deps)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn published_editions_are_distinct_extension_modules() {
+        let distinct: BTreeSet<_> = PUBLISHED_EDITIONS.iter().collect();
+        assert_eq!(distinct.len(), PUBLISHED_EDITIONS.len());
+        for module in PUBLISHED_EDITIONS {
+            assert!(is_sctid(module), "{module}");
+            assert!(is_extension_module(module), "{module}");
+        }
+        assert!(!is_extension_module(INTERNATIONAL_EDITION));
+        assert_eq!(namespace("731000124108"), Some("1000124"));
+        assert_eq!(namespace("449081005"), None);
+    }
+
+    #[test]
+    fn international_modules_are_no_candidate() {
+        // The ICD-10 map module (449080006) depends on the core module.
+        assert!(candidates(&[]).is_empty());
+        assert!(candidates(&[(CORE, &[MODEL]), ("449080006", &[CORE, MODEL])]).is_empty());
+    }
+
+    #[test]
+    fn the_most_dependent_module_is_the_edition() {
+        // UK: the composition module on top of the clinical modules.
+        assert_eq!(
+            candidates(&[
+                (CORE, &[MODEL]),
+                ("999000011000000103", &[CORE, MODEL]),
+                ("999000021000000109", &["999000011000000103", CORE]),
+                ("83821000000107", &["999000021000000109", CORE]),
+            ]),
+            ["83821000000107"]
+        );
+        // The UK clinical edition alone.
+        assert_eq!(
+            candidates(&[
+                (CORE, &[MODEL]),
+                ("999000011000000103", &[CORE, MODEL]),
+                ("999000021000000109", &["999000011000000103", CORE]),
+            ]),
+            ["999000021000000109"]
+        );
+        // Australia, with the medicines module below the edition's.
+        assert_eq!(
+            candidates(&[
+                (CORE, &[MODEL]),
+                ("900062011000036103", &[CORE]),
+                ("32506021000036107", &["900062011000036103", CORE]),
+            ]),
+            ["32506021000036107"]
+        );
+        // Spain: a module without a namespace.
+        assert_eq!(
+            candidates(&[(CORE, &[MODEL]), ("449081005", &[CORE, MODEL])]),
+            ["449081005"]
+        );
+    }
+
+    #[test]
+    fn a_companion_module_is_not_the_edition() {
+        const US: &str = "731000124108";
+        const US_MAP: &str = "5991000124107";
+        // On top of the edition's module, beside it, and below it.
+        for deps in [
+            [(US, &[CORE][..]), (US_MAP, &[US, CORE][..])],
+            [(US, &[CORE][..]), (US_MAP, &[CORE][..])],
+            [(US, &[US_MAP, CORE][..]), (US_MAP, &[CORE][..])],
+        ] {
+            assert_eq!(candidates(&deps), [US], "{deps:?}");
+        }
+    }
+
+    #[test]
+    fn a_local_extension_of_a_national_edition_is_the_edition() {
+        const US: &str = "731000124108";
+        const US_MAP: &str = "5991000124107";
+        const LOCAL: &str = "11000999102";
+        assert_eq!(
+            candidates(&[
+                (CORE, &[MODEL]),
+                (US, &[CORE]),
+                (US_MAP, &[US]),
+                (LOCAL, &[US]),
+            ]),
+            [LOCAL]
+        );
+    }
+
+    #[test]
+    fn undecided_dependencies_give_every_candidate() {
+        // Independent modules, and modules that depend on each other.
+        for deps in [
+            [("11000999102", &[CORE][..]), ("21000999107", &[CORE][..])],
+            [
+                ("11000999102", &["21000999107"][..]),
+                ("21000999107", &["11000999102"][..]),
+            ],
+        ] {
+            assert_eq!(candidates(&deps), ["11000999102", "21000999107"]);
+        }
+    }
+
+    #[test]
+    fn archive_editions_are_parsed_by_file_name() {
+        let editions =
+            ArchiveEditions::parse(" uk.zip=83821000000107, a=b.zip = 449081005 ,").unwrap();
+        assert_eq!(editions.get("uk.zip"), Some("83821000000107"));
+        assert_eq!(editions.get("a=b.zip"), Some("449081005"));
+        assert_eq!(editions.get("other.zip"), None);
+        assert_eq!(
+            ArchiveEditions::parse("").unwrap(),
+            ArchiveEditions::default()
+        );
+        for invalid in [
+            "83821000000107",
+            "uk.zip=",
+            "=83821000000107",
+            "uk.zip=british",
+            "uk.zip=83821000000107,uk.zip=449081005",
+        ] {
+            assert!(ArchiveEditions::parse(invalid).is_err(), "{invalid}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("uk.zip"), b"").unwrap();
+        assert_eq!(editions.missing_from(dir.path()), ["a=b.zip"]);
     }
 
     #[test]
