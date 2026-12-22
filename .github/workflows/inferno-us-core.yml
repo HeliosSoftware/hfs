@@ -34,6 +34,13 @@ env:
   DOCKER_HOST: ${{ secrets.DOCKER_HOST }}
   # S3+Elasticsearch backend configuration (optional; s3-elasticsearch tests are skipped when not set)
   HFS_S3_BUCKET: ${{ secrets.HFS_S3_BUCKET }}
+  # Highest share of tests (latest result per test id) that may report `skip`
+  # before the job fails. Inferno skips a test when its precondition search
+  # returns nothing, which is what a broken backend produces, so a gate that
+  # counted only fail/error once reported postgres green for six weeks at
+  # 25 of 544 passing (#491). The 2026-12-20 nightly peaked at 9% (every
+  # us_core_v800 leg); a collapse looks like 85%+. Lower it as skips fall.
+  INFERNO_MAX_SKIP_PERCENT: 25
 
 jobs:
   build:
@@ -849,16 +856,36 @@ jobs:
           OMITTED_COUNT=$(echo "$RESULTS" | jq --argjson omit "$OMITTED_TESTS" \
             "[$LATEST | .[] | select(.test_id | IN(\$omit[]))] | length")
 
-          echo "Failures (excluding $OMITTED_COUNT omitted tests): $FAIL"
+          TOTAL=$(echo "$RESULTS" | jq "[$LATEST | .[]] | length")
+          PASS=$(echo "$RESULTS" | jq "[$LATEST | .[] | select(.result == \"pass\")] | length")
+          SKIP=$(echo "$RESULTS" | jq "[$LATEST | .[] | select(.result == \"skip\")] | length")
 
+          echo "Failures (excluding $OMITTED_COUNT omitted tests): $FAIL"
+          echo "Pass: $PASS / $TOTAL, Skip: $SKIP (ceiling ${INFERNO_MAX_SKIP_PERCENT}%)"
+
+          # Check every condition before exiting so one red run reports all of
+          # them. A skip is not a failure to Inferno, but a mass of them means
+          # the suite's searches found nothing, so it is a coverage collapse
+          # the fail/error count cannot see (#491).
+          BAD=0
           if [ "$FAIL" -gt 0 ]; then
             echo "::error::$FAIL test(s) failed (excluding omitted)"
             echo "$RESULTS" | jq -r --argjson omit "$OMITTED_TESTS" \
               "$LATEST | .[] | select((.result == \"fail\" or .result == \"error\") and (.test_id | IN(\$omit[]) | not)) | \"  \(.test_id): \(.result) - \(.result_message // \"No message\" | .[0:200])\""
+            BAD=1
+          fi
+          if [ "$TOTAL" -eq 0 ]; then
+            echo "::error::Inferno reported no test results, so nothing was checked"
+            BAD=1
+          elif [ $((SKIP * 100)) -gt $((INFERNO_MAX_SKIP_PERCENT * TOTAL)) ]; then
+            echo "::error::$SKIP of $TOTAL tests skipped ($((SKIP * 100 / TOTAL))%), above the ${INFERNO_MAX_SKIP_PERCENT}% ceiling: the server is likely returning empty searches"
+            BAD=1
+          fi
+          if [ "$BAD" -ne 0 ]; then
             exit 1
           fi
 
-          echo "All tests passed (with $OMITTED_COUNT omitted)"
+          echo "All tests passed (with $OMITTED_COUNT omitted, $SKIP skipped)"
 
       # An omission that suppresses nothing is worse than no omission: it is a
       # test that would go red on a real regression and be swallowed instead.
@@ -966,7 +993,12 @@ jobs:
             echo "| :white_check_mark: Pass | $PASS |" >> $GITHUB_STEP_SUMMARY
             echo "| :x: Fail | $FAIL |" >> $GITHUB_STEP_SUMMARY
             echo "| :warning: Error | $ERROR |" >> $GITHUB_STEP_SUMMARY
-            echo "| :fast_forward: Skip | $SKIP |" >> $GITHUB_STEP_SUMMARY
+            if [ "$TOTAL" -gt 0 ]; then
+              SKIP_PCT="$((SKIP * 100 / TOTAL))%"
+            else
+              SKIP_PCT="n/a"
+            fi
+            echo "| :fast_forward: Skip | $SKIP ($SKIP_PCT, ceiling ${INFERNO_MAX_SKIP_PERCENT}%) |" >> $GITHUB_STEP_SUMMARY
             echo "| :arrow_right: Omit | $OMIT |" >> $GITHUB_STEP_SUMMARY
             echo "| :heavy_minus_sign: Omitted (known) | $OMITTED_COUNT |" >> $GITHUB_STEP_SUMMARY
             echo "| **Total** | **$TOTAL** |" >> $GITHUB_STEP_SUMMARY
