@@ -574,3 +574,41 @@ async fn the_capability_statement_advertises_it_where_the_element_exists() {
         assert!(of("AuditEvent").get("conditionalPatch").is_none());
     }
 }
+
+// =============================================================================
+// Limits on what a patch builds
+// =============================================================================
+
+/// #3998, #3999: operations that are each acceptable, and together build a
+/// resource nested past the limit of a request body or mostly made of copies,
+/// are a `400` on both endpoints, and nothing is written.
+#[tokio::test]
+async fn a_patch_that_builds_past_the_limits_is_refused() {
+    let server = test_server().await;
+    seed(&server).await;
+
+    let nested = |depth: usize| (1..depth).fold(json!({}), |inner, _| json!({"a": inner}));
+    let too_deep = json!([
+        {"op": "add", "path": "/x", "value": nested(70)},
+        {"op": "add", "path": format!("/x{}/b", "/a".repeat(69)), "value": nested(70)}
+    ]);
+    // Three copies of 400 kB: past 1 MiB, the least that may be copied.
+    let copy = |path: &str| json!({"op": "copy", "from": "/x", "path": path});
+    let too_large = json!([
+        {"op": "add", "path": "/x", "value": "x".repeat(400_000)},
+        copy("/y"), copy("/z"), copy("/w")
+    ]);
+
+    for url in ["/Patient/target", "/Patient?identifier=ne123"] {
+        for (body, reason) in [
+            (&too_deep, "nested more than 127 levels deep"),
+            (&too_large, "more than the size of the resource"),
+        ] {
+            let response = patch(&server, url, JSON_PATCH, body).await;
+            let context = format!("{url}: {reason}");
+            let outcome = assert_outcome(&response, StatusCode::BAD_REQUEST, &context);
+            assert!(outcome.to_string().contains(reason), "{context}: {outcome}");
+        }
+    }
+    assert_eq!(snapshot(&server).await, untouched());
+}
