@@ -53,6 +53,7 @@ use crate::backends::hierarchy::ConceptKey;
 use crate::ecl;
 use crate::error::HtsError;
 use crate::traits::ValueSetOperations;
+use crate::tx_resources::TxValueSets;
 use crate::types::{
     ExpandRequest, ExpandResponse, ExpansionContains, ResourceSearchQuery, ValidateCodeRequest,
     ValidateCodeResponse,
@@ -778,7 +779,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         // later request without them could hit the wrong row.
                         let safe_to_cache = warnings.is_empty()
                             && inline_ctx.request.contained_count == 0
-                            && inline_ctx.request.tx_value_set_count == 0;
+                            && inline_ctx.request.tx_value_sets.count == 0;
                         if safe_to_cache {
                             // EX04_PROBE: persistence cost of the cache populate.
                             let probe_t_pop = std::time::Instant::now();
@@ -816,7 +817,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 cache_key,
                                 warnings.len(),
                                 inline_ctx.request.contained_count,
-                                inline_ctx.request.tx_value_set_count,
+                                inline_ctx.request.tx_value_sets.count,
                             );
                         }
                         codes
@@ -2947,6 +2948,9 @@ fn expand_inline_filtered(
         }
     }
 
+    // The codes the last include added.
+    budget.charge_codes(results.len() - counted)?;
+
     // When all includes were prop-cacheable, populate the property result cache
     // with the full (unfiltered) concept set, then apply the text filter in Rust.
     if all_prop_cacheable {
@@ -2979,11 +2983,7 @@ struct RequestResolution<'a> {
     contained: HashMap<&'a str, &'a serde_json::Value>,
     /// Length of the inline body's `contained[]`, whatever its resource types.
     contained_count: usize,
-    /// First `tx-resource` ValueSet per (url, version).
-    tx_by_version: HashMap<(&'a str, &'a str), &'a serde_json::Value>,
-    /// Highest-versioned `tx-resource` ValueSet per url.
-    tx_by_url: HashMap<&'a str, &'a serde_json::Value>,
-    tx_value_set_count: usize,
+    tx_value_sets: TxValueSets<'a>,
     /// `force-system-version` overrides (system URL → version pin).  Applied
     /// even when the include carries an explicit `version` field.
     force_system_versions: std::collections::HashMap<String, String>,
@@ -3033,6 +3033,7 @@ impl<'a> InlineResolutionContext<'a> {
         default_value_set_versions: &HashMap<String, String>,
     ) -> Self {
         let mut request = RequestResolution {
+            tx_value_sets: TxValueSets::new(tx_resources),
             force_system_versions: force_system_versions.clone(),
             system_version_defaults: system_version_defaults.clone(),
             default_value_set_versions: default_value_set_versions.clone(),
@@ -3043,30 +3044,6 @@ impl<'a> InlineResolutionContext<'a> {
             for (id, value_set) in contained_value_sets(contained) {
                 request.contained.entry(id).or_insert(value_set);
             }
-        }
-        for r in tx_resources {
-            if r["resourceType"].as_str() != Some("ValueSet") {
-                continue;
-            }
-            request.tx_value_set_count += 1;
-            let Some(url) = r["url"].as_str() else {
-                continue;
-            };
-            let version = r["version"].as_str();
-            if let Some(version) = version {
-                request.tx_by_version.entry((url, version)).or_insert(r);
-            }
-            // The highest version wins, as `resolve_value_set_versioned`
-            // orders the stored rows; the first one on a tie.
-            request
-                .tx_by_url
-                .entry(url)
-                .and_modify(|best| {
-                    if version.is_some_and(|v| v > best["version"].as_str().unwrap_or("")) {
-                        *best = r;
-                    }
-                })
-                .or_insert(r);
         }
         Self {
             request: Rc::new(request),
@@ -3108,14 +3085,10 @@ impl<'a> InlineResolutionContext<'a> {
                 .map(|s| s.as_str())
         });
 
-        let value_set = match effective_version {
-            // Pinned: require EXACT (url, version) on the tx-resource.
-            // No fallback to URL-only — handing back the wrong version
-            // silently produces wrong expansion codes.
-            Some(want) => self.request.tx_by_version.get(&(bare, want)),
-            None => self.request.tx_by_url.get(bare),
-        };
-        value_set.and_then(|r| r.get("compose").map(|c| c.to_string()))
+        self.request
+            .tx_value_sets
+            .get(bare, effective_version)
+            .and_then(|r| r.get("compose").map(|c| c.to_string()))
     }
 }
 
@@ -3174,40 +3147,41 @@ fn compute_expansion_with_ctx(
     compute_expansion_depth_inner(backend, conn, compose_json, warnings, 0, ctx)
 }
 
-/// Expand one `valueSet[]` reference, or reuse the expansion `memo` holds for
-/// it. Its warnings are appended on every use, reused or not.
+/// Expand the `valueSet[]` references of one include or exclude clause, reusing
+/// what `memo` holds. Each different reference gives one expansion, in order.
+///
+/// `excluding` starts an exclude chain, so that a cycle met below becomes an
+/// error with the path that led to it instead of a warning.
 #[allow(clippy::too_many_arguments)]
-fn expand_vs_reference<'r>(
+fn expand_clause_refs<'r>(
     backend: &SqliteTerminologyBackend,
     conn: &Connection,
-    ref_url: &'r str,
+    clause: &'r serde_json::Value,
     warnings: &mut Vec<String>,
     depth: u8,
     ctx: &InlineResolutionContext<'_>,
     memo: &mut RefMemo<'r>,
-) -> Result<Arc<RefExpansion>, HtsError> {
-    let expansion = match memo.get(ref_url) {
-        Some(expansion) => {
-            let mut budget = ctx.budget.borrow_mut();
-            budget.charge_bytes(expansion.warning_bytes())?;
-            expansion
+    excluding: bool,
+) -> Result<Vec<Arc<RefExpansion>>, HtsError> {
+    for ref_url in memo.missing(clause) {
+        ctx.budget.borrow_mut().charge_reference()?;
+        let mut ref_ctx = ctx.clone();
+        if excluding && ref_ctx.exclude_chain.is_none() {
+            // The origin is the URL the caller asked to exclude.
+            ref_ctx.exclude_chain = Some((Rc::from(ref_url), Vec::new()));
         }
-        None => {
-            ctx.budget.borrow_mut().charge_reference()?;
-            let mut ref_warnings = Vec::new();
-            let codes =
-                resolve_vs_reference(backend, conn, ref_url, &mut ref_warnings, depth, ctx)?;
-            memo.store(
-                ref_url,
-                RefExpansion {
-                    codes,
-                    warnings: ref_warnings,
-                },
-            )
-        }
-    };
-    warnings.extend_from_slice(&expansion.warnings);
-    Ok(expansion)
+        let mut expansion = RefExpansion::default();
+        expansion.codes = resolve_vs_reference(
+            backend,
+            conn,
+            ref_url,
+            &mut expansion.warnings,
+            depth,
+            &ref_ctx,
+        )?;
+        memo.store(ref_url, expansion);
+    }
+    memo.use_clause(clause, &mut ctx.budget.borrow_mut(), warnings)
 }
 
 /// Resolve a single `compose.include[].valueSet[]` reference to a flat code
@@ -3305,6 +3279,7 @@ fn resolve_vs_reference(
         Ok((ref_vs_id, ref_compose)) => {
             let cached = fetch_cache(conn, &ref_vs_id)?;
             if !cached.is_empty() {
+                ctx.budget.borrow_mut().charge_codes(cached.len())?;
                 return Ok(cached);
             }
             // Recurse with the child context so further refs inside the
@@ -3397,6 +3372,7 @@ fn compute_expansion_depth_inner(
         .any(|inc| inc["valueSet"].as_array().is_some_and(|a| !a.is_empty()));
     let mut included: Vec<ExpansionContains> = if !any_vs_ref {
         if let Some(result) = try_multi_include_property_only(conn, includes, warnings)? {
+            ctx.budget.borrow_mut().charge_codes(result.len())?;
             result
         } else {
             expand_includes_per_clause(backend, conn, includes, warnings, depth, ctx)?
@@ -3542,28 +3518,17 @@ fn expand_includes_per_clause(
             let mut display_index: HashMap<(String, String), Option<String>> = HashMap::new();
             let mut first_ref_order: Vec<(String, String)> = Vec::new();
             let mut first_ref_seen: HashSet<(String, String)> = HashSet::new();
-            let mut seen_refs: HashSet<&str> = HashSet::new();
 
-            for (idx, vs_ref) in vs_refs.iter().enumerate() {
-                let ref_url = match vs_ref.as_str() {
-                    Some(u) => u,
-                    None => continue,
-                };
-                let expansion =
-                    expand_vs_reference(backend, conn, ref_url, warnings, depth, ctx, &mut memo)?;
-                if !seen_refs.insert(ref_url) {
-                    // Intersecting with the same set again changes nothing.
-                    continue;
-                }
-                let codes = &expansion.codes;
-                ctx.budget.borrow_mut().charge_codes(codes.len())?;
+            let expansions =
+                expand_clause_refs(backend, conn, inc, warnings, depth, ctx, &mut memo, false)?;
+            for (idx, expansion) in expansions.iter().enumerate() {
                 let mut set: HashSet<(String, String)> = HashSet::new();
-                for c in codes {
+                for c in &expansion.codes {
                     let key = (c.system.clone(), c.code.clone());
                     display_index
                         .entry(key.clone())
                         .or_insert(c.display.clone());
-                    if idx == 0 && first_ref_seen.insert(key.clone()) {
+                    if idx == 0 && vs_refs[0].is_string() && first_ref_seen.insert(key.clone()) {
                         first_ref_order.push(key.clone());
                     }
                     set.insert(key);
@@ -3955,28 +3920,9 @@ fn build_exclude_sets(
                 continue;
             }
             let mut ref_sets: Vec<HashSet<(String, String)>> = Vec::new();
-            let mut seen_refs: HashSet<&str> = HashSet::new();
-            for vs_ref in exc["valueSet"].as_array().unwrap() {
-                let ref_url = match vs_ref.as_str() {
-                    Some(u) => u,
-                    None => continue,
-                };
-                // Start (or extend) the exclude_chain so cycles detected
-                // during this resolution become hard errors with the path
-                // that led to them. `origin` is the URL we're trying to
-                // exclude (the caller's `exclude.valueSet[]` value); the
-                // chain accumulates as we recurse through nested refs.
-                let mut excl_ctx = ctx.clone();
-                if excl_ctx.exclude_chain.is_none() {
-                    excl_ctx.exclude_chain = Some((Rc::from(ref_url), Vec::new()));
-                }
-                let resolved = expand_vs_reference(
-                    backend, conn, ref_url, warnings, depth, &excl_ctx, &mut memo,
-                )?;
-                if !seen_refs.insert(ref_url) {
-                    continue;
-                }
-                ctx.budget.borrow_mut().charge_codes(resolved.codes.len())?;
+            let expansions =
+                expand_clause_refs(backend, conn, exc, warnings, depth, ctx, &mut memo, true)?;
+            for resolved in &expansions {
                 let mut set = HashSet::new();
                 for c in &resolved.codes {
                     set.insert((c.system.clone(), c.code.clone()));

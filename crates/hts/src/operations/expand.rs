@@ -31,6 +31,7 @@
 //!
 //! <https://hl7.org/fhir/valueset-operation-expand.html>
 
+use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -1375,11 +1376,12 @@ fn filter_designations(contains: &mut [ExpansionContains], filters: &HashSet<(&s
 }
 
 /// Most bytes of `compose.include[].concept[]` designations and extensions
-/// that may be copied onto the expansion.
+/// that may be copied onto the expansion again, after the first copy of each
+/// listed concept.
 ///
 /// A code listed many times is also many expansion entries, and each entry
 /// takes the data of every listing, so the copies grow with the square of the
-/// compose.
+/// compose. The first copies are no larger than the compose itself.
 const MAX_COMPOSE_CONCEPT_BYTES: usize = 64 * 1024 * 1024;
 
 /// A compose concept that carries designations or extensions.
@@ -1390,6 +1392,8 @@ struct ComposeConcept<'a> {
     extensions: &'a [Value],
     /// Length of both arrays as JSON.
     bytes: usize,
+    /// Whether an expansion entry already took the data.
+    copied: Cell<bool>,
 }
 
 impl<'a> ComposeConcept<'a> {
@@ -1406,6 +1410,7 @@ impl<'a> ComposeConcept<'a> {
             designations: items(designations),
             extensions: items(extensions),
             bytes: bytes(designations) + bytes(extensions),
+            copied: Cell::new(false),
         })
     }
 }
@@ -1414,7 +1419,8 @@ impl<'a> ComposeConcept<'a> {
 type ComposeConcepts<'a> = HashMap<&'a str, Vec<ComposeConcept<'a>>>;
 
 /// Merge the designations and extensions of the compose concepts onto the
-/// expansion entries with their code. `merged` counts the bytes copied so far.
+/// expansion entries with their code. `merged` counts the bytes copied so far,
+/// without the first copy of each concept.
 ///
 /// # Errors
 ///
@@ -1429,12 +1435,17 @@ fn merge_compose_concepts(
             let mut matching = Vec::new();
             for entry in entries {
                 let matches = entry.system.is_none_or(|s| s == c.system);
-                // An entry of another system copies nothing but is still read.
-                *merged += if matches { entry.bytes } else { 1 };
+                *merged += match matches {
+                    true if entry.copied.replace(true) => entry.bytes,
+                    true => 0,
+                    // Of another system: copies nothing but is still read.
+                    false => 1,
+                };
                 if *merged > MAX_COMPOSE_CONCEPT_BYTES {
                     return Err(HtsError::TooCostly(format!(
-                        "the designations and extensions of the ValueSet compose concepts add \
-                         more than {MAX_COMPOSE_CONCEPT_BYTES} bytes to the expansion"
+                        "the ValueSet compose lists the same codes so often that repeating \
+                         their designations and extensions adds more than \
+                         {MAX_COMPOSE_CONCEPT_BYTES} bytes to the expansion"
                     )));
                 }
                 if matches {
@@ -4487,7 +4498,7 @@ pub async fn get_expand_handler<B: TerminologyBackend>(
 }
 
 /// If `err` is a `VsInvalid` produced by the cyclic-reference detector in the
-/// SQLite backend (`expand_vs_reference`), build the FHIR-IG-compliant
+/// SQLite backend (`resolve_vs_reference`), build the FHIR-IG-compliant
 /// OperationOutcome that the `big/expand-circle` test fixture expects:
 /// status 422, issue.code=`processing`, tx-issue-type=`vs-invalid`, plus a
 /// `VALUESET_CIRCULAR_REFERENCE` `operationoutcome-message-id` extension.
@@ -6474,21 +6485,6 @@ mod tests {
         assert_eq!(params.len(), 1);
     }
 
-    fn entry(system: &str, code: &str) -> ExpansionContains {
-        ExpansionContains {
-            system: system.into(),
-            version: None,
-            code: code.into(),
-            display: None,
-            is_abstract: None,
-            inactive: None,
-            designations: vec![],
-            properties: vec![],
-            extensions: vec![],
-            contains: vec![],
-        }
-    }
-
     fn designation(
         language: Option<&str>,
         usage: Option<(&str, &str)>,
@@ -6509,7 +6505,7 @@ mod tests {
 
     #[test]
     fn designation_filters_match_a_language_or_a_use() {
-        let mut parent = entry("s", "a");
+        let mut parent = ExpansionContains::for_test("s", "a");
         parent.designations = vec![
             designation(Some("de"), None, "german"),
             designation(Some("fr"), Some(("u", "synonym")), "french synonym"),
@@ -6522,7 +6518,7 @@ mod tests {
             ),
             designation(None, None, "bare"),
         ];
-        let mut child = entry("s", "b");
+        let mut child = ExpansionContains::for_test("s", "b");
         child.designations = parent.designations.clone();
         parent.contains = vec![child];
 
@@ -6570,7 +6566,7 @@ mod tests {
             (Some("s"), &repeated),
         ]);
 
-        let mut c = entry("s", "a");
+        let mut c = ExpansionContains::for_test("s", "a");
         c.designations = vec![designation(Some("de"), None, "stored")];
         let mut contains = [c];
         merge_compose_concepts(&mut contains, &concepts, &mut 0).unwrap();
@@ -6584,13 +6580,25 @@ mod tests {
     fn compose_data_copied_onto_many_entries_is_bounded() {
         let concept = json!({"code": "a", "designation": [{"value": "x".repeat(1000)}]});
         let concepts = compose_concepts(vec![(Some("s"), &concept); 1000]);
-        let mut contains = vec![entry("s", "a"); 1000];
+        let mut contains = vec![ExpansionContains::for_test("s", "a"); 1000];
         assert!(matches!(
             merge_compose_concepts(&mut contains, &concepts, &mut 0),
             Err(HtsError::TooCostly(_))
         ));
         merge_compose_concepts(&mut contains[..10], &concepts, &mut 0).unwrap();
         assert_eq!(contains[9].designations.len(), 1);
+    }
+
+    #[test]
+    fn compose_data_of_codes_listed_once_is_not_counted() {
+        let listed = ["a", "b", "c"]
+            .map(|code| json!({"code": code, "designation": [{"value": "x".repeat(1000)}]}));
+        let concepts = compose_concepts(listed.iter().map(|c| (Some("s"), c)));
+        let mut contains = ["a", "b", "c"].map(|code| ExpansionContains::for_test("s", code));
+        let mut merged = 0;
+        merge_compose_concepts(&mut contains, &concepts, &mut merged).unwrap();
+        assert_eq!(merged, 0);
+        assert!(contains.iter().all(|c| c.designations.len() == 1));
     }
 }
 // rebuild marker

@@ -31,6 +31,7 @@ use std::sync::Arc;
 use crate::error::HtsError;
 use crate::state::{AppState, CacheEpoch, ValidateCodeHandlerCache};
 use crate::traits::{CodeSystemOperations, SupplementInfo, TerminologyBackend, ValueSetOperations};
+use crate::tx_resources::TxValueSets;
 use crate::types::{ExpansionContains, ValidateCodeRequest, ValidateCodeResponse, ValidationIssue};
 
 use super::format::{fhir_respond, negotiate_format};
@@ -3468,20 +3469,7 @@ async fn detect_bad_vs_import_inline<B: TerminologyBackend>(
         .get("compose")
         .and_then(|c| c.get("include"))
         .and_then(|v| v.as_array())?;
-    // The tx-resource ValueSets, by url and by (url, version).
-    let mut tx_urls: HashSet<&str> = HashSet::new();
-    let mut tx_versions: HashSet<(&str, &str)> = HashSet::new();
-    for r in tx_resources {
-        if r.get("resourceType").and_then(|v| v.as_str()) != Some("ValueSet") {
-            continue;
-        }
-        if let Some(url) = r.get("url").and_then(|v| v.as_str()) {
-            tx_urls.insert(url);
-            if let Some(version) = r.get("version").and_then(|v| v.as_str()) {
-                tx_versions.insert((url, version));
-            }
-        }
-    }
+    let tx_value_sets = TxValueSets::new(tx_resources);
     let mut checked: HashSet<&str> = HashSet::new();
     for inc in includes {
         let imports = match inc.get("valueSet").and_then(|v| v.as_array()) {
@@ -3529,11 +3517,7 @@ async fn detect_bad_vs_import_inline<B: TerminologyBackend>(
             if in_backend {
                 continue;
             }
-            let in_tx = match lookup_ver.as_deref() {
-                Some(want) => tx_versions.contains(&(bare_url, want)),
-                None => tx_urls.contains(bare_url),
-            };
-            if !in_tx {
+            if tx_value_sets.get(bare_url, lookup_ver.as_deref()).is_none() {
                 return Some(reported);
             }
         }
@@ -8061,16 +8045,8 @@ mod tests {
     #[test]
     fn inline_expansion_finds_the_first_entry_in_order() {
         let entry = |system: &str, code: &str, display: &str| ExpansionContains {
-            system: system.into(),
-            version: None,
-            code: code.into(),
             display: Some(display.into()),
-            is_abstract: None,
-            inactive: None,
-            designations: vec![],
-            properties: vec![],
-            extensions: vec![],
-            contains: vec![],
+            ..ExpansionContains::for_test(system, code)
         };
         let expansion = InlineExpansion::new(vec![
             entry("s2", "a", "first"),

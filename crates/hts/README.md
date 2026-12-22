@@ -463,8 +463,8 @@ At most 8 answers are built at once, on either backend. A request waits up to 5 
 
 <a id="request-work-limits"></a>A small request can ask for far more work than its size suggests. Three more fixed limits bound that; past any of them the request is refused with `422` and an OperationOutcome with code `too-costly`:
 
-- Expanding one ValueSet compose may gather at most 3,000,000 codes, counted over every `include`, `exclude` and `valueSet` entry, the nested ones included. A `valueSet` reference repeated within one compose is expanded once, but its codes count for each clause that uses it. Resolving a reference and reading a large compose count too, as a few hundred codes at most in ordinary use. The hierarchy terms of one compose are limited to 1024 on either backend.
-- `$expand` copies at most 64 MiB of `compose.include[].concept[]` designations and extensions onto the expansion. Only a compose that lists the same code many times comes near it.
+- Expanding one ValueSet compose may gather at most 3,000,000 codes, counted over every `include`, `exclude` and `valueSet` entry, the nested ones included. A `valueSet` reference repeated within one compose is expanded once: its codes count when they are gathered, and again for each further clause that uses it. Resolving a reference and reading a large compose count too, as a few hundred codes at most in ordinary use. The hierarchy terms of one compose are limited to 1024 on either backend.
+- `$expand` repeats at most 64 MiB of `compose.include[].concept[]` designations and extensions on the expansion. The first copy of each listed concept does not count, so a compose that gives each code once never reaches the limit.
 - In `$batch-validate-code` and in the validation of a CodeableConcept, the number of `validation` entries (or codings) times the size of the parameters they all share may be at most 256 MiB. With 1 KiB of shared parameters that is 262,144 codes. The number of `validation` entries, or of `entry` elements in a batch Bundle, has no limit of its own.
 
 Request bodies sent with `Content-Encoding: gzip` (also `deflate`, `br`,

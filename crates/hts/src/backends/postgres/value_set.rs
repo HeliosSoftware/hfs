@@ -2197,7 +2197,7 @@ struct ExpansionWalk {
 /// same include. Cycle detection raises `HtsError::VsInvalid`; depth >= 4
 /// emits a warning and skips the nested ref. Mirrors
 /// `sqlite/value_set.rs:expand_includes_per_clause` (3220-3354) +
-/// `expand_vs_reference` (2944-3058).
+/// `resolve_vs_reference` (2944-3058).
 #[allow(clippy::too_many_arguments)]
 fn compute_expansion_inner<'a>(
     client: &'a tokio_postgres::Client,
@@ -2273,30 +2273,20 @@ async fn compute_expansion_inner_body(
             let mut version_index: HashMap<(String, String), Option<String>> = HashMap::new();
             let mut first_ref_order: Vec<(String, String)> = Vec::new();
             let mut first_ref_seen: HashSet<(String, String)> = HashSet::new();
-            let mut seen_refs: HashSet<&str> = HashSet::new();
 
-            for (idx, vs_ref) in vs_refs.iter().enumerate() {
-                let ref_url = match vs_ref.as_str() {
-                    Some(u) => u,
-                    None => continue,
-                };
-                if !seen_refs.insert(ref_url) {
-                    // Intersecting with the same set again changes nothing.
-                    continue;
-                }
-                let expansion = pg_expand_vs_reference(
-                    client,
-                    ref_url,
-                    depth,
-                    walk,
-                    force_system_versions,
-                    system_version_defaults,
-                    default_value_set_versions,
-                    contained,
-                    &mut memo,
-                )
-                .await?;
-                walk.budget.charge_codes(expansion.codes.len())?;
+            let expansions = pg_expand_clause_refs(
+                client,
+                inc,
+                depth,
+                walk,
+                force_system_versions,
+                system_version_defaults,
+                default_value_set_versions,
+                contained,
+                &mut memo,
+            )
+            .await?;
+            for (idx, expansion) in expansions.iter().enumerate() {
                 let mut set: HashSet<(String, String)> = HashSet::new();
                 for c in &expansion.codes {
                     let key = (c.system.clone(), c.code.clone());
@@ -2306,7 +2296,7 @@ async fn compute_expansion_inner_body(
                     version_index
                         .entry(key.clone())
                         .or_insert_with(|| c.version.clone());
-                    if idx == 0 && first_ref_seen.insert(key.clone()) {
+                    if idx == 0 && vs_refs[0].is_string() && first_ref_seen.insert(key.clone()) {
                         first_ref_order.push(key.clone());
                     }
                     set.insert(key);
@@ -2699,28 +2689,19 @@ async fn compute_expansion_inner_body(
                 continue;
             }
             let mut ref_sets: Vec<HashSet<(String, String)>> = Vec::new();
-            let mut seen_refs: HashSet<&str> = HashSet::new();
-            for vs_ref in exc["valueSet"].as_array().unwrap() {
-                let ref_url = match vs_ref.as_str() {
-                    Some(u) => u,
-                    None => continue,
-                };
-                if !seen_refs.insert(ref_url) {
-                    continue;
-                }
-                let resolved = pg_expand_vs_reference(
-                    client,
-                    ref_url,
-                    depth,
-                    walk,
-                    force_system_versions,
-                    system_version_defaults,
-                    default_value_set_versions,
-                    contained,
-                    &mut memo,
-                )
-                .await?;
-                walk.budget.charge_codes(resolved.codes.len())?;
+            let expansions = pg_expand_clause_refs(
+                client,
+                exc,
+                depth,
+                walk,
+                force_system_versions,
+                system_version_defaults,
+                default_value_set_versions,
+                contained,
+                &mut memo,
+            )
+            .await?;
+            for resolved in &expansions {
                 let mut set = HashSet::new();
                 for c in &resolved.codes {
                     set.insert((c.system.clone(), c.code.clone()));
@@ -2882,11 +2863,12 @@ async fn compute_expansion_inner_body(
     Ok(included)
 }
 
-/// Expand one `valueSet[]` reference, or reuse the expansion `memo` holds.
+/// Expand the `valueSet[]` references of one include or exclude clause, reusing
+/// what `memo` holds. Each different reference gives one expansion, in order.
 #[allow(clippy::too_many_arguments)]
-async fn pg_expand_vs_reference<'r>(
+async fn pg_expand_clause_refs<'r>(
     client: &tokio_postgres::Client,
-    ref_url: &'r str,
+    clause: &'r serde_json::Value,
     depth: u8,
     walk: &mut ExpansionWalk,
     force_system_versions: &HashMap<String, String>,
@@ -2894,29 +2876,25 @@ async fn pg_expand_vs_reference<'r>(
     default_value_set_versions: &HashMap<String, String>,
     contained: &HashMap<&str, &serde_json::Value>,
     memo: &mut RefMemo<'r>,
-) -> Result<Arc<RefExpansion>, HtsError> {
-    if let Some(expansion) = memo.get(ref_url) {
-        return Ok(expansion);
+) -> Result<Vec<Arc<RefExpansion>>, HtsError> {
+    for ref_url in memo.missing(clause) {
+        walk.budget.charge_reference()?;
+        let codes = pg_resolve_vs_reference(
+            client,
+            ref_url,
+            depth,
+            walk,
+            force_system_versions,
+            system_version_defaults,
+            default_value_set_versions,
+            contained,
+        )
+        .await?;
+        // This backend only logs the warnings of an expansion.
+        let warnings = Vec::new();
+        memo.store(ref_url, RefExpansion { codes, warnings });
     }
-    walk.budget.charge_reference()?;
-    let codes = pg_resolve_vs_reference(
-        client,
-        ref_url,
-        depth,
-        walk,
-        force_system_versions,
-        system_version_defaults,
-        default_value_set_versions,
-        contained,
-    )
-    .await?;
-    Ok(memo.store(
-        ref_url,
-        RefExpansion {
-            codes,
-            ..Default::default()
-        },
-    ))
+    memo.use_clause(clause, &mut walk.budget, &mut Vec::new())
 }
 
 /// Resolve a `compose.include[].valueSet[]` reference to its expansion.
@@ -2954,7 +2932,7 @@ async fn pg_resolve_vs_reference(
     if let Some(id) = ref_url.strip_prefix('#') {
         // Look up the matching contained ValueSet and recurse into its
         // compose. Mirrors sqlite/value_set.rs:lookup_compose +
-        // expand_vs_reference.
+        // resolve_vs_reference.
         let compose_str = contained
             .get(id)
             .and_then(|r| r.get("compose"))

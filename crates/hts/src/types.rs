@@ -329,6 +329,25 @@ pub struct ExpansionContains {
     pub contains: Vec<ExpansionContains>,
 }
 
+#[cfg(test)]
+impl ExpansionContains {
+    /// An entry with a system and a code only.
+    pub(crate) fn for_test(system: &str, code: &str) -> Self {
+        Self {
+            system: system.into(),
+            version: None,
+            code: code.into(),
+            display: None,
+            is_abstract: None,
+            inactive: None,
+            designations: vec![],
+            properties: vec![],
+            extensions: vec![],
+            contains: vec![],
+        }
+    }
+}
+
 /// One property entry on an `ExpansionContains` — mirrors the FHIR
 /// `expansion.contains[].property[]` shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
