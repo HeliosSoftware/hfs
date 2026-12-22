@@ -620,6 +620,8 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 });
             }
 
+            super::schema::ensure_closure_usable(&conn, &system_id)?;
+
             // Does A subsume B?  (A is an ancestor of B)
             if check_ancestor(&conn, &system_id, &req.code_a, &req.code_b)? {
                 return Ok(SubsumesResponse {

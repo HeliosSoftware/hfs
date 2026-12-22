@@ -13,7 +13,8 @@ use helios_hts::error::HtsError;
 use helios_hts::import::BundleImportBackend;
 use helios_hts::traits::{CodeSystemOperations, ConceptMapOperations, ValueSetOperations};
 use helios_hts::types::{
-    ExpandRequest, ExpandResponse, LookupRequest, LookupResponse, TranslateRequest,
+    ExpandRequest, ExpandResponse, LookupRequest, LookupResponse, SubsumesRequest,
+    SubsumptionOutcome, TranslateRequest, ValidateCodeRequest,
 };
 use helios_persistence::tenant::TenantContext;
 use serde_json::{Value, json};
@@ -370,4 +371,141 @@ async fn a_hierarchy_over_the_closure_limit_is_not_imported_silently() {
         panic!("{refused:?}");
     };
     assert!(reason.contains(&fixture.url("cs|1.0")), "{reason}");
+}
+
+/// While the closure of a code system is refused, everything that reads it is
+/// refused with the system's name, also what was answered before. `$subsumes`
+/// walks the hierarchy itself here and keeps answering. Building the closure
+/// later, or replacing the system, ends the refusals.
+#[tokio::test]
+async fn requests_that_need_a_refused_closure_are_refused() {
+    let fixture = Fixture::isolated().await;
+    let system = fixture.url("cs");
+    let ctx = TenantContext::system();
+    let hierarchy = |op: &str, code: &str| json!({"system": system, "filter": [{"property": "concept", "op": op, "value": code}]});
+    let code_system = |url: &str, concept: Value| {
+        json!({"resourceType": "CodeSystem", "url": url, "version": "1.0", "status": "active",
+            "content": "complete", "concept": concept})
+    };
+    let other = fixture.url("other");
+    fixture
+        .import(code_system(&other, json!([{"code": "z"}])))
+        .await;
+    // Holds no concept of the refused system: only the exclude ties it to it.
+    for (name, compose) in [
+        ("is-a", json!({"include": [hierarchy("is-a", "a")]})),
+        (
+            "without",
+            json!({"include": [{"system": other}], "exclude": [hierarchy("is-a", "a")]}),
+        ),
+    ] {
+        fixture
+            .import(json!({"resourceType": "ValueSet", "url": fixture.url(name),
+                "status": "active", "compose": compose}))
+            .await;
+    }
+
+    let implicit = format!("{system}?fhir_vs=isa/a");
+    let stored = |url: &str, count: Option<u32>| ExpandRequest {
+        url: Some(url.to_owned()),
+        count,
+        ..Default::default()
+    };
+    let inline = |op: &str, count: Option<u32>| ExpandRequest {
+        value_set: Some(json!({"resourceType": "ValueSet",
+            "compose": {"include": [hierarchy(op, "a")]}})),
+        count,
+        ..Default::default()
+    };
+    let mut expansions = vec![
+        stored(&implicit, None),
+        stored(&implicit, Some(1)),
+        stored(&fixture.url("is-a"), None),
+        stored(&fixture.url("without"), None),
+    ];
+    for op in ["is-a", "descendent-of", "is-not-a", "generalizes"] {
+        expansions.extend([inline(op, None), inline(op, Some(1))]);
+    }
+    let validations = [
+        (implicit.clone(), &system, "b"),
+        (fixture.url("is-a"), &system, "b"),
+        (fixture.url("without"), &other, "z"),
+    ];
+    let answers = async || -> Vec<Result<(), HtsError>> {
+        let mut answers = Vec::new();
+        for request in &expansions {
+            answers.push(fixture.expand(request.clone()).await.map(drop));
+        }
+        for (url, system, code) in &validations {
+            let request = ValidateCodeRequest {
+                url: Some(url.clone()),
+                system: Some(system.to_string()),
+                code: code.to_string(),
+                ..Default::default()
+            };
+            let answer = ValueSetOperations::validate_code(&fixture.backend, &ctx, request).await;
+            answers.push(answer.map(|answer| assert!(answer.result, "{url}")));
+        }
+        answers
+    };
+    let all_answer = async || {
+        for (i, answer) in answers().await.into_iter().enumerate() {
+            assert!(answer.is_ok(), "{i}: {answer:?}");
+        }
+    };
+    let all_refused = async || {
+        for (i, answer) in answers().await.into_iter().enumerate() {
+            let Err(HtsError::TooCostly(reason)) = answer else {
+                panic!("{i}: {answer:?}");
+            };
+            assert!(reason.contains(&format!("'{system}|1.0'")), "{i}: {reason}");
+        }
+    };
+    let limited = fixture.backend.clone().with_max_closure_rows(9);
+    let load = async |concept: Value| {
+        let bundle = json!({"resourceType": "Bundle", "type": "collection",
+            "entry": [{"resource": code_system(&system, concept)}]});
+        limited
+            .import_bundle_deferred(&ctx, bundle.to_string().as_bytes())
+            .await
+            .unwrap();
+        // Fills the caches with answers from the closure of the load before.
+        answers().await;
+        let refused = limited.rebuild_missing_closures().await;
+        assert!(
+            matches!(refused, Err(HtsError::TooCostly(_))),
+            "{refused:?}"
+        );
+    };
+
+    all_answer().await;
+    let chain = json!([{"code": "a", "concept": [{"code": "b", "concept": [
+        {"code": "c", "concept": [{"code": "d"}]}
+    ]}]}]);
+    load(chain.clone()).await;
+    all_refused().await;
+    let subsumes = SubsumesRequest {
+        system: system.clone(),
+        version: None,
+        code_a: "a".into(),
+        code_b: "d".into(),
+    };
+    let outcome = fixture.backend.subsumes(&ctx, subsumes).await.unwrap();
+    assert_eq!(outcome.outcome, SubsumptionOutcome::Subsumes);
+    assert!(fixture.lookup("d", &[]).await.is_ok());
+    // A server that starts on this database builds what its own limit allows.
+    assert_eq!(fixture.backend.rebuild_missing_closures().await.unwrap(), 1);
+    all_answer().await;
+
+    // One pair over the limit again, then the same concepts without a
+    // hierarchy: there is nothing left to build.
+    load(chain).await;
+    all_refused().await;
+    let flat = ["a", "b", "c", "d"].map(|code| json!({"code": code}));
+    fixture
+        .import(code_system(&system, flat.to_vec().into()))
+        .await;
+    for request in &expansions {
+        fixture.expand(request.clone()).await.unwrap();
+    }
 }

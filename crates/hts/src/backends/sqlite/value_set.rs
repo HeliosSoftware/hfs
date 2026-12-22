@@ -56,6 +56,7 @@ use crate::types::{
 
 use super::SqliteTerminologyBackend;
 use super::concept_index_cache::{CONCEPT_INDEX_CACHE_MAX_KEYS, ConceptIndexCache, now_ms};
+use super::schema::ensure_closure_usable;
 
 // ─── Process-wide CodeSystem URL → (system_id, version) cache ───────────────
 //
@@ -4688,6 +4689,7 @@ fn query_subtree_with_property(
     // When text_filter is set, the instr() clause pushes the text match into
     // SQL so the DB returns only matching rows (EX08 optimisation — avoids
     // loading all property-matching descendants into Rust before discarding them).
+    ensure_closure_usable(conn, system_id)?;
     let include_self_i = i64::from(include_self);
 
     let row_fn =
@@ -4903,6 +4905,7 @@ fn batch_descendants_in_set(
     if candidates.is_empty() {
         return Ok(HashSet::new());
     }
+    ensure_closure_usable(conn, system_id)?;
     let json_candidates =
         serde_json::to_string(candidates).map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -4946,6 +4949,7 @@ fn batch_ancestors_in_set(
     if candidates.is_empty() {
         return Ok(HashSet::new());
     }
+    ensure_closure_usable(conn, system_id)?;
     let json_candidates =
         serde_json::to_string(candidates).map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -4983,6 +4987,7 @@ fn query_ancestors_full(
     system_id: &str,
     value_code: &str,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
+    ensure_closure_usable(conn, system_id)?;
     let mut stmt = conn
         .prepare_cached(
             "SELECT cc.ancestor_code, c.display
@@ -6163,6 +6168,7 @@ fn bfs_isa_page(
     limit: usize,
     filter_lower: Option<&str>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
+    ensure_closure_usable(conn, system_id)?;
     let sql_limit = limit as i64;
     let sql_offset = offset as i64;
     // 1 = include root (is-a), 0 = exclude (descendent-of)
@@ -7914,6 +7920,7 @@ fn validate_fhir_vs(
             }))
         }
         FhirVsPattern::IsA(root_code) => {
+            ensure_closure_usable(conn, &system_id)?;
             // O(1) closure lookup: is root_code an ancestor-or-self of code?
             let is_member: bool = conn
                 .query_row(
@@ -8172,6 +8179,9 @@ fn resolve_implicit_vs(
     };
     let system_id = resolve_system_id_cached(conn, &cs_url)?
         .ok_or_else(|| HtsError::NotFound(format!("CodeSystem not found: {cs_url}")))?;
+    if matches!(pattern, FhirVsPattern::IsA(_)) {
+        ensure_closure_usable(conn, &system_id)?;
+    }
     Ok((cs_url, system_id, pattern))
 }
 

@@ -515,6 +515,9 @@ fn write_code_system(
             "DELETE FROM concept_closure WHERE system_id = ?1",
             rusqlite::params![system_id],
         );
+        // The caller measures the hierarchy again, if any is left.
+        crate::backends::sqlite::schema::clear_refused_closure(conn, &system_id)
+            .map_err(|e| HtsError::StorageError(e.to_string()))?;
     }
 
     // Invalidate this system's concept FTS so a later filtered $expand rebuilds
@@ -991,6 +994,8 @@ pub(crate) fn delete_code_system(conn: &Connection, id: &str) -> Result<(), HtsE
             [sid],
         )
         .map_err(|error| HtsError::StorageError(error.to_string()))?;
+        crate::backends::sqlite::schema::clear_refused_closure(conn, sid)
+            .map_err(|error| HtsError::StorageError(error.to_string()))?;
         for table in [
             "concepts_fts",
             "concepts_word_fts",

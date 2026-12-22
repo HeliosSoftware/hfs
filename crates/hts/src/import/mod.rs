@@ -532,8 +532,8 @@ pub trait BundleImportBackend: Send + Sync {
     ///
     /// A system refused for the size of its closure is an
     /// [`HtsError::TooCostly`] once every other one is done: its content is
-    /// stored, but `$subsumes` and hierarchy filters do not answer correctly
-    /// for it.
+    /// stored, but requests that need its closure are refused with the same
+    /// error until it is built or the system is replaced.
     ///
     /// The default returns `Ok(0)`: a backend with no closure table has nothing
     /// to rebuild.

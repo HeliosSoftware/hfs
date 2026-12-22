@@ -35,11 +35,20 @@ impl ClosureRebuild {
             n => format!(" and {n} more"),
         };
         Err(HtsError::TooCostly(format!(
-            "The hierarchy is too large to index, so $subsumes and hierarchy filters do not \
-             answer correctly for {}{more}",
+            "The hierarchy is too large to index, so requests that need the index are refused \
+             for {}{more}",
             self.refused[..self.refused.len().min(NAMED)].join(", ")
         )))
     }
+}
+
+/// The answer to a request that needs the closure of `canonical`
+/// (`url|version`), which was refused for its size.
+pub(crate) fn refused_closure(canonical: &str) -> HtsError {
+    HtsError::TooCostly(format!(
+        "The hierarchy of CodeSystem '{canonical}' is too large to index, so requests that \
+         need the index are refused. Load a smaller version of the code system to use them"
+    ))
 }
 
 /// Names the code system in the refusal of its hierarchy.

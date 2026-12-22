@@ -18,6 +18,7 @@ use crate::types::{
 };
 
 use super::code_system::build_synthetic_resource;
+use super::schema::ensure_closure_usable;
 use super::{PostgresTerminologyBackend, error_chain};
 
 // ── Iter 7k+: process-global cache for the closure COUNT(*) query ──────────
@@ -365,6 +366,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         FhirVsPattern::IsA(c) => c.clone(),
                         _ => unreachable!(),
                     };
+                    ensure_closure_usable(&client, &system_id).await?;
 
                     // Iter 7n: fetch the root's descendant PREFIX once (PK
                     // index-order scan, no sort — `ORDER BY descendant_code`
@@ -705,6 +707,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         if let Some(system_id_isa) =
                             resolve_system_id_pg(&client, &cs_url_isa).await?
                         {
+                            ensure_closure_usable(&client, &system_id_isa).await?;
                             let limit = i64::from(req.count.unwrap());
                             let offset = i64::from(req.offset.unwrap_or(0));
 
@@ -3264,9 +3267,8 @@ async fn pg_filter_property_ne(
 /// Assumes the closure has been built for `system_id` —
 /// `PostgresTerminologyBackend::new` runs `migrate_concept_closure_pg` before
 /// serving the first request, and the CLI bulk import runs the same migration
-/// at end-of-import. If a system somehow lacks closure rows (bypassed
-/// migration?), an empty result falls through here — same UX as an unknown
-/// root code.
+/// at end-of-import. A system whose closure was refused for its size answers
+/// with an error, see [`ensure_closure_usable`].
 async fn pg_filter_is_a(
     client: &tokio_postgres::Client,
     system_url: &str,
@@ -3278,6 +3280,7 @@ async fn pg_filter_is_a(
             "The system {system_url} filter with property = concept, op = is-a has no value"
         )));
     }
+    ensure_closure_usable(client, system_id).await?;
 
     let rows = client
         .query(
@@ -3309,6 +3312,7 @@ async fn pg_filter_is_not_a(
             "The system {system_url} filter with property = concept, op = is-not-a has no value"
         )));
     }
+    ensure_closure_usable(client, system_id).await?;
 
     let rows = client
         .query(
@@ -3345,6 +3349,7 @@ async fn pg_filter_generalizes(
             "The system {system_url} filter with property = concept, op = generalizes has no value"
         )));
     }
+    ensure_closure_usable(client, system_id).await?;
 
     let rows = client
         .query(
@@ -4367,6 +4372,7 @@ async fn validate_fhir_vs(
             }))
         }
         FhirVsPattern::IsA(root_code) => {
+            ensure_closure_usable(client, &system_id).await?;
             // Closure-table fast path: a single PK lookup decides membership.
             // Same assumption as `pg_filter_is_a` — closure is built by the
             // time we serve requests.

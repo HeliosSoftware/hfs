@@ -155,7 +155,10 @@ with per-entry outcomes; `$batch-validate-code` does the same past 1000
 in a CodeableConcept, 32 `useSupplement`, 256 `property`, 1000 `include` +
 `exclude` entries (64 `valueSet[]` references each) in an inline ValueSet,
 1000 `$translate` matches, and 10,000 children in a `$lookup` that names
-`child` (without a `property` list the first 10,000 are returned). At most 4
+`child` (without a `property` list the first 10,000 are returned). A code
+system whose hierarchy was too large to index (over 200,000,000
+ancestor-descendant pairs) gives the same 422, with its name in the text, for
+`$subsumes` and hierarchy filters that need the index. At most 4
 root batches and `$batch-validate-code` requests run at once (`HTS_BATCH_SLOTS`); the next ones
 wait 5 s and then get 503 `throttled` with `Retry-After: 5`.
 
@@ -174,7 +177,7 @@ wait 5 s and then get 503 `throttled` with `Retry-After: 5`.
 | `InvalidDisplayLanguage` | 400 | `processing` |
 | `CyclicValueSet` | 422 | `processing` |
 | `ExpansionTooCostly` (message id `VALUESET_TOO_COSTLY`) | 422 | `too-costly` |
-| `TooCostly` (request limits: batch, `$closure`, `$translate`, repeated parameters, inline compose) | 422 | `too-costly` |
+| `TooCostly` (request limits: batch, `$closure`, `$translate`, repeated parameters, inline compose, hierarchy too large to index) | 422 | `too-costly` |
 | `Busy` | 503 | `throttled` |
 | `Internal` | 500 | `exception` |
 | `StorageError` | 500 | `exception` |

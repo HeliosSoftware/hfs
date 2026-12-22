@@ -434,9 +434,9 @@ impl PostgresTerminologyBackend {
                 HtsError::StorageError(format!("concept_closure migration: {}", error_chain(&e)))
             })?;
         client.release().await;
-        // A `$subsumes` answered from the closure-less state may be sitting in
-        // `subsumes_response_cache`.
-        if outcome.rebuilt > 0 {
+        // An answer from the closure-less state, or one that must now be
+        // refused, may be sitting in the caches.
+        if outcome.rebuilt > 0 || !outcome.refused.is_empty() {
             self.invalidate_caches();
         }
         outcome.into_result()
@@ -1759,6 +1759,14 @@ async fn write_code_system(
         client
             .execute(
                 "DELETE FROM concept_closure WHERE system_id = $1",
+                &[&system_id],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+        // The caller measures the hierarchy again, if any is left.
+        client
+            .execute(
+                "DELETE FROM concept_closure_refused WHERE system_id = $1",
                 &[&system_id],
             )
             .await

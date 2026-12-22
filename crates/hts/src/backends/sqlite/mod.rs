@@ -1212,7 +1212,9 @@ impl BundleImportBackend for SqliteTerminologyBackend {
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
-        if outcome.rebuilt > 0 {
+        // An answer from the closure-less state, or one that must now be
+        // refused, may be sitting in the caches.
+        if outcome.rebuilt > 0 || !outcome.refused.is_empty() {
             self.invalidate_caches();
         }
         outcome.into_result()

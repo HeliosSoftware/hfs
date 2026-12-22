@@ -11,7 +11,9 @@
 //! - Trigram GIN index on `concepts.display` for fast substring search
 
 use super::error_chain;
-use crate::backends::concept_closure::{ClosureRebuild, Hierarchy, MAX_CLOSURE_ROWS, Walk};
+use crate::backends::concept_closure::{
+    ClosureRebuild, Hierarchy, MAX_CLOSURE_ROWS, Walk, refused_closure,
+};
 use crate::error::HtsError;
 
 /// Full PostgreSQL DDL for the HTS normalized schema.
@@ -236,6 +238,11 @@ CREATE INDEX IF NOT EXISTS idx_closure_descendant
 -- Systems whose closure was kept across a deferred (chunked) write and no
 -- longer covers every concept; rebuilt at the next finalize or startup.
 CREATE TABLE IF NOT EXISTS concept_closure_stale (
+    system_id TEXT PRIMARY KEY REFERENCES code_systems(id) ON DELETE CASCADE
+);
+-- Systems whose closure was not built because of its size. Reads that need it
+-- are refused instead of answering from an absent or outdated closure.
+CREATE TABLE IF NOT EXISTS concept_closure_refused (
     system_id TEXT PRIMARY KEY REFERENCES code_systems(id) ON DELETE CASCADE
 );
 
@@ -686,6 +693,12 @@ async fn write_concept_closure(
     )
     .await
     .map_err(db)?;
+    tx.execute(
+        "DELETE FROM concept_closure_refused WHERE system_id = $1",
+        &[&system_id],
+    )
+    .await
+    .map_err(db)?;
 
     let insert_sql = "INSERT INTO concept_closure (system_id, ancestor_code, descendant_code)
          SELECT $1, anc, des
@@ -716,6 +729,58 @@ async fn write_concept_closure(
     Ok(())
 }
 
+/// Refuses a read that needs the closure of `system_id` when that closure was
+/// not built because of its size. Every query on `concept_closure` that
+/// answers a request comes after this check, one round trip for a primary-key
+/// lookup.
+///
+/// # Errors
+///
+/// [`HtsError::TooCostly`] naming the code system.
+pub(crate) async fn ensure_closure_usable(
+    client: &tokio_postgres::Client,
+    system_id: &str,
+) -> Result<(), HtsError> {
+    let refused = client
+        .query_typed_opt(
+            "SELECT cs.url || COALESCE('|' || cs.version, '')
+             FROM   concept_closure_refused r
+             JOIN   code_systems cs ON cs.id = r.system_id
+             WHERE  r.system_id = $1",
+            &[(&system_id, tokio_postgres::types::Type::TEXT)],
+        )
+        .await
+        .map_err(db)?;
+    refused.map_or(Ok(()), |row| Err(refused_closure(row.get(0))))
+}
+
+/// Records that the closure of `system_id` was refused. The first time, the
+/// stored expansions go too: any of them may have been answered from the
+/// closure the system had, or as if it had no hierarchy. An expansion that
+/// excludes by hierarchy may hold no concept of the system, so it cannot be
+/// told from the others.
+async fn mark_closure_refused(
+    client: &mut tokio_postgres::Client,
+    system_id: &str,
+) -> Result<(), HtsError> {
+    let tx = client.transaction().await.map_err(db)?;
+    let marked = tx
+        .execute(
+            "INSERT INTO concept_closure_refused (system_id)
+             SELECT id FROM code_systems WHERE id = $1
+             ON CONFLICT DO NOTHING",
+            &[&system_id],
+        )
+        .await
+        .map_err(db)?;
+    if marked > 0 {
+        tx.execute("DELETE FROM value_set_expansions", &[])
+            .await
+            .map_err(db)?;
+    }
+    tx.commit().await.map_err(db)
+}
+
 /// Populate `concept_closure` for every code system that has hierarchy edges
 /// but no closure rows yet. Mirrors `migrate_concept_closure` for SQLite.
 ///
@@ -731,8 +796,9 @@ async fn write_concept_closure(
 /// — even when no closure work was actually needed.
 ///
 /// A system refused for the size of its closure is logged, reported in the
-/// result and left without one: it cannot keep the server from starting, and
-/// the callers that finish an import turn it into an error.
+/// result and marked, so that [`ensure_closure_usable`] refuses the reads that
+/// need it: it cannot keep the server from starting, and the callers that
+/// finish an import turn it into an error.
 pub async fn migrate_concept_closure_pg(
     client: &mut tokio_postgres::Client,
 ) -> Result<ClosureRebuild, HtsError> {
@@ -774,9 +840,10 @@ pub(crate) async fn migrate_concept_closure_within(
             Err(HtsError::TooCostly(reason)) => {
                 tracing::error!(
                     code_system = %canonical, reason,
-                    "Skipping the concept closure; $subsumes and hierarchy filters do not \
-                     answer correctly for this code system"
+                    "Skipping the concept closure; requests that need this code system's \
+                     hierarchy index are refused"
                 );
+                mark_closure_refused(client, sid).await?;
                 outcome.refused.push(canonical.clone());
                 continue;
             }

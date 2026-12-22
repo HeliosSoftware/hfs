@@ -13,7 +13,9 @@
 //! `concept_maps`, and their child tables (properties, designations, group
 //! elements) — plus `concept_closure` used by `$closure`.
 
-use crate::backends::concept_closure::{ClosureRebuild, Hierarchy, MAX_CLOSURE_ROWS, Walk};
+use crate::backends::concept_closure::{
+    ClosureRebuild, Hierarchy, MAX_CLOSURE_ROWS, Walk, refused_closure,
+};
 use crate::error::HtsError;
 
 /// SQL DDL for the HTS SQLite schema.
@@ -295,6 +297,11 @@ CREATE INDEX IF NOT EXISTS idx_closure_descendant
 CREATE TABLE IF NOT EXISTS concept_closure_stale (
     system_id TEXT PRIMARY KEY
 );
+-- Systems whose closure was not built because of its size. Reads that need it
+-- are refused instead of answering from an absent or outdated closure.
+CREATE TABLE IF NOT EXISTS concept_closure_refused (
+    system_id TEXT PRIMARY KEY
+);
 
 -- ── Bootstrap import ledger ───────────────────────────────────────────────────
 -- Records which files in HTS_BOOTSTRAP_DIR have already been imported, keyed on
@@ -460,7 +467,73 @@ fn store_concept_closure(
         "DELETE FROM concept_closure_stale WHERE system_id = ?1",
         rusqlite::params![system_id],
     )?;
-    Ok(())
+    clear_refused_closure(conn, system_id)
+}
+
+/// Refuses a read that needs the closure of `system_id` when that closure was
+/// not built because of its size. Every query on `concept_closure` that
+/// answers a request comes after this check, one primary-key lookup.
+///
+/// # Errors
+///
+/// [`HtsError::TooCostly`] naming the code system.
+pub(crate) fn ensure_closure_usable(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+) -> Result<(), HtsError> {
+    use rusqlite::OptionalExtension as _;
+
+    let refused: Option<String> = conn
+        .prepare_cached(
+            "SELECT cs.url || COALESCE('|' || cs.version, '')
+             FROM   concept_closure_refused r
+             JOIN   code_systems cs ON cs.id = r.system_id
+             WHERE  r.system_id = ?1",
+        )
+        .and_then(|mut stmt| stmt.query_row([system_id], |r| r.get(0)).optional())
+        .map_err(db)?;
+    refused.map_or(Ok(()), |canonical| Err(refused_closure(&canonical)))
+}
+
+/// Forgets that the closure of `system_id` was refused.
+pub(crate) fn clear_refused_closure(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM concept_closure_refused WHERE system_id = ?1",
+        [system_id],
+    )
+    .map(drop)
+}
+
+/// Records that the closure of `system_id` was refused. The first time, the
+/// stored expansions go too: any of them may have been answered from the
+/// closure the system had, or as if it had no hierarchy.
+fn mark_closure_refused(conn: &rusqlite::Connection, system_id: &str) -> Result<(), HtsError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(db)?;
+    let marked = tx
+        .execute(
+            "INSERT OR IGNORE INTO concept_closure_refused (system_id) VALUES (?1)",
+            [system_id],
+        )
+        .map_err(db)?;
+    if marked > 0 {
+        let url: String = tx
+            .query_row(
+                "SELECT url FROM code_systems WHERE id = ?1",
+                [system_id],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        crate::import::fhir_bundle::invalidate_expansion_cache_for_system(&tx, &url)?;
+        // An expansion that excludes by hierarchy may hold no concept of the
+        // system, so it cannot be told from the others.
+        tx.execute("DELETE FROM value_set_expansions", [])
+            .map_err(db)?;
+    }
+    tx.commit().map_err(db)
 }
 
 /// Populate `concept_closure` for all code systems that have hierarchy edges
@@ -476,8 +549,9 @@ fn store_concept_closure(
 /// [`BundleImportBackend::rebuild_missing_closures`](crate::import::BundleImportBackend::rebuild_missing_closures).
 ///
 /// A system refused for the size of its closure is logged, reported in the
-/// result and left without one: it cannot keep the server from starting, and
-/// the callers that finish an import turn it into an error.
+/// result and marked, so that [`ensure_closure_usable`] refuses the reads that
+/// need it: it cannot keep the server from starting, and the callers that
+/// finish an import turn it into an error.
 pub fn migrate_concept_closure(conn: &rusqlite::Connection) -> Result<ClosureRebuild, HtsError> {
     migrate_concept_closure_within(conn, MAX_CLOSURE_ROWS)
 }
@@ -519,9 +593,10 @@ pub(crate) fn migrate_concept_closure_within(
                     .map_err(db)?;
                 tracing::error!(
                     code_system = %canonical, reason,
-                    "Skipping the concept closure; $subsumes and hierarchy filters do not \
-                     answer correctly for this code system"
+                    "Skipping the concept closure; requests that need this code system's \
+                     hierarchy index are refused"
                 );
+                mark_closure_refused(conn, sid)?;
                 outcome.refused.push(canonical);
                 continue;
             }
