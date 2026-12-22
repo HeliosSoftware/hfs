@@ -59,10 +59,10 @@ use helios_persistence::core::sof_runner::{
 use helios_persistence::tenant::TenantContext;
 use helios_sof::sqlquery::engine::ColumnSchema;
 use helios_sof::sqlquery::{
-    BoundParam, DependencyKind, DependsOnView, InMemorySqlEngine, NativeDialect, NativeSqlOptions,
-    QueryResult, SqlQueryError, TableSchema, TerminologyKind, TerminologyRelation,
-    duplicate_label_message, prepare_native_sql_with_options, project_view_definition,
-    push_down_view_definition, pushable_predicates_for_dialect, referenced_columns_by_table,
+    BoundParam, DependencyKind, DependsOnView, InMemorySqlEngine, NativeDialect, QueryResult,
+    SqlQueryError, TableSchema, TerminologyKind, TerminologyRelation, duplicate_label_message,
+    project_view_definition, push_down_view_definition, pushable_predicates_for_dialect,
+    referenced_columns_by_table, unreadable_label_refusal,
 };
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -1098,16 +1098,23 @@ pub(crate) async fn execute_plan_counting(
                 // #2574: yield only the rows the subject's WHERE can keep, when
                 // the subject is one plain SELECT over this one dependency and
                 // reads it under one label; the SQL still runs its whole WHERE.
+                // Spellings that differ only in case are one label.
                 let pushed = subject_only
                     .then(|| labels_by_target.get(internal_name))
                     .flatten()
-                    .and_then(|labels| match labels.as_slice() {
-                        [label] => pushable_predicates_for_dialect(
-                            subject_sql,
-                            label,
-                            NativeDialect::Sqlite,
-                        ),
-                        _ => None,
+                    .filter(|labels| {
+                        labels
+                            .windows(2)
+                            .all(|pair| label_table_key(&pair[0]) == label_table_key(&pair[1]))
+                    })
+                    .and_then(|labels| {
+                        labels.iter().find_map(|label| {
+                            pushable_predicates_for_dialect(
+                                subject_sql,
+                                label,
+                                NativeDialect::Sqlite,
+                            )
+                        })
                     })
                     .and_then(|predicates| push_down_view_definition(view, &predicates));
                 let view = pushed.as_ref().unwrap_or(view);
@@ -1670,11 +1677,9 @@ fn dependency_label<'a>(
 /// refusal of the native engines; any other error is returned as it is.
 ///
 /// SQLite reports "no such table" for such a label, but also for a qualifier
-/// that names nothing in the query (`SELECT enc.* FROM enc e`), so the check of
-/// the native engines decides, given the labels of `materialized` (the nodes
-/// before this one) as readable. The check also refuses SQL this engine runs;
-/// only its answer about an unreadable label is used, and only here, after the
-/// SQL failed.
+/// that names nothing in the query (`SELECT enc.* FROM enc e`), so the table it
+/// names must be a declared label that no node of `materialized` (the nodes
+/// before this one) has, and one the SQL reads.
 fn unreadable_label_error(
     error: SqlQueryError,
     view_name: &str,
@@ -1682,38 +1687,35 @@ fn unreadable_label_error(
     materialized: &[PlanNode],
     labels_by_target: &HashMap<String, Vec<String>>,
 ) -> SqlQueryError {
-    if !matches!(&error, SqlQueryError::Sqlite(e) if e.to_string().starts_with("no such table: ")) {
+    let SqlQueryError::Sqlite(sqlite) = &error else {
+        return error;
+    };
+    let text = sqlite.to_string();
+    // The driver may add the SQL after the name; a label has no spaces.
+    let Some(table) = text
+        .strip_prefix("no such table: ")
+        .and_then(|rest| rest.split_whitespace().next())
+    else {
+        return error;
+    };
+    let is_table = |labels: &Vec<String>| {
+        labels
+            .iter()
+            .any(|label| label_table_key(label) == label_table_key(table))
+    };
+    let readable = materialized.iter().any(|node| match node {
+        PlanNode::Leaf { internal_name, .. }
+        | PlanNode::SqlView { internal_name, .. }
+        | PlanNode::Terminology { internal_name, .. } => {
+            labels_by_target.get(internal_name).is_some_and(is_table)
+        }
+    });
+    if readable || !labels_by_target.values().any(is_table) {
         return error;
     }
-    let keys = |labels: &[String]| -> Vec<String> {
-        labels.iter().map(|label| label_table_key(label)).collect()
-    };
-    let declared: HashSet<String> = labels_by_target.values().flat_map(|l| keys(l)).collect();
-    let readable: HashSet<String> = materialized
-        .iter()
-        .filter_map(|node| match node {
-            PlanNode::Leaf { internal_name, .. }
-            | PlanNode::SqlView { internal_name, .. }
-            | PlanNode::Terminology { internal_name, .. } => labels_by_target.get(internal_name),
-        })
-        .flat_map(|l| keys(l))
-        .collect();
-    let refusal = |declared_labels| {
-        let options = NativeSqlOptions {
-            declared_labels,
-            ..NativeSqlOptions::default()
-        };
-        prepare_native_sql_with_options(sql, NativeDialect::Sqlite, &readable, &[], 1, options)
-            .err()
-            .map(|e| e.to_string())
-    };
-    // `declared_labels` changes nothing but the refusal of an unreadable label,
-    // so a refusal that depends on it is that one.
-    match refusal(Some(&declared)) {
-        Some(message) if refusal(None).as_ref() != Some(&message) => {
-            SqlQueryError::Unsupported(format!("SQL View '{view_name}': {message}"))
-        }
-        _ => error,
+    match unreadable_label_refusal(sql, table) {
+        Some(refusal) => SqlQueryError::Unsupported(format!("SQL View '{view_name}': {refusal}")),
+        None => error,
     }
 }
 
@@ -3621,6 +3623,24 @@ mod tests {
         );
     }
 
+    /// Labels that differ only in case are one table, so the filter is pushed
+    /// whichever of the spellings the SQL uses.
+    #[tokio::test]
+    async fn a_filter_is_pushed_into_a_dependency_with_two_spellings_of_one_label() {
+        for table in ["obs", "OBS", "\"Obs\"", "\"obs\""] {
+            let seen = view_seen_for(
+                vec![edge("Obs", "__sof_node_0"), edge("obs", "__sof_node_0")],
+                &format!("SELECT id FROM {table} WHERE status = 'final'"),
+            )
+            .await;
+            assert_eq!(
+                seen["where"],
+                json!([{"path": "(status) = 'final'"}]),
+                "{table}"
+            );
+        }
+    }
+
     /// A dependency read under two labels, or by a query that is not one
     /// plain SELECT over it, is run as declared: the filter stays in the SQL.
     #[tokio::test]
@@ -4306,16 +4326,22 @@ mod tests {
                 "{sql}: {error:?}"
             );
         }
-        // With a table it cannot read in FROM, the refusal still says so.
-        let sql = "SELECT later.* FROM enc JOIN later ON later.id = enc.id";
-        let error = run_plan(1, limits(100, 100), &plan(sql), "SELECT * FROM me")
-            .await
-            .err()
-            .expect(sql);
-        assert!(
-            matches!(&error, SqlQueryError::Unsupported(m) if m.contains("table 'later' is a label")),
-            "{error:?}"
-        );
+        // With a table it cannot read in FROM, the refusal still says so,
+        // also after SQL that the native engines refuse for another reason.
+        for sql in [
+            "SELECT later.* FROM enc JOIN later ON later.id = enc.id",
+            "SELECT e.id FROM main.enc e JOIN later ON later.id = e.id",
+        ] {
+            let error = run_plan(1, limits(100, 100), &plan(sql), "SELECT * FROM me")
+                .await
+                .err()
+                .expect(sql);
+            assert!(
+                matches!(&error, SqlQueryError::Unsupported(m)
+                    if m.contains("table 'later' is a label")),
+                "{sql}: {error:?}"
+            );
+        }
     }
 
     /// SQLite folds only ASCII letters, so `Ä` and `ä` are two tables.

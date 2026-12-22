@@ -42,7 +42,7 @@ pub use library::{
 pub use native::{
     NativeDialect, NativeSql, NativeSqlOptions, RESERVED_RELATION_PREFIX,
     is_single_unjoined_table_query, prepare_native_sql, prepare_native_sql_with_options,
-    sqlite_function_allowed,
+    sqlite_function_allowed, unreadable_label_refusal,
 };
 pub use output::format_fhir_parameters;
 pub use params::{SqlQueryRunParams, extract_sqlquery_params_from_json};
