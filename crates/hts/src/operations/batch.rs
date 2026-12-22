@@ -63,7 +63,7 @@ pub const MAX_BATCH_ENTRIES: usize = 1000;
 pub const MAX_BATCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// How many batches (`POST /` and `$batch-validate-code` together) may run at
-/// once.
+/// once, unless `HTS_BATCH_SLOTS` says otherwise.
 ///
 /// One batch runs up to a thousand operations and holds all their results, so
 /// the slots bound what the batches being answered hold between them.

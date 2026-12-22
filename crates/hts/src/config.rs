@@ -106,6 +106,14 @@ pub struct HtsConfig {
     #[arg(long, env = "HTS_MAX_SEARCH_PAGE_BYTES", default_value = "10485760")]
     pub max_search_page_bytes: usize,
 
+    /// How many batches (`POST /` and `ValueSet/$batch-validate-code`
+    /// together) may run at once; at least 1. Another one waits up to 5 s and
+    /// is then refused with HTTP 503. Each running batch may hold 8 MiB of
+    /// results.
+    #[arg(long, env = "HTS_BATCH_SLOTS", default_value = "4",
+          value_parser = clap::value_parser!(u32).range(1..))]
+    pub batch_slots: u32,
+
     /// Maximum number of codes allowed in a single ValueSet expansion.
     /// Requests that would exceed this limit receive HTTP 422 with issue
     /// code `too-costly`.
@@ -205,6 +213,7 @@ impl fmt::Debug for HtsConfig {
             cors_origins,
             max_body_size,
             max_search_page_bytes,
+            batch_slots,
             max_expansion_size,
             max_expansion_size_ceiling,
             bootstrap_dir,
@@ -229,6 +238,7 @@ impl fmt::Debug for HtsConfig {
             .field("cors_origins", cors_origins)
             .field("max_body_size", max_body_size)
             .field("max_search_page_bytes", max_search_page_bytes)
+            .field("batch_slots", batch_slots)
             .field("max_expansion_size", max_expansion_size)
             .field("max_expansion_size_ceiling", max_expansion_size_ceiling)
             .field("bootstrap_dir", bootstrap_dir)
@@ -270,6 +280,7 @@ impl Default for HtsConfig {
             cors_origins: "*".into(),
             max_body_size: 10 * 1024 * 1024, // 10MB
             max_search_page_bytes: DEFAULT_MAX_SEARCH_PAGE_BYTES,
+            batch_slots: crate::operations::batch::BATCH_SLOTS as u32,
             max_expansion_size: 10_000,
             max_expansion_size_ceiling: 100_000,
             bootstrap_dir: String::new(),
@@ -615,6 +626,14 @@ impl fmt::Debug for ImportArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn at_least_one_batch_slot_is_required() {
+        let parse = |slots: &str| HtsConfig::try_parse_from(["hts", "--batch-slots", slots]);
+        assert_eq!(parse("9").unwrap().batch_slots, 9);
+        assert!(parse("0").is_err());
+        assert_eq!(HtsConfig::default().batch_slots, 4);
+    }
 
     #[test]
     fn detect_tgz_extension() {

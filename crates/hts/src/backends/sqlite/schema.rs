@@ -13,7 +13,7 @@
 //! `concept_maps`, and their child tables (properties, designations, group
 //! elements) — plus `concept_closure` used by `$closure`.
 
-use crate::backends::concept_closure::{Hierarchy, MAX_CLOSURE_ROWS, Walk};
+use crate::backends::concept_closure::{ClosureRebuild, Hierarchy, MAX_CLOSURE_ROWS, Walk};
 use crate::error::HtsError;
 
 /// SQL DDL for the HTS SQLite schema.
@@ -396,6 +396,19 @@ fn write_concept_closure(
     store_concept_closure(conn, system_id, &concepts, &hierarchy).map_err(db)
 }
 
+/// Refuses `system_id` with [`HtsError::TooCostly`] when its closure would
+/// take more than `max_rows` rows. Builds nothing.
+pub(crate) fn ensure_closure_within(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    max_rows: usize,
+) -> Result<(), HtsError> {
+    let concepts = concept_codes(conn, system_id).map_err(db)?;
+    let mut hierarchy = Hierarchy::new(&concepts);
+    load_hierarchy(conn, system_id, &mut hierarchy).map_err(db)?;
+    hierarchy.ensure_closure_within(max_rows)
+}
+
 fn concept_codes(conn: &rusqlite::Connection, system_id: &str) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare_cached("SELECT code FROM concepts WHERE system_id = ?1")?;
     stmt.query_map(rusqlite::params![system_id], |r| r.get(0))?
@@ -462,19 +475,17 @@ fn store_concept_closure(
 /// chunked `POST /import?finalize=true` — see
 /// [`BundleImportBackend::rebuild_missing_closures`](crate::import::BundleImportBackend::rebuild_missing_closures).
 ///
-/// A system refused for the size of its closure is logged and left without
-/// one, so that it cannot keep the server from starting.
-///
-/// Returns the number of systems rebuilt, so callers can log whether any work
-/// happened rather than guessing.
-pub fn migrate_concept_closure(conn: &rusqlite::Connection) -> Result<usize, HtsError> {
+/// A system refused for the size of its closure is logged, reported in the
+/// result and left without one: it cannot keep the server from starting, and
+/// the callers that finish an import turn it into an error.
+pub fn migrate_concept_closure(conn: &rusqlite::Connection) -> Result<ClosureRebuild, HtsError> {
     migrate_concept_closure_within(conn, MAX_CLOSURE_ROWS)
 }
 
-fn migrate_concept_closure_within(
+pub(crate) fn migrate_concept_closure_within(
     conn: &rusqlite::Connection,
     max_rows: usize,
-) -> Result<usize, HtsError> {
+) -> Result<ClosureRebuild, HtsError> {
     // Find every system that has hierarchy edges but no closure rows at all.
     let systems_needing_closure: Vec<String> = {
         let mut stmt = conn
@@ -494,17 +505,29 @@ fn migrate_concept_closure_within(
             .and_then(Iterator::collect)
             .map_err(db)?
     };
-    let mut rebuilt = 0;
+    let mut outcome = ClosureRebuild::default();
 
     for sid in &systems_needing_closure {
         match build_concept_closure_within(conn, sid, max_rows) {
             Err(HtsError::TooCostly(reason)) => {
-                tracing::error!(system_id = %sid, reason, "Skipping the concept closure");
+                let canonical: String = conn
+                    .query_row(
+                        "SELECT url || COALESCE('|' || version, '') FROM code_systems WHERE id = ?1",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .map_err(db)?;
+                tracing::error!(
+                    code_system = %canonical, reason,
+                    "Skipping the concept closure; $subsumes and hierarchy filters do not \
+                     answer correctly for this code system"
+                );
+                outcome.refused.push(canonical);
                 continue;
             }
             result => result?,
         }
-        rebuilt += 1;
+        outcome.rebuilt += 1;
         // Expansions answered from the stale closure were persisted; drop
         // them so the rebuilt closure is what the next `$expand` reads.
         let url: Option<String> = conn
@@ -521,7 +544,7 @@ fn migrate_concept_closure_within(
         }
     }
 
-    Ok(rebuilt)
+    Ok(outcome)
 }
 
 /// Add search-related columns to the existing tables.
@@ -1663,10 +1686,13 @@ mod tests {
             matches!(refused, Err(HtsError::TooCostly(_))),
             "{refused:?}"
         );
-        assert_eq!(migrate_concept_closure_within(&conn, 5).unwrap(), 1);
+        let migrated = migrate_concept_closure_within(&conn, 5).unwrap();
+        assert_eq!(migrated.rebuilt, 1);
+        assert_eq!(migrated.refused, ["http://x/chain"]);
         assert_eq!((rows("chain"), rows("pair")), (0, 3));
 
-        assert_eq!(migrate_concept_closure_within(&conn, 6).unwrap(), 1);
+        let migrated = migrate_concept_closure_within(&conn, 6).unwrap();
+        assert_eq!((migrated.rebuilt, migrated.refused.len()), (1, 0));
         assert_eq!(rows("chain"), 6);
     }
 

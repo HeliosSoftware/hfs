@@ -95,7 +95,7 @@ impl<T: CacheCost> CacheCost for Arc<T> {
     }
 }
 
-fn json_cost(value: &serde_json::Value) -> usize {
+pub(crate) fn json_cost(value: &serde_json::Value) -> usize {
     match value {
         serde_json::Value::String(s) => 8 + s.len(),
         serde_json::Value::Array(items) => 16 + items.iter().map(json_cost).sum::<usize>(),
@@ -646,7 +646,8 @@ impl<B: TerminologyBackend> AppState<B> {
     }
 
     /// Replaces the slots `POST /` and `$batch-validate-code` run in, like
-    /// [`Self::with_closure_slots`]. The default is 4 slots and 5 s.
+    /// [`Self::with_closure_slots`]. The default is 4 slots and 5 s;
+    /// [`create_app`](crate::server::create_app) sets `HTS_BATCH_SLOTS` of them.
     pub fn with_batch_slots(mut self, slots: usize, wait: Duration) -> Self {
         self.batch_slots = self.batch_slots.resized(slots, wait);
         self

@@ -8,6 +8,8 @@
 //! the order guaranteed by [`crate::import::bundle_parser::parse_bundle`].
 
 #[cfg(feature = "sqlite")]
+use crate::backends::concept_closure::refusal_of;
+#[cfg(feature = "sqlite")]
 use crate::backends::resource_identity::ResourceKind;
 #[cfg(feature = "sqlite")]
 use crate::backends::sqlite::schema;
@@ -38,19 +40,27 @@ use std::collections::HashSet;
 pub(crate) fn import_bundle_sync(
     pool: &Pool<SqliteConnectionManager>,
     data: &[u8],
+    max_closure_rows: usize,
 ) -> Result<ImportStats, HtsError> {
     let parsed = bundle_parser::parse_bundle(data)?;
-    import_parsed_sync(pool, &parsed)
+    import_parsed_sync(pool, &parsed, max_closure_rows)
 }
 
 /// Insert an already-parsed bundle into SQLite. Shared by
 /// [`import_bundle_sync`] and the direct
 /// [`BundleImportBackend::import_parsed`](crate::import::BundleImportBackend::import_parsed)
 /// path used by the chunked filesystem importers.
+///
+/// A bundle with a code system whose closure would take more than
+/// `max_closure_rows` rows is refused as a whole with
+/// [`HtsError::TooCostly`] and stores nothing: without its closure the system
+/// would answer `$subsumes` and hierarchy filters wrongly. A system whose
+/// closure is deferred is checked when the load is finalized.
 #[cfg(feature = "sqlite")]
 pub(crate) fn import_parsed_sync(
     pool: &Pool<SqliteConnectionManager>,
     parsed: &ParsedBundle,
+    max_closure_rows: usize,
 ) -> Result<ImportStats, HtsError> {
     let mut conn = pool
         .get()
@@ -65,51 +75,46 @@ pub(crate) fn import_parsed_sync(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| HtsError::StorageError(format!("Begin transaction: {e}")))?;
-    let systems_needing_closure = write_parsed_bundle(&tx, parsed, &mut stats)?;
+    let written = write_parsed_bundle(&tx, parsed, &mut stats)?;
+    // Exactly the (url, version) rows this bundle wrote, not every row sharing
+    // the URL: a small stub sharing a canonical with a large loaded system
+    // (e.g. `http://snomed.info/sct`) must not trigger a rebuild of the large
+    // one.
+    let mut systems_needing_closure = Vec::new();
+    for (url, version) in &written {
+        if let Some(sid) = system_with_hierarchy(&tx, url, version.as_deref()) {
+            schema::ensure_closure_within(&tx, &sid, max_closure_rows)
+                .map_err(|e| refusal_of(url, e))?;
+            systems_needing_closure.push(sid);
+        }
+    }
     tx.commit()
         .map_err(|e| HtsError::StorageError(format!("Commit transaction: {e}")))?;
 
-    // Rebuild the closure of exactly the (url, version) rows this bundle wrote,
-    // not every row sharing the URL: a small stub sharing a canonical with a
-    // large loaded system (e.g. `http://snomed.info/sct`) must not trigger a
-    // rebuild of the large one.
-    for (url, version) in &systems_needing_closure {
-        rebuild_closure_for(&conn, url, version.as_deref());
+    // The build opens its own transaction. A failure is logged, not returned:
+    // the import itself has committed, and `migrate_concept_closure` at the
+    // next startup retries any system that is left without closure rows.
+    for sid in &systems_needing_closure {
+        if let Err(e) = schema::build_concept_closure(&conn, sid) {
+            tracing::warn!(system_id = %sid, error = %e, "Failed to build concept closure after import");
+        }
     }
 
     Ok(stats)
 }
 
-/// Rebuild `concept_closure` for the `code_systems` row at (`url`, `version`)
-/// when it has hierarchy edges. Must run outside any open transaction:
-/// [`schema::build_concept_closure`] opens its own `BEGIN IMMEDIATE`.
-///
-/// Failures are logged, not returned: the import itself has committed, and
-/// `migrate_concept_closure` at the next startup retries any system that is
-/// left without closure rows.
+/// The id of the `code_systems` row at (`url`, `version`) when it has
+/// hierarchy edges.
 #[cfg(feature = "sqlite")]
-fn rebuild_closure_for(conn: &Connection, url: &str, version: Option<&str>) {
-    let system_id: Option<String> = conn
-        .query_row(
-            "SELECT id FROM code_systems
-             WHERE url = ?1 AND COALESCE(version, '') = COALESCE(?2, '')",
-            rusqlite::params![url, version],
-            |r| r.get(0),
-        )
-        .ok();
-    let Some(sid) = system_id else { return };
-    let has_hierarchy: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM concept_hierarchy WHERE system_id = ?1 LIMIT 1)",
-            rusqlite::params![sid],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    if has_hierarchy {
-        if let Err(e) = schema::build_concept_closure(conn, &sid) {
-            tracing::warn!(system_id = %sid, error = %e, "Failed to build concept closure after import");
-        }
-    }
+fn system_with_hierarchy(conn: &Connection, url: &str, version: Option<&str>) -> Option<String> {
+    conn.query_row(
+        "SELECT id FROM code_systems
+         WHERE url = ?1 AND COALESCE(version, '') = COALESCE(?2, '')
+           AND EXISTS(SELECT 1 FROM concept_hierarchy WHERE system_id = code_systems.id)",
+        rusqlite::params![url, version],
+        |r| r.get(0),
+    )
+    .ok()
 }
 
 /// Write a [`ParsedBundle`] into the SQLite normalized tables.

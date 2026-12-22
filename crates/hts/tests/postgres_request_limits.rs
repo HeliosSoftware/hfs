@@ -30,7 +30,28 @@ struct Fixture {
 impl Fixture {
     /// A backend with a code system `{base}cs`: the chain a > b > c.
     async fn new() -> Self {
-        let backend = PostgresTerminologyBackend::new(common::pg_http_url().await)
+        Self::on(common::pg_http_url().await).await
+    }
+
+    /// The same in a database of its own: every other backend that starts on a
+    /// shared one rebuilds the closures a test leaves missing.
+    async fn isolated() -> Self {
+        let shared = common::pg_http_url().await;
+        let db = format!("hts_{}", uuid::Uuid::new_v4().simple());
+        let (client, connection) = tokio_postgres::connect(shared, tokio_postgres::NoTls)
+            .await
+            .expect("connect to create a database");
+        tokio::spawn(connection);
+        client
+            .batch_execute(&format!("CREATE DATABASE {db}"))
+            .await
+            .expect("create a database");
+        let (base, _) = shared.rsplit_once('/').expect("database URL has a path");
+        Self::on(&format!("{base}/{db}")).await
+    }
+
+    async fn on(url: &str) -> Self {
+        let backend = PostgresTerminologyBackend::new(url)
             .await
             .expect("terminology backend");
         let base = format!("http://limits.{}/", uuid::Uuid::new_v4().simple());
@@ -187,35 +208,33 @@ async fn lookup_reads_children_only_when_asked_and_only_so_many() {
     assert_eq!(children(&fixture.lookup("a", &["child"]).await.unwrap()), 1);
 }
 
-/// `count` lets a page of an expansion over the size limit be answered, but
-/// the expansion itself is not kept: the next request sees changed rows.
+/// `count` pages through an expansion over the size limit, and all its pages
+/// come from one computation: rows that change behind the cache are not seen.
 #[tokio::test]
-async fn an_expansion_over_the_size_limit_is_answered_but_not_kept() {
+async fn an_expansion_over_the_size_limit_is_kept_for_its_next_page() {
     let fixture = Fixture::new().await;
-    let page = |limit: u32| ExpandRequest {
-        max_expansion_size: Some(limit),
-        persisted_expansion_limit: Some(limit),
+    let page = |offset: u32| ExpandRequest {
+        max_expansion_size: Some(2),
+        persisted_expansion_limit: Some(2),
+        offset: Some(offset),
         ..fixture.whole_system(1)
     };
-    let total = async |limit| fixture.expand(page(limit)).await.unwrap().total;
-    let remove = async |code: &str| {
-        let sql = format!(
-            "DELETE FROM concepts USING code_systems s
-              WHERE system_id = s.id AND s.url = '{{base}}cs' AND code = '{code}'"
-        );
-        assert_eq!(fixture.sql(&sql).await, 1);
-    };
 
-    assert_eq!(total(2).await, Some(3));
-    remove("c").await;
-    assert_eq!(total(2).await, Some(2), "three codes were over the limit");
-    remove("b").await;
-    assert_eq!(total(2).await, Some(2), "two codes are kept");
+    let first = fixture.expand(page(0)).await.unwrap();
+    assert_eq!(
+        (first.total, first.contains[0].code.as_str()),
+        (Some(3), "a")
+    );
+    let sql = "DELETE FROM concepts USING code_systems s
+                WHERE system_id = s.id AND s.url = '{base}cs' AND code = 'c'";
+    assert_eq!(fixture.sql(sql).await, 1);
+    let last = fixture.expand(page(2)).await.unwrap();
+    assert_eq!((last.total, last.contains[0].code.as_str()), (Some(3), "c"));
 
     // A kept expansion still answers to the limit of each request.
     let whole = ExpandRequest {
         count: None,
-        ..page(1)
+        ..page(0)
     };
     let refused = fixture.expand(whole).await;
     assert!(
@@ -304,4 +323,51 @@ async fn a_closure_over_the_row_limit_is_not_built() {
         .unwrap();
     let rebuilt: i64 = client.query_one(rows, &[&system]).await.unwrap().get(0);
     assert_eq!(rebuilt, 6);
+}
+
+/// An import whose hierarchy is refused stores nothing, and the finalize of a
+/// deferred load reports the code system it leaves without a closure.
+#[tokio::test]
+async fn a_hierarchy_over_the_closure_limit_is_not_imported_silently() {
+    let fixture = Fixture::isolated().await;
+    let system = fixture.system_id().await;
+    let backend = fixture.backend.clone().with_max_closure_rows(9);
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+        {"resource": {
+            "resourceType": "CodeSystem",
+            "url": fixture.url("cs"),
+            "version": "1.0",
+            "status": "active",
+            "content": "complete",
+            "concept": [{"code": "a", "concept": [{"code": "b", "concept": [
+                {"code": "c", "concept": [{"code": "d"}]}
+            ]}]}]
+        }}
+    ]})
+    .to_string();
+    let ctx = TenantContext::system();
+    let count = async |table: &str| -> i64 {
+        let client = fixture.backend.pool().get().await.unwrap();
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE system_id = $1");
+        client.query_one(&sql, &[&system]).await.unwrap().get(0)
+    };
+
+    let refused = backend.import_bundle(&ctx, bundle.as_bytes()).await;
+    let Err(HtsError::TooCostly(reason)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(reason.contains(&fixture.url("cs")), "{reason}");
+    assert_eq!(count("concepts").await, 3, "the bundle was rolled back");
+    assert_eq!(count("concept_closure").await, 6);
+
+    backend
+        .import_bundle_deferred(&ctx, bundle.as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(count("concepts").await, 4);
+    let refused = BundleImportBackend::rebuild_missing_closures(&backend).await;
+    let Err(HtsError::TooCostly(reason)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(reason.contains(&fixture.url("cs|1.0")), "{reason}");
 }

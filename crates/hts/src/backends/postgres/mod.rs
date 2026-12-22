@@ -19,6 +19,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::info;
 
+use crate::backends::concept_closure::{MAX_CLOSURE_ROWS, refusal_of};
 use crate::backends::response_cache::{ResponseCache, response_cache};
 use crate::error::HtsError;
 use crate::import::bundle_parser::{self, ParsedCodeSystem, ParsedConceptMap, ParsedValueSet};
@@ -252,6 +253,9 @@ pub struct PostgresTerminologyBackend {
     /// Least number of concepts one expansion may load; see
     /// [`Self::with_expansion_load_limit`].
     pub(super) expansion_load_limit: usize,
+    /// Most `concept_closure` rows an import may give a code system; see
+    /// [`Self::with_max_closure_rows`].
+    max_closure_rows: usize,
     /// Process-local inline-compose expansion cache. Hot path for repeated
     /// POST $expand requests with identical compose bodies — k6 EX02/04/05/06
     /// pool entries hit the same compose hundreds of times during a 30s run.
@@ -332,6 +336,7 @@ impl PostgresTerminologyBackend {
                 "Too many ValueSet expansions are being computed; retry shortly",
             ),
             expansion_load_limit: value_set::EXPANSION_LOAD_LIMIT,
+            max_closure_rows: MAX_CLOSURE_ROWS,
             inline_compose_cache: ExpansionCache::new(),
             lookup_response_cache: response_cache(RESPONSE_CACHE_MAX),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -402,21 +407,39 @@ impl PostgresTerminologyBackend {
         self
     }
 
+    /// Replaces how many `concept_closure` rows an import, or the finalization
+    /// of one, may give a code system before it is refused with
+    /// [`HtsError::TooCostly`]. The default is 200,000,000.
+    pub fn with_max_closure_rows(mut self, rows: usize) -> Self {
+        self.max_closure_rows = rows;
+        self
+    }
+
     /// Build (or rebuild) `concept_closure` for every system that has
     /// hierarchy edges but no closure rows.
     ///
     /// Called once at the end of a CLI bulk import so the server's first
     /// request doesn't pay the build cost. For SNOMED CT (~20M closure pairs)
     /// this takes ~30–60 s.
+    ///
+    /// # Errors
+    ///
+    /// [`HtsError::TooCostly`], after every other system is done, when one was
+    /// left without a closure for its size.
     pub async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
         let mut client = self.import_connection().await?;
-        let rebuilt = schema::migrate_concept_closure_pg(&mut client)
+        let outcome = schema::migrate_concept_closure_within(&mut client, self.max_closure_rows)
             .await
             .map_err(|e| {
                 HtsError::StorageError(format!("concept_closure migration: {}", error_chain(&e)))
             })?;
         client.release().await;
-        Ok(rebuilt)
+        // A `$subsumes` answered from the closure-less state may be sitting in
+        // `subsumes_response_cache`.
+        if outcome.rebuilt > 0 {
+            self.invalidate_caches();
+        }
+        outcome.into_result()
     }
 
     /// Report the CodeSystem, ValueSet and ConceptMap rows that still have no
@@ -595,6 +618,8 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             expansion_slots: _,
             // Not a cache: a limit.
             expansion_load_limit: _,
+            // Not a cache: a limit.
+            max_closure_rows: _,
             // Not a cache: the count of live maintenance guards.
             maintenance: _,
             inline_compose_cache,
@@ -998,15 +1023,9 @@ impl BundleImportBackend for PostgresTerminologyBackend {
         self.import_parsed(ctx, parsed).await
     }
 
-    /// Delegates to the inherent [`Self::rebuild_missing_closures`], then drops
-    /// the response caches when anything was rebuilt: a `$subsumes` answered
-    /// from the closure-less state may be sitting in `subsumes_response_cache`.
+    /// Delegates to the inherent [`Self::rebuild_missing_closures`].
     async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
-        let rebuilt = PostgresTerminologyBackend::rebuild_missing_closures(self).await?;
-        if rebuilt > 0 {
-            self.invalidate_caches();
-        }
-        Ok(rebuilt)
+        PostgresTerminologyBackend::rebuild_missing_closures(self).await
     }
 
     /// Write an already-parsed bundle, skipping the JSON parse step.
@@ -1033,6 +1052,10 @@ impl BundleImportBackend for PostgresTerminologyBackend {
         // distinguishes empty from non-empty, and a COUNT over an
         // ever-growing concept set would make each batch of a chunked bulk
         // load scan all previously imported rows.
+        //
+        // The closure is measured before the bundle commits: a system whose
+        // closure is refused would answer hierarchy requests wrongly, so the
+        // bundle is refused with it and stores nothing.
         let mut systems_needing_closure: Vec<(String, Option<String>)> = Vec::new();
         for cs in &parsed.code_systems {
             if parsed.defer_closure {
@@ -1110,6 +1133,15 @@ impl BundleImportBackend for PostgresTerminologyBackend {
             .await
             {
                 stats.record_failure("CodeSystem", &cs.url, &e);
+            } else if systems_needing_closure
+                .iter()
+                .any(|(url, version)| url == &cs.url && version == &cs.version)
+                && let Some(sid) =
+                    system_with_hierarchy(&*tx, &cs.url, cs.version.as_deref()).await?
+            {
+                schema::ensure_closure_within(&*tx, &sid, self.max_closure_rows)
+                    .await
+                    .map_err(|e| refusal_of(&cs.url, e))?;
             }
         }
         for vs in &parsed.value_sets {
@@ -1169,25 +1201,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
         // `http://snomed.info/sct` with an RF2 import), and re-importing the
         // small one must not rebuild the large one.
         for (url, version) in &systems_needing_closure {
-            let row = client
-                .query_opt(
-                    "SELECT id FROM code_systems
-                     WHERE url = $1 AND COALESCE(version, '') = COALESCE($2, '')",
-                    &[url, version],
-                )
-                .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-            let Some(row) = row else { continue };
-            let sid: String = row.get(0);
-            let has_hier: bool = client
-                .query_one(
-                    "SELECT EXISTS(SELECT 1 FROM concept_hierarchy WHERE system_id = $1 LIMIT 1)",
-                    &[&sid],
-                )
-                .await
-                .map(|r| r.get(0))
-                .unwrap_or(false);
-            if has_hier {
+            if let Some(sid) = system_with_hierarchy(&***client, url, version.as_deref()).await? {
                 if let Err(e) = schema::build_concept_closure_pg(&mut client, &sid).await {
                     tracing::warn!(
                         system_id = %sid,
@@ -1447,6 +1461,25 @@ pub(crate) async fn delete_resource_in_transaction(
 }
 
 // ── PostgreSQL write helpers ───────────────────────────────────────────────────
+
+/// The id of the `code_systems` row at (`url`, `version`) when it has
+/// hierarchy edges.
+async fn system_with_hierarchy(
+    client: &impl tokio_postgres::GenericClient,
+    url: &str,
+    version: Option<&str>,
+) -> Result<Option<String>, HtsError> {
+    let row = client
+        .query_opt(
+            "SELECT id FROM code_systems cs
+             WHERE url = $1 AND COALESCE(version, '') = COALESCE($2, '')
+               AND EXISTS(SELECT 1 FROM concept_hierarchy h WHERE h.system_id = cs.id)",
+            &[&url, &version],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    Ok(row.map(|row| row.get(0)))
+}
 
 /// Invalidate complete expansions containing this CodeSystem's concepts.
 /// A remaining row would otherwise mark a partial expansion as fully cached.

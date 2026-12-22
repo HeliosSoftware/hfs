@@ -156,7 +156,7 @@ in a CodeableConcept, 32 `useSupplement`, 256 `property`, 1000 `include` +
 `exclude` entries (64 `valueSet[]` references each) in an inline ValueSet,
 1000 `$translate` matches, and 10,000 children in a `$lookup` that names
 `child` (without a `property` list the first 10,000 are returned). At most 4
-root batches and `$batch-validate-code` requests run at once; the next ones
+root batches and `$batch-validate-code` requests run at once (`HTS_BATCH_SLOTS`); the next ones
 wait 5 s and then get 503 `throttled` with `Retry-After: 5`.
 
 ### 4.5 Error model — always parse OperationOutcome

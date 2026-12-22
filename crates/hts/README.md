@@ -412,6 +412,8 @@ Options:
       --cors-origins <ORIGINS>     Allowed CORS origins [env: HTS_CORS_ORIGINS=] [default: *]
       --max-body-size <BYTES>      Maximum request body size in bytes [env: HTS_MAX_BODY_SIZE=]
                                    [default: 10485760]
+      --batch-slots <N>            Batches that may run at once, at least 1
+                                   [env: HTS_BATCH_SLOTS=] [default: 4]
       --max-expansion-size <N>     Max codes in a ValueSet expansion [env: HTS_MAX_EXPANSION_SIZE=]
                                    [default: 3500]
       --api-token <API_TOKEN>      Shared bearer token for the routes that change content
@@ -437,6 +439,7 @@ Options:
 | `HTS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the HTS web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui/hts` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. Whatever the list, every `/ui/hts` response also carries `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`. |
 | `HTS_MAX_BODY_SIZE` | 10485760 | Max request body size (bytes; applies to the decompressed body for compressed requests) |
 | `HTS_MAX_SEARCH_PAGE_BYTES` | 10485760 | Max size in bytes of the entries on one search page (`GET /CodeSystem`, `/ValueSet`, `/ConceptMap`). A page that would exceed it ends early, with fewer entries than `_count`, and carries a `next` link for the rest. A page always holds at least one entry, so a single resource larger than the limit is still returned, alone. |
+| `HTS_BATCH_SLOTS` | 4 | How many batches (`POST /` and `ValueSet/$batch-validate-code` together) may run at once; at least 1. Another one waits up to 5 s and then gets `503`. Each running batch may hold 8 MiB of results. |
 | `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. A request that sets `count` is served a page instead: the total is not checked, and a `count` above the limit in force for the request is lowered to it (`expansion.parameter` reports the page size served). A tree (`hierarchical=true`) expansion ignores `count` and is always checked. A tree lists a concept under each of its parents, so it can hold more entries than `expansion.total` reports; the limit applies to the entries of the tree as well as to the total. |
 | `HTS_MAX_EXPANSION_SIZE_CEILING` | 100000 | Largest value a request may set the limit to through the `X-TOO-COSTLY-THRESHOLD` header. The header lowers the limit for its own request or raises it up to this ceiling, never beyond. A ceiling below `HTS_MAX_EXPANSION_SIZE` is treated as `HTS_MAX_EXPANSION_SIZE`, with a warning at startup. The built-in web UI offers thresholds up to this value. |
 | `HTS_BOOTSTRAP_DIR` | (none) | Directory of terminology files synchronized into the database on startup. The Docker image sets this to `/app/terminology-data`. |
@@ -471,9 +474,9 @@ VCL implicit ValueSet `url` has its own limit (see
 | `child` properties | 10,000 | `CodeSystem/$lookup` that names `child`; without a `property` list, or with `*`, the first 10,000 by code are listed |
 | Concepts loaded to compute an expansion (PostgreSQL) | 2,000,000, or 100 times the expansion limit of the request if that is more | `ValueSet/$expand`, `ValueSet/$validate-code`. Counts every include, exclude and referenced ValueSet, also when `count` asks for one page |
 
-A code system whose hierarchy has more than 200,000,000 ancestor-descendant pairs (SNOMED CT has about 20 million) gets no precomputed closure. Creating or updating it with `POST` or `PUT` is refused with `422`; an import stores the code system, logs the error, and hierarchy filters and `$subsumes` do not see its hierarchy.
+A code system whose hierarchy has more than 200,000,000 ancestor-descendant pairs (SNOMED CT has about 20 million) gets no precomputed closure, and without one `$subsumes` and hierarchy filters cannot answer for it. Creating or updating it with `POST` or `PUT`, or importing it, is refused with `422` and stores nothing; an import refuses the whole bundle and names the code system. A load in chunks is only measured when it is finalized, once its content is stored: `POST /import?finalize=true` then answers `207` with the code system in `errors`, and `hts import` prints it and exits with `2`. The server logs an error for such a code system at every startup and starts anyway. Until it is deleted or replaced by a smaller one, its hierarchy requests answer from the closure it had before the load, or as if it had no hierarchy.
 
-At most 4 batches (`POST /` and `$batch-validate-code` together) run at once. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`.
+At most 4 batches (`POST /` and `$batch-validate-code` together) run at once; `HTS_BATCH_SLOTS` changes the number. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`.
 
 <a id="closure-limits"></a>A `ConceptMap/$closure` request may carry at most 1000 `concept` parameters, and its answer may hold at most 50,000 `target` entries over all code systems; more of either is refused with `422` and an OperationOutcome with code `too-costly`. The answer is kept as positions among the input codes and written once into the response buffer, rather than built as a JSON tree first.
 
@@ -541,7 +544,7 @@ Per-concept reads on the hot operation paths (`$lookup`, `$validate-code`, `$exp
 
 On top of the SQL layer, the SQLite backend keeps small bounded in-memory caches of assembled `$lookup` / `$validate-code` responses and per-concept status flags, keyed on the full request. When a cache reaches its bound it evicts an existing entry (random replacement) and admits the new one, so a working set larger than the bound — e.g. diverse-code `$lookup` traffic against a 600 K-concept SNOMED system — keeps hot codes cached rather than freezing the cache at capacity and locking out every later code. Reads take a shared lock and never block each other; recency is deliberately not tracked, since bumping it on every read would require an exclusive lock and serialize lookups. Caches are flushed when the underlying data changes (import, PUT, DELETE). The assembled `$lookup` answers are also bounded in bytes (64 MiB).
 
-The PostgreSQL backend keeps the same kind of caches for `$lookup`, `$translate`, `$subsumes` and the first descendants of a `?fhir_vs=isa/` root, 64 MiB each, and one of computed expansions, 256 MiB. All evict when full. An expansion larger than `HTS_MAX_EXPANSION_SIZE` is not kept in that cache: paging through a large system with `count` computes it again for each page, or reads it from `value_set_expansions` when the ValueSet is stored. Requests that miss for the same expansion at the same time share one computation.
+The PostgreSQL backend keeps the same kind of caches for `$lookup`, `$translate`, `$subsumes` and the first descendants of a `?fhir_vs=isa/` root, 64 MiB each, and one of computed expansions, 256 MiB. All evict when full. An expansion is kept whatever `HTS_MAX_EXPANSION_SIZE` says, so paging through a large system with `count` computes it once, unless it takes more than 32 MiB (roughly 100,000 codes): then each page computes it again, or reads it from `value_set_expansions` when the ValueSet is stored. Requests that miss for the same expansion at the same time share one computation.
 
 ### PostgreSQL
 
@@ -754,7 +757,7 @@ A Bundle may carry at most 1000 entries. A Bundle with more is refused as a whol
 
 A failed entry carries the status and the `OperationOutcome` that the operation's own endpoint would answer with. The `Accept-Language` header of the request sets the display language of the `$validate-code` entries that have no `displayLanguage` parameter, as on their own endpoints.
 
-At most 4 batches run at once; see the [request limits](#request-limits) for that and for what one entry may hold.
+At most 4 batches run at once (`HTS_BATCH_SLOTS`); see the [request limits](#request-limits) for that and for what one entry may hold.
 
 `POST /ValueSet/$batch-validate-code` has the same fixed limits: at most 1000 `validation` parameters per request, otherwise `422` with code `too-costly` before any of them runs, and at most 8 MiB of results, otherwise the whole request is refused with the same `422` once it exceeds that. `Accept-Language` sets the display language there too; a `displayLanguage` parameter of the batch or of one `validation` takes precedence.
 

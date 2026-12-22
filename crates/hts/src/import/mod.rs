@@ -530,6 +530,11 @@ pub trait BundleImportBackend: Send + Sync {
     /// and only touches systems whose closure is missing or stale, so a call
     /// on an up-to-date database costs one query.
     ///
+    /// A system refused for the size of its closure is an
+    /// [`HtsError::TooCostly`] once every other one is done: its content is
+    /// stored, but `$subsumes` and hierarchy filters do not answer correctly
+    /// for it.
+    ///
     /// The default returns `Ok(0)`: a backend with no closure table has nothing
     /// to rebuild.
     async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {

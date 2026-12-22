@@ -55,16 +55,15 @@ impl ExpansionCache {
     }
 
     /// The expansion for `key`: kept, being computed by another request, or
-    /// computed here by `compute`. It is kept only when it holds at most
-    /// `keep_limit` codes, so that paging over a large system does not leave
-    /// the whole system in memory.
+    /// computed here by `compute`. It is kept however many codes it holds, so
+    /// that the pages of a large one share one computation, unless it takes
+    /// more bytes than [`BoundedCache`] admits for one entry.
     ///
     /// An error is answered to the request that ran into it; one waiting for
     /// the same key then computes for itself.
     pub(super) async fn get_or_compute(
         &self,
         key: &str,
-        keep_limit: Option<u32>,
         compute: impl Future<Output = Result<Vec<ExpansionContains>, HtsError>>,
     ) -> Result<Codes, HtsError> {
         if let Some(codes) = self.get(key) {
@@ -85,7 +84,7 @@ impl ExpansionCache {
             })
             .await?
             .clone();
-        if computed && keep_limit.is_none_or(|limit| codes.len() <= limit as usize) {
+        if computed {
             // A cell `clear` has dropped was computed from content that has
             // changed since.
             let in_flight = self.in_flight();
@@ -140,6 +139,8 @@ impl Drop for Waiting<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::CACHE_MAX_VALUE_BYTES;
+    use crate::types::ExpansionContainsDesignation;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn codes(n: usize) -> Vec<ExpansionContains> {
@@ -160,11 +161,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_expansions_within_the_limit_are_kept() {
+    async fn only_expansions_within_the_entry_bytes_are_kept() {
         let cache = ExpansionCache::new();
-        for (key, size, kept) in [("fits", 3, true), ("larger", 4, false)] {
+        let sized = |bytes: usize| {
+            let mut expansion = codes(1);
+            expansion[0].designations = vec![ExpansionContainsDesignation {
+                language: None,
+                use_system: None,
+                use_code: None,
+                value: "x".repeat(bytes),
+                extensions: vec![],
+            }];
+            expansion
+        };
+        for (key, expansion, kept) in [
+            ("many codes", codes(20_000), true),
+            ("fits", sized(CACHE_MAX_VALUE_BYTES / 2), true),
+            ("larger", sized(CACHE_MAX_VALUE_BYTES), false),
+        ] {
+            let size = expansion.len();
             let answer = cache
-                .get_or_compute(key, Some(3), async { Ok(codes(size)) })
+                .get_or_compute(key, async { Ok(expansion) })
                 .await
                 .unwrap();
             assert_eq!(answer.len(), size);
@@ -175,10 +192,10 @@ mod tests {
 
     #[tokio::test]
     async fn simultaneous_misses_compute_once_even_when_the_result_is_not_kept() {
-        let cache = ExpansionCache::new();
+        let cache = ExpansionCache::with_budget(1);
         let runs = AtomicUsize::new(0);
         let request = || {
-            cache.get_or_compute("k", Some(1), async {
+            cache.get_or_compute("k", async {
                 runs.fetch_add(1, Ordering::SeqCst);
                 tokio::task::yield_now().await;
                 Ok(codes(5))
@@ -195,17 +212,15 @@ mod tests {
     async fn a_failed_or_dropped_request_leaves_nothing_behind() {
         let cache = ExpansionCache::new();
         let failed = cache
-            .get_or_compute("k", None, async { Err(HtsError::Internal("no".into())) })
+            .get_or_compute("k", async { Err(HtsError::Internal("no".into())) })
             .await;
         assert!(failed.is_err());
         assert!(cache.in_flight().is_empty());
 
-        let pending = cache.get_or_compute("k", None, std::future::pending());
+        let pending = cache.get_or_compute("k", std::future::pending());
         assert!(futures::FutureExt::now_or_never(pending).is_none());
         assert!(cache.in_flight().is_empty());
-        let answer = cache
-            .get_or_compute("k", None, async { Ok(codes(1)) })
-            .await;
+        let answer = cache.get_or_compute("k", async { Ok(codes(1)) }).await;
         assert_eq!(answer.unwrap().len(), 1);
     }
 
@@ -213,7 +228,7 @@ mod tests {
     async fn an_expansion_computed_across_a_clear_is_not_kept() {
         let cache = ExpansionCache::new();
         let answer = cache
-            .get_or_compute("k", None, async {
+            .get_or_compute("k", async {
                 cache.clear();
                 Ok(codes(1))
             })
@@ -230,7 +245,7 @@ mod tests {
         for i in 0..20 {
             let key = format!("k{i}");
             cache
-                .get_or_compute(&key, None, async { Ok(codes(1000)) })
+                .get_or_compute(&key, async { Ok(codes(1000)) })
                 .await
                 .unwrap();
             assert!(cache.get(&key).is_some(), "the newest one is kept");

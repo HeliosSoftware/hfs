@@ -99,9 +99,13 @@ where
             // Anything answered while the rebuild ran was computed without the
             // closure. The backend's own `invalidate_caches` does not reach
             // these handler caches.
-            Ok(n) if *n > 0 => task_state.clear_expand_cache(),
-            Ok(_) => {}
-            Err(e) => tracing::error!(error = %e, "concept closure rebuild failed"),
+            Ok(0) => {}
+            Ok(_) => task_state.clear_expand_cache(),
+            Err(e) => {
+                // Other systems may have been rebuilt before the failure.
+                task_state.clear_expand_cache();
+                tracing::error!(error = %e, "concept closure rebuild failed");
+            }
         }
         result
     });
@@ -140,6 +144,7 @@ where
 /// | 202 Accepted | Import ran; the `finalize=true` closure rebuild is still running in the background (`closures_rebuild: "pending"`) |
 /// | 207 Multi-Status | Import ran with non-fatal errors, listed in `errors` |
 /// | 400 Bad Request | Body is not valid JSON or not a FHIR Bundle |
+/// | 422 Unprocessable Entity | A code system's hierarchy is too large to index; nothing was imported |
 /// | 500 Internal Server Error | Storage or task failure |
 pub async fn import_handler<B>(
     State(state): State<AppState<B>>,
@@ -181,8 +186,7 @@ where
                 match finalize_closures(&state).await {
                     FinalizeOutcome::Done(n) => closures_rebuilt = n,
                     FinalizeOutcome::Pending => closures_rebuild = Some("pending"),
-                    // Non-fatal: the concepts are stored either way, and the
-                    // startup migration will still rebuild. Surfaced in
+                    // The concepts are stored either way. Surfaced in
                     // `errors` so the caller does not assume it succeeded.
                     FinalizeOutcome::Failed(e) => {
                         errors.push(format!("Closure rebuild failed: {e}"))
@@ -529,6 +533,51 @@ mod tests {
             SqliteTerminologyBackend::in_memory().expect("in-memory backend should initialise");
         let app = create_app(&HtsConfig::default(), AppState::new(backend.clone()));
         (backend, app)
+    }
+
+    /// A code system whose closure is refused is not half imported: the bundle
+    /// is a 422 that names it, and what was stored before stays.
+    #[tokio::test]
+    async fn a_hierarchy_over_the_closure_limit_refuses_the_bundle() {
+        let chain = |codes: &[&str]| {
+            let concept = codes.iter().rev().fold(
+                serde_json::json!([]),
+                |below, code| serde_json::json!([{"code": code, "concept": below}]),
+            );
+            serde_json::json!({"resourceType": "Bundle", "type": "collection", "entry": [
+                {"resource": {"resourceType": "CodeSystem", "url": "http://x/chain",
+                  "status": "active", "content": "complete", "concept": concept}}
+            ]})
+            .to_string()
+        };
+        let backend = SqliteTerminologyBackend::in_memory()
+            .unwrap()
+            .with_max_closure_rows(5);
+        let app = create_app(&HtsConfig::default(), AppState::new(backend.clone()));
+        let rows = |table: &str| -> i64 {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            let conn = backend.pool().get().unwrap();
+            conn.query_row(&sql, [], |row| row.get(0)).unwrap()
+        };
+
+        let (status, json) = post(&app, "/import", chain(&["a", "b"])).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let (status, json) = post(&app, "/import", chain(&["a", "b", "c"])).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+        assert!(json.to_string().contains("http://x/chain"), "{json}");
+        assert_eq!((rows("concepts"), rows("concept_closure")), (2, 3));
+
+        // The last chunk of a deferred load is stored, and the finalize says
+        // that its hierarchy is not indexed.
+        let last = chain(&["a", "b", "c"]);
+        let (status, json) = post(&app, "/import?finalize=true", last).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS, "{json}");
+        let error = json["errors"][0].as_str().unwrap();
+        assert!(error.contains("http://x/chain"), "{error}");
+        // So does every later one, also when nothing new came in.
+        let (status, _) = post(&app, "/import?finalize=true", EMPTY_BUNDLE.into()).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS);
     }
 
     /// Make every concept insert fail with [`DRIVER_TEXT`].

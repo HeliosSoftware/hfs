@@ -2053,10 +2053,9 @@ impl PostgresTerminologyBackend {
             enforce_cap(&codes, cap_enforced, req.max_expansion_size, implicit)?;
             return Ok(Computed::Codes(codes));
         };
-        let keep_limit = req.persisted_expansion_limit.or(req.max_expansion_size);
         let codes = self
             .inline_compose_cache
-            .get_or_compute(key, keep_limit, compute)
+            .get_or_compute(key, compute)
             .await?;
         enforce_cap(&codes, cap_enforced, req.max_expansion_size, implicit)?;
         Ok(Computed::Page(serve_from_cached(&codes, req)))

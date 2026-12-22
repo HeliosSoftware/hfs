@@ -12,6 +12,46 @@ use crate::error::HtsError;
 /// could otherwise fill the disk.
 pub(crate) const MAX_CLOSURE_ROWS: usize = 200_000_000;
 
+/// What building the missing closures came to.
+#[derive(Debug, Default)]
+pub struct ClosureRebuild {
+    /// How many code systems got their closure.
+    pub rebuilt: usize,
+    /// `url|version` of the ones refused for the size of their closure.
+    pub refused: Vec<String>,
+}
+
+impl ClosureRebuild {
+    /// The number rebuilt, or [`HtsError::TooCostly`] naming the code systems
+    /// that were refused.
+    pub(crate) fn into_result(self) -> Result<usize, HtsError> {
+        /// How many of them the message names.
+        const NAMED: usize = 10;
+        if self.refused.is_empty() {
+            return Ok(self.rebuilt);
+        }
+        let more = match self.refused.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        Err(HtsError::TooCostly(format!(
+            "The hierarchy is too large to index, so $subsumes and hierarchy filters do not \
+             answer correctly for {}{more}",
+            self.refused[..self.refused.len().min(NAMED)].join(", ")
+        )))
+    }
+}
+
+/// Names the code system in the refusal of its hierarchy.
+pub(crate) fn refusal_of(url: &str, error: HtsError) -> HtsError {
+    match error {
+        HtsError::TooCostly(reason) => {
+            HtsError::TooCostly(format!("CodeSystem '{url}' was not imported: {reason}"))
+        }
+        other => other,
+    }
+}
+
 /// A code system's hierarchy, with the concepts as positions in the list it
 /// was built from.
 pub(crate) struct Hierarchy<'a> {
@@ -129,6 +169,20 @@ mod tests {
         assert_eq!(walk.descendants(1), [1, 3]);
         assert_eq!(walk.descendants(2), [2, 3, 1]);
         assert_eq!(walk.descendants(3), [3, 1]);
+    }
+
+    #[test]
+    fn a_rebuild_that_refused_a_system_is_an_error_that_names_it() {
+        let rebuild = |refused: usize| ClosureRebuild {
+            rebuilt: 2,
+            refused: (0..refused).map(|i| format!("http://x/{i}|1")).collect(),
+        };
+        assert_eq!(rebuild(0).into_result().unwrap(), 2);
+        let error = rebuild(11).into_result().unwrap_err();
+        assert!(matches!(error, HtsError::TooCostly(_)), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("http://x/9|1 and 1 more"), "{text}");
+        assert!(!text.contains("http://x/10|1"), "{text}");
     }
 
     #[test]

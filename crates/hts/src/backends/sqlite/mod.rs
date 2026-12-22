@@ -34,6 +34,7 @@ use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use tracing::info;
 
+use crate::backends::concept_closure::{ClosureRebuild, MAX_CLOSURE_ROWS};
 use crate::backends::response_cache::{ResponseCache, response_cache};
 use crate::error::HtsError;
 use crate::import::{BundleImportBackend, ImportStats};
@@ -357,6 +358,9 @@ pub(crate) type PlainFtsCache = Arc<concept_index_cache::ConceptIndexCache>;
 #[derive(Clone)]
 pub struct SqliteTerminologyBackend {
     pool: Pool<SqliteConnectionManager>,
+    /// Most `concept_closure` rows an import may give a code system; see
+    /// [`Self::with_max_closure_rows`].
+    max_closure_rows: usize,
     /// In-process concept index for text-filtered implicit ValueSet expansions.
     ///
     /// Keyed by the implicit ValueSet URL; values are pre-sorted slices of
@@ -669,6 +673,7 @@ impl SqliteTerminologyBackend {
 
         Ok(Self {
             pool,
+            max_closure_rows: MAX_CLOSURE_ROWS,
             implicit_index,
             bg_index_pending: Arc::new(Mutex::new(HashSet::new())),
             implicit_fill_queue: Arc::default(),
@@ -722,7 +727,10 @@ impl SqliteTerminologyBackend {
     /// # Errors
     ///
     /// Returns [`HtsError::StorageError`] if a pooled connection cannot be
-    /// acquired or the closure rebuild fails. FTS/index pre-warm failures are
+    /// acquired or the closure rebuild fails, and [`HtsError::TooCostly`],
+    /// after everything else is done, when a code system was left without a
+    /// closure for its size: the server can start, an import must report it.
+    /// FTS/index pre-warm failures are
     /// non-fatal (logged via the underlying helpers) and do not error.
     pub fn finalize_after_bootstrap(&self) -> Result<(), HtsError> {
         let conn = self
@@ -732,9 +740,10 @@ impl SqliteTerminologyBackend {
 
         // Rebuild closures wiped by bootstrap re-import (idempotent — only
         // systems missing closure rows are recomputed).
-        schema::migrate_concept_closure(&conn).map_err(|e| {
-            HtsError::StorageError(format!("Failed to rebuild concept closure: {e}"))
-        })?;
+        let closures = schema::migrate_concept_closure_within(&conn, self.max_closure_rows)
+            .map_err(|e| {
+                HtsError::StorageError(format!("Failed to rebuild concept closure: {e}"))
+            })?;
 
         // Incrementally (re)build FTS for exactly the systems whose index is
         // missing or was invalidated by a bootstrap re-import — NOT a blanket
@@ -755,7 +764,7 @@ impl SqliteTerminologyBackend {
         value_set::reconcile_implicit_cache_at_startup(&conn);
         value_set::prebuild_implicit_index(&conn, &self.implicit_index);
         value_set::prebuild_inline_compose_index(&conn, &self.inline_compose_index);
-        Ok(())
+        closures.into_result().map(drop)
     }
 
     /// Open an **in-memory** SQLite database (useful for tests).
@@ -829,6 +838,7 @@ impl SqliteTerminologyBackend {
 
         Ok(Self {
             pool,
+            max_closure_rows: MAX_CLOSURE_ROWS,
             implicit_index: Arc::default(),
             bg_index_pending: Arc::new(Mutex::new(HashSet::new())),
             implicit_fill_queue: Arc::default(),
@@ -848,6 +858,14 @@ impl SqliteTerminologyBackend {
             cs_version_for_url_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    /// Replaces how many `concept_closure` rows an import, or the finalization
+    /// of one, may give a code system before it is refused with
+    /// [`HtsError::TooCostly`]. The default is 200,000,000.
+    pub fn with_max_closure_rows(mut self, rows: usize) -> Self {
+        self.max_closure_rows = rows;
+        self
     }
 
     /// Borrow the underlying r2d2 connection pool.
@@ -1057,6 +1075,8 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         let Self {
             // Not a cache: the connection pool itself.
             pool: _,
+            // Not a cache: a limit.
+            max_closure_rows: _,
             // Not a cache: a dedup guard for in-flight background index builds.
             // Clearing it would permit duplicate populate threads, not fresher
             // data — the threads it guards write to caches that this method is
@@ -1137,10 +1157,11 @@ impl BundleImportBackend for SqliteTerminologyBackend {
         data: &[u8],
     ) -> Result<ImportStats, HtsError> {
         let pool = self.pool.clone();
+        let max_closure_rows = self.max_closure_rows;
         let data_vec = data.to_vec();
 
         let result = tokio::task::spawn_blocking(move || {
-            crate::import::fhir_bundle::import_bundle_sync(&pool, &data_vec)
+            crate::import::fhir_bundle::import_bundle_sync(&pool, &data_vec, max_closure_rows)
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?;
@@ -1159,9 +1180,10 @@ impl BundleImportBackend for SqliteTerminologyBackend {
         parsed: crate::import::bundle_parser::ParsedBundle,
     ) -> Result<ImportStats, HtsError> {
         let pool = self.pool.clone();
+        let max_closure_rows = self.max_closure_rows;
 
         let result = tokio::task::spawn_blocking(move || {
-            crate::import::fhir_bundle::import_parsed_sync(&pool, &parsed)
+            crate::import::fhir_bundle::import_parsed_sync(&pool, &parsed, max_closure_rows)
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?;
@@ -1178,21 +1200,22 @@ impl BundleImportBackend for SqliteTerminologyBackend {
     /// for a large system.
     async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
         let pool = self.pool.clone();
-        let rebuilt = tokio::task::spawn_blocking(move || -> Result<usize, HtsError> {
+        let max_closure_rows = self.max_closure_rows;
+        let outcome = tokio::task::spawn_blocking(move || -> Result<ClosureRebuild, HtsError> {
             let conn = pool.get().map_err(|e| {
                 HtsError::StorageError(format!("Failed to acquire connection: {e}"))
             })?;
-            schema::migrate_concept_closure(&conn).map_err(|e| {
+            schema::migrate_concept_closure_within(&conn, max_closure_rows).map_err(|e| {
                 HtsError::StorageError(format!("Failed to rebuild concept closure: {e}"))
             })
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
-        if rebuilt > 0 {
+        if outcome.rebuilt > 0 {
             self.invalidate_caches();
         }
-        Ok(rebuilt)
+        outcome.into_result()
     }
 
     async fn code_system_has_concepts(

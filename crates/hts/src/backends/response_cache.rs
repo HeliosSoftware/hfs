@@ -133,6 +133,11 @@ impl CacheCost for SubsumesResponse {
 /// Charges the fields a backend expansion fills. The operations layer adds
 /// designations, properties and extensions to its own copy.
 #[cfg(feature = "postgres")]
+fn json(values: &[serde_json::Value]) -> usize {
+    values.iter().map(crate::state::json_cost).sum()
+}
+
+#[cfg(feature = "postgres")]
 impl CacheCost for Vec<ExpansionContains> {
     fn cache_cost(&self) -> usize {
         self.iter()
@@ -142,6 +147,22 @@ impl CacheCost for Vec<ExpansionContains> {
                     + text(&c.version)
                     + c.code.len()
                     + text(&c.display)
+                    + c.designations
+                        .iter()
+                        .map(|d| {
+                            size_of_val(d)
+                                + text(&d.language)
+                                + text(&d.use_system)
+                                + text(&d.use_code)
+                                + d.value.len()
+                                + json(&d.extensions)
+                        })
+                        .sum::<usize>()
+                    + c.properties
+                        .iter()
+                        .map(|p| size_of_val(p) + p.code.len() + p.value_type.len() + p.value.len())
+                        .sum::<usize>()
+                    + json(&c.extensions)
                     + c.contains.cache_cost()
             })
             .sum()

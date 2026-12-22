@@ -4077,9 +4077,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
         ) {
             for c in list {
                 for p in &c.properties {
-                    if !out.contains(&p.code) {
-                        out.insert(p.code.clone());
-                    }
+                    out.insert(p.code.clone());
                 }
                 if !c.contains.is_empty() {
                     collect_property_codes(&c.contains, out);
