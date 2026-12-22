@@ -393,17 +393,26 @@ impl TestAppPg {
     }
 
     async fn connect(url: &str) -> Self {
-        Self::connect_with(url, PgHtsConfig::default().max_compose_rows).await
+        let config = PgHtsConfig::default();
+        Self::connect_with(url, config.max_compose_rows, config.max_expansion_size).await
     }
 
     /// Like [`Self::new`], with `HTS_MAX_COMPOSE_ROWS` set to `rows`.
     pub async fn with_max_compose_rows(rows: usize) -> Self {
         let url = pg_http_url().await;
         ensure_pg_schemas(url).await;
-        Self::connect_with(url, rows).await
+        let max_expansion_size = PgHtsConfig::default().max_expansion_size;
+        Self::connect_with(url, rows, max_expansion_size).await
     }
 
-    async fn connect_with(url: &str, max_compose_rows: usize) -> Self {
+    /// Like [`Self::new`], with `HTS_MAX_EXPANSION_SIZE` set to `codes`.
+    pub async fn with_max_expansion_size(codes: u32) -> Self {
+        let url = pg_http_url().await;
+        ensure_pg_schemas(url).await;
+        Self::connect_with(url, PgHtsConfig::default().max_compose_rows, codes).await
+    }
+
+    async fn connect_with(url: &str, max_compose_rows: usize, max_expansion_size: u32) -> Self {
         use helios_hts::backends::PostgresTerminologyBackend;
         use helios_persistence::backends::postgres::PostgresBackend;
 
@@ -416,7 +425,9 @@ impl TestAppPg {
             .await
             .expect("Failed to open PostgreSQL resource store");
 
-        let state = PgAppState::new(backend).with_resource_store_pg(resource_store);
+        let state = PgAppState::new(backend)
+            .with_max_expansion_size(max_expansion_size)
+            .with_resource_store_pg(resource_store);
 
         let config = PgHtsConfig::default();
         let router = helios_hts::server::create_app(&config, state);

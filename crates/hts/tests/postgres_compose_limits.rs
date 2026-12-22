@@ -163,3 +163,58 @@ async fn a_batch_reads_a_stored_value_set_once() {
         }
     }
 }
+
+/// A set over the server's expansion limit can still be paged. Its later pages
+/// and text filters come from memory, and an unpaged request is refused
+/// whether or not the set is in memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn later_pages_of_a_set_over_the_expansion_limit_are_not_read_again() {
+    let url = "http://pg-3984.example/cs/pages";
+    let app = TestAppPg::with_max_expansion_size(2).await;
+    import(&app, url).await;
+    let expand = async |extra: &[Value]| {
+        let mut parameter = vec![json!({ "name": "valueSet", "resource": {
+            "resourceType": "ValueSet", "status": "active",
+            "compose": { "include": [{ "system": url, "filter": filters(&[("kind", "=", "x")]) }] }
+        } })];
+        parameter.extend_from_slice(extra);
+        let body = json!({ "resourceType": "Parameters", "parameter": parameter });
+        app.post_fhir("/ValueSet/$expand", body.to_string()).await
+    };
+    let codes = |(status, body): (StatusCode, Value)| -> Vec<String> {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let contains = body["expansion"]["contains"].as_array();
+        contains
+            .into_iter()
+            .flatten()
+            .map(|c| c["code"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let count = json!({ "name": "count", "valueInteger": 1 });
+    assert_eq!(codes(expand(std::slice::from_ref(&count)).await), ["a"]);
+
+    // Empty the tables behind the server's back: what it still answers, it
+    // has in memory.
+    let (client, connection) =
+        tokio_postgres::connect(common::pg_http_url().await, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let deleted = client
+        .execute(
+            "DELETE FROM concepts WHERE system_id IN (SELECT id FROM code_systems WHERE url = $1)",
+            &[&url],
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted, 3);
+
+    let offset = json!({ "name": "offset", "valueInteger": 1 });
+    assert_eq!(codes(expand(&[count.clone(), offset]).await), ["b"]);
+    let filter = json!({ "name": "filter", "valueString": "c" });
+    assert_eq!(codes(expand(&[count, filter]).await), ["c"]);
+
+    let (status, body) = expand(&[]).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["issue"][0]["code"], "too-costly", "{body}");
+}

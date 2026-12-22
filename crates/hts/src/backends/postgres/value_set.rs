@@ -32,9 +32,9 @@ use super::{PostgresTerminologyBackend, error_chain};
 // eviction hook used by the other per-instance caches
 // (`inline_compose_cache`, `lookup_response_cache`, ...).
 //
-// Bounded to `CLOSURE_COUNT_CACHE_MAX` (16384) to mirror the existing
-// `PG_COMPOSE_CACHE_MAX` pattern — once full, new entries are silently
-// dropped. The bench pool is ~100 unique roots per system, far under the cap.
+// Bounded to `CLOSURE_COUNT_CACHE_MAX` (16384) — once full, new entries are
+// silently dropped. The bench pool is ~100 unique roots per system, far under
+// the cap.
 #[allow(clippy::type_complexity)]
 static CLOSURE_COUNT_CACHE: OnceLock<Arc<RwLock<HashMap<(String, String), u32>>>> = OnceLock::new();
 
@@ -250,6 +250,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         };
         if let Some(k) = warm_cache_key {
             if let Some(arc) = cache_get_initialized(&self.inline_compose_cache, k) {
+                // A paged request may have cached a set over the limit.
+                if req.url.is_none() {
+                    enforce_cap(&arc, cap_enforced, req.max_expansion_size, false)?;
+                }
                 return Ok(serve_from_cached(&arc, &req));
             }
         }
@@ -918,13 +922,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 );
                 let cache_eligible = req.hierarchical != Some(true) && req.tx_resources.is_empty();
                 let cell = if cache_eligible {
-                    // Only a result within the server's expansion limit stays
-                    // cached: a paged request skips that limit, and callers
-                    // choose the compose body that makes the key.
                     cache_cell(
                         &self.inline_compose_cache,
                         cache_key,
-                        req.persisted_expansion_limit.or(req.max_expansion_size),
+                        Some(super::PG_COMPOSE_CACHE_MAX_INLINE_ROWS),
                     )
                 } else {
                     None
@@ -933,7 +934,6 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     let force_sv = &req.force_system_versions;
                     let sysv = &req.system_version_defaults;
                     let defvs = &req.default_value_set_versions;
-                    let max_size = req.max_expansion_size;
                     let client_ref = &client;
                     let compose_str_ref = compose_str.as_str();
                     let contained_ref = contained_vec.as_slice();
@@ -949,10 +949,17 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 budget,
                             )
                             .await?;
-                            enforce_cap(&codes, cap_enforced, max_size, /*implicit=*/ false)?;
                             Ok::<_, HtsError>(std::sync::Arc::new(codes))
                         })
                         .await?;
+                    // Checked here and not above: a set too large for one
+                    // response stays cached for requests that page through it.
+                    enforce_cap(
+                        arc,
+                        cap_enforced,
+                        req.max_expansion_size,
+                        /*implicit=*/ false,
+                    )?;
                     return Ok(serve_from_cached(arc, &req));
                 }
                 // Non-cacheable branch (hierarchical / tx_resources) or
@@ -5956,25 +5963,25 @@ fn cache_get_initialized(
     key: u64,
 ) -> Option<std::sync::Arc<Vec<ExpansionContains>>> {
     let g = cache.read().ok()?;
-    g.entries.get(&key)?.cell.get().cloned()
+    g.touch(key)?.cell.get().cloned()
 }
 
-/// Fetch (or create) the `OnceCell` for `key`. Returns `None` if the cache
-/// is at [`super::PG_COMPOSE_CACHE_MAX`] capacity and the key isn't already
-/// present — callers fall back to an unprotected compute in that branch.
+/// Fetch (or create) the `OnceCell` for `key`. At
+/// [`super::PG_COMPOSE_CACHE_MAX`] entries a new one takes the place of the
+/// entry used longest ago; returns `None` when every entry is still being
+/// computed — callers fall back to an unprotected compute in that branch.
 ///
 /// Single-flight pattern: the cell is the shared rendezvous point. The first
 /// caller to invoke `get_or_try_init` runs the compute closure; subsequent
 /// callers race onto the same cell and `await` its result, then clone the
 /// inner `Arc` in O(1).
 ///
-/// The cell leaves the cache with the returned guard unless it holds a result
-/// of at most `max_rows` codes (`None`: of any size) that fits in the cache's
-/// row total; see [`CachedCell`].
+/// A result of more than `max_rows` codes (`None`: of the cache's whole row
+/// total) leaves the cache with the returned guard; see [`CachedCell`].
 fn cache_cell(
     cache: &super::ComposeExpansionCache,
     key: u64,
-    max_rows: Option<u32>,
+    max_rows: Option<usize>,
 ) -> Option<CachedCell<'_>> {
     let guard = |cell| CachedCell {
         cache,
@@ -5984,18 +5991,17 @@ fn cache_cell(
     };
     // Fast path: read lock, look up; clone Arc on hit.
     if let Ok(g) = cache.read() {
-        if let Some(entry) = g.entries.get(&key) {
+        if let Some(entry) = g.touch(key) {
             return Some(guard(Arc::clone(&entry.cell)));
         }
     }
     // Slow path: write lock, re-check then insert empty cell.
     let mut g = cache.write().ok()?;
-    if let Some(entry) = g.entries.get(&key) {
+    if let Some(entry) = g.touch(key) {
         return Some(guard(Arc::clone(&entry.cell)));
     }
-    if g.entries.len() >= super::PG_COMPOSE_CACHE_MAX {
-        // At cap: silently bypass single-flight (cold-miss VU runs unprotected).
-        // Matches the prior cache_put behaviour — warm set wins.
+    let evicted = g.make_room(1, 0);
+    if g.entries.len() >= g.max_entries {
         return None;
     }
     let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
@@ -6004,8 +6010,12 @@ fn cache_cell(
         super::ComposeExpansion {
             cell: Arc::clone(&cell),
             rows: None,
+            last_used: 0.into(),
         },
     );
+    g.touch(key);
+    drop(g);
+    drop(evicted);
     Some(guard(cell))
 }
 
@@ -6014,15 +6024,16 @@ type ExpansionCell = tokio::sync::OnceCell<Arc<Vec<ExpansionContains>>>;
 
 /// A request's hold on a cache entry, dereferencing to its cell.
 ///
-/// Dropping it removes the entry when the entry is not worth keeping: the
-/// result is over `max_rows`, it would take the cache over
-/// [`super::PG_COMPOSE_CACHE_MAX_ROWS`] in total, or no result was stored (the computation failed,
-/// or its request was dropped) and no other request holds the cell. Requests
-/// already waiting on a removed cell still share its result.
+/// Dropping it counts the rows of a new result, and evicts the entries used
+/// longest ago when they do not fit. The entry is removed instead when the
+/// result is over `max_rows` or over the row total of the whole cache, or when
+/// no result was stored (the computation failed, or its request was dropped)
+/// and no other request holds the cell. Requests already waiting on a removed
+/// cell still share its result.
 struct CachedCell<'a> {
     cache: &'a super::ComposeExpansionCache,
     key: u64,
-    max_rows: Option<u32>,
+    max_rows: Option<usize>,
     /// `Some` until dropped.
     cell: Option<Arc<ExpansionCell>>,
 }
@@ -6043,45 +6054,39 @@ impl Drop for CachedCell<'_> {
         let Ok(mut cache) = self.cache.write() else {
             return;
         };
-        let cache_ref = &mut *cache;
-        let Some(entry) = cache_ref
+        let Some(entry) = cache
             .entries
-            .get_mut(&self.key)
+            .get(&self.key)
             .filter(|entry| Arc::ptr_eq(&entry.cell, &cell))
         else {
             // Removed by another request or by an invalidation.
             return;
         };
-        let keep = match cell.get() {
-            Some(codes) => {
+        let counted = entry.rows.is_some();
+        let removed = match cell.get() {
+            Some(_) if counted => Vec::new(),
+            Some(codes)
+                if codes.len() <= self.max_rows.unwrap_or(usize::MAX).min(cache.max_rows) =>
+            {
                 let rows = codes.len();
-                let within_entry_limit = self
-                    .max_rows
-                    .is_none_or(|max| rows as u64 <= u64::from(max));
-                if within_entry_limit && entry.rows.is_none() {
-                    let fits = rows <= cache_ref.max_rows.saturating_sub(cache_ref.rows);
-                    if fits {
-                        entry.rows = Some(rows);
-                        cache_ref.rows += rows;
-                    }
-                    fits
-                } else {
-                    within_entry_limit
+                let evicted = cache.make_room(0, rows);
+                cache.rows += rows;
+                // Used now, however long ago the computation began.
+                cache.touch(self.key);
+                if let Some(entry) = cache.entries.get_mut(&self.key) {
+                    entry.rows = Some(rows);
                 }
+                evicted
             }
             // Cells are cloned out of the map and released here under its
             // lock, so a count of two is the map's reference and this one.
             // Any more, and another request may be filling the cell.
-            None => Arc::strong_count(&cell) > 2,
+            None if Arc::strong_count(&cell) > 2 => Vec::new(),
+            _ => cache.remove(self.key).into_iter().collect(),
         };
-        if keep {
-            // Before the lock is released, for the count above.
-            drop(cell);
-            return;
-        }
-        let removed = cache_ref.entries.remove(&self.key);
-        cache_ref.rows -= removed.as_ref().and_then(|e| e.rows).unwrap_or(0);
-        // The result may be large: free it after the lock is released.
+        // Before the lock is released, for the count above.
+        drop(cell);
+        // The results may be large: free them after the lock is released.
         drop(cache);
         drop(removed);
     }
@@ -6143,7 +6148,14 @@ mod compose_cache_tests {
 
     /// A cache that holds at most `max_rows` rows in total.
     fn cache_of(max_rows: usize) -> super::super::ComposeExpansionCache {
-        Arc::new(RwLock::new(super::super::ComposeExpansions::new(max_rows)))
+        cache_with(super::super::PG_COMPOSE_CACHE_MAX, max_rows)
+    }
+
+    fn cache_with(max_entries: usize, max_rows: usize) -> super::super::ComposeExpansionCache {
+        Arc::new(RwLock::new(super::super::ComposeExpansions::new(
+            max_entries,
+            max_rows,
+        )))
     }
 
     /// Runs one request for `key` whose result has `rows` rows.
@@ -6244,26 +6256,50 @@ mod compose_cache_tests {
         assert!(cache.read().unwrap().entries.is_empty());
     }
 
+    /// A result that does not fit takes the place of the entries used longest
+    /// ago, so what callers put in the cache cannot keep later results out.
     #[tokio::test]
-    async fn the_row_total_of_the_cache_is_bounded() {
+    async fn a_result_evicts_the_entries_used_longest_ago() {
         let cache = cache_of(10);
-        request(&cache, 1, 6).await;
-        // Does not fit next to the first; a smaller one still does.
-        request(&cache, 2, 5).await;
-        assert_eq!(contents(&cache), (vec![1], 6));
-        request(&cache, 3, 4).await;
-        assert_eq!(contents(&cache), (vec![1, 3], 10));
-        // A cached entry is counted once, however often it is used.
-        request(&cache, 1, 6).await;
-        assert_eq!(contents(&cache), (vec![1, 3], 10));
+        request(&cache, 1, 4).await;
+        request(&cache, 2, 3).await;
+        request(&cache, 3, 3).await;
+        assert_eq!(contents(&cache), (vec![1, 2, 3], 10));
+        // A hit counts as a use, and an entry's rows are counted once.
+        assert_eq!(cached_len(&cache), Some(4));
+        request(&cache, 1, 4).await;
+        assert_eq!(contents(&cache), (vec![1, 2, 3], 10));
 
-        // Removing a counted entry, or all of them, makes room again.
-        drop(cache_cell(&cache, 3, Some(3)).unwrap());
-        assert_eq!(contents(&cache), (vec![1], 6));
+        request(&cache, 4, 2).await;
+        assert_eq!(contents(&cache), (vec![1, 3, 4], 9));
+        // As many as it takes.
+        request(&cache, 5, 8).await;
+        assert_eq!(contents(&cache), (vec![4, 5], 10));
+
+        // One that no eviction makes room for displaces nothing.
+        request(&cache, 6, 11).await;
+        assert_eq!(contents(&cache), (vec![4, 5], 10));
+
         cache.write().unwrap().clear();
         assert_eq!(contents(&cache), (vec![], 0));
-        request(&cache, 2, 10).await;
-        assert_eq!(contents(&cache), (vec![2], 10));
+    }
+
+    #[tokio::test]
+    async fn the_entry_limit_evicts_but_never_an_entry_being_computed() {
+        let cache = cache_with(2, 10);
+        request(&cache, 1, 1).await;
+        request(&cache, 2, 1).await;
+        request(&cache, 3, 1).await;
+        assert_eq!(contents(&cache), (vec![2, 3], 2));
+
+        let fourth = cache_cell(&cache, 4, None).unwrap();
+        let fifth = cache_cell(&cache, 5, None).unwrap();
+        assert_eq!(contents(&cache), (vec![4, 5], 0));
+        assert!(cache_cell(&cache, 6, None).is_none());
+        drop(fourth);
+        drop(fifth);
+        request(&cache, 6, 1).await;
+        assert_eq!(contents(&cache), (vec![6], 1));
     }
 
     #[tokio::test]

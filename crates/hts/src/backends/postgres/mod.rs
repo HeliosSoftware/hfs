@@ -12,7 +12,8 @@ mod value_set;
 
 use async_trait::async_trait;
 use deadpool_postgres::{Config, GenericClient, Pool, Runtime};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -47,9 +48,12 @@ use helios_persistence::tenant::TenantContext;
 /// `Arc` in O(1). Without this, the bench's cold-miss stampede burned
 /// 50× redundant 5,975-row INSERTs on a single VSAC VS (EX04). On error the
 /// entry is removed, so the next caller retries cleanly and failed requests
-/// take no room; an inline compose over the server's expansion limit is
-/// answered but not kept, and neither is any result that would take the cache
-/// over [`PG_COMPOSE_CACHE_MAX_ROWS`].
+/// take no room.
+///
+/// Callers choose the keys, so the cache is bounded by entries
+/// ([`PG_COMPOSE_CACHE_MAX`]) and by the rows they hold together
+/// ([`PG_COMPOSE_CACHE_MAX_ROWS`]). A result that needs room takes the place
+/// of the entries used longest ago.
 pub type ComposeExpansionCache = Arc<RwLock<ComposeExpansions>>;
 
 /// The entries of a [`ComposeExpansionCache`] and how many rows they hold.
@@ -57,25 +61,76 @@ pub struct ComposeExpansions {
     entries: HashMap<u64, ComposeExpansion>,
     /// The sum of [`ComposeExpansion::rows`].
     rows: usize,
+    /// Most `entries`: [`PG_COMPOSE_CACHE_MAX`] outside tests.
+    max_entries: usize,
     /// Most `rows`: [`PG_COMPOSE_CACHE_MAX_ROWS`] outside tests.
     max_rows: usize,
+    /// Advanced by every use of an entry.
+    clock: AtomicU64,
 }
 
 /// One entry of [`ComposeExpansions`].
 struct ComposeExpansion {
     cell: Arc<tokio::sync::OnceCell<Arc<Vec<ExpansionContains>>>>,
     /// Rows counted for this entry; `None` until the first request that used
-    /// its result is done with it.
+    /// its result is done with it. Only a counted entry is evicted.
     rows: Option<usize>,
+    /// The clock at the last use. Set under the shared lock, so a hit never
+    /// takes the write lock.
+    last_used: AtomicU64,
 }
 
 impl ComposeExpansions {
-    fn new(max_rows: usize) -> Self {
+    fn new(max_entries: usize, max_rows: usize) -> Self {
         Self {
             entries: HashMap::new(),
             rows: 0,
+            max_entries,
             max_rows,
+            clock: AtomicU64::new(0),
         }
+    }
+
+    /// The entry for `key`, marked as just used.
+    fn touch(&self, key: u64) -> Option<&ComposeExpansion> {
+        let entry = self.entries.get(&key)?;
+        let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        entry.last_used.store(now, Ordering::Relaxed);
+        Some(entry)
+    }
+
+    /// Removes the entries used longest ago until `entries` more entries and
+    /// `rows` more rows fit, or nothing is left to evict. The caller drops
+    /// what is returned after it releases the lock: freeing it can be slow.
+    #[must_use]
+    fn make_room(&mut self, entries: usize, rows: usize) -> Vec<ComposeExpansion> {
+        let fits = |cache: &Self| {
+            cache.entries.len() + entries <= cache.max_entries
+                && cache.rows.saturating_add(rows) <= cache.max_rows
+        };
+        let mut evicted = Vec::new();
+        if fits(self) {
+            return evicted;
+        }
+        // Scanned once: one large result can displace thousands of small ones.
+        let mut oldest_first: BinaryHeap<Reverse<(u64, u64)>> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.rows.is_some())
+            .map(|(key, entry)| Reverse((entry.last_used.load(Ordering::Relaxed), *key)))
+            .collect();
+        while !fits(self)
+            && let Some(Reverse((_, key))) = oldest_first.pop()
+        {
+            evicted.extend(self.remove(key));
+        }
+        evicted
+    }
+
+    fn remove(&mut self, key: u64) -> Option<ComposeExpansion> {
+        let removed = self.entries.remove(&key)?;
+        self.rows -= removed.rows.unwrap_or(0);
+        Some(removed)
     }
 
     fn clear(&mut self) {
@@ -109,8 +164,8 @@ pub type SubsumesResponseCache = Arc<RwLock<HashMap<String, Arc<SubsumesResponse
 /// Key = `"url|system|code|source|target|target_system|target_code|reverse|date"`.
 pub type TranslateResponseCache = Arc<RwLock<HashMap<String, Arc<TranslateResponse>>>>;
 
-/// Soft cap on cache entries. Once full, new entries are dropped silently
-/// (warm-set wins). 16384 mirrors SQLite's iter-9 cap-raise: each LK*/VC*
+/// Cap on the entries of the `inline_compose_cache`.
+/// 16384 mirrors SQLite's iter-9 cap-raise: each LK*/VC*
 /// pool holds 2000 distinct codes across 3-5 systems = 6-10K keys; the
 /// previous 4096 was being filled by the first two systems' keys, leaving
 /// later systems (LK04 RxNorm, etc.) entirely uncached.
@@ -118,9 +173,14 @@ pub const PG_COMPOSE_CACHE_MAX: usize = 16384;
 
 /// Cap on the expansion rows that all entries of the `inline_compose_cache`
 /// hold together. [`PG_COMPOSE_CACHE_MAX`] alone does not bound memory: one
-/// entry can be a whole SNOMED CT edition, and clients choose the keys. A
-/// result that does not fit is answered but not kept (warm-set wins).
+/// entry can be a whole SNOMED CT edition, and clients choose the keys.
 pub const PG_COMPOSE_CACHE_MAX_ROWS: usize = 2_000_000;
+
+/// Most rows of one inline compose that the `inline_compose_cache` keeps; a
+/// larger one is answered but evaluated again for its next page. Holds a
+/// whole SNOMED CT edition, and leaves room for other entries: a request can
+/// put any number of large code systems in one inline body.
+pub const PG_COMPOSE_CACHE_MAX_INLINE_ROWS: usize = PG_COMPOSE_CACHE_MAX_ROWS / 2;
 
 /// Soft cap on `lookup_response_cache` entries — mirrors SQLite's
 /// `lookup_response_cache_max()` (backends/sqlite/code_system.rs:131-135).
@@ -420,6 +480,7 @@ impl PostgresTerminologyBackend {
             maintenance: Arc::new(AtomicUsize::new(0)),
             expansion_slots: ExpansionSlots::new(EXPANSION_SLOTS, EXPANSION_SLOT_WAIT),
             inline_compose_cache: Arc::new(RwLock::new(ComposeExpansions::new(
+                PG_COMPOSE_CACHE_MAX,
                 PG_COMPOSE_CACHE_MAX_ROWS,
             ))),
             lookup_response_cache: Arc::new(RwLock::new(HashMap::new())),
