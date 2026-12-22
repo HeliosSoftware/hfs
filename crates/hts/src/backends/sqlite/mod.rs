@@ -34,6 +34,7 @@ use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use tracing::info;
 
+use crate::backends::response_cache::{ResponseCache, response_cache};
 use crate::error::HtsError;
 use crate::import::{BundleImportBackend, ImportStats};
 use crate::string_search::{ResourceSearchRow, ResourceStringSearch, filter_rows};
@@ -48,7 +49,6 @@ pub(crate) type ResolvedMeta = (String, String, Option<String>);
 pub(crate) type ResolvedMetaMap = HashMap<(String, Option<String>), ResolvedMeta>;
 pub(crate) type StringOptionMap = HashMap<String, Option<String>>;
 pub(crate) type BoolMap = HashMap<String, bool>;
-pub(crate) type LookupResponseMap = HashMap<String, Arc<LookupResponse>>;
 pub(crate) type ValidateCodeResponseMap = HashMap<String, Arc<ValidateCodeResponse>>;
 
 /// Search metadata using backend-neutral FHIR string matching, then hydrate
@@ -434,7 +434,7 @@ pub struct SqliteTerminologyBackend {
     /// `(url, version) → resolved meta` for `resolve_code_system`.
     pub(crate) cs_resolved_meta_cache: Arc<RwLock<ResolvedMetaMap>>,
     /// Cache key → assembled `LookupResponse` for `$lookup`.
-    pub(crate) lookup_response_cache: Arc<RwLock<LookupResponseMap>>,
+    pub(crate) lookup_response_cache: ResponseCache<LookupResponse>,
     /// Cache key → assembled `ValidateCodeResponse` for `ValueSet/$validate-code`.
     ///
     /// Same shape and motivation as `lookup_response_cache`: VC01-03 hammer the
@@ -683,7 +683,7 @@ impl SqliteTerminologyBackend {
             cs_content_cache: Arc::new(RwLock::new(HashMap::new())),
             vs_version_for_msg_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
-            lookup_response_cache: Arc::new(RwLock::new(HashMap::new())),
+            lookup_response_cache: response_cache(code_system::LOOKUP_RESPONSE_CACHE_MAX),
             validate_code_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_url_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -843,7 +843,7 @@ impl SqliteTerminologyBackend {
             cs_content_cache: Arc::new(RwLock::new(HashMap::new())),
             vs_version_for_msg_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
-            lookup_response_cache: Arc::new(RwLock::new(HashMap::new())),
+            lookup_response_cache: response_cache(code_system::LOOKUP_RESPONSE_CACHE_MAX),
             validate_code_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_url_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),

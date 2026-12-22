@@ -68,9 +68,9 @@ const BATCH_INHERITED_KEYS: &[&str] = &[
 
 /// Most `validation` parameters one `$batch-validate-code` request may carry.
 ///
-/// Every one produces an output entry, and one without a code never yields to
-/// the runtime, so the request timeout cannot cut the loop short.  The cap
-/// bounds the number of entries, not the size of each result.
+/// Every one produces an output entry.  The cap bounds the number of entries,
+/// not the size of each result; [`BATCH_SLOTS`](super::batch::BATCH_SLOTS)
+/// bounds how many batches run at once.
 pub const MAX_BATCH_VALIDATIONS: usize = 1000;
 
 /// IG-pinned text for the "no coding/code/codeableConcept supplied" error.
@@ -228,9 +228,12 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
         None => principal_value_set(&params),
     };
 
+    let _slot = state.batch_slots().acquire().await?;
     let mut output_validations: Vec<Value> = Vec::with_capacity(validations);
 
     for v in params.iter().filter(|p| is_validation(p)) {
+        // As in `POST /`: lets the request timeout end the loop.
+        tokio::task::yield_now().await;
         let v_params: Vec<Value> = v
             .get("resource")
             .and_then(|r| r.get("parameter"))
@@ -288,6 +291,8 @@ pub async fn vs_batch_validate_handler<B: TerminologyBackend>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use axum::{Router, body::Body, http::Request, routing::post};
     use tower::ServiceExt;
@@ -332,6 +337,10 @@ mod tests {
     }
 
     fn make_app() -> Router {
+        app_of(make_state())
+    }
+
+    fn make_state() -> AppState<SqliteTerminologyBackend> {
         let backend = SqliteTerminologyBackend::in_memory().unwrap();
         {
             let conn = backend.pool().get().unwrap();
@@ -348,7 +357,10 @@ mod tests {
             )
             .unwrap();
         }
-        let state = AppState::new(backend);
+        AppState::new(backend)
+    }
+
+    fn app_of(state: AppState<SqliteTerminologyBackend>) -> Router {
         Router::new()
             .route(
                 "/ValueSet/$batch-validate-code",
@@ -553,6 +565,28 @@ mod tests {
         assert!(text.contains("at most 1000 validation"), "{text}");
         assert!(text.contains("got 1001"), "{text}");
         assert!(!body.to_string().contains("VALUESET_TOO_COSTLY"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn validations_share_the_batch_slots() {
+        let state = make_state().with_batch_slots(1, Duration::from_millis(20));
+        let held = state.batch_slots().acquire().await.unwrap();
+        let resp = post_json(app_of(state.clone()), validations_without_a_code(1)).await;
+        assert_eq!(resp.status(), 503);
+        assert_eq!(body_json(resp).await["issue"][0]["code"], "throttled");
+
+        drop(held);
+        let resp = post_json(app_of(state), validations_without_a_code(1)).await;
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_ends_validations_that_never_wait() {
+        let answer = post_json(
+            make_app(),
+            validations_without_a_code(MAX_BATCH_VALIDATIONS),
+        );
+        assert!(tokio::time::timeout(Duration::ZERO, answer).await.is_err());
     }
 
     #[tokio::test]

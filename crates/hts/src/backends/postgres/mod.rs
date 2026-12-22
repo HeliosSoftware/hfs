@@ -7,6 +7,7 @@ pub mod schema;
 
 mod code_system;
 mod concept_map;
+mod expansion_cache;
 pub(crate) mod resource_identity;
 mod value_set;
 
@@ -16,47 +17,23 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::info;
 
+use crate::backends::response_cache::{ResponseCache, response_cache};
 use crate::error::HtsError;
 use crate::import::bundle_parser::{self, ParsedCodeSystem, ParsedConceptMap, ParsedValueSet};
 use crate::import::{BundleImportBackend, ImportStats};
+use crate::slots::{RequestSlots, SLOT_WAIT};
 use crate::string_search::{ResourceSearchRow, ResourceStringSearch, filter_rows};
 use crate::traits::{TerminologyCaches, TerminologyMetadata};
-use crate::types::{
-    ExpansionContains, LookupResponse, ResourceSearchQuery, SubsumesResponse, TranslateResponse,
-};
+use crate::types::{LookupResponse, ResourceSearchQuery, SubsumesResponse, TranslateResponse};
 use helios_persistence::backends::postgres::tls::{
     self, PostgresChannelBinding, PostgresSslMode, PostgresSslNegotiation, PostgresTlsSettings,
 };
 use helios_persistence::core::database_url::redact_database_url;
 use helios_persistence::tenant::TenantContext;
 
-/// Per-compose in-memory expansion index. Mirrors SQLite's
-/// `inline_compose_index` (backends/sqlite/value_set.rs:296+).
-///
-/// Key = fnv64 of canonicalised compose body + system-version pins. Value =
-/// a `OnceCell` that holds the full, sorted, unfiltered list of expansion
-/// concepts. Slicing (filter / count / offset) happens in Rust on the
-/// cached vec, so once a compose is warm a request avoids all DB I/O.
-///
-/// The `OnceCell` provides **single-flight** semantics: when 50 VUs
-/// simultaneously miss the same key, only the first runs `compute_expansion`
-/// and `populate_cache`; the other 49 await the cell's value and clone its
-/// `Arc` in O(1). Without this, the bench's cold-miss stampede burned
-/// 50× redundant 5,975-row INSERTs on a single VSAC VS (EX04). On error the
-/// cell stays empty so the next caller retries cleanly.
-pub type ComposeExpansionCache =
-    Arc<RwLock<HashMap<u64, Arc<tokio::sync::OnceCell<Arc<Vec<ExpansionContains>>>>>>>;
-
-/// `$lookup` response memo. Mirrors SQLite's `lookup_response_cache`
-/// (backends/sqlite/code_system.rs:240+).
-///
-/// Key = canonicalised request string (`system|code|version|lang|date|props`).
-/// Skipped when `useSupplement` is non-empty since the merged response depends
-/// on per-request supplement resolution.
-pub type LookupResponseCache = Arc<RwLock<HashMap<String, Arc<LookupResponse>>>>;
+use self::expansion_cache::ExpansionCache;
 
 /// `(url, version) → (system_id, name, version)` resolver cache. Mirrors
 /// SQLite's `cs_resolved_meta_cache` (backends/sqlite/code_system.rs:1686+).
@@ -65,33 +42,9 @@ pub type LookupResponseCache = Arc<RwLock<HashMap<String, Arc<LookupResponse>>>>
 pub type ResolvedMetaCache =
     Arc<RwLock<HashMap<(String, Option<String>), (String, String, Option<String>)>>>;
 
-/// `$subsumes` response memo (SS01 hot path).
-/// Key = `"system|version|codeA|codeB"`. Both ancestor-check directions
-/// (subsumes / subsumed-by) share the same key — the outcome captures the
-/// resolved direction.
-pub type SubsumesResponseCache = Arc<RwLock<HashMap<String, Arc<SubsumesResponse>>>>;
-
-/// `$translate` response memo (CM01/CM02 hot path).
-/// Key = `"url|system|code|source|target|target_system|target_code|reverse|date"`.
-pub type TranslateResponseCache = Arc<RwLock<HashMap<String, Arc<TranslateResponse>>>>;
-
-/// Soft cap on cache entries. Once full, new entries are dropped silently
-/// (warm-set wins). 16384 mirrors SQLite's iter-9 cap-raise: each LK*/VC*
-/// pool holds 2000 distinct codes across 3-5 systems = 6-10K keys; the
-/// previous 4096 was being filled by the first two systems' keys, leaving
-/// later systems (LK04 RxNorm, etc.) entirely uncached.
-pub const PG_COMPOSE_CACHE_MAX: usize = 16384;
-
-/// Soft cap on `lookup_response_cache` entries — mirrors SQLite's
-/// `lookup_response_cache_max()` (backends/sqlite/code_system.rs:131-135).
-/// Sized to hold all LK*/VC*/SS01 keys simultaneously (~10K).
-pub const PG_LOOKUP_RESPONSE_CACHE_MAX: usize = 16384;
-
-/// Soft cap on `subsumes_response_cache` entries.
-pub const PG_SUBSUMES_RESPONSE_CACHE_MAX: usize = 16384;
-
-/// Soft cap on `translate_response_cache` entries.
-pub const PG_TRANSLATE_RESPONSE_CACHE_MAX: usize = 16384;
+/// Most entries of each response memo. Sized to hold all the keys of the
+/// benchmark's lookup, validation and subsumption pools at once (~10K).
+const RESPONSE_CACHE_MAX: usize = 16384;
 
 /// Count the resources in `table` matching `query`, ignoring `_count` and
 /// `_offset`, so a searchset Bundle can report the full match count.
@@ -295,14 +248,17 @@ pub struct PostgresTerminologyBackend {
     /// closure rebuilds run without the statement timeout.
     maintenance: Arc<AtomicUsize>,
     /// Bounds how many pooled connections uncached ValueSet expansions hold.
-    pub(super) expansion_slots: ExpansionSlots,
+    pub(super) expansion_slots: RequestSlots,
+    /// Least number of concepts one expansion may load; see
+    /// [`Self::with_expansion_load_limit`].
+    pub(super) expansion_load_limit: usize,
     /// Process-local inline-compose expansion cache. Hot path for repeated
     /// POST $expand requests with identical compose bodies — k6 EX02/04/05/06
     /// pool entries hit the same compose hundreds of times during a 30s run.
-    pub(super) inline_compose_cache: ComposeExpansionCache,
+    pub(super) inline_compose_cache: ExpansionCache,
     /// `$lookup` response memo — LK01-04 hit the same `(system, code,
     /// version, lang)` tuples per pool entry across 50 VUs.
-    pub(super) lookup_response_cache: LookupResponseCache,
+    pub(super) lookup_response_cache: ResponseCache<LookupResponse>,
     /// `resolve_code_system` memo, keyed by `(url, version)`. Drives LK*,
     /// VC*, and SS01 — every CS-touching op begins by resolving the URL to
     /// an internal `(system_id, name, version)` triple.
@@ -310,10 +266,10 @@ pub struct PostgresTerminologyBackend {
     /// `$subsumes` response memo — SS01 hot path was at 17% of SQLite
     /// after iter 2 because find_concept + check_ancestor (recursive CTE)
     /// ran on every request.
-    pub(super) subsumes_response_cache: SubsumesResponseCache,
+    pub(super) subsumes_response_cache: ResponseCache<SubsumesResponse>,
     /// `$translate` response memo — CM01/CM02 hot paths repeat the same
     /// (system, code, target) tuples across pool entries.
-    pub(super) translate_response_cache: TranslateResponseCache,
+    pub(super) translate_response_cache: ResponseCache<TranslateResponse>,
 }
 
 impl PostgresTerminologyBackend {
@@ -370,12 +326,17 @@ impl PostgresTerminologyBackend {
         Ok(Self {
             pool,
             maintenance: Arc::new(AtomicUsize::new(0)),
-            expansion_slots: ExpansionSlots::new(EXPANSION_SLOTS, EXPANSION_SLOT_WAIT),
-            inline_compose_cache: Arc::new(RwLock::new(HashMap::new())),
-            lookup_response_cache: Arc::new(RwLock::new(HashMap::new())),
+            expansion_slots: RequestSlots::new(
+                EXPANSION_SLOTS,
+                SLOT_WAIT,
+                "Too many ValueSet expansions are being computed; retry shortly",
+            ),
+            expansion_load_limit: value_set::EXPANSION_LOAD_LIMIT,
+            inline_compose_cache: ExpansionCache::new(),
+            lookup_response_cache: response_cache(RESPONSE_CACHE_MAX),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
-            subsumes_response_cache: Arc::new(RwLock::new(HashMap::new())),
-            translate_response_cache: Arc::new(RwLock::new(HashMap::new())),
+            subsumes_response_cache: response_cache(RESPONSE_CACHE_MAX),
+            translate_response_cache: response_cache(RESPONSE_CACHE_MAX),
         })
     }
 
@@ -428,7 +389,16 @@ impl PostgresTerminologyBackend {
     /// them at once, each waiting up to `wait` for one before it is refused
     /// with [`HtsError::Busy`]. The default is a quarter of the pool and 5 s.
     pub fn with_expansion_slots(mut self, slots: usize, wait: Duration) -> Self {
-        self.expansion_slots = ExpansionSlots::new(slots, wait);
+        self.expansion_slots = self.expansion_slots.resized(slots, wait);
+        self
+    }
+
+    /// Replaces how many concepts one ValueSet expansion may load while it is
+    /// computed, over all its includes, excludes and referenced ValueSets,
+    /// before it is refused as too costly. A request that allows a larger
+    /// expansion gets 100 times that many instead. The default is 2,000,000.
+    pub fn with_expansion_load_limit(mut self, concepts: usize) -> Self {
+        self.expansion_load_limit = concepts;
         self
     }
 
@@ -623,6 +593,8 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             pool: _,
             // Not a cache: the slots uncached expansions run in.
             expansion_slots: _,
+            // Not a cache: a limit.
+            expansion_load_limit: _,
             // Not a cache: the count of live maintenance guards.
             maintenance: _,
             inline_compose_cache,
@@ -641,8 +613,8 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             };
         }
 
+        inline_compose_cache.clear();
         clear!(
-            inline_compose_cache,
             lookup_response_cache,
             cs_resolved_meta_cache,
             subsumes_response_cache,
@@ -729,80 +701,6 @@ const POOL_SIZE: usize = 32;
 pub(crate) const EXPANSION_SLOTS: usize = POOL_SIZE / 4;
 
 const _: () = assert!(EXPANSION_SLOTS >= 1 && EXPANSION_SLOTS * 2 <= POOL_SIZE);
-
-/// How long an expansion waits for a slot before it is refused. It holds no
-/// connection while it waits.
-const EXPANSION_SLOT_WAIT: Duration = Duration::from_secs(5);
-
-/// The slots uncached ValueSet expansions run in; see [`EXPANSION_SLOTS`].
-#[derive(Clone)]
-pub(super) struct ExpansionSlots {
-    semaphore: Arc<Semaphore>,
-    wait: Duration,
-}
-
-impl ExpansionSlots {
-    fn new(slots: usize, wait: Duration) -> Self {
-        Self {
-            semaphore: Arc::new(Semaphore::new(slots)),
-            wait,
-        }
-    }
-
-    /// A slot if one is free right now.
-    pub(super) fn try_acquire(&self) -> Option<SemaphorePermit<'_>> {
-        self.semaphore.try_acquire().ok()
-    }
-
-    /// Waits for a slot, and refuses with [`HtsError::Busy`] when none frees
-    /// up in time. Call it without a pooled connection in hand, so that
-    /// waiting requests do not occupy the pool.
-    pub(super) async fn acquire(&self) -> Result<SemaphorePermit<'_>, HtsError> {
-        match tokio::time::timeout(self.wait, self.semaphore.acquire()).await {
-            Ok(Ok(permit)) => Ok(permit),
-            _ => Err(HtsError::Busy(
-                "Too many ValueSet expansions are being computed; retry shortly".into(),
-            )),
-        }
-    }
-}
-
-#[cfg(test)]
-mod expansion_slot_tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn an_expansion_is_refused_when_no_slot_frees_up_in_time() {
-        let slots = ExpansionSlots::new(2, Duration::from_secs(5));
-        let first = slots.acquire().await.expect("first slot");
-        let _second = slots.acquire().await.expect("second slot");
-        assert!(slots.try_acquire().is_none());
-
-        let started = tokio::time::Instant::now();
-        let refused = slots.acquire().await;
-        assert!(matches!(refused, Err(HtsError::Busy(_))));
-        assert!(started.elapsed() >= Duration::from_secs(5));
-
-        drop(first);
-        assert!(slots.try_acquire().is_some());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_waiting_expansion_takes_the_slot_another_one_releases() {
-        let slots = ExpansionSlots::new(1, Duration::from_secs(5));
-        let held = slots.acquire().await.expect("the only slot");
-
-        let waiter = {
-            let slots = slots.clone();
-            tokio::spawn(async move { slots.acquire().await.map(drop) })
-        };
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        drop(held);
-
-        assert!(waiter.await.expect("waiter task").is_ok());
-        assert!(slots.try_acquire().is_some());
-    }
-}
 
 /// Builds the pool, with the TLS connector the URL's `sslmode`, `sslrootcert`,
 /// `sslcert` and `sslkey` ask for (#2746), its `channel_binding` and its other
@@ -1488,9 +1386,7 @@ pub(crate) async fn write_resource_in_transaction(
             .await
             .map_err(|error| HtsError::StorageError(error_chain(&error)))?;
         let sid: String = row.get(0);
-        schema::build_concept_closure_in_transaction(&***client, &sid)
-            .await
-            .map_err(|error| HtsError::StorageError(error_chain(&error)))?;
+        schema::build_concept_closure_in_transaction(&***client, &sid).await?;
     }
     for vs in &parsed.value_sets {
         write_value_set(client, vs, &mut identities, &mut stats).await?;

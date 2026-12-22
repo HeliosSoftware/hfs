@@ -32,7 +32,7 @@ All six standard [FHIR Terminology Service](http://hl7.org/fhir/terminology-serv
 | `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Compute transitive closure over a concept hierarchy and ConceptMap mappings; at most 1000 `concept` parameters per request and at most 50,000 `target` entries in the answer (more of either is 422 `too-costly`); at most 8 answers are built at once (see [`$closure` limits](#closure-limits)) |
 
 - [CRUD and search](https://hl7.org/fhir/http.html) for CodeSystem, ValueSet, and ConceptMap resources
-- [Batch](https://hl7.org/fhir/http.html#transaction) endpoint supporting `$validate-code` and `$translate` in a single request; at most 1000 entries per Bundle (see [Batch Support](#batch-support))
+- [Batch](https://hl7.org/fhir/http.html#transaction) endpoint supporting `$validate-code` and `$translate` in a single request; at most 1000 entries per Bundle and 8 MiB of results (see [Batch Support](#batch-support))
 - Implicit ValueSet expansion: when a CodeSystem's `valueSet` URL is requested and no explicit ValueSet exists, all codes in that system are returned ([FHIR R5 §4.8.7](https://hl7.org/fhir/codesystem.html#implicit))
 - [Value Set Composition Language (VCL)](https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html) expressions as implicit ValueSets (`http://fhir.org/VCL?v1=<expr>`) in `$expand`, `$validate-code` and `$batch-validate-code`; see [Expand a VCL expression](#expand-a-vcl-expression)
 - Dual `/metadata` response modes: `CapabilityStatement` (default) and `TerminologyCapabilities`
@@ -454,6 +454,27 @@ strings inside a `valueCoding` or `valueCodeableConcept`. Inline resources
 VCL implicit ValueSet `url` has its own limit (see
 [Expand a VCL expression](#expand-a-vcl-expression)).
 
+<a id="request-limits"></a>What one request may ask for, and what its answer may hold, is limited too. These limits are fixed. Over one of them the request is refused with `422` and an OperationOutcome with code `too-costly`; nothing is cut silently except where the table says so.
+
+| Limit | Value | Applies to |
+|---|---|---|
+| Entries of a Bundle | 1000 | `POST /` |
+| Size of the answer's entries | 8 MiB | `POST /`; the whole Bundle is refused |
+| `validation` parameters | 1000 | `ValueSet/$batch-validate-code` |
+| `coding` elements of one CodeableConcept | 100 | every terminology operation |
+| `useSupplement` parameters | 32 | every terminology operation |
+| `property` parameters | 256 | every terminology operation (`$lookup` and `$expand` use them) |
+| `include` and `exclude` entries of an inline ValueSet, its contained ValueSets included | 1000 | `valueSet` and `tx-resource` parameters, VCL expressions |
+| `valueSet[]` references of one such entry | 64 | the same |
+| Size of the expansion written | 64 MiB | `ValueSet/$expand` |
+| Matches | 1000 | `ConceptMap/$translate`, after the maps of weaker authority are left out; no more than 50,000 mappings of the code are read. Pass `url`, `system` or `targetSystem` to narrow the request |
+| `child` properties | 10,000 | `CodeSystem/$lookup` that names `child`; without a `property` list, or with `*`, the first 10,000 by code are listed |
+| Concepts loaded to compute an expansion (PostgreSQL) | 2,000,000, or 100 times the expansion limit of the request if that is more | `ValueSet/$expand`, `ValueSet/$validate-code`. Counts every include, exclude and referenced ValueSet, also when `count` asks for one page |
+
+A code system whose hierarchy has more than 200,000,000 ancestor-descendant pairs (SNOMED CT has about 20 million) gets no precomputed closure. Creating or updating it with `POST` or `PUT` is refused with `422`; an import stores the code system, logs the error, and hierarchy filters and `$subsumes` do not see its hierarchy.
+
+At most 4 batches (`POST /` and `$batch-validate-code` together) run at once. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`.
+
 <a id="closure-limits"></a>A `ConceptMap/$closure` request may carry at most 1000 `concept` parameters, and its answer may hold at most 50,000 `target` entries over all code systems; more of either is refused with `422` and an OperationOutcome with code `too-costly`. The answer is kept as positions among the input codes and written once into the response buffer, rather than built as a JSON tree first.
 
 At most 8 answers are built at once, on either backend. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. A request refused for its size or for a malformed body does not take a slot. These limits are fixed.
@@ -518,7 +539,9 @@ The `value_set_expansions` table acts as a write-through cache: the first `$expa
 
 Per-concept reads on the hot operation paths (`$lookup`, `$validate-code`, `$expand`) are served by dedicated indexes rather than table scans. Concept resolution uses the `UNIQUE(system_id, code)` index on `concepts` (so a separate explicit index on the same columns would be redundant), while properties and designations are keyed by `concept_id` — `concept_properties(concept_id, …)` and `concept_designations(concept_id)`. The transitive `concept_closure` table makes `$subsumes` and `is-a` filters O(1) index seeks instead of recursive traversals.
 
-On top of the SQL layer, the SQLite backend keeps small bounded in-memory caches of assembled `$lookup` / `$validate-code` responses and per-concept status flags, keyed on the full request. When a cache reaches its bound it evicts an existing entry (random replacement) and admits the new one, so a working set larger than the bound — e.g. diverse-code `$lookup` traffic against a 600 K-concept SNOMED system — keeps hot codes cached rather than freezing the cache at capacity and locking out every later code. Reads take a shared lock and never block each other; recency is deliberately not tracked, since bumping it on every read would require an exclusive lock and serialize lookups. Caches are flushed when the underlying data changes (import, PUT, DELETE).
+On top of the SQL layer, the SQLite backend keeps small bounded in-memory caches of assembled `$lookup` / `$validate-code` responses and per-concept status flags, keyed on the full request. When a cache reaches its bound it evicts an existing entry (random replacement) and admits the new one, so a working set larger than the bound — e.g. diverse-code `$lookup` traffic against a 600 K-concept SNOMED system — keeps hot codes cached rather than freezing the cache at capacity and locking out every later code. Reads take a shared lock and never block each other; recency is deliberately not tracked, since bumping it on every read would require an exclusive lock and serialize lookups. Caches are flushed when the underlying data changes (import, PUT, DELETE). The assembled `$lookup` answers are also bounded in bytes (64 MiB).
+
+The PostgreSQL backend keeps the same kind of caches for `$lookup`, `$translate`, `$subsumes` and the first descendants of a `?fhir_vs=isa/` root, 64 MiB each, and one of computed expansions, 256 MiB. All evict when full. An expansion larger than `HTS_MAX_EXPANSION_SIZE` is not kept in that cache: paging through a large system with `count` computes it again for each page, or reads it from `value_set_expansions` when the ValueSet is stored. Requests that miss for the same expansion at the same time share one computation.
 
 ### PostgreSQL
 
@@ -727,9 +750,11 @@ curl "http://localhost:8090/metadata?mode=terminology"
 
 Unsupported entry operations return a `400` entry-level `OperationOutcome` without failing the overall batch.
 
-A Bundle may carry at most 1000 entries. A Bundle with more is refused as a whole, before any entry runs, with `422` and an OperationOutcome with code `too-costly`; unlike the entry-level `400`s above, no `batch-response` is returned. This limit is fixed. It bounds the number of entries, not the size of each result. An `entry` that is present but is not an array is refused with `400`.
+A Bundle may carry at most 1000 entries. A Bundle with more is refused as a whole, before any entry runs, with `422` and an OperationOutcome with code `too-costly`; unlike the entry-level `400`s above, no `batch-response` is returned. This limit is fixed. The entries of the answer may take at most 8 MiB together; a Bundle that would exceed that is refused the same way once it does. An `entry` that is present but is not an array is refused with `400`.
 
-A failed entry carries the status and the `OperationOutcome` that the operation's own endpoint would answer with.
+A failed entry carries the status and the `OperationOutcome` that the operation's own endpoint would answer with. The `Accept-Language` header of the request sets the display language of the `$validate-code` entries that have no `displayLanguage` parameter, as on their own endpoints.
+
+At most 4 batches run at once; see the [request limits](#request-limits) for that and for what one entry may hold.
 
 `POST /ValueSet/$batch-validate-code` has the same fixed limit: at most 1000 `validation` parameters per request, otherwise `422` with code `too-costly` before any of them runs.
 

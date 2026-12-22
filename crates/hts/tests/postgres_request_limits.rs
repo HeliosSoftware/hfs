@@ -1,0 +1,307 @@
+//! Limits on what one request may read, keep or build on PostgreSQL (#3994).
+//!
+//! Run with:
+//!   `cargo test -p helios-hts --features postgres --test postgres_request_limits`
+
+#![cfg(feature = "postgres")]
+
+mod common;
+
+use helios_hts::backends::PostgresTerminologyBackend;
+use helios_hts::backends::postgres::schema;
+use helios_hts::error::HtsError;
+use helios_hts::import::BundleImportBackend;
+use helios_hts::traits::{CodeSystemOperations, ConceptMapOperations, ValueSetOperations};
+use helios_hts::types::{
+    ExpandRequest, ExpandResponse, LookupRequest, LookupResponse, TranslateRequest,
+};
+use helios_persistence::tenant::TenantContext;
+use serde_json::{Value, json};
+
+/// The limits under test, as documented in the README.
+const MAX_TRANSLATE_MATCHES: i32 = 1000;
+const MAX_LOOKUP_CHILDREN: i32 = 10_000;
+
+struct Fixture {
+    backend: PostgresTerminologyBackend,
+    base: String,
+}
+
+impl Fixture {
+    /// A backend with a code system `{base}cs`: the chain a > b > c.
+    async fn new() -> Self {
+        let backend = PostgresTerminologyBackend::new(common::pg_http_url().await)
+            .await
+            .expect("terminology backend");
+        let base = format!("http://limits.{}/", uuid::Uuid::new_v4().simple());
+        let fixture = Self { backend, base };
+        fixture
+            .import(json!({
+                "resourceType": "CodeSystem",
+                "url": fixture.url("cs"),
+                "version": "1.0",
+                "status": "active",
+                "content": "complete",
+                "concept": [{"code": "a", "concept": [{"code": "b", "concept": [{"code": "c"}]}]}]
+            }))
+            .await;
+        fixture
+    }
+
+    fn url(&self, name: &str) -> String {
+        format!("{}{name}", self.base)
+    }
+
+    async fn import(&self, resource: Value) {
+        let bundle = json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [{"resource": resource}]
+        });
+        let stats = self
+            .backend
+            .import_bundle(&TenantContext::system(), bundle.to_string().as_bytes())
+            .await
+            .expect("import");
+        assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    }
+
+    async fn sql(&self, sql: &str) -> u64 {
+        let client = self.backend.pool().get().await.unwrap();
+        client
+            .execute(&sql.replace("{base}", &self.base), &[])
+            .await
+            .unwrap()
+    }
+
+    async fn system_id(&self) -> String {
+        let client = self.backend.pool().get().await.unwrap();
+        client
+            .query_one(
+                "SELECT id FROM code_systems WHERE url = $1",
+                &[&self.url("cs")],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    async fn expand(&self, req: ExpandRequest) -> Result<ExpandResponse, HtsError> {
+        self.backend.expand(&TenantContext::system(), req).await
+    }
+
+    async fn lookup(&self, code: &str, properties: &[&str]) -> Result<LookupResponse, HtsError> {
+        let req = LookupRequest {
+            system: self.url("cs"),
+            code: code.into(),
+            properties: properties.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        };
+        self.backend.lookup(&TenantContext::system(), req).await
+    }
+
+    async fn translate(&self, code: &str) -> Result<usize, HtsError> {
+        let req = TranslateRequest {
+            system: Some(self.url("cs")),
+            code: code.into(),
+            ..Default::default()
+        };
+        let answer = self.backend.translate(&TenantContext::system(), req).await;
+        answer.map(|answer| answer.matches.len())
+    }
+
+    /// An inline ValueSet that includes the whole code system `times` over.
+    fn whole_system(&self, times: usize) -> ExpandRequest {
+        let include = vec![json!({"system": self.url("cs")}); times];
+        ExpandRequest {
+            value_set: Some(json!({"resourceType": "ValueSet", "compose": {"include": include}})),
+            count: Some(1),
+            ..Default::default()
+        }
+    }
+}
+
+#[tokio::test]
+async fn translate_refuses_more_matches_than_the_limit() {
+    let fixture = Fixture::new().await;
+    fixture
+        .import(json!({
+            "resourceType": "ConceptMap",
+            "url": fixture.url("cm"),
+            "status": "active",
+            "group": [{
+                "source": fixture.url("cs"),
+                "target": fixture.url("target"),
+                "element": [{"code": "a", "target": [{"code": "t", "equivalence": "equivalent"}]}]
+            }]
+        }))
+        .await;
+    for (code, targets) in [
+        ("full", MAX_TRANSLATE_MATCHES),
+        ("over", MAX_TRANSLATE_MATCHES + 1),
+    ] {
+        fixture
+            .sql(&format!(
+                "INSERT INTO concept_map_elements
+                     (map_id, source_system, source_code, target_system, target_code, equivalence)
+                 SELECT id, '{{base}}cs', '{code}', '{{base}}target', 't' || i, 'equivalent'
+                   FROM concept_maps, generate_series(1, {targets}) AS i
+                  WHERE url = '{{base}}cm'"
+            ))
+            .await;
+    }
+    assert_eq!(
+        fixture.translate("full").await.unwrap(),
+        MAX_TRANSLATE_MATCHES as usize
+    );
+    let over = fixture.translate("over").await;
+    assert!(matches!(over, Err(HtsError::TooCostly(_))), "{over:?}");
+}
+
+#[tokio::test]
+async fn lookup_reads_children_only_when_asked_and_only_so_many() {
+    let fixture = Fixture::new().await;
+    fixture
+        .sql(&format!(
+            "INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+             SELECT id, 'b', 'x' || i FROM code_systems, generate_series(1, {MAX_LOOKUP_CHILDREN}) AS i
+              WHERE url = '{{base}}cs'"
+        ))
+        .await;
+    let children = |answer: &LookupResponse| {
+        answer
+            .properties
+            .iter()
+            .filter(|p| p.code == "child")
+            .count()
+    };
+
+    let every = fixture.lookup("b", &[]).await.unwrap();
+    assert_eq!(children(&every), MAX_LOOKUP_CHILDREN as usize);
+    let named = fixture.lookup("b", &["child"]).await;
+    assert!(matches!(named, Err(HtsError::TooCostly(_))), "{named:?}");
+
+    let parents = fixture.lookup("b", &["parent"]).await.unwrap();
+    let codes: Vec<_> = parents.properties.iter().map(|p| p.code.as_str()).collect();
+    assert_eq!(codes, ["parent"]);
+    assert_eq!(children(&fixture.lookup("a", &["child"]).await.unwrap()), 1);
+}
+
+/// `count` lets a page of an expansion over the size limit be answered, but
+/// the expansion itself is not kept: the next request sees changed rows.
+#[tokio::test]
+async fn an_expansion_over_the_size_limit_is_answered_but_not_kept() {
+    let fixture = Fixture::new().await;
+    let page = |limit: u32| ExpandRequest {
+        max_expansion_size: Some(limit),
+        persisted_expansion_limit: Some(limit),
+        ..fixture.whole_system(1)
+    };
+    let total = async |limit| fixture.expand(page(limit)).await.unwrap().total;
+    let remove = async |code: &str| {
+        let sql = format!(
+            "DELETE FROM concepts USING code_systems s
+              WHERE system_id = s.id AND s.url = '{{base}}cs' AND code = '{code}'"
+        );
+        assert_eq!(fixture.sql(&sql).await, 1);
+    };
+
+    assert_eq!(total(2).await, Some(3));
+    remove("c").await;
+    assert_eq!(total(2).await, Some(2), "three codes were over the limit");
+    remove("b").await;
+    assert_eq!(total(2).await, Some(2), "two codes are kept");
+
+    // A kept expansion still answers to the limit of each request.
+    let whole = ExpandRequest {
+        count: None,
+        ..page(1)
+    };
+    let refused = fixture.expand(whole).await;
+    assert!(
+        matches!(refused, Err(HtsError::ExpansionTooCostly(_))),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_dated_request_is_not_answered_from_an_undated_one() {
+    let fixture = Fixture::new().await;
+    fixture
+        .import(json!({
+            "resourceType": "ValueSet",
+            "url": fixture.url("vs"),
+            "status": "active",
+            "date": "2024-01-01",
+            "compose": {"include": [{"system": fixture.url("cs")}]}
+        }))
+        .await;
+    let dated = |date: Option<&str>| ExpandRequest {
+        url: Some(fixture.url("vs")),
+        date: date.map(str::to_string),
+        ..Default::default()
+    };
+    assert_eq!(fixture.expand(dated(None)).await.unwrap().total, Some(3));
+    let before = fixture.expand(dated(Some("2020-01-01"))).await;
+    assert!(matches!(before, Err(HtsError::NotFound(_))), "{before:?}");
+}
+
+#[tokio::test]
+async fn an_expansion_stops_loading_at_the_load_limit() {
+    let mut fixture = Fixture::new().await;
+    fixture.backend = fixture.backend.clone().with_expansion_load_limit(5);
+
+    let once = fixture.expand(fixture.whole_system(1)).await.unwrap();
+    assert_eq!((once.total, once.contains.len()), (Some(3), 1));
+
+    let refused = |result: Result<ExpandResponse, HtsError>| {
+        assert!(
+            matches!(result, Err(HtsError::ExpansionTooCostly(_))),
+            "{result:?}"
+        );
+    };
+    refused(fixture.expand(fixture.whole_system(2)).await);
+
+    // What an exclude or a filter loads counts too.
+    let system = fixture.url("cs");
+    for compose in [
+        json!({"include": [{"system": &system}], "exclude": [{"system": &system}]}),
+        json!({"include": vec![json!({
+            "system": &system,
+            "filter": [{"property": "concept", "op": "is-a", "value": "a"}]
+        }); 2]}),
+    ] {
+        let mut request = fixture.whole_system(1);
+        request.value_set = Some(json!({"resourceType": "ValueSet", "compose": compose}));
+        refused(fixture.expand(request).await);
+    }
+
+    // A request that allows a larger expansion may load more for it.
+    let larger = ExpandRequest {
+        max_expansion_size: Some(1),
+        ..fixture.whole_system(2)
+    };
+    assert_eq!(fixture.expand(larger).await.unwrap().contains.len(), 1);
+}
+
+#[tokio::test]
+async fn a_closure_over_the_row_limit_is_not_built() {
+    let fixture = Fixture::new().await;
+    let system = fixture.system_id().await;
+    let mut client = fixture.backend.pool().get().await.unwrap();
+    let rows = "SELECT COUNT(*) FROM concept_closure WHERE system_id = $1";
+
+    let refused = schema::build_concept_closure_within(&mut client, &system, 5).await;
+    assert!(
+        matches!(refused, Err(HtsError::TooCostly(_))),
+        "{refused:?}"
+    );
+    let kept: i64 = client.query_one(rows, &[&system]).await.unwrap().get(0);
+    assert_eq!(kept, 6, "the import's closure is still there");
+
+    schema::build_concept_closure_within(&mut client, &system, 6)
+        .await
+        .unwrap();
+    let rebuilt: i64 = client.query_one(rows, &[&system]).await.unwrap().get(0);
+    assert_eq!(rebuilt, 6);
+}

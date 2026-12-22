@@ -10,9 +10,6 @@
 //! # FHIR specification
 //! <https://hl7.org/fhir/conceptmap-operation-closure.html>
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use axum::{
     Json,
     extract::{RawQuery, State},
@@ -22,9 +19,8 @@ use axum::{
 use helios_persistence::tenant::TenantContext;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::error::{BUSY_RETRY_AFTER_SECS, HtsError};
+use crate::error::HtsError;
 use crate::state::AppState;
 use crate::traits::{ConceptMapOperations, TerminologyBackend};
 use crate::types::{ClosureConceptMap, ClosureRequest, CodingConcept};
@@ -42,43 +38,6 @@ pub const MAX_CLOSURE_CONCEPTS: usize = 1000;
 /// One answer holds up to `MAX_CLOSURE_TARGETS` targets, so the slots bound
 /// what the requests being answered hold between them (#3506).
 pub const CLOSURE_SLOTS: usize = 8;
-
-/// How long a `$closure` request waits for a slot before it is refused. It
-/// holds no database connection while it waits.
-const CLOSURE_SLOT_WAIT: Duration = Duration::from_secs(BUSY_RETRY_AFTER_SECS);
-
-/// The slots `$closure` answers are built in; see [`CLOSURE_SLOTS`].
-#[derive(Clone)]
-pub(crate) struct ClosureSlots {
-    semaphore: Arc<Semaphore>,
-    wait: Duration,
-}
-
-impl ClosureSlots {
-    pub(crate) fn new(slots: usize, wait: Duration) -> Self {
-        Self {
-            semaphore: Arc::new(Semaphore::new(slots)),
-            wait,
-        }
-    }
-
-    /// Waits for a slot, and refuses with [`HtsError::Busy`] when none frees
-    /// up in time.
-    pub(crate) async fn acquire(&self) -> Result<SemaphorePermit<'_>, HtsError> {
-        match tokio::time::timeout(self.wait, self.semaphore.acquire()).await {
-            Ok(Ok(permit)) => Ok(permit),
-            _ => Err(HtsError::Busy(
-                "Too many $closure requests are being answered; retry shortly".into(),
-            )),
-        }
-    }
-}
-
-impl Default for ClosureSlots {
-    fn default() -> Self {
-        Self::new(CLOSURE_SLOTS, CLOSURE_SLOT_WAIT)
-    }
-}
 
 /// The Parameters resource answering `$closure`: one `return` parameter
 /// holding the ConceptMap.
@@ -253,6 +212,8 @@ pub async fn closure_handler<B: TerminologyBackend>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use axum::{Router, body::Body, http::Request, routing::post};
     use serde_json::json;

@@ -150,7 +150,14 @@ never below `HTS_MAX_EXPANSION_SIZE`). `count` skips the check for flat pages
 which returns the whole tree. A root batch (`POST /`) Bundle with more than
 1000 entries is refused as a whole with 422 `too-costly` (fixed limit), not
 with per-entry outcomes; `$batch-validate-code` does the same past 1000
-`validation` parameters.
+`validation` parameters. Also 422 `too-costly`, all fixed: a root batch whose
+answer entries pass 8 MiB, an expansion over 64 MiB, more than 100 `coding`
+in a CodeableConcept, 32 `useSupplement`, 256 `property`, 1000 `include` +
+`exclude` entries (64 `valueSet[]` references each) in an inline ValueSet,
+1000 `$translate` matches, and 10,000 children in a `$lookup` that names
+`child` (without a `property` list the first 10,000 are returned). At most 4
+root batches and `$batch-validate-code` requests run at once; the next ones
+wait 5 s and then get 503 `throttled` with `Retry-After: 5`.
 
 ### 4.5 Error model — always parse OperationOutcome
 
@@ -167,7 +174,7 @@ with per-entry outcomes; `$batch-validate-code` does the same past 1000
 | `InvalidDisplayLanguage` | 400 | `processing` |
 | `CyclicValueSet` | 422 | `processing` |
 | `ExpansionTooCostly` (message id `VALUESET_TOO_COSTLY`) | 422 | `too-costly` |
-| `TooCostly` (request limits: batch entries, `$closure`) | 422 | `too-costly` |
+| `TooCostly` (request limits: batch, `$closure`, `$translate`, repeated parameters, inline compose) | 422 | `too-costly` |
 | `Busy` | 503 | `throttled` |
 | `Internal` | 500 | `exception` |
 | `StorageError` | 500 | `exception` |

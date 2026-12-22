@@ -60,9 +60,24 @@ When `HTS_BOOTSTRAP_DIR` points at a directory, HTS synchronizes recognized file
 | import bundle | POST | `/import` |
 | CRUD | GET/POST/PUT/DELETE | `/CodeSystem/:id`, `/ValueSet/:id`, `/ConceptMap/:id` |
 
-`ConceptMap/$closure` limits (fixed, no env var): at most 1000 `concept` parameters per request and 50,000 `target` entries per answer, otherwise 422 `too-costly`; at most 8 answers are built at once on either backend, a request waiting up to 5 s for a slot and then getting 503 with `Retry-After: 5` and an OperationOutcome `throttled` (`ClosureSlots` in `crates/hts/src/operations/closure.rs`, `AppState::with_closure_slots`). The answer is a typed `ClosureConceptMap` (`crates/hts/src/types.rs`) serialized straight into the response buffer, not a `serde_json::Value` tree.
+`ConceptMap/$closure` limits (fixed, no env var): at most 1000 `concept` parameters per request and 50,000 `target` entries per answer, otherwise 422 `too-costly`; at most 8 answers are built at once on either backend, a request waiting up to 5 s for a slot and then getting 503 with `Retry-After: 5` and an OperationOutcome `throttled` (`RequestSlots` in `crates/hts/src/slots.rs`, `AppState::with_closure_slots`). The answer is a typed `ClosureConceptMap` (`crates/hts/src/types.rs`) serialized straight into the response buffer, not a `serde_json::Value` tree.
 
-`POST /` batch limit (fixed, no env var): a Bundle may carry at most 1000 entries (`MAX_BATCH_ENTRIES` in `crates/hts/src/operations/batch.rs`); more is refused as a whole, before any entry runs, with 422 `too-costly` rather than per-entry outcomes. The cap bounds the number of entries, not the size of each result. An `entry` that is not an array is 400. `$batch-validate-code` has the same cap on `validation` parameters (`MAX_BATCH_VALIDATIONS` in `batch_validate.rs`).
+`POST /` batch limit (fixed, no env var): a Bundle may carry at most 1000 entries (`MAX_BATCH_ENTRIES` in `crates/hts/src/operations/batch.rs`); more is refused as a whole, before any entry runs, with 422 `too-costly` rather than per-entry outcomes. The entries of the answer may take 8 MiB together (`MAX_BATCH_RESPONSE_BYTES`); past that the whole Bundle is 422 as well. An `entry` that is not an array is 400. `$batch-validate-code` has the same cap on `validation` parameters (`MAX_BATCH_VALIDATIONS` in `batch_validate.rs`), without the byte limit. Both run in the 4 batch slots (`BATCH_SLOTS`, `AppState::with_batch_slots`; 5 s wait, then 503 `throttled`). `Accept-Language` applies to the `$validate-code` entries of `POST /`, not to `$batch-validate-code`.
+
+Other request limits (fixed, 422 `too-costly`):
+
+| Limit | Value | Constant |
+|---|---|---|
+| `coding` of a CodeableConcept | 100 | `MAX_CODEABLE_CONCEPT_CODINGS` (`operations/params.rs`) |
+| `useSupplement` / `property` parameters | 32 / 256 | `MAX_USE_SUPPLEMENTS`, `MAX_PROPERTY_PARAMS` (`operations/params.rs`) |
+| Inline ValueSet: `include` + `exclude` entries (contained ValueSets included) / `valueSet[]` references of one | 1000 / 64 | `MAX_COMPOSE_ENTRIES`, `MAX_COMPOSE_VALUE_SET_REFS` (`operations/params.rs`; VCL sets too) |
+| Serialized expansion | 64 MiB | `MAX_EXPANSION_BYTES` (`operations/expand.rs`) |
+| `$translate` matches / mappings read | 1000 / 50,000 | `MAX_TRANSLATE_MATCHES`, `MAX_TRANSLATE_ROWS` (`backends/mod.rs`), counted after the weaker maps are dropped |
+| `$lookup` children | 10,000 | `MAX_LOOKUP_CHILDREN` (`backends/mod.rs`); refused when `child` is named, else the first 10,000 are listed. `parent`, `child` and `inactive` are read only when requested |
+| Concepts one PostgreSQL expansion loads | 2,000,000 or 100 x the request's expansion limit | `EXPANSION_LOAD_LIMIT` (`backends/postgres/value_set.rs`), `with_expansion_load_limit` |
+| `concept_closure` rows of a code system | 200,000,000 | `MAX_CLOSURE_ROWS` (`backends/concept_closure.rs`); REST writes 422, imports and startup log and skip the closure |
+
+Backend response memos (`backends/response_cache.rs`) are `state::BoundedCache`s: entry limit, byte budget, random eviction, and SHA-256 keys over the serialized inputs. Computed PostgreSQL expansions live in `backends/postgres/expansion_cache.rs` (256 MiB, single flight); one larger than the server's expansion limit is answered but not kept.
 
 Error mapping: `HtsError::status()`, `issue_code()` and `to_outcome()` in `crates/hts/src/error.rs` are the only place a variant becomes a status, an issue code and an OperationOutcome; the direct endpoints and the `POST /` entries share them. Use `ExpansionTooCostly` for a limit on evaluating a ValueSet (it carries the `VALUESET_TOO_COSTLY` message id) and `TooCostly` for a limit on the request itself.
 

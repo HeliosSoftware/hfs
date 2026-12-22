@@ -17,6 +17,9 @@ use std::sync::LazyLock;
 pub(crate) mod closure;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod concept_closure;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod hierarchy;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -26,6 +29,9 @@ pub(crate) mod regex_filter;
 pub(crate) mod request_scope;
 
 pub(crate) mod resource_identity;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod response_cache;
 
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
@@ -167,6 +173,34 @@ impl CacheKeyBytes for i32 {
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn cache_key_fits<K: CacheKeyBytes>(key: &K) -> bool {
     key.key_bytes() <= BACKEND_CACHE_MAX_KEY_BYTES
+}
+
+/// Hex SHA-256 of `data`, for a cache key that stands for a request body or a
+/// set of parameters. The key is all that identifies the cached answer, so
+/// the hash must not let a caller craft a second input with the same key.
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Truncate a URL to at most 80 characters for `hts::probe` log labels,
+/// appending an ellipsis when it was shortened. Operates on `char` boundaries,
+/// so a URL with a multibyte character straddling byte 80 is truncated safely
+/// rather than panicking as a raw `&u[..80]` byte slice would.
+pub(crate) fn truncate_url_for_probe(u: &str) -> String {
+    let mut chars = u.chars();
+    let head: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 
 /// Precedence among `code_systems` rows sharing one canonical URL.
@@ -312,6 +346,103 @@ pub(crate) fn retain_strongest_rank<T>(rows: &mut Vec<T>, rank_of: impl Fn(&T) -
     }
 }
 
+/// Most matches one `$translate` answer may hold.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const MAX_TRANSLATE_MATCHES: usize = 1000;
+
+/// Most ConceptMap elements `$translate` reads to answer one request, before
+/// the weaker maps are dropped. The query asks for one more, so that
+/// [`strongest_matches`] can tell a full answer from a cut one.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const MAX_TRANSLATE_ROWS: usize = closure::MAX_CLOSURE_TARGETS;
+
+/// The rows a `$translate` answer is built from: those of the strongest maps
+/// (see [`retain_strongest_rank`]) unless the request named one map
+/// (`by_url`), and then at most [`MAX_TRANSLATE_MATCHES`].
+///
+/// Too many rows or matches are refused with [`HtsError::TooCostly`] rather
+/// than cut: an answer missing some targets would read as a complete mapping.
+///
+/// [`HtsError::TooCostly`]: crate::error::HtsError::TooCostly
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn strongest_matches<T>(
+    mut rows: Vec<T>,
+    by_url: bool,
+    rank_of: impl Fn(&T) -> Option<i32>,
+) -> Result<Vec<T>, crate::error::HtsError> {
+    let refuse = |limit: usize, what: &str| {
+        crate::error::HtsError::TooCostly(format!(
+            "$translate found more than {limit} {what} for this code; \
+             name the ConceptMap (url) or the systems to narrow it"
+        ))
+    };
+    if rows.len() > MAX_TRANSLATE_ROWS {
+        return Err(refuse(MAX_TRANSLATE_ROWS, "mappings"));
+    }
+    if !by_url {
+        retain_strongest_rank(&mut rows, rank_of);
+    }
+    if rows.len() > MAX_TRANSLATE_MATCHES {
+        return Err(refuse(MAX_TRANSLATE_MATCHES, "matches"));
+    }
+    Ok(rows)
+}
+
+/// Most `child` properties one `$lookup` answer lists.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const MAX_LOOKUP_CHILDREN: usize = 10_000;
+
+/// The properties a `$lookup` request asked for. None named, or `*`, means
+/// every property the concept has.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) struct RequestedProperties<'a> {
+    named: &'a [String],
+    all: bool,
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+impl<'a> RequestedProperties<'a> {
+    pub(crate) fn new(named: &'a [String]) -> Self {
+        Self {
+            named,
+            all: named.is_empty() || named.iter().any(|p| p == "*"),
+        }
+    }
+
+    fn names(&self, property: &str) -> bool {
+        self.named.iter().any(|p| p == property)
+    }
+
+    pub(crate) fn wants(&self, property: &str) -> bool {
+        self.all || self.names(property)
+    }
+
+    /// Holds `children`, read with a limit of [`MAX_LOOKUP_CHILDREN`] plus
+    /// one, to that many. A request that names `child` is refused when there
+    /// are more, because it asked for the list; one that only asked for every
+    /// property gets the first ones, so that the root of a large flat code
+    /// system can still be looked up.
+    ///
+    /// # Errors
+    ///
+    /// [`HtsError::TooCostly`](crate::error::HtsError::TooCostly).
+    pub(crate) fn bound_children<T>(
+        &self,
+        children: &mut Vec<T>,
+    ) -> Result<(), crate::error::HtsError> {
+        if children.len() > MAX_LOOKUP_CHILDREN {
+            if self.names("child") {
+                return Err(crate::error::HtsError::TooCostly(format!(
+                    "The concept has more than {MAX_LOOKUP_CHILDREN} children; use \
+                     ValueSet/$expand with a child-of filter to page through them"
+                )));
+            }
+            children.truncate(MAX_LOOKUP_CHILDREN);
+        }
+        Ok(())
+    }
+}
+
 /// True when `ver` is the sentinel `current` (case-insensitive).
 ///
 /// IG Publisher, VSAC stubs, and CQL-generated Library `dataRequirement` entries
@@ -321,6 +452,34 @@ pub(crate) fn retain_strongest_rank<T>(rows: &mut Vec<T>, rank_of: impl Fn(&T) -
 /// `sqlite/code_system.rs` / `postgres/code_system.rs`.
 pub(super) fn code_system_version_is_current(ver: &str) -> bool {
     ver.eq_ignore_ascii_case("current")
+}
+
+#[cfg(test)]
+mod probe_label_tests {
+    use super::*;
+
+    #[test]
+    fn truncate_url_for_probe_is_char_safe() {
+        // Short and exactly-80-char inputs pass through unchanged.
+        assert_eq!(truncate_url_for_probe("http://x/vs"), "http://x/vs");
+        let exactly_80 = "a".repeat(80);
+        assert_eq!(truncate_url_for_probe(&exactly_80), exactly_80);
+
+        // Longer input is truncated to 80 chars with an ellipsis.
+        let long = "a".repeat(81);
+        assert_eq!(
+            truncate_url_for_probe(&long),
+            format!("{}…", "a".repeat(80))
+        );
+
+        // A multibyte character straddling byte 80: the old `&u[..80]` byte slice
+        // panicked here; the char-based truncation keeps 80 chars safely.
+        let multibyte = "€".repeat(100); // 3 bytes each → byte 80 falls mid-char
+        assert_eq!(
+            truncate_url_for_probe(&multibyte),
+            format!("{}…", "€".repeat(80))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -343,6 +502,27 @@ mod precedence_tests {
         assert_eq!(ranked(&[("legacy", None), ("x", Some(0))]), ["x"]);
         assert_eq!(ranked(&[("legacy", None), ("b", Some(1))]), ["legacy", "b"]);
         assert!(ranked(&[]).is_empty());
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[test]
+    fn translate_matches_are_counted_after_the_weaker_maps_are_dropped() {
+        let rows = |strong: usize, weak: usize| {
+            let mut rows = vec![Some(0); strong];
+            rows.resize(strong + weak, Some(1));
+            rows
+        };
+        let kept = |rows: Vec<Option<i32>>, by_url| {
+            strongest_matches(rows, by_url, |rank| *rank).map(|rows| rows.len())
+        };
+        let costly = |result: Result<usize, crate::error::HtsError>| {
+            matches!(result, Err(crate::error::HtsError::TooCostly(_)))
+        };
+        let limit = MAX_TRANSLATE_MATCHES;
+        assert_eq!(kept(rows(limit, limit), false).unwrap(), limit);
+        assert!(costly(kept(rows(limit + 1, 0), false)));
+        assert!(costly(kept(rows(limit, 1), true)));
+        assert!(costly(kept(rows(1, MAX_TRANSLATE_ROWS), false)));
     }
 
     // Locks the exact ORDER BY text. The precedence order is the single arbiter

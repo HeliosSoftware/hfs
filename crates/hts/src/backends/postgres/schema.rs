@@ -10,7 +10,9 @@
 //! - `name TEXT` is included in `concept_maps` from the start
 //! - Trigram GIN index on `concepts.display` for fast substring search
 
-use std::collections::{HashMap, VecDeque};
+use super::error_chain;
+use crate::backends::concept_closure::{Hierarchy, MAX_CLOSURE_ROWS, Walk};
+use crate::error::HtsError;
 
 /// Full PostgreSQL DDL for the HTS normalized schema.
 pub const SCHEMA: &str = "
@@ -549,9 +551,11 @@ pub async fn apply(client: &tokio_postgres::Client) -> Result<(), tokio_postgres
 ///
 /// Uses a Rust-based BFS rather than a recursive SQL CTE. The CTE approach
 /// requires Postgres to maintain a working-table that grows to O(closure_size)
-/// rows — for SNOMED CT (~20M pairs) the CTE alone takes minutes. The BFS
-/// processes each concept once using an integer generation counter for O(1)
-/// visited-reset, completing the same work in tens of seconds.
+/// rows — for SNOMED CT (~20M pairs) the CTE alone takes minutes. The BFS (see
+/// [`Walk`]) completes the same work in tens of seconds.
+///
+/// A hierarchy whose closure would take more than [`MAX_CLOSURE_ROWS`] rows is
+/// refused with [`HtsError::TooCostly`], before anything is written.
 ///
 /// Inserts are batched via UNNEST (parallel arrays) to amortise per-statement
 /// roundtrip cost. All inserts share a single transaction so the ~20M rows for
@@ -561,17 +565,38 @@ pub async fn apply(client: &tokio_postgres::Client) -> Result<(), tokio_postgres
 pub async fn build_concept_closure_pg(
     client: &mut tokio_postgres::Client,
     system_id: &str,
-) -> Result<(), tokio_postgres::Error> {
-    let tx = client.transaction().await?;
-    build_concept_closure_in_transaction(&tx, system_id).await?;
-    tx.commit().await
+) -> Result<(), HtsError> {
+    build_concept_closure_within(client, system_id, MAX_CLOSURE_ROWS).await
+}
+
+/// [`build_concept_closure_pg`] with another limit than [`MAX_CLOSURE_ROWS`].
+pub async fn build_concept_closure_within(
+    client: &mut tokio_postgres::Client,
+    system_id: &str,
+    max_rows: usize,
+) -> Result<(), HtsError> {
+    let tx = client.transaction().await.map_err(db)?;
+    write_concept_closure(&tx, system_id, max_rows).await?;
+    tx.commit().await.map_err(db)
+}
+
+fn db(error: tokio_postgres::Error) -> HtsError {
+    HtsError::StorageError(error_chain(&error))
 }
 
 /// Build closure within a resource transaction, before any replacement is visible.
 pub(crate) async fn build_concept_closure_in_transaction(
     tx: &impl tokio_postgres::GenericClient,
     system_id: &str,
-) -> Result<(), tokio_postgres::Error> {
+) -> Result<(), HtsError> {
+    write_concept_closure(tx, system_id, MAX_CLOSURE_ROWS).await
+}
+
+async fn write_concept_closure(
+    tx: &impl tokio_postgres::GenericClient,
+    system_id: &str,
+    max_rows: usize,
+) -> Result<(), HtsError> {
     // Do the whole build in ONE transaction that first pins the parent
     // `code_systems` row with `FOR SHARE`. A concurrent `DELETE FROM
     // code_systems` (e.g. `delete_normalized` removing a CodeSystem, which
@@ -585,7 +610,8 @@ pub(crate) async fn build_concept_closure_in_transaction(
             "SELECT 1 FROM code_systems WHERE id = $1 FOR SHARE",
             &[&system_id],
         )
-        .await?
+        .await
+        .map_err(db)?
         .is_none()
     {
         return Ok(());
@@ -597,49 +623,25 @@ pub(crate) async fn build_concept_closure_in_transaction(
             "SELECT code FROM concepts WHERE system_id = $1",
             &[&system_id],
         )
-        .await?
+        .await
+        .map_err(db)?
         .into_iter()
         .map(|r| r.get::<_, String>(0))
         .collect();
 
-    if concepts.is_empty() {
-        tx.execute(
-            "DELETE FROM concept_closure WHERE system_id = $1",
-            &[&system_id],
-        )
-        .await?;
-        tx.execute(
-            "DELETE FROM concept_closure_stale WHERE system_id = $1",
-            &[&system_id],
-        )
-        .await?;
-        return Ok(());
-    }
-
-    // Map code string → index so we work with usize everywhere (no string
-    // clones inside the hot BFS loop).
-    let code_to_idx: HashMap<&str, usize> = concepts
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.as_str(), i))
-        .collect();
-
-    // Build per-node children lists (index-based).
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); concepts.len()];
+    let mut hierarchy = Hierarchy::new(&concepts);
     let rows = tx
         .query(
             "SELECT parent_code, child_code FROM concept_hierarchy WHERE system_id = $1",
             &[&system_id],
         )
-        .await?;
+        .await
+        .map_err(db)?;
     for row in &rows {
-        let parent: &str = row.get(0);
-        let child: &str = row.get(1);
-        if let (Some(&pi), Some(&ci)) = (code_to_idx.get(parent), code_to_idx.get(child)) {
-            children[pi].push(ci);
-        }
+        hierarchy.add_edge(row.get(0), row.get(1));
     }
     drop(rows);
+    hierarchy.ensure_closure_within(max_rows)?;
 
     // BFS from every concept to enumerate descendants. Batch the resulting
     // pairs in chunks of `BATCH` before flushing to PG via UNNEST.
@@ -651,54 +653,39 @@ pub(crate) async fn build_concept_closure_in_transaction(
         "DELETE FROM concept_closure WHERE system_id = $1",
         &[&system_id],
     )
-    .await?;
+    .await
+    .map_err(db)?;
     tx.execute(
         "DELETE FROM concept_closure_stale WHERE system_id = $1",
         &[&system_id],
     )
-    .await?;
+    .await
+    .map_err(db)?;
 
     let insert_sql = "INSERT INTO concept_closure (system_id, ancestor_code, descendant_code)
          SELECT $1, anc, des
          FROM UNNEST($2::text[], $3::text[]) AS t(anc, des)
          ON CONFLICT DO NOTHING";
 
-    let mut visit_gen: Vec<u32> = vec![0; concepts.len()];
-    let mut queue: VecDeque<usize> = VecDeque::new();
-
-    for anc_idx in 0..concepts.len() {
-        let g = (anc_idx as u32) + 1;
-
-        queue.clear();
-        queue.push_back(anc_idx);
-
-        while let Some(idx) = queue.pop_front() {
-            if visit_gen[idx] == g {
-                continue;
-            }
-            visit_gen[idx] = g;
-
-            anc_batch.push(concepts[anc_idx].as_str());
-            des_batch.push(concepts[idx].as_str());
-
+    let mut walk = Walk::new(&hierarchy);
+    for (position, ancestor) in concepts.iter().enumerate() {
+        for &descendant in walk.descendants(position) {
+            anc_batch.push(ancestor);
+            des_batch.push(&concepts[descendant]);
             if anc_batch.len() >= BATCH {
                 tx.execute(insert_sql, &[&system_id, &anc_batch, &des_batch])
-                    .await?;
+                    .await
+                    .map_err(db)?;
                 anc_batch.clear();
                 des_batch.clear();
-            }
-
-            for &ci in &children[idx] {
-                if visit_gen[ci] != g {
-                    queue.push_back(ci);
-                }
             }
         }
     }
 
     if !anc_batch.is_empty() {
         tx.execute(insert_sql, &[&system_id, &anc_batch, &des_batch])
-            .await?;
+            .await
+            .map_err(db)?;
     }
 
     Ok(())
@@ -718,10 +705,18 @@ pub(crate) async fn build_concept_closure_in_transaction(
 /// the dynamic-shared-memory segment on CI containers with a 64 MB `/dev/shm`
 /// — even when no closure work was actually needed.
 /// Returns the number of systems rebuilt, so callers can log whether any work
-/// happened rather than guessing.
+/// happened rather than guessing. One refused for the size of its closure is
+/// logged and left without it, so that it cannot keep the server from starting.
 pub async fn migrate_concept_closure_pg(
     client: &mut tokio_postgres::Client,
-) -> Result<usize, tokio_postgres::Error> {
+) -> Result<usize, HtsError> {
+    migrate_concept_closure_within(client, MAX_CLOSURE_ROWS).await
+}
+
+async fn migrate_concept_closure_within(
+    client: &mut tokio_postgres::Client,
+    max_rows: usize,
+) -> Result<usize, HtsError> {
     let systems_needing_closure: Vec<String> = client
         .query(
             "SELECT cs.id FROM code_systems cs
@@ -741,13 +736,22 @@ pub async fn migrate_concept_closure_pg(
                    )",
             &[],
         )
-        .await?
+        .await
+        .map_err(db)?
         .into_iter()
         .map(|r| r.get::<_, String>(0))
         .collect();
 
+    let mut rebuilt = 0;
     for sid in &systems_needing_closure {
-        build_concept_closure_pg(client, sid).await?;
+        match build_concept_closure_within(client, sid, max_rows).await {
+            Err(HtsError::TooCostly(reason)) => {
+                tracing::error!(system_id = %sid, reason, "Skipping the concept closure");
+                continue;
+            }
+            result => result?,
+        }
+        rebuilt += 1;
         // Expansions answered from the stale closure were stored; drop them
         // so the rebuilt closure is what the next `$expand` reads.
         client
@@ -759,7 +763,8 @@ pub async fn migrate_concept_closure_pg(
                  )",
                 &[sid],
             )
-            .await?;
+            .await
+            .map_err(db)?;
     }
-    Ok(systems_needing_closure.len())
+    Ok(rebuilt)
 }

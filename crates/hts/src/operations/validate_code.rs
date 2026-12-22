@@ -3887,7 +3887,9 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
         system_version_defaults: std::collections::HashMap::new(),
         default_value_set_versions: std::collections::HashMap::new(),
     };
-    let expansion = ValueSetOperations::expand(state.backend(), &ctx, expand_req).await?;
+    let expansion = ValueSetOperations::expand(state.backend(), &ctx, expand_req)
+        .await
+        .map_err(super::expand::without_unknown_version_marker)?;
 
     // Try each coding attempt (first-to-last for CodeableConcept) until one
     // is found in the inline VS expansion.

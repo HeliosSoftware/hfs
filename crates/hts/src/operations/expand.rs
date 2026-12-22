@@ -31,8 +31,6 @@
 //!
 //! <https://hl7.org/fhir/valueset-operation-expand.html>
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 use axum::{
@@ -43,6 +41,7 @@ use axum::{
 };
 use bytes::Bytes;
 use helios_persistence::tenant::TenantContext;
+use indexmap::IndexSet;
 use serde_json::{Value, json};
 
 use crate::error::HtsError;
@@ -50,11 +49,17 @@ use crate::state::{AppState, CacheEpoch, ExpandCacheKey, ExpandHandlerCache, Not
 use crate::traits::{SupplementInfo, TerminologyBackend, ValueSetOperations};
 use crate::types::{ExpandRequest, ExpansionContains};
 
-use super::format::{ResponseFormat, json_to_fhir_xml, negotiate_format};
+use super::format::{ResponseFormat, json_bytes_within, json_to_fhir_xml, negotiate_format};
 use super::params::{
     collect_resource_params, extract_parameter_array, find_resource_param, find_str_param,
     parse_query_string, parse_stored_coding, query_params_to_fhir_params,
 };
+
+/// Most bytes one `$expand` answer may take, as compact JSON.
+///
+/// `HTS_MAX_EXPANSION_SIZE` bounds the number of codes, not what each of them
+/// carries. An expansion of 100,000 codes with displays takes about 15 MiB.
+pub const MAX_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
 
 /// Standards-status codes that warrant a `warning-<status>` expansion
 /// parameter. The IG fixtures only ever expect these four codes; surveying
@@ -329,6 +334,23 @@ fn first_in_level(level: &[ExpansionContains]) -> Vec<bool> {
         .collect()
 }
 
+/// How many per-system backend queries one `$expand` runs at once. The caller
+/// chooses how many systems a ValueSet names, and each query holds a
+/// connection.
+const PER_SYSTEM_FAN_OUT: usize = 8;
+
+/// Runs `queries` concurrently, [`PER_SYSTEM_FAN_OUT`] at a time, and returns
+/// their results in the order they finish.
+async fn fan_out<F: Future>(queries: impl Iterator<Item = F>) -> Vec<F::Output> {
+    use futures::StreamExt;
+    // Collected first: a stream over a borrowing closure keeps the caller's
+    // future from being `Send`.
+    futures::stream::iter(queries.collect::<Vec<_>>())
+        .buffer_unordered(PER_SYSTEM_FAN_OUT)
+        .collect()
+        .await
+}
+
 /// Resolve `is_abstract` / `inactive` flags on each expansion entry via a
 /// per-system batched lookup. Backends construct ExpansionContains entries
 /// with both flags as `None`; this fills them so $expand responses surface
@@ -359,7 +381,7 @@ fn populate_concept_flags<'a, B: TerminologyBackend>(
                 (system_owned, res)
             }
         });
-        let results = futures::future::join_all(queries).await;
+        let results = fan_out(queries).await;
         let mut flag_map: HashMap<(String, String), crate::traits::ConceptExpansionFlags> =
             HashMap::new();
         for (system, flags_opt) in results {
@@ -416,7 +438,7 @@ fn populate_designations<'a, B: TerminologyBackend>(
                 (system_owned, res)
             }
         });
-        let results = futures::future::join_all(queries).await;
+        let results = fan_out(queries).await;
         let mut map: HashMap<(String, String), Vec<ExpansionContainsDesignation>> = HashMap::new();
         for (system, ds_opt) in results {
             if let Some(ds) = ds_opt {
@@ -479,7 +501,7 @@ fn populate_properties<'a, B: TerminologyBackend>(
         let mut prop_types_by_system: HashMap<String, HashMap<String, String>> = HashMap::new();
         // Per-system: issue (property-values, CS-search) concurrently inside
         // each task via `tokio::join!`, and fan all per-system tasks out via
-        // `join_all` so multi-system VS expansions don't pay N×serialised
+        // `fan_out` so multi-system VS expansions don't pay N×serialised
         // round-trips. Same correctness: the order of insertion into the
         // shared HashMaps is irrelevant — keys uniquely identify each entry.
         let queries = by_system.iter().map(|(system, codes)| {
@@ -501,7 +523,7 @@ fn populate_properties<'a, B: TerminologyBackend>(
                 (system_owned, pv_res.ok(), cs_res.ok())
             }
         });
-        let results = futures::future::join_all(queries).await;
+        let results = fan_out(queries).await;
         for (system, pv_opt, cs_opt) in results {
             if let Some(props) = pv_opt {
                 for (code, list) in props {
@@ -1520,8 +1542,7 @@ fn build_expand_cache_key(params: &[Value]) -> Option<String> {
 /// `"inline:" + hex(combined hash of every `resource` body, sorted) + "|" +
 /// JSON of every non-resource param sorted by name`.
 ///
-/// Uses [`DefaultHasher`] (SipHash) — a fast non-cryptographic hash that's
-/// already in `std`.  Resource bodies are serialised to canonical JSON via
+/// Hashes with [`sha256_hex`](crate::backends::sha256_hex).  Resource bodies are serialised to canonical JSON via
 /// `serde_json::to_string` before hashing; serde's default field-order
 /// preservation makes the digest stable for any given fixture (k6 sends
 /// identical bytes per iteration).
@@ -1534,7 +1555,7 @@ fn build_inline_compose_cache_key(params: &[Value]) -> Option<String> {
         "check-system-version",
     ];
     let mut has_inline_vs = false;
-    let mut resource_hashes: Vec<u64> = Vec::new();
+    let mut resource_hashes: Vec<String> = Vec::new();
     let mut non_resource_frags: Vec<(String, String)> = Vec::new();
     for p in params {
         let name = p.get("name").and_then(|v| v.as_str())?;
@@ -1551,10 +1572,8 @@ fn build_inline_compose_cache_key(params: &[Value]) -> Option<String> {
             // Hash the (name, body) pair so two different resource params
             // can't be transposed without changing the key.
             let serialised = serde_json::to_string(resource).ok()?;
-            let mut hasher = DefaultHasher::new();
-            name.hash(&mut hasher);
-            serialised.hash(&mut hasher);
-            resource_hashes.push(hasher.finish());
+            let body_hash = crate::backends::sha256_hex(serialised.as_bytes());
+            resource_hashes.push(format!("{name}:{body_hash}"));
         } else {
             if EXPAND_UNKEYED_PARAMS.contains(&name) {
                 continue;
@@ -1574,17 +1593,13 @@ fn build_inline_compose_cache_key(params: &[Value]) -> Option<String> {
     // Sort hashes so that tx-resource ordering doesn't fragment the key.
     // The (name, body) pairing prevents semantic confusion across param types.
     resource_hashes.sort_unstable();
-    let mut combined = DefaultHasher::new();
-    for h in &resource_hashes {
-        h.hash(&mut combined);
-    }
-    let resource_digest = combined.finish();
+    let resource_digest = crate::backends::sha256_hex(resource_hashes.join("|").as_bytes());
 
     non_resource_frags.sort_by(|a, b| a.0.cmp(&b.0));
     let extras_len: usize = non_resource_frags.iter().map(|(_, f)| f.len() + 1).sum();
-    let mut out = String::with_capacity(8 + 16 + 1 + extras_len);
+    let mut out = String::with_capacity(8 + resource_digest.len() + 1 + extras_len);
     out.push_str("inline:");
-    out.push_str(&format!("{resource_digest:016x}"));
+    out.push_str(&resource_digest);
     out.push('|');
     for (i, (_, f)) in non_resource_frags.iter().enumerate() {
         if i > 0 {
@@ -2212,14 +2227,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
     let probe_url_short: String = req
         .url
         .as_deref()
-        .map(|u| {
-            // Truncate long URLs for log readability; keep enough to identify scenario.
-            if u.len() > 80 {
-                format!("{}…", &u[..80])
-            } else {
-                u.to_string()
-            }
-        })
+        .map(crate::backends::truncate_url_for_probe)
         .unwrap_or_else(|| "<inline>".to_string());
     let probe_has_inline = req.value_set.is_some();
     let probe_has_filter = req.filter.is_some();
@@ -2777,15 +2785,8 @@ async fn process_expand_inner<B: TerminologyBackend>(
     let mut cs_by_url: HashMap<String, Option<Value>> = HashMap::new();
     {
         // Collect systems from expansion items first.
-        let mut systems: Vec<String> = resp.contains.iter().map(|c| c.system.clone()).fold(
-            Vec::<String>::new(),
-            |mut acc, s| {
-                if !acc.contains(&s) {
-                    acc.push(s);
-                }
-                acc
-            },
-        );
+        let mut systems: std::collections::BTreeSet<&str> =
+            resp.contains.iter().map(|c| c.system.as_str()).collect();
         // Also add systems from compose.include[] so that empty expansions
         // (e.g. count=0 or filter matched nothing) still populate cs_by_url,
         // enabling used-codesystem to carry the |version suffix.
@@ -2797,20 +2798,16 @@ async fn process_expand_inner<B: TerminologyBackend>(
             {
                 for inc in includes {
                     if let Some(sys) = inc.get("system").and_then(|s| s.as_str()) {
-                        let s = sys.to_string();
-                        if !systems.contains(&s) {
-                            systems.push(s);
-                        }
+                        systems.insert(sys);
                     }
                 }
             }
         }
-        systems.sort();
         // Fan out per-system CS searches concurrently so total latency is
-        // O(1) round-trip instead of O(N). For VSAC's typical 5+ systems
+        // a few round-trips instead of O(N). For VSAC's typical 5+ systems
         // this collapses ~50ms of serialised waits into ~10ms.
         let cs_searches = systems.iter().map(|system_url| {
-            let url = system_url.clone();
+            let url = system_url.to_string();
             let backend = state.backend();
             let ctx = &ctx;
             async move {
@@ -2829,7 +2826,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 (url, cs)
             }
         });
-        for (url, cs) in futures::future::join_all(cs_searches).await {
+        for (url, cs) in fan_out(cs_searches).await {
             cs_by_url.insert(url, cs);
         }
     }
@@ -3357,20 +3354,17 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // is still echoed for the included CS).
 
     // Collect distinct (system_url, version) pairs from contains (flat walk).
-    let mut used_pairs: Vec<(String, Option<String>)> = {
+    let mut used_pairs: IndexSet<(String, Option<String>)> = {
         fn collect_pairs(
             items: &[crate::types::ExpansionContains],
-            out: &mut Vec<(String, Option<String>)>,
+            out: &mut IndexSet<(String, Option<String>)>,
         ) {
             for item in items {
-                let pair = (item.system.clone(), item.version.clone());
-                if !out.contains(&pair) {
-                    out.push(pair);
-                }
+                out.insert((item.system.clone(), item.version.clone()));
                 collect_pairs(&item.contains, out);
             }
         }
-        let mut pairs = Vec::new();
+        let mut pairs = IndexSet::new();
         collect_pairs(&resp.contains, &mut pairs);
         pairs
     };
@@ -3406,6 +3400,10 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 .and_then(|s| s.split_once('|').map(|(u, _)| u.to_string()))
         })
         .collect();
+    let mut used_systems: std::collections::HashSet<String> = used_pairs
+        .iter()
+        .map(|(system, _)| system.clone())
+        .collect();
     if let Some(vs) = source_vs.as_ref() {
         for key in ["include", "exclude"] {
             if let Some(arr) = vs
@@ -3433,7 +3431,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
                         // Skip versionless pins when contains[] already
                         // covers this system — they resolve to the same
                         // concrete (system, version) pair.
-                        if ver.is_none() && used_pairs.iter().any(|(s, _)| s == sys) {
+                        if ver.is_none() && used_systems.contains(sys) {
                             continue;
                         }
                         // When no version pin, use the single cached CS version.
@@ -3445,10 +3443,8 @@ async fn process_expand_inner<B: TerminologyBackend>(
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string)
                         });
-                        let pair = (sys.to_string(), resolved_ver);
-                        if !used_pairs.contains(&pair) {
-                            used_pairs.push(pair);
-                        }
+                        used_systems.insert(sys.to_string());
+                        used_pairs.insert((sys.to_string(), resolved_ver));
                     }
                 }
             }
@@ -3853,21 +3849,22 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // formatted as `<url>|<version>` matching the resolved row. Walk the
     // compose, dedupe by URL, look up each via search.
     if let Some(vs) = source_vs.as_ref() {
-        let mut emitted_used_vs: Vec<String> = Vec::new();
-        let collect_vs_refs = |inc: &Value, out: &mut Vec<String>| {
+        let mut emitted_used_vs: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let collect_vs_refs = |inc: &Value, out: &mut IndexSet<String>| {
             if let Some(refs) = inc.get("valueSet").and_then(|v| v.as_array()) {
                 for r in refs {
                     if let Some(s) = r.as_str() {
                         // tx-ecosystem's #fragment refs aren't surfaced as
                         // used-valueset (they're contained-only). Skip them.
-                        if !s.starts_with('#') && !out.contains(&s.to_string()) {
-                            out.push(s.to_string());
+                        if !s.starts_with('#') {
+                            out.insert(s.to_string());
                         }
                     }
                 }
             }
         };
-        let mut vs_refs: Vec<String> = Vec::new();
+        let mut vs_refs: IndexSet<String> = IndexSet::new();
         if let Some(includes) = vs
             .get("compose")
             .and_then(|c| c.get("include"))
@@ -3968,8 +3965,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 Some(v) => format!("{bare_url}|{v}"),
                 None => bare_url.clone(),
             };
-            if !emitted_used_vs.contains(&value_uri) {
-                emitted_used_vs.push(value_uri.clone());
+            if emitted_used_vs.insert(value_uri.clone()) {
                 emitted_params.push(json!({
                     "name": "used-valueset",
                     "valueUri": value_uri,
@@ -4073,13 +4069,16 @@ async fn process_expand_inner<B: TerminologyBackend>(
         }
 
         // Collect distinct property codes appearing on contains[] entries,
-        // walking nested children too. Maintain insertion order via a Vec
-        // (HashSet drops ordering and we want deterministic output).
-        fn collect_property_codes(list: &[crate::types::ExpansionContains], out: &mut Vec<String>) {
+        // walking nested children too. An IndexSet keeps insertion order, for
+        // deterministic output.
+        fn collect_property_codes(
+            list: &[crate::types::ExpansionContains],
+            out: &mut IndexSet<String>,
+        ) {
             for c in list {
                 for p in &c.properties {
                     if !out.contains(&p.code) {
-                        out.push(p.code.clone());
+                        out.insert(p.code.clone());
                     }
                 }
                 if !c.contains.is_empty() {
@@ -4087,29 +4086,21 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 }
             }
         }
-        let mut emitted_codes: Vec<String> = Vec::new();
+        let mut emitted_codes: IndexSet<String> = IndexSet::new();
         // The IG `extensions/expand-echo-all` fixture orders the property
         // declarations as: weight, label, order, status (i.e. the extension-
         // derived ones first in that fixed order, with status last). Mirror
         // that convention so the fixture comparator matches.
         let synthetic_order = ["weight", "label", "order", "status"];
-        let mut surfaced: Vec<String> = Vec::new();
+        let mut surfaced: IndexSet<String> = IndexSet::new();
         collect_property_codes(&resp.contains, &mut surfaced);
         for code in synthetic_order {
-            if surfaced.iter().any(|c| c == code) && !emitted_codes.iter().any(|c| c == code) {
-                emitted_codes.push(code.to_string());
+            if surfaced.contains(code) {
+                emitted_codes.insert(code.to_string());
             }
         }
-        for code in &requested_properties {
-            if !emitted_codes.contains(code) {
-                emitted_codes.push(code.clone());
-            }
-        }
-        for code in &surfaced {
-            if !emitted_codes.contains(code) {
-                emitted_codes.push(code.clone());
-            }
-        }
+        emitted_codes.extend(requested_properties.iter().cloned());
+        emitted_codes.extend(surfaced);
 
         if !emitted_codes.is_empty() {
             // Look up `property[].uri` from the primary contributing CS.
@@ -4318,10 +4309,15 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // ── Serialize once, cache, return ─────────────────────────────────────────
     // `serde_json::to_vec` writes directly into a Vec<u8>; wrapping in
     // `Bytes::from` transfers ownership without copying.
-    let bytes = Bytes::from(
-        serde_json::to_vec(&response)
-            .map_err(|e| HtsError::Internal(format!("JSON serialization failed: {e}")))?,
-    );
+    // The byte limit is what bounds an expansion whose few codes each carry
+    // long displays, designations or properties.
+    let bytes = json_bytes_within(&response, MAX_EXPANSION_BYTES)?.ok_or_else(|| {
+        HtsError::ExpansionTooCostly(format!(
+            "The value set expansion takes more than {MAX_EXPANSION_BYTES} bytes; \
+             request it in pages with 'count' and 'offset'"
+        ))
+    })?;
+    let bytes = Bytes::from(bytes);
 
     if let Ok(mut cache) = state.expand_cache.write() {
         if inner_cacheable && epoch.is_current() {
@@ -4496,6 +4492,23 @@ fn expand_bytes_respond(bytes: Bytes, format: ResponseFormat) -> Response {
     }
 }
 
+/// The HTTP response for the outcome of a `$expand`, whichever route asked.
+///
+/// The two errors that carry an internal marker are rendered as the
+/// OperationOutcome the IG expects, without it.
+fn expand_result_respond(
+    result: Result<Bytes, HtsError>,
+    format: ResponseFormat,
+) -> Result<Response, HtsError> {
+    result
+        .map(|bytes| expand_bytes_respond(bytes, format))
+        .or_else(|e| {
+            version_check_response(&e)
+                .or_else(|| unknown_cs_version_exp_response(&e))
+                .ok_or(e)
+        })
+}
+
 /// `POST /ValueSet/$expand`
 ///
 /// Accepts a FHIR `Parameters` body.  The `url` parameter (canonical ValueSet
@@ -4512,18 +4525,7 @@ pub async fn expand_handler<B: TerminologyBackend>(
     let mut params = extract_parameter_array(&body)?;
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    match process_expand(&state, params).await {
-        Ok(bytes) => Ok(expand_bytes_respond(bytes, format)),
-        Err(e) => {
-            if let Some(resp) = version_check_response(&e) {
-                return Ok(resp);
-            }
-            if let Some(resp) = unknown_cs_version_exp_response(&e) {
-                return Ok(resp);
-            }
-            Err(e)
-        }
-    }
+    expand_result_respond(process_expand(&state, params).await, format)
 }
 
 /// `GET /ValueSet/$expand?url=<url>`
@@ -4542,18 +4544,7 @@ pub async fn get_expand_handler<B: TerminologyBackend>(
     let mut params = query_params_to_fhir_params(pairs);
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    match process_expand(&state, params).await {
-        Ok(bytes) => Ok(expand_bytes_respond(bytes, format)),
-        Err(e) => {
-            if let Some(resp) = version_check_response(&e) {
-                return Ok(resp);
-            }
-            if let Some(resp) = unknown_cs_version_exp_response(&e) {
-                return Ok(resp);
-            }
-            Err(e)
-        }
-    }
+    expand_result_respond(process_expand(&state, params).await, format)
 }
 
 /// Sentinel marker prepended to a [`HtsError::VsInvalid`] when an $expand
@@ -4627,6 +4618,19 @@ fn version_check_response(err: &HtsError) -> Option<Response> {
 /// (status 400, `code=not-found`, `tx-issue-type=not-found`,
 /// `UNKNOWN_CODESYSTEM_VERSION_EXP` message-id).
 const UNKNOWN_CS_VERSION_EXP_PREFIX: &str = "__UNKNOWN_CS_VERSION_EXP__:";
+
+/// `err` without the [`UNKNOWN_CS_VERSION_EXP_PREFIX`] marker, for an operation
+/// that answers with the error itself instead of the `$expand` outcome.
+pub(super) fn without_unknown_version_marker(err: HtsError) -> HtsError {
+    match err {
+        HtsError::NotFound(msg) => HtsError::NotFound(
+            msg.strip_prefix(UNKNOWN_CS_VERSION_EXP_PREFIX)
+                .map(str::to_owned)
+                .unwrap_or(msg),
+        ),
+        other => other,
+    }
+}
 
 /// If `err` is the sentinel error from the SQLite include-resolver, render the
 /// `UNKNOWN_CODESYSTEM_VERSION_EXP` OperationOutcome shape that the IG
@@ -4778,10 +4782,10 @@ pub async fn expand_by_id_post<B: TerminologyBackend>(
     let instance = InstanceValueSet { id, resource };
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    Ok(expand_bytes_respond(
-        process_expand_target(&state, params, Some(&instance)).await?,
+    expand_result_respond(
+        process_expand_target(&state, params, Some(&instance)).await,
         format,
-    ))
+    )
 }
 
 /// `GET /ValueSet/{id}/$expand?filter=<text>&count=<n>`
@@ -4810,10 +4814,10 @@ pub async fn get_expand_by_id<B: TerminologyBackend>(
     let instance = InstanceValueSet { id, resource };
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    Ok(expand_bytes_respond(
-        process_expand_target(&state, params, Some(&instance)).await?,
+    expand_result_respond(
+        process_expand_target(&state, params, Some(&instance)).await,
         format,
-    ))
+    )
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
@@ -6506,5 +6510,178 @@ mod tests {
         assert_eq!(threshold_param(&params), Some(10));
         assert_eq!(params.len(), 1);
     }
+
+    // ── Request limits ────────────────────────────────────────────────────────
+
+    /// The app of a backend seeded with `sql`, with every `$expand` route.
+    fn app_seeded(sql: &str) -> Router {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        backend.pool().get().unwrap().execute_batch(sql).unwrap();
+        Router::new()
+            .route(
+                "/ValueSet/$expand",
+                post(expand_handler::<SqliteTerminologyBackend>)
+                    .get(get_expand_handler::<SqliteTerminologyBackend>),
+            )
+            .route(
+                "/ValueSet/{id}/$expand",
+                post(expand_by_id_post::<SqliteTerminologyBackend>)
+                    .get(get_expand_by_id::<SqliteTerminologyBackend>),
+            )
+            .with_state(AppState::new(backend))
+    }
+
+    #[tokio::test]
+    async fn an_inline_value_set_past_the_compose_limit_is_too_costly() {
+        let max = super::super::params::MAX_COMPOSE_ENTRIES;
+        for (n, status) in [(max, 200), (max + 1, 422)] {
+            let include = json!({"system": "http://example.org/cs", "concept": [{"code": "A"}]});
+            let body = json!({"resourceType": "Parameters", "parameter": [{
+                "name": "valueSet",
+                "resource": {
+                    "resourceType": "ValueSet",
+                    "status": "active",
+                    "compose": {"include": vec![include; n]}
+                }
+            }]});
+            let resp = post_json(make_app_with_data(), "/ValueSet/$expand", body).await;
+            assert_eq!(resp.status(), status, "{n} includes");
+            let json = body_json(resp).await;
+            if status == 422 {
+                assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+            } else {
+                let contains = json["expansion"]["contains"].as_array().unwrap();
+                assert!(!contains.is_empty(), "{json}");
+            }
+        }
+    }
+
+    /// Few codes, each with a very long display: the code limit does not
+    /// apply, the byte limit does.
+    #[tokio::test]
+    async fn an_expansion_past_the_byte_limit_is_too_costly() {
+        let display = 4 * 1024 * 1024;
+        let codes = MAX_EXPANSION_BYTES / display;
+        let app = app_seeded(&format!(
+            "INSERT INTO code_systems
+                 (id, url, version, name, status, content, created_at, updated_at)
+             VALUES ('cs', 'http://example.org/big', '1.0', 'Big',
+                     'active', 'complete', '2024-01-01', '2024-01-01');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {codes})
+             INSERT INTO concepts (system_id, code, display)
+             SELECT 'cs', 'C' || i, replace(hex(zeroblob({display} / 2)), '0', 'x') FROM n;
+             INSERT INTO value_sets
+                 (id, url, name, status, compose_json, created_at, updated_at)
+             VALUES ('vs', 'http://example.org/big-vs', 'Big', 'active',
+                     '{{\"include\":[{{\"system\":\"http://example.org/big\"}}]}}',
+                     '2024-01-01', '2024-01-01');"
+        ));
+        let request = |count: usize| {
+            json!({"resourceType": "Parameters", "parameter": [
+                {"name": "url", "valueUri": "http://example.org/big-vs"},
+                {"name": "count", "valueInteger": count}
+            ]})
+        };
+
+        let resp = post_json(app.clone(), "/ValueSet/$expand", request(codes)).await;
+        assert_eq!(resp.status(), 422);
+        let json = body_json(resp).await;
+        assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+
+        let resp = post_json(app, "/ValueSet/$expand", request(1)).await;
+        assert_eq!(resp.status(), 200, "a page of it is served");
+    }
+
+    /// A URL whose 80th byte falls inside a character is an ordinary miss.
+    #[tokio::test]
+    async fn a_long_url_with_multibyte_characters_is_not_found() {
+        let body = json!({"resourceType": "Parameters", "parameter": [
+            {"name": "url", "valueUri": format!("http://example.org/{}", "€".repeat(40))}
+        ]});
+        let resp = post_json(make_app_with_data(), "/ValueSet/$expand", body).await;
+        assert_eq!(resp.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn the_instance_routes_answer_a_version_error_like_the_direct_one() {
+        let app = app_seeded(
+            "INSERT INTO code_systems
+                 (id, url, version, name, status, content, created_at, updated_at)
+             VALUES ('cs1', 'http://example.org/cs', '1.0', 'TestCS',
+                     'active', 'complete', '2024-01-01', '2024-01-01');
+             INSERT INTO concepts (id, system_id, code, display)
+             VALUES (1, 'cs1', 'A', 'Alpha');
+             INSERT INTO value_sets
+                 (id, url, name, status, compose_json, resource_json, created_at, updated_at)
+             SELECT id, 'http://example.org/' || id, id, 'active', compose,
+                    json_object('resourceType', 'ValueSet', 'id', id,
+                                'url', 'http://example.org/' || id, 'status', 'active',
+                                'compose', json(compose)),
+                    '2024-01-01', '2024-01-01'
+               FROM (SELECT 'pinned' AS id,
+                            '{\"include\":[{\"system\":\"http://example.org/cs\",\"version\":\"1.0\"}]}' AS compose
+                     UNION ALL
+                     SELECT 'unknown-version',
+                            '{\"include\":[{\"system\":\"http://example.org/cs\",\"version\":\"9\"}]}');",
+        );
+        for (id, message_id, extra) in [
+            ("unknown-version", "UNKNOWN_CODESYSTEM_VERSION_EXP", None),
+            (
+                "pinned",
+                "VALUESET_VERSION_CHECK",
+                Some(("check-system-version", "http://example.org/cs|2.0")),
+            ),
+        ] {
+            let mut parameter: Vec<Value> = extra
+                .iter()
+                .map(|(name, value)| json!({"name": name, "valueCanonical": value}))
+                .collect();
+            let by_id = json!({"resourceType": "Parameters", "parameter": parameter.clone()});
+            parameter.push(json!({"name": "url", "valueUri": format!("http://example.org/{id}")}));
+            let direct = json!({"resourceType": "Parameters", "parameter": parameter});
+
+            let direct = post_json(app.clone(), "/ValueSet/$expand", direct).await;
+            assert_eq!(direct.status(), 400);
+            let direct = body_json(direct).await;
+            assert_eq!(
+                direct["issue"][0]["extension"][0]["valueString"], message_id,
+                "{direct}"
+            );
+
+            let uri = format!("/ValueSet/{id}/$expand");
+            let posted = post_json(app.clone(), &uri, by_id).await;
+            let query = extra.map_or(String::new(), |(name, value)| {
+                format!("?{name}={}", value.replace('|', "%7C"))
+            });
+            let request = Request::builder()
+                .uri(format!("{uri}{query}"))
+                .body(Body::empty())
+                .unwrap();
+            let got = app.clone().oneshot(request).await.unwrap();
+            for resp in [posted, got] {
+                assert_eq!(resp.status(), 400);
+                assert_eq!(body_json(resp).await, direct);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_per_system_queries_run_a_few_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let running = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let queries = (0..100).map(|i| {
+            let (running, most) = (&running, &most);
+            async move {
+                most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                running.fetch_sub(1, Ordering::SeqCst);
+                i
+            }
+        });
+        let mut results = fan_out(queries).await;
+        results.sort_unstable();
+        assert_eq!(results, (0..100).collect::<Vec<_>>());
+        assert_eq!(most.load(Ordering::SeqCst), PER_SYSTEM_FAN_OUT);
+    }
 }
-// rebuild marker

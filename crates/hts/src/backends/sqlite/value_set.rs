@@ -45,6 +45,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::backends::hierarchy::ConceptKey;
+use crate::backends::sha256_hex;
 use crate::ecl;
 use crate::error::HtsError;
 use crate::traits::ValueSetOperations;
@@ -83,20 +84,6 @@ static SYSTEM_ID_CACHE: OnceLock<RwLock<SystemIdCacheMap>> = OnceLock::new();
 
 fn cs_id_cache() -> &'static RwLock<SystemIdCacheMap> {
     SYSTEM_ID_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-/// Truncate a URL to at most 80 characters for `hts::probe` log labels,
-/// appending an ellipsis when it was shortened. Operates on `char` boundaries,
-/// so a URL with a multibyte character straddling byte 80 is truncated safely
-/// rather than panicking as a raw `&u[..80]` byte slice would.
-fn truncate_url_for_probe(u: &str) -> String {
-    let mut chars = u.chars();
-    let head: String = chars.by_ref().take(80).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
 }
 
 /// Clear the process-wide URL→system_id cache. Called by code paths that
@@ -267,7 +254,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         let probe_url_short: String = if probe_on {
             req.url
                 .as_deref()
-                .map(truncate_url_for_probe)
+                .map(crate::backends::truncate_url_for_probe)
                 .unwrap_or_else(|| "<inline>".to_string())
         } else {
             String::new()
@@ -354,7 +341,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     let compose = &vs["compose"];
                     format!(
                         "inline-compose:{}",
-                        compose_cache_hash(compose.to_string().as_bytes())
+                        sha256_hex(compose.to_string().as_bytes())
                     )
                 };
                 {
@@ -402,7 +389,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             if req.filter.is_some() && req.hierarchical != Some(true) {
                 let prop_key = format!(
                     "prop-result:{}",
-                    compose_cache_hash(vs["compose"].to_string().as_bytes())
+                    sha256_hex(vs["compose"].to_string().as_bytes())
                 );
                 {
                     if let Some(concept_idx) = self.property_result_cache.get(&prop_key) {
@@ -613,7 +600,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 {
                     let limit_hint = req.count.map(|c| ((c as usize) * 3).max(100));
                     let compose_str = compose.to_string();
-                    let prop_key = format!("prop-result:{}", compose_cache_hash(compose_str.as_bytes()));
+                    let prop_key = format!("prop-result:{}", sha256_hex(compose_str.as_bytes()));
                     let plain_key = plain_fts_cache_key(compose);
                     expand_inline_filtered(
                         &conn,
@@ -632,7 +619,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     // Key format: "inline-compose:<sha256-hex>" — stored in the same
                     // implicit_expansion_cache table used for ?fhir_vs expansions.
                     let cache_key =
-                        format!("inline-compose:{}", compose_cache_hash(compose_str.as_bytes()));
+                        format!("inline-compose:{}", sha256_hex(compose_str.as_bytes()));
 
                     let exists_in_cache: bool = conn
                         .query_row(
@@ -964,7 +951,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                     {
                                         let limit_hint =
                                             req.count.map(|c| ((c as usize) * 10).max(100));
-                                        let prop_key = format!("prop-result:{}", compose_cache_hash(compose_str.as_bytes()));
+                                        let prop_key = format!("prop-result:{}", sha256_hex(compose_str.as_bytes()));
                                         let plain_key = plain_fts_cache_key(&compose);
                                         expand_inline_filtered(
                                             &conn,
@@ -7990,20 +7977,6 @@ const IMPLICIT_INDEX_MAX_CONCEPTS: i64 = 500_000;
 /// later one asks again.
 const IMPLICIT_FILL_QUEUE_DEPTH: usize = 64;
 
-/// Hex SHA-256 of an inline compose body, used in the keys of the caches that
-/// hold its expansion. The key is all that identifies a cached expansion, so
-/// the hash must not let a caller craft a second body with the same key.
-fn compose_cache_hash(data: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
-    let digest = Sha256::digest(data);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 fn storage_err(e: rusqlite::Error) -> HtsError {
     HtsError::StorageError(e.to_string())
 }
@@ -9573,10 +9546,7 @@ fn plain_fts_cache_key(compose: &serde_json::Value) -> String {
         .unwrap_or_default();
     systems.sort_unstable();
     systems.dedup();
-    format!(
-        "plain-fts:{}",
-        compose_cache_hash(systems.join("\n").as_bytes())
-    )
+    format!("plain-fts:{}", sha256_hex(systems.join("\n").as_bytes()))
 }
 
 /// Maximum number of concepts to load into the PlainFtsCache per compose body.
@@ -9843,29 +9813,6 @@ mod tests {
         ask("http://example.org/cs");
         assert_eq!(lens(&backend), [1; 7], "a request that is awaited does");
         with_immediate_txn(&conn, |_| Ok(())).expect("a fill runs again");
-    }
-
-    #[test]
-    fn truncate_url_for_probe_is_char_safe() {
-        // Short and exactly-80-char inputs pass through unchanged.
-        assert_eq!(truncate_url_for_probe("http://x/vs"), "http://x/vs");
-        let exactly_80 = "a".repeat(80);
-        assert_eq!(truncate_url_for_probe(&exactly_80), exactly_80);
-
-        // Longer input is truncated to 80 chars with an ellipsis.
-        let long = "a".repeat(81);
-        assert_eq!(
-            truncate_url_for_probe(&long),
-            format!("{}…", "a".repeat(80))
-        );
-
-        // A multibyte character straddling byte 80: the old `&u[..80]` byte slice
-        // panicked here; the char-based truncation keeps 80 chars safely.
-        let multibyte = "€".repeat(100); // 3 bytes each → byte 80 falls mid-char
-        assert_eq!(
-            truncate_url_for_probe(&multibyte),
-            format!("{}…", "€".repeat(80))
-        );
     }
 
     fn ctx() -> TenantContext {
@@ -11340,12 +11287,12 @@ mod tests {
     #[test]
     fn compose_cache_keys_use_sha_256() {
         assert_eq!(
-            compose_cache_hash(b"abc"),
+            sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         // Longer than any key under the superseded 64-bit hash, which is how
         // startup tells the two apart.
-        assert!(format!("inline-compose:{}", compose_cache_hash(b"")).len() >= 79);
+        assert!(format!("inline-compose:{}", sha256_hex(b"")).len() >= 79);
     }
 
     #[tokio::test]

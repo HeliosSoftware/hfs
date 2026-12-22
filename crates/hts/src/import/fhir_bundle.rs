@@ -1106,8 +1106,7 @@ pub(crate) fn write_resource_in_transaction(
                 |row| row.get(0),
             )
             .map_err(|error| HtsError::StorageError(error.to_string()))?;
-        schema::build_concept_closure_in_transaction(conn, &sid)
-            .map_err(|error| HtsError::StorageError(error.to_string()))?;
+        schema::build_concept_closure_in_transaction(conn, &sid)?;
     }
     for vs in &parsed.value_sets {
         write_value_set(conn, vs, &mut stats)?;

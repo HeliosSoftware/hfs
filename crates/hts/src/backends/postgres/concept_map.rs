@@ -10,6 +10,7 @@ use helios_persistence::tenant::TenantContext;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::backends::response_cache::{cache_key, recall, remember};
 use crate::error::HtsError;
 use crate::traits::ConceptMapOperations;
 use crate::types::{
@@ -18,23 +19,22 @@ use crate::types::{
 };
 
 use super::code_system::build_synthetic_resource;
-use super::{PG_TRANSLATE_RESPONSE_CACHE_MAX, PostgresTerminologyBackend, error_chain};
+use super::{PostgresTerminologyBackend, error_chain};
 
-/// Build the $translate response cache key. Folds every TranslateRequest
-/// field that affects the output rows.
+/// The `$translate` response cache key: every request field that affects the
+/// output rows.
 fn translate_cache_key(req: &TranslateRequest) -> String {
-    format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        req.url.as_deref().unwrap_or(""),
-        req.system.as_deref().unwrap_or(""),
-        req.code,
-        req.source.as_deref().unwrap_or(""),
-        req.target.as_deref().unwrap_or(""),
-        req.target_system.as_deref().unwrap_or(""),
-        req.target_code.as_deref().unwrap_or(""),
-        if req.reverse { "1" } else { "0" },
-        req.date.as_deref().unwrap_or(""),
-    )
+    cache_key(&(
+        &req.url,
+        &req.system,
+        &req.code,
+        &req.source,
+        &req.target,
+        &req.target_system,
+        &req.target_code,
+        req.reverse,
+        &req.date,
+    ))
 }
 
 #[async_trait]
@@ -47,10 +47,8 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
         // CM01/CM02 hot-path memo — bench pool entries repeat the same
         // translation tuples across 50 VUs.
         let cache_key = translate_cache_key(&req);
-        if let Ok(read) = self.translate_response_cache.read() {
-            if let Some(arc) = read.get(&cache_key) {
-                return Ok((**arc).clone());
-            }
+        if let Some(answer) = recall(&self.translate_response_cache, &cache_key) {
+            return Ok((*answer).clone());
         }
 
         let client = self
@@ -109,13 +107,11 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
             },
             matches,
         };
-        if let Ok(mut w) = self.translate_response_cache.write() {
-            if crate::backends::cache_key_fits(&cache_key)
-                && (w.len() < PG_TRANSLATE_RESPONSE_CACHE_MAX || w.contains_key(&cache_key))
-            {
-                w.insert(cache_key, Arc::new(response.clone()));
-            }
-        }
+        remember(
+            &self.translate_response_cache,
+            cache_key,
+            Arc::new(response.clone()),
+        );
         Ok(response)
     }
 
@@ -307,7 +303,8 @@ struct TranslateRow {
 /// mode, source side in reverse mode).
 ///
 /// Without `map_url`, only the rows of the strongest-ranked matching maps are
-/// returned (see [`crate::backends::retain_strongest_rank`]).
+/// returned, and too many are refused (see
+/// [`crate::backends::strongest_matches`]).
 async fn query_translate_elements(
     client: &tokio_postgres::Client,
     code: &str,
@@ -343,7 +340,9 @@ async fn query_translate_elements(
            AND ($2::text IS NULL OR {lookup_sys_col} = $2)
            AND ($3::text IS NULL OR {other_sys_col} = $3)
            AND ($4::text IS NULL OR cm.url = $4)
-           AND ($5::text IS NULL OR (cm.resource_json->>'date') <= $5)"
+           AND ($5::text IS NULL OR (cm.resource_json->>'date') <= $5)
+         LIMIT {row_limit}",
+        row_limit = crate::backends::MAX_TRANSLATE_ROWS + 1,
     );
 
     let rows = client
@@ -351,7 +350,7 @@ async fn query_translate_elements(
         .await
         .map_err(|e| HtsError::StorageError(format!("Query error: {}", error_chain(&e))))?;
 
-    let mut rows: Vec<TranslateRow> = rows
+    let rows: Vec<TranslateRow> = rows
         .into_iter()
         .map(|row| TranslateRow {
             concept_system: row.get(0),
@@ -365,10 +364,7 @@ async fn query_translate_elements(
             authority_rank: row.get(8),
         })
         .collect();
-    if map_url.is_none() {
-        crate::backends::retain_strongest_rank(&mut rows, |row| row.authority_rank);
-    }
-    Ok(rows)
+    crate::backends::strongest_matches(rows, map_url.is_some(), |row| row.authority_rank)
 }
 
 /// The positions in `input` of the (possibly transitive) ancestors of `code`

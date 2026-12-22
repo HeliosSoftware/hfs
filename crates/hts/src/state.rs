@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use crate::operations::closure::ClosureSlots;
+use crate::operations::batch::BATCH_SLOTS;
+use crate::operations::closure::CLOSURE_SLOTS;
+use crate::slots::{RequestSlots, SLOT_WAIT};
 use crate::traits::TerminologyBackend;
 use bytes::Bytes;
 use helios_persistence::ResourceStorage;
@@ -81,9 +83,15 @@ impl CacheCost for ExpandCacheKey {
     }
 }
 
-impl CacheCost for Arc<serde_json::Value> {
+impl CacheCost for serde_json::Value {
     fn cache_cost(&self) -> usize {
         json_cost(self)
+    }
+}
+
+impl<T: CacheCost> CacheCost for Arc<T> {
+    fn cache_cost(&self) -> usize {
+        T::cache_cost(self)
     }
 }
 
@@ -466,7 +474,10 @@ pub struct AppState<B: TerminologyBackend> {
     pub import_finalize_wait: Duration,
 
     /// Bounds how many `$closure` answers are built at once.
-    closure_slots: ClosureSlots,
+    closure_slots: RequestSlots,
+
+    /// Bounds how many batches (`POST /`, `$batch-validate-code`) run at once.
+    batch_slots: RequestSlots,
 }
 
 /// Default for [`AppState::import_finalize_wait`]: comfortably inside the
@@ -521,7 +532,16 @@ impl<B: TerminologyBackend> AppState<B> {
             cache_epoch: Arc::new(AtomicU64::new(0)),
             closure_rebuild_lock: Arc::new(tokio::sync::Mutex::new(())),
             import_finalize_wait: DEFAULT_IMPORT_FINALIZE_WAIT,
-            closure_slots: ClosureSlots::default(),
+            closure_slots: RequestSlots::new(
+                CLOSURE_SLOTS,
+                SLOT_WAIT,
+                "Too many $closure requests are being answered; retry shortly",
+            ),
+            batch_slots: RequestSlots::new(
+                BATCH_SLOTS,
+                SLOT_WAIT,
+                "Too many batch requests are being answered; retry shortly",
+            ),
         }
     }
 
@@ -616,13 +636,25 @@ impl<B: TerminologyBackend> AppState<B> {
     /// refused with [`HtsError::Busy`](crate::error::HtsError::Busy). The
     /// default is 8 slots and 5 s.
     pub fn with_closure_slots(mut self, slots: usize, wait: Duration) -> Self {
-        self.closure_slots = ClosureSlots::new(slots, wait);
+        self.closure_slots = self.closure_slots.resized(slots, wait);
         self
     }
 
     /// The slots `$closure` answers are built in.
-    pub(crate) fn closure_slots(&self) -> &ClosureSlots {
+    pub(crate) fn closure_slots(&self) -> &RequestSlots {
         &self.closure_slots
+    }
+
+    /// Replaces the slots `POST /` and `$batch-validate-code` run in, like
+    /// [`Self::with_closure_slots`]. The default is 4 slots and 5 s.
+    pub fn with_batch_slots(mut self, slots: usize, wait: Duration) -> Self {
+        self.batch_slots = self.batch_slots.resized(slots, wait);
+        self
+    }
+
+    /// The slots `POST /` and `$batch-validate-code` run in.
+    pub(crate) fn batch_slots(&self) -> &RequestSlots {
+        &self.batch_slots
     }
 
     /// Attach a `helios-persistence` SQLite backend for raw FHIR resource storage.
