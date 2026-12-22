@@ -154,6 +154,28 @@ pub struct HtsConfig {
     #[arg(long, env = "HTS_IMPORT_LANGUAGES", default_value = "")]
     pub import_languages: String,
 
+    /// SNOMED CT edition that answers requests for `http://snomed.info/sct`
+    /// without a version (and `version=current`), as the SCTID of the
+    /// edition's module: `900000000000207008` is the International Edition,
+    /// `11000274103` the German edition, for instance. Requests that name an
+    /// edition or a release are not affected. See
+    /// [`crate::snomed_edition`].
+    #[arg(
+        long,
+        env = "HTS_SNOMED_DEFAULT_EDITION",
+        default_value = "900000000000207008"
+    )]
+    pub snomed_default_edition: String,
+
+    /// SNOMED CT editions of archives in `HTS_BOOTSTRAP_DIR`, for archives
+    /// whose edition is not detected correctly: `<file name>=<module SCTID>`,
+    /// separated by commas, e.g.
+    /// `uk_sct2mo_40.0.0_20250402.zip=83821000000107`. Changing the entry of a
+    /// file re-triggers its bootstrap import. See
+    /// [`crate::snomed_edition::ArchiveEditions`].
+    #[arg(long, env = "HTS_SNOMED_ARCHIVE_EDITIONS", default_value = "")]
+    pub snomed_archive_editions: String,
+
     /// Mount the optional HTS administrative UI (crates/hts-ui) at `/ui`.
     ///
     /// On by default, matching HFS's always-on UI, so local dev gets the
@@ -196,6 +218,8 @@ impl fmt::Debug for HtsConfig {
             bootstrap_dir,
             bootstrap_batch_size,
             import_languages,
+            snomed_default_edition,
+            snomed_archive_editions,
             ui_enabled,
             api_token,
         } = self;
@@ -219,6 +243,8 @@ impl fmt::Debug for HtsConfig {
             .field("bootstrap_dir", bootstrap_dir)
             .field("bootstrap_batch_size", bootstrap_batch_size)
             .field("import_languages", import_languages)
+            .field("snomed_default_edition", snomed_default_edition)
+            .field("snomed_archive_editions", snomed_archive_editions)
             .field("ui_enabled", ui_enabled)
             .field("api_token", &api_token.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -263,6 +289,8 @@ impl Default for HtsConfig {
             bootstrap_dir: String::new(),
             bootstrap_batch_size: 5000,
             import_languages: String::new(),
+            snomed_default_edition: crate::snomed_edition::INTERNATIONAL_EDITION.into(),
+            snomed_archive_editions: String::new(),
             ui_enabled: true,
             api_token: None,
         }
@@ -402,7 +430,8 @@ pub fn detect_format(path: &Path) -> Option<ImportFormat> {
 /// Peek into a ZIP to identify the terminology distribution format.
 ///
 /// Checks entry names in order:
-/// - Contains `concept_full` or `description_full` (RF2) → SNOMED RF2
+/// - Contains `concept_full` or `description_full`, or is named
+///   `sct2_Concept_*` or `sct2_Description_*` (RF2) → SNOMED RF2
 /// - Ends with `loinctable.csv` → LOINC
 /// - Ends with `rxnconso.rrf` → RxNorm
 /// - Ends with `.xml` and contains `tabular` → ICD-10-CM
@@ -416,7 +445,14 @@ fn detect_zip_format(path: &Path) -> Option<ImportFormat> {
             continue; // skip unreadable entries (zip64, encoding issues, etc.)
         };
         let entry_name = entry.name().map(|n| n.to_lowercase()).unwrap_or_default();
-        if entry_name.contains("concept_full") || entry_name.contains("description_full") {
+        // Some extensions put their name before the release type, as in
+        // `sct2_Concept_SpanishExtensionFull_INT_20250101.txt`.
+        let rf2_name = entry_name.rsplit('/').next().unwrap_or(&entry_name);
+        if entry_name.contains("concept_full")
+            || entry_name.contains("description_full")
+            || rf2_name.starts_with("sct2_concept_")
+            || rf2_name.starts_with("sct2_description_")
+        {
             return Some(ImportFormat::SnomedRf2);
         }
         // Match the LOINC main table however it is named inside the ZIP.
@@ -536,6 +572,14 @@ pub struct ImportArgs {
     #[arg(long, env = "HTS_IMPORT_LANGUAGES", default_value = "")]
     pub languages: String,
 
+    /// SNOMED CT edition of the archive, as the SCTID of the edition's module
+    /// (e.g. `11000274103` for the German edition). Detected from the archive
+    /// when omitted. Only for `snomed-rf2` archives. For a directory, give
+    /// `<file name>=<SCTID>` per archive, separated by commas; archives that
+    /// are not listed are detected.
+    #[arg(long)]
+    pub edition: Option<String>,
+
     /// Parse and count resources without writing anything to the database
     #[arg(long)]
     pub dry_run: bool,
@@ -558,6 +602,7 @@ impl fmt::Debug for ImportArgs {
             log_level,
             batch_size,
             languages,
+            edition,
             dry_run,
             verbose,
         } = self;
@@ -572,6 +617,7 @@ impl fmt::Debug for ImportArgs {
             .field("log_level", log_level)
             .field("batch_size", batch_size)
             .field("languages", languages)
+            .field("edition", edition)
             .field("dry_run", dry_run)
             .field("verbose", verbose)
             .finish()
@@ -667,6 +713,24 @@ mod tests {
             let opts = zip::write::SimpleFileOptions::default();
             zip.start_file(
                 "SnomedCT/Snapshot/Terminology/Concept_Full_INT_20240101.txt",
+                opts,
+            )
+            .unwrap();
+            zip.write_all(b"dummy").unwrap();
+            zip.finish().unwrap();
+        }
+        assert_eq!(detect_format(tmp.path()), Some(ImportFormat::SnomedRf2));
+    }
+
+    #[test]
+    fn detect_zip_snomed_extension_name_before_release_type() {
+        use std::io::Write;
+        let tmp = tempfile::NamedTempFile::with_suffix(".zip").unwrap();
+        {
+            let mut zip = zip::ZipWriter::new(tmp.reopen().unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file(
+                "Full/Terminology/sct2_Concept_SpanishExtensionFull_INT_20250101.txt",
                 opts,
             )
             .unwrap();
@@ -967,6 +1031,7 @@ mod tests {
             log_level: "info".to_string(),
             batch_size: 500,
             languages: String::new(),
+            edition: None,
             dry_run: false,
             verbose: false,
         };

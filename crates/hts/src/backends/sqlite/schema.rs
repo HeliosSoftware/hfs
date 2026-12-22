@@ -304,13 +304,15 @@ CREATE TABLE IF NOT EXISTS concept_closure_stale (
 -- (including multi-GB SNOMED/LOINC archives) are recognized without re-reading
 -- their contents, while newly added files and updated terminology releases are
 -- still picked up. `languages` records the BCP-47 filter that was applied so a
--- changed HTS_IMPORT_LANGUAGES re-triggers import of affected files.
+-- changed HTS_IMPORT_LANGUAGES re-triggers import of affected files, and
+-- `snomed_edition` does the same for HTS_SNOMED_ARCHIVE_EDITIONS.
 CREATE TABLE IF NOT EXISTS bootstrap_imports (
     path          TEXT PRIMARY KEY,
     content_hash  TEXT NOT NULL,
     size_bytes    INTEGER NOT NULL,
     mtime_unix    INTEGER,
     languages     TEXT NOT NULL DEFAULT '',
+    snomed_edition TEXT NOT NULL DEFAULT '',
     imported_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -712,6 +714,86 @@ pub fn migrate_native_authority_rank(conn: &rusqlite::Connection) -> rusqlite::R
     Ok(())
 }
 
+/// One-time rewrite of SNOMED CT release versions to edition URIs (#4049).
+///
+/// The RF2 importer used to store only the release date as the version
+/// (`20250101`). It now stores the edition's version URI
+/// (`http://snomed.info/sct/{module}/version/{date}`, see
+/// [`crate::snomed_edition`]). This rewrites the importer's own rows (URL
+/// `http://snomed.info/sct`, id `snomed-ct` alone or followed by
+/// `|<version>`) from a bare date to the International Edition's URI, so a
+/// re-import of the same release updates the row instead of adding a second
+/// copy. The importer could not tell editions apart before, so every such row
+/// is taken to be the International Edition; the warning logged when rows are
+/// rewritten says to re-import a national edition that was loaded. A row whose
+/// target version already exists is left alone rather than colliding with it.
+/// The cached expansions of stored ValueSets carry the resolved version too
+/// and are rewritten the same way. A sentinel ledger row records that the
+/// rewrite ran.
+pub fn migrate_snomed_edition_versions(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use crate::import::snomed_rf2::SNOMED_ID;
+    use crate::snomed_edition::{INTERNATIONAL_EDITION, SNOMED_URL, version_uri};
+    use rusqlite::OptionalExtension;
+
+    const MARKER: &str = "#migration:snomed-edition-versions-4049";
+    const DATE_GLOB: &str = "[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]";
+
+    let already_ran: bool = conn
+        .query_row(
+            "SELECT 1 FROM bootstrap_imports WHERE path = ?1",
+            [MARKER],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if already_ran {
+        return Ok(());
+    }
+
+    // `version_uri(module, "")` is the URI up to and including `/version/`.
+    let prefix = version_uri(INTERNATIONAL_EDITION, "");
+    let rewritten: Vec<String> = conn
+        .prepare(
+            "UPDATE code_systems
+                SET version = ?2 || version,
+                    resource_json = CASE WHEN resource_json IS NULL THEN NULL
+                        ELSE json_set(resource_json, '$.version', ?2 || version) END
+              WHERE url = ?1
+                AND (id = ?3 OR id LIKE ?3 || '|%')
+                AND version GLOB ?4
+                AND NOT EXISTS (
+                    SELECT 1 FROM code_systems other
+                     WHERE other.url = code_systems.url
+                       AND other.version = ?2 || code_systems.version)
+              RETURNING version",
+        )?
+        .query_map(
+            rusqlite::params![SNOMED_URL, prefix, SNOMED_ID, DATE_GLOB],
+            |row| row.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    conn.execute(
+        "UPDATE value_set_expansions SET version = ?2 || version
+          WHERE system_url = ?1 AND version GLOB ?3",
+        rusqlite::params![SNOMED_URL, prefix, DATE_GLOB],
+    )?;
+    conn.execute(
+        "INSERT INTO bootstrap_imports (path, content_hash, size_bytes) VALUES (?1, '', 0)",
+        [MARKER],
+    )?;
+
+    if !rewritten.is_empty() {
+        tracing::warn!(
+            versions = ?rewritten,
+            "Relabelled SNOMED CT releases imported before edition support as the \
+             International Edition. If one of them is a national edition, delete it \
+             and import its archive again (with --edition if it is not detected)"
+        );
+    }
+
+    Ok(())
+}
+
 /// One-time backfill: rank the association-refset ConceptMap rows the SNOMED
 /// CT RF2 importer wrote as
 /// [`AUTHORITY_OWNER`](crate::import::bundle_parser::AUTHORITY_OWNER).
@@ -822,18 +904,19 @@ pub fn migrate_icd9cm_reimport(conn: &rusqlite::Connection) -> rusqlite::Result<
     Ok(())
 }
 
-/// Add the `mtime_unix` and `languages` columns to an existing
-/// `bootstrap_imports` ledger.
+/// Add the `mtime_unix`, `languages` and `snomed_edition` columns to an
+/// existing `bootstrap_imports` ledger.
 ///
 /// Older databases created the ledger with only `(path, content_hash,
 /// size_bytes, imported_at)`. The size+mtime skip fast-path needs `mtime_unix`,
-/// and the language-filter gate needs `languages` stored separately from the
-/// content hash. Uses `ALTER TABLE … ADD COLUMN`, ignoring "duplicate column
+/// and the gates on the language filter and the given SNOMED CT edition need
+/// `languages` and `snomed_edition` stored separately from the content hash. Uses `ALTER TABLE … ADD COLUMN`, ignoring "duplicate column
 /// name" so it is safe to run on every startup.
 pub fn migrate_bootstrap_imports_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     let migrations = [
         "ALTER TABLE bootstrap_imports ADD COLUMN mtime_unix INTEGER",
         "ALTER TABLE bootstrap_imports ADD COLUMN languages TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE bootstrap_imports ADD COLUMN snomed_edition TEXT NOT NULL DEFAULT ''",
     ];
     for sql in &migrations {
         match conn.execute_batch(sql) {
@@ -1307,6 +1390,79 @@ mod tests {
             |r| r.get(0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn snomed_edition_version_migration_relabels_importer_rows_once() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+        let int = |date: &str| {
+            crate::snomed_edition::version_uri(crate::snomed_edition::INTERNATIONAL_EDITION, date)
+        };
+        conn.execute_batch(&format!(
+            "INSERT INTO code_systems (id, url, version, status, content, created_at, updated_at, resource_json) VALUES
+               ('snomed-ct', 'http://snomed.info/sct', '20240101', 'active', 'complete', 'x', 'x',
+                '{{\"resourceType\":\"CodeSystem\",\"id\":\"snomed-ct\",\"version\":\"20240101\"}}'),
+               ('snomed-ct|20250101', 'http://snomed.info/sct', '20250101', 'active', 'complete', 'x', 'x', NULL),
+               ('snomed-ct|20260101', 'http://snomed.info/sct', '20260101', 'active', 'complete', 'x', 'x', NULL),
+               ('snomed-ct|{taken}', 'http://snomed.info/sct', '{taken}', 'active', 'complete', 'x', 'x', NULL),
+               ('vsac-stub', 'http://snomed.info/sct', '20230101', 'active', 'not-present', 'x', 'x', NULL),
+               ('snomed-ct|current', 'http://snomed.info/sct', 'current', 'active', 'complete', 'x', 'x', NULL),
+               ('loinc', 'http://loinc.org', '20240101', 'active', 'complete', 'x', 'x', NULL);
+             INSERT INTO value_sets (id, url, status, created_at, updated_at)
+               VALUES ('vs', 'http://example.org/vs', 'active', 'x', 'x');
+             INSERT INTO value_set_expansions (value_set_id, system_url, code, version) VALUES
+               ('vs', 'http://snomed.info/sct', '1', '20240101'),
+               ('vs', 'http://loinc.org', '2', '20240101');",
+            taken = int("20260101"),
+        ))
+        .unwrap();
+
+        migrate_snomed_edition_versions(&conn).unwrap();
+
+        let version_of = |id: &str| -> String {
+            conn.query_row(
+                "SELECT version FROM code_systems WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(version_of("snomed-ct"), int("20240101"));
+        assert_eq!(version_of("snomed-ct|20250101"), int("20250101"));
+        let resource_version: String = conn
+            .query_row(
+                "SELECT json_extract(resource_json, '$.version') FROM code_systems WHERE id = 'snomed-ct'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(resource_version, int("20240101"));
+        assert_eq!(
+            version_of("snomed-ct|20260101"),
+            "20260101",
+            "a row whose target version exists is left alone"
+        );
+        assert_eq!(version_of("vsac-stub"), "20230101", "another source's row");
+        assert_eq!(version_of("snomed-ct|current"), "current");
+        assert_eq!(version_of("loinc"), "20240101");
+        let expansion_versions: Vec<String> = conn
+            .prepare("SELECT version FROM value_set_expansions ORDER BY code")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(expansion_versions, [int("20240101"), "20240101".to_owned()]);
+
+        // Runs once: a later bare-date row is not touched.
+        conn.execute(
+            "UPDATE code_systems SET version = '20240101' WHERE id = 'snomed-ct'",
+            [],
+        )
+        .unwrap();
+        migrate_snomed_edition_versions(&conn).unwrap();
+        assert_eq!(version_of("snomed-ct"), "20240101");
     }
 
     #[test]
