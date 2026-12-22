@@ -32,7 +32,6 @@ rust_decimal_macros = "1.0"
 regex = "1" # For string matches/replaceMatches functions
 serde = { workspace = true }
 serde_json = { workspace = true }
-once_cell = "1.0" # For lazy initialization of static values
 lazy_static = "1.4" # For lazy static initialization of tokio runtime
 base64 = "0.22" # For encode/decode functions
 hex = "0.4" # For hex encode/decode functions
@@ -49,14 +48,12 @@ tower = { version = "0.5" }
 tower-http = { version = "0.6", features = ["cors", "trace", "compression-full", "decompression-full"] }
 http = { version = "1.0" }
 tracing = { version = "0.1" }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 roxmltree = "0.20" # XML test-suite parsing (tests/)
 axum-test = "18.0"
 tempfile = "3.0"
 criterion = { version = "0.5", features = ["html_reports"] }
-futures = "0.3"
 flate2 = "1" # gzip/deflate test payloads for HTTP compression tests
 wiremock = "0.6" # in-process terminology server stub (tests must not hit the network)
 

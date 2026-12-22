@@ -1907,6 +1907,13 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
+    # The workflow-level DOCKER_HOST points at the self-hosted Docker host on
+    # the private network, which a hosted runner cannot reach. The publish
+    # action is a container action, so the runner's `docker run` read it and
+    # timed out ("dial tcp ...:2375: i/o timeout"), failing v0.2.14's upload.
+    # Docker treats an empty DOCKER_HOST as unset and uses the runner's own.
+    env:
+      DOCKER_HOST: ""
     steps:
       - name: Download all pysof artifacts
         uses: actions/download-artifact@v8

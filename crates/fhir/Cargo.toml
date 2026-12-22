@@ -36,9 +36,6 @@ rust_decimal = { version = "1.0", features = ["serde-with-arbitrary-precision", 
 regex = "1"
 tracing = "0.1"
 
-[dev-dependencies]
-rust_decimal_macros = "1.0"
-
 [build-dependencies]
 reqwest = { version = "0.12", features = ["blocking"] }
 zip = "9"

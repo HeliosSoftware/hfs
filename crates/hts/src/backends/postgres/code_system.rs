@@ -1456,6 +1456,16 @@ async fn resolve_code_system(
         .map(|r| (r.get(0), r.get(1), r.get(2)))
         .collect();
 
+    // SNOMED CT edition URIs, edition-only URIs and bare release dates.
+    if let Some(ver) = version
+        && let Some(chosen) =
+            crate::snomed_edition::select(&candidates, |(_, _, v)| v.as_deref(), ver)
+    {
+        return chosen.cloned().ok_or_else(|| {
+            HtsError::NotFound(format!("CodeSystem not found: {url} (version {ver})"))
+        });
+    }
+
     match version {
         Some(ver) if ver.contains(".x") || ver == "x" || is_short_version(ver) => {
             select_best_version_match(&candidates, ver).ok_or_else(|| {

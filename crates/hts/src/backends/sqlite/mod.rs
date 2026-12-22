@@ -613,6 +613,11 @@ impl SqliteTerminologyBackend {
                     "Failed to apply native ConceptMap authority_rank backfill: {e}"
                 ))
             })?;
+            schema::migrate_snomed_edition_versions(&conn).map_err(|e| {
+                HtsError::StorageError(format!(
+                    "Failed to apply SNOMED CT edition version migration: {e}"
+                ))
+            })?;
 
             // FTS prebuild + index pre-warm. Skipped when `prebuild_fts` is
             // false (server startup path): bootstrap re-imports run first and
@@ -813,6 +818,11 @@ impl SqliteTerminologyBackend {
             schema::migrate_native_concept_map_authority_rank(&conn).map_err(|e| {
                 HtsError::StorageError(format!(
                     "Failed to apply native ConceptMap authority_rank backfill: {e}"
+                ))
+            })?;
+            schema::migrate_snomed_edition_versions(&conn).map_err(|e| {
+                HtsError::StorageError(format!(
+                    "Failed to apply SNOMED CT edition version migration: {e}"
                 ))
             })?;
         }
@@ -1203,6 +1213,34 @@ impl BundleImportBackend for SqliteTerminologyBackend {
                      WHERE s.url = ?1
                  )",
                 rusqlite::params![url],
+                |r| r.get(0),
+            )
+            .map_err(|e| HtsError::StorageError(e.to_string()))
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
+    async fn code_system_version_has_concepts(
+        &self,
+        _ctx: &TenantContext,
+        url: &str,
+        version: &str,
+    ) -> Result<bool, HtsError> {
+        let pool = self.pool.clone();
+        let url = url.to_string();
+        let version = version.to_string();
+        request_blocking(move || -> Result<bool, HtsError> {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM concepts c
+                     JOIN code_systems s ON c.system_id = s.id
+                     WHERE s.url = ?1 AND s.version = ?2
+                 )",
+                rusqlite::params![url, version],
                 |r| r.get(0),
             )
             .map_err(|e| HtsError::StorageError(e.to_string()))
