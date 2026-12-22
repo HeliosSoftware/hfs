@@ -226,8 +226,8 @@ pub use types::{Pagination, SearchQuery, StoredResource};
 
 // Re-export core traits
 pub use core::{
-    Backend, BackendKind, CapabilityProvider, ResourceStorage, SearchProvider, Transaction,
-    TransactionProvider, VersionedStorage,
+    Backend, BackendKind, ResourceStorage, SearchProvider, Transaction, TransactionProvider,
+    VersionedStorage,
 };
 
 // NOTE: `IsolationLevel` is deliberately NOT re-exported here. This path used to

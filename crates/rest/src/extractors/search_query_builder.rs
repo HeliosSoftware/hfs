@@ -316,6 +316,9 @@ fn build_query(
     // with a 400 (#1236). After the empty-value check, which owns an empty
     // part.
     helios_persistence::search::validate_composite_values(&query)?;
+    // And a uri or reference `:above` value with so many parents, or so long,
+    // that listing them all is out of proportion to the request (#4000).
+    helios_persistence::search::validate_uri_above_values(&query)?;
 
     Ok(query)
 }

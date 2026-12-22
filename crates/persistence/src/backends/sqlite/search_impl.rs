@@ -70,6 +70,9 @@ fn reject_unsupported_metadata_modifier(query: &SearchQuery) -> StorageResult<()
     // answered 400 (#1236). After the empty-value check, which owns an
     // empty alternative.
     crate::search::validate_composite_values(query)?;
+    // And a uri or reference `:above` value past the limits MongoDB and
+    // Elasticsearch need, refused here as on every other backend (#4000).
+    crate::search::validate_uri_above_values(query)?;
     for parameter in &query.parameters {
         if parameter.param_type != SearchParamType::Composite
             || (query.contained == ContainedMode::Off

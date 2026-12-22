@@ -489,7 +489,7 @@ fn eval_validators(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value) {
             validate_required(ctx, set, required, data);
         }
         if let Some(excluded) = &schema.excluded {
-            validate_excluded(ctx, excluded, data);
+            validate_excluded(ctx, set, excluded, data);
         }
         if let Some(binding) = &schema.binding {
             ctx.deferred.push(Deferred::Binding {
@@ -642,7 +642,7 @@ fn check_cardinality<'a>(
     }
 }
 
-fn validate_excluded(ctx: &mut WalkCtx<'_>, excluded: &[String], data: &Value) {
+fn validate_excluded(ctx: &mut WalkCtx<'_>, set: &SchemaSet, excluded: &[String], data: &Value) {
     let Some(obj) = data.as_object() else {
         ctx.error(
             ErrorKind::Type,
@@ -652,7 +652,14 @@ fn validate_excluded(ctx: &mut WalkCtx<'_>, excluded: &[String], data: &Value) {
     };
     for key in excluded {
         ctx.path.push_key(key);
-        if obj.contains_key(key) {
+        // A primitive written only as `_key` is still the element (#3970).
+        // A prohibited choice group (`deceased` for `deceased[x]`) is present
+        // when any branch is, including a primitive branch that exists only
+        // as `_branch`.
+        if obj.contains_key(key)
+            || primitive_sidecar_present(ctx, set, key, obj)
+            || choice_branch_satisfies(ctx, set, key, obj)
+        {
             ctx.error(ErrorKind::Excluded, errors::msg_excluded(key));
         }
         ctx.path.pop();

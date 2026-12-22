@@ -26,6 +26,22 @@
 //! server-assigned on every write, exactly as for a `PUT` whose body carries
 //! them, so a patch naming them has no lasting effect.
 //!
+//! # Limits
+//!
+//! The limits on a request body hold for the patch document, not for what it
+//! builds, so every operation is checked before it is applied:
+//!
+//! * No value may be nested more than 127 levels deep (`MAX_PATCHED_DEPTH`), the
+//!   depth a JSON body may have. A series of operations could otherwise nest
+//!   each value under the last, and the recursive walks over a resource, its
+//!   drop included, need stack for every level (#3999).
+//! * What JSON Patch `copy` operations duplicate may not add up to more than
+//!   the resource holds, or 1 MiB if that is more (`MIN_COPY_ALLOWANCE`):
+//!   copies of copies grow exponentially (#3998).
+//!
+//! A JSON Merge Patch needs neither: its result is no deeper than the deeper
+//! of its two inputs and holds nothing twice.
+//!
 //! [`ConditionalStorage::conditional_patch`]: super::ConditionalStorage::conditional_patch
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -60,16 +76,21 @@ pub enum PatchError {
     /// A JSON Patch `test` operation compared unequal (RFC 6902 §4.6). The
     /// document is well-formed and every path resolved; the resource is just
     /// not in the state the client expected.
-    #[error("Failed to apply JSON Patch: {message}")]
+    #[error("Failed to apply {format}: {message}")]
     TestFailed {
+        /// The format, as a client would name it (`JSON Patch`).
+        format: &'static str,
         /// Which operation failed, and where.
         message: String,
     },
 
-    /// A JSON Patch operation could not be carried out against this resource:
-    /// a path that does not resolve, a `move` into its own source.
-    #[error("Failed to apply JSON Patch: {message}")]
+    /// A JSON Patch or FHIRPath Patch operation could not be carried out
+    /// against this resource: a path that does not resolve, a `move` into its
+    /// own source, an `add` of an element that already exists.
+    #[error("Failed to apply {format}: {message}")]
     OperationFailed {
+        /// The format, as a client would name it (`FHIRPath Patch`).
+        format: &'static str,
         /// Which operation failed, and where.
         message: String,
     },
@@ -129,13 +150,7 @@ fn apply_patch_inner(
                     message: e.to_string(),
                 })?;
 
-            json_patch::patch(&mut patched, &operations).map_err(|e| {
-                let message = e.to_string();
-                match e.kind {
-                    json_patch::PatchErrorKind::TestFailed => PatchError::TestFailed { message },
-                    _ => PatchError::OperationFailed { message },
-                }
-            })?;
+            apply_json_patch(&mut patched, &operations)?;
         }
         PatchFormat::MergePatch(merge_doc) => json_patch::merge(&mut patched, merge_doc),
         PatchFormat::FhirPathPatch(parameters) => {
@@ -159,6 +174,147 @@ fn apply_patch_inner(
     super::drop_empty_elements(&mut patched);
 
     Ok(patched)
+}
+
+/// Most arrays and objects a patch may nest inside each other: as many as
+/// `serde_json` accepts in a request body, so that a patch cannot store a
+/// resource no create or update could.
+const MAX_PATCHED_DEPTH: usize = 127;
+
+/// What the `copy` operations of a JSON Patch may duplicate, in estimated
+/// bytes, when the resource itself is smaller.
+const MIN_COPY_ALLOWANCE: usize = 1024 * 1024;
+
+/// Applies the operations one at a time, each after its own check: a limit
+/// tested on the final result would be tested after the harm is done.
+///
+/// Leaves `resource` partly patched when it fails; the caller discards it.
+fn apply_json_patch(
+    resource: &mut Value,
+    operations: &[json_patch::PatchOperation],
+) -> Result<(), PatchError> {
+    let mut allowance = estimated_bytes(resource).max(MIN_COPY_ALLOWANCE);
+    for (index, operation) in operations.iter().enumerate() {
+        check_json_patch_operation(resource, operation, &mut allowance).map_err(|reason| {
+            PatchError::OperationFailed {
+                format: "JSON Patch",
+                message: format!(
+                    "operation '/{index}' failed at path '{}': {reason}",
+                    operation.path()
+                ),
+            }
+        })?;
+        json_patch::patch_unsafe(resource, std::slice::from_ref(operation)).map_err(|mut e| {
+            e.operation = index;
+            let message = e.to_string();
+            match e.kind {
+                json_patch::PatchErrorKind::TestFailed => PatchError::TestFailed {
+                    format: "JSON Patch",
+                    message,
+                },
+                _ => PatchError::OperationFailed {
+                    format: "JSON Patch",
+                    message,
+                },
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Refuses an operation whose result would pass a limit (see the module docs),
+/// taking what it copies out of `allowance`. A `from` that does not resolve is
+/// left for the applier to report.
+fn check_json_patch_operation(
+    resource: &Value,
+    operation: &json_patch::PatchOperation,
+    allowance: &mut usize,
+) -> Result<(), String> {
+    use json_patch::PatchOperation;
+
+    // Every token of a JSON Pointer follows a '/' (RFC 6901 §3), and names a
+    // child of one array or object.
+    let levels = |pointer: &str| pointer.matches('/').count();
+    let target = levels(operation.path().as_str());
+    let value = match operation {
+        PatchOperation::Add(op) => Some(&op.value),
+        PatchOperation::Replace(op) => Some(&op.value),
+        PatchOperation::Copy(op) => resource.pointer(op.from.as_str()),
+        // A value moved no deeper than it was needs no look at its contents.
+        PatchOperation::Move(op) if levels(op.from.as_str()) < target => {
+            resource.pointer(op.from.as_str())
+        }
+        PatchOperation::Move(_) | PatchOperation::Remove(_) | PatchOperation::Test(_) => None,
+    };
+    let Some(value) = value else {
+        return Ok(());
+    };
+    // A `move` duplicates nothing, but looking through the same large value
+    // for one `move` after another is work the patch document does not pay for.
+    if matches!(operation, PatchOperation::Copy(_) | PatchOperation::Move(_))
+        && !take_bytes(allowance, value)
+    {
+        return Err(
+            "the copy and move operations of the patch add up to more than the size of the \
+             resource (or 1 MiB, if that is more)"
+                .to_string(),
+        );
+    }
+    if nests_too_deep(target, value) {
+        return Err(too_deep());
+    }
+    Ok(())
+}
+
+fn too_deep() -> String {
+    format!("the result would be nested more than {MAX_PATCHED_DEPTH} levels deep")
+}
+
+/// Whether `value`, placed below `levels` arrays and objects, reaches past
+/// [`MAX_PATCHED_DEPTH`]. Recurses no further than that.
+fn nests_too_deep(levels: usize, value: &Value) -> bool {
+    match value {
+        Value::Array(items) => {
+            levels >= MAX_PATCHED_DEPTH || items.iter().any(|item| nests_too_deep(levels + 1, item))
+        }
+        Value::Object(members) => {
+            levels >= MAX_PATCHED_DEPTH
+                || members
+                    .values()
+                    .any(|member| nests_too_deep(levels + 1, member))
+        }
+        _ => false,
+    }
+}
+
+/// Takes the estimated size of `value` in memory out of `allowance`, and stops
+/// with `false` once that is used up. It ignores the allocator's overhead.
+fn take_bytes(allowance: &mut usize, value: &Value) -> bool {
+    let own = std::mem::size_of::<Value>()
+        + match value {
+            Value::String(text) => text.len(),
+            Value::Object(members) => members
+                .keys()
+                .map(|key| std::mem::size_of::<String>() + key.len())
+                .sum(),
+            _ => 0,
+        };
+    let Some(left) = allowance.checked_sub(own) else {
+        return false;
+    };
+    *allowance = left;
+    match value {
+        Value::Array(items) => items.iter().all(|item| take_bytes(allowance, item)),
+        Value::Object(members) => members.values().all(|member| take_bytes(allowance, member)),
+        _ => true,
+    }
+}
+
+/// The estimated size of `value` in memory, as [`take_bytes`] counts it.
+fn estimated_bytes(value: &Value) -> usize {
+    let mut left = usize::MAX;
+    take_bytes(&mut left, value);
+    usize::MAX - left
 }
 
 /// How applying a patch draws on values the resource holds, so that the
@@ -273,6 +429,7 @@ fn malformed(message: impl Into<String>) -> PatchError {
 
 fn failed(message: impl Into<String>) -> PatchError {
     PatchError::OperationFailed {
+        format: "FHIRPath Patch",
         message: message.into(),
     }
 }
@@ -537,13 +694,19 @@ fn apply_fhirpath_patch(
                     helios_fhir::get_field_type(version, parent_type, &key)
                 });
                 let content = materialize_value(value, field.map(|(ty, _)| ty), version)?;
+                let levels = node.path.len() + 1;
                 match parent.get_mut(&key) {
-                    Some(Value::Array(items)) => items.push(content),
+                    Some(Value::Array(items)) => {
+                        check_depth(levels + 1, &content)?;
+                        items.push(content);
+                    }
                     Some(_) => return Err(failed(format!("add element {key} already exists"))),
                     None if field.is_some_and(|(_, repeating)| repeating) => {
+                        check_depth(levels + 1, &content)?;
                         parent.insert(key, Value::Array(vec![content]));
                     }
                     None => {
+                        check_depth(levels, &content)?;
                         parent.insert(key, content);
                     }
                 }
@@ -566,6 +729,7 @@ fn apply_fhirpath_patch(
                     field_type.as_deref(),
                     version,
                 )?;
+                check_depth(array_path.len() + 1, &value)?;
                 array.insert(index, value);
             }
             "delete" => {
@@ -598,12 +762,14 @@ fn apply_fhirpath_patch(
                             helios_fhir::get_field_type(version, &parent_type, &new_key)
                                 .map(|(ty, _)| ty);
                         let content = materialize_value(value, field_type, version)?;
+                        check_depth(node.path.len(), &content)?;
                         parent.remove(old_key);
                         parent.insert(new_key, content);
                         continue;
                     }
                 }
                 let content = materialize_value(value, node.fhir_type.as_deref(), version)?;
+                check_depth(node.path.len(), &content)?;
                 *get_mut(resource, &node.path)
                     .ok_or_else(|| failed("replace target disappeared"))? = content;
             }
@@ -630,6 +796,15 @@ fn apply_fhirpath_patch(
                 return Err(PatchError::ImmutableElement { element });
             }
         }
+    }
+    Ok(())
+}
+
+/// Refuses to place `value` below `levels` arrays and objects when that nests
+/// it past [`MAX_PATCHED_DEPTH`].
+fn check_depth(levels: usize, value: &Value) -> Result<(), PatchError> {
+    if nests_too_deep(levels, value) {
+        return Err(failed(too_deep()));
     }
     Ok(())
 }
@@ -1256,6 +1431,206 @@ mod tests {
         );
     }
 
+    /// The operation index an error names is the one in the document, although
+    /// the operations are applied one at a time.
+    #[test]
+    fn a_failure_names_the_operation_in_the_document() {
+        let error = apply_patch(
+            &patient(),
+            &PatchFormat::JsonPatch(json!([
+                {"op": "replace", "path": "/active", "value": true},
+                {"op": "test", "path": "/active", "value": true},
+                {"op": "remove", "path": "/nope"}
+            ])),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("operation '/2' failed at path '/nope'"),
+            "{error}"
+        );
+    }
+
+    /// `depth` objects, each the only member of the one around it.
+    fn nested(depth: usize) -> Value {
+        (1..depth).fold(json!({}), |inner, _| json!({"a": inner}))
+    }
+
+    /// The pointer to the innermost object of `nested(depth)` stored at `/x`.
+    fn innermost(depth: usize) -> String {
+        format!("/x{}", "/a".repeat(depth - 1))
+    }
+
+    fn refusal(patch: Value) -> String {
+        match apply_patch(&patient(), &PatchFormat::JsonPatch(patch)) {
+            Err(PatchError::OperationFailed { message, .. }) => message,
+            other => panic!("expected OperationFailed, got {other:?}"),
+        }
+    }
+
+    /// The limit is the depth the JSON parser accepts, no more and no less.
+    #[test]
+    fn the_depth_limit_is_the_one_of_a_request_body() {
+        let parses = |depth| serde_json::from_str::<Value>(&nested(depth).to_string()).is_ok();
+        assert!(parses(MAX_PATCHED_DEPTH));
+        assert!(!parses(MAX_PATCHED_DEPTH + 1));
+        assert!(!nests_too_deep(0, &nested(MAX_PATCHED_DEPTH)));
+        assert!(nests_too_deep(0, &nested(MAX_PATCHED_DEPTH + 1)));
+    }
+
+    /// #3999: values that are each shallow enough may not add up to a resource
+    /// that is not, whichever operation places the last one.
+    #[test]
+    fn json_patch_operations_cannot_nest_past_the_limit_together() {
+        let half = 60;
+        // `/x` is below the resource object, its innermost object one lower
+        // than the `half` it has: what fits there is the rest.
+        let rest = MAX_PATCHED_DEPTH - 1 - half;
+        let last_steps = |depth: usize| {
+            let target = format!("{}/b", innermost(half));
+            [
+                vec![json!({"op": "add", "path": target, "value": nested(depth)})],
+                vec![
+                    json!({"op": "add", "path": target, "value": 1}),
+                    json!({"op": "replace", "path": target, "value": nested(depth)}),
+                ],
+                vec![
+                    json!({"op": "add", "path": "/y", "value": nested(depth)}),
+                    json!({"op": "copy", "from": "/y", "path": target}),
+                ],
+                vec![
+                    json!({"op": "add", "path": "/y", "value": nested(depth)}),
+                    json!({"op": "move", "from": "/y", "path": target}),
+                ],
+            ]
+        };
+        let patch = |steps: Vec<Value>| {
+            let mut operations = vec![json!({"op": "add", "path": "/x", "value": nested(half)})];
+            operations.extend(steps);
+            Value::Array(operations)
+        };
+
+        for steps in last_steps(rest) {
+            let patch = PatchFormat::JsonPatch(patch(steps));
+            assert!(apply_patch(&patient(), &patch).is_ok(), "{patch:?}");
+        }
+        for steps in last_steps(rest + 1) {
+            let message = refusal(patch(steps));
+            assert!(
+                message.contains("nested more than 127 levels deep"),
+                "{message}"
+            );
+        }
+    }
+
+    /// #3998: copies add up, those of a value into itself included.
+    #[test]
+    fn json_patch_copies_are_limited_to_the_size_of_the_resource() {
+        let text = "x".repeat(MIN_COPY_ALLOWANCE / 10);
+        let patch = |from: &str, copies: usize| {
+            let mut operations =
+                vec![json!({"op": "add", "path": "/x", "value": [{"text": text}]})];
+            operations.extend(std::iter::repeat_n(
+                json!({"op": "copy", "from": from, "path": "/x/-"}),
+                copies,
+            ));
+            Value::Array(operations)
+        };
+
+        // Each copy of the first item is a tenth of the allowance.
+        let within = PatchFormat::JsonPatch(patch("/x/0", 9));
+        let patched = apply_patch(&patient(), &within).unwrap();
+        assert_eq!(patched["x"].as_array().map(Vec::len), Some(10));
+        let message = refusal(patch("/x/0", 10));
+        assert!(message.contains("operation '/10' failed"), "{message}");
+        assert!(
+            message.contains("more than the size of the resource"),
+            "{message}"
+        );
+
+        // Each copy of the whole array is twice the one before: 1 + 2 + 4 + 8.
+        assert!(apply_patch(&patient(), &PatchFormat::JsonPatch(patch("/x", 3))).is_ok());
+        let message = refusal(patch("/x", 4));
+        assert!(message.contains("operation '/4' failed"), "{message}");
+    }
+
+    /// A resource larger than the least allowance may have all of it copied.
+    #[test]
+    fn the_copy_allowance_grows_with_the_resource() {
+        let mut large = patient();
+        large["x"] = json!("x".repeat(MIN_COPY_ALLOWANCE * 2));
+        let copy = |path: &str| json!({"op": "copy", "from": "/x", "path": path});
+        let once = PatchFormat::JsonPatch(json!([copy("/y")]));
+        assert!(apply_patch(&large, &once).is_ok());
+        let twice = PatchFormat::JsonPatch(json!([copy("/y"), copy("/z")]));
+        assert!(matches!(
+            apply_patch(&large, &twice),
+            Err(PatchError::OperationFailed { .. })
+        ));
+    }
+
+    /// Reordering a list never deepens a value, so it is not held to a size.
+    #[test]
+    fn a_move_that_goes_no_deeper_is_not_limited_by_size() {
+        let mut large = patient();
+        large["x"] = json!(["x".repeat(MIN_COPY_ALLOWANCE), "y"]);
+        let swaps = vec![json!({"op": "move", "from": "/x/1", "path": "/x/0"}); 20];
+        let patch = PatchFormat::JsonPatch(Value::Array(swaps));
+        assert_eq!(apply_patch(&large, &patch).unwrap(), large);
+    }
+
+    /// #3999: FHIRPath Patch builds a resource step by step as well.
+    #[test]
+    fn fhirpath_patch_operations_cannot_nest_past_the_limit_together() {
+        // `Patient.extension` holds an array and an object per level.
+        let mut current = patient();
+        let mut extension = json!({"url": "http://example.org/innermost"});
+        for _ in 0..40 {
+            extension = json!({"url": "http://example.org/x", "extension": [extension]});
+        }
+        current["extension"] = json!([extension]);
+        // The resource, then 41 arrays and objects.
+        let depth = 1 + 2 * 41;
+        let path = format!("Patient{}", ".extension".repeat(41));
+        let apply = |kind: &str, path: &str, extra: Vec<Value>| {
+            apply_patch_for_version(
+                &current,
+                &fhirpath_document(vec![operation(kind, path, extra)]),
+                FhirVersion::default_enabled(),
+            )
+        };
+        // Below `Extension.extension`, an array, and the object added to it.
+        let value = |levels: usize| {
+            json!({"name": "value", "valueExtension": {
+                "url": "http://example.org/added",
+                "x": nested(levels - 1)
+            }})
+        };
+        let name = json!({"name": "name", "valueString": "extension"});
+        let index = json!({"name": "index", "valueInteger": 0});
+
+        let rest = MAX_PATCHED_DEPTH - depth - 1;
+        assert!(apply("add", &path, vec![name.clone(), value(rest)]).is_ok());
+        // `insert` and `replace` address the array and the item one level up.
+        assert!(apply("insert", &path, vec![index.clone(), value(rest + 2)]).is_ok());
+        assert!(apply("replace", &path, vec![value(rest + 2)]).is_ok());
+
+        for (kind, extra) in [
+            ("add", vec![name, value(rest + 1)]),
+            ("insert", vec![index, value(rest + 3)]),
+            ("replace", vec![value(rest + 3)]),
+        ] {
+            match apply(kind, &path, extra) {
+                Err(PatchError::OperationFailed { message, .. }) => assert!(
+                    message.contains("nested more than 127 levels deep"),
+                    "{kind}: {message}"
+                ),
+                other => panic!("{kind}: expected OperationFailed, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn resource_type_and_id_can_be_neither_changed_nor_removed() {
         let refused = [
@@ -1330,6 +1705,55 @@ mod tests {
 
     fn operations(operations: Vec<Value>) -> Value {
         json!({"resourceType":"Parameters","parameter":operations})
+    }
+
+    /// A failure names the format the client sent, not always JSON Patch
+    /// (#4073).
+    #[cfg(feature = "R4")]
+    #[test]
+    fn a_failure_names_the_format_that_was_sent() {
+        let json_patch = [
+            json!([{"op": "test", "path": "/active", "value": true}]),
+            json!([{"op": "replace", "path": "/nope/deeper", "value": 1}]),
+        ];
+        for document in json_patch {
+            let err = apply_patch(&patient(), &PatchFormat::JsonPatch(document.clone()))
+                .expect_err("the JSON Patch cannot apply");
+            assert!(
+                err.to_string().starts_with("Failed to apply JSON Patch: "),
+                "{document}: {err}"
+            );
+        }
+
+        let add_existing = operations(vec![operation(
+            "add",
+            "Patient",
+            vec![
+                json!({"name":"name","valueString":"active"}),
+                json!({"name":"value","valueBoolean":true}),
+            ],
+        )]);
+        let err = apply_patch_for_version(
+            &patient(),
+            &PatchFormat::FhirPathPatch(add_existing),
+            FhirVersion::R4,
+        )
+        .expect_err("active already exists");
+        assert!(
+            matches!(
+                err,
+                PatchError::OperationFailed {
+                    format: "FHIRPath Patch",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .starts_with("Failed to apply FHIRPath Patch: "),
+            "{err}"
+        );
     }
 
     #[cfg(feature = "R4")]

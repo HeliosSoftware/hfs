@@ -304,13 +304,16 @@ CREATE TABLE IF NOT EXISTS concept_closure_stale (
 -- (including multi-GB SNOMED/LOINC archives) are recognized without re-reading
 -- their contents, while newly added files and updated terminology releases are
 -- still picked up. `languages` records the BCP-47 filter that was applied so a
--- changed HTS_IMPORT_LANGUAGES re-triggers import of affected files.
+-- changed HTS_IMPORT_LANGUAGES re-triggers import of affected files, and
+-- `snomed_edition` does the same for HTS_SNOMED_ARCHIVE_EDITIONS and for the
+-- rules that detect the edition.
 CREATE TABLE IF NOT EXISTS bootstrap_imports (
     path          TEXT PRIMARY KEY,
     content_hash  TEXT NOT NULL,
     size_bytes    INTEGER NOT NULL,
     mtime_unix    INTEGER,
     languages     TEXT NOT NULL DEFAULT '',
+    snomed_edition TEXT NOT NULL DEFAULT '',
     imported_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -902,18 +905,20 @@ pub fn migrate_icd9cm_reimport(conn: &rusqlite::Connection) -> rusqlite::Result<
     Ok(())
 }
 
-/// Add the `mtime_unix` and `languages` columns to an existing
-/// `bootstrap_imports` ledger.
+/// Add the `mtime_unix`, `languages` and `snomed_edition` columns to an
+/// existing `bootstrap_imports` ledger.
 ///
 /// Older databases created the ledger with only `(path, content_hash,
 /// size_bytes, imported_at)`. The size+mtime skip fast-path needs `mtime_unix`,
-/// and the language-filter gate needs `languages` stored separately from the
-/// content hash. Uses `ALTER TABLE … ADD COLUMN`, ignoring "duplicate column
-/// name" so it is safe to run on every startup.
+/// and the gates on the language filter and the SNOMED CT edition need
+/// `languages` and `snomed_edition` stored separately from the content hash.
+/// Uses `ALTER TABLE … ADD COLUMN`, ignoring "duplicate column name" so it is
+/// safe to run on every startup.
 pub fn migrate_bootstrap_imports_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     let migrations = [
         "ALTER TABLE bootstrap_imports ADD COLUMN mtime_unix INTEGER",
         "ALTER TABLE bootstrap_imports ADD COLUMN languages TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE bootstrap_imports ADD COLUMN snomed_edition TEXT NOT NULL DEFAULT ''",
     ];
     for sql in &migrations {
         match conn.execute_batch(sql) {

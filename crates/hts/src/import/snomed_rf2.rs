@@ -38,7 +38,7 @@ use crate::import::LanguageFilter;
 use crate::import::bundle_builder::{
     BuilderConcept, BuilderDesignation, BuilderProperty, CodeSystemMeta, build_parsed_code_system,
 };
-use crate::snomed_edition;
+use crate::snomed_edition::{self, ModuleDependencies};
 
 // ── SNOMED CT constants ───────────────────────────────────────────────────────
 
@@ -217,12 +217,20 @@ pub async fn import_snomed_rf2_with_options(
     let path_owned = path.to_path_buf();
     let languages = languages.clone();
     let parsed = tokio::task::spawn_blocking(move || -> Result<SnomedParseResult, HtsError> {
-        let (concept_path, desc_paths, rel_path, assoc_refset_paths, lang_refset_paths) =
-            find_rf2_paths(&path_owned, &languages)?;
+        let Rf2Paths {
+            concept: concept_path,
+            descriptions: desc_paths,
+            relationship: rel_path,
+            association_refsets: assoc_refset_paths,
+            language_refsets: lang_refset_paths,
+            module_dependencies: dependency_paths,
+        } = find_rf2_paths(&path_owned, &languages)?;
 
         let edition_module = match edition_override {
             Some(edition) => edition,
-            None => detect_edition_module(&path_owned, &concept_path, &desc_paths)?,
+            None => {
+                detect_edition_module(&path_owned, &concept_path, &desc_paths, &dependency_paths)?
+            }
         };
 
         tracing::info!(
@@ -322,12 +330,7 @@ pub async fn import_snomed_rf2_with_options(
         parse_errors,
     } = parsed;
 
-    // The edition's version URI. An archive whose file names carry no release
-    // date keeps the old `current` label: an edition URI needs a date.
-    let meta_version = match release_version.as_deref() {
-        Some(date) => snomed_edition::version_uri(&edition_module, date),
-        None => "current".to_owned(),
-    };
+    let meta_version = stored_version(&edition_module, release_version.as_deref());
     tracing::info!(
         edition = %edition_module,
         version = %meta_version,
@@ -514,6 +517,39 @@ pub async fn import_snomed_rf2_with_options(
     Ok(stats)
 }
 
+/// The version a release is stored under: the edition's version URI. An archive
+/// whose file names carry no release date keeps the old `current` label, since
+/// a version URI needs a date.
+fn stored_version(edition: &str, date: Option<&str>) -> String {
+    match date {
+        Some(date) => snomed_edition::version_uri(edition, date),
+        None => "current".to_owned(),
+    }
+}
+
+/// The version [`import_snomed_rf2`] stores the archive under, without
+/// importing it.
+pub async fn detect_snomed_version(
+    path: &Path,
+    languages: &LanguageFilter,
+) -> Result<String, HtsError> {
+    let path = path.to_path_buf();
+    let languages = languages.clone();
+    tokio::task::spawn_blocking(move || {
+        let paths = find_rf2_paths(&path, &languages)?;
+        let edition = detect_edition_module(
+            &path,
+            &paths.concept,
+            &paths.descriptions,
+            &paths.module_dependencies,
+        )?;
+        let date = extract_release_date(&paths.concept);
+        Ok(stored_version(&edition, date.as_deref()))
+    })
+    .await
+    .map_err(|e| HtsError::Internal(format!("SNOMED edition detection panicked: {e}")))?
+}
+
 // ── ZIP helpers ───────────────────────────────────────────────────────────────
 
 fn open_zip(path: &Path) -> Result<ZipArchive<std::fs::File>, HtsError> {
@@ -539,10 +575,23 @@ fn prefer_snapshot(paths: Vec<String>) -> Vec<String> {
     }
 }
 
+/// `true` for a file of the Full variant, which holds every past state of a
+/// component: it lies in a `Full` directory, or the content part of its name
+/// ends in `Full` (`sct2_Concept_SpanishExtensionFull_INT_20250101.txt`).
+fn is_full_variant(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    !lower.contains("snapshot")
+        && lower.split(['/', '_']).any(|part| {
+            let content = part.split('-').next().unwrap_or(part);
+            content.ends_with("full")
+        })
+}
+
 /// Pick a single file from candidate paths, preferring Snapshot variants and
 /// sorting for determinism. Production RF2 ZIPs ship `Full/` and `Snapshot/`
 /// side by side; the Full variant must not be parsed by the snapshot-oriented
-/// single-pass parsers.
+/// single-pass parsers, and [`find_rf2_paths`] refuses an archive that has
+/// nothing else.
 fn pick_single(paths: Vec<String>) -> Option<String> {
     let mut paths = prefer_snapshot(paths);
     paths.sort();
@@ -599,11 +648,17 @@ fn retain_languages(paths: Vec<String>, filter: &LanguageFilter) -> Vec<String> 
         .collect()
 }
 
-#[allow(clippy::type_complexity)]
-fn find_rf2_paths(
-    path: &Path,
-    languages: &LanguageFilter,
-) -> Result<(String, Vec<String>, String, Vec<String>, Vec<String>), HtsError> {
+/// The entries of an RF2 archive that the import reads.
+struct Rf2Paths {
+    concept: String,
+    descriptions: Vec<String>,
+    relationship: String,
+    association_refsets: Vec<String>,
+    language_refsets: Vec<String>,
+    module_dependencies: Vec<String>,
+}
+
+fn find_rf2_paths(path: &Path, languages: &LanguageFilter) -> Result<Rf2Paths, HtsError> {
     let mut zip = open_zip(path)?;
 
     let mut concept_paths: Vec<String> = Vec::new();
@@ -611,6 +666,7 @@ fn find_rf2_paths(
     let mut rel_paths: Vec<String> = Vec::new();
     let mut assoc_refset_paths: Vec<String> = Vec::new();
     let mut lang_refset_paths: Vec<String> = Vec::new();
+    let mut dependency_paths: Vec<String> = Vec::new();
 
     for i in 0..zip.len() {
         let entry = zip
@@ -630,6 +686,8 @@ fn find_rf2_paths(
                 assoc_refset_paths.push(name);
             } else if lower.contains("language") {
                 lang_refset_paths.push(name);
+            } else if lower.contains("moduledependency") {
+                dependency_paths.push(name);
             }
             continue;
         }
@@ -660,23 +718,41 @@ fn find_rf2_paths(
         ));
     }
 
-    Ok((
-        pick_single(concept_paths).ok_or_else(|| {
+    let paths = Rf2Paths {
+        concept: pick_single(concept_paths).ok_or_else(|| {
             HtsError::InvalidRequest(
                 "No Concept RF2 file found. Expected a file containing 'Concept_' in its path."
                     .into(),
             )
         })?,
-        desc_paths,
-        pick_single(rel_paths).ok_or_else(|| {
+        descriptions: desc_paths,
+        relationship: pick_single(rel_paths).ok_or_else(|| {
             HtsError::InvalidRequest(
                 "No Relationship RF2 file found. Expected a file containing 'Relationship_' in its path."
                     .into(),
             )
         })?,
-        assoc_refset_paths,
-        lang_refset_paths,
-    ))
+        association_refsets: assoc_refset_paths,
+        language_refsets: lang_refset_paths,
+        module_dependencies: prefer_snapshot(dependency_paths),
+    };
+
+    // The parsers take each row as current, so the history in a Full file
+    // would bring back retired relationships and associations. The module
+    // dependencies are read by effective time and may come from a Full file.
+    let full = [&paths.concept, &paths.relationship]
+        .into_iter()
+        .chain(&paths.descriptions)
+        .chain(&paths.association_refsets)
+        .chain(&paths.language_refsets)
+        .find(|path| is_full_variant(path));
+    if let Some(path) = full {
+        return Err(HtsError::InvalidRequest(format!(
+            "'{path}' holds the full history of its components and the archive has no Snapshot \
+             file for them. Import an archive with the Snapshot files of the release."
+        )));
+    }
+    Ok(paths)
 }
 
 // ── RF2 parsers ───────────────────────────────────────────────────────────────
@@ -1109,47 +1185,134 @@ fn build_assoc_refset_concept_map_bundle(
 
 /// The edition an RF2 archive is, as the SCTID of its module.
 ///
-/// RF2 file names carry a namespace token before the release date
-/// (`sct2_Concept_Snapshot_INT_20250101.txt`,
-/// `sct2_Concept_Snapshot_DE1000274_20251115.txt`). `INT` is the
-/// International Edition. Any other archive is an extension edition, which
-/// carries the International content plus the components of its own modules.
-/// Its edition module is the extension-namespace module (see
-/// [`snomed_edition::has_extension_namespace`]) that owns the most active
-/// concepts and descriptions. That is the national module, ahead of smaller
-/// modules such as a national map module, and it also works for a
-/// translation-only extension, whose module owns descriptions but few concepts.
-/// An archive without extension modules is treated as the International
-/// Edition. The `--edition` import option overrides all of this.
+/// The Module Dependency reference set decides: an edition is identified by
+/// its most dependent module (see [`snomed_edition::candidate_editions`]). The
+/// file names do not decide, because extensions that SNOMED International
+/// publishes are named `*_INT_*` too.
+///
+/// When the reference set is missing, names no extension module, or leaves
+/// several, the extension module that owns the most active concepts and
+/// descriptions is taken. A release without extension content is the
+/// International Edition. The `--edition` import option overrides all of this.
+///
+/// Raise [`snomed_edition::DETECTION_REVISION`] when a change here can give an
+/// archive another edition.
 fn detect_edition_module(
     archive: &Path,
     concept_path: &str,
     desc_paths: &[String],
+    dependency_paths: &[String],
 ) -> Result<String, HtsError> {
-    if rf2_namespace_token(concept_path) == Some("INT") {
-        return Ok(snomed_edition::INTERNATIONAL_EDITION.to_owned());
-    }
-    let mut owned: HashMap<String, u64> = HashMap::new();
-    for path in std::iter::once(concept_path).chain(desc_paths.iter().map(String::as_str)) {
+    fn read(
+        archive: &Path,
+        path: &str,
+        parse: impl FnOnce(&mut dyn BufRead),
+    ) -> Result<(), HtsError> {
         let mut zip = open_zip(archive)?;
         let entry = zip
             .by_name(path)
             .map_err(|e| HtsError::InvalidRequest(format!("Cannot open RF2 file {path}: {e}")))?;
-        tally_extension_modules(BufReader::new(entry), &mut owned);
+        parse(&mut BufReader::new(entry));
+        Ok(())
     }
-    Ok(edition_module_from_tally(&owned))
+
+    let mut members = HashMap::new();
+    for path in dependency_paths {
+        read(archive, path, |reader| {
+            parse_module_dependencies(reader, &mut members)
+        })?;
+    }
+    let dependencies = active_dependencies(members);
+    let candidates = snomed_edition::candidate_editions(&dependencies);
+    if let [edition] = candidates.as_slice() {
+        return Ok((*edition).to_owned());
+    }
+
+    let mut owned: HashMap<String, u64> = HashMap::new();
+    for path in std::iter::once(concept_path).chain(desc_paths.iter().map(String::as_str)) {
+        read(archive, path, |reader| {
+            tally_extension_modules(reader, &mut owned)
+        })?;
+    }
+    if candidates.is_empty() {
+        let chosen = edition_module_from_tally(&owned);
+        if !dependencies.is_empty() && chosen != snomed_edition::INTERNATIONAL_EDITION {
+            tracing::warn!(
+                %chosen,
+                "the module dependencies of the SNOMED CT archive name no extension module, but \
+                 the archive holds content of one; give the edition at import if this is not the \
+                 one"
+            );
+        }
+        return Ok(chosen);
+    }
+    let owned = candidates
+        .iter()
+        .map(|module| {
+            let rows = owned.get(*module).copied().unwrap_or(0);
+            ((*module).to_owned(), rows)
+        })
+        .collect();
+    let chosen = edition_module_from_tally(&owned);
+    tracing::warn!(
+        ?candidates,
+        %chosen,
+        "the module dependencies of the SNOMED CT archive leave several editions; \
+         give the edition at import if this is not the one"
+    );
+    Ok(chosen)
 }
 
-/// The namespace token of an RF2 file name: `INT`, `DE1000274`, …
-fn rf2_namespace_token(path: &str) -> Option<&str> {
-    let stem = path.rsplit('/').next()?.strip_suffix(".txt")?;
-    let mut tokens = stem.rsplit('_');
-    tokens.next()?; // release date
-    tokens.next()
+/// The newest row of a Module Dependency reference set member.
+struct DependencyRow {
+    effective_time: String,
+    active: bool,
+    module: String,
+    depends_on: String,
 }
 
-/// Count the active rows of one RF2 component file per extension-namespace
-/// module (column 4, `moduleId`).
+/// Read a Module Dependency reference set file into `members`, by member id
+/// (column 1). A Full file has a row for every past state of a member, in any
+/// order; the one with the newest `effectiveTime` (column 2) is kept.
+fn parse_module_dependencies(reader: impl BufRead, members: &mut HashMap<String, DependencyRow>) {
+    for line in reader.lines().skip(1).map_while(Result::ok) {
+        let columns: Vec<&str> = line.split('\t').map(str::trim).collect();
+        let [id, effective_time, active, module, _refset, on, ..] = columns.as_slice() else {
+            continue;
+        };
+        if members
+            .get(*id)
+            .is_some_and(|known| known.effective_time.as_str() > *effective_time)
+        {
+            continue;
+        }
+        members.insert(
+            (*id).to_owned(),
+            DependencyRow {
+                effective_time: (*effective_time).to_owned(),
+                active: *active == "1",
+                module: (*module).to_owned(),
+                depends_on: (*on).to_owned(),
+            },
+        );
+    }
+}
+
+/// The dependencies the active members state: `moduleId` (column 4) depends on
+/// `referencedComponentId` (column 6).
+fn active_dependencies(members: HashMap<String, DependencyRow>) -> ModuleDependencies {
+    let mut dependencies = ModuleDependencies::new();
+    for row in members.into_values().filter(|row| row.active) {
+        dependencies
+            .entry(row.module)
+            .or_default()
+            .insert(row.depends_on);
+    }
+    dependencies
+}
+
+/// Count the active rows of one RF2 component file per extension module
+/// (column 4, `moduleId`).
 fn tally_extension_modules(reader: impl BufRead, owned: &mut HashMap<String, u64>) {
     for line in reader.lines().skip(1).map_while(Result::ok) {
         let mut columns = line.split('\t');
@@ -1162,18 +1325,23 @@ fn tally_extension_modules(reader: impl BufRead, owned: &mut HashMap<String, u64
             continue;
         };
         let module = module.trim();
-        if active.trim() == "1" && snomed_edition::has_extension_namespace(module) {
+        if active.trim() == "1" && snomed_edition::is_extension_module(module) {
             *owned.entry(module.to_owned()).or_default() += 1;
         }
     }
 }
 
-/// The module owning the most rows; ties go to the smaller SCTID so the
-/// choice is deterministic. No extension module means the International
-/// Edition.
+/// The module owning the most rows, among the modules of published editions
+/// when there are any: such a module can be small, as the UK composition
+/// module is. Ties go to the smaller SCTID so the choice is deterministic. No
+/// extension module means the International Edition.
 fn edition_module_from_tally(owned: &HashMap<String, u64>) -> String {
+    let published = owned
+        .keys()
+        .any(|module| snomed_edition::is_published_edition(module));
     owned
         .iter()
+        .filter(|(module, _)| !published || snomed_edition::is_published_edition(module))
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
         .map(|(module, _)| module.clone())
         .unwrap_or_else(|| snomed_edition::INTERNATIONAL_EDITION.to_owned())
@@ -2204,19 +2372,6 @@ A1\t20240101\t1\t900000000000207008\t900000000000526001\t999999001\t123456001\r\
     }
 
     #[test]
-    fn rf2_namespace_token_reads_the_file_name() {
-        assert_eq!(
-            rf2_namespace_token("Snapshot/Terminology/sct2_Concept_Snapshot_INT_20250101.txt"),
-            Some("INT")
-        );
-        assert_eq!(
-            rf2_namespace_token("sct2_Concept_Snapshot_DE1000274_20251115.txt"),
-            Some("DE1000274")
-        );
-        assert_eq!(rf2_namespace_token("concepts.csv"), None);
-    }
-
-    #[test]
     fn edition_module_is_the_largest_extension_module() {
         let mut owned = HashMap::new();
         assert_eq!(
@@ -2240,6 +2395,242 @@ A1\t20240101\t1\t900000000000207008\t900000000000526001\t999999001\t123456001\r\
         assert_eq!(owned.get("5991000124107"), Some(&1));
         assert!(!owned.contains_key("900000000000207008"));
         assert_eq!(edition_module_from_tally(&owned), "731000124108");
+    }
+
+    #[test]
+    fn module_dependencies_are_the_active_rows() {
+        let mut members = HashMap::new();
+        parse_module_dependencies(
+            "id\teffectiveTime\tactive\tmoduleId\trefsetId\treferencedComponentId\tsourceEffectiveTime\ttargetEffectiveTime\r\n\
+             a\t20250101\t1\t11000274103\t900000000000534007\t900000000000207008\t20250101\t20250101\r\n\
+             b\t20250101\t0\t21000274109\t900000000000534007\t11000274103\t20250101\t20250101\r\n\
+             short\trow\r\n"
+                .as_bytes(),
+            &mut members,
+        );
+        let dependencies = active_dependencies(members);
+        assert_eq!(dependencies.len(), 1);
+        assert!(dependencies["11000274103"].contains("900000000000207008"));
+    }
+
+    /// The history rows of a Full file, in any order, give the dependencies of
+    /// the snapshot: the module of member `b` is retired (#4070).
+    #[test]
+    fn module_dependencies_are_the_newest_rows() {
+        const HEADER: &str =
+            "id\teffectiveTime\tactive\tmoduleId\trefsetId\treferencedComponentId\n";
+        const REFSET: &str = "900000000000534007";
+        let mut rows = [
+            format!("a\t20200101\t1\t11000999102\t{REFSET}\t900000000000207008\n"),
+            format!("b\t20240101\t0\t21000999107\t{REFSET}\t11000999102\n"),
+            format!("b\t20200101\t1\t21000999107\t{REFSET}\t11000999102\n"),
+        ];
+        for _ in 0..2 {
+            let mut members = HashMap::new();
+            parse_module_dependencies(
+                format!("{HEADER}{}", rows.concat()).as_bytes(),
+                &mut members,
+            );
+            let dependencies = active_dependencies(members);
+            assert_eq!(
+                snomed_edition::candidate_editions(&dependencies),
+                ["11000999102"],
+                "{rows:?}"
+            );
+            assert_eq!(dependencies.len(), 1, "{rows:?}");
+            rows.reverse();
+        }
+    }
+
+    #[test]
+    fn full_variant_files_are_recognised() {
+        for full in [
+            "Full/Terminology/sct2_Concept_Full_INT_20240101.txt",
+            "sct2_Concept_SpanishExtensionFull_INT_20250101.txt",
+            "sct2_Description_Full-en-gb_INT_20240101.txt",
+            "der2_cRefset_LanguageFull-da_DK1000005_20240331.txt",
+        ] {
+            assert!(is_full_variant(full), "{full}");
+        }
+        for other in [
+            "Snapshot/Terminology/sct2_Concept_Snapshot_INT_20240101.txt",
+            "SnomedCT/Snapshot/Terminology/Concept_Full_INT_20240101.txt",
+            "Delta/Terminology/sct2_Concept_Delta_INT_20240101.txt",
+            "sct2_Concept_INT_20240101.txt",
+        ] {
+            assert!(!is_full_variant(other), "{other}");
+        }
+    }
+
+    /// The parsers would import the retired rows of a Full file as current.
+    #[tokio::test]
+    async fn full_only_archive_is_refused() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let zip = make_module_zip(
+            "Full/Terminology/{kind}_Full_INT_20250101.txt",
+            &[(snomed_edition::INTERNATIONAL_EDITION, 2)],
+            &[],
+        );
+        let refused = import_edition(&backend, &zip, None).await;
+        assert!(
+            matches!(&refused, Err(HtsError::InvalidRequest(m)) if m.contains("Snapshot")),
+            "{refused:?}"
+        );
+        assert!(stored_snomed_versions(&backend).is_empty());
+    }
+
+    const UK_EDITION: &str = "83821000000107";
+    const UK_CLINICAL: &str = "999000011000000103";
+    const ES_EDITION: &str = "449081005";
+
+    /// An RF2 archive with `rows` concepts per module, in files named by
+    /// `concept_file` and so on (`{kind}` is replaced), and a Module
+    /// Dependency reference set when `dependencies` is not empty.
+    fn make_module_zip(
+        file_pattern: &str,
+        rows: &[(&str, usize)],
+        dependencies: &[(&str, &str)],
+    ) -> NamedTempFile {
+        let mut concepts =
+            String::from("id\teffectiveTime\tactive\tmoduleId\tdefinitionStatusId\n");
+        let mut descriptions = String::from(
+            "id\teffectiveTime\tactive\tmoduleId\tconceptId\tlanguageCode\ttypeId\tterm\tcaseSignificanceId\n",
+        );
+        let modules = rows
+            .iter()
+            .flat_map(|(module, count)| std::iter::repeat_n(*module, *count));
+        for (i, module) in modules.enumerate() {
+            let id = 100_000_001 + i;
+            concepts.push_str(&format!(
+                "{id}\t20250101\t1\t{module}\t900000000000074008\n"
+            ));
+            descriptions.push_str(&format!(
+                "{i}\t20250101\t1\t{module}\t{id}\ten\t{TYPE_SYNONYM}\tTerm {i}\t900000000000448009\n"
+            ));
+        }
+        let mut files = vec![
+            (file_pattern.replace("{kind}", "sct2_Concept"), concepts),
+            (file_pattern.replace("{kind}", "sct2_Description"), descriptions),
+            (
+                file_pattern.replace("{kind}", "sct2_Relationship"),
+                "id\teffectiveTime\tactive\tmoduleId\tsourceId\tdestinationId\trelationshipGroup\ttypeId\tcharacteristicTypeId\tmodifierId\n"
+                    .to_owned(),
+            ),
+        ];
+        if !dependencies.is_empty() {
+            let mut refset = String::from(
+                "id\teffectiveTime\tactive\tmoduleId\trefsetId\treferencedComponentId\tsourceEffectiveTime\ttargetEffectiveTime\n",
+            );
+            for (i, (module, on)) in dependencies.iter().enumerate() {
+                refset.push_str(&format!(
+                    "{i}\t20250101\t1\t{module}\t900000000000534007\t{on}\t20250101\t20250101\n"
+                ));
+            }
+            files.push((
+                "Snapshot/Refset/Metadata/der2_ssRefset_ModuleDependencySnapshot_INT_20250101.txt"
+                    .to_owned(),
+                refset,
+            ));
+        }
+        let tmp = NamedTempFile::with_suffix(".zip").unwrap();
+        let mut zip = zip::ZipWriter::new(tmp.reopen().unwrap());
+        for (name, content) in files {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        tmp
+    }
+
+    fn detected_edition(zip: &NamedTempFile) -> String {
+        let paths = find_rf2_paths(zip.path(), &LanguageFilter::default()).unwrap();
+        detect_edition_module(
+            zip.path(),
+            &paths.concept,
+            &paths.descriptions,
+            &paths.module_dependencies,
+        )
+        .unwrap()
+    }
+
+    const GB_FILES: &str = "Snapshot/Terminology/{kind}_UKEDSnapshot_GB1000000_20250101.txt";
+    const ES_FILES: &str = "Snapshot/Terminology/{kind}_SpanishExtensionSnapshot_INT_20250101.txt";
+    const INT_FILES: &str = "Snapshot/Terminology/{kind}_Snapshot_INT_20250101.txt";
+
+    /// The UK Edition is its composition module, which owns almost nothing.
+    #[test]
+    fn uk_edition_is_the_composition_module() {
+        let core = snomed_edition::INTERNATIONAL_EDITION;
+        let rows = [(core, 2), (UK_CLINICAL, 5), (UK_EDITION, 1)];
+        let dependencies = [
+            (UK_CLINICAL, core),
+            (UK_EDITION, UK_CLINICAL),
+            (UK_EDITION, core),
+        ];
+        assert_eq!(
+            detected_edition(&make_module_zip(GB_FILES, &rows, &dependencies)),
+            UK_EDITION
+        );
+        assert_eq!(
+            detected_edition(&make_module_zip(GB_FILES, &rows, &[])),
+            UK_EDITION,
+            "without a module dependency reference set"
+        );
+        assert_eq!(
+            detected_edition(&make_module_zip(
+                GB_FILES,
+                &[(core, 2), (UK_CLINICAL, 5)],
+                &dependencies
+            )),
+            UK_EDITION,
+            "a composition module without rows of its own"
+        );
+    }
+
+    /// The Spanish Edition's files are named like the International ones.
+    #[test]
+    fn spanish_edition_is_not_the_international_edition() {
+        let core = snomed_edition::INTERNATIONAL_EDITION;
+        let rows = [(core, 5), (ES_EDITION, 1)];
+        for dependencies in [
+            &[(ES_EDITION, core)][..],
+            &[],
+            // A reference set that does not name the extension (#4069).
+            &[("900000000000012004", core)],
+        ] {
+            assert_eq!(
+                detected_edition(&make_module_zip(ES_FILES, &rows, dependencies)),
+                ES_EDITION,
+                "{dependencies:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn international_archive_is_the_international_edition() {
+        const ICD10_MAP: &str = "449080006";
+        let core = snomed_edition::INTERNATIONAL_EDITION;
+        let rows = [(core, 5), (ICD10_MAP, 1)];
+        for dependencies in [&[(ICD10_MAP, core)][..], &[]] {
+            assert_eq!(
+                detected_edition(&make_module_zip(INT_FILES, &rows, dependencies)),
+                core,
+                "{dependencies:?}"
+            );
+        }
+    }
+
+    /// Dependencies that leave two unknown modules fall back to the rows.
+    #[test]
+    fn undecided_dependencies_take_the_largest_module() {
+        let core = snomed_edition::INTERNATIONAL_EDITION;
+        let zip = make_module_zip(
+            "Snapshot/{kind}_Snapshot_XX1000999_20250101.txt",
+            &[(core, 9), ("11000999102", 1), ("21000999107", 3)],
+            &[("11000999102", core), ("21000999107", core)],
+        );
+        assert_eq!(detected_edition(&zip), "21000999107");
     }
 
     #[tokio::test]

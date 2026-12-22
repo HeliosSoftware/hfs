@@ -246,18 +246,22 @@ CREATE TABLE IF NOT EXISTS concept_closure_stale (
 -- (including multi-GB SNOMED/LOINC archives) are recognized without re-reading
 -- their contents, while newly added files and updated terminology releases are
 -- still picked up. `languages` records the BCP-47 filter that was applied so a
--- changed HTS_IMPORT_LANGUAGES re-triggers import of affected files.
+-- changed HTS_IMPORT_LANGUAGES re-triggers import of affected files, and
+-- `snomed_edition` does the same for HTS_SNOMED_ARCHIVE_EDITIONS and for the
+-- rules that detect the edition.
 CREATE TABLE IF NOT EXISTS bootstrap_imports (
     path          TEXT PRIMARY KEY,
     content_hash  TEXT NOT NULL,
     size_bytes    BIGINT NOT NULL,
     mtime_unix    BIGINT,
     languages     TEXT NOT NULL DEFAULT '',
+    snomed_edition TEXT NOT NULL DEFAULT '',
     imported_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- Bring pre-existing ledgers up to the current shape (idempotent).
 ALTER TABLE bootstrap_imports ADD COLUMN IF NOT EXISTS mtime_unix BIGINT;
 ALTER TABLE bootstrap_imports ADD COLUMN IF NOT EXISTS languages TEXT NOT NULL DEFAULT '';
+ALTER TABLE bootstrap_imports ADD COLUMN IF NOT EXISTS snomed_edition TEXT NOT NULL DEFAULT '';
 
 -- Resources a bootstrap file's last import left out because a REST resource
 -- held their canonical or id. The file is skipped while every one of them is

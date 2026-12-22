@@ -68,7 +68,9 @@ pub fn build_clause(param: &SearchParameter, value: &str) -> Option<Value> {
         }));
     }
     if param.modifier == Some(SearchModifier::Above) {
-        let parents = crate::search::compute_parent_uris(value);
+        // `None` is a value past the limits of `validate_uri_above_values`: no
+        // clause, which the builder refuses (#2510).
+        let parents = crate::search::compute_parent_uris(value)?;
         return Some(json!({
             "nested": {
                 "path": "search_params.reference",
