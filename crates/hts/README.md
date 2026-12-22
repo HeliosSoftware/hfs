@@ -326,8 +326,9 @@ Options:
                                    translation languages (SNOMED RF2, LOINC); English
                                    is always retained [env: HTS_IMPORT_LANGUAGES=]
                                    [default: all languages]
-      --edition <SCTID>            SNOMED CT edition of a single snomed-rf2 archive, as
-                                   the SCTID of its module (detected when omitted)
+      --edition <SCTID>            SNOMED CT edition of a snomed-rf2 archive, as the
+                                   SCTID of its module (detected when omitted). For a
+                                   directory: <FILE>=<SCTID>, separated by commas
       --dry-run                    Parse only - no database writes
       --verbose                    Emit per-batch progress to stderr
   -h, --help                       Print help
@@ -442,6 +443,7 @@ Options:
 | `HTS_BOOTSTRAP_BATCH_SIZE` | 5000 | Concepts per import batch during bootstrap sync. Larger batches amortize per-batch transaction/bookkeeping overhead for big terminologies (SNOMED CT, LOINC) at the cost of peak memory. |
 | `HTS_IMPORT_LANGUAGES` | (all) | Comma-separated BCP-47 tags restricting which translation languages are imported from multilingual distributions (SNOMED RF2 descriptions, LOINC linguistic variants), e.g. `de,fr-FR`. Matching is BCP-47-aware and *best-tier*: a specific `es-ES` imports only `es-ES` (not the siblings `es-AR`/`es-MX`), while a bare `es` imports every `es-*`. English is always retained. Also available as `--languages` on `hts import`. Changing it re-triggers bootstrap imports of affected files. |
 | `HTS_SNOMED_DEFAULT_EDITION` | 900000000000207008 | SNOMED CT edition, as the SCTID of its module, that answers a request for `http://snomed.info/sct` with no version, `version=current` or a bare release date. The default is the International Edition; `11000274103` is the German edition, for example. See [Editions and releases](#editions-and-releases). |
+| `HTS_SNOMED_ARCHIVE_EDITIONS` | (none) | SNOMED CT editions of archives in `HTS_BOOTSTRAP_DIR` whose edition is not detected correctly, as `<file name>=<module SCTID>` separated by commas, e.g. `es_20250930.zip=449081005`. Archives that are not listed are detected. Changing the entry of an archive re-triggers its bootstrap import. A malformed list stops the startup; a file that the directory does not hold is logged as a warning. See [Editions and releases](#editions-and-releases). |
 
 A terminology operation (`$lookup`, `$validate-code`, `$expand`, `$subsumes`,
 `$translate`, `$closure`, `$batch-validate-code`) is refused with `400` when a
@@ -1118,16 +1120,34 @@ curl -X POST http://localhost:8090/CodeSystem/\$lookup \
 Each SNOMED CT import is stored as its own version, named by its SNOMED CT
 version URI `http://snomed.info/sct/{module}/version/{YYYYMMDD}`. The
 International Edition, national editions, and several releases of each are
-kept side by side, even when two editions share a release date. HTS reads the
-edition from the archive. Files named `*_INT_*` are the International Edition
-(`900000000000207008`). For any other archive, the edition is the extension
-module that owns the most active concepts and descriptions. When detection
-gets it wrong, give the module SCTID with `--edition`:
+kept side by side, even when two editions share a release date.
+
+HTS reads the edition from the archive's Module Dependency reference set. The
+edition is the most dependent extension module, for example `83821000000107`
+for the UK Edition and `449081005` for the Spanish Edition. A module that only
+accompanies a published edition, such as the ICD-10-CM map module of the US
+Edition, is not taken for the edition. A release without extension modules is
+the International Edition (`900000000000207008`), whatever its files are
+called. If the reference set is missing or leaves several modules, the module
+that owns the most active concepts and descriptions is taken, with preference
+for the published editions.
+
+Run the import with `--dry-run` to see the version it would store. If the
+edition is wrong, give the module SCTID with `--edition`. For a directory, give
+it per archive:
 
 ```bash
 hts import ./SnomedCT_GermanyEditionRF2_PRODUCTION_20251115T120000Z.zip \
   --format snomed-rf2 --edition 11000274103
+
+hts import ./snomed-archives/ --edition uk.zip=83821000000107,es.zip=449081005
 ```
+
+For the server's bootstrap directory, set `HTS_SNOMED_ARCHIVE_EDITIONS` to the
+same kind of list. Correcting an edition imports the archive again and stores
+it under the right version, but does not remove the release stored under the
+wrong one: delete that CodeSystem. If the wrong version is also the version of
+an edition you use, import that edition's archive again afterwards.
 
 A requested SNOMED CT version is resolved as follows. This applies to the
 `version` parameter of `$lookup`, `$validate-code` and `$subsumes`, and to
