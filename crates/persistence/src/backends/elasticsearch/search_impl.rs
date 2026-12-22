@@ -71,7 +71,10 @@ fn reject_unsupported_metadata_modifier(query: &SearchQuery) -> StorageResult<()
     // (`code-value-quantity=8302-2`): the builder matched nothing, MongoDB
     // answered 400 (#1236). After the empty-value check, which owns an
     // empty alternative.
-    crate::search::validate_composite_values(query)
+    crate::search::validate_composite_values(query)?;
+    // And a uri or reference `:above` value whose parents, each looked up by
+    // name, would be a list out of proportion to the request (#4000).
+    crate::search::validate_uri_above_values(query)
 }
 
 /// Maximum retry attempts for transient ES search failures (in addition to the
@@ -2206,6 +2209,29 @@ mod tests {
         assert!(message.contains("expects 2"), "{message}");
 
         assert!(reject_unsupported_metadata_modifier(&q("8302-2$gt150")).is_ok());
+    }
+
+    /// #4000: every parent of an `:above` value is one term of the query.
+    #[test]
+    fn an_above_value_past_the_parent_limit_is_refused() {
+        let above = |count| {
+            SearchQuery::new("ValueSet").with_parameter(SearchParameter {
+                name: "url".to_string(),
+                param_type: SearchParamType::Uri,
+                modifier: Some(crate::types::SearchModifier::Above),
+                values: vec![SearchValue::eq(format!(
+                    "http://example.org{}",
+                    "/a".repeat(count)
+                ))],
+                ..Default::default()
+            })
+        };
+        let limit = crate::search::MAX_PARENT_URIS;
+        assert!(reject_unsupported_metadata_modifier(&above(limit)).is_ok());
+        assert!(matches!(
+            reject_unsupported_metadata_modifier(&above(limit + 1)),
+            Err(StorageError::Search(SearchError::QueryParseError { .. }))
+        ));
     }
 
     /// An error body shaped like Elasticsearch's: `top` as the error type,
