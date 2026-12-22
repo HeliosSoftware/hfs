@@ -55,7 +55,8 @@ use super::validate_code::{process_validate_code, process_vs_validate_code};
 /// backend call.  [`MAX_BATCH_RESPONSE_BYTES`] bounds what they add up to.
 pub const MAX_BATCH_ENTRIES: usize = 1000;
 
-/// Most bytes the entries of one `batch-response` may take, as compact JSON.
+/// Most bytes the entries of one batch answer (`POST /` or
+/// `$batch-validate-code`) may take, as compact JSON.
 ///
 /// A `$validate-code` result is about 1 KiB, so a full batch of
 /// [`MAX_BATCH_ENTRIES`] stays far below it.
@@ -67,6 +68,40 @@ pub const MAX_BATCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// One batch runs up to a thousand operations and holds all their results, so
 /// the slots bound what the batches being answered hold between them.
 pub const BATCH_SLOTS: usize = 4;
+
+/// The entries of a batch answer, holding at most
+/// [`MAX_BATCH_RESPONSE_BYTES`] between them.
+pub(crate) struct ResponseEntries {
+    entries: Vec<Value>,
+    bytes: usize,
+}
+
+impl ResponseEntries {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+            bytes: 0,
+        }
+    }
+
+    /// Adds `entry`, or refuses the whole batch with [`HtsError::TooCostly`]
+    /// when the entries would pass the limit.
+    pub(crate) fn push(&mut self, entry: Value) -> Result<(), HtsError> {
+        self.bytes = self.bytes.saturating_add(json_bytes(&entry));
+        if self.bytes > MAX_BATCH_RESPONSE_BYTES {
+            return Err(HtsError::TooCostly(format!(
+                "The batch answers with more than {MAX_BATCH_RESPONSE_BYTES} bytes; \
+                 split it into several smaller batches"
+            )));
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<Value> {
+        self.entries
+    }
+}
 
 // ── Entry dispatch ─────────────────────────────────────────────────────────────
 
@@ -159,8 +194,7 @@ pub async fn batch_handler<B: TerminologyBackend>(
         )));
     }
     let _slot = state.batch_slots().acquire().await?;
-    let mut response_entries: Vec<Value> = Vec::with_capacity(entries.len());
-    let mut response_bytes = 0usize;
+    let mut response_entries = ResponseEntries::with_capacity(entries.len());
 
     for entry in entries {
         // An entry may be answered without ever waiting; without this the
@@ -176,15 +210,7 @@ pub async fn batch_handler<B: TerminologyBackend>(
             }),
             Err(e) => error_entry(&e),
         };
-        response_bytes = response_bytes.saturating_add(json_bytes(&response_entry));
-        if response_bytes > MAX_BATCH_RESPONSE_BYTES {
-            return Err(HtsError::TooCostly(format!(
-                "The batch answers with more than {MAX_BATCH_RESPONSE_BYTES} bytes; \
-                 send its {} entries in several batches",
-                entries.len()
-            )));
-        }
-        response_entries.push(response_entry);
+        response_entries.push(response_entry)?;
     }
 
     // ── Build batch-response Bundle ───────────────────────────────────────────
@@ -194,7 +220,7 @@ pub async fn batch_handler<B: TerminologyBackend>(
         json!({
             "resourceType": "Bundle",
             "type": "batch-response",
-            "entry": response_entries
+            "entry": response_entries.into_vec()
         }),
         format,
     ))

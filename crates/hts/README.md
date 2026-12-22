@@ -459,7 +459,7 @@ VCL implicit ValueSet `url` has its own limit (see
 | Limit | Value | Applies to |
 |---|---|---|
 | Entries of a Bundle | 1000 | `POST /` |
-| Size of the answer's entries | 8 MiB | `POST /`; the whole Bundle is refused |
+| Size of the answer's entries | 8 MiB | `POST /` and `ValueSet/$batch-validate-code`; the whole request is refused |
 | `validation` parameters | 1000 | `ValueSet/$batch-validate-code` |
 | `coding` elements of one CodeableConcept | 100 | every terminology operation |
 | `useSupplement` parameters | 32 | every terminology operation |
@@ -756,7 +756,7 @@ A failed entry carries the status and the `OperationOutcome` that the operation'
 
 At most 4 batches run at once; see the [request limits](#request-limits) for that and for what one entry may hold.
 
-`POST /ValueSet/$batch-validate-code` has the same fixed limit: at most 1000 `validation` parameters per request, otherwise `422` with code `too-costly` before any of them runs.
+`POST /ValueSet/$batch-validate-code` has the same fixed limits: at most 1000 `validation` parameters per request, otherwise `422` with code `too-costly` before any of them runs, and at most 8 MiB of results, otherwise the whole request is refused with the same `422` once it exceeds that. `Accept-Language` sets the display language there too; a `displayLanguage` parameter of the batch or of one `validation` takes precedence.
 
 ```bash
 curl -X POST http://localhost:8090/ \

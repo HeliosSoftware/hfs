@@ -79,7 +79,7 @@ Notable: no CodeSystem instance-level `$validate-code` route.
 | POST | `/ValueSet/$expand` | Params | Expand + inline `valueSet` and full param matrix |
 | GET | `/ValueSet/$validate-code` | – | Membership validation |
 | POST | `/ValueSet/$validate-code` | Params | Coding / CodeableConcept / inline ValueSet |
-| POST | `/ValueSet/$batch-validate-code` | Params | Bulk validation — principal `tx-resource` + repeated `validation` (at most 1000, more → 422 `too-costly`) |
+| POST | `/ValueSet/$batch-validate-code` | Params | Bulk validation — principal `tx-resource` + repeated `validation` (more than 1000, or 8 MiB of results → 422 `too-costly`); honors `Accept-Language` |
 | GET | `/ValueSet/{id}/$expand` | – | Instance expansion |
 | POST | `/ValueSet/{id}/$expand` | Params | Instance expansion |
 | GET | `/ValueSet/{id}/$validate-code` | – | Instance validation |

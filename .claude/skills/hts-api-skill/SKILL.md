@@ -134,7 +134,7 @@ For UI defaults, send `Accept: application/fhir+json` and parse JSON only.
 Explicit `displayLanguage` beats `Accept-Language`. BCP-47 matching runs
 exact → separator-insensitive → primary language. No global English fallback.
 Handlers that honor language: `$lookup`, `$expand`, both `$validate-code`
-variants. `$subsumes`, `$translate`, `$closure`, and `$batch-validate-code`
+variants, `$batch-validate-code`. `$subsumes`, `$translate`, and `$closure`
 do **not** uniformly read the header — set `displayLanguage` explicitly there.
 
 ### 4.4 Compression, body limits, timeouts
@@ -150,8 +150,8 @@ never below `HTS_MAX_EXPANSION_SIZE`). `count` skips the check for flat pages
 which returns the whole tree. A root batch (`POST /`) Bundle with more than
 1000 entries is refused as a whole with 422 `too-costly` (fixed limit), not
 with per-entry outcomes; `$batch-validate-code` does the same past 1000
-`validation` parameters. Also 422 `too-costly`, all fixed: a root batch whose
-answer entries pass 8 MiB, an expansion over 64 MiB, more than 100 `coding`
+`validation` parameters. Also 422 `too-costly`, all fixed: a root batch or
+`$batch-validate-code` whose answer entries pass 8 MiB, an expansion over 64 MiB, more than 100 `coding`
 in a CodeableConcept, 32 `useSupplement`, 256 `property`, 1000 `include` +
 `exclude` entries (64 `valueSet[]` references each) in an inline ValueSet,
 1000 `$translate` matches, and 10,000 children in a `$lookup` that names
@@ -417,9 +417,8 @@ Before requesting review on any `/ui/hts/*` change:
       JSON) handled with a generic banner
 - [ ] `result=false` on `$validate-code` / `$translate` rendered as a neutral
       "no match" state, not an error
-- [ ] `displayLanguage` explicitly sent for `$subsumes`, `$translate`,
-      `$closure`, and `$batch-validate-code` (they do **not** read
-      `Accept-Language` uniformly)
+- [ ] `displayLanguage` explicitly sent for `$subsumes`, `$translate` and
+      `$closure` (they do **not** read `Accept-Language` uniformly)
 - [ ] Tenant + locale propagated to HTS via header or explicit param
 - [ ] Every server-side HTS call is made only for a kind
       `terminology_access::current()` grants the caller (§6.2)
