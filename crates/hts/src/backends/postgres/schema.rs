@@ -247,7 +247,8 @@ CREATE TABLE IF NOT EXISTS concept_closure_stale (
 -- their contents, while newly added files and updated terminology releases are
 -- still picked up. `languages` records the BCP-47 filter that was applied so a
 -- changed HTS_IMPORT_LANGUAGES re-triggers import of affected files, and
--- `snomed_edition` does the same for HTS_SNOMED_ARCHIVE_EDITIONS.
+-- `snomed_edition` does the same for HTS_SNOMED_ARCHIVE_EDITIONS and for the
+-- rules that detect the edition.
 CREATE TABLE IF NOT EXISTS bootstrap_imports (
     path          TEXT PRIMARY KEY,
     content_hash  TEXT NOT NULL,

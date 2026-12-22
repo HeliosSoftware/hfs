@@ -3,7 +3,7 @@
 use clap::Parser;
 use helios_hts::config::{Cli, Command, HtsConfig, ImportArgs, ImportFormat, detect_format};
 use helios_hts::import::{BundleImportBackend, ImportResult, ImportStats, LanguageFilter};
-use helios_hts::snomed_edition::ArchiveEditions;
+use helios_hts::snomed_edition::{ArchiveEditions, is_sctid};
 use helios_persistence::core::database_url::redact_database_url;
 use helios_persistence::tenant::TenantContext;
 use tracing::info;
@@ -418,8 +418,62 @@ struct AppliedOptions {
     /// `HTS_IMPORT_LANGUAGES` in canonical form. Empty = no filtering (a
     /// format without languages, or the allow-all default).
     languages: String,
-    /// The file's entry in `HTS_SNOMED_ARCHIVE_EDITIONS`. Empty = detected.
+    /// For a SNOMED CT archive, its entry in `HTS_SNOMED_ARCHIVE_EDITIONS`, or
+    /// [`detected_edition_marker`] when it has none. Empty for other formats,
+    /// and in rows of an HTS that did not record the detection.
     snomed_edition: String,
+}
+
+/// Recorded as `AppliedOptions.snomed_edition` when the edition was detected.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn detected_edition_marker() -> String {
+    format!(
+        "detected:{}",
+        helios_hts::snomed_edition::DETECTION_REVISION
+    )
+}
+
+/// `true` when the backend holds the SNOMED CT archive under the version this
+/// build detects for it. `false`, after a warning, means that the archive is to
+/// be imported again.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+async fn stored_as_detected(
+    backend: &dyn BundleImportBackend,
+    ctx: &TenantContext,
+    archive: &std::path::Path,
+    languages: &LanguageFilter,
+) -> bool {
+    use helios_hts::import::snomed_rf2::detect_snomed_version;
+    use helios_hts::snomed_edition::SNOMED_URL;
+
+    let check = async {
+        let version = detect_snomed_version(archive, languages).await?;
+        let stored = backend
+            .code_system_version_has_concepts(ctx, SNOMED_URL, &version)
+            .await?;
+        Ok::<_, helios_hts::error::HtsError>((version, stored))
+    };
+    match check.await {
+        Ok((_, true)) => true,
+        Ok((version, false)) => {
+            tracing::warn!(
+                archive = %archive.display(),
+                %version,
+                "the version detected for this SNOMED CT archive is not stored; importing the \
+                 archive again. If an earlier HTS stored it under another version, delete that \
+                 CodeSystem"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                archive = %archive.display(),
+                error = %e,
+                "could not check the edition of a SNOMED CT archive; importing it again"
+            );
+            false
+        }
+    }
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -1223,23 +1277,53 @@ async fn import_directory_files(
                 } else {
                     String::new()
                 },
-                snomed_edition: edition
-                    .filter(|_| format == ImportFormat::SnomedRf2)
-                    .unwrap_or_default()
-                    .to_owned(),
+                snomed_edition: match edition {
+                    _ if format != ImportFormat::SnomedRf2 => String::new(),
+                    Some(edition) => edition.to_owned(),
+                    None => detected_edition_marker(),
+                },
             };
             // Directories (RxNorm RRF) return None and fall through to the
             // metadata-based compute_signature, which is already cheap for them.
             let stat = cheap_file_stat(entry);
 
             match tracker.imported_record(fname).await {
-                Ok(Some(rec)) => {
+                Ok(Some(mut rec)) => {
+                    // An archive whose edition was detected by other rules is
+                    // checked once against what this build detects.
+                    let recheck = edition.is_none()
+                        && rec.applied.snomed_edition != applied.snomed_edition
+                        && !is_sctid(&rec.applied.snomed_edition);
+                    let confirmed =
+                        recheck && stored_as_detected(backend, ctx, entry, languages).await;
+                    if confirmed {
+                        rec.applied.snomed_edition = applied.snomed_edition.clone();
+                    }
                     let fast_match = matches!((stat, rec.mtime_unix), (Some((sz, mt)), Some(rmt))
                         if sz == rec.size_bytes && mt == rmt)
                         && rec.applied == applied;
                     if fast_match {
                         if let Some(standing) = standing_refusals(tracker, fname).await {
                             count_standing_refusals(&mut stats, fname, standing);
+                            if confirmed
+                                && !dry_run
+                                && let Err(e) = tracker
+                                    .record(
+                                        fname,
+                                        &rec.content_hash,
+                                        rec.size_bytes,
+                                        rec.mtime_unix,
+                                        &applied,
+                                    )
+                                    .await
+                            {
+                                tracing::warn!(
+                                    file = fname,
+                                    error = %e,
+                                    "failed to record the checked SNOMED CT edition; the next \
+                                     startup checks it again"
+                                );
+                            }
                             eprintln!(
                                 "[skip] {}/{total} {fname}{suffix}: unchanged since last bootstrap (size+mtime)",
                                 idx + 1
@@ -2099,26 +2183,20 @@ mod tests {
         assert_eq!((imported, skipped), (0, 2), "both files are recorded");
     }
 
-    /// Giving, changing or removing the SNOMED CT edition of an unchanged
-    /// archive imports it again; otherwise the ledger skips it.
-    #[tokio::test]
-    async fn bootstrap_sync_imports_an_archive_again_when_its_edition_changes() {
-        use std::io::Write;
-        const CORE: &str = "900000000000207008";
+    const SNOMED_CORE: &str = "900000000000207008";
 
-        let db = tempfile::NamedTempFile::new().unwrap();
-        let backend = SqliteTerminologyBackend::new(db.path().to_str().unwrap()).unwrap();
-        let ctx = TenantContext::system();
-        let tracker = BootstrapTracker::Sqlite(&backend);
-        let boot = tempfile::tempdir().unwrap();
-        write_bundle(boot.path(), "cs.json", "http://example.org/cs", "1.0.0");
-        let archive = std::fs::File::create(boot.path().join("edition.zip")).unwrap();
-        let mut zip = zip::ZipWriter::new(archive);
+    /// A one-concept SNOMED CT archive of the International Edition.
+    fn write_snomed_archive(path: &std::path::Path) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
         for (kind, row) in [
-            ("Concept", format!("123456001\t20250101\t1\t{CORE}\tx")),
+            (
+                "Concept",
+                format!("123456001\t20250101\t1\t{SNOMED_CORE}\tx"),
+            ),
             (
                 "Description",
-                format!("1\t20250101\t1\t{CORE}\t123456001\ten\t900000000000013009\tFoo\tx"),
+                format!("1\t20250101\t1\t{SNOMED_CORE}\t123456001\ten\t900000000000013009\tFoo\tx"),
             ),
             ("Relationship", String::new()),
         ] {
@@ -2131,6 +2209,88 @@ mod tests {
                 .unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    /// An unchanged archive whose edition an earlier HTS detected is checked
+    /// once: it is imported again only when the version detected now is not
+    /// stored (#4071).
+    #[tokio::test]
+    async fn bootstrap_sync_checks_an_edition_detected_by_an_earlier_hts() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let backend = SqliteTerminologyBackend::new(db.path().to_str().unwrap()).unwrap();
+        let ctx = TenantContext::system();
+        let tracker = BootstrapTracker::Sqlite(&backend);
+        let boot = tempfile::tempdir().unwrap();
+        write_snomed_archive(&boot.path().join("edition.zip"));
+        let core = format!("http://snomed.info/sct/{SNOMED_CORE}/version/20250101");
+        let wrong = "http://snomed.info/sct/11000274103/version/20250101";
+
+        for (step, sql, expected) in [
+            ("first import", "", (1, 0)),
+            ("same rules", "", (0, 1)),
+            (
+                "earlier rules, same edition",
+                "UPDATE bootstrap_imports SET snomed_edition = '' WHERE path = 'edition.zip'",
+                (0, 1),
+            ),
+            (
+                "earlier rules, other edition",
+                "UPDATE bootstrap_imports SET snomed_edition = 'detected:0' \
+                  WHERE path = 'edition.zip'; \
+                 UPDATE code_systems \
+                    SET version = 'http://snomed.info/sct/11000274103/version/20250101' \
+                  WHERE url = 'http://snomed.info/sct';",
+                (1, 0),
+            ),
+            ("checked", "", (0, 1)),
+        ] {
+            backend.pool().get().unwrap().execute_batch(sql).unwrap();
+            let (stats, imported, skipped) = import_directory_files(
+                &backend,
+                &ctx,
+                boot.path(),
+                500,
+                false,
+                &LanguageFilter::default(),
+                &ArchiveEditions::default(),
+                Some(&tracker),
+            )
+            .await
+            .unwrap();
+            assert!(stats.errors.is_empty(), "{step}: {:?}", stats.errors);
+            assert_eq!((imported, skipped), expected, "{step}");
+            let recorded = tracker.imported_record("edition.zip").await.unwrap();
+            assert_eq!(
+                recorded.unwrap().applied.snomed_edition,
+                detected_edition_marker(),
+                "{step}"
+            );
+        }
+
+        for version in [core.as_str(), wrong] {
+            assert!(
+                backend
+                    .code_system_version_has_concepts(&ctx, "http://snomed.info/sct", version)
+                    .await
+                    .unwrap(),
+                "{version}"
+            );
+        }
+    }
+
+    /// Giving, changing or removing the SNOMED CT edition of an unchanged
+    /// archive imports it again; otherwise the ledger skips it.
+    #[tokio::test]
+    async fn bootstrap_sync_imports_an_archive_again_when_its_edition_changes() {
+        const CORE: &str = SNOMED_CORE;
+
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let backend = SqliteTerminologyBackend::new(db.path().to_str().unwrap()).unwrap();
+        let ctx = TenantContext::system();
+        let tracker = BootstrapTracker::Sqlite(&backend);
+        let boot = tempfile::tempdir().unwrap();
+        write_bundle(boot.path(), "cs.json", "http://example.org/cs", "1.0.0");
+        write_snomed_archive(&boot.path().join("edition.zip"));
 
         let stored = || {
             let conn = backend.pool().get().unwrap();
