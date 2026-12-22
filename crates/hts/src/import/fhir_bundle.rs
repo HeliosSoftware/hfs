@@ -1171,10 +1171,78 @@ fn utc_now() -> String {
 /// a CodeSystem, so a 1:1 use of `id` would collide on the PK. Suffixing the
 /// version makes the storage id deterministic per (url, version) without
 /// forcing callers to thread the URL through.
+///
+/// A SNOMED CT edition version URI
+/// (`http://snomed.info/sct/{module}/version/{date}`, see
+/// [`crate::snomed_edition`]) is shortened to `{module}/{date}`, and to the
+/// bare `{date}` for the International Edition. The storage id is repeated as
+/// `system_id` in every concept, hierarchy, closure and full-text row, and
+/// SNOMED CT is the largest system by far, so the 50 constant bytes of the
+/// URI would be paid millions of times per release. The module and the date
+/// are all that tells two such URIs apart. The International form is also the
+/// id such a release had before edition URIs (`snomed-ct|20250101`), which is
+/// the id a migrated row keeps.
 pub(crate) fn storage_id_for(fhir_id: &str, version: Option<&str>) -> String {
+    use crate::snomed_edition::{EditionVersion, INTERNATIONAL_EDITION};
     match version {
-        Some(v) if !v.is_empty() => format!("{fhir_id}|{v}"),
+        Some(v) if !v.is_empty() => match crate::snomed_edition::parse(v) {
+            Some(EditionVersion {
+                module: INTERNATIONAL_EDITION,
+                date: Some(date),
+            }) => format!("{fhir_id}|{date}"),
+            Some(EditionVersion {
+                module,
+                date: Some(date),
+            }) => format!("{fhir_id}|{module}/{date}"),
+            _ => format!("{fhir_id}|{v}"),
+        },
         _ => fhir_id.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod storage_id_tests {
+    use super::storage_id_for;
+
+    #[test]
+    fn storage_id_suffixes_the_version() {
+        assert_eq!(storage_id_for("version", None), "version");
+        assert_eq!(storage_id_for("version", Some("")), "version");
+        assert_eq!(storage_id_for("version", Some("1.0.0")), "version|1.0.0");
+        assert_eq!(
+            storage_id_for("snomed-ct", Some("20250101")),
+            "snomed-ct|20250101"
+        );
+    }
+
+    /// A SNOMED CT edition version URI keeps only its module and date (the
+    /// date alone for the International Edition), so the
+    /// id that every concept and closure row repeats stays short. Two editions
+    /// of one date, and two dates of one edition, still get distinct ids.
+    #[test]
+    fn storage_id_shortens_a_snomed_edition_version_uri() {
+        let int = storage_id_for(
+            "snomed-ct",
+            Some("http://snomed.info/sct/900000000000207008/version/20250101"),
+        );
+        // The International Edition keeps the id it had before edition URIs.
+        assert_eq!(int, "snomed-ct|20250101");
+        let de = storage_id_for(
+            "snomed-ct",
+            Some("http://snomed.info/sct/11000274103/version/20250101"),
+        );
+        let de_newer = storage_id_for(
+            "snomed-ct",
+            Some("http://snomed.info/sct/11000274103/version/20251115"),
+        );
+        assert_eq!(de, "snomed-ct|11000274103/20250101");
+        assert_ne!(de, de_newer);
+        // An edition URI without a release is not a stored version; it is
+        // kept as it is, like any other version string.
+        assert_eq!(
+            storage_id_for("x", Some("http://snomed.info/sct/11000274103")),
+            "x|http://snomed.info/sct/11000274103"
+        );
     }
 }
 

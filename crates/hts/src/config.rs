@@ -147,6 +147,19 @@ pub struct HtsConfig {
     #[arg(long, env = "HTS_IMPORT_LANGUAGES", default_value = "")]
     pub import_languages: String,
 
+    /// SNOMED CT edition that answers requests for `http://snomed.info/sct`
+    /// without a version (and `version=current`), as the SCTID of the
+    /// edition's module: `900000000000207008` is the International Edition,
+    /// `11000274103` the German edition, for instance. Requests that name an
+    /// edition or a release are not affected. See
+    /// [`crate::snomed_edition`].
+    #[arg(
+        long,
+        env = "HTS_SNOMED_DEFAULT_EDITION",
+        default_value = "900000000000207008"
+    )]
+    pub snomed_default_edition: String,
+
     /// Mount the optional HTS administrative UI (crates/hts-ui) at `/ui`.
     ///
     /// On by default, matching HFS's always-on UI, so local dev gets the
@@ -188,6 +201,7 @@ impl fmt::Debug for HtsConfig {
             bootstrap_dir,
             bootstrap_batch_size,
             import_languages,
+            snomed_default_edition,
             ui_enabled,
             api_token,
         } = self;
@@ -210,6 +224,7 @@ impl fmt::Debug for HtsConfig {
             .field("bootstrap_dir", bootstrap_dir)
             .field("bootstrap_batch_size", bootstrap_batch_size)
             .field("import_languages", import_languages)
+            .field("snomed_default_edition", snomed_default_edition)
             .field("ui_enabled", ui_enabled)
             .field("api_token", &api_token.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -249,6 +264,7 @@ impl Default for HtsConfig {
             bootstrap_dir: String::new(),
             bootstrap_batch_size: 5000,
             import_languages: String::new(),
+            snomed_default_edition: crate::snomed_edition::INTERNATIONAL_EDITION.into(),
             ui_enabled: true,
             api_token: None,
         }
@@ -522,6 +538,12 @@ pub struct ImportArgs {
     #[arg(long, env = "HTS_IMPORT_LANGUAGES", default_value = "")]
     pub languages: String,
 
+    /// SNOMED CT edition of the archive, as the SCTID of the edition's module
+    /// (e.g. `11000274103` for the German edition). Detected from the archive
+    /// when omitted. Only for a single `snomed-rf2` archive.
+    #[arg(long)]
+    pub edition: Option<String>,
+
     /// Parse and count resources without writing anything to the database
     #[arg(long)]
     pub dry_run: bool,
@@ -544,6 +566,7 @@ impl fmt::Debug for ImportArgs {
             log_level,
             batch_size,
             languages,
+            edition,
             dry_run,
             verbose,
         } = self;
@@ -558,6 +581,7 @@ impl fmt::Debug for ImportArgs {
             .field("log_level", log_level)
             .field("batch_size", batch_size)
             .field("languages", languages)
+            .field("edition", edition)
             .field("dry_run", dry_run)
             .field("verbose", verbose)
             .finish()
@@ -939,6 +963,7 @@ mod tests {
             log_level: "info".to_string(),
             batch_size: 500,
             languages: String::new(),
+            edition: None,
             dry_run: false,
             verbose: false,
         };
