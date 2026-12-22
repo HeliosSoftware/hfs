@@ -1,4 +1,4 @@
-//! Over-long scalar operation parameters are refused with `400` before any
+//! Over-long or non-primitive scalar operation parameters are refused with `400` before any
 //! cache key, SQL parameter or error message is built from them.
 
 #![cfg(feature = "sqlite")]
@@ -209,6 +209,50 @@ async fn each_operation_refuses_an_array_or_object_under_a_non_string_primitive_
 }
 
 #[tokio::test]
+async fn expand_reads_a_string_under_a_non_string_primitive_key() {
+    let app = seeded_app().await;
+    let expand = async |extra: Value| {
+        let url = json!({"name": "url", "valueUri": bundles::LIMBS_VS_URL});
+        let (status, body) = app
+            .post_fhir("/ValueSet/$expand", parameters(json!([url, extra])))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let contains = body["expansion"]["contains"].as_array().cloned();
+        contains
+            .unwrap_or_default()
+            .iter()
+            .map(|c| c["code"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // `null` carries no value, so this is the unfiltered expansion.
+    let all = expand(json!({"name": "filter", "valueInteger": null})).await;
+    assert!(all.len() > 1, "{all:?}");
+    let filtered = expand(json!({"name": "filter", "valueInteger": "arm"})).await;
+    assert_eq!(filtered, ["arm"]);
+    let paged = expand(json!({"name": "count", "valueInteger": "1"})).await;
+    assert_eq!(paged.len(), 1, "{paged:?}");
+}
+
+#[tokio::test]
+async fn expand_refuses_an_over_long_number() {
+    let app = seeded_app().await;
+    let digits = "1".repeat(MAX_SCALAR_PARAM_BYTES + 1);
+    for key in ["valueInteger", "valueDecimal"] {
+        // Raw text: `json!` cannot build a number this long.
+        let body = format!(
+            r#"{{"resourceType": "Parameters", "parameter": [
+                {{"name": "url", "valueUri": "{}"}},
+                {{"name": "filter", "{key}": {digits}}}
+            ]}}"#,
+            bundles::LIMBS_VS_URL
+        );
+        let (status, body) = app.post_fhir("/ValueSet/$expand", body).await;
+        assert_refused(status, &body, "filter", key);
+    }
+}
+
+#[tokio::test]
 async fn query_string_parameters_are_refused_too() {
     let app = seeded_app().await;
     let long = too_long();
@@ -378,6 +422,28 @@ async fn batch_validate_refuses_a_top_level_scalar_and_reports_an_item_scalar() 
     let item = &body["parameter"][0]["resource"];
     assert_eq!(item["resourceType"], "OperationOutcome", "{body}");
     assert_eq!(item["issue"][0]["code"], "invalid", "{body}");
+
+    let (status, body) = app
+        .post_fhir(
+            "/ValueSet/$batch-validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": bundles::LIMBS_VS_URL},
+                {"name": "validation", "resource": {
+                    "resourceType": "Parameters",
+                    "parameter": [
+                        {"name": "system", "valueUri": bundles::ANATOMY_CS_URL},
+                        {"name": "code", "valueCode": "arm"},
+                        {"name": "display", "valueInteger": ["a"]}
+                    ]
+                }}
+            ])),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let item = &body["parameter"][0]["resource"];
+    assert_eq!(item["resourceType"], "OperationOutcome", "{body}");
+    let text = item["issue"][0]["details"]["text"].as_str();
+    assert!(text.is_some_and(|t| t.contains("'display'")), "{body}");
 }
 
 /// A VCL implicit value set URL whose expression is `terms` copies of

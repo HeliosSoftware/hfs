@@ -442,12 +442,17 @@ Options:
 
 A terminology operation (`$lookup`, `$validate-code`, `$expand`, `$subsumes`,
 `$translate`, `$closure`, `$batch-validate-code`) is refused with `400` when a
-parameter name or a scalar parameter value is longer than 8192 bytes. This
-limit is fixed. It applies to POST bodies and query strings, and to the
-strings inside a `valueCoding` or `valueCodeableConcept`. Inline resources
-(`valueSet`, `tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a
-VCL implicit ValueSet `url` has its own limit (see
+parameter name or a scalar parameter value is longer than 8192 bytes; a number
+counts with every digit it is written with. This limit is fixed. It applies to
+POST bodies and query strings, and to the strings and numbers inside a
+`valueCoding`, `valueCodeableConcept` or `part`. Inline resources (`valueSet`,
+`tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a VCL implicit
+ValueSet `url` has its own limit (see
 [Expand a VCL expression](#expand-a-vcl-expression)).
+
+These operations also refuse with `400` a `valueInteger`, `valueBoolean` or
+`valueDecimal` that carries an array or an object. A JSON string there is read
+as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 
 <a id="closure-limits"></a>A `ConceptMap/$closure` request may carry at most 1000 `concept` parameters, and its answer may hold at most 50,000 `target` entries over all code systems; more of either is refused with `422` and an OperationOutcome with code `too-costly`. The answer is kept as positions among the input codes and written once into the response buffer, rather than built as a JSON tree first.
 
