@@ -2868,7 +2868,7 @@ async fn pg_expand_vs_reference(
     contained: &[serde_json::Value],
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     if visited.contains(ref_url) {
-        return Err(HtsError::VsInvalid(format!(
+        return Err(HtsError::CyclicValueSet(format!(
             "Cyclic reference detected when excluding {ref_url} via [{ref_url}]"
         )));
     }
@@ -3671,15 +3671,15 @@ mod regex_filter_tests {
         assert!(code.matches(&regex, "aa", Some(long), Some(long)).unwrap());
         assert!(matches!(
             code.matches(&regex, long, None, None),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
         assert!(matches!(
             RegexFilterTarget::Display.matches(&regex, "aa", Some(long), None),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
         assert!(matches!(
             RegexFilterTarget::Property.matches(&regex, "aa", None, Some(long)),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
 
         let rows: Vec<(String, Option<String>, Option<String>)> = vec![
@@ -3688,7 +3688,7 @@ mod regex_filter_tests {
         ];
         assert!(matches!(
             matched(&rows, &regex, code),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
     }
 

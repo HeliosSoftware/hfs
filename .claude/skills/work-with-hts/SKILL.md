@@ -62,7 +62,9 @@ When `HTS_BOOTSTRAP_DIR` points at a directory, HTS synchronizes recognized file
 
 `ConceptMap/$closure` limits (fixed, no env var): at most 1000 `concept` parameters per request and 50,000 `target` entries per answer, otherwise 422 `too-costly`; at most 8 answers are built at once on either backend, a request waiting up to 5 s for a slot and then getting 503 with `Retry-After: 5` and an OperationOutcome `throttled` (`ClosureSlots` in `crates/hts/src/operations/closure.rs`, `AppState::with_closure_slots`). The answer is a typed `ClosureConceptMap` (`crates/hts/src/types.rs`) serialized straight into the response buffer, not a `serde_json::Value` tree.
 
-`POST /` batch limit (fixed, no env var): a Bundle may carry at most 1000 entries (`MAX_BATCH_ENTRIES` in `crates/hts/src/operations/batch.rs`); more is refused as a whole, before any entry runs, with 422 `too-costly` rather than per-entry outcomes.
+`POST /` batch limit (fixed, no env var): a Bundle may carry at most 1000 entries (`MAX_BATCH_ENTRIES` in `crates/hts/src/operations/batch.rs`); more is refused as a whole, before any entry runs, with 422 `too-costly` rather than per-entry outcomes. The cap bounds the number of entries, not the size of each result. An `entry` that is not an array is 400. `$batch-validate-code` has the same cap on `validation` parameters (`MAX_BATCH_VALIDATIONS` in `batch_validate.rs`).
+
+Error mapping: `HtsError::status()`, `issue_code()` and `to_outcome()` in `crates/hts/src/error.rs` are the only place a variant becomes a status, an issue code and an OperationOutcome; the direct endpoints and the `POST /` entries share them. Use `ExpansionTooCostly` for a limit on evaluating a ValueSet (it carries the `VALUESET_TOO_COSTLY` message id) and `TooCostly` for a limit on the request itself.
 
 `$translate` without `url` answers only from the matching ConceptMaps of the strongest authority rank (#3225): when a map owned by its package or written by a native importer (`authority_rank` 0; the SNOMED CT association-refset maps are ranked this way) matches, maps of unknown provenance (`/import`, CRUD, CLI bundles; a `NULL` rank counts as unknown) add no targets. That hides a local map from the same code to another code system too: pass `targetSystem` or `url` to reach it. With `url`, only that map answers. See `crates/hts/docs/ig-publisher-compatibility.md` §2a.
 
@@ -120,7 +122,7 @@ Spec: <https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html> (CI build 0.1.0, sti
 | `^(vs)` | `include.valueSet` | supported; stored ValueSets, cycle detection in the backend |
 | `!!<`, `?`, `.` (of), `^{filter…}`, `prop^URI` | — | parsed, then 501 |
 
-Known limits: `$validate-code` on a VCL set expands it fully, so large sets (e.g. `(sct)<<404684003`) return 422 `too-costly` at the default `HTS_MAX_EXPANSION_SIZE` (3500); that inline path ignores `tx-resource`, version pins and `activeOnly`; an unloaded system gives 404 rather than `result=false`; include cycles give warning+empty on SQLite but `VsInvalid` on PostgreSQL. VCL is not advertised in `/metadata` (the IG `capterms.json` fixture expects exactly 12 `expansion.parameter` entries) and has no HTS UI entry yet.
+Known limits: `$validate-code` on a VCL set expands it fully, so large sets (e.g. `(sct)<<404684003`) return 422 `too-costly` at the default `HTS_MAX_EXPANSION_SIZE` (3500); that inline path ignores `tx-resource`, version pins and `activeOnly`; an unloaded system gives 404 rather than `result=false`; include cycles give warning+empty on SQLite but `CyclicValueSet` (422) on PostgreSQL. VCL is not advertised in `/metadata` (the IG `capterms.json` fixture expects exactly 12 `expansion.parameter` entries) and has no HTS UI entry yet.
 
 ## HFS Integration
 

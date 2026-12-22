@@ -497,6 +497,7 @@ mod tests {
         assert_eq!(resp.status(), 422);
         let json = body_json(resp).await;
         assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+        assert!(!json.to_string().contains("VALUESET_TOO_COSTLY"), "{json}");
     }
 
     /// At the cap the request is served, with one walk per distinct code.
@@ -577,6 +578,7 @@ mod tests {
         let json = body_json(resp).await;
         assert_eq!(json["resourceType"], "OperationOutcome", "{json}");
         assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+        assert!(!json.to_string().contains("VALUESET_TOO_COSTLY"), "{json}");
     }
 
     /// One code fewer and the same hierarchy is answered in full.

@@ -149,7 +149,8 @@ never below `HTS_MAX_EXPANSION_SIZE`). `count` skips the check for flat pages
 (a `count` above the limit is lowered to it) but not for `hierarchical=true`,
 which returns the whole tree. A root batch (`POST /`) Bundle with more than
 1000 entries is refused as a whole with 422 `too-costly` (fixed limit), not
-with per-entry outcomes.
+with per-entry outcomes; `$batch-validate-code` does the same past 1000
+`validation` parameters.
 
 ### 4.5 Error model — always parse OperationOutcome
 
@@ -163,7 +164,11 @@ with per-entry outcomes.
 | `VsInvalid` | 400 | `invalid` |
 | `Conflict` | 409 | `conflict` |
 | `PreconditionFailed` | 412 | `conflict` |
-| `TooCostly` | 422 | `too-costly` |
+| `InvalidDisplayLanguage` | 400 | `processing` |
+| `CyclicValueSet` | 422 | `processing` |
+| `ExpansionTooCostly` (message id `VALUESET_TOO_COSTLY`) | 422 | `too-costly` |
+| `TooCostly` (request limits: batch entries, `$closure`) | 422 | `too-costly` |
+| `Busy` | 503 | `throttled` |
 | `Internal` | 500 | `exception` |
 | `StorageError` | 500 | `exception` |
 
@@ -172,12 +177,10 @@ package imported) is a 409 `Conflict` whose diagnostics say to publish a new
 package version; an editor should show it as "read-only package content", not
 as a transient failure. `DELETE` of package content is allowed.
 
-Cyclic ValueSet reference → 422 (grouped with `TooCostly`); invalid display
-language, ValueSet-version checks, and unknown CodeSystem-version issues →
-400 (grouped with `InvalidRequest`).
-
-Special IG-compatible variants exist for invalid display language, ValueSet
-version checks, unknown CodeSystem versions, and cyclic ValueSet references.
+The same variant gives the same status and OperationOutcome on a direct
+endpoint, on its `/{id}/` form and in a root batch entry. ValueSet-version
+checks and unknown CodeSystem-version issues of the type-level `$expand` are
+400 with their own IG-compatible outcome shape.
 Pre-handler infrastructure failures (malformed JSON, 408, 413, 415) may
 **not** use the standard OperationOutcome shape — the UI must gracefully
 render both.

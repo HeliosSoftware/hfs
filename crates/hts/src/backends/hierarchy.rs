@@ -40,12 +40,12 @@ pub(crate) type ConceptKey = (String, String, Option<String>);
 /// deterministic regardless of edge storage order.
 ///
 /// A hierarchy deeper than [`MAX_HIERARCHY_DEPTH`] is refused with
-/// [`HtsError::TooCostly`].
+/// [`HtsError::ExpansionTooCostly`].
 ///
 /// A concept is repeated under each of its parents, so the tree can hold far
 /// more nodes than `flat` has concepts: a ladder of two concepts per level
 /// doubles with every level. `max_nodes` bounds the nodes built; one more is
-/// refused with [`HtsError::TooCostly`] before anything further is cloned.
+/// refused with [`HtsError::ExpansionTooCostly`] before anything further is cloned.
 /// `None` builds the whole tree.
 pub(crate) fn nest_expansion(
     flat: Vec<ExpansionContains>,
@@ -117,13 +117,15 @@ impl NodeBudget {
     fn take_one(&mut self) -> Result<(), HtsError> {
         self.built += 1;
         match self.limit {
-            Some(limit) if self.built > u64::from(limit) => Err(HtsError::TooCostly(format!(
-                "The hierarchical expansion has more than {limit} entries, which exceeds the \
+            Some(limit) if self.built > u64::from(limit) => {
+                Err(HtsError::ExpansionTooCostly(format!(
+                    "The hierarchical expansion has more than {limit} entries, which exceeds the \
                  server limit of {limit} (HTS_MAX_EXPANSION_SIZE; the X-TOO-COSTLY-THRESHOLD \
                  header can move it for one request, up to HTS_MAX_EXPANSION_SIZE_CEILING). \
                  A concept is listed under each of its parents; request the expansion \
                  without hierarchical=true to list each concept once"
-            ))),
+                )))
+            }
             _ => Ok(()),
         }
     }
@@ -137,7 +139,7 @@ impl NodeBudget {
 /// nests under each of its parents.
 ///
 /// `path` is also the depth of `key`: the walk stops with
-/// [`HtsError::TooCostly`] before it goes below [`MAX_HIERARCHY_DEPTH`].
+/// [`HtsError::ExpansionTooCostly`] before it goes below [`MAX_HIERARCHY_DEPTH`].
 fn build_subtree(
     key: &ConceptKey,
     items_map: &HashMap<ConceptKey, ExpansionContains>,
@@ -149,7 +151,7 @@ fn build_subtree(
     let mut item = items_map[key].clone();
     if let Some(children) = parent_to_children.get(key) {
         if path.len() >= MAX_HIERARCHY_DEPTH && children.iter().any(|c| !path.contains(c)) {
-            return Err(HtsError::TooCostly(format!(
+            return Err(HtsError::ExpansionTooCostly(format!(
                 "The hierarchy of this expansion is more than {MAX_HIERARCHY_DEPTH} levels deep; \
                  request it without hierarchical=true"
             )));
@@ -352,7 +354,10 @@ mod tests {
         for len in [MAX_HIERARCHY_DEPTH + 2, 50_000] {
             let (nodes, map) = chain(len);
             let err = nest_expansion(nodes, &map, None).expect_err("too deep");
-            assert!(matches!(err, HtsError::TooCostly(_)), "{len}: {err}");
+            assert!(
+                matches!(err, HtsError::ExpansionTooCostly(_)),
+                "{len}: {err}"
+            );
         }
     }
 
@@ -402,7 +407,7 @@ mod tests {
     fn a_poly_hierarchy_past_the_node_limit_is_refused() {
         let (nodes, map) = ladder(4);
         let err = nest_expansion(nodes, &map, Some(29)).expect_err("30 nodes, limit 29");
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err}");
     }
 
     #[test]
@@ -411,7 +416,7 @@ mod tests {
         let (nodes, map) = ladder(40);
         let started = std::time::Instant::now();
         let err = nest_expansion(nodes, &map, Some(3500)).expect_err("far past the limit");
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 

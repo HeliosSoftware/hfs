@@ -66,6 +66,13 @@ const BATCH_INHERITED_KEYS: &[&str] = &[
     "date",
 ];
 
+/// Most `validation` parameters one `$batch-validate-code` request may carry.
+///
+/// Every one produces an output entry, and one without a code never yields to
+/// the runtime, so the request timeout cannot cut the loop short.  The cap
+/// bounds the number of entries, not the size of each result.
+pub const MAX_BATCH_VALIDATIONS: usize = 1000;
+
 /// IG-pinned text for the "no coding/code/codeableConcept supplied" error.
 /// Matches the reference tx.fhir.org behaviour and the IG
 /// `batch/batch-validate-bad-response-bundle.json` fixture (which deliberately
@@ -136,26 +143,17 @@ fn no_code_to_validate_outcome() -> Value {
 }
 
 /// Convert an `HtsError` into an OperationOutcome resource for embedding in a
-/// per-validation slot. Keeps the diagnostic text in the `details.text` field
-/// (where the IG fixtures compare it). A server fault carries
-/// [`crate::error::SERVER_FAULT_MESSAGE`] and its own message goes to the log.
+/// per-validation slot. The text is [`HtsError::client_message`], in the
+/// `details.text` field (where the IG fixtures compare it); the message of a
+/// server fault goes to the log instead.
 fn err_to_outcome(err: &HtsError) -> Value {
     err.log_server_fault();
-    let (severity, code, text) = match err {
-        HtsError::InvalidRequest(m) => ("error", "invalid", m.clone()),
-        HtsError::NotFound(m) => ("error", "not-found", m.clone()),
-        HtsError::VsInvalid(m) => ("error", "invalid", m.clone()),
-        HtsError::Internal(_) | HtsError::StorageError(_) => {
-            ("error", "exception", err.client_message().to_string())
-        }
-        other => ("error", "exception", other.to_string()),
-    };
     json!({
         "resourceType": "OperationOutcome",
         "issue": [{
-            "severity": severity,
-            "code": code,
-            "details": { "text": text }
+            "severity": "error",
+            "code": err.issue_code(),
+            "details": { "text": err.client_message() }
         }]
     })
 }
@@ -202,12 +200,27 @@ fn build_delegated_params(
     out
 }
 
+/// Whether `param` is one coding to validate.
+fn is_validation(param: &Value) -> bool {
+    param.get("name").and_then(|v| v.as_str()) == Some("validation")
+}
+
 /// Process a `$batch-validate-code` request body.
+///
+/// A request with more than [`MAX_BATCH_VALIDATIONS`] `validation` parameters
+/// is refused with [`HtsError::TooCostly`] before any of them runs.
 pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
     super::params::ensure_value_set_scalar_params_within_limit(&params)?;
+    let validations = params.iter().filter(|p| is_validation(p)).count();
+    if validations > MAX_BATCH_VALIDATIONS {
+        return Err(HtsError::TooCostly(format!(
+            "$batch-validate-code accepts at most {MAX_BATCH_VALIDATIONS} validation parameters \
+             per request, got {validations}"
+        )));
+    }
     // A batch-level VCL `url` is translated once into the principal ValueSet
     // that every item validates against.
     let principal_vs = match find_str_param(&params, "url").filter(|u| crate::vcl::is_vcl_url(u)) {
@@ -215,12 +228,9 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
         None => principal_value_set(&params),
     };
 
-    let mut output_validations: Vec<Value> = Vec::new();
+    let mut output_validations: Vec<Value> = Vec::with_capacity(validations);
 
-    for v in params
-        .iter()
-        .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("validation"))
-    {
+    for v in params.iter().filter(|p| is_validation(p)) {
         let v_params: Vec<Value> = v
             .get("resource")
             .and_then(|r| r.get("parameter"))
@@ -301,12 +311,24 @@ mod tests {
             assert!(!text.contains("hts.db"));
             assert!(!text.contains("serialization"));
         }
+    }
 
-        let outcome = err_to_outcome(&HtsError::NotSupported("post-coordination".into()));
-        assert_eq!(
-            outcome["issue"][0]["details"]["text"],
-            "Operation not supported: post-coordination"
-        );
+    #[test]
+    fn a_validation_slot_keeps_the_code_and_message_of_the_error() {
+        for (error, code) in [
+            (HtsError::NotSupported("why".into()), "not-supported"),
+            (HtsError::ExpansionTooCostly("why".into()), "too-costly"),
+            (HtsError::TooCostly("why".into()), "too-costly"),
+            (HtsError::Busy("why".into()), "throttled"),
+            (HtsError::Gone("why".into()), "deleted"),
+            (HtsError::Conflict("why".into()), "conflict"),
+            (HtsError::CyclicValueSet("why".into()), "processing"),
+            (HtsError::VsInvalid("why".into()), "invalid"),
+        ] {
+            let outcome = err_to_outcome(&error);
+            assert_eq!(outcome["issue"][0]["code"], code);
+            assert_eq!(outcome["issue"][0]["details"]["text"], "why");
+        }
     }
 
     fn make_app() -> Router {
@@ -499,6 +521,63 @@ mod tests {
             text.contains("Unable to find code to validate"),
             "expected IG 'Unable to find code…' text, got: {text}"
         );
+    }
+
+    fn validations_without_a_code(n: usize) -> Value {
+        json!({
+            "resourceType": "Parameters",
+            "parameter": vec![json!({"name": "validation"}); n]
+        })
+    }
+
+    #[tokio::test]
+    async fn validations_at_the_cap_are_served() {
+        let body = validations_without_a_code(MAX_BATCH_VALIDATIONS);
+        let resp = post_json(make_app(), body).await;
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        assert_eq!(
+            body["parameter"].as_array().unwrap().len(),
+            MAX_BATCH_VALIDATIONS
+        );
+    }
+
+    #[tokio::test]
+    async fn validations_past_the_cap_are_too_costly() {
+        let body = validations_without_a_code(MAX_BATCH_VALIDATIONS + 1);
+        let resp = post_json(make_app(), body).await;
+        assert_eq!(resp.status(), 422);
+        let body = body_json(resp).await;
+        assert_eq!(body["issue"][0]["code"], "too-costly", "{body}");
+        let text = body["issue"][0]["details"]["text"].as_str().unwrap();
+        assert!(text.contains("at most 1000 validation"), "{text}");
+        assert!(text.contains("got 1001"), "{text}");
+        assert!(!body.to_string().contains("VALUESET_TOO_COSTLY"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_display_language_does_not_leak_a_marker() {
+        // Without a principal ValueSet the item names its own `url`.
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "displayLanguage", "valueCode": "de-"},
+                {"name": "validation", "resource": {
+                    "resourceType": "Parameters",
+                    "parameter": [
+                        {"name": "url", "valueUri": "http://example.org/vs"},
+                        {"name": "coding", "valueCoding": {
+                            "system": "http://hl7.org/fhir/test/CodeSystem/simple",
+                            "code": "code1"
+                        }}
+                    ]
+                }}
+            ]
+        });
+        let body = body_json(post_json(make_app(), body).await).await;
+        let issue = &validation_resource(&body, 0)["issue"][0];
+        assert_eq!(issue["code"], "processing", "{body}");
+        assert_eq!(issue["details"]["text"], "Invalid displayLanguage: 'de-'");
     }
 
     #[tokio::test]

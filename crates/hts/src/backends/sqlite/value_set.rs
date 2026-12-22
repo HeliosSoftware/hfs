@@ -3203,12 +3203,7 @@ fn expand_vs_reference(
             let mut full_chain: Vec<String> = chain.clone();
             full_chain.push(ref_url.to_owned());
             let chain_str = full_chain.join(", ");
-            // Use VsInvalid as the carrier error; the operations layer
-            // recognises the "Cyclic reference detected when excluding"
-            // prefix and rebuilds the OperationOutcome with the
-            // FHIR-spec-compliant issue code (`processing`) and the
-            // VALUESET_CIRCULAR_REFERENCE message-id extension.
-            return Err(HtsError::VsInvalid(format!(
+            return Err(HtsError::CyclicValueSet(format!(
                 "Cyclic reference detected when excluding {origin} via [{chain_str}]"
             )));
         }
@@ -10175,8 +10170,8 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            matches!(err, HtsError::TooCostly(_)),
-            "expected TooCostly, got: {err:?}"
+            matches!(err, HtsError::ExpansionTooCostly(_)),
+            "expected ExpansionTooCostly, got: {err:?}"
         );
     }
 
@@ -10823,7 +10818,7 @@ mod tests {
         };
 
         let err = b.expand(&ctx(), request(Some(true))).await.unwrap_err();
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err}");
 
         let flat = b.expand(&ctx(), request(None)).await.unwrap();
         assert_eq!(flat.total, Some(400));
@@ -11148,7 +11143,7 @@ mod tests {
 
         // Four concepts, limit two, no page size: refused.
         let err = b.expand(&ctx(), request(None)).await.unwrap_err();
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err}");
 
         // The limit applies to what the filter leaves, as it always has.
         let resp = b.expand(&ctx(), request(Some("child"))).await.unwrap();
@@ -12654,13 +12649,13 @@ mod tests {
         let mut concepts = vec![regex_test_concept("aa"), regex_test_concept(&long)];
         assert!(matches!(
             retain_regex_code_matches(&mut concepts, &regex),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
 
         let values = vec![("c1".to_owned(), "aa".to_owned()), ("c2".to_owned(), long)];
         assert!(matches!(
             codes_with_regex_value_match(values, &regex),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
     }
 

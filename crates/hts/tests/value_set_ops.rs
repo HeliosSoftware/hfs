@@ -795,6 +795,11 @@ async fn expand_exceeds_limit_returns_422_too_costly() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let issue_code = body["issue"][0]["code"].as_str().unwrap_or("");
     assert_eq!(issue_code, "too-costly");
+    // The IG `big/expand-no-limit-outcome` fixture compares this id.
+    assert_eq!(
+        body["issue"][0]["extension"][0]["valueString"], "VALUESET_TOO_COSTLY",
+        "{body}"
+    );
 }
 
 /// An app whose configured limit is `limit` and whose header ceiling is

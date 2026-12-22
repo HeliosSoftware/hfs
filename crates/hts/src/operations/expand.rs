@@ -3461,8 +3461,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // emit a 4xx OperationOutcome with VALUESET_VERSION_CHECK / version-error
     // — matches the IG `version/vs-expand-v-w-check` fixture family. We
     // surface this through `HtsError::VsInvalid` with a sentinel prefix that
-    // [`version_check_response`] (registered alongside
-    // [`cyclic_reference_response`]) detects to format the FHIR-spec response
+    // [`version_check_response`] detects to format the FHIR-spec response
     // shape.
     if !check_system_versions.is_empty() {
         for (chk_sys, chk_pat) in &check_system_versions {
@@ -4522,10 +4521,7 @@ pub async fn expand_handler<B: TerminologyBackend>(
             if let Some(resp) = unknown_cs_version_exp_response(&e) {
                 return Ok(resp);
             }
-            match cyclic_reference_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
+            Err(e)
         }
     }
 }
@@ -4555,21 +4551,11 @@ pub async fn get_expand_handler<B: TerminologyBackend>(
             if let Some(resp) = unknown_cs_version_exp_response(&e) {
                 return Ok(resp);
             }
-            match cyclic_reference_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
+            Err(e)
         }
     }
 }
 
-/// If `err` is a `VsInvalid` produced by the cyclic-reference detector in the
-/// SQLite backend (`expand_vs_reference`), build the FHIR-IG-compliant
-/// OperationOutcome that the `big/expand-circle` test fixture expects:
-/// status 422, issue.code=`processing`, tx-issue-type=`vs-invalid`, plus a
-/// `VALUESET_CIRCULAR_REFERENCE` `operationoutcome-message-id` extension.
-/// Returns `None` when the error is not a cycle so the caller falls through
-/// to the generic [`HtsError`] [`IntoResponse`] path.
 /// Sentinel marker prepended to a [`HtsError::VsInvalid`] when an $expand
 /// operation fails the `check-system-version` post-check.  Picked up by
 /// [`version_check_response`] to format the IG-spec OperationOutcome shape.
@@ -4670,36 +4656,6 @@ fn unknown_cs_version_exp_response(err: &HtsError) -> Option<Response> {
         }]
     });
     Some((StatusCode::BAD_REQUEST, Json(body)).into_response())
-}
-
-fn cyclic_reference_response(err: &HtsError) -> Option<Response> {
-    use axum::response::IntoResponse;
-    let HtsError::VsInvalid(msg) = err else {
-        return None;
-    };
-    if !msg.starts_with("Cyclic reference detected when excluding ") {
-        return None;
-    }
-    let body = json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "extension": [{
-                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
-                "valueString": "VALUESET_CIRCULAR_REFERENCE"
-            }],
-            "severity": "error",
-            "code": "processing",
-            "details": {
-                "coding": [{
-                    "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
-                    "code": "vs-invalid"
-                }],
-                "text": msg
-            },
-            "diagnostics": msg
-        }]
-    });
-    Some((StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response())
 }
 
 /// Honour the `X-TOO-COSTLY-THRESHOLD` request header from the IG

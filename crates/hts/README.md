@@ -727,7 +727,11 @@ curl "http://localhost:8090/metadata?mode=terminology"
 
 Unsupported entry operations return a `400` entry-level `OperationOutcome` without failing the overall batch.
 
-A Bundle may carry at most 1000 entries. A Bundle with more is refused as a whole, before any entry runs, with `422` and an OperationOutcome with code `too-costly`; unlike the entry-level `400`s above, no `batch-response` is returned. This limit is fixed.
+A Bundle may carry at most 1000 entries. A Bundle with more is refused as a whole, before any entry runs, with `422` and an OperationOutcome with code `too-costly`; unlike the entry-level `400`s above, no `batch-response` is returned. This limit is fixed. It bounds the number of entries, not the size of each result. An `entry` that is present but is not an array is refused with `400`.
+
+A failed entry carries the status and the `OperationOutcome` that the operation's own endpoint would answer with.
+
+`POST /ValueSet/$batch-validate-code` has the same fixed limit: at most 1000 `validation` parameters per request, otherwise `422` with code `too-costly` before any of them runs.
 
 ```bash
 curl -X POST http://localhost:8090/ \

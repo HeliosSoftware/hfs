@@ -367,7 +367,7 @@ pub struct AppState<B: TerminologyBackend> {
     pub resource_store_pg: Option<Arc<PostgresBackend>>,
 
     /// Maximum number of codes allowed in a single `$expand` response.
-    /// Requests that would exceed this limit receive `HtsError::TooCostly`.
+    /// Requests that would exceed this limit receive `HtsError::ExpansionTooCostly`.
     /// Defaults to `3_500`; override with `HTS_MAX_EXPANSION_SIZE`.
     pub max_expansion_size: u32,
 

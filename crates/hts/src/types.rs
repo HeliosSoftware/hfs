@@ -379,7 +379,7 @@ pub struct ExpandRequest {
     /// Zero-based offset for pagination.
     pub offset: Option<u32>,
     /// Server-side ceiling: if the full (unfiltered) expansion exceeds this
-    /// value the backend returns `HtsError::TooCostly`. `None` means no limit.
+    /// value the backend returns `HtsError::ExpansionTooCostly`. `None` means no limit.
     #[serde(skip)]
     pub max_expansion_size: Option<u32>,
     /// The server's configured expansion limit, which the per-request
