@@ -185,11 +185,16 @@ CREATE TABLE IF NOT EXISTS value_set_expansions (
     code         TEXT NOT NULL,
     display      TEXT,
     version      TEXT,
+    ord          INTEGER,
     PRIMARY KEY (value_set_id, system_url, code)
 );
 -- Legacy installs may have a value_set_expansions table without the `version`
 -- column; add it idempotently so upgrades round-trip.
 ALTER TABLE value_set_expansions ADD COLUMN IF NOT EXISTS version TEXT;
+-- Place of the code in the computed expansion, so that a stored expansion is
+-- paged in the order it was computed in. Rows from before the column have no
+-- place; their expansion is computed and stored again when it is next read.
+ALTER TABLE value_set_expansions ADD COLUMN IF NOT EXISTS ord INTEGER;
 
 -- ── Concept Maps ───────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS concept_maps (

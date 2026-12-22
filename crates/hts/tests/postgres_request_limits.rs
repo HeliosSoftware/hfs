@@ -37,6 +37,11 @@ impl Fixture {
     /// The same in a database of its own: every other backend that starts on a
     /// shared one rebuilds the closures a test leaves missing.
     async fn isolated() -> Self {
+        Self::isolated_with("").await
+    }
+
+    /// [`Self::isolated`] with `options` for `CREATE DATABASE`.
+    async fn isolated_with(options: &str) -> Self {
         let shared = common::pg_http_url().await;
         let db = format!("hts_{}", uuid::Uuid::new_v4().simple());
         let (client, connection) = tokio_postgres::connect(shared, tokio_postgres::NoTls)
@@ -44,7 +49,7 @@ impl Fixture {
             .expect("connect to create a database");
         tokio::spawn(connection);
         client
-            .batch_execute(&format!("CREATE DATABASE {db}"))
+            .batch_execute(&format!("CREATE DATABASE {db} {options}"))
             .await
             .expect("create a database");
         let (base, _) = shared.rsplit_once('/').expect("database URL has a path");
@@ -508,4 +513,130 @@ async fn requests_that_need_a_refused_closure_are_refused() {
     for request in &expansions {
         fixture.expand(request.clone()).await.unwrap();
     }
+}
+
+/// Whatever answers a page (the computation, the stored rows, the memory, or
+/// the closure read directly), it is cut from the same list: following the
+/// pages gives every code once, in the order of the unpaged expansion.
+#[tokio::test]
+async fn every_page_of_an_expansion_comes_from_one_order() {
+    // The closure is read in the order of the database's locale, in which `a`
+    // comes before `B`.
+    let locale = "TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US'";
+    let mut fixture = Fixture::isolated_with(locale).await;
+    let system = fixture.url("order");
+    // Neither in byte order, nor in the order of the locale.
+    let codes = ["z", "B", "a", "a-c", "ab", "C", "1"];
+    let children: Vec<_> = codes.iter().map(|code| json!({"code": code})).collect();
+    fixture
+        .import(
+            json!({"resourceType": "CodeSystem", "url": system, "status": "active",
+            "content": "complete", "concept": [{"code": "root", "concept": children}]}),
+        )
+        .await;
+    let whole = json!({"system": system});
+    let hierarchy = |op: &str| json!({"system": system, "filter": [{"property": "concept", "op": op, "value": "root"}]});
+    let composes = [
+        ("whole", json!({"include": [whole]})),
+        (
+            "twice",
+            json!({"include": [hierarchy("descendent-of"), whole]}),
+        ),
+        ("is-a", json!({"include": [hierarchy("is-a")]})),
+        ("below", json!({"include": [hierarchy("descendent-of")]})),
+    ];
+    let mut requests = vec![(
+        "implicit",
+        ExpandRequest {
+            url: Some(format!("{system}?fhir_vs=isa/root")),
+            ..Default::default()
+        },
+    )];
+    for (name, compose) in &composes {
+        fixture
+            .import(json!({"resourceType": "ValueSet", "url": fixture.url(name),
+                "status": "active", "compose": compose}))
+            .await;
+        requests.push((
+            name,
+            ExpandRequest {
+                url: Some(fixture.url(name)),
+                ..Default::default()
+            },
+        ));
+        if *name != "twice" {
+            requests.push((
+                name,
+                ExpandRequest {
+                    value_set: Some(json!({"resourceType": "ValueSet", "compose": compose})),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    let codes_of = |answer: ExpandResponse| -> Vec<String> {
+        answer.contains.into_iter().map(|c| c.code).collect()
+    };
+    let cached = fixture.backend.clone();
+    // The same without the memory: each page is read from the store.
+    fixture.backend = cached.clone().with_expansion_cache_bytes(0);
+    for (name, request) in requests {
+        let paged = async |backend: &PostgresTerminologyBackend| {
+            let ctx = TenantContext::system();
+            let mut codes = Vec::new();
+            let mut totals = std::collections::HashSet::new();
+            loop {
+                let request = ExpandRequest {
+                    count: Some(1),
+                    offset: Some(codes.len() as u32),
+                    ..request.clone()
+                };
+                let page = backend.expand(&ctx, request).await.unwrap();
+                totals.insert(page.total);
+                if page.contains.is_empty() {
+                    break;
+                }
+                codes.extend(codes_of(page));
+            }
+            let total = Some(codes.len() as u32);
+            assert_eq!(totals, [total].into(), "{name}: {codes:?}");
+            codes
+        };
+        let first = paged(&fixture.backend).await;
+        assert_eq!(first, paged(&cached).await, "{name}, in memory");
+        let unpaged = codes_of(fixture.expand(request.clone()).await.unwrap());
+        assert_eq!(first, unpaged, "{name}, unpaged");
+        assert_eq!(first, paged(&fixture.backend).await, "{name}, again");
+        let distinct: std::collections::HashSet<_> = first.iter().collect();
+        assert_eq!(distinct.len(), first.len(), "{name}: {first:?}");
+        if name == "whole" {
+            assert_eq!(first[1..], codes, "the order of the code system");
+        }
+    }
+
+    // Rows stored before their order was are not served.
+    let sql = "UPDATE value_set_expansions SET ord = NULL";
+    assert!(fixture.sql(sql).await > 0);
+    let request = ExpandRequest {
+        url: Some(fixture.url("whole")),
+        ..Default::default()
+    };
+    let again = codes_of(fixture.expand(request).await.unwrap());
+    assert_eq!(again[1..], codes);
+}
+
+/// The setting reaches the cache: with no bytes, nothing is kept.
+#[tokio::test]
+async fn an_expansion_cache_without_bytes_keeps_nothing() {
+    let mut fixture = Fixture::new().await;
+    fixture.backend = fixture.backend.clone().with_expansion_cache_bytes(0);
+    let request = fixture.whole_system(1);
+    assert_eq!(
+        fixture.expand(request.clone()).await.unwrap().total,
+        Some(3)
+    );
+    let sql = "DELETE FROM concepts USING code_systems s
+                WHERE system_id = s.id AND s.url = '{base}cs' AND code = 'c'";
+    assert_eq!(fixture.sql(sql).await, 1);
+    assert_eq!(fixture.expand(request).await.unwrap().total, Some(2));
 }

@@ -45,6 +45,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::backends::hierarchy::ConceptKey;
+use crate::backends::keep_first_of_each_code;
 use crate::backends::sha256_hex;
 use crate::ecl;
 use crate::error::HtsError;
@@ -943,7 +944,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             // Stored intensional VS + text filter uses the
                             // same FTS-first path as inline compose. Avoids full ECL
                             // materialisation and concept-id ordering on filtered typeahead.
-                            let codes = if let Some(filter) = req.filter.as_deref() {
+                            let mut codes = if let Some(filter) = req.filter.as_deref() {
                                 if let Some(compose_str) = compose_json.as_deref() {
                                     if let Some(compose) =
                                         serde_json::from_str::<serde_json::Value>(compose_str)
@@ -1009,6 +1010,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 && req.default_value_set_versions.is_empty()
                                 && !multi_version
                             {
+                                keep_first_of_each_code(&mut codes);
                                 populate_cache(&conn, &vs_id, &codes)?;
                             }
                             codes
@@ -2426,7 +2428,10 @@ fn resolve_value_set_versioned(
 
 /// Fetch all cached expansion entries for `vs_id`.
 ///
-/// Returns an empty vec when no cached entries exist (cache miss).
+/// Returns an empty vec when no cached entries exist (cache miss). The rows
+/// were inserted in the order the expansion was computed in, and `rowid`
+/// keeps it: the first page of a ValueSet comes from the computed list and the
+/// next ones from here.
 ///
 /// The `version` column is read alongside (system, code, display) so the
 /// validate-code path can return the correct CodeSystem version when echoing
@@ -2439,7 +2444,7 @@ fn fetch_cache(conn: &Connection, vs_id: &str) -> Result<Vec<ExpansionContains>,
         "SELECT system_url, code, display, version
              FROM value_set_expansions
              WHERE value_set_id = ?1
-             ORDER BY system_url, code",
+             ORDER BY rowid",
     ) {
         Ok(s) => s,
         // Legacy schema without the `version` column: silently fall back to
@@ -2481,7 +2486,7 @@ fn fetch_cache_legacy(conn: &Connection, vs_id: &str) -> Result<Vec<ExpansionCon
             "SELECT system_url, code, display
              FROM value_set_expansions
              WHERE value_set_id = ?1
-             ORDER BY system_url, code",
+             ORDER BY rowid",
         )
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -10665,6 +10670,41 @@ mod tests {
     }
 
     // ── hierarchical expansion ────────────────────────────────────────────────
+
+    /// The first page of a stored ValueSet is cut from the computed expansion
+    /// and the next ones from the stored rows: one order, no code twice.
+    #[tokio::test]
+    async fn the_pages_of_a_stored_value_set_share_one_order() {
+        let b = backend();
+        let include = serde_json::json!({"system": "http://x/cs"});
+        let bundle = serde_json::json!({"resourceType": "Bundle", "type": "collection", "entry": [
+            {"resource": {"resourceType": "CodeSystem", "url": "http://x/cs", "status": "active",
+                "content": "complete", "concept": [{"code": "z"}, {"code": "a"}, {"code": "m"}]}},
+            {"resource": {"resourceType": "ValueSet", "url": "http://x/vs", "status": "active",
+                "compose": {"include": [include, include]}}}
+        ]});
+        b.import_bundle(&ctx(), bundle.to_string().as_bytes())
+            .await
+            .unwrap();
+        let mut codes = Vec::new();
+        for offset in 0..4 {
+            let page = b
+                .expand(
+                    &ctx(),
+                    ExpandRequest {
+                        url: Some("http://x/vs".into()),
+                        count: Some(1),
+                        offset: Some(offset),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.total, Some(3), "offset {offset}");
+            codes.extend(page.contains.into_iter().map(|c| c.code));
+        }
+        assert_eq!(codes, ["z", "a", "m"]);
+    }
 
     /// Bundle with a CodeSystem that has a 2-level hierarchy (parent → child1, child2).
     fn bundle_with_hierarchy() -> &'static str {

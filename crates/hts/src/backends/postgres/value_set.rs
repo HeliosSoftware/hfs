@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::backends::hierarchy::ConceptKey;
+use crate::backends::keep_first_of_each_code;
 use crate::backends::response_cache::{ResponseCache, cache_key, recall, remember, response_cache};
 use crate::error::HtsError;
 use crate::state::CacheCost;
@@ -549,7 +550,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                     return Ok(cached);
                                 }
                             }
-                            let codes = compute_expansion(
+                            let mut codes = compute_expansion(
                                 client,
                                 compose_json.as_deref(),
                                 &req.force_system_versions,
@@ -558,6 +559,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 load_limit,
                             )
                             .await?;
+                            if !bypass_persistent_cache {
+                                keep_first_of_each_code(&mut codes);
+                            }
                             // An expansion that is refused below is not
                             // written either.
                             let answered =
@@ -1878,14 +1882,21 @@ async fn fetch_cache(
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let rows = client
         .query(
-            "SELECT system_url, code, display, version
+            "SELECT system_url, code, display, version, ord
              FROM value_set_expansions
              WHERE value_set_id = $1
-             ORDER BY system_url, code",
+             ORDER BY ord NULLS FIRST",
             &[&vs_id],
         )
         .await
         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    // Stored before the order was: a miss, so that it is stored again.
+    if rows
+        .first()
+        .is_some_and(|row| row.get::<_, Option<i32>>(4).is_none())
+    {
+        return Ok(Vec::new());
+    }
 
     Ok(rows
         .into_iter()
@@ -2483,7 +2494,8 @@ async fn compute_expansion_inner_body(
                                FROM concept_hierarchy h
                                JOIN concepts c
                                  ON c.system_id = h.system_id AND c.code = h.child_code
-                              WHERE h.system_id = $1 AND h.parent_code = $2",
+                              WHERE h.system_id = $1 AND h.parent_code = $2
+                              ORDER BY c.id",
                             &[&system_id, &parent_code],
                         )
                         .await
@@ -3002,6 +3014,24 @@ async fn apply_compose_filters_pg(
         .collect();
     let filters: &[serde_json::Value] = &filters_owned;
 
+    // One hierarchy filter alone stays in the order the closure is read in:
+    // pages of such an expansion are also read straight from the closure, in
+    // the database's collation, which need not order codes by their bytes.
+    if let [f] = filters {
+        let op = f["op"].as_str().unwrap_or("");
+        let value = f["value"].as_str().unwrap_or("");
+        if matches!(op, "is-a" | "descendent-of") {
+            let matches = pg_filter_is_a(client, system_url, system_id, value).await?;
+            return Ok(Some(
+                matches
+                    .into_iter()
+                    .filter(|(code, _)| op == "is-a" || code != value)
+                    .map(|(code, display)| filter_match(system_url, code, display))
+                    .collect(),
+            ));
+        }
+    }
+
     let mut result: Option<HashSet<String>> = None;
     let mut display_map: HashMap<String, Option<String>> = HashMap::new();
 
@@ -3125,22 +3155,27 @@ async fn apply_compose_filters_pg(
         .into_iter()
         .map(|code| {
             let display = display_map.get(&code).cloned().unwrap_or(None);
-            ExpansionContains {
-                system: system_url.to_owned(),
-                version: None,
-                code,
-                display,
-                is_abstract: None,
-                inactive: None,
-                designations: vec![],
-                properties: vec![],
-                extensions: vec![],
-                contains: vec![],
-            }
+            filter_match(system_url, code, display)
         })
         .collect();
     out.sort_by(|a, b| a.code.cmp(&b.code));
     Ok(Some(out))
+}
+
+/// A concept of `system_url` that a filter matched.
+fn filter_match(system_url: &str, code: String, display: Option<String>) -> ExpansionContains {
+    ExpansionContains {
+        system: system_url.to_owned(),
+        version: None,
+        code,
+        display,
+        is_abstract: None,
+        inactive: None,
+        designations: vec![],
+        properties: vec![],
+        extensions: vec![],
+        contains: vec![],
+    }
 }
 
 /// Resolve every concept in `system_id` matching the FHIR property/value
@@ -3287,7 +3322,8 @@ async fn pg_filter_is_a(
             "SELECT c.code, c.display
                FROM concept_closure cc
                JOIN concepts c ON c.system_id = $1 AND c.code = cc.descendant_code
-              WHERE cc.system_id = $1 AND cc.ancestor_code = $2",
+              WHERE cc.system_id = $1 AND cc.ancestor_code = $2
+              ORDER BY cc.descendant_code",
             &[&system_id, &root_code],
         )
         .await
@@ -4121,7 +4157,8 @@ async fn build_hierarchical_expansion(
     crate::backends::hierarchy::nest_expansion(flat, &parent_to_children, max_nodes)
 }
 
-/// Write computed expansion entries into the `value_set_expansions` cache.
+/// Write computed expansion entries into the `value_set_expansions` cache,
+/// with the order they were computed in.
 ///
 /// Uses a transaction so the DELETE+INSERTs are atomic: without it, another
 /// connection running `write_value_set` (which also DELETEs expansion rows
@@ -4165,10 +4202,12 @@ async fn populate_cache(
         }
 
         tx.execute(
-            "INSERT INTO value_set_expansions (value_set_id, system_url, code, display, version)
-             SELECT $1, sys, code, display, version
+            "INSERT INTO value_set_expansions
+                 (value_set_id, system_url, code, display, version, ord)
+             SELECT $1, sys, code, display, version, ord::integer
              FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])
-                  AS t(sys, code, display, version)
+                  WITH ORDINALITY AS t(sys, code, display, version, ord)
+             ORDER BY ord
              ON CONFLICT DO NOTHING",
             &[&vs_id, &systems, &codes_arr, &displays, &versions],
         )

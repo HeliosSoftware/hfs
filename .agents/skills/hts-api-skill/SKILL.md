@@ -158,7 +158,7 @@ in a CodeableConcept, 32 `useSupplement`, 256 `property`, 1000 `include` +
 `child` (without a `property` list the first 10,000 are returned). A code
 system whose hierarchy was too large to index (over 200,000,000
 ancestor-descendant pairs) gives the same 422, with its name in the text, for
-`$subsumes` and hierarchy filters that need the index. At most 4
+`$subsumes` and hierarchy filters that need the index. At most 16
 root batches and `$batch-validate-code` requests run at once (`HTS_BATCH_SLOTS`); the next ones
 wait 5 s and then get 503 `throttled` with `Retry-After: 5`.
 

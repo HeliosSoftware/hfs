@@ -407,6 +407,13 @@ impl PostgresTerminologyBackend {
         self
     }
 
+    /// Replaces how many bytes of computed ValueSet expansions are kept in
+    /// memory. One expansion may take half of them. The default is 1 GiB.
+    pub fn with_expansion_cache_bytes(mut self, bytes: usize) -> Self {
+        self.inline_compose_cache = ExpansionCache::with_budget(bytes);
+        self
+    }
+
     /// Replaces how many `concept_closure` rows an import, or the finalization
     /// of one, may give a code system before it is refused with
     /// [`HtsError::TooCostly`]. The default is 200,000,000.

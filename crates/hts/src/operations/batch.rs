@@ -66,8 +66,10 @@ pub const MAX_BATCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// once, unless `HTS_BATCH_SLOTS` says otherwise.
 ///
 /// One batch runs up to a thousand operations and holds all their results, so
-/// the slots bound what the batches being answered hold between them.
-pub const BATCH_SLOTS: usize = 4;
+/// the slots bound what the batches being answered hold between them: 128 MiB
+/// of results at most. With 4 slots, 16 clients that send batches of 500
+/// ValueSet validations had a third or more of them refused.
+pub const BATCH_SLOTS: usize = 16;
 
 /// The entries of a batch answer, holding at most
 /// [`MAX_BATCH_RESPONSE_BYTES`] between them.

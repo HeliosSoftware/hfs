@@ -163,7 +163,9 @@ async fn run_server(config: HtsConfig) -> anyhow::Result<()> {
 async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
     use helios_persistence::backends::postgres::PostgresBackend;
 
-    let backend = PostgresTerminologyBackend::new(&config.database_url).await?;
+    let backend = PostgresTerminologyBackend::new(&config.database_url)
+        .await?
+        .with_expansion_cache_bytes(config.expansion_cache_bytes);
 
     // The server is not listening yet, so no request waits on the bootstrap
     // import or its closure rebuild: run them without the statement timeout.

@@ -175,6 +175,20 @@ pub(crate) fn cache_key_fits<K: CacheKeyBytes>(key: &K) -> bool {
     key.key_bytes() <= BACKEND_CACHE_MAX_KEY_BYTES
 }
 
+/// Drops the repeats of a code that several includes select, as storing the
+/// expansion does: the pages and the total must not depend on whether it was
+/// computed or read back.
+pub(crate) fn keep_first_of_each_code(codes: &mut Vec<crate::types::ExpansionContains>) {
+    let mut seen: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::with_capacity(codes.len());
+    let first: Vec<bool> = codes
+        .iter()
+        .map(|c| seen.insert((&c.system, &c.code)))
+        .collect();
+    let mut first = first.into_iter();
+    codes.retain(|_| first.next().unwrap_or(true));
+}
+
 /// Hex SHA-256 of `data`, for a cache key that stands for a request body or a
 /// set of parameters. The key is all that identifies the cached answer, so
 /// the hash must not let a caller craft a second input with the same key.

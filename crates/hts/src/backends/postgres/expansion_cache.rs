@@ -12,15 +12,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::OnceCell;
 
 use crate::backends::response_cache::{ResponseCache, recall};
+use crate::config::DEFAULT_EXPANSION_CACHE_BYTES;
 use crate::error::HtsError;
-use crate::state::BoundedCache;
+use crate::state::{BoundedCache, CacheCost};
 use crate::types::ExpansionContains;
 
 /// Most expansions kept.
 const MAX_ENTRIES: usize = 16_384;
-
-/// Bytes the kept expansions may hold together.
-const BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 type Codes = Arc<Vec<ExpansionContains>>;
 type Cell = Arc<OnceCell<Codes>>;
@@ -36,15 +34,16 @@ pub(crate) struct ExpansionCache {
 
 impl ExpansionCache {
     pub(super) fn new() -> Self {
-        Self::with_budget(BUDGET_BYTES)
+        Self::with_budget(DEFAULT_EXPANSION_CACHE_BYTES)
     }
 
-    fn with_budget(bytes: usize) -> Self {
+    /// One expansion may take half of `bytes`, so that a single huge one does
+    /// not empty the cache for itself.
+    pub(super) fn with_budget(bytes: usize) -> Self {
         Self {
-            ready: Arc::new(std::sync::RwLock::new(BoundedCache::new(
-                MAX_ENTRIES,
-                bytes,
-            ))),
+            ready: Arc::new(std::sync::RwLock::new(
+                BoundedCache::new(MAX_ENTRIES, bytes).with_max_value_bytes(bytes / 2),
+            )),
             in_flight: Arc::default(),
         }
     }
@@ -57,7 +56,7 @@ impl ExpansionCache {
     /// The expansion for `key`: kept, being computed by another request, or
     /// computed here by `compute`. It is kept however many codes it holds, so
     /// that the pages of a large one share one computation, unless it takes
-    /// more bytes than [`BoundedCache`] admits for one entry.
+    /// more than half of the cache's bytes.
     ///
     /// An error is answered to the request that ran into it; one waiting for
     /// the same key then computes for itself.
@@ -85,16 +84,28 @@ impl ExpansionCache {
             .await?
             .clone();
         if computed {
-            // A cell `clear` has dropped was computed from content that has
-            // changed since.
-            let in_flight = self.in_flight();
-            if in_flight.get(key).is_some_and(|c| Arc::ptr_eq(c, &cell))
-                && let Ok(mut ready) = self.ready.write()
-            {
-                ready.insert(key.to_owned(), Arc::clone(&codes));
-            }
+            // Measured before and freed after the locks: both walk every code
+            // of an expansion, and all requests go through these locks.
+            let bytes = codes.cache_cost();
+            let evicted = self.keep(key, &cell, &codes, bytes);
+            drop(evicted);
         }
         Ok(codes)
+    }
+
+    /// Keeps `codes`, computed in `cell`, and returns what made room for it.
+    fn keep(&self, key: &str, cell: &Cell, codes: &Codes, bytes: usize) -> Vec<(String, Codes)> {
+        // A cell `clear` has dropped was computed from content that has
+        // changed since.
+        let in_flight = self.in_flight();
+        if in_flight.get(key).is_some_and(|c| Arc::ptr_eq(c, cell))
+            && let Ok(mut ready) = self.ready.write()
+        {
+            return ready
+                .insert_measured(key.to_owned(), Arc::clone(codes), bytes)
+                .1;
+        }
+        Vec::new()
     }
 
     /// Drops every expansion, including those still being computed.
@@ -139,7 +150,6 @@ impl Drop for Waiting<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::CACHE_MAX_VALUE_BYTES;
     use crate::types::ExpansionContainsDesignation;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -176,8 +186,8 @@ mod tests {
         };
         for (key, expansion, kept) in [
             ("many codes", codes(20_000), true),
-            ("fits", sized(CACHE_MAX_VALUE_BYTES / 2), true),
-            ("larger", sized(CACHE_MAX_VALUE_BYTES), false),
+            ("large code system", codes(500_000), true),
+            ("larger", sized(DEFAULT_EXPANSION_CACHE_BYTES / 2), false),
         ] {
             let size = expansion.len();
             let answer = cache

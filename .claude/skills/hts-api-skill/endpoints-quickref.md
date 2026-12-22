@@ -28,7 +28,7 @@ Route count: **42**
 | GET | `/health` | – | json-only | Process health | Always 200; does **not** check database |
 | GET | `/metadata` | – | +xml | CapabilityStatement | `mode=terminology` → TerminologyCapabilities; other values fall back to CapabilityStatement |
 | GET | `/metrics` | – | text/plain | Prometheus text | 503 with plain-text body if recorder skipped |
-| POST | `/` | Bundle | +xml | Root batch/transaction | Accepts `batch` / `transaction`; **not atomic**; only three entry URLs supported (see below); more than 1000 entries or 8 MiB of results → whole request 422 `too-costly`; 4 at once (`HTS_BATCH_SLOTS`), else 503; `entry` not an array → 400 |
+| POST | `/` | Bundle | +xml | Root batch/transaction | Accepts `batch` / `transaction`; **not atomic**; only three entry URLs supported (see below); more than 1000 entries or 8 MiB of results → whole request 422 `too-costly`; 16 at once (`HTS_BATCH_SLOTS`), else 503; `entry` not an array → 400 |
 | POST | `/import` | Raw JSON Bundle | json-only | FHIR Bundle import | Returns non-FHIR JSON summary; 200 / 202 / 207 / 400 / 500, and 422 (nothing imported) for a code system hierarchy too large to index |
 
 Root batch entry `request.url` values recognized:

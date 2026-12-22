@@ -111,13 +111,15 @@ pub(crate) fn json_cost(value: &serde_json::Value) -> usize {
 
 /// Largest key a handler-tier cache admits.
 pub const CACHE_MAX_KEY_BYTES: usize = 16 * 1024;
-/// Largest value a handler-tier cache admits.
+/// Largest value a cache admits unless it sets its own limit with
+/// [`BoundedCache::with_max_value_bytes`].
 pub const CACHE_MAX_VALUE_BYTES: usize = 32 * 1024 * 1024;
 
 /// A map that keeps the bytes it retains within a budget, on top of an
 /// entry-count limit. Keys and values are charged by [`CacheCost`]; a key
-/// above [`CACHE_MAX_KEY_BYTES`], a value above [`CACHE_MAX_VALUE_BYTES`], or
-/// an entry larger than the whole budget is not stored.
+/// above [`CACHE_MAX_KEY_BYTES`], a value above the cache's value limit
+/// ([`CACHE_MAX_VALUE_BYTES`] by default), or an entry larger than the whole
+/// budget is not stored.
 ///
 /// A new key that does not fit makes room by evicting existing entries, one
 /// at a time, until it does. Each victim is drawn uniformly at random from the
@@ -132,10 +134,13 @@ pub const CACHE_MAX_VALUE_BYTES: usize = 32 * 1024 * 1024;
 /// that is always the lowest occupied bucket, so the entries that hash high
 /// are never reached and each new key becomes the next victim.
 pub struct BoundedCache<K, V> {
-    map: IndexMap<K, V>,
+    /// Each value with the bytes its entry is charged: measuring a large
+    /// value again when it leaves would cost as much as when it came.
+    map: IndexMap<K, (V, usize)>,
     bytes: usize,
     budget: usize,
     max_entries: usize,
+    max_value_bytes: usize,
     /// xorshift64 state for picking eviction victims; never zero.
     rng: u64,
 }
@@ -147,10 +152,17 @@ impl<K: Eq + Hash + CacheCost, V: CacheCost> BoundedCache<K, V> {
             bytes: 0,
             budget,
             max_entries,
+            max_value_bytes: CACHE_MAX_VALUE_BYTES,
             // `RandomState` is seeded per instance from the OS, so the
             // victim sequence differs per cache and per process.
             rng: RandomState::new().hash_one(0u8) | 1,
         }
+    }
+
+    /// Replaces how many bytes one value may take.
+    pub fn with_max_value_bytes(mut self, bytes: usize) -> Self {
+        self.max_value_bytes = bytes;
+        self
     }
 
     pub fn get<Q>(&self, key: &Q) -> Option<&V>
@@ -158,7 +170,7 @@ impl<K: Eq + Hash + CacheCost, V: CacheCost> BoundedCache<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.map.get(key)
+        self.map.get(key).map(|(value, _)| value)
     }
 
     /// Store `value` under `key`; `false` when the entry was not admitted. A
@@ -166,44 +178,52 @@ impl<K: Eq + Hash + CacheCost, V: CacheCost> BoundedCache<K, V> {
     /// does not fit evicts existing entries until it does; an entry that
     /// could not fit in an empty cache is refused and evicts nothing.
     pub fn insert(&mut self, key: K, value: V) -> bool {
-        let key_bytes = key.cache_cost();
         let value_bytes = value.cache_cost();
-        if key_bytes > CACHE_MAX_KEY_BYTES || value_bytes > CACHE_MAX_VALUE_BYTES {
-            return false;
+        self.insert_measured(key, value, value_bytes).0
+    }
+
+    /// [`Self::insert`] for a value whose [`CacheCost`] is `value_bytes`, with
+    /// the entries that were evicted for it. When the cache is behind a lock
+    /// and its values are large, measure them before taking the lock and drop
+    /// the evicted ones after releasing it.
+    pub fn insert_measured(&mut self, key: K, value: V, value_bytes: usize) -> (bool, Vec<(K, V)>) {
+        let mut evicted = Vec::new();
+        let key_bytes = key.cache_cost();
+        if key_bytes > CACHE_MAX_KEY_BYTES || value_bytes > self.max_value_bytes {
+            return (false, evicted);
         }
         if self.map.contains_key(&key) {
-            return true;
+            return (true, evicted);
         }
         let cost = key_bytes + value_bytes;
         if self.max_entries == 0 || cost > self.budget {
-            return false;
+            return (false, evicted);
         }
         while self.map.len() >= self.max_entries || self.bytes.saturating_add(cost) > self.budget {
-            if !self.evict_one() {
-                return false;
+            match self.evict_one() {
+                Some(victim) => evicted.push(victim),
+                None => return (false, evicted),
             }
         }
-        self.map.insert(key, value);
+        self.map.insert(key, (value, cost));
         self.bytes += cost;
-        true
+        (true, evicted)
     }
 
     /// Remove one entry chosen uniformly at random and release its charge;
-    /// `false` when the cache is already empty.
-    fn evict_one(&mut self) -> bool {
+    /// `None` when the cache is already empty.
+    fn evict_one(&mut self) -> Option<(K, V)> {
         if self.map.is_empty() {
-            return false;
+            return None;
         }
         // xorshift64; the modulo bias is negligible at these sizes.
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
         let index = (self.rng % self.map.len() as u64) as usize;
-        if let Some((victim, value)) = self.map.swap_remove_index(index) {
-            let freed = victim.cache_cost() + value.cache_cost();
-            self.bytes = self.bytes.saturating_sub(freed);
-        }
-        true
+        let (key, (value, cost)) = self.map.swap_remove_index(index)?;
+        self.bytes = self.bytes.saturating_sub(cost);
+        Some((key, value))
     }
 
     pub fn clear(&mut self) {
@@ -820,8 +840,40 @@ mod bounded_cache_tests {
         assert_eq!((cache.len(), cache.bytes()), (max, cache_bytes(&cache)));
     }
 
+    /// Large values sit behind a shared lock: leaving the cache must neither
+    /// measure one again nor free it there.
+    #[test]
+    fn evicted_entries_are_handed_back_unmeasured() {
+        struct Measured(Arc<AtomicU64>);
+        impl CacheCost for Measured {
+            fn cache_cost(&self) -> usize {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                10
+            }
+        }
+        let measured = Arc::new(AtomicU64::new(0));
+        let mut cache = BoundedCache::<String, _>::new(10, 25);
+        for key in ["a", "b"] {
+            let (kept, evicted) = cache.insert_measured(key.into(), Measured(measured.clone()), 10);
+            assert!(kept && evicted.is_empty());
+        }
+        let (kept, evicted) = cache.insert_measured("c".into(), Measured(measured.clone()), 10);
+        assert!(kept);
+        assert_eq!((evicted.len(), cache.len(), cache.bytes()), (1, 2, 22));
+        assert_eq!(measured.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_cache_can_set_its_own_value_limit() {
+        let large = || Bytes::from(vec![b'x'; CACHE_MAX_VALUE_BYTES + 1]);
+        let cache = || BoundedCache::<String, Bytes>::new(10, usize::MAX);
+        assert!(!cache().insert("k".into(), large()));
+        let mut wider = cache().with_max_value_bytes(CACHE_MAX_VALUE_BYTES + 1);
+        assert!(wider.insert("k".into(), large()));
+    }
+
     fn cache_bytes(cache: &BoundedCache<String, Bytes>) -> usize {
-        cache.map.iter().map(|(k, v)| k.len() + v.len()).sum()
+        cache.map.iter().map(|(k, v)| k.len() + v.0.len()).sum()
     }
 
     #[test]
