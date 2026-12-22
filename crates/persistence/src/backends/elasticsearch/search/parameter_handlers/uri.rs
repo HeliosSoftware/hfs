@@ -38,12 +38,10 @@ pub fn build_clause(param: &SearchParameter, value: &str) -> Option<Value> {
             // :above - Match URIs that are prefixes of the given value
             // This requires checking if the stored URI is a prefix of the search value
             // Use script query or build a set of possible prefixes
-            let prefixes = compute_parent_uris(value);
-            if prefixes.is_empty() {
-                json!({ "term": { "search_params.uri.value": value } })
-            } else {
-                json!({ "terms": { "search_params.uri.value": prefixes } })
-            }
+            // `None` is a value past the limits of `validate_uri_above_values`:
+            // no clause, which the builder refuses (#2510).
+            let prefixes = compute_parent_uris(value)?;
+            json!({ "terms": { "search_params.uri.value": prefixes } })
         }
         _ => {
             // Default: exact match
@@ -97,5 +95,29 @@ mod tests {
         let clause = build_clause(&param, "http://example.org/fhir").unwrap();
         let s = serde_json::to_string(&clause).unwrap();
         assert!(s.contains("prefix"));
+    }
+
+    #[test]
+    fn test_above_looks_up_the_value_and_its_parents() {
+        let param = make_param(Some(SearchModifier::Above));
+        let clause = build_clause(&param, "http://example.org/fhir/a").unwrap();
+        assert_eq!(
+            clause["nested"]["query"]["bool"]["must"][1],
+            json!({ "terms": { "search_params.uri.value": [
+                "http://example.org/fhir/a",
+                "http://example.org/fhir",
+                "http://example.org",
+            ] } })
+        );
+    }
+
+    /// #4000: refused, never answered from a shortened list of parents.
+    #[test]
+    fn test_above_has_no_clause_past_the_parent_limit() {
+        let param = make_param(Some(SearchModifier::Above));
+        let value = |count| format!("http://example.org{}", "/a".repeat(count));
+        let limit = crate::search::MAX_PARENT_URIS;
+        assert!(build_clause(&param, &value(limit)).is_some());
+        assert!(build_clause(&param, &value(limit + 1)).is_none());
     }
 }

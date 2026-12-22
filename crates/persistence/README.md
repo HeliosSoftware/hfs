@@ -461,6 +461,8 @@ other than the common ones.
   query plan when one applies, and otherwise answers 422.
 - **`:above` / `:below`** — two mechanisms (◐ = both, conditional on context): (1) hierarchical
   **URI** prefix matching is native to SQLite, PostgreSQL, and Elasticsearch (no external service);
+  a uri or reference `:above` value with more than 32 parent paths, or longer than 2048 bytes, is
+  refused with a `400` on every backend (#4000);
   (2) **token/code** hierarchy (e.g. `code:below=http://snomed.info/sct|73211009`) is resolved at
   the REST layer — the code and its descendants (`:below`, `is-a`) or ancestors (`:above`,
   `generalizes`) are expanded via the terminology server's `$expand`, then matched as a plain token
