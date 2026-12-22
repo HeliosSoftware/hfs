@@ -462,6 +462,46 @@ pub fn find_resource_param(params: &[Value], name: &str) -> Option<Value> {
         .cloned()
 }
 
+/// Most bytes of parameters shared by all the items of one request, counted
+/// once per item: the items are the `validation` entries of
+/// `$batch-validate-code` or the codings of a CodeableConcept.
+///
+/// Every item reads the shared parameters again, so many items with many
+/// shared parameters cost far more than the size of the request.
+pub const MAX_FAN_OUT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Refuse a request whose `items` read `shared_bytes` each past
+/// [`MAX_FAN_OUT_BYTES`]. See [`shared_param_bytes`].
+///
+/// ## Errors
+///
+/// Returns [`HtsError::TooCostly`].
+pub fn ensure_fan_out_within_limit(items: usize, shared_bytes: usize) -> Result<(), HtsError> {
+    if items.saturating_mul(shared_bytes) > MAX_FAN_OUT_BYTES {
+        return Err(HtsError::TooCostly(format!(
+            "{items} codes to validate, each with {shared_bytes} bytes of shared parameters, \
+             exceed the maximum of {MAX_FAN_OUT_BYTES} bytes; split the request"
+        )));
+    }
+    Ok(())
+}
+
+/// JSON length of the parameters every item reads again. Resources and the
+/// CodeableConcept itself are only skipped over, so they count as a name.
+pub fn shared_param_bytes(params: &[Value]) -> usize {
+    const SKIPPED: usize = 32;
+    params
+        .iter()
+        .map(|p| {
+            if p.get("resource").is_some() || p.get("valueCodeableConcept").is_some() {
+                SKIPPED
+            } else {
+                p.to_string().len()
+            }
+        })
+        .sum()
+}
+
 /// Collect every `resource`-typed parameter named `name` (handles repeated
 /// `tx-resource` entries that supply ad-hoc terminology only valid for the
 /// current request).
@@ -1256,5 +1296,23 @@ mod tests {
         })];
         let codings = extract_codeable_concept(&params, "codeableConcept").unwrap();
         assert_eq!(codings, vec![("http://cs.org".into(), "C".into())]);
+    }
+
+    #[test]
+    fn fan_out_counts_the_shared_parameters_once_per_item() {
+        assert!(ensure_fan_out_within_limit(1024, MAX_FAN_OUT_BYTES / 1024).is_ok());
+        assert!(matches!(
+            ensure_fan_out_within_limit(1025, MAX_FAN_OUT_BYTES / 1024),
+            Err(HtsError::TooCostly(_))
+        ));
+
+        let long = "x".repeat(5000);
+        let scalar = json!({"name": "date", "valueString": long});
+        assert!(shared_param_bytes(std::slice::from_ref(&scalar)) > 5000);
+        let skipped = [
+            json!({"name": "tx-resource", "resource": {"id": long}}),
+            json!({"name": "codeableConcept", "valueCodeableConcept": {"text": long}}),
+        ];
+        assert!(shared_param_bytes(&skipped) < 100);
     }
 }

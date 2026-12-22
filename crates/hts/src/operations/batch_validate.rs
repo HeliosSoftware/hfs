@@ -26,8 +26,8 @@
 //! `useSupplement`) with each per-validation Parameters and delegates to
 //! `process_vs_validate_code` (the same code path used by
 //! `POST /ValueSet/$validate-code`). The principal `tx-resource` ValueSet is
-//! injected as `valueSet` so the inline-validation path is taken — that way
-//! the principal VS does not need to be persistently stored.
+//! validated against as an inline `valueSet`, expanded once for the whole
+//! batch — that way it does not need to be persistently stored.
 
 use axum::{
     Json,
@@ -43,9 +43,12 @@ use crate::traits::TerminologyBackend;
 
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
-    extract_codeable_concept, extract_coding_full, extract_parameter_array, find_str_param,
+    ensure_fan_out_within_limit, extract_codeable_concept, extract_coding_full,
+    extract_parameter_array, find_str_param, shared_param_bytes,
 };
-use super::validate_code::process_vs_validate_code;
+use super::validate_code::{
+    InlineValueSet, process_vs_validate_code, process_vs_validate_code_against,
+};
 
 /// Per-validation Parameters keys that, when present at the batch level, are
 /// forwarded into each delegated `$validate-code` call. Per-validation params
@@ -80,9 +83,9 @@ const NO_CODE_TO_VALIDATE_TEXT: &str = "Unable to find code to validate \
 ///  1. If the batch supplies a top-level `url` parameter, return the
 ///     tx-resource VS whose `url` matches it.
 ///  2. Otherwise, return the first ValueSet tx-resource.
-fn principal_value_set(params: &[Value]) -> Option<Value> {
+fn principal_value_set(params: &[Value]) -> Option<&Value> {
     let target_url = find_str_param(params, "url");
-    let mut first_vs: Option<Value> = None;
+    let mut first_vs: Option<&Value> = None;
 
     for p in params
         .iter()
@@ -95,11 +98,11 @@ fn principal_value_set(params: &[Value]) -> Option<Value> {
             continue;
         }
         if first_vs.is_none() {
-            first_vs = Some(res.clone());
+            first_vs = Some(res);
         }
         if let Some(ref u) = target_url {
             if res.get("url").and_then(|v| v.as_str()) == Some(u.as_str()) {
-                return Some(res.clone());
+                return Some(res);
             }
         }
     }
@@ -160,46 +163,45 @@ fn err_to_outcome(err: &HtsError) -> Value {
     })
 }
 
-/// Forward batch-level inheritable parameters into a per-validation params
-/// vector, then append the per-validation params themselves and finally the
-/// `valueSet` (inline) reference. Per-validation params come FIRST so they
-/// override batch-level defaults via `find_str_param`'s first-match semantics.
-fn build_delegated_params(
-    batch_params: &[Value],
+/// The batch-level parameters forwarded into every `$validate-code` call: the
+/// [`BATCH_INHERITED_KEYS`] in that order, then every `useSupplement`.
+fn inherited_params(batch_params: &[Value]) -> Vec<Value> {
+    BATCH_INHERITED_KEYS
+        .iter()
+        .chain(&["useSupplement"])
+        .flat_map(|key| {
+            batch_params
+                .iter()
+                .filter(move |p| p.get("name").and_then(|v| v.as_str()) == Some(*key))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Validate the code of one `validation` entry.
+///
+/// The entry's own parameters come FIRST so they override the inherited ones
+/// via `find_str_param`'s first-match semantics. An entry that names its own
+/// `url` or `valueSet` is a plain `$validate-code`; every other one is
+/// validated against the principal ValueSet, which therefore does not need to
+/// be persistently stored.
+async fn validate_entry<B: TerminologyBackend>(
+    state: &AppState<B>,
     v_params: &[Value],
-    principal_vs: Option<&Value>,
-) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::with_capacity(v_params.len() + BATCH_INHERITED_KEYS.len() + 1);
-
-    // Per-validation first — overrides batch defaults.
-    for p in v_params {
-        out.push(p.clone());
-    }
-
-    // Batch-level inheritable single-valued params.
-    for key in BATCH_INHERITED_KEYS {
-        for p in batch_params {
-            if p.get("name").and_then(|v| v.as_str()) == Some(*key) {
-                out.push(p.clone());
-            }
+    inherited: &[Value],
+    principal: Option<&InlineValueSet>,
+) -> Result<Value, HtsError> {
+    let names_value_set = find_str_param(v_params, "url").is_some()
+        || v_params
+            .iter()
+            .any(|p| p.get("name").and_then(|v| v.as_str()) == Some("valueSet"));
+    let params = [v_params, inherited].concat();
+    match principal {
+        Some(value_set) if !names_value_set => {
+            process_vs_validate_code_against(state, &params, value_set).await
         }
+        _ => process_vs_validate_code(state, params).await,
     }
-
-    // Repeated param `useSupplement` — propagate every occurrence.
-    for p in batch_params {
-        if p.get("name").and_then(|v| v.as_str()) == Some("useSupplement") {
-            out.push(p.clone());
-        }
-    }
-
-    // Principal VS as inline `valueSet` so the inline path is taken in
-    // process_vs_validate_code (avoids needing the principal VS to be
-    // persistently stored).
-    if let Some(vs) = principal_vs {
-        out.push(json!({ "name": "valueSet", "resource": vs }));
-    }
-
-    out
 }
 
 /// Process a `$batch-validate-code` request body.
@@ -210,46 +212,44 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
     super::params::ensure_value_set_scalar_params_within_limit(&params)?;
     // A batch-level VCL `url` is translated once into the principal ValueSet
     // that every item validates against.
-    let principal_vs = match find_str_param(&params, "url").filter(|u| crate::vcl::is_vcl_url(u)) {
+    let principal = match find_str_param(&params, "url").filter(|u| crate::vcl::is_vcl_url(u)) {
         Some(url) => Some(crate::vcl::value_set_from_vcl_url(&url)?),
-        None => principal_value_set(&params),
-    };
+        None => principal_value_set(&params).cloned(),
+    }
+    .map(InlineValueSet::new);
+    let inherited = inherited_params(&params);
 
-    let mut output_validations: Vec<Value> = Vec::new();
-
-    for v in params
+    let validations: Vec<&Value> = params
         .iter()
         .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("validation"))
-    {
-        let v_params: Vec<Value> = v
+        .collect();
+    // Each entry reads the inherited parameters, and its messages may name the
+    // principal ValueSet.
+    let label_bytes = principal.as_ref().map_or(0, |vs| vs.label().len());
+    ensure_fan_out_within_limit(
+        validations.len(),
+        shared_param_bytes(&inherited) + label_bytes,
+    )?;
+
+    let mut output_validations: Vec<Value> = Vec::with_capacity(validations.len());
+    for v in validations {
+        let v_params = v
             .get("resource")
             .and_then(|r| r.get("parameter"))
             .and_then(|p| p.as_array())
-            .cloned()
-            .unwrap_or_default();
+            .map_or(&[][..], Vec::as_slice);
 
         // Pre-detect "no usable code input" — emit the IG-pinned
         // OperationOutcome rather than delegating (the delegated path's
         // error text differs from the IG fixture).
-        if !has_validatable_input(&v_params) {
-            output_validations.push(json!({
-                "name": "validation",
-                "resource": no_code_to_validate_outcome()
-            }));
-            continue;
-        }
-
-        let delegated_params = build_delegated_params(&params, &v_params, principal_vs.as_ref());
-
-        let result_resource = match process_vs_validate_code(state, delegated_params).await {
-            Ok(value) => value,
-            Err(err) => err_to_outcome(&err),
+        let resource = if has_validatable_input(v_params) {
+            validate_entry(state, v_params, &inherited, principal.as_ref())
+                .await
+                .unwrap_or_else(|err| err_to_outcome(&err))
+        } else {
+            no_code_to_validate_outcome()
         };
-
-        output_validations.push(json!({
-            "name": "validation",
-            "resource": result_resource
-        }));
+        output_validations.push(json!({ "name": "validation", "resource": resource }));
     }
 
     Ok(json!({
@@ -593,41 +593,38 @@ mod tests {
     }
 
     #[test]
-    fn build_delegated_params_per_validation_overrides_batch() {
-        // Batch lenient='true', per-validation lenient='false' — per-validation
-        // appears first in the merged list so find_str_param picks it up.
+    fn inherited_params_follow_the_key_order_and_keep_repeats() {
         let batch = vec![
-            json!({"name": "lenient-display-validation", "valueBoolean": "true"}),
             json!({"name": "useSupplement", "valueCanonical": "http://s|1"}),
+            json!({"name": "displayLanguage", "valueCode": "de"}),
+            json!({"name": "url", "valueUri": "urn:vs"}),
+            json!({"name": "useSupplement", "valueCanonical": "http://s|2"}),
+            json!({"name": "lenient-display-validation", "valueBoolean": true}),
+            json!({"name": "validation"}),
         ];
-        let v = vec![
-            json!({"name": "coding", "valueCoding": {"system": "http://x", "code": "A"}}),
-            json!({"name": "lenient-display-validation", "valueBoolean": "false"}),
-        ];
-        let merged = build_delegated_params(&batch, &v, None);
-        // Per-validation params copied first.
-        assert_eq!(merged[0]["name"], "coding");
-        assert_eq!(merged[1]["name"], "lenient-display-validation");
-        assert_eq!(merged[1]["valueBoolean"], "false");
-        // Batch lenient appended after per-validation.
-        let lenient_indices: Vec<usize> = merged
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p["name"] == "lenient-display-validation")
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(lenient_indices.len(), 2, "both copies present");
-        assert!(lenient_indices[0] < lenient_indices[1], "per-val first");
-        // useSupplement propagated.
-        assert!(merged.iter().any(|p| p["name"] == "useSupplement"));
+        let inherited = inherited_params(&batch);
+        let expected = [&batch[4], &batch[1], &batch[0], &batch[3]];
+        assert_eq!(inherited.iter().collect::<Vec<_>>(), expected);
     }
 
-    #[test]
-    fn build_delegated_params_includes_principal_value_set() {
-        let vs = json!({"resourceType": "ValueSet", "url": "urn:vs"});
-        let merged = build_delegated_params(&[], &[], Some(&vs));
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0]["name"], "valueSet");
-        assert_eq!(merged[0]["resource"]["url"], "urn:vs");
+    #[tokio::test]
+    async fn a_parameter_of_the_entry_overrides_the_batch_level_one() {
+        let mut body = batch_request_with_codes(&["code1", "code1"]);
+        let parameter = body["parameter"].as_array_mut().unwrap();
+        parameter.push(json!({"name": "lenient-display-validation", "valueBoolean": true}));
+        for entry in &mut parameter[2..4] {
+            entry["resource"]["parameter"][0]["valueCoding"]["display"] = json!("Wrong");
+        }
+        parameter[3]["resource"]["parameter"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "lenient-display-validation", "valueBoolean": false}));
+
+        let answer = body_json(post_json(make_app(), body).await).await;
+        let result = |i| {
+            find_named(validation_resource(&answer, i), "result").unwrap()["valueBoolean"].clone()
+        };
+        assert_eq!(result(0), true, "{answer}");
+        assert_eq!(result(1), false, "{answer}");
     }
 }
