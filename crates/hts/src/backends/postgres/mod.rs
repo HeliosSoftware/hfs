@@ -103,9 +103,10 @@ impl ComposeExpansions {
     /// `rows` more rows fit, or nothing is left to evict. The caller drops
     /// what is returned after it releases the lock: freeing it can be slow.
     ///
-    /// Finding the oldest entries reads all of them, so this then removes a few
-    /// more, at most 1/[`EVICTION_BATCH`] of what the cache may hold: a full
-    /// cache is read once for many new results and not for each one.
+    /// Finding the oldest entries reads all of them, so of the limit that was
+    /// reached this then frees a few more, at most 1/[`EVICTION_BATCH`]: a full
+    /// cache is read once for many new results and not for each one. Those few
+    /// are the oldest except large ones, which cost the most to compute again.
     #[must_use]
     fn make_room(&mut self, entries: usize, rows: usize) -> Vec<ComposeExpansion> {
         let fits = |cache: &Self| {
@@ -116,6 +117,7 @@ impl ComposeExpansions {
         if fits(self) {
             return evicted;
         }
+        let short_of_entries = self.entries.len() + entries > self.max_entries;
         // Scanned once: one large result can displace thousands of small ones.
         let mut oldest_first: BinaryHeap<Reverse<(u64, u64)>> = self
             .entries
@@ -128,17 +130,25 @@ impl ComposeExpansions {
         {
             evicted.extend(self.remove(key));
         }
-        let mut spare_entries = self.max_entries / EVICTION_BATCH;
-        let mut spare_rows = self.max_rows / EVICTION_BATCH;
-        while spare_entries > 0
+        let mut batch = self.max_entries / EVICTION_BATCH;
+        let row_batch = self.max_rows / EVICTION_BATCH;
+        // Twice the average of a cache that is full of both.
+        let large = if short_of_entries {
+            2 * self.max_rows / self.max_entries
+        } else {
+            row_batch
+        };
+        let mut freed = 0;
+        while batch > 0
+            && (short_of_entries || freed < row_batch)
             && let Some(Reverse((_, key))) = oldest_first.pop()
         {
             let rows = self.entries.get(&key).and_then(|e| e.rows).unwrap_or(0);
-            if rows > spare_rows {
-                break;
+            if rows > large || (rows == 0 && !short_of_entries) {
+                continue;
             }
-            spare_entries -= 1;
-            spare_rows -= rows;
+            batch -= 1;
+            freed += rows;
             evicted.extend(self.remove(key));
         }
         evicted
@@ -188,8 +198,8 @@ pub type TranslateResponseCache = Arc<RwLock<HashMap<String, Arc<TranslateRespon
 /// later systems (LK04 RxNorm, etc.) entirely uncached.
 pub const PG_COMPOSE_CACHE_MAX: usize = 16384;
 
-/// The part of the `inline_compose_cache`, 1/64 of its entries and of its rows,
-/// that one eviction may free beyond what it needs.
+/// One eviction from the `inline_compose_cache` may free this part, 1/64, of
+/// the limit that was reached beyond what it needs.
 const EVICTION_BATCH: usize = 64;
 
 /// Cap on the expansion rows that all entries of the `inline_compose_cache`
@@ -423,9 +433,7 @@ pub struct PostgresTerminologyBackend {
     maintenance: Arc<AtomicUsize>,
     /// Bounds how many pooled connections uncached ValueSet expansions hold.
     pub(super) expansion_slots: ExpansionSlots,
-    /// Text filters over large cached expansions run in these. They are apart
-    /// from `expansion_slots` so that a cached set is not kept waiting for
-    /// slow expansions.
+    /// Bounds how many text filters over large expansions run at once.
     pub(super) filter_slots: ExpansionSlots,
     /// Process-local inline-compose expansion cache. Hot path for repeated
     /// POST $expand requests with identical compose bodies — k6 EX02/04/05/06
@@ -503,8 +511,12 @@ impl PostgresTerminologyBackend {
             max_compose_rows: crate::config::DEFAULT_MAX_COMPOSE_ROWS,
             store_generation: Arc::default(),
             maintenance: Arc::new(AtomicUsize::new(0)),
-            expansion_slots: ExpansionSlots::new(EXPANSION_SLOTS, EXPANSION_SLOT_WAIT),
-            filter_slots: ExpansionSlots::new(EXPANSION_SLOTS, EXPANSION_SLOT_WAIT),
+            expansion_slots: ExpansionSlots::new(
+                EXPANSION_SLOTS,
+                EXPANSION_SLOT_WAIT,
+                EXPANSIONS_BUSY,
+            ),
+            filter_slots: ExpansionSlots::new(FILTER_SLOTS, FILTER_SLOT_WAIT, FILTERS_BUSY),
             inline_compose_cache: Arc::new(RwLock::new(ComposeExpansions::new(
                 PG_COMPOSE_CACHE_MAX,
                 PG_COMPOSE_CACHE_MAX_ROWS,
@@ -573,7 +585,15 @@ impl PostgresTerminologyBackend {
     /// them at once, each waiting up to `wait` for one before it is refused
     /// with [`HtsError::Busy`]. The default is a quarter of the pool and 5 s.
     pub fn with_expansion_slots(mut self, slots: usize, wait: Duration) -> Self {
-        self.expansion_slots = ExpansionSlots::new(slots, wait);
+        self.expansion_slots = ExpansionSlots::new(slots, wait, EXPANSIONS_BUSY);
+        self
+    }
+
+    /// Replaces the slots text filters over large expansions run in: `slots`
+    /// of them at once, each waiting up to `wait` for one before it is refused
+    /// with [`HtsError::Busy`]. The default is 8 and 5 s.
+    pub fn with_filter_slots(mut self, slots: usize, wait: Duration) -> Self {
+        self.filter_slots = ExpansionSlots::new(slots, wait, FILTERS_BUSY);
         self
     }
 
@@ -885,18 +905,40 @@ const _: () = assert!(EXPANSION_SLOTS >= 1 && EXPANSION_SLOTS * 2 <= POOL_SIZE);
 /// connection while it waits.
 const EXPANSION_SLOT_WAIT: Duration = Duration::from_secs(5);
 
-/// The slots uncached ValueSet expansions run in; see [`EXPANSION_SLOTS`].
+/// What an expansion that finds no slot in time is refused with.
+const EXPANSIONS_BUSY: &str = "Too many ValueSet expansions are being computed; retry shortly";
+
+/// How many text filters over large expansions run at once, each on a blocking
+/// thread. They need a processor and no connection, so they have slots of their
+/// own: a filter over a cached set does not wait for slow expansions.
+///
+/// Wait for one of these with no [`EXPANSION_SLOTS`] slot in hand, or waiting
+/// filters would keep other expansions out.
+const FILTER_SLOTS: usize = 8;
+
+/// How long a text filter waits for a slot before it is refused.
+const FILTER_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// What a text filter that finds no slot in time is refused with.
+pub(super) const FILTERS_BUSY: &str =
+    "Too many text filters over large ValueSet expansions are running; retry shortly";
+
+/// A bounded number of slots for one kind of expansion work; see
+/// [`EXPANSION_SLOTS`] and [`FILTER_SLOTS`].
 #[derive(Clone)]
 pub(super) struct ExpansionSlots {
     semaphore: Arc<Semaphore>,
     wait: Duration,
+    /// The message of the refusal when no slot frees up.
+    busy: &'static str,
 }
 
 impl ExpansionSlots {
-    pub(super) fn new(slots: usize, wait: Duration) -> Self {
+    pub(super) fn new(slots: usize, wait: Duration, busy: &'static str) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(slots)),
             wait,
+            busy,
         }
     }
 
@@ -912,9 +954,7 @@ impl ExpansionSlots {
         let permit = Arc::clone(&self.semaphore).acquire_owned();
         match tokio::time::timeout(self.wait, permit).await {
             Ok(Ok(permit)) => Ok(permit),
-            _ => Err(HtsError::Busy(
-                "Too many ValueSet expansions are being computed; retry shortly".into(),
-            )),
+            _ => Err(HtsError::Busy(self.busy.into())),
         }
     }
 }
@@ -925,7 +965,7 @@ mod expansion_slot_tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_expansion_is_refused_when_no_slot_frees_up_in_time() {
-        let slots = ExpansionSlots::new(2, Duration::from_secs(5));
+        let slots = ExpansionSlots::new(2, Duration::from_secs(5), EXPANSIONS_BUSY);
         let first = slots.acquire().await.expect("first slot");
         let _second = slots.acquire().await.expect("second slot");
         assert!(slots.try_acquire().is_none());
@@ -941,7 +981,7 @@ mod expansion_slot_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_waiting_expansion_takes_the_slot_another_one_releases() {
-        let slots = ExpansionSlots::new(1, Duration::from_secs(5));
+        let slots = ExpansionSlots::new(1, Duration::from_secs(5), EXPANSIONS_BUSY);
         let held = slots.acquire().await.expect("the only slot");
 
         let waiter = {

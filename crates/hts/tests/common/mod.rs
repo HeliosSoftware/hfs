@@ -822,3 +822,64 @@ pub async fn assert_the_expansion_limit_ignores_earlier_requests(
         }
     }
 }
+
+/// Checks that a tree is a tree, held to the expansion limit, whether or not
+/// the request also has a `count` (which a tree ignores) and whether or not
+/// the set is cached. `limited` and `unlimited` post to servers that hold
+/// [`bundles::vcl_bundle`], the first with `HTS_MAX_EXPANSION_SIZE` set to 2.
+pub async fn assert_a_tree_ignores_count(
+    limited: impl AsyncFn(&str, String) -> (StatusCode, Value),
+    unlimited: impl AsyncFn(&str, String) -> (StatusCode, Value),
+) {
+    use serde_json::json;
+
+    let system = bundles::VCL_CS_URL;
+    let is_a = |code: &str| {
+        json!({ "system": system,
+                "filter": [{ "property": "concept", "op": "is-a", "value": code }] })
+    };
+    // One and two hierarchy filters: `limb` holds `arm` and `leg`.
+    for include in [vec![is_a("limb")], vec![is_a("limb"), is_a("arm")]] {
+        let request = |extra: Value| {
+            json!({ "resourceType": "Parameters", "parameter": [
+                { "name": "valueSet", "resource": {
+                    "resourceType": "ValueSet", "status": "active",
+                    "compose": { "include": include }
+                }},
+                { "name": "count", "valueInteger": 1 },
+                extra
+            ]})
+            .to_string()
+        };
+        // Only the first round is cold.
+        for round in 0..2 {
+            for nested in [
+                json!({ "name": "hierarchical", "valueBoolean": true }),
+                json!({ "name": "excludeNested", "valueBoolean": false }),
+            ] {
+                let case = format!("{} includes, round {round}, {nested}", include.len());
+                let (status, body) = limited("/ValueSet/$expand", request(nested.clone())).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}: {body}");
+                assert_eq!(body["issue"][0]["code"], "too-costly", "{case}: {body}");
+
+                let (status, body) = unlimited("/ValueSet/$expand", request(nested)).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                let roots = body["expansion"]["contains"].as_array().unwrap();
+                assert_eq!(roots.len(), 1, "{case}: {body}");
+                assert_eq!(roots[0]["code"], "limb", "{case}: {body}");
+                let children = roots[0]["contains"].as_array().map(Vec::len);
+                assert_eq!(children, Some(2), "{case}: {body}");
+            }
+            // Leaves the set in the cache.
+            let flat = request(json!({ "name": "excludeNested", "valueBoolean": true }));
+            for (status, body) in [
+                limited("/ValueSet/$expand", flat.clone()).await,
+                unlimited("/ValueSet/$expand", flat).await,
+            ] {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let page = body["expansion"]["contains"].as_array().unwrap();
+                assert_eq!(page.len(), 1, "{body}");
+            }
+        }
+    }
+}

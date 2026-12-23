@@ -8,7 +8,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::TestAppPg;
+use common::{TestAppPg, bundles};
 use serde_json::{Value, json};
 
 /// A code system of three concepts under this URL. All have the property
@@ -238,4 +238,17 @@ async fn the_expansion_limit_does_not_depend_on_earlier_requests() {
         let (status, body) = app.post_fhir("/ValueSet/$expand", body.to_string()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tree_ignores_count_and_not_the_expansion_limit() {
+    let limited = TestAppPg::with_max_expansion_size(2).await;
+    let unlimited = TestAppPg::new().await;
+    limited.import_bundle_ok(bundles::vcl_bundle()).await;
+    unlimited.import_bundle_ok(bundles::vcl_bundle()).await;
+    common::assert_a_tree_ignores_count(
+        async |path: &str, body: String| limited.post_fhir(path, body).await,
+        async |path: &str, body: String| unlimited.post_fhir(path, body).await,
+    )
+    .await;
 }

@@ -401,3 +401,16 @@ async fn the_expansion_limit_does_not_depend_on_earlier_requests() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn a_tree_ignores_count_and_not_the_expansion_limit() {
+    let limited = TestApp::with_max_expansion_size(2);
+    let unlimited = app().await;
+    limited.import_bundle_ok(bundles::vcl_bundle()).await;
+    unlimited.import_bundle_ok(bundles::vcl_bundle()).await;
+    common::assert_a_tree_ignores_count(
+        async |path: &str, body: String| limited.post_fhir(path, body).await,
+        async |path: &str, body: String| unlimited.post_fhir(path, body).await,
+    )
+    .await;
+}

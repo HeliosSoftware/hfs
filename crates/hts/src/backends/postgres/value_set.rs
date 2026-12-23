@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::backends::compose_budget::{MAX_REFERENCE_DEPTH, RowBudget, stored_expansion_key};
 use crate::backends::hierarchy::ConceptKey;
@@ -174,7 +175,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
     async fn expand(
         &self,
         _ctx: &TenantContext,
-        req: ExpandRequest,
+        mut req: ExpandRequest,
     ) -> Result<ExpandResponse, HtsError> {
         // Accept either a canonical URL or an inline ValueSet body. The
         // tx-ecosystem IG POSTs hundreds of fixtures with an inline `valueSet`
@@ -240,7 +241,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         };
         if let Some(k) = warm_cache_key {
             if let Some(arc) = cache_get_initialized(&self.inline_compose_cache, k) {
-                return serve_cached(&self.filter_slots, &arc, &req).await;
+                return serve_codes(&self.filter_slots, arc, req).await;
             }
         }
 
@@ -274,7 +275,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         }
 
         let budget = &RowBudget::new(self.max_compose_rows);
-        let _slot = self.expansion_slots.acquire().await?;
+        let slot = self.expansion_slots.acquire().await?;
         let mut client = self
             .pool
             .get()
@@ -283,7 +284,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
 
         let mut compose_is_enumerated = false;
         let mut pre_expanded = false;
-        let all_codes: Vec<ExpansionContains> = if let Some(url) = req.url.as_deref() {
+        let all_codes: Arc<Vec<ExpansionContains>> = if let Some(url) = req.url.as_deref() {
             // ── `?fhir_vs` implicit ValueSet short-circuit (FHIR R4 §4.8.7) ──
             // A CodeSystem URL with `?fhir_vs` or `?fhir_vs=isa/<code>` is an
             // implicit ValueSet description. Resolving via the value_sets
@@ -483,21 +484,24 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Ok::<_, HtsError>(std::sync::Arc::new(codes))
                         })
                         .await?;
-                    return serve_cached(&self.filter_slots, arc, &req).await;
+                    Arc::clone(arc)
+                } else {
+                    // Cache at capacity OR cache_eligible=false (hierarchical):
+                    // unprotected compute, no caching.
+                    let compose_val = build_implicit_compose_value(&cs_url, &pattern);
+                    let compose_str = compose_val.to_string();
+                    Arc::new(
+                        compute_expansion(
+                            &client,
+                            Some(&compose_str),
+                            &req.force_system_versions,
+                            &req.system_version_defaults,
+                            &req.default_value_set_versions,
+                            budget,
+                        )
+                        .await?,
+                    )
                 }
-                // Cache at capacity OR cache_eligible=false (hierarchical):
-                // unprotected compute, no caching.
-                let compose_val = build_implicit_compose_value(&cs_url, &pattern);
-                let compose_str = compose_val.to_string();
-                compute_expansion(
-                    &client,
-                    Some(&compose_str),
-                    &req.force_system_versions,
-                    &req.system_version_defaults,
-                    &req.default_value_set_versions,
-                    budget,
-                )
-                .await?
             } else {
                 // ── URL-based path (unchanged) ───────────────────────────────────
                 match resolve_selected_value_set(
@@ -586,8 +590,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         if let Some(cell) = cell.as_ref() {
                             // Pre-borrow request fields into locals so the
                             // `async move` closure captures the borrows (not the
-                            // owned `req`). `req` stays usable for the
-                            // `serve_from_cached(arc, &req)` call below.
+                            // owned `req`). `req` stays usable below.
                             let force_sv = &req.force_system_versions;
                             let sysv = &req.system_version_defaults;
                             let defvs = &req.default_value_set_versions;
@@ -622,32 +625,32 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                     Ok::<_, HtsError>(std::sync::Arc::new(codes))
                                 })
                                 .await?;
-                            return serve_cached(&self.filter_slots, arc, &req).await;
-                        }
-
-                        // Non-cacheable branch (multi_version / has_vs_pin /
-                        // hierarchical) OR cache at capacity: unprotected compute.
-                        let cached = if bypass_persistent_cache {
-                            Vec::new()
+                            Arc::clone(arc)
                         } else {
-                            fetch_cache(&client, &vs_id).await?
-                        };
-                        if cached.is_empty() {
-                            let codes = compute_expansion(
-                                &client,
-                                compose_json.as_deref(),
-                                &req.force_system_versions,
-                                &req.system_version_defaults,
-                                &req.default_value_set_versions,
-                                budget,
-                            )
-                            .await?;
-                            if !bypass_persistent_cache {
-                                populate_cache(&mut client, &vs_id, &codes).await?;
+                            // Non-cacheable branch (multi_version / has_vs_pin /
+                            // hierarchical) OR cache at capacity: unprotected compute.
+                            let cached = if bypass_persistent_cache {
+                                Vec::new()
+                            } else {
+                                fetch_cache(&client, &vs_id).await?
+                            };
+                            if cached.is_empty() {
+                                let codes = compute_expansion(
+                                    &client,
+                                    compose_json.as_deref(),
+                                    &req.force_system_versions,
+                                    &req.system_version_defaults,
+                                    &req.default_value_set_versions,
+                                    budget,
+                                )
+                                .await?;
+                                if !bypass_persistent_cache {
+                                    populate_cache(&mut client, &vs_id, &codes).await?;
+                                }
+                                Arc::new(codes)
+                            } else {
+                                Arc::new(cached)
                             }
-                            codes
-                        } else {
-                            cached
                         }
                     }
                     Err(HtsError::NotFound(_)) if req.selected_value_set_id.is_none() => {
@@ -657,15 +660,17 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             "include": [{ "system": cs_url }]
                         })
                         .to_string();
-                        compute_expansion(
-                            &client,
-                            Some(&compose),
-                            &req.force_system_versions,
-                            &req.system_version_defaults,
-                            &req.default_value_set_versions,
-                            budget,
+                        Arc::new(
+                            compute_expansion(
+                                &client,
+                                Some(&compose),
+                                &req.force_system_versions,
+                                &req.system_version_defaults,
+                                &req.default_value_set_versions,
+                                budget,
+                            )
+                            .await?,
                         )
-                        .await?
                     }
                     Err(e) => return Err(e),
                 }
@@ -905,20 +910,23 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Ok::<_, HtsError>(std::sync::Arc::new(codes))
                         })
                         .await?;
-                    return serve_cached(&self.filter_slots, arc, &req).await;
+                    Arc::clone(arc)
+                } else {
+                    // Non-cacheable branch (hierarchical / tx_resources) or
+                    // cache at capacity: unprotected compute, no caching.
+                    Arc::new(
+                        compute_expansion_with_contained(
+                            &client,
+                            Some(&compose_str),
+                            &req.force_system_versions,
+                            &req.system_version_defaults,
+                            &req.default_value_set_versions,
+                            &contained_vec,
+                            budget,
+                        )
+                        .await?,
+                    )
                 }
-                // Non-cacheable branch (hierarchical / tx_resources) or
-                // cache at capacity: unprotected compute, no caching.
-                compute_expansion_with_contained(
-                    &client,
-                    Some(&compose_str),
-                    &req.force_system_versions,
-                    &req.system_version_defaults,
-                    &req.default_value_set_versions,
-                    &contained_vec,
-                    budget,
-                )
-                .await?
             } else if let Some(pre) = vs.get("expansion").and_then(|e| e.get("contains")) {
                 // Inline VS carries only a pre-expanded `expansion.contains[]`
                 // — adopt it directly. Surfaces in `expansion-by-fragment`-style
@@ -928,7 +936,8 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 // this causes a divergence; if so, revert.
                 pre_expanded = true;
                 let arr = pre.as_array().cloned().unwrap_or_default();
-                arr.into_iter()
+                let codes = arr
+                    .into_iter()
                     .filter_map(|item| {
                         let system = item.get("system").and_then(|v| v.as_str())?.to_owned();
                         let code = item.get("code").and_then(|v| v.as_str())?.to_owned();
@@ -953,26 +962,11 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             contains: vec![],
                         })
                     })
-                    .collect()
+                    .collect();
+                Arc::new(codes)
             } else {
-                Vec::new()
+                Arc::default()
             }
-        };
-
-        let filtered: Vec<ExpansionContains> = if let Some(filter) = req.filter.as_deref() {
-            let lower = filter.to_lowercase();
-            all_codes
-                .into_iter()
-                .filter(|c| {
-                    c.code.to_lowercase().contains(&lower)
-                        || c.display
-                            .as_deref()
-                            .map(|d| d.to_lowercase().contains(&lower))
-                            .unwrap_or(false)
-                })
-                .collect()
-        } else {
-            all_codes
         };
 
         // Suppress tree-building when the compose is fully enumerated — a
@@ -981,6 +975,14 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // requested it. The IG `parameters/parameters-expand-enum-*`
         // fixtures rely on this. Mirrors sqlite/value_set.rs:1144.
         if req.hierarchical == Some(true) && !compose_is_enumerated {
+            // Building the tree reads the database, so the slot and the
+            // connection are kept: the filter runs in that slot, and waits for
+            // no other one while it holds them.
+            let all_codes = Arc::unwrap_or_clone(all_codes);
+            let (_slot, filtered) = match req.filter.as_deref() {
+                Some(filter) => filter_in_slot(slot, all_codes, filter).await?,
+                None => (slot, all_codes),
+            };
             // A tree ignores count and offset and returns every code.
             req.check_expansion_size(filtered.len(), true)?;
             let total = filtered.len() as u32;
@@ -994,22 +996,15 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             });
         }
 
-        // A caller that sends the codes themselves had nothing expanded.
-        if !pre_expanded {
-            req.check_expansion_size(filtered.len(), false)?;
+        // The rest reads no database: let another expansion start, above all
+        // before this one waits for a filter slot.
+        drop(client);
+        drop(slot);
+        if pre_expanded {
+            // The caller sent the codes themselves: nothing was expanded.
+            req.max_expansion_size = None;
         }
-        let total = filtered.len() as u32;
-        let offset = req.offset.unwrap_or(0) as usize;
-        let count = req.count.map(|c| c as usize).unwrap_or(usize::MAX);
-
-        let page: Vec<ExpansionContains> = filtered.into_iter().skip(offset).take(count).collect();
-
-        Ok(ExpandResponse {
-            total: Some(total),
-            offset: req.offset,
-            contains: page,
-            warnings: vec![],
-        })
+        serve_codes(&self.filter_slots, all_codes, req).await
     }
 
     async fn value_set_version_for_url(
@@ -5789,13 +5784,7 @@ async fn compose_page_fast_pg(
     // VSAC ValueSets that the local DB doesn't carry every code for.
     if let Some(f) = filter {
         let lower = f.to_lowercase();
-        all_triples.retain(|(_, code, display)| {
-            code.to_lowercase().contains(&lower)
-                || display
-                    .as_deref()
-                    .map(|d| d.to_lowercase().contains(&lower))
-                    .unwrap_or(false)
-        });
+        all_triples.retain(|(_, code, display)| matches_text(code, display.as_deref(), &lower));
     }
 
     let total = all_triples.len() as u32;
@@ -6001,47 +5990,74 @@ impl Drop for CachedCell<'_> {
     }
 }
 
-/// Most cached rows that a text filter reads on the thread of the request;
-/// that takes about a millisecond.
+/// Most codes that a text filter reads on the thread of the request; that
+/// takes about a millisecond.
 const INLINE_FILTER_ROWS: usize = 10_000;
 
-/// Answers `req` from the cached expansion `codes`; see [`serve_from_cached`].
+/// Whether a code or its display contains `lower`, which is in lower case.
+fn matches_text(code: &str, display: Option<&str>, lower: &str) -> bool {
+    code.to_lowercase().contains(lower) || display.is_some_and(|d| d.to_lowercase().contains(lower))
+}
+
+/// Runs a text filter over a large expansion on a blocking thread, so that it
+/// does not hold up other requests.
+async fn filter_off_thread<T: Send + 'static>(
+    filter: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, HtsError> {
+    tokio::task::spawn_blocking(filter)
+        .await
+        .map_err(|e| HtsError::Internal(format!("filtering an expansion failed: {e}")))
+}
+
+/// Answers `req` from the unfiltered expansion `codes`; see
+/// [`page_of_codes`].
 ///
 /// A text filter reads the whole set, up to millions of codes. Over
-/// [`INLINE_FILTER_ROWS`] that runs on a blocking thread, so it does not hold up
-/// other requests, and in one of `slots`, so there are only so many at once.
-async fn serve_cached(
+/// [`INLINE_FILTER_ROWS`] that runs in one of `slots`, so there are only so many
+/// at once. Call this with no expansion slot and no connection in hand; see
+/// [`super::FILTER_SLOTS`].
+async fn serve_codes(
     slots: &super::ExpansionSlots,
-    codes: &Arc<Vec<ExpansionContains>>,
-    req: &ExpandRequest,
+    codes: Arc<Vec<ExpansionContains>>,
+    req: ExpandRequest,
 ) -> Result<ExpandResponse, HtsError> {
     if req.filter.is_none() || codes.len() <= INLINE_FILTER_ROWS {
-        return serve_from_cached(codes, req);
+        return page_of_codes(&codes, &req);
     }
     let slot = slots.acquire().await?;
-    let codes = Arc::clone(codes);
-    // Only what `serve_from_cached` reads: `req` may hold a large value set.
-    let req = ExpandRequest {
-        filter: req.filter.clone(),
-        count: req.count,
-        offset: req.offset,
-        max_expansion_size: req.max_expansion_size,
-        ..Default::default()
-    };
-    tokio::task::spawn_blocking(move || {
+    filter_off_thread(move || {
         // Held until the work ends, also when the request is gone by then.
         let _slot = slot;
-        serve_from_cached(&codes, &req)
+        page_of_codes(&codes, &req)
     })
-    .await
-    .map_err(|e| HtsError::Internal(format!("filtering a cached expansion failed: {e}")))?
+    .await?
+}
+
+/// The `codes` that the text `filter` leaves. The work runs in `slot`, which the
+/// caller has and gets back.
+async fn filter_in_slot(
+    slot: OwnedSemaphorePermit,
+    mut codes: Vec<ExpansionContains>,
+    filter: &str,
+) -> Result<(OwnedSemaphorePermit, Vec<ExpansionContains>), HtsError> {
+    let lower = filter.to_lowercase();
+    let large = codes.len() > INLINE_FILTER_ROWS;
+    let filter = move || {
+        codes.retain(|c| matches_text(&c.code, c.display.as_deref(), &lower));
+        (slot, codes)
+    };
+    if large {
+        filter_off_thread(filter).await
+    } else {
+        Ok(filter())
+    }
 }
 
 /// Apply request-level filter (substring on code|display) + offset + count to
-/// a cached, unfiltered code list. Returns a fresh `ExpandResponse` whose
+/// an unfiltered code list. Returns a fresh `ExpandResponse` whose
 /// `contains` holds at most `count` entries, or refuses a request whose answer
 /// is over the expansion limit: the list may have been cached for a page.
-fn serve_from_cached(
+fn page_of_codes(
     codes: &[ExpansionContains],
     req: &ExpandRequest,
 ) -> Result<ExpandResponse, HtsError> {
@@ -6059,11 +6075,7 @@ fn serve_from_cached(
         let mut total: usize = 0;
         let mut page: Vec<ExpansionContains> = Vec::new();
         for c in codes {
-            let m = c.code.to_lowercase().contains(&lower)
-                || c.display
-                    .as_deref()
-                    .is_some_and(|d| d.to_lowercase().contains(&lower));
-            if m {
+            if matches_text(&c.code, c.display.as_deref(), &lower) {
                 if total >= offset && page.len() < keep {
                     page.push(c.clone());
                 }
@@ -6252,6 +6264,20 @@ mod compose_cache_tests {
             assert_eq!(contents(&cache), ((11..=650).collect(), 640));
         }
 
+        // Nor are entries evicted for a limit that is not reached, and a large
+        // one is passed over: here for rows, and then for entries.
+        let cache = cache_with(10_000, 640);
+        for (key, rows) in [(1, 5), (2, 600), (3, 5), (4, 5), (5, 25), (6, 5)] {
+            request(&cache, key, rows).await;
+        }
+        assert_eq!(contents(&cache), (vec![2, 5, 6], 630));
+        let cache = cache_with(128, 1_000);
+        for key in 0..=128 {
+            request(&cache, key, if key == 1 { 800 } else { 1 }).await;
+        }
+        let kept = [1].into_iter().chain(4..=128).collect();
+        assert_eq!(contents(&cache), (kept, 925));
+
         // A large result is not evicted to free more than is needed.
         let cache = cache_with(10_000, 640);
         request(&cache, 1, 5).await;
@@ -6263,7 +6289,11 @@ mod compose_cache_tests {
 
     #[tokio::test]
     async fn a_filter_over_a_large_cached_set_takes_a_slot_and_a_blocking_thread() {
-        let slots = super::super::ExpansionSlots::new(1, std::time::Duration::from_millis(20));
+        let slots = super::super::ExpansionSlots::new(
+            1,
+            std::time::Duration::from_millis(20),
+            super::super::FILTERS_BUSY,
+        );
         let request = |filter: Option<&str>| ExpandRequest {
             filter: filter.map(str::to_owned),
             count: Some(3),
@@ -6275,10 +6305,12 @@ mod compose_cache_tests {
 
         let held = slots.acquire().await.unwrap();
         for (set, filter) in [(&small, Some("1")), (&large, None)] {
-            let answer = serve_cached(&slots, set, &request(filter)).await.unwrap();
+            let answer = serve_codes(&slots, Arc::clone(set), request(filter))
+                .await
+                .unwrap();
             assert_eq!(answer.contains.len(), 3);
         }
-        let refused = serve_cached(&slots, &large, &request(Some("1"))).await;
+        let refused = serve_codes(&slots, Arc::clone(&large), request(Some("1"))).await;
         assert!(matches!(refused, Err(HtsError::Busy(_))), "{refused:?}");
         drop(held);
 
@@ -6288,13 +6320,13 @@ mod compose_cache_tests {
         let (answer, ()) = tokio::join!(
             biased;
             async {
-                let answer = serve_cached(&slots, &large, &filter).await;
+                let answer = serve_codes(&slots, Arc::clone(&large), filter.clone()).await;
                 filtering.set(false);
                 answer
             },
             async { assert!(filtering.get(), "filtered on the runtime thread") }
         );
-        assert_eq!(answer.unwrap(), serve_from_cached(&large, &filter).unwrap());
+        assert_eq!(answer.unwrap(), page_of_codes(&large, &filter).unwrap());
         assert!(slots.try_acquire().is_some());
 
         // The expansion limit applies there too.
@@ -6303,11 +6335,35 @@ mod compose_cache_tests {
             max_expansion_size: Some(3),
             ..filter
         };
-        let refused = serve_cached(&slots, &large, &unpaged).await;
+        let refused = serve_codes(&slots, large, unpaged).await;
         assert!(
             matches!(refused, Err(HtsError::TooCostly(_))),
             "{refused:?}"
         );
+    }
+
+    /// The filter of a tree, which has its slot already.
+    #[tokio::test]
+    async fn a_filter_in_a_held_slot_runs_on_a_blocking_thread() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        for (rows, off_thread) in [(INLINE_FILTER_ROWS, false), (INLINE_FILTER_ROWS + 1, true)] {
+            let all = codes(rows);
+            let left = all.iter().filter(|c| c.code.contains('7')).count();
+            let slot = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+            let filtering = std::cell::Cell::new(true);
+            let ((slot, filtered), ()) = tokio::join!(
+                biased;
+                async {
+                    let result = filter_in_slot(slot, all.to_vec(), "7").await.unwrap();
+                    filtering.set(false);
+                    result
+                },
+                async { assert_eq!(filtering.get(), off_thread) }
+            );
+            assert_eq!(filtered.len(), left);
+            assert_eq!(semaphore.available_permits(), 0);
+            drop(slot);
+        }
     }
 
     #[tokio::test]

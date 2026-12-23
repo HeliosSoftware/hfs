@@ -697,10 +697,11 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         // on the full ECL expansion (which can take >30 s for large
                         // SNOMED hierarchies). We skip background cache population to
                         // avoid exhausting the r2d2 pool with long-running writes.
+                        // A tree has no pages: it goes through the full expansion.
                         if let Some(count) = req
                             .count
                             .filter(|&c| c > 0)
-                            .filter(|_| req.filter.is_none())
+                            .filter(|_| req.filter.is_none() && req.hierarchical != Some(true))
                         {
                             let bfs_offset = req.offset.unwrap_or(0) as usize;
 

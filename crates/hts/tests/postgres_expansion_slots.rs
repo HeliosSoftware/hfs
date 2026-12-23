@@ -40,7 +40,7 @@ fn value_set_url(n: usize) -> String {
 }
 
 /// One CodeSystem and `SLOTS + 1` stored ValueSets that each include it.
-fn bundle() -> String {
+fn bundle() -> Value {
     let mut entries = vec![serde_json::json!({"resource": {
         "resourceType": "CodeSystem",
         "url": SYSTEM,
@@ -66,7 +66,6 @@ fn bundle() -> String {
         "type": "collection",
         "entry": entries,
     })
-    .to_string()
 }
 
 async fn send(router: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Value) {
@@ -135,14 +134,8 @@ async fn waiting_for_the_lock(locker: &tokio_postgres::Client) -> i64 {
         .get(0)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn expansions_past_the_slots_are_refused_and_other_requests_are_answered() {
-    let url = isolated_database_url().await;
-    let backend = PostgresTerminologyBackend::new(&url)
-        .await
-        .expect("terminology backend")
-        .with_expansion_slots(SLOTS, SLOT_WAIT);
-    let resource_store = PostgresBackend::from_connection_string(&url)
+async fn router_over(url: &str, backend: PostgresTerminologyBackend) -> Router {
+    let resource_store = PostgresBackend::from_connection_string(url)
         .await
         .expect("resource store");
     resource_store
@@ -150,15 +143,28 @@ async fn expansions_past_the_slots_are_refused_and_other_requests_are_answered()
         .await
         .expect("resource store schema");
     let state = AppState::new(backend).with_resource_store_pg(resource_store);
-    let router = create_app(&HtsConfig::default(), state);
+    create_app(&HtsConfig::default(), state)
+}
 
+async fn post(router: &Router, path: &str, body: &Value) -> (StatusCode, HeaderMap, Value) {
     let request = Request::builder()
         .method("POST")
-        .uri("/import")
+        .uri(path)
         .header("content-type", "application/fhir+json")
-        .body(Body::from(bundle()))
+        .body(Body::from(body.to_string()))
         .unwrap();
-    let (status, _, body) = send(&router, request).await;
+    send(router, request).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expansions_past_the_slots_are_refused_and_other_requests_are_answered() {
+    let url = isolated_database_url().await;
+    let backend = PostgresTerminologyBackend::new(&url)
+        .await
+        .expect("terminology backend")
+        .with_expansion_slots(SLOTS, SLOT_WAIT);
+    let router = router_over(&url, backend).await;
+    let (status, _, body) = post(&router, "/import", &bundle()).await;
     assert!(status.is_success(), "import answered {status}: {body}");
 
     let (locker, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
@@ -231,4 +237,114 @@ async fn expansions_past_the_slots_are_refused_and_other_requests_are_answered()
     }
     let (status, _, body) = expand(&router, SLOTS).await;
     assert_eq!(status, StatusCode::OK, "expansion with a free slot: {body}");
+}
+
+/// More codes than a text filter reads on the thread of the request.
+const LARGE: usize = 10_001;
+
+/// A filtered request that waits for a filter slot holds neither an expansion
+/// slot nor a connection, however its codes were found: with the only
+/// expansion slot in its hands every other expansion would be refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_filter_waits_for_its_slot_without_an_expansion_slot() {
+    use serde_json::json;
+
+    let url = isolated_database_url().await;
+    let backend = PostgresTerminologyBackend::new(&url)
+        .await
+        .expect("terminology backend")
+        .with_expansion_slots(1, SLOT_WAIT)
+        // None: every filter over a large set waits, and is then refused.
+        .with_filter_slots(0, Duration::from_secs(3));
+    let router = router_over(&url, backend).await;
+
+    let mut resources = bundle();
+    let concepts: Vec<Value> = (0..LARGE)
+        .map(|i| json!({ "code": format!("n{i}"), "display": format!("Number {i}") }))
+        .collect();
+    let large = "http://pg-expansion-slots.example/cs/numbers";
+    let include_large = json!({ "include": [{ "system": large }] });
+    for resource in [
+        json!({ "resourceType": "CodeSystem", "url": large, "version": "1.0.0",
+                "status": "active", "content": "complete", "concept": concepts }),
+        json!({ "resourceType": "ValueSet", "url": format!("{large}/vs"),
+                "status": "active", "compose": include_large }),
+    ] {
+        let entries = resources["entry"].as_array_mut().unwrap();
+        entries.push(json!({ "resource": resource }));
+    }
+    let (status, _, body) = post(&router, "/import", &resources).await;
+    assert!(status.is_success(), "import answered {status}: {body}");
+
+    let stored = json!({ "name": "url", "valueUri": format!("{large}/vs") });
+    let inline = json!({ "name": "valueSet", "resource": {
+        "resourceType": "ValueSet", "status": "active", "compose": include_large
+    }});
+    let pin = json!({ "name": "default-valueset-version",
+                      "valueUri": "http://pg-expansion-slots.example/vs/other|1" });
+    let tx_resource = json!({ "name": "tx-resource", "resource": {
+        "resourceType": "ValueSet", "url": "http://pg-expansion-slots.example/vs/tx",
+        "status": "active", "compose": { "include": [{ "system": SYSTEM }] }
+    }});
+    let request = |extra: Vec<Value>| {
+        let mut parameter = vec![
+            json!({ "name": "filter", "valueString": "number 1000" }),
+            json!({ "name": "count", "valueInteger": 5 }),
+        ];
+        parameter.extend(extra);
+        json!({ "resourceType": "Parameters", "parameter": parameter })
+    };
+
+    // The first three put the set in the cache, the last two do not.
+    for (n, (case, extra)) in [
+        ("stored", vec![stored.clone()]),
+        (
+            "implicit",
+            vec![json!({ "name": "url", "valueUri": format!("{large}?fhir_vs") })],
+        ),
+        ("inline", vec![inline.clone()]),
+        ("version pin", vec![stored.clone(), pin]),
+        ("tx-resource", vec![inline.clone(), tx_resource]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = request(extra);
+        let filtered = post(&router, "/ValueSet/$expand", &body);
+        tokio::pin!(filtered);
+        let others = async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            // A new set each time, which is not in the cache.
+            let small = json!({ "resourceType": "Parameters", "parameter": [
+                { "name": "valueSet", "resource": {
+                    "resourceType": "ValueSet", "status": "active",
+                    "compose": { "include": [{ "id": n.to_string(), "system": SYSTEM }] }
+                }}
+            ]});
+            post(&router, "/ValueSet/$expand", &small).await
+        };
+        let (status, _, body) = tokio::select! {
+            (status, _, body) = &mut filtered => panic!("{case}: did not wait: {status} {body}"),
+            other = others => other,
+        };
+        assert_eq!(status, StatusCode::OK, "{case}, other expansion: {body}");
+
+        let (status, headers, body) = filtered.await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {body}");
+        assert!(headers.contains_key(RETRY_AFTER), "{case}");
+        let text = body["issue"][0]["diagnostics"].as_str().unwrap();
+        assert!(text.contains("text filters"), "{case}: {text}");
+    }
+
+    // A tree is built from the database, so it is filtered in the expansion
+    // slot that it holds, and does not wait for another one.
+    let tree = request(vec![
+        stored,
+        json!({ "name": "hierarchical", "valueBoolean": true }),
+    ]);
+    let (status, _, body) = post(&router, "/ValueSet/$expand", &tree).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["expansion"]["total"], 2, "{body}");
+    let (status, _, body) = expand(&router, 0).await;
+    assert_eq!(status, StatusCode::OK, "the slot is free again: {body}");
 }
