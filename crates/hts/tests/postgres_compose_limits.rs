@@ -252,3 +252,27 @@ async fn a_tree_ignores_count_and_not_the_expansion_limit() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filtered_tree_holds_every_match() {
+    let app = TestAppPg::new().await;
+    common::assert_a_filtered_tree_is_complete(
+        "http://pg-3984.example/cs/many",
+        200,
+        async |path: &str, body: String| app.post_fhir(path, body).await,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_implicit_value_set_can_be_a_tree() {
+    let limited = TestAppPg::with_max_expansion_size(2).await;
+    let unlimited = TestAppPg::new().await;
+    limited.import_bundle_ok(bundles::vcl_bundle()).await;
+    unlimited.import_bundle_ok(bundles::vcl_bundle()).await;
+    common::assert_an_implicit_value_set_can_be_a_tree(
+        async |path: &str, body: String| limited.post_fhir(path, body).await,
+        async |path: &str, body: String| unlimited.post_fhir(path, body).await,
+    )
+    .await;
+}

@@ -291,6 +291,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         if req.value_set.is_none()
             && req.value_set_version.is_none()
             && req.selected_value_set_id.is_none()
+            && req.hierarchical != Some(true)
         {
             if let Some(url) = req.url.as_deref() {
                 {
@@ -595,7 +596,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     && inline_ctx.contained.is_empty();
                 let codes = if let Some(filter) = req.filter.as_deref().filter(|_| text_filter_fast)
                 {
-                    let limit_hint = req.count.map(|c| ((c as usize) * 3).max(100));
+                    let match_limit = TextMatchLimit::of(&req, &inline_ctx.budget, 3);
                     let compose_str = compose.to_string();
                     let prop_key = format!("prop-result:{}", compose_cache_hash(compose_str.as_bytes()));
                     let plain_key = plain_fts_cache_key(compose);
@@ -603,7 +604,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         &conn,
                         compose,
                         filter,
-                        limit_hint,
+                        match_limit,
                         &inline_ctx.budget,
                         &mut warnings,
                         Some((&prop_key, &property_result_cache)),
@@ -949,15 +950,14 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                             .ok()
                                             .filter(|c| !compose_needs_general_path(c))
                                     {
-                                        let limit_hint =
-                                            req.count.map(|c| ((c as usize) * 10).max(100));
+                                        let match_limit = TextMatchLimit::of(&req, &budget, 10);
                                         let prop_key = format!("prop-result:{}", compose_cache_hash(compose_str.as_bytes()));
                                         let plain_key = plain_fts_cache_key(&compose);
                                         expand_inline_filtered(
                                             &conn,
                                             &compose,
                                             filter,
-                                            limit_hint,
+                                            match_limit,
                                             &budget,
                                             &mut warnings,
                                             Some((&prop_key, &property_result_cache)),
@@ -1035,6 +1035,33 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         } else {
                             cached
                         }
+                    }
+                    // A tree of an implicit ValueSet is built below, from the
+                    // same rows that the flat paths of the next arm page through.
+                    Err(HtsError::NotFound(_))
+                        if req.selected_value_set_id.is_none()
+                            && req.hierarchical == Some(true) =>
+                    {
+                        compose_is_enumerated = false;
+                        let (_, system_id, pattern) =
+                            resolve_implicit_vs(&conn, url, req.date.as_deref())?;
+                        let size = implicit_vs_size(&conn, &system_id, &pattern)?.max(0) as usize;
+                        // Refused from its size alone, before the set is read.
+                        if req.filter.is_none() {
+                            req.check_expansion_size(size, true)?;
+                        }
+                        budget.charge(size)?;
+                        ensure_implicit_cache(
+                            &conn,
+                            url,
+                            req.date.as_deref(),
+                            req.persisted_expansion_limit.or(req.max_expansion_size),
+                            &[&implicit_index, &inline_compose_index],
+                        )?;
+                        let concept_idx =
+                            load_implicit_index(&conn, url, req.date.as_deref(), &implicit_index)?;
+                        let filter_lower = req.filter.as_deref().map(str::to_lowercase);
+                        page_in_memory(&concept_idx, filter_lower.as_deref(), 0, -1)
                     }
                     Err(HtsError::NotFound(_)) if req.selected_value_set_id.is_none() => {
                         // ── BFS fast path for cold-cache implicit ValueSets ───────────
@@ -2505,6 +2532,48 @@ fn fetch_cache_legacy(conn: &Connection, vs_id: &str) -> Result<Vec<ExpansionCon
     .map_err(|e| HtsError::StorageError(e.to_string()))
 }
 
+/// How many matches of a text filter are looked up before the clauses of the
+/// compose are applied to them.
+#[derive(Clone, Copy)]
+enum TextMatchLimit {
+    /// Some for a page: about this many codes are wanted.
+    Page(usize),
+    /// [`Self::MOST_FLAT`], for a flat expansion without a `count`.
+    Unpaged,
+    /// Every match, for a tree: it is not paged, and a code that is left out
+    /// also changes where the codes below it appear. `budget_rows` is the row
+    /// budget of the evaluation.
+    All { budget_rows: usize },
+}
+
+impl TextMatchLimit {
+    /// The most matches looked up for a flat expansion.
+    const MOST_FLAT: usize = 5000;
+
+    /// The limit for `req`, whose page is taken from `surplus` times its size.
+    fn of(req: &ExpandRequest, budget: &RowBudget, surplus: usize) -> Self {
+        match req.count {
+            _ if req.hierarchical == Some(true) => Self::All {
+                budget_rows: budget.limit(),
+            },
+            Some(count) => Self::Page((count as usize * surplus).max(100)),
+            None => Self::Unpaged,
+        }
+    }
+
+    /// The SQL `LIMIT` of one lookup, `surplus` times what a page wants. For a
+    /// tree it is one row over the budget: enough for the budget to refuse the
+    /// request, and never a result cut short.
+    fn rows(self, surplus: usize) -> i64 {
+        let rows = match self {
+            Self::Page(wanted) => (wanted * surplus).clamp(100, Self::MOST_FLAT),
+            Self::Unpaged => Self::MOST_FLAT,
+            Self::All { budget_rows } => budget_rows.saturating_add(1),
+        };
+        i64::try_from(rows).unwrap_or(i64::MAX)
+    }
+}
+
 /// Fast path for text-filtered expansions where every include is a plain
 /// full-system include (no compose filters, no explicit concept list).
 ///
@@ -2518,7 +2587,8 @@ fn expand_inline_plain_fts(
     conn: &Connection,
     includes: &[serde_json::Value],
     filter_lower: &str,
-    limit_hint: Option<usize>,
+    match_limit: TextMatchLimit,
+    budget: &RowBudget,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     // Resolve (system_url, system_id) for each include.
@@ -2557,7 +2627,7 @@ fn expand_inline_plain_fts(
         .collect();
 
     let match_expr = fts5_quote(filter_lower);
-    let total_limit = limit_hint.map(|h| (h * 3).clamp(100, 5000)).unwrap_or(5000) as i64;
+    let total_limit = match_limit.rows(3);
 
     // Single FTS query across all systems — FTS5 evaluates MATCH first (fast),
     // then applies the system_id IN post-filter to the small matching set.
@@ -2584,6 +2654,10 @@ fn expand_inline_plain_fts(
         .map_err(|e| HtsError::StorageError(e.to_string()))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
+
+    if matches!(match_limit, TextMatchLimit::All { .. }) {
+        budget.charge(rows.len())?;
+    }
 
     let mut results = Vec::with_capacity(rows.len());
     for (system_id, code, display) in rows {
@@ -2625,7 +2699,7 @@ fn expand_inline_filtered(
     conn: &Connection,
     compose: &serde_json::Value,
     text_filter: &str,
-    limit_hint: Option<usize>,
+    match_limit: TextMatchLimit,
     budget: &RowBudget,
     warnings: &mut Vec<String>,
     prop_cache: Option<(&str, &super::PropertyResultCache)>,
@@ -2661,7 +2735,14 @@ fn expand_inline_filtered(
                     return Ok(page_in_memory(&concept_idx, Some(&filter_lower), 0, -1));
                 }
             }
-            return expand_inline_plain_fts(conn, includes, &filter_lower, limit_hint, warnings);
+            return expand_inline_plain_fts(
+                conn,
+                includes,
+                &filter_lower,
+                match_limit,
+                budget,
+                warnings,
+            );
         }
     }
 
@@ -2786,7 +2867,7 @@ fn expand_inline_filtered(
                 &system_id,
                 system_url,
                 &filter_lower,
-                limit_hint,
+                match_limit,
             )?;
             budget.charge(candidates.len())?;
             if !candidates.is_empty() {
@@ -2874,8 +2955,7 @@ fn expand_inline_filtered(
                 let match_expr = fts5_quote(&filter_lower);
                 // Per-system FTS limit: use hint×3 headroom (multi-system requests need surplus),
                 // but cap at 5000 for safety. Minimum 100 so tiny counts still get results.
-                let per_sys_limit =
-                    limit_hint.map(|h| (h * 3).clamp(100, 5000)).unwrap_or(5000) as i64;
+                let per_sys_limit = match_limit.rows(3);
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT code, display FROM concepts_fts \
@@ -2910,8 +2990,7 @@ fn expand_inline_filtered(
                 budget.charge(rows.len())?;
                 results.extend(rows);
             } else {
-                let per_sys_limit =
-                    limit_hint.map(|h| (h * 3).clamp(100, 5000)).unwrap_or(5000) as i64;
+                let per_sys_limit = match_limit.rows(3);
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT code, display FROM concepts \
@@ -5513,12 +5592,10 @@ fn fts_candidates_ranked_for_system(
     system_id: &str,
     system_url: &str,
     filter_lower: &str,
-    limit_hint: Option<usize>,
+    match_limit: TextMatchLimit,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let match_expr = fts5_quote(filter_lower);
-    let limit = limit_hint
-        .map(|h| (h * 10).clamp(100, 5000))
-        .unwrap_or(5000) as i64;
+    let limit = match_limit.rows(10);
 
     let search_populated: bool = conn
         .query_row(
@@ -12452,7 +12529,16 @@ mod tests {
 
         let compose = serde_json::json!({ "include": [budget_include(&[("rare", "=", "x")])] });
         let filtered = |budget: &RowBudget| {
-            expand_inline_filtered(&conn, &compose, "a", None, budget, &mut vec![], None, None)
+            expand_inline_filtered(
+                &conn,
+                &compose,
+                "a",
+                TextMatchLimit::Unpaged,
+                budget,
+                &mut vec![],
+                None,
+                None,
+            )
         };
         assert_eq!(filtered(&RowBudget::new(4)).unwrap().len(), 1);
 
@@ -14078,6 +14164,36 @@ mod tests {
         assert!(!v_out.result, "code C must not be found in vs-import");
     }
 
+    /// The single query over whole code systems, which serves those too large
+    /// for the in-memory cache, finds every match for a tree and charges them.
+    #[test]
+    fn a_tree_gets_every_match_of_the_plain_fts_query() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        crate::backends::sqlite::schema::apply(&conn).expect("schema should apply");
+        conn.execute_batch(
+            "INSERT INTO code_systems(id, url, created_at, updated_at)
+                 VALUES ('sys1', 'http://example.org/cs', '2026-01-01', '2026-01-01');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5200)
+             INSERT INTO concepts(id, system_id, code, display)
+                 SELECT i, 'sys1', 't' || i, 'Term ' || i FROM n;",
+        )
+        .expect("fixture should insert");
+        let includes = [serde_json::json!({ "system": "http://example.org/cs" })];
+        let find = |match_limit, budget: &RowBudget| {
+            expand_inline_plain_fts(&conn, &includes, "term", match_limit, budget, &mut vec![])
+        };
+        let all = |budget_rows| TextMatchLimit::All { budget_rows };
+
+        let budget = RowBudget::new(5_200);
+        assert_eq!(find(all(5_200), &budget).unwrap().len(), 5_200);
+        let budget = RowBudget::new(5_199);
+        let refused = find(all(5_199), &budget);
+        assert!(matches!(refused, Err(HtsError::TooCostly(_))));
+        // A flat expansion keeps its bound.
+        assert_eq!(find(TextMatchLimit::Unpaged, &budget).unwrap().len(), 5_000);
+        assert_eq!(find(TextMatchLimit::Page(100), &budget).unwrap().len(), 300);
+    }
+
     /// Regression for #272. `concepts_search_fts` was queried and populated but
     /// never created, so this path failed with "no such table". Because the
     /// EXISTS probe swallows that error and falls back to `concepts_fts`, the
@@ -14102,9 +14218,14 @@ mod tests {
 
         populate_concepts_search_fts_for_system(&conn, "sys1").expect("populate should succeed");
 
-        let hits =
-            fts_candidates_ranked_for_system(&conn, "sys1", "http://example.org/cs", "data", None)
-                .expect("ranked search must not error");
+        let hits = fts_candidates_ranked_for_system(
+            &conn,
+            "sys1",
+            "http://example.org/cs",
+            "data",
+            TextMatchLimit::Unpaged,
+        )
+        .expect("ranked search must not error");
 
         let mut codes: Vec<&str> = hits.iter().map(|c| c.code.as_str()).collect();
         codes.sort_unstable();

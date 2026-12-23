@@ -71,6 +71,12 @@ impl RowBudget {
         }
     }
 
+    /// The most rows one evaluation may read.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// Counts the `rows` one filter, clause or reference has read. An empty
     /// one counts as one row, so clauses that match nothing are bounded too.
     ///

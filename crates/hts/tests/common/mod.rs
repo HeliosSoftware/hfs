@@ -883,3 +883,170 @@ pub async fn assert_a_tree_ignores_count(
         }
     }
 }
+
+/// The codes of a nested `expansion.contains`, parents before children.
+fn codes_in_tree(contains: &Value) -> Vec<String> {
+    let mut codes = vec![];
+    for entry in contains.as_array().into_iter().flatten() {
+        codes.push(entry["code"].as_str().unwrap().to_owned());
+        codes.extend(codes_in_tree(&entry["contains"]));
+    }
+    codes
+}
+
+/// More text matches than the SQLite backend looks up for a flat expansion.
+pub const MANY_MATCHES: usize = 5_200;
+
+/// A CodeSystem with a root `top` and `matches` codes below it that all
+/// match "term"; the last 20 of them are below `late`, itself below `top`.
+pub fn many_matches(system: &str, matches: usize) -> Value {
+    use serde_json::json;
+
+    let term = |i: usize| json!({ "code": format!("t{i:05}"), "display": format!("Term {i:05}") });
+    let mut concepts: Vec<Value> = (20..matches).map(term).collect();
+    concepts.push(json!({ "code": "late", "display": "Late",
+                          "concept": (0..20).map(|i| term(matches + i)).collect::<Vec<_>>() }));
+    json!({ "resourceType": "CodeSystem", "url": system, "version": "1.0", "status": "active",
+            "content": "complete", "hierarchyMeaning": "is-a",
+            "concept": [{ "code": "top", "display": "Top", "concept": concepts }] })
+}
+
+/// Checks that a tree with a text filter holds every match, with or without a
+/// `count`, which a tree ignores. `system` is the URL of a code system to use,
+/// and `matches` how many codes in it match.
+pub async fn assert_a_filtered_tree_is_complete(
+    system: &str,
+    matches: usize,
+    post: impl AsyncFn(&str, String) -> (StatusCode, Value),
+) {
+    use serde_json::json;
+
+    let is_late = json!({ "system": system,
+        "filter": [{ "property": "concept", "op": "is-a", "value": "late" }] });
+    let shapes = [
+        ("is-a", json!([is_late]), 20),
+        ("whole system", json!([{ "system": system }]), matches),
+        ("both", json!([is_late, { "system": system }]), matches),
+    ];
+    let mut entry = vec![json!({ "resource": many_matches(system, matches) })];
+    for (n, (_, include, _)) in shapes.iter().enumerate() {
+        entry.push(json!({ "resource": {
+            "resourceType": "ValueSet", "url": format!("{system}/vs-{n}"), "status": "active",
+            "compose": { "include": include }
+        }}));
+    }
+    let bundle = json!({ "resourceType": "Bundle", "type": "collection", "entry": entry });
+    let (status, body) = post("/import", bundle.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (n, (shape, include, expected)) in shapes.iter().enumerate() {
+        let inline = json!({ "name": "valueSet", "resource": {
+            "resourceType": "ValueSet", "status": "active", "compose": { "include": include }
+        }});
+        let stored = json!({ "name": "url", "valueUri": format!("{system}/vs-{n}") });
+        for value_set in [inline, stored] {
+            for filter in ["term", "te"] {
+                for count in [Some(1), None] {
+                    let case = format!("{shape}, {}, {filter}, {count:?}", value_set["name"]);
+                    let mut parameter = vec![
+                        value_set.clone(),
+                        json!({ "name": "hierarchical", "valueBoolean": true }),
+                        json!({ "name": "filter", "valueString": filter }),
+                    ];
+                    if let Some(count) = count {
+                        parameter.push(json!({ "name": "count", "valueInteger": count }));
+                    }
+                    let request = json!({ "resourceType": "Parameters", "parameter": parameter });
+                    let (status, body) = post("/ValueSet/$expand", request.to_string()).await;
+                    assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                    let mut codes = codes_in_tree(&body["expansion"]["contains"]);
+                    codes.sort_unstable();
+                    codes.dedup();
+                    // "te" is also in "late".
+                    let expected = expected + usize::from(filter == "te");
+                    assert_eq!(codes.len(), expected, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// Checks that an implicit value set is a tree when the request asks for one,
+/// whether or not it is cached and whether or not there is a `count`, and that
+/// the tree is held to the expansion limit. The servers are those of
+/// [`assert_a_tree_ignores_count`].
+pub async fn assert_an_implicit_value_set_can_be_a_tree(
+    limited: impl AsyncFn(&str, String) -> (StatusCode, Value),
+    unlimited: impl AsyncFn(&str, String) -> (StatusCode, Value),
+) {
+    use serde_json::json;
+
+    let system = bundles::VCL_CS_URL;
+    for (url, root, tree, filtered) in [
+        (
+            format!("{system}?fhir_vs"),
+            "body",
+            vec!["arm", "body", "head", "leg", "limb"],
+            vec!["arm"],
+        ),
+        (
+            format!("{system}?fhir_vs=isa/limb"),
+            "limb",
+            vec!["arm", "leg", "limb"],
+            vec!["arm"],
+        ),
+    ] {
+        let request = |extra: &[Value]| {
+            let mut parameter = vec![json!({ "name": "url", "valueUri": url })];
+            parameter.extend_from_slice(extra);
+            json!({ "resourceType": "Parameters", "parameter": parameter }).to_string()
+        };
+        let count = json!({ "name": "count", "valueInteger": 1 });
+        // The first round starts cold; the flat page below fills the caches.
+        for round in 0..2 {
+            for nested in [
+                json!({ "name": "hierarchical", "valueBoolean": true }),
+                json!({ "name": "excludeNested", "valueBoolean": false }),
+            ] {
+                for extra in [vec![nested.clone(), count.clone()], vec![nested.clone()]] {
+                    let case = format!("{url}, round {round}, {extra:?}");
+                    let (status, body) = limited("/ValueSet/$expand", request(&extra)).await;
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}: {body}");
+                    assert_eq!(body["issue"][0]["code"], "too-costly", "{case}: {body}");
+
+                    let (status, body) = unlimited("/ValueSet/$expand", request(&extra)).await;
+                    assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                    let expansion = &body["expansion"];
+                    let roots = expansion["contains"].as_array().unwrap();
+                    assert_eq!(roots.len(), 1, "{case}: {body}");
+                    assert_eq!(roots[0]["code"], root, "{case}: {body}");
+                    let mut codes = codes_in_tree(&expansion["contains"]);
+                    codes.sort_unstable();
+                    assert_eq!(codes, tree, "{case}: {body}");
+                    assert_eq!(expansion["total"], tree.len(), "{case}: {body}");
+
+                    // The limit applies to the codes that a filter leaves.
+                    let mut extra = extra;
+                    extra.push(json!({ "name": "filter", "valueString": "arm" }));
+                    for (status, body) in [
+                        limited("/ValueSet/$expand", request(&extra)).await,
+                        unlimited("/ValueSet/$expand", request(&extra)).await,
+                    ] {
+                        assert_eq!(status, StatusCode::OK, "{case}, filter: {body}");
+                        let codes = codes_in_tree(&body["expansion"]["contains"]);
+                        assert_eq!(codes, filtered, "{case}, filter: {body}");
+                    }
+                }
+            }
+            for (status, body) in [
+                limited("/ValueSet/$expand", request(std::slice::from_ref(&count))).await,
+                unlimited("/ValueSet/$expand", request(std::slice::from_ref(&count))).await,
+            ] {
+                assert_eq!(status, StatusCode::OK, "{url}: {body}");
+                let page = body["expansion"]["contains"].as_array().unwrap();
+                assert_eq!(page.len(), 1, "{url}: {body}");
+                assert!(page[0].get("contains").is_none(), "{url}: {body}");
+            }
+        }
+    }
+}
