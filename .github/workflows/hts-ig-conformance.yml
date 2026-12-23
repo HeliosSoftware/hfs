@@ -549,9 +549,16 @@ jobs:
         run: |
           set +e
           mkdir -p tx-test-output
+          # The validator's SSRF protection (on by default since 6.x) refuses
+          # every non-https URL, so without this settings file `txTests` stops
+          # before the first test against http://localhost and still writes an
+          # empty report.json (#4092). The tester only talks to the local HTS
+          # and the package server, so turning the check off here is safe.
+          echo '{"ssrfProtectionEnabled": false}' > fhir-settings.json
           java -jar validator.jar txTests \
             -tx "http://localhost:${{ env.HTS_PORT }}" \
             -output ./tx-test-output \
+            -fhir-settings "$PWD/fhir-settings.json" \
             2>&1 | tee "/tmp/txtests-${{ matrix.backend }}-${{ matrix.label }}.log"
           # Capture exit code so the summary step runs before we assert on it.
           echo "TXTESTS_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
@@ -781,6 +788,16 @@ jobs:
             echo "tx-test-output/report.json missing or empty — failing job"
             exit 1
           fi
+          # A report with no test entries means the validator never ran the
+          # suite (e.g. it could not reach the server): it writes report.json
+          # anyway, so an empty one must not read as "0 failed" (#4092).
+          TEST_COUNT=$(jq -r '(.test // []) | length' "$REPORT" 2>/dev/null || echo 0)
+          if ! [ "${TEST_COUNT:-0}" -gt 0 ] 2>/dev/null; then
+            echo "tx-test-output/report.json lists no tests — the validator did not run the suite (validator exit ${TXTESTS_EXIT:-?}) — failing job"
+            grep -m1 -E '^Exception running' "/tmp/txtests-${{ matrix.backend }}-${{ matrix.label }}.log" 2>/dev/null || true
+            exit 1
+          fi
+          echo "report.json lists ${TEST_COUNT} tests"
           IGNORED_JSON=$(printf '%s\n' "${IGNORED_TESTS:-}" \
             | sed 's/#.*//' | tr -d '[:blank:]' | grep -v '^$' \
             | jq -R . | jq -cs . 2>/dev/null)
@@ -835,6 +852,7 @@ jobs:
             "./validator.jar" \
             "./hts" \
             "./tx-fixtures.json" \
+            "./fhir-settings.json" \
             "/tmp/hts-${{ matrix.backend }}-${{ matrix.label }}.log" \
             "/tmp/txtests-${{ matrix.backend }}-${{ matrix.label }}.log" \
             "tx-ecosystem-ig/tx-source/snomed-subset-rf2.zip" \
