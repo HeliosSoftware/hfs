@@ -9016,6 +9016,9 @@ fn ensure_concepts_fts(conn: &Connection, system_id: &str) -> Result<(), HtsErro
 ///
 /// Designation rows
 /// use negative `rowid` (`-cd.id`) to avoid colliding with concept `id` rowids.
+/// They are inserted with `cd.id` descending, so that the rowids ascend: FTS5
+/// writes its pending terms out each time a rowid is lower than the one before,
+/// which for ascending `cd.id` is once per designation.
 fn populate_concepts_search_fts_for_system(
     conn: &Connection,
     system_id: &str,
@@ -9039,7 +9042,8 @@ fn populate_concepts_search_fts_for_system(
          SELECT -cd.id, c.system_id, c.code, cd.value
          FROM concept_designations cd
          JOIN concepts c ON c.id = cd.concept_id
-         WHERE c.system_id = ?1 AND cd.value IS NOT NULL AND cd.value != ''",
+         WHERE c.system_id = ?1 AND cd.value IS NOT NULL AND cd.value != ''
+         ORDER BY cd.id DESC",
         [system_id],
     )
     .map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -9346,13 +9350,16 @@ pub(crate) fn prebuild_concepts_fts(conn: &Connection) -> usize {
         return 0;
     }
 
+    // Descending, so that the rowids ascend; see
+    // populate_concepts_search_fts_for_system.
     if let Err(e) = conn.execute(
         "INSERT INTO concepts_search_fts(rowid, system_id, code, term)
          SELECT -cd.id, c.system_id, c.code, cd.value
          FROM concept_designations cd
          JOIN concepts c ON c.id = cd.concept_id
          WHERE cd.value IS NOT NULL AND cd.value != ''
-           AND c.system_id NOT IN (SELECT system_id FROM concepts_fts_built)",
+           AND c.system_id NOT IN (SELECT system_id FROM concepts_fts_built)
+         ORDER BY cd.id DESC",
         [],
     ) {
         let _ = conn.execute_batch("ROLLBACK");
@@ -13718,6 +13725,42 @@ mod tests {
         assert_eq!(rebuilt, 0, "warm reopen builds nothing");
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM concepts_fts"), 2);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM concepts_search_fts"), 3);
+    }
+
+    /// Designations go into the search index in one write, not one per row: with
+    /// descending rowids FTS5 wrote a segment for each designation and merged
+    /// them, which was most of the time of a SNOMED CT import.
+    #[test]
+    fn designations_are_indexed_in_one_write() {
+        // The segment id is in the high bits of the ids of FTS5's data table.
+        const SEGMENTS: &str =
+            "SELECT COUNT(DISTINCT id >> 37) FROM concepts_search_fts_data WHERE id > 10";
+        let builds: [fn(&Connection); 2] = [
+            |conn| assert_eq!(prebuild_concepts_fts(conn), 1),
+            |conn| {
+                let tx = conn.unchecked_transaction().unwrap();
+                populate_concepts_search_fts_for_system(&tx, "sys1").unwrap();
+                tx.commit().unwrap();
+            },
+        ];
+        for build in builds {
+            let conn = Connection::open_in_memory().expect("in-memory db");
+            crate::backends::sqlite::schema::apply(&conn).expect("schema should apply");
+            conn.execute_batch(
+                "INSERT INTO code_systems(id, url, created_at, updated_at)
+                     VALUES ('sys1', 'http://example.org/cs', '2026-01-01', '2026-01-01');
+                 INSERT INTO concepts(id, system_id, code, display)
+                     VALUES (1, 'sys1', 'a', 'Alpha term');
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+                 INSERT INTO concept_designations(id, concept_id, value)
+                     SELECT i, 1, 'Synonym ' || i FROM n;",
+            )
+            .expect("fixture should insert");
+            build(&conn);
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM concepts_search_fts"), 41);
+            // One for the preferred terms, one for the designations.
+            assert_eq!(count(&conn, SEGMENTS), 2);
+        }
     }
 
     /// #295: after a re-import invalidates ONE system (the four DELETEs that

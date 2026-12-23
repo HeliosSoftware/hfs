@@ -1024,7 +1024,7 @@ async fn run_import(args: ImportArgs) -> anyhow::Result<i32> {
             // Runs on a blocking thread (heavy synchronous SQLite work).
             if !args.dry_run {
                 info!(
-                    "Building concept closures + FTS index (this may take ~40–60 s for SNOMED CT)…"
+                    "Building concept closures + FTS index (this may take 1–2 minutes for SNOMED CT)…"
                 );
                 tokio::task::spawn_blocking(move || backend.finalize_after_bootstrap())
                     .await

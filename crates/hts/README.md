@@ -1165,7 +1165,7 @@ archives hold, the row with the later `effectiveTime` counts, so an extension
 can retire or change content of its base. HTS logs a warning when the base is
 not the International release that the extension names in its module
 dependencies. The merged edition is a full copy: the
-Spanish one takes about 4.3 GB in SQLite, and its import peaks at about 3.6 GB
+Spanish one takes about 3.9 GB in SQLite, and its import peaks at about 3.6 GB
 of memory.
 
 An extension imported without its base is stored with a warning, and holds only
