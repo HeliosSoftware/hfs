@@ -1147,12 +1147,31 @@ The published editions that HTS knows are listed in `src/snomed_edition.rs`.
 An edition that is not listed is detected too. Check it with `--dry-run` if its
 release carries further modules of the same publisher.
 
-Import a package that holds a whole edition. Some publishers release only the
-extension, to be used together with an International release: the
-`SnomedCT_SpanishRelease-es` package has two concepts of its own, and its
-Spanish terms describe concepts that the archive does not hold. HTS does not
-combine packages, so it stores those two concepts, as edition `450829007`, and
-leaves out the other terms.
+Some publishers release only an extension, to be used together with an
+International release. The `SnomedCT_SpanishRelease-es` package is one: it has
+two concepts of its own, and its Spanish terms describe concepts that the
+archive does not hold. Name the archive of the base release with `--base`:
+
+```bash
+hts import ./SnomedCT_SpanishRelease-es_PRODUCTION_20261110T120000Z.zip \
+  --base ./SnomedCT_InternationalRF2_PRODUCTION_20261001T120000Z.zip \
+  --format snomed-rf2
+```
+
+The two are merged and stored as one complete edition, under the module and
+the release date of the extension; the Spanish one becomes
+`http://snomed.info/sct/449081005/version/20261110`. Of a component that both
+archives hold, the row with the later `effectiveTime` counts, so an extension
+can retire or change content of its base. HTS logs a warning when the base is
+not the International release that the extension names in its module
+dependencies. The merged edition is a full copy: the
+Spanish one takes about 4.3 GB in SQLite, and its import peaks at about 3.6 GB
+of memory.
+
+An extension imported without its base is stored with a warning, and holds only
+its own concepts. `--base` works for a single archive. The server's bootstrap
+directory and directory imports do not merge archives: leave the extension out
+of them, and import it with `hts import`.
 
 Run the import with `--dry-run` to see the version it would store. If the
 edition is wrong, give the module SCTID with `--edition`. For a directory, give

@@ -132,6 +132,17 @@ pub(crate) fn is_extension_module(module: &str) -> bool {
     has_extension_namespace(module) || is_published_edition(module)
 }
 
+/// The edition that an extension forms together with its base release: the
+/// one of the extension's module. The Spanish package differs: its content is
+/// in module 450829007, a child of the module 449081005 under which SNOMED
+/// International documents the Spanish Edition.
+pub(crate) fn edition_with_base(extension: &str) -> &str {
+    match extension {
+        "450829007" => "449081005",
+        module => module,
+    }
+}
+
 /// The content of a Module Dependency reference set: each module of a
 /// release, and the modules it depends on directly.
 pub(crate) type ModuleDependencies = BTreeMap<String, BTreeSet<String>>;

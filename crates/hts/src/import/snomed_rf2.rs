@@ -20,13 +20,17 @@
 //! Description and Language-refset files are skipped without being parsed,
 //! and English is always retained.
 //!
+//! An extension package holds only the content its publisher adds. It is
+//! imported together with the International release it is based on
+//! ([`SnomedImportOptions::base`]), and the two are stored as one edition.
+//!
 //! # ⚠️  LICENSE REQUIRED
 //!
 //! Real SNOMED CT data requires a license from SNOMED International.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 
 use helios_persistence::tenant::TenantContext;
 use zip::ZipArchive;
@@ -56,6 +60,9 @@ const SNOMED_TITLE: &str = "SNOMED CT";
 const TYPE_FSN: &str = "900000000000003001";
 const TYPE_SYNONYM: &str = "900000000000013009";
 const IS_A_TYPE: &str = "116680003";
+/// "SNOMED CT Concept", the root of the hierarchy. The International content
+/// holds it, an extension package does not.
+const ROOT_CONCEPT: &str = "138875005";
 
 /// Language refset acceptability: preferred.
 const ACCEPTABILITY_PREFERRED: &str = "900000000000548007";
@@ -160,6 +167,12 @@ pub struct SnomedImportOptions {
     /// archive (see [`detect_edition_module`]). It becomes part of the stored
     /// version, `http://snomed.info/sct/{edition}/version/{date}`.
     pub edition: Option<String>,
+    /// The archive of the release that the imported one, an extension
+    /// package, is based on. The two are stored as one edition, under the
+    /// extension's module and release date. Of a component that both hold,
+    /// the row with the later `effectiveTime` counts, also when it is
+    /// inactive; on the same date, the extension's.
+    pub base: Option<PathBuf>,
 }
 
 /// Import a SNOMED CT RF2 distribution ZIP through the given backend.
@@ -215,97 +228,127 @@ pub async fn import_snomed_rf2_with_options(
     };
 
     let path_owned = path.to_path_buf();
+    let base_path = options.base.clone();
     let languages = languages.clone();
     let parsed = tokio::task::spawn_blocking(move || -> Result<SnomedParseResult, HtsError> {
-        let Rf2Paths {
-            concept: concept_path,
-            descriptions: desc_paths,
-            relationship: rel_path,
-            association_refsets: assoc_refset_paths,
-            language_refsets: lang_refset_paths,
-            module_dependencies: dependency_paths,
-        } = find_rf2_paths(&path_owned, &languages)?;
+        let archives = Archives::open(&path_owned, base_path.as_deref(), &languages)?;
+        let main = &archives.main;
 
         let edition_module = match edition_override {
             Some(edition) => edition,
             None => {
-                detect_edition_module(&path_owned, &concept_path, &desc_paths, &dependency_paths)?
+                let detected = detect_edition_module(
+                    &main.archive,
+                    &main.concept,
+                    &main.descriptions,
+                    &main.module_dependencies,
+                )?;
+                match &archives.base {
+                    None => detected,
+                    Some(base) if detected == snomed_edition::INTERNATIONAL_EDITION => {
+                        return Err(HtsError::InvalidRequest(format!(
+                            "{} is an International Edition, which has no base release. Import \
+                             the extension, with the International Edition as its base; or give \
+                             the edition if this is an extension of {}.",
+                            main.archive.display(),
+                            base.archive.display()
+                        )));
+                    }
+                    Some(_) => snomed_edition::edition_with_base(&detected).to_owned(),
+                }
             }
         };
+        if let Some(base) = &archives.base
+            && let Some((required, given)) = base_mismatch(main, base)?
+        {
+            tracing::warn!(
+                %required,
+                %given,
+                "the base is not the International release that the SNOMED CT extension is made \
+                 for; concepts that changed between the two can lack terms or relationships"
+            );
+        }
 
         tracing::info!(
-            concept_file = %concept_path,
-            description_files = desc_paths.len(),
-            relationship_file = %rel_path,
-            assoc_refset_files = assoc_refset_paths.len(),
-            lang_refset_files = lang_refset_paths.len(),
+            concept_file = %main.concept,
+            description_files = main.descriptions.len(),
+            relationship_file = %main.relationship,
+            assoc_refset_files = main.association_refsets.len(),
+            lang_refset_files = main.language_refsets.len(),
+            base = ?archives.base.as_ref().map(|base| base.archive.display()),
             "Located RF2 files in archive"
         );
 
         let mut parse_errors: Vec<String> = Vec::new();
 
-        let active_concepts = {
-            let mut zip = open_zip(&path_owned)?;
-            let entry = zip
-                .by_name(&concept_path)
-                .map_err(|e| HtsError::InvalidRequest(format!("Cannot open concept file: {e}")))?;
-            parse_active_concepts(BufReader::new(entry), &mut parse_errors)
-        };
+        let mut active_concepts = HashSet::new();
+        archives.read(
+            |paths| std::slice::from_ref(&paths.concept),
+            |reader| active_concepts.extend(parse_active_concepts(reader, &mut parse_errors)),
+        )?;
+        if !active_concepts.contains(ROOT_CONCEPT) {
+            tracing::warn!(
+                archive = %main.archive.display(),
+                "the archive does not hold the International content of SNOMED CT: terms and \
+                 relationships of concepts that are missing are left out. If it is an extension \
+                 package, import it together with the International release it is based on \
+                 (hts import --base)"
+            );
+        }
 
         let concept_terms = {
             let mut by_desc_id: HashMap<String, (usize, ParsedDescription)> = HashMap::new();
             let mut next_order = 0usize;
-            for desc_path in &desc_paths {
-                let mut zip = open_zip(&path_owned)?;
-                let entry = zip.by_name(desc_path).map_err(|e| {
-                    HtsError::InvalidRequest(format!("Cannot open description file: {e}"))
-                })?;
-                parse_descriptions(
-                    BufReader::new(entry),
-                    &active_concepts,
-                    &languages,
-                    &mut next_order,
-                    &mut by_desc_id,
-                    &mut parse_errors,
-                );
-            }
+            archives.read(
+                |paths| &paths.descriptions,
+                |reader| {
+                    parse_descriptions(
+                        reader,
+                        &active_concepts,
+                        &languages,
+                        &mut next_order,
+                        &mut by_desc_id,
+                        &mut parse_errors,
+                    );
+                },
+            )?;
 
             let mut preferred_in: HashMap<String, HashSet<String>> = HashMap::new();
-            for refset_path in &lang_refset_paths {
-                let mut zip = open_zip(&path_owned)?;
-                let entry = zip.by_name(refset_path).map_err(|e| {
-                    HtsError::InvalidRequest(format!("Cannot open language refset file: {e}"))
-                })?;
-                parse_language_refsets(BufReader::new(entry), &mut preferred_in, &mut parse_errors);
-            }
+            archives.read(
+                |paths| &paths.language_refsets,
+                |reader| parse_language_refsets(reader, &mut preferred_in, &mut parse_errors),
+            )?;
 
             build_concept_terms(by_desc_id, &preferred_in, &active_concepts)
         };
 
-        let (is_a_edges, role_relationships) = {
-            let mut zip = open_zip(&path_owned)?;
-            let entry = zip.by_name(&rel_path).map_err(|e| {
-                HtsError::InvalidRequest(format!("Cannot open relationship file: {e}"))
-            })?;
-            parse_relationships(BufReader::new(entry), &active_concepts, &mut parse_errors)
-        };
+        let mut is_a_edges: Vec<(String, String)> = Vec::new();
+        let mut role_relationships: RoleProps = HashMap::new();
+        archives.read(
+            |paths| std::slice::from_ref(&paths.relationship),
+            |reader| {
+                let (edges, roles) =
+                    parse_relationships(reader, &active_concepts, &mut parse_errors);
+                is_a_edges.extend(edges);
+                extend_role_props(&mut role_relationships, roles);
+            },
+        )?;
+        if archives.base.is_some() {
+            // Both archives can state an edge, under different ids.
+            let mut seen = HashSet::new();
+            is_a_edges.retain(|edge| seen.insert(edge.clone()));
+        }
 
-        let association_refsets = {
-            let mut merged: RoleProps = HashMap::new();
-            for refset_path in &assoc_refset_paths {
-                let mut zip = open_zip(&path_owned)?;
-                let entry = zip.by_name(refset_path).map_err(|e| {
-                    HtsError::InvalidRequest(format!("Cannot open association refset file: {e}"))
-                })?;
-                let partial = parse_association_refsets(BufReader::new(entry), &mut parse_errors);
-                for (refset_id, mappings) in partial {
-                    merged.entry(refset_id).or_default().extend(mappings);
-                }
-            }
-            merged
-        };
+        let mut association_refsets: RoleProps = HashMap::new();
+        archives.read(
+            |paths| &paths.association_refsets,
+            |reader| {
+                let partial = parse_association_refsets(reader, &mut parse_errors);
+                extend_role_props(&mut association_refsets, partial);
+            },
+        )?;
 
-        let release_version = extract_release_date(&concept_path);
+        let release_version = extract_release_date(&main.concept);
 
         Ok(SnomedParseResult {
             concept_terms,
@@ -659,6 +702,7 @@ fn retain_languages(paths: Vec<String>, filter: &LanguageFilter) -> Vec<String> 
 
 /// The entries of an RF2 archive that the import reads.
 struct Rf2Paths {
+    archive: PathBuf,
     concept: String,
     descriptions: Vec<String>,
     relationship: String,
@@ -728,6 +772,7 @@ fn find_rf2_paths(path: &Path, languages: &LanguageFilter) -> Result<Rf2Paths, H
     }
 
     let paths = Rf2Paths {
+        archive: path.to_path_buf(),
         concept: pick_single(concept_paths).ok_or_else(|| {
             HtsError::InvalidRequest(
                 "No Concept RF2 file found. Expected a file containing 'Concept_' in its path."
@@ -764,6 +809,203 @@ fn find_rf2_paths(path: &Path, languages: &LanguageFilter) -> Result<Rf2Paths, H
         )));
     }
     Ok(paths)
+}
+
+/// Read one entry of an archive.
+fn read_entry(
+    archive: &Path,
+    entry: &str,
+    parse: impl FnOnce(&mut dyn BufRead),
+) -> Result<(), HtsError> {
+    let mut zip = open_zip(archive)?;
+    let reader = zip
+        .by_name(entry)
+        .map_err(|e| HtsError::InvalidRequest(format!("Cannot open RF2 file {entry}: {e}")))?;
+    parse(&mut BufReader::new(reader));
+    Ok(())
+}
+
+// ── Extension and base release ────────────────────────────────────────────────
+
+/// The archive to import and, for an extension package, that of its base.
+struct Archives {
+    main: Rf2Paths,
+    base: Option<Rf2Paths>,
+}
+
+impl Archives {
+    fn open(
+        main: &Path,
+        base: Option<&Path>,
+        languages: &LanguageFilter,
+    ) -> Result<Self, HtsError> {
+        Ok(Self {
+            main: find_rf2_paths(main, languages)?,
+            base: base
+                .map(|base| find_rf2_paths(base, languages))
+                .transpose()?,
+        })
+    }
+
+    /// Read the files of one component type, those of the base first. With a
+    /// base, `parse` gets only the newest row of each component.
+    fn read(
+        &self,
+        files: impl Fn(&Rf2Paths) -> &[String],
+        mut parse: impl FnMut(&mut dyn BufRead),
+    ) -> Result<(), HtsError> {
+        let mut rows = ExtensionRows::default();
+        if let Some(base) = &self.base {
+            for file in files(&self.main) {
+                read_entry(&self.main.archive, file, |reader| rows.collect(reader))?;
+            }
+            for file in files(base) {
+                read_entry(&base.archive, file, |reader| {
+                    parse(&mut FilteredRows::new(reader, |row| {
+                        rows.keep_base_row(row)
+                    }));
+                })?;
+            }
+        }
+        for file in files(&self.main) {
+            read_entry(&self.main.archive, file, |reader| {
+                if self.base.is_some() {
+                    parse(&mut FilteredRows::new(reader, |row| rows.keep_own_row(row)));
+                } else {
+                    parse(reader);
+                }
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// The components of one type that an extension holds, each with the
+/// `effectiveTime` of its row. A component whose row in the base is newer is
+/// removed while the base is read.
+#[derive(Default)]
+struct ExtensionRows(HashMap<u128, u32>);
+
+impl ExtensionRows {
+    /// The component id and `effectiveTime` of a row (columns 1 and 2). Ids
+    /// are SCTIDs or, for reference set members, UUIDs: both read as
+    /// hexadecimal numbers, which take far less memory than the text.
+    fn key(row: &[u8]) -> Option<(u128, u32)> {
+        let mut columns = row.split(|byte| *byte == b'\t');
+        let id = std::str::from_utf8(columns.next()?).ok()?;
+        let time = std::str::from_utf8(columns.next()?).ok()?;
+        let id = u128::from_str_radix(&id.trim().replace('-', ""), 16).ok()?;
+        Some((id, time.trim().parse().ok()?))
+    }
+
+    fn collect(&mut self, reader: &mut dyn BufRead) {
+        for row in reader.split(b'\n').skip(1).map_while(Result::ok) {
+            if let Some((id, time)) = Self::key(&row) {
+                let newest = self.0.entry(id).or_default();
+                *newest = time.max(*newest);
+            }
+        }
+    }
+
+    fn keep_base_row(&mut self, row: &[u8]) -> bool {
+        let Some((id, time)) = Self::key(row) else {
+            return true;
+        };
+        if self.0.get(&id).is_some_and(|own| *own >= time) {
+            return false;
+        }
+        self.0.remove(&id);
+        true
+    }
+
+    fn keep_own_row(&self, row: &[u8]) -> bool {
+        Self::key(row).is_none_or(|(id, _)| self.0.contains_key(&id))
+    }
+}
+
+/// The lines of an RF2 file: the header, and the rows that `keep` accepts.
+struct FilteredRows<R, F> {
+    inner: R,
+    keep: F,
+    line: Vec<u8>,
+    position: usize,
+    in_header: bool,
+}
+
+impl<R: BufRead, F: FnMut(&[u8]) -> bool> FilteredRows<R, F> {
+    fn new(inner: R, keep: F) -> Self {
+        Self {
+            inner,
+            keep,
+            line: Vec::new(),
+            position: 0,
+            in_header: true,
+        }
+    }
+}
+
+impl<R: BufRead, F: FnMut(&[u8]) -> bool> BufRead for FilteredRows<R, F> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        while self.position >= self.line.len() {
+            self.line.clear();
+            self.position = 0;
+            if self.inner.read_until(b'\n', &mut self.line)? == 0 {
+                break;
+            }
+            if !std::mem::take(&mut self.in_header) && !(self.keep)(&self.line) {
+                self.line.clear();
+            }
+        }
+        Ok(&self.line[self.position..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.position += amount;
+    }
+}
+
+impl<R: BufRead, F: FnMut(&[u8]) -> bool> Read for FilteredRows<R, F> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.fill_buf()?.read(buffer)?;
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+/// The International release that the module dependencies of `extension` name
+/// and the one `base` holds, when they differ.
+fn base_mismatch(
+    extension: &Rf2Paths,
+    base: &Rf2Paths,
+) -> Result<Option<(String, String)>, HtsError> {
+    let dependencies = |paths: &Rf2Paths| -> Result<_, HtsError> {
+        let mut members = HashMap::new();
+        for file in &paths.module_dependencies {
+            read_entry(&paths.archive, file, |reader| {
+                parse_module_dependencies(reader, &mut members);
+            })?;
+        }
+        Ok(members.into_values().filter(|row| row.active))
+    };
+    let international = snomed_edition::INTERNATIONAL_EDITION;
+    let required = dependencies(extension)?
+        .filter(|row| row.depends_on == international)
+        .map(|row| row.target_time)
+        .max();
+    let given = dependencies(base)?
+        .filter(|row| row.module == international)
+        .map(|row| row.source_time)
+        .max()
+        .or_else(|| extract_release_date(&base.concept));
+    Ok(required
+        .zip(given)
+        .filter(|(required, given)| required != given))
+}
+
+fn extend_role_props(all: &mut RoleProps, more: RoleProps) {
+    for (key, pairs) in more {
+        all.entry(key).or_default().extend(pairs);
+    }
 }
 
 // ── RF2 parsers ───────────────────────────────────────────────────────────────
@@ -1214,22 +1456,9 @@ fn detect_edition_module(
     desc_paths: &[String],
     dependency_paths: &[String],
 ) -> Result<String, HtsError> {
-    fn read(
-        archive: &Path,
-        path: &str,
-        parse: impl FnOnce(&mut dyn BufRead),
-    ) -> Result<(), HtsError> {
-        let mut zip = open_zip(archive)?;
-        let entry = zip
-            .by_name(path)
-            .map_err(|e| HtsError::InvalidRequest(format!("Cannot open RF2 file {path}: {e}")))?;
-        parse(&mut BufReader::new(entry));
-        Ok(())
-    }
-
     let mut members = HashMap::new();
     for path in dependency_paths {
-        read(archive, path, |reader| {
+        read_entry(archive, path, |reader| {
             parse_module_dependencies(reader, &mut members)
         })?;
     }
@@ -1241,7 +1470,7 @@ fn detect_edition_module(
 
     let mut owned: HashMap<String, u64> = HashMap::new();
     for path in std::iter::once(concept_path).chain(desc_paths.iter().map(String::as_str)) {
-        read(archive, path, |reader| {
+        read_entry(archive, path, |reader| {
             tally_extension_modules(reader, &mut owned)
         })?;
     }
@@ -1280,6 +1509,10 @@ struct DependencyRow {
     active: bool,
     module: String,
     depends_on: String,
+    /// The release of `module` that has the dependency.
+    source_time: String,
+    /// The release of `depends_on` that is needed.
+    target_time: String,
 }
 
 /// Read a Module Dependency reference set file into `members`, by member id
@@ -1304,6 +1537,8 @@ fn parse_module_dependencies(reader: impl BufRead, members: &mut HashMap<String,
                 active: *active == "1",
                 module: (*module).to_owned(),
                 depends_on: (*on).to_owned(),
+                source_time: columns.get(6).copied().unwrap_or_default().to_owned(),
+                target_time: columns.get(7).copied().unwrap_or_default().to_owned(),
             },
         );
     }
@@ -2344,6 +2579,7 @@ A1\t20240101\t1\t900000000000207008\t900000000000526001\t999999001\t123456001\r\
             &LanguageFilter::default(),
             &SnomedImportOptions {
                 edition: edition.map(str::to_owned),
+                ..Default::default()
             },
         )
         .await
@@ -2596,6 +2832,232 @@ A1\t20240101\t1\t900000000000207008\t900000000000526001\t999999001\t123456001\r\
             &paths.module_dependencies,
         )
         .unwrap()
+    }
+
+    /// An RF2 archive of `date` with the given data rows, columns separated by
+    /// spaces and `_` standing for a space in a term. Module Dependency rows
+    /// are `module on-module target-date`.
+    fn make_release_zip(
+        date: &str,
+        concepts: &[&str],
+        descriptions: &[&str],
+        relationships: &[&str],
+        preferences: &[&str],
+        dependencies: &[&str],
+    ) -> NamedTempFile {
+        let text = |rows: &[&str]| {
+            rows.iter().fold(String::from("header\n"), |text, row| {
+                text + &row.replace(' ', "\t").replace('_', " ") + "\n"
+            })
+        };
+        let dependencies: Vec<String> = dependencies
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let [module, on, target] = row.split(' ').collect::<Vec<_>>()[..] else {
+                    panic!("{row}");
+                };
+                format!("{i} {date} 1 {module} 900000000000534007 {on} {date} {target}")
+            })
+            .collect();
+        let dependencies: Vec<&str> = dependencies.iter().map(String::as_str).collect();
+        let tmp = NamedTempFile::with_suffix(".zip").unwrap();
+        let mut zip = zip::ZipWriter::new(tmp.reopen().unwrap());
+        for (name, rows) in [
+            ("Terminology/sct2_Concept_Snapshot", concepts),
+            ("Terminology/sct2_Description_Snapshot", descriptions),
+            ("Terminology/sct2_Relationship_Snapshot", relationships),
+            ("Refset/der2_cRefset_LanguageSnapshot", preferences),
+            (
+                "Refset/der2_ssRefset_ModuleDependencySnapshot",
+                &dependencies,
+            ),
+        ] {
+            zip.start_file(
+                format!("Snapshot/{name}_INT_{date}.txt"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(text(rows).as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        tmp
+    }
+
+    const CORE_MODULE: &str = snomed_edition::INTERNATIONAL_EDITION;
+
+    /// A base release of 20251001: the root, the concepts 100001 and 100002.
+    fn make_base_zip() -> NamedTempFile {
+        make_release_zip(
+            "20251001",
+            &[
+                "138875005 20020131 1 900000000000207008 900000000000074008",
+                "100001 20020131 1 900000000000207008 900000000000074008",
+                "100002 20251001 1 900000000000207008 900000000000074008",
+            ],
+            &[
+                "11 20020131 1 900000000000207008 138875005 en 900000000000013009 Root 1",
+                "12 20020131 1 900000000000207008 100001 en 900000000000013009 Heart_attack 1",
+                "13 20020131 1 900000000000207008 100001 en 900000000000013009 Old_term 1",
+                "14 20251001 1 900000000000207008 100002 en 900000000000013009 New_in_base 1",
+            ],
+            &[
+                "21 20020131 1 900000000000207008 100001 138875005 0 116680003 1 1",
+                "22 20020131 1 900000000000207008 100002 138875005 0 116680003 1 1",
+            ],
+            &[
+                "a0000000-0000-0000-0000-000000000001 20020131 1 900000000000207008 900000000000509007 12 900000000000548007",
+            ],
+            &["900000000000207008 900000000000012004 20251001"],
+        )
+    }
+
+    /// An extension in the form of the Spanish release package: its terms are
+    /// for concepts of the base.
+    fn make_extension_zip() -> NamedTempFile {
+        make_release_zip(
+            "20251110",
+            &[
+                "200001 20251110 1 450829007 900000000000074008",
+                // Older than the row of the base, which has it active.
+                "100002 20200131 0 450829007 900000000000074008",
+            ],
+            &[
+                "31 20251110 1 450829007 100001 es 900000000000013009 Infarto 1",
+                "32 20251110 1 450829007 200001 es 900000000000013009 Concepto_propio 1",
+                // Retires a term of the base.
+                "13 20251110 0 450829007 100001 en 900000000000013009 Old_term 1",
+            ],
+            &[
+                "41 20251110 1 450829007 200001 100001 0 116680003 1 1",
+                // States an edge of the base under another id.
+                "42 20251110 1 450829007 100001 138875005 0 116680003 1 1",
+            ],
+            &[
+                "b0000000-0000-0000-0000-000000000001 20251110 1 450829007 450828004 31 900000000000548007",
+            ],
+            &[
+                "450829007 900000000000207008 20251001",
+                "450829007 900000000000012004 20251001",
+            ],
+        )
+    }
+
+    async fn import_on_base(
+        backend: &SqliteTerminologyBackend,
+        extension: &NamedTempFile,
+        base: &NamedTempFile,
+    ) -> Result<ImportStats, HtsError> {
+        import_snomed_rf2_with_options(
+            backend,
+            &TenantContext::system(),
+            extension.path(),
+            500,
+            false,
+            &LanguageFilter::default(),
+            &SnomedImportOptions {
+                base: Some(base.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// The column of every row that `sql` selects.
+    fn column(backend: &SqliteTerminologyBackend, sql: &str) -> Vec<String> {
+        let conn = backend.pool().get().unwrap();
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_extension_and_its_base_become_one_edition() {
+        use crate::traits::CodeSystemOperations;
+        use crate::types::LookupRequest;
+
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let stats = import_on_base(&backend, &make_extension_zip(), &make_base_zip())
+            .await
+            .unwrap();
+        assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+
+        // Under the Spanish Edition and the date of the extension.
+        let version = snomed_edition::version_uri("449081005", "20251110");
+        assert_eq!(stored_snomed_versions(&backend), [version.as_str()]);
+        assert_eq!(
+            column(&backend, "SELECT code FROM concepts ORDER BY code"),
+            ["100001", "100002", "138875005", "200001"]
+        );
+        assert_eq!(
+            column(
+                &backend,
+                "SELECT child_code || '<' || parent_code FROM concept_hierarchy ORDER BY 1"
+            ),
+            ["100001<138875005", "100002<138875005", "200001<100001"]
+        );
+        let terms = column(
+            &backend,
+            "SELECT DISTINCT value FROM concept_designations ORDER BY value",
+        );
+        assert_eq!(
+            terms,
+            [
+                "Concepto propio",
+                "Heart attack",
+                "Infarto",
+                "New in base",
+                "Root"
+            ]
+        );
+
+        for (language, display) in [(None, "Heart attack"), (Some("es"), "Infarto")] {
+            let found = backend
+                .lookup(
+                    &TenantContext::system(),
+                    LookupRequest {
+                        system: SNOMED_URL.into(),
+                        code: "100001".into(),
+                        version: Some("http://snomed.info/sct/449081005".into()),
+                        display_language: language.map(str::to_owned),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(found.display.as_deref(), Some(display));
+        }
+    }
+
+    #[test]
+    fn a_base_of_another_release_is_noticed() {
+        let paths = |zip: &NamedTempFile| find_rf2_paths(zip.path(), &LanguageFilter::default());
+        let extension = make_extension_zip();
+        let base = make_base_zip();
+        assert_eq!(
+            base_mismatch(&paths(&extension).unwrap(), &paths(&base).unwrap()).unwrap(),
+            None
+        );
+        let later = make_edition_zip("INT", "20251201", CORE_MODULE, "Foo");
+        assert_eq!(
+            base_mismatch(&paths(&extension).unwrap(), &paths(&later).unwrap()).unwrap(),
+            Some(("20251001".into(), "20251201".into()))
+        );
+    }
+
+    /// The archives given the wrong way round would store the International
+    /// release with the extension as its base.
+    #[tokio::test]
+    async fn an_international_archive_takes_no_base() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let refused = import_on_base(&backend, &make_base_zip(), &make_extension_zip()).await;
+        assert!(
+            matches!(&refused, Err(HtsError::InvalidRequest(m)) if m.contains("no base release")),
+            "{refused:?}"
+        );
+        assert!(stored_snomed_versions(&backend).is_empty());
     }
 
     /// The edition each shape of archive gives.
