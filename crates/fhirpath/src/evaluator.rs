@@ -82,8 +82,8 @@ use helios_fhirpath_support::{
 };
 use parking_lot::Mutex;
 use regex::RegexBuilder;
-use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use rust_decimal::{Decimal, RoundingStrategy};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -7674,12 +7674,21 @@ fn add_duration_to_time(
     Ok(EvaluationResult::time(result))
 }
 
-/// Rounds a decimal value to the specified number of decimal places
+/// Rounds a decimal value to the specified number of decimal places.
+///
+/// FHIRPath `round()` is a "traditional round (i.e. 0.5 or higher will round
+/// to 1)", so a midpoint rounds away from zero: `2.5` → `3`, `2.45` at
+/// precision 1 → `2.5`. The spec text only speaks of positive values; for
+/// negative ones this follows CQL `Round`, which FHIRPath shares its numeric
+/// semantics with: "a decimal value less than or equal to -0.5 and greater than
+/// -1.0 will round to -1", so `-2.5` → `-3` (#4112). `round_dp` alone is not
+/// enough: rust_decimal defaults to banker's rounding (midpoint to even).
+///
+/// Rounding with `round_dp_with_strategy` instead of `(value * 10^p).round() /
+/// 10^p` avoids building 10^p, which overflowed (and panicked) once 10^p or
+/// value * 10^p passed Decimal::MAX, e.g. any precision above 28.
 fn round_to_precision(value: Decimal, precision: u32) -> Decimal {
-    // Same midpoint rule as the former `(value * 10^p).round() / 10^p`, without
-    // building 10^p: that overflowed (and panicked) once 10^p or value * 10^p
-    // passed Decimal::MAX, e.g. any precision above 28.
-    value.round_dp(precision)
+    value.round_dp_with_strategy(precision, RoundingStrategy::MidpointAwayFromZero)
 }
 
 /// Computes the square root of a Decimal value using the Newton-Raphson method
