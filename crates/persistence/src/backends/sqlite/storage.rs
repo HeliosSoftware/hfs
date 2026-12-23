@@ -6820,8 +6820,12 @@ mod tests {
     use crate::backends::sqlite::SqliteBackendConfig;
 
     fn create_test_backend() -> SqliteBackend {
-        // Configure with data directory to load spec SearchParameters
-        // Use the workspace root data directory
+        create_test_backend_with(SqliteBackendConfig::default())
+    }
+
+    /// An in-memory backend with `config`, its `data_dir` set to the workspace
+    /// root `data` directory so the spec SearchParameters load.
+    fn create_test_backend_with(config: SqliteBackendConfig) -> SqliteBackend {
         let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(|p| p.parent())
@@ -6830,7 +6834,7 @@ mod tests {
 
         let config = SqliteBackendConfig {
             data_dir: Some(data_dir),
-            ..Default::default()
+            ..config
         };
         let backend = SqliteBackend::with_config(":memory:", config).unwrap();
         backend.init_schema().unwrap();
@@ -7317,7 +7321,14 @@ mod tests {
                 STMTS.with(|s| s.borrow_mut().push(sql));
             }
         }
-        let backend = create_test_backend();
+        // A pool of one connection, so the connection traced here is the one
+        // `create` gets back. With the default pool it could be handed another
+        // and trace nothing (#3668).
+        let backend = create_test_backend_with(SqliteBackendConfig {
+            max_connections: 1,
+            min_connections: 1,
+            ..Default::default()
+        });
         let tenant = create_test_tenant();
         let mut conn = backend.get_connection().unwrap();
         conn.trace_v2(
@@ -7326,8 +7337,6 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        // The in-memory pool may hand the same connection back; if not, the
-        // trace is on another and the assertion below says so.
         backend
             .create(
                 &tenant,
