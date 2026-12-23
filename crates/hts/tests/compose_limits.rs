@@ -589,24 +589,290 @@ async fn the_pages_of_a_filtered_subtree_come_from_one_list() {
     assert_eq!(found, (json!(1), vec!["20002".into()]));
 }
 
-/// The search index holds sequences of three characters, not of three bytes.
+/// A code system of `version` with the concepts `(code, display, parent)`, each
+/// with the property `region` = `upper`.
+fn flat_code_system(url: &str, version: &str, concepts: &[(&str, &str, &str)]) -> Value {
+    let concepts: Vec<Value> = concepts
+        .iter()
+        .map(|(code, display, parent)| {
+            let mut property = vec![json!({ "code": "region", "valueCode": "upper" })];
+            if !parent.is_empty() {
+                property.push(json!({ "code": "parent", "valueCode": parent }));
+            }
+            json!({ "code": code, "display": display, "property": property })
+        })
+        .collect();
+    json!({
+        "resourceType": "CodeSystem", "id": format!("cs-{version}"), "url": url,
+        "version": version, "name": "Flat", "status": "active", "content": "complete",
+        "hierarchyMeaning": "is-a", "concept": concepts,
+        "property": [{ "code": "region", "type": "code" }, { "code": "parent", "type": "code" }]
+    })
+}
+
+/// Ways to select every code below `top`, `top` included, of a code system where
+/// that is all there are. Each takes another way through the filtered expansion.
+fn whole_by_every_route(system: &str, top: &str) -> Vec<Value> {
+    let filter = |property: &str, op: &str, value: &str| json!({ "property": property, "op": op, "value": value });
+    let region = filter("region", "=", "upper");
+    let below = filter("concept", "is-a", top);
+    let any = filter("code", "regex", ".+");
+    let filters = [
+        json!([]),
+        json!([below]),
+        json!([filter("constraint", "=", &format!("<< {top}"))]),
+        json!([filter("constraint", "=", &format!("<< {top} OR {top}"))]),
+        json!([any]),
+        json!([region]),
+        json!([below, region]),
+        json!([below, region, any]),
+    ];
+    filters
+        .into_iter()
+        .map(|filters| json!({ "system": system, "filter": filters }))
+        .collect()
+}
+
+/// A text filter ignores case beyond ASCII too, on every route, and whether or
+/// not an earlier request has left the codes in memory.
 #[tokio::test]
-async fn a_two_character_filter_beyond_ascii_finds_its_matches() {
-    let system = "http://hts.test/cs/accents";
+async fn a_filter_ignores_case_beyond_ascii_on_every_route() {
+    let system = "http://hts.test/cs/case";
+    let concepts = [
+        ("1", "Top", ""),
+        ("2", "R\u{c9}A", "1"),
+        ("3", "Rea", "1"),
+        ("4", "AB\u{130}DE", "1"),
+        ("5", "abide", "1"),
+        ("6", "\u{10d3}\u{10d4}\u{10d5}\u{10d8}", "1"),
+    ];
+    let mut routes = whole_by_every_route(system, "1");
+    routes.push(json!({ "system": system, "concept": [
+        { "code": "2" }, { "code": "3" }, { "code": "4" }, { "code": "5" }, { "code": "6" }
+    ]}));
+    let cases = [
+        ("\u{e9}", vec!["2"]),
+        ("\u{e9}a", vec!["2"]),
+        ("R\u{e9}a", vec!["2"]),
+        ("rea", vec!["3"]),
+        // `İ` is an `i` with a combining dot in lower case.
+        ("\u{130}DE", vec!["4"]),
+        ("ab\u{130}", vec!["4"]),
+        ("abi", vec!["5", "4"]),
+        ("ABID", vec!["5"]),
+        ("\u{1c93}\u{1c94}\u{1c95}", vec!["6"]),
+    ];
+    // The second kind of include puts a whole code system next to another one.
+    let other = json!({ "system": SYS, "filter": [
+        { "property": "concept", "op": "is-a", "value": "none" }
+    ]});
+    for route in &routes {
+        for include in [json!([route]), json!([route, other])] {
+            let app = app().await;
+            import(&app, flat_code_system(system, "1.0", &concepts)).await;
+            for pass in ["first", "second"] {
+                for (filter, expected) in &cases {
+                    let (_, codes) = filtered(&app, &include, filter, Some((0, 9))).await;
+                    assert_eq!(codes, *expected, "{include}, {filter}, {pass}");
+                }
+            }
+        }
+    }
+
+    for url in [
+        format!("{system}?fhir_vs"),
+        format!("{system}?fhir_vs=isa/1"),
+    ] {
+        for (filter, expected) in &cases {
+            // On a fresh server, as the first request loads the set into memory.
+            let app = app().await;
+            import(&app, flat_code_system(system, "1.0", &concepts)).await;
+            let request = json!({ "resourceType": "Parameters", "parameter": [
+                { "name": "url", "valueUri": url },
+                { "name": "filter", "valueString": filter },
+                { "name": "count", "valueInteger": 9 }
+            ]});
+            let (status, body) = app
+                .post_fhir("/ValueSet/$expand", request.to_string())
+                .await;
+            assert_eq!(status, StatusCode::OK, "{url}, {filter}: {body}");
+            let mut expected = expected.clone();
+            expected.sort_unstable();
+            assert_eq!(codes_of(&body), expected, "{url}, {filter}");
+        }
+    }
+}
+
+/// The pages of codes that are kept in memory are cut from the same list as
+/// the page that was read from the database.
+#[tokio::test]
+async fn the_pages_of_a_filtered_expansion_do_not_depend_on_what_is_in_memory() {
+    let system = "http://hts.test/cs/pages";
+    let displays: Vec<(String, String)> = (0..60)
+        .map(|i| (format!("{:03}", i), format!("{} term", "x".repeat(60 - i))))
+        .collect();
+    let mut concepts: Vec<(&str, &str, &str)> = displays
+        .iter()
+        .map(|(code, display)| (code.as_str(), display.as_str(), "999"))
+        .collect();
+    concepts.push(("998", "Term", "999"));
+    concepts.push(("999", "Top", ""));
+    for route in whole_by_every_route(system, "999") {
+        let include = json!([route]);
+        let app = app().await;
+        import(&app, flat_code_system(system, "1.0", &concepts)).await;
+        let mut paged = Vec::new();
+        for page in 0..7 {
+            let (_, codes) = filtered(&app, &include, "term", Some((page * 10, 10))).await;
+            paged.extend(codes);
+        }
+        let mut expected = vec!["998".to_string()];
+        expected.extend((0..60).rev().map(|i| format!("{i:03}")));
+        assert_eq!(paged, expected, "{include}");
+        let (total, codes) = filtered(&app, &include, "term", None).await;
+        assert_eq!((total, codes), (json!(61), expected), "{include}");
+    }
+}
+
+/// A code that several includes select is listed and counted once.
+#[tokio::test]
+async fn a_filtered_expansion_lists_a_code_once() {
+    let system = "http://hts.test/cs/overlap";
+    let concepts = [
+        ("1", "Top term", ""),
+        ("2", "Term", "1"),
+        ("3", "Rare", "1"),
+    ];
+    let mut routes = whole_by_every_route(system, "1");
+    routes.push(json!({ "system": system, "concept": [
+        { "code": "2" }, { "code": "1" }, { "code": "2" }
+    ]}));
+    for first in &routes {
+        for second in &routes {
+            let app = app().await;
+            import(&app, flat_code_system(system, "1.0", &concepts)).await;
+            let include = json!([first, second]);
+            for page in [Some((0, 9)), Some((0, 9)), None] {
+                let found = filtered(&app, &include, "term", page).await;
+                let expected = (json!(2), vec!["2".to_string(), "1".to_string()]);
+                assert_eq!(found, expected, "{include}, {page:?}");
+            }
+        }
+    }
+
+    // With an exclude, the filter is applied to the finished expansion.
     let app = app().await;
-    let code_system = json!({
-        "resourceType": "CodeSystem", "url": system, "version": "1.0", "status": "active",
-        "content": "complete", "hierarchyMeaning": "is-a",
-        "concept": [{ "code": "1", "display": "Top", "concept": [
-            { "code": "2", "display": "R\u{c9}A" }, { "code": "3", "display": "Rea" }
-        ]}]
+    import(&app, flat_code_system(system, "1.0", &concepts)).await;
+    let url = "http://hts.test/vs/overlap";
+    let value_set = json!({
+        "resourceType": "ValueSet", "id": "overlap", "url": url, "status": "active",
+        "compose": { "include": [routes[0]] }
     });
-    import(&app, code_system).await;
-    for (property, op, value) in [("concept", "is-a", "1"), ("code", "regex", "[0-9]")] {
-        let include = json!([{ "system": system,
-            "filter": [{ "property": property, "op": op, "value": value }] }]);
-        let found = filtered(&app, &include, "\u{e9}a", Some((0, 9))).await;
-        assert_eq!(found, (json!(1), vec!["2".into()]), "{include}");
+    import(&app, value_set).await;
+    let compose = json!({
+        "include": [routes[0], routes[1], { "valueSet": [url] }],
+        "exclude": [{ "system": system, "concept": [{ "code": "1" }] }]
+    });
+    let filter = json!({ "name": "filter", "valueString": "term" });
+    let (status, body) = expand(&app, &compose, &[filter]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(codes_of(&body), ["2"], "{body}");
+    assert_eq!(body["expansion"]["total"], 1, "{body}");
+}
+
+/// A filtered expansion, and a page of a subtree, read the version of the code
+/// system that the include or the request names.
+#[tokio::test]
+async fn a_filtered_expansion_reads_the_version_asked_for() {
+    let system = "http://hts.test/cs/versions";
+    let (old, new) = ("Old term", "New term");
+    let text = [json!({ "name": "filter", "valueString": "term" })];
+    let page = [json!({ "name": "count", "valueInteger": 9 })];
+    let both = [text.clone(), page.clone()].concat();
+    let pin = |name: &str, version: &str| json!({ "name": name, "valueUri": format!("{system}|{version}") });
+
+    for route in whole_by_every_route(system, "1") {
+        let app = app().await;
+        import(&app, flat_code_system(system, "1.0", &[("1", old, "")])).await;
+        import(&app, flat_code_system(system, "2.0", &[("1", new, "")])).await;
+        let with_version = |version: &str| {
+            let mut include = route.clone();
+            include["version"] = version.into();
+            include
+        };
+        let displays = async |include: Value, extra: &[Value]| {
+            let (status, body) = expand(&app, &json!({ "include": include }), extra).await;
+            assert_eq!(status, StatusCode::OK, "{include}: {body}");
+            let contains = body["expansion"]["contains"].as_array().cloned();
+            let mut displays: Vec<String> = contains
+                .unwrap_or_default()
+                .iter()
+                .map(|c| c["display"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            displays.sort_unstable();
+            displays
+        };
+        for extra in [&text[..], &both, &both, &page] {
+            let case = format!("{route}, {extra:?}");
+            let with = |more: Value| [extra, &[more]].concat();
+            assert_eq!(displays(json!([route]), extra).await, [new], "{case}");
+            for version in ["1.0", "1.x"] {
+                let include = json!([with_version(version)]);
+                assert_eq!(displays(include, extra).await, [old], "{case}, {version}");
+            }
+            let forced = with(pin("force-system-version", "1.0"));
+            let include = json!([with_version("2.0")]);
+            assert_eq!(displays(include, &forced).await, [old], "{case}, forced");
+            let default = with(pin("system-version", "1.0"));
+            assert_eq!(
+                displays(json!([route]), &default).await,
+                [old],
+                "{case}, default"
+            );
+            let include = json!([with_version("2.0")]);
+            assert_eq!(displays(include, &default).await, [new], "{case}, own");
+            // Each version has a code of its own.
+            let include = json!([with_version("1.0"), with_version("2.0")]);
+            assert_eq!(displays(include, extra).await, [new, old], "{case}, both");
+
+            let compose = json!({ "include": [with_version("3.0")] });
+            let (status, body) = expand(&app, &compose, extra).await;
+            assert_ne!(status, StatusCode::OK, "{case}: {body}");
+            assert!(
+                body.to_string().contains("Valid versions"),
+                "{case}: {body}"
+            );
+        }
+
+        // Of a stored value set.
+        let url = "http://hts.test/vs/pinned";
+        import(
+            &app,
+            json!({
+                "resourceType": "ValueSet", "id": "pinned", "url": url, "status": "active",
+                "compose": { "include": [with_version("1.0")] }
+            }),
+        )
+        .await;
+        for (extra, expected) in [
+            (both.to_vec(), old),
+            (
+                [&both[..], &[pin("force-system-version", "2.0")]].concat(),
+                new,
+            ),
+        ] {
+            let mut parameter = vec![json!({ "name": "url", "valueUri": url })];
+            parameter.extend(extra);
+            let request = json!({ "resourceType": "Parameters", "parameter": parameter });
+            let (status, body) = app
+                .post_fhir("/ValueSet/$expand", request.to_string())
+                .await;
+            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+            assert_eq!(
+                body["expansion"]["contains"][0]["display"], expected,
+                "{route}"
+            );
+        }
     }
 }
 

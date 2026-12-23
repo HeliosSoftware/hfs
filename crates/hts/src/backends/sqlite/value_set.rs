@@ -195,6 +195,8 @@ fn resolve_system_id_with_version_cached(
 #[derive(Clone)]
 pub(crate) struct ImplicitConceptEntry {
     pub system_url: String,
+    /// The version of the system, in the caches of filtered expansions.
+    pub version: Option<Arc<str>>,
     pub code: String,
     pub display: Option<String>,
     pub code_lower: String,
@@ -251,12 +253,21 @@ impl ValueSetOperations for SqliteTerminologyBackend {
     async fn expand(
         &self,
         _ctx: &TenantContext,
-        req: ExpandRequest,
+        mut req: ExpandRequest,
     ) -> Result<ExpandResponse, HtsError> {
         if req.url.is_none() && req.value_set.is_none() {
             return Err(HtsError::InvalidRequest(
                 "Missing required parameter: url (ValueSet canonical URL)".into(),
             ));
+        }
+        // First of all, since the caches below are keyed by the compose.
+        let value_set = req.value_set.as_mut();
+        if let Some(compose) = value_set.and_then(|vs| vs.get_mut("compose")) {
+            pin_system_versions(
+                compose,
+                &req.force_system_versions,
+                &req.system_version_defaults,
+            );
         }
         // EX_PROBE: per-call timing to identify which path served the request.
         // These probes log at the `hts::probe` DEBUG target; when it is not
@@ -390,30 +401,16 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 );
                 {
                     if let Some(concept_idx) = self.property_result_cache.get(&prop_key) {
-                        let filter_lower = req.filter.as_deref().map(|f| f.to_lowercase());
-                        let sql_offset = i64::from(req.offset.unwrap_or(0));
-                        let sql_limit = req.count.map(i64::from).unwrap_or(-1);
-                        let total = count_in_memory(&concept_idx, filter_lower.as_deref());
-                        req.check_expansion_size(total as usize, false)?;
-                        let page = page_in_memory(
-                            &concept_idx,
-                            filter_lower.as_deref(),
-                            sql_offset,
-                            sql_limit,
-                        );
+                        let filter = req.filter.as_deref().unwrap_or_default();
+                        let page = expand_in_memory(&concept_idx, filter, &req)?.into_page(&req);
                         tracing::debug!(
                             target: "hts::probe",
                             "EX_PROBE_BACKEND: hit=property_result_cache url={} took={:.3}ms n={}",
                             probe_url_short,
                             _probe_t0.elapsed().as_micros() as f64 / 1000.0,
-                            page.len(),
+                            page.contains.len(),
                         );
-                        return Ok(ExpandResponse {
-                            total: Some(total),
-                            offset: req.offset,
-                            contains: page,
-                            warnings: vec![],
-                        });
+                        return Ok(page);
                     }
                 }
             }
@@ -428,52 +425,29 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         // filter queries where concurrent VUs use different filter terms.
         if let Some(ref vs) = req.value_set {
             if req.hierarchical != Some(true) {
-                if let Some(ref filter_str) = req.filter {
-                    let filter_lower = filter_str.to_lowercase();
-                    if filter_lower.len() >= 3 {
-                        let compose = &vs["compose"];
-                        let empty_arr: Vec<serde_json::Value> = vec![];
-                        let includes = compose["include"].as_array().unwrap_or(&empty_arr);
-                        let all_plain = !includes.is_empty()
-                            && includes.iter().all(|inc| {
-                                inc["system"].as_str().is_some_and(|s| !s.is_empty())
-                                    && inc["filter"].as_array().is_none_or(|a| a.is_empty())
-                                    && inc["concept"].as_array().is_none_or(|a| a.is_empty())
-                                    && inc["valueSet"].as_array().is_none_or(|a| a.is_empty())
-                            });
-                        if all_plain {
-                            let plain_key = plain_fts_cache_key(compose);
-                            {
-                                if let Some(concept_idx) = self.plain_fts_cache.get(&plain_key) {
-                                    // Zero-entry sentinel = corpus too large to cache;
-                                    // fall through to spawn_blocking / FTS path.
-                                    if !concept_idx.entries.is_empty() {
-                                        let sql_offset = i64::from(req.offset.unwrap_or(0));
-                                        let sql_limit = req.count.map(i64::from).unwrap_or(-1);
-                                        let total =
-                                            count_in_memory(&concept_idx, Some(&filter_lower));
-                                        req.check_expansion_size(total as usize, false)?;
-                                        let page = page_in_memory(
-                                            &concept_idx,
-                                            Some(&filter_lower),
-                                            sql_offset,
-                                            sql_limit,
-                                        );
-                                        tracing::debug!(
-                                            target: "hts::probe",
-                                            "EX_PROBE_BACKEND: hit=plain_fts_cache url={} took={:.3}ms n={}",
-                                            probe_url_short,
-                                            _probe_t0.elapsed().as_micros() as f64 / 1000.0,
-                                            page.len(),
-                                        );
-                                        return Ok(ExpandResponse {
-                                            total: Some(total),
-                                            offset: req.offset,
-                                            contains: page,
-                                            warnings: vec![],
-                                        });
-                                    }
-                                }
+                if let Some(filter) = req.filter.as_deref().filter(|f| corpus_serves(f)) {
+                    let includes = vs["compose"]["include"].as_array();
+                    let includes = includes.map_or(&[][..], Vec::as_slice);
+                    if includes_are_whole_systems(includes) {
+                        // Only a corpus of the versions that the includes name
+                        // exactly, or do not name, has this key.
+                        let key = plain_fts_cache_key(includes.iter().map(|include| {
+                            (include["system"].as_str(), include["version"].as_str())
+                        }));
+                        if let Some(concept_idx) = self.plain_fts_cache.get(&key) {
+                            // Zero-entry sentinel = corpus too large to cache;
+                            // fall through to spawn_blocking / FTS path.
+                            if !concept_idx.entries.is_empty() {
+                                let page =
+                                    expand_in_memory(&concept_idx, filter, &req)?.into_page(&req);
+                                tracing::debug!(
+                                    target: "hts::probe",
+                                    "EX_PROBE_BACKEND: hit=plain_fts_cache url={} took={:.3}ms n={}",
+                                    probe_url_short,
+                                    _probe_t0.elapsed().as_micros() as f64 / 1000.0,
+                                    page.contains.len(),
+                                );
+                                return Ok(page);
                             }
                         }
                     }
@@ -604,7 +578,6 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 {
                     let compose_str = compose.to_string();
                     let prop_key = format!("prop-result:{}", compose_cache_hash(compose_str.as_bytes()));
-                    let plain_key = plain_fts_cache_key(compose);
                     let found = expand_with_text_filter(
                         &conn,
                         compose,
@@ -614,7 +587,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         &inline_ctx.budget,
                         &mut warnings,
                         (&prop_key, &property_result_cache),
-                        (&plain_key, &plain_fts_cache),
+                        &plain_fts_cache,
                     )?;
                     filtered_total = Some(found.total);
                     found.codes
@@ -715,10 +688,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             let bfs_offset = req.offset.unwrap_or(0) as usize;
 
                             // Single-include is-a / descendent-of: BFS with LIMIT.
-                            if let Some((sys_url, sys_id, root_code, include_root)) =
+                            if let Some((sys_url, (sys_id, version), root_code, include_root)) =
                                 extract_simple_hierarchy_compose(&conn, compose, &mut warnings)?
                             {
-                                let page = bfs_isa_page(
+                                let mut page = bfs_isa_page(
                                     &conn,
                                     &sys_url,
                                     &sys_id,
@@ -728,6 +701,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                     count as usize,
                                     None,
                                 )?;
+                                for c in &mut page {
+                                    c.version.clone_from(&version);
+                                }
                                 return Ok(ExpandResponse {
                                     total: None,
                                     offset: req.offset,
@@ -953,13 +929,20 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             // materialisation and concept-id ordering on filtered typeahead.
                             let codes = if let Some(filter) = req.filter.as_deref() {
                                 if let Some(compose_str) = compose_json.as_deref() {
-                                    if let Some(compose) =
+                                    if let Some(mut compose) =
                                         serde_json::from_str::<serde_json::Value>(compose_str)
                                             .ok()
                                             .filter(|c| !compose_needs_general_path(c))
                                     {
-                                        let prop_key = format!("prop-result:{}", compose_cache_hash(compose_str.as_bytes()));
-                                        let plain_key = plain_fts_cache_key(&compose);
+                                        pin_system_versions(
+                                            &mut compose,
+                                            &req.force_system_versions,
+                                            &req.system_version_defaults,
+                                        );
+                                        let prop_key = format!(
+                                            "prop-result:{}",
+                                            compose_cache_hash(compose.to_string().as_bytes())
+                                        );
                                         let found = expand_with_text_filter(
                                             &conn,
                                             &compose,
@@ -969,7 +952,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                             &budget,
                                             &mut warnings,
                                             (&prop_key, &property_result_cache),
-                                            (&plain_key, &plain_fts_cache),
+                                            &plain_fts_cache,
                                         )?;
                                         filtered_total = Some(found.total);
                                         found.codes
@@ -1235,6 +1218,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 Some(filter) if filtered_total.is_none() => {
                     let mut hits = all_codes;
                     retain_text_matches(&mut hits, filter);
+                    retain_first_listed(&mut hits);
                     // Rank cached full expansions for typeahead UX.
                     sort_typeahead_candidates(&mut hits, filter);
                     hits
@@ -2566,6 +2550,22 @@ struct FilteredExpansion {
     total: Option<usize>,
 }
 
+impl FilteredExpansion {
+    /// The page that `req` asks for.
+    fn into_page(self, req: &ExpandRequest) -> ExpandResponse {
+        let page = self.codes.into_iter();
+        let page = page.skip(req.offset.unwrap_or(0) as usize);
+        ExpandResponse {
+            total: self.total.map(|total| total as u32),
+            offset: req.offset,
+            contains: page
+                .take(req.count.map_or(usize::MAX, |count| count as usize))
+                .collect(),
+            warnings: vec![],
+        }
+    }
+}
+
 impl TextMatchLimit {
     /// The most matches looked up at first.
     const MOST: usize = 5000;
@@ -2594,7 +2594,8 @@ impl TextMatchLimit {
 
 /// Expands `compose` for `req`, which has the text `filter`, in typeahead order.
 ///
-/// Subtrees are read in one pass, see [`expand_subtrees`]. For the rest, common
+/// Whole code systems are searched in memory where they fit, and subtrees are
+/// read in one pass, see [`expand_subtrees`]. For the rest, common
 /// words match a large part of a code system, and a page needs only the
 /// best of them, so the first lookup stops at a [`TextMatchLimit`]. When it did
 /// stop there and does not hold the page asked for, every match is read. The
@@ -2611,15 +2612,25 @@ fn expand_with_text_filter(
     budget: &RowBudget,
     warnings: &mut Vec<String>,
     prop_cache: (&str, &super::PropertyResultCache),
-    plain_fts_cache: (&str, &super::PlainFtsCache),
+    plain_fts_cache: &super::PlainFtsCache,
 ) -> Result<FilteredExpansion, HtsError> {
     if let Some(subtrees) = compose_subtrees(compose) {
         ecl::check_compose_focus_budget(compose)?;
         return expand_subtrees(conn, &subtrees, filter, req, budget, warnings);
     }
+    let includes = compose["include"].as_array();
+    let includes = includes.map_or(&[][..], Vec::as_slice);
+    if includes_are_whole_systems(includes) && corpus_serves(filter) {
+        let mut not_found = Vec::new();
+        let corpus = load_plain_corpus(conn, includes, plain_fts_cache, &mut not_found)?;
+        if let Some(corpus) = corpus {
+            warnings.append(&mut not_found);
+            return expand_in_memory(&corpus, filter, req);
+        }
+    }
 
     let expand = |limit, warnings: &mut Vec<String>| {
-        let mut found = expand_inline_filtered(
+        expand_inline_filtered(
             conn,
             compose,
             filter,
@@ -2627,11 +2638,7 @@ fn expand_with_text_filter(
             budget,
             warnings,
             Some(prop_cache),
-            Some(plain_fts_cache),
-        )?;
-        // The search index also finds a concept by its designations.
-        retain_text_matches(&mut found.codes, filter);
-        Ok::<_, HtsError>(found)
+        )
     };
     let sort = |codes: &mut Vec<_>| sort_typeahead_candidates(codes, filter);
 
@@ -2676,35 +2683,36 @@ fn append_missing(
     mut all: Vec<ExpansionContains>,
     sort: impl Fn(&mut Vec<ExpansionContains>),
 ) {
-    // Counted, since a code that two includes select is listed twice.
-    let mut listed: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
-    for c in first.iter() {
-        *listed
-            .entry(&c.system)
-            .or_default()
-            .entry(&c.code)
-            .or_default() += 1;
-    }
-    all.retain(|c| {
-        let times = listed
-            .get_mut(c.system.as_str())
-            .and_then(|codes| codes.get_mut(c.code.as_str()));
-        match times {
-            Some(times) if *times > 0 => {
-                *times -= 1;
-                false
-            }
-            _ => true,
-        }
-    });
-    drop(listed);
+    let key = |c: &ExpansionContains| (c.system.clone(), c.version.clone(), c.code.clone());
+    let listed: HashSet<_> = first.iter().map(key).collect();
+    all.retain(|c| !listed.contains(&key(c)));
     sort(&mut all);
     first.append(&mut all);
+}
+
+/// Keeps each code of a system version where it is listed first. Includes that
+/// overlap list a code more than once. The version does not tell the codes of a
+/// system apart if one of them has none, as those of a referenced value set.
+fn retain_first_listed(codes: &mut Vec<ExpansionContains>) {
+    let without_version = codes.iter().filter(|c| c.version.is_none());
+    let unversioned: HashSet<&str> = without_version.map(|c| c.system.as_str()).collect();
+    let mut listed = HashSet::with_capacity(codes.len());
+    let first: Vec<bool> = codes
+        .iter()
+        .map(|c| {
+            let versioned = !unversioned.contains(c.system.as_str());
+            let version = c.version.as_deref().filter(|_| versioned);
+            listed.insert((c.system.as_str(), version, c.code.as_str()))
+        })
+        .collect();
+    let mut first = first.into_iter();
+    codes.retain(|_| first.next().unwrap_or(false));
 }
 
 /// An `include` that selects one concept's subtree and nothing else.
 struct Subtree<'a> {
     system_url: &'a str,
+    version: Option<&'a str>,
     root: String,
     include_root: bool,
 }
@@ -2736,6 +2744,7 @@ fn compose_subtrees(compose: &serde_json::Value) -> Option<Vec<Subtree<'_>>> {
             let (root, include_root) = subtree(include)?;
             Some(Subtree {
                 system_url,
+                version: include["version"].as_str(),
                 root,
                 include_root,
             })
@@ -2756,46 +2765,51 @@ fn expand_subtrees(
     warnings: &mut Vec<String>,
 ) -> Result<FilteredExpansion, HtsError> {
     let mut text = TextFilter::new(filter);
-    let lower = text.lower.clone();
+    let index_query = text_index_query(&text.lower);
     let mut found = Vec::with_capacity(subtrees.len());
     for subtree in subtrees {
-        let system_url = subtree.system_url;
-        let Some(system_id) = resolve_system_id_cached(conn, system_url)? else {
-            let msg = format!(
-                "CodeSystem {system_url} was not found and has been excluded from the expansion"
-            );
-            tracing::warn!(%system_url, "{msg}");
-            warnings.push(msg);
+        let system = resolve_include_system(conn, subtree.system_url, subtree.version, warnings)?;
+        let Some((system_id, version)) = system else {
             budget.charge(0)?;
             continue;
         };
-        if has_trigram(&lower) {
+        if index_query.is_some() {
             ensure_concepts_fts(conn, &system_id)?;
         }
-        found.push((subtree, system_id));
+        found.push((subtree, system_id, version));
     }
 
     let tree = req.hierarchical == Some(true);
-    let keep = match req.count {
-        Some(count) if !tree => req.offset.unwrap_or(0) as usize + count as usize,
-        _ => usize::MAX,
-    };
-    let mut ranking = TypeaheadRanking::new(keep);
+    let mut ranking = TypeaheadRanking::for_request(req);
+    // The matches so far, where a later subtree may hold them too.
+    let mut systems = HashSet::new();
+    let overlap = !found
+        .iter()
+        .all(|(_, system_id, _)| systems.insert(system_id));
+    let mut listed = HashSet::new();
     // One snapshot, so that an import cannot replace the closure or the search
     // index between the check of either and its use.
     let snapshot = conn.unchecked_transaction().map_err(storage_err)?;
-    for (subtree, system_id) in &found {
+    for (subtree, system_id, version) in &found {
         for_each_in_subtree(
             &snapshot,
             subtree,
             system_id,
-            &lower,
+            index_query.as_deref(),
             budget,
-            |code, display| {
-                if !text.matches(code, display) {
+            |id, code, display| {
+                if !text.matches(code, display) || (overlap && !listed.insert(id)) {
                     return Ok(());
                 }
-                ranking.offer(text.score(), subtree.system_url, code, display);
+                ranking.offer(Match {
+                    query: text.lower.trim(),
+                    system: subtree.system_url,
+                    version: version.as_deref(),
+                    code,
+                    display,
+                    code_lower: &text.code,
+                    display_lower: &text.display,
+                });
                 match req.max_expansion_size {
                     Some(limit) if req.check_expansion_size(ranking.total, tree).is_err() => {
                         let total = format_args!("at least {}", ranking.total);
@@ -2806,27 +2820,23 @@ fn expand_subtrees(
             },
         )?;
     }
-    Ok(FilteredExpansion {
-        total: Some(ranking.total),
-        codes: ranking.into_codes(),
-    })
+    Ok(ranking.into_expansion())
 }
 
-/// Calls `visit` with the code and display of the concepts of `subtree` that
-/// may contain `lower`, each once and in no particular order. Charges the rows
-/// it reads to `budget`.
+/// Calls `visit` with the row id, code and display of the concepts of `subtree`,
+/// each once and in no particular order. May leave out those that `index_query`
+/// does not find. Charges the rows it reads to `budget`.
 fn for_each_in_subtree(
     conn: &Connection,
     subtree: &Subtree<'_>,
     system_id: &str,
-    lower: &str,
+    index_query: Option<&str>,
     budget: &RowBudget,
-    mut visit: impl FnMut(&str, Option<&str>) -> Result<(), HtsError>,
+    mut visit: impl FnMut(i64, &str, Option<&str>) -> Result<(), HtsError>,
 ) -> Result<(), HtsError> {
     let Subtree {
         root, include_root, ..
     } = subtree;
-    let quoted = fts5_quote(lower);
     let mut params: Vec<&dyn rusqlite::ToSql> = vec![&system_id, root, include_root];
     let mut hits = None;
     let walked;
@@ -2834,14 +2844,16 @@ fn for_each_in_subtree(
         walked = walk_sql(Walk::Descendants, "?1", "?2") + SUBTREE_SQL;
         &walked
     } else {
-        if has_trigram(lower) && concepts_fts_is_built(conn, system_id)? {
-            hits = hits_if_fewer(conn, system_id, root, &quoted)?;
+        if let Some(query) = &index_query
+            && concepts_fts_is_built(conn, system_id)?
+        {
+            hits = hits_if_fewer(conn, system_id, root, query, budget)?;
+            if hits.is_some() {
+                params.push(query);
+            }
         }
         match hits {
-            Some(_) => {
-                params.push(&quoted);
-                SUBTREE_TEXT_FIRST_SQL
-            }
+            Some(_) => SUBTREE_TEXT_FIRST_SQL,
             None => SUBTREE_SQL,
         }
     };
@@ -2860,9 +2872,10 @@ fn for_each_in_subtree(
             budget.charge(read)?;
             read = 0;
         }
-        let code = row.get_ref(0).map_err(storage_err)?;
-        let display = row.get_ref(1).map_err(storage_err)?;
+        let code = row.get_ref(1).map_err(storage_err)?;
+        let display = row.get_ref(2).map_err(storage_err)?;
         visit(
+            row.get(0).map_err(storage_err)?,
             code.as_str().map_err(|e| storage_err(e.into()))?,
             display
                 .as_str_or_null()
@@ -2872,20 +2885,23 @@ fn for_each_in_subtree(
     budget.charge(read)
 }
 
-/// How many rows of the text index match `quoted`, if those are so few that
+/// How many rows of the text index match `query`, if those are so few that
 /// checking each against the subtree of `root` is faster than to read that.
 ///
-/// A check takes about as long as reading three concepts of a subtree. Counting
-/// takes a fraction of either.
+/// A check takes about as long as reading three concepts of a subtree, and one
+/// concept as long as counting some twenty rows. `budget` is charged for the
+/// counting at that rate.
 fn hits_if_fewer(
     conn: &Connection,
     system_id: &str,
     root: &str,
-    quoted: &str,
+    query: &str,
+    budget: &RowBudget,
 ) -> Result<Option<usize>, HtsError> {
     /// So few that they are not worth counting the subtree.
     const FEW: usize = 1000;
     const CONCEPTS_PER_CHECK: usize = 3;
+    const COUNTED_PER_ROW: usize = 20;
 
     // Of all systems: the index knows the system of a row only by reading it.
     let mut stmt = conn
@@ -2896,8 +2912,9 @@ fn hits_if_fewer(
         .map_err(storage_err)?;
     let mut hits_below = |most: usize| -> Result<Option<usize>, HtsError> {
         let hits: i64 = stmt
-            .query_row(rusqlite::params![quoted, most as i64], |row| row.get(0))
+            .query_row(rusqlite::params![query, most as i64], |row| row.get(0))
             .map_err(storage_err)?;
+        budget.charge(hits as usize / COUNTED_PER_ROW)?;
         Ok(Some(hits as usize).filter(|&hits| hits < most))
     };
     if let Some(hits) = hits_below(FEW)? {
@@ -2909,6 +2926,7 @@ fn hits_if_fewer(
         )
         .and_then(|mut stmt| stmt.query_row([system_id, root], |row| row.get(0)))
         .map_err(storage_err)?;
+    budget.charge(concepts as usize / COUNTED_PER_ROW)?;
     let most = concepts as usize / CONCEPTS_PER_CHECK + 1;
     if most <= FEW {
         return Ok(None);
@@ -2916,10 +2934,10 @@ fn hits_if_fewer(
     hits_below(most)
 }
 
-/// The code and display of every concept below `?2` in system `?1`, and of `?2`
+/// The row id, code and display of every concept below `?2` in system `?1`, and of `?2`
 /// itself if `?3`.
 const SUBTREE_SQL: &str = "
-    SELECT c.code, c.display
+    SELECT c.id, c.code, c.display
     FROM   concept_closure cc
     CROSS JOIN concepts c
     WHERE  cc.system_id = ?1 AND cc.ancestor_code = ?2
@@ -2930,7 +2948,7 @@ const SUBTREE_SQL: &str = "
 /// Those of [`SUBTREE_SQL`] that match `?4` in `concepts_fts`, whose rowids are
 /// the ids of `concepts`.
 const SUBTREE_TEXT_FIRST_SQL: &str = "
-    SELECT c.code, c.display
+    SELECT c.id, c.code, c.display
     FROM   concepts_fts f
     CROSS JOIN concepts c
     CROSS JOIN concept_closure cc
@@ -2978,10 +2996,27 @@ fn with_closure<T>(
         .map_err(storage_err)
 }
 
-/// Whether `text` is long enough for the trigram indexes, which are over
-/// characters and not bytes.
-fn has_trigram(text: &str) -> bool {
-    text.chars().nth(2).is_some()
+/// The query of the trigram indexes that finds every text which contains
+/// `lower`, whatever the case, or `None` if no query does.
+///
+/// The indexes hold sequences of three characters, and fold case by older tables
+/// than [`str::to_lowercase`]. That also turns `İ` into two characters, an
+/// `i` and a combining dot, and the indexes keep it as it is.
+fn text_index_query(lower: &str) -> Option<String> {
+    let folds_alike = |c: char| {
+        c.is_ascii()
+            || matches!(c, '\u{80}'..='\u{24f}' | '\u{370}'..='\u{527}' | '\u{1e00}'..='\u{1fff}')
+                && c != '\u{3f3}'
+            || c != '\u{307}' && c.to_uppercase().eq([c])
+    };
+    if lower.chars().nth(2).is_none() || !lower.chars().all(folds_alike) {
+        return None;
+    }
+    let quoted = fts5_quote(lower);
+    Some(match lower.strip_suffix('i') {
+        Some(start) => format!("{quoted} OR {}", fts5_quote(&format!("{start}\u{130}"))),
+        None => quoted,
+    })
 }
 
 /// A text filter: a concept matches if its code or display contains it,
@@ -3015,7 +3050,35 @@ impl TextFilter {
         };
         set(&mut self.code, code);
         set(&mut self.display, display.unwrap_or(""));
-        self.code.contains(&self.lower) || self.display.contains(&self.lower)
+        self.display.contains(&self.lower) || self.code.contains(&self.lower)
+    }
+
+    /// The rows of code and display that match, but for the first `offset` of
+    /// them, and `limit` at most.
+    fn read_matches(
+        &mut self,
+        stmt: &mut rusqlite::Statement<'_>,
+        params: &[&dyn rusqlite::ToSql],
+        offset: usize,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+        let mut rows = stmt.query(params)?;
+        let mut found = Vec::new();
+        let mut skipped = 0;
+        while found.len() < limit
+            && let Some(row) = rows.next()?
+        {
+            let (code, display) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str_or_null()?);
+            if !self.matches(code, display) {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            found.push((code.to_owned(), display.map(str::to_owned)));
+        }
+        Ok(found)
     }
 
     /// How well the concept last given to [`Self::matches`] does: less is
@@ -3040,11 +3103,43 @@ struct TypeaheadRanking {
     first: BinaryHeap<RankedMatch>,
 }
 
+/// A concept that matches the text filter.
+struct Match<'a> {
+    /// The filter as [`typeahead_match_score`] takes it.
+    query: &'a str,
+    system: &'a str,
+    version: Option<&'a str>,
+    code: &'a str,
+    display: Option<&'a str>,
+    code_lower: &'a str,
+    display_lower: &'a str,
+}
+
+impl Match<'_> {
+    fn score(&self) -> i32 {
+        typeahead_match_score(self.query, self.code_lower, self.display_lower)
+    }
+
+    /// No more than [`Self::score`], and found without a search of the text.
+    fn least_score(&self) -> i32 {
+        let (query, display) = (self.query, self.display_lower);
+        if self.code_lower.len() == query.len() || display.len() == query.len() {
+            return 0;
+        }
+        // A display that starts with the query as a word is scored for the word.
+        let start_of_word = display.strip_prefix(query).is_some_and(|rest| {
+            rest.starts_with(char::is_alphanumeric) || !query.chars().all(char::is_alphanumeric)
+        });
+        display.len() as i32 + if start_of_word { 10 } else { 20 }
+    }
+}
+
 struct RankedMatch {
     score: i32,
     code: String,
     display: Option<String>,
     system: String,
+    version: Option<String>,
     /// The place among all matches, so that equal ones keep their order.
     place: usize,
 }
@@ -3085,43 +3180,129 @@ impl TypeaheadRanking {
         }
     }
 
-    fn offer(&mut self, score: i32, system: &str, code: &str, display: Option<&str>) {
+    /// A ranking of the matches that `req` needs: those up to the end of its
+    /// page, or all.
+    fn for_request(req: &ExpandRequest) -> Self {
+        Self::new(match req.count {
+            Some(count) if req.hierarchical != Some(true) => {
+                req.offset.unwrap_or(0) as usize + count as usize
+            }
+            _ => usize::MAX,
+        })
+    }
+
+    fn offer(&mut self, found: Match<'_>) {
         let place = self.total;
         self.total += 1;
+        let length = found.display.map_or(0, str::len);
+        let key = |score| (score, length, found.code, place);
         if self.first.len() >= self.keep {
-            let key = (score, display.map_or(0, str::len), code, place);
-            if self.first.peek().is_none_or(|last| key >= last.key()) {
+            // Most matches are refused here, before the slower second check.
+            let refused = |score| {
+                self.first
+                    .peek()
+                    .is_none_or(|last| key(score) >= last.key())
+            };
+            if refused(found.least_score()) || refused(found.score()) {
                 return;
             }
             self.first.pop();
         }
         self.first.push(RankedMatch {
-            score,
-            code: code.to_owned(),
-            display: display.map(str::to_owned),
-            system: system.to_owned(),
+            score: found.score(),
+            code: found.code.to_owned(),
+            display: found.display.map(str::to_owned),
+            system: found.system.to_owned(),
+            version: found.version.map(str::to_owned),
             place,
         });
     }
 
-    fn into_codes(self) -> Vec<ExpansionContains> {
-        self.first
-            .into_sorted_vec()
-            .into_iter()
-            .map(|found| ExpansionContains {
-                system: found.system,
-                version: None,
-                code: found.code,
-                display: found.display,
-                is_abstract: None,
-                inactive: None,
-                designations: vec![],
-                properties: vec![],
-                extensions: vec![],
-                contains: vec![],
-            })
-            .collect()
+    fn into_expansion(self) -> FilteredExpansion {
+        let codes = self.first.into_sorted_vec().into_iter();
+        FilteredExpansion {
+            total: Some(self.total),
+            codes: codes
+                .map(|found| plain_concept(&found.system, found.version, found.code, found.display))
+                .collect(),
+        }
     }
+}
+
+/// A concept of an expansion, with no more than what every concept has.
+fn plain_concept(
+    system: &str,
+    version: Option<String>,
+    code: String,
+    display: Option<String>,
+) -> ExpansionContains {
+    ExpansionContains {
+        system: system.to_owned(),
+        version,
+        code,
+        display,
+        is_abstract: None,
+        inactive: None,
+        designations: vec![],
+        properties: vec![],
+        extensions: vec![],
+        contains: vec![],
+    }
+}
+
+/// Whether every include is a whole code system: no filter, no code list and no
+/// reference.
+fn includes_are_whole_systems(includes: &[serde_json::Value]) -> bool {
+    let without = |inc: &serde_json::Value, key| inc[key].as_array().is_none_or(Vec::is_empty);
+    !includes.is_empty()
+        && includes.iter().all(|inc| {
+            inc["system"].as_str().is_some_and(|s| !s.is_empty())
+                && without(inc, "filter")
+                && without(inc, "concept")
+                && without(inc, "valueSet")
+        })
+}
+
+/// Whether `filter` is searched for in the corpus of [`load_plain_corpus`],
+/// whose index holds sequences of three bytes. A shorter one is found sooner in
+/// the table.
+fn corpus_serves(filter: &str) -> bool {
+    filter.to_lowercase().len() >= 3
+}
+
+/// Expands the concepts of `idx` for `req`, which has the text `filter`.
+fn expand_in_memory(
+    idx: &ImplicitConceptIndex,
+    filter: &str,
+    req: &ExpandRequest,
+) -> Result<FilteredExpansion, HtsError> {
+    let lower = filter.to_lowercase();
+    let tree = req.hierarchical == Some(true);
+    if tree || req.count.is_none() {
+        // Refused before the matches are copied.
+        req.check_expansion_size(count_in_memory(idx, Some(&lower)) as usize, tree)?;
+    }
+    let mut ranking = TypeaheadRanking::for_request(req);
+    let mut offer = |entry: &ImplicitConceptEntry| {
+        if entry.display_lower.contains(&lower) || entry.code_lower.contains(&lower) {
+            ranking.offer(Match {
+                query: lower.trim(),
+                system: &entry.system_url,
+                version: entry.version.as_deref(),
+                code: &entry.code,
+                display: entry.display.as_deref(),
+                code_lower: &entry.code_lower,
+                display_lower: &entry.display_lower,
+            });
+        }
+    };
+    match trigram_candidates(&idx.trigram_idx, &lower) {
+        Some(candidates) => candidates
+            .into_iter()
+            .for_each(|i| offer(&idx.entries[i as usize])),
+        None => idx.entries.iter().for_each(offer),
+    }
+    Ok(ranking.into_expansion())
 }
 
 /// Fast path for text-filtered expansions where every include is a plain
@@ -3130,34 +3311,17 @@ impl TypeaheadRanking {
 /// Runs a **single** FTS query across all systems using `json_each` instead of
 /// N sequential per-system queries.  This eliminates N−1 FTS round-trips and is
 /// the dominant win for multi-system text-filter requests (EX07 pattern).
-///
-/// Returns `None` if any include is not a plain full-system include so the
-/// caller can fall through to the general path.
+/// `index_query` is what [`text_index_query`] returned for the filter.
 fn expand_inline_plain_fts(
     conn: &Connection,
     includes: &[serde_json::Value],
-    filter_lower: &str,
+    index_query: &str,
     match_limit: TextMatchLimit,
     budget: &RowBudget,
     warnings: &mut Vec<String>,
 ) -> Result<TextMatches, HtsError> {
-    // Resolve (system_url, system_id) for each include.
-    let mut pairs: Vec<(String, String)> = Vec::with_capacity(includes.len());
-    for inc in includes {
-        let system_url = inc["system"].as_str().unwrap_or("");
-        match resolve_system_id_cached(conn, system_url)? {
-            Some(id) => pairs.push((system_url.to_owned(), id)),
-            None => {
-                let msg = format!(
-                    "CodeSystem {system_url} was not found and has been excluded from the expansion"
-                );
-                tracing::warn!(%system_url, "{msg}");
-                warnings.push(msg);
-            }
-        }
-    }
-
-    if pairs.is_empty() {
+    let systems = WholeSystems::resolve(conn, includes, warnings)?;
+    if systems.by_id.is_empty() {
         return Ok(TextMatches {
             codes: vec![],
             cut: false,
@@ -3165,21 +3329,12 @@ fn expand_inline_plain_fts(
     }
 
     // Ensure the FTS index is built for every participating system.
-    for (_, system_id) in &pairs {
+    for system_id in systems.by_id.keys() {
         ensure_concepts_fts(conn, system_id)?;
     }
 
-    // Build a JSON array of system_ids for the IN clause and an id→url map.
-    let ids_json =
-        serde_json::to_string(&pairs.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>())
-            .unwrap_or_else(|_| "[]".to_owned());
-
-    let id_to_url: std::collections::HashMap<&str, &str> = pairs
-        .iter()
-        .map(|(url, id)| (id.as_str(), url.as_str()))
-        .collect();
-
-    let match_expr = fts5_quote(filter_lower);
+    // The system_ids for the IN clause.
+    let ids_json = systems.ids();
     let total_limit = match_limit.rows(3);
 
     // Single FTS query across all systems — FTS5 evaluates MATCH first (fast),
@@ -3195,7 +3350,7 @@ fn expand_inline_plain_fts(
 
     let rows = stmt
         .query_map(
-            rusqlite::params![match_expr, ids_json, total_limit],
+            rusqlite::params![index_query, ids_json, total_limit],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -3215,22 +3370,9 @@ fn expand_inline_plain_fts(
     let cut = rows.len() as i64 >= total_limit;
     let mut results = Vec::with_capacity(rows.len());
     for (system_id, code, display) in rows {
-        if let Some(&system_url) = id_to_url.get(system_id.as_str()) {
-            results.push(ExpansionContains {
-                system: system_url.to_owned(),
-                version: None,
-                code,
-                display,
-                is_abstract: None,
-
-                inactive: None,
-
-                designations: vec![],
-
-                properties: vec![],
-                extensions: vec![],
-                contains: vec![],
-            });
+        if let Some((system_url, version)) = systems.by_id.get(&system_id) {
+            let version = version.as_deref().map(str::to_owned);
+            results.push(plain_concept(system_url, version, code, display));
         }
     }
     Ok(TextMatches {
@@ -3260,52 +3402,27 @@ fn expand_inline_filtered(
     budget: &RowBudget,
     warnings: &mut Vec<String>,
     prop_cache: Option<(&str, &super::PropertyResultCache)>,
-    plain_fts_cache: Option<(&str, &super::PlainFtsCache)>,
 ) -> Result<TextMatches, HtsError> {
     ecl::check_compose_focus_budget(compose)?;
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
     let filter_lower = text_filter.to_lowercase();
-    let indexed = has_trigram(&filter_lower);
-    let sql_pat = format!("%{filter_lower}%");
+    let index_query = text_index_query(&filter_lower);
     let mut results: Vec<ExpansionContains> = Vec::new();
     let mut cut = false;
 
     // ── Unified multi-system FTS fast path (EX07) ─────────────────────────────
-    // When filter ≥ 3 chars and every include is a plain full-system include
+    // When the text index serves the filter and every include is a plain full-system include
     // (no compose filters, no explicit concept list, no nested valueSets), issue
     // a single FTS query across all systems instead of N sequential per-system
     // queries.  The single MATCH eliminates N−1 FTS round-trips.
-    if indexed && !includes.is_empty() {
-        let all_plain = includes.iter().all(|inc| {
-            inc["system"].as_str().is_some_and(|s| !s.is_empty())
-                && inc["filter"].as_array().is_none_or(|a| a.is_empty())
-                && inc["concept"].as_array().is_none_or(|a| a.is_empty())
-                && inc["valueSet"].as_array().is_none_or(|a| a.is_empty())
-        });
-        if all_plain {
-            if let Some((plain_key, cache)) = plain_fts_cache {
-                if let Some(concept_idx) =
-                    load_plain_corpus_and_cache(conn, includes, plain_key, cache, warnings)
-                {
-                    // Apply text filter via trigram index in Rust.
-                    // Return all matches (no pagination) — the caller in expand()
-                    // handles pagination via the filtered.skip().take() path.
-                    return Ok(TextMatches {
-                        codes: page_in_memory(&concept_idx, Some(&filter_lower), 0, -1),
-                        cut: false,
-                    });
-                }
-            }
-            return expand_inline_plain_fts(
-                conn,
-                includes,
-                &filter_lower,
-                match_limit,
-                budget,
-                warnings,
-            );
-        }
+    if let Some(query) = &index_query
+        && includes_are_whole_systems(includes)
+    {
+        let mut found =
+            expand_inline_plain_fts(conn, includes, query, match_limit, budget, warnings)?;
+        retain_text_matches(&mut found.codes, &filter_lower);
+        return Ok(found);
     }
 
     // ── Property result cache (EX08 optimisation) ─────────────────────────────
@@ -3347,18 +3464,12 @@ fn expand_inline_filtered(
             _ => continue,
         };
 
-        let system_id = match resolve_system_id_cached(conn, system_url)? {
-            Some(id) => id,
-            None => {
-                let msg = format!(
-                    "CodeSystem {system_url} was not found and has been excluded from the expansion"
-                );
-                tracing::warn!(%system_url, "{msg}");
-                warnings.push(msg);
-                budget.charge(0)?;
-                continue;
-            }
+        let system = resolve_include_system(conn, system_url, inc["version"].as_str(), warnings)?;
+        let Some((system_id, version)) = system else {
+            budget.charge(0)?;
+            continue;
         };
+        let found_before = results.len();
 
         // ── Routing: FTS-first vs. property-first ────────────────────────────────
         // When the request carries both a text filter and compose filter(s), two
@@ -3400,16 +3511,16 @@ fn expand_inline_filtered(
             });
 
         // `has_eq_filter` — true when any compose filter is a property= filter.
-        // Normally we push the text filter into SQL via instr() to avoid loading
-        // all property-matching descendants before discarding them.  When the
-        // property result cache is active (all_prop_cacheable), we skip the SQL
-        // text push so that the FULL property-matched set is returned and cached;
+        // Normally the text filter is applied as those rows are read, to avoid
+        // copying all property-matching descendants before discarding them.  When the
+        // property result cache is active (all_prop_cacheable), we skip that
+        // so that the FULL property-matched set is returned and cached;
         // the text filter is applied in Rust after the loop.
         let has_eq_filter = compose_filters.iter().any(|f| {
             f["op"].as_str().unwrap_or("") == "="
                 && f["property"].as_str().unwrap_or("") != "constraint"
         });
-        let sql_text = if has_eq_filter && indexed && !all_prop_cacheable {
+        let row_text = if has_eq_filter && !all_prop_cacheable {
             Some(filter_lower.as_str())
         } else {
             None
@@ -3422,7 +3533,7 @@ fn expand_inline_filtered(
         // ECL + text filter → FTS-first + filter_candidates + rank. Not for
         // every match of a common word: those are most of the code system, and
         // the clauses select fewer codes, or as many at worst.
-        if indexed
+        if let Some(query) = &index_query
             && !has_eq_filter
             && (all_batchable || has_ecl_constraint)
             && !matches!(match_limit, TextMatchLimit::All { .. })
@@ -3430,13 +3541,8 @@ fn expand_inline_filtered(
             // FTS-first: text index narrows candidates, compose filters (including ECL)
             // intersect in Rust, then rank for typeahead UX.
             ensure_concepts_fts(conn, &system_id)?;
-            let (mut candidates, candidates_cut) = fts_candidates_ranked_for_system(
-                conn,
-                &system_id,
-                system_url,
-                &filter_lower,
-                match_limit,
-            )?;
+            let (mut candidates, candidates_cut) =
+                fts_candidates_ranked_for_system(conn, &system_id, system_url, query, match_limit)?;
             cut |= candidates_cut;
             budget.charge(candidates.len())?;
             if !candidates.is_empty() {
@@ -3450,30 +3556,13 @@ fn expand_inline_filtered(
                 sort_typeahead_candidates(&mut candidates, &filter_lower);
                 results.extend(candidates);
             }
-            continue;
-        }
-
-        if let Some(filter_result) =
-            apply_compose_filters(conn, system_url, &system_id, inc, sql_text, budget)?
+        } else if let Some(codes) =
+            apply_compose_filters(conn, system_url, &system_id, inc, row_text, budget)?
         {
-            // sql_text.is_some(): SQL already applied the text filter via instr().
-            // all_prop_cacheable: accumulate the full unfiltered set; text filter
-            //   is applied after the loop (and the set is stored in the cache).
-            // Otherwise: apply the Rust text filter here (ECL / generalizes /
-            //   multi-property paths that don't push text into SQL).
-            if sql_text.is_some() || all_prop_cacheable {
-                results.extend(filter_result);
-            } else {
-                results.extend(filter_result.into_iter().filter(|c| {
-                    c.code.to_lowercase().contains(&filter_lower)
-                        || c.display
-                            .as_deref()
-                            .map(|d| d.to_lowercase().contains(&filter_lower))
-                            .unwrap_or(false)
-                }));
-            }
+            // The text filter is applied to what is left of it after the loop.
+            results.extend(codes);
         } else if let Some(explicit_codes) = inc["concept"].as_array() {
-            // Explicit code list — filter in Rust (bounded by the list length).
+            // Explicit code list — filtered after the loop.
             budget.charge(explicit_codes.len())?;
             let mut stmt = conn
                 .prepare_cached("SELECT display FROM concepts WHERE system_id = ?1 AND code = ?2")
@@ -3488,126 +3577,54 @@ fn expand_inline_filtered(
                     .optional()
                     .map_err(|e| HtsError::StorageError(e.to_string()))?
                     .flatten();
-                let matches = code.to_lowercase().contains(&filter_lower)
-                    || display
-                        .as_deref()
-                        .map(|d| d.to_lowercase().contains(&filter_lower))
-                        .unwrap_or(false);
-                if matches {
-                    results.push(ExpansionContains {
-                        system: system_url.to_owned(),
-                        version: None,
-                        code: code.to_owned(),
-                        display,
-                        is_abstract: None,
-
-                        inactive: None,
-
-                        designations: vec![],
-
-                        properties: vec![],
-                        extensions: vec![],
-                        contains: vec![],
-                    });
-                }
+                results.push(plain_concept(system_url, None, code.to_owned(), display));
             }
         } else {
-            // Full-system include with no explicit codes.
-            // For filter strings ≥ 3 chars: use the FTS5 trigram index when it is
-            // already built (O(matches)), otherwise fall back to a LIKE scan
-            // (O(N), ~200–500 ms for large systems) and spawn a background task to
-            // Trigram FTS5 needs ≥ 3 chars; shorter filters fall back to LIKE.
-            // `ensure_concepts_fts` builds the index lazily on the first call
-            // (uses BEGIN IMMEDIATE so only one thread does the work).
-            if indexed {
+            // Full-system include with no explicit codes. Multi-system requests
+            // need more matches than the page has codes.
+            let per_sys_limit = match_limit.rows(3);
+            let rows = if let Some(query) = &index_query {
                 ensure_concepts_fts(conn, &system_id)?;
-                let match_expr = fts5_quote(&filter_lower);
-                // Per-system FTS limit: use hint×3 headroom (multi-system requests need surplus),
-                // but cap at 5000 for safety. Minimum 100 so tiny counts still get results.
-                let per_sys_limit = match_limit.rows(3);
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT code, display FROM concepts_fts \
-                         WHERE concepts_fts MATCH ?1 AND system_id = ?2 \
-                         LIMIT ?3",
-                    )
-                    .map_err(|e| HtsError::StorageError(e.to_string()))?;
-                let rows = stmt
-                    .query_map(
-                        rusqlite::params![match_expr, system_id, per_sys_limit],
-                        |row| {
-                            Ok(ExpansionContains {
-                                system: system_url.to_owned(),
-                                version: None,
-                                code: row.get(0)?,
-                                display: row.get(1)?,
-                                is_abstract: None,
-
-                                inactive: None,
-
-                                designations: vec![],
-
-                                properties: vec![],
-                                extensions: vec![],
-                                contains: vec![],
-                            })
-                        },
-                    )
-                    .map_err(|e| HtsError::StorageError(e.to_string()))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| HtsError::StorageError(e.to_string()))?;
-                budget.charge(rows.len())?;
-                cut |= rows.len() as i64 >= per_sys_limit;
-                results.extend(rows);
+                conn.prepare_cached(
+                    "SELECT code, display FROM concepts_fts
+                     WHERE concepts_fts MATCH ?1 AND system_id = ?2
+                     LIMIT ?3",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(rusqlite::params![query, system_id, per_sys_limit], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                })
             } else {
-                let per_sys_limit = match_limit.rows(3);
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT code, display FROM concepts \
-                         WHERE system_id = ?1 \
-                           AND (LOWER(code) LIKE ?2 OR LOWER(display) LIKE ?2) \
-                         ORDER BY code LIMIT ?3",
-                    )
-                    .map_err(|e| HtsError::StorageError(e.to_string()))?;
-                let rows = stmt
-                    .query_map(
-                        rusqlite::params![system_id, sql_pat, per_sys_limit],
-                        |row| {
-                            Ok(ExpansionContains {
-                                system: system_url.to_owned(),
-                                version: None,
-                                code: row.get(0)?,
-                                display: row.get(1)?,
-                                is_abstract: None,
-
-                                inactive: None,
-
-                                designations: vec![],
-
-                                properties: vec![],
-                                extensions: vec![],
-                                contains: vec![],
-                            })
-                        },
-                    )
-                    .map_err(|e| HtsError::StorageError(e.to_string()))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| HtsError::StorageError(e.to_string()))?;
-                budget.charge(rows.len())?;
-                cut |= rows.len() as i64 >= per_sys_limit;
-                results.extend(rows);
+                conn.prepare_cached(
+                    "SELECT code, display FROM concepts WHERE system_id = ?1 ORDER BY code",
+                )
+                .and_then(|mut stmt| {
+                    let limit = usize::try_from(per_sys_limit).unwrap_or(usize::MAX);
+                    TextFilter::new(&filter_lower).read_matches(&mut stmt, &[&system_id], 0, limit)
+                })
             }
+            .map_err(storage_err)?;
+            budget.charge(rows.len())?;
+            cut |= rows.len() as i64 >= per_sys_limit;
+            let concept = |(code, display)| plain_concept(system_url, None, code, display);
+            results.extend(rows.into_iter().map(concept));
+        }
+        for found in &mut results[found_before..] {
+            found.version.clone_from(&version);
         }
     }
 
-    // When all includes were prop-cacheable, populate the property result cache
-    // with the full (unfiltered) concept set, then apply the text filter in Rust.
     if all_prop_cacheable {
+        retain_first_listed(&mut results);
         if let Some((prop_key, cache)) = prop_cache {
             populate_property_cache(&results, prop_key, cache);
         }
-        retain_text_matches(&mut results, &filter_lower);
     }
+    // Also what the search index found, as it knows the designations of a concept.
+    retain_text_matches(&mut results, &filter_lower);
+    retain_first_listed(&mut results);
 
     Ok(TextMatches {
         codes: results,
@@ -3769,6 +3786,34 @@ impl<'a> InlineResolutionContext<'a> {
             });
         }
         best.and_then(|r| r.get("compose").map(|c| c.to_string()))
+    }
+}
+
+/// Writes the versions that a request sets for code systems into the clauses of
+/// `compose`: `forced` ones always, `defaults` where a clause names none.
+fn pin_system_versions(
+    compose: &mut serde_json::Value,
+    forced: &HashMap<String, String>,
+    defaults: &HashMap<String, String>,
+) {
+    if forced.is_empty() && defaults.is_empty() {
+        return;
+    }
+    for clauses in ["include", "exclude"] {
+        let clauses = compose.get_mut(clauses).and_then(|v| v.as_array_mut());
+        for clause in clauses.into_iter().flatten() {
+            let Some(system) = clause["system"].as_str() else {
+                continue;
+            };
+            let default = || {
+                defaults
+                    .get(system)
+                    .filter(|_| !clause["version"].is_string())
+            };
+            if let Some(version) = forced.get(system).or_else(default).cloned() {
+                clause["version"] = version.into();
+            }
+        }
     }
 }
 
@@ -3996,31 +4041,11 @@ fn compute_expansion_depth_inner(
     // profile uses these to pin which CodeSystem revision an include resolves
     // against.  `force-system-version` always wins; `system-version` only
     // fills in for includes that lack an explicit `version`.
-    if !ctx.force_system_versions.is_empty() || !ctx.system_version_defaults.is_empty() {
-        for arr_key in ["include", "exclude"] {
-            if let Some(arr) = compose.get_mut(arr_key).and_then(|v| v.as_array_mut()) {
-                for inc in arr.iter_mut() {
-                    let sys = inc
-                        .get("system")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_owned());
-                    if let Some(sys_url) = sys {
-                        let explicit = inc
-                            .get("version")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_owned());
-                        if let Some(forced) = ctx.force_system_versions.get(&sys_url) {
-                            inc["version"] = serde_json::Value::String(forced.clone());
-                        } else if explicit.is_none() {
-                            if let Some(default_v) = ctx.system_version_defaults.get(&sys_url) {
-                                inc["version"] = serde_json::Value::String(default_v.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    pin_system_versions(
+        &mut compose,
+        &ctx.force_system_versions,
+        &ctx.system_version_defaults,
+    );
 
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
@@ -4334,48 +4359,9 @@ fn expand_single_include_local(
     };
     let (system_id, cs_version) = match system_id_cache.get(&cache_key) {
         Some(cached) => cached.clone(),
-        None => match resolve_compose_system_id(conn, system_url, inc_version)? {
-            Some((id, ver)) => {
-                system_id_cache.insert(cache_key, (id.clone(), ver.clone()));
-                (id, ver)
-            }
+        None => match resolve_include_system(conn, system_url, inc_version, warnings)? {
+            Some(found) => system_id_cache.entry(cache_key).or_insert(found).clone(),
             None => {
-                // Distinguish two flavours of "not resolved":
-                //   (a) the system URL itself isn't present in any
-                //       CodeSystem row → silent warning + empty contribution
-                //       (preserves the IG `*-not-found` fixtures).
-                //   (b) the system exists, but the include's pinned version
-                //       didn't match any stored CS version → bubble up as
-                //       UNKNOWN_CODESYSTEM_VERSION_EXP per IG
-                //       `version/vs-expand-v-wb` family.
-                if let Some(inc_ver) = inc_version {
-                    let any_row: bool = conn
-                        .query_row(
-                            "SELECT 1 FROM code_systems WHERE url = ?1 LIMIT 1",
-                            [system_url],
-                            |_| Ok(true),
-                        )
-                        .optional()
-                        .unwrap_or(None)
-                        .unwrap_or(false);
-                    if any_row {
-                        let all_versions = cs_all_stored_versions(conn, system_url);
-                        let valid_str = format_valid_versions_msg(&all_versions);
-                        let text = format!(
-                            "A definition for CodeSystem '{system_url}' version '{inc_ver}' \
-                             could not be found, so the value set cannot be expanded. \
-                             Valid versions: {valid_str}"
-                        );
-                        return Err(HtsError::NotFound(format!(
-                            "__UNKNOWN_CS_VERSION_EXP__:{text}"
-                        )));
-                    }
-                }
-                let msg = format!(
-                    "CodeSystem {system_url} was not found and has been excluded from the expansion"
-                );
-                tracing::warn!(%system_url, ?inc_version, "{msg}");
-                warnings.push(msg);
                 budget.charge(0)?;
                 return Ok(vec![]);
             }
@@ -5540,56 +5526,16 @@ fn query_subtree_with_property(
     // selective property (e.g. finding-site = Airway → 100 concepts) this is
     // several orders of magnitude faster than the closure-first approach.
     //
-    // When text_filter is set, the instr() clause pushes the text match into
-    // SQL so the DB returns only matching rows (EX08 optimisation — avoids
-    // loading all property-matching descendants into Rust before discarding them).
+    // A text filter is applied to each row as it is read, so that no other is
+    // copied (EX08 optimisation).
     let include_self_i = i64::from(include_self);
-
-    let row_fn =
-        |row: &rusqlite::Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?));
-    let make = |(code, display): (String, Option<String>)| ExpansionContains {
-        system: system_url.to_owned(),
-        version: None,
-        code,
-        display,
-        is_abstract: None,
-
-        inactive: None,
-
-        designations: vec![],
-
-        properties: vec![],
-        extensions: vec![],
-        contains: vec![],
-    };
-
-    let read = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
-        let (system, root) = ((system_id, "?2"), (root_code, "?1"));
-        with_closure(conn, Walk::Descendants, system, root, sql, |stmt| {
-            stmt.query_map(params, row_fn)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-    };
-    let pairs: Vec<(String, Option<String>)> =
-        if let Some(tf) = text_filter.filter(|t| !t.is_empty()) {
-            read(
-                "SELECT c.code, c.display
-                 FROM   concept_properties cp
-                 JOIN   concepts c ON c.id = cp.concept_id AND c.system_id = ?2
-                 CROSS JOIN concept_closure cc
-                        ON cc.system_id = ?2
-                        AND cc.ancestor_code = ?1
-                        AND cc.descendant_code = c.code
-                 WHERE  cp.property = ?3
-                   AND  cp.value = ?4
-                   AND  (c.code != ?1 OR ?5)
-                   AND  (instr(lower(c.display), ?6) > 0
-                         OR instr(lower(c.code), ?6) > 0)",
-                rusqlite::params![root_code, system_id, property, value, include_self_i, tf],
-            )?
-        } else {
-            read(
-                "SELECT c.code, c.display
+    let mut text = TextFilter::new(text_filter.unwrap_or_default());
+    let pairs = with_closure(
+        conn,
+        Walk::Descendants,
+        (system_id, "?2"),
+        (root_code, "?1"),
+        "SELECT c.code, c.display
                  FROM   concept_properties cp
                  JOIN   concepts c ON c.id = cp.concept_id AND c.system_id = ?2
                  CROSS JOIN concept_closure cc
@@ -5599,11 +5545,13 @@ fn query_subtree_with_property(
                  WHERE  cp.property = ?3
                    AND  cp.value = ?4
                    AND  (c.code != ?1 OR ?5)",
-                rusqlite::params![root_code, system_id, property, value, include_self_i],
-            )?
-        };
-
-    Ok(pairs.into_iter().map(make).collect())
+        |stmt| {
+            let params = rusqlite::params![root_code, system_id, property, value, include_self_i];
+            text.read_matches(stmt, params, 0, usize::MAX)
+        },
+    )?;
+    let concept = |(code, display)| plain_concept(system_url, None, code, display);
+    Ok(pairs.into_iter().map(concept).collect())
 }
 
 /// `concept` and `code` both name the concept identifier in compose filters.
@@ -6134,7 +6082,7 @@ fn batch_direct_children_in_set(
     Ok(codes)
 }
 
-/// Return concepts in `system_id` matching `filter_lower`, ranked for typeahead,
+/// Return concepts in `system_id` that the query `match_expr` finds, ranked for typeahead,
 /// and whether the lookup stopped at `match_limit`.
 ///
 /// Prefers
@@ -6145,10 +6093,9 @@ fn fts_candidates_ranked_for_system(
     conn: &Connection,
     system_id: &str,
     system_url: &str,
-    filter_lower: &str,
+    match_expr: &str,
     match_limit: TextMatchLimit,
 ) -> Result<(Vec<ExpansionContains>, bool), HtsError> {
-    let match_expr = fts5_quote(filter_lower);
     let limit = match_limit.rows(10);
 
     let search_populated: bool = conn
@@ -6272,22 +6219,31 @@ fn typeahead_match_score(q: &str, code: &str, display: &str) -> i32 {
     if code == q {
         return 1;
     }
-    if typeahead_word_match(display, q) {
-        return 20 + display.len() as i32;
+    let Some(pos) = display.find(q) else {
+        return i32::MAX;
+    };
+    let length = display.len() as i32;
+    if typeahead_word_match(display, q, pos) {
+        20 + length
+    } else if pos == 0 {
+        10 + length
+    } else {
+        30 + pos as i32 + length
     }
-    if display.starts_with(q) {
-        return 10 + display.len() as i32;
-    }
-    if let Some(pos) = display.find(q) {
-        return 30 + pos as i32 + display.len() as i32;
-    }
-    i32::MAX
 }
 
-fn typeahead_word_match(display: &str, query: &str) -> bool {
-    display
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| word == query)
+/// Whether `query`, which `display` contains first at `pos`, is one of the words
+/// of `display`: a run of letters and digits.
+fn typeahead_word_match(display: &str, query: &str, pos: usize) -> bool {
+    let is_word = |start: usize| {
+        let (before, after) = (&display[..start], &display[start + query.len()..]);
+        !before.ends_with(char::is_alphanumeric) && !after.starts_with(char::is_alphanumeric)
+    };
+    query.chars().all(char::is_alphanumeric)
+        && (is_word(pos)
+            || display[pos..]
+                .match_indices(query)
+                .any(|(next, _)| is_word(pos + next)))
 }
 
 /// Apply compose `filter[]` entries to an already-bounded candidate set.
@@ -6512,6 +6468,7 @@ fn try_multiinclude_hierarchy_page(
     struct Entry {
         sys_url: String,
         sys_id: String,
+        version: Option<String>,
         root_code: String,
         include_root: bool,
         is_generalizes: bool,
@@ -6553,19 +6510,16 @@ fn try_multiinclude_hierarchy_page(
             _ => return Ok(None),
         };
 
-        match resolve_system_id_cached(conn, system_url)? {
-            Some(id) => entries.push(Entry {
+        let system = resolve_include_system(conn, system_url, inc["version"].as_str(), warnings)?;
+        if let Some((sys_id, version)) = system {
+            entries.push(Entry {
                 sys_url: system_url.to_owned(),
-                sys_id: id,
+                sys_id,
+                version,
                 root_code: root_code.to_owned(),
                 include_root,
                 is_generalizes,
-            }),
-            None => {
-                warnings.push(format!(
-                    "CodeSystem {system_url} was not found and has been excluded from the expansion"
-                ));
-            }
+            });
         }
     }
 
@@ -6576,7 +6530,7 @@ fn try_multiinclude_hierarchy_page(
     // Union-BFS: expand each include branch up to `offset + count` items so
     // the merged, deduplicated set covers the requested page.
     let per_branch_limit = offset + count;
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<(&str, String)> = HashSet::new();
     let mut all: Vec<ExpansionContains> = Vec::new();
 
     for e in &entries {
@@ -6596,8 +6550,9 @@ fn try_multiinclude_hierarchy_page(
             )?
         };
         budget.charge(concepts.len())?;
-        for c in concepts {
-            if seen.insert(c.code.clone()) {
+        for mut c in concepts {
+            if seen.insert((&e.sys_id, c.code.clone())) {
+                c.version.clone_from(&e.version);
                 all.push(c);
             }
         }
@@ -6691,6 +6646,7 @@ fn compose_page_fast(
     // not in the DB (e.g. VSAC ValueSets with RxNorm codes) and also enables
     // filter matching against embedded display names.
     let mut all_triples: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut listed = HashSet::new();
     for inc in includes {
         let system_url = match inc["system"].as_str() {
             Some(s) if !s.is_empty() => s.to_owned(),
@@ -6699,6 +6655,10 @@ fn compose_page_fast(
         if let Some(concepts) = inc["concept"].as_array() {
             for c in concepts {
                 if let Some(code) = c["code"].as_str() {
+                    let version = inc["version"].as_str();
+                    if filter.is_some() && !listed.insert((inc["system"].as_str(), version, code)) {
+                        continue;
+                    }
                     let display = c["display"].as_str().map(|s| s.to_owned());
                     all_triples.push((system_url.clone(), code.to_owned(), display));
                 }
@@ -6815,13 +6775,14 @@ fn compose_needs_general_path(compose: &serde_json::Value) -> bool {
 /// (multi-filter, property= filters, multiple includes) fall through to the
 /// slow blocking path so they benefit from caching on second call.
 ///
-/// Returns `Some((system_url, system_id, root_code, include_root))` on a match,
+/// Returns `Some((system_url, (system_id, version), root_code, include_root))` on a match,
 /// `None` when the compose does not fit the pattern.
+#[allow(clippy::type_complexity)]
 fn extract_simple_hierarchy_compose(
     conn: &Connection,
     compose: &serde_json::Value,
     warnings: &mut Vec<String>,
-) -> Result<Option<(String, String, String, bool)>, HtsError> {
+) -> Result<Option<(String, (String, Option<String>), String, bool)>, HtsError> {
     if compose_needs_general_path(compose) {
         return Ok(None);
     }
@@ -6859,19 +6820,14 @@ fn extract_simple_hierarchy_compose(
         _ => return Ok(None),
     };
 
-    let system_id = match resolve_system_id_cached(conn, system_url)? {
-        Some(id) => id,
-        None => {
-            warnings.push(format!(
-                "CodeSystem {system_url} was not found and has been excluded from the expansion"
-            ));
-            return Ok(None);
-        }
+    let system = resolve_include_system(conn, system_url, inc["version"].as_str(), warnings)?;
+    let Some(system) = system else {
+        return Ok(None);
     };
 
     Ok(Some((
         system_url.to_owned(),
-        system_id,
+        system,
         root_code.to_owned(),
         include_root,
     )))
@@ -6898,10 +6854,9 @@ fn bfs_expand_page(
             let sql_limit = limit as i64;
             let sql_offset = offset as i64;
             if let Some(f) = filter_lower {
-                if f.len() >= 3 {
+                if let Some(match_expr) = text_index_query(f) {
                     // Build FTS5 index lazily (no-op if already populated).
                     ensure_concepts_fts(conn, system_id)?;
-                    let match_expr = fts5_quote(f);
                     let mut stmt = conn
                         .prepare_cached(
                             "SELECT code, display FROM concepts_fts \
@@ -6933,6 +6888,19 @@ fn bfs_expand_page(
                         .map_err(|e| HtsError::StorageError(e.to_string()))?
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|e| HtsError::StorageError(e.to_string()));
+                }
+                if !f.is_ascii() {
+                    // Neither text index finds every match.
+                    let matches = conn
+                        .prepare_cached(
+                            "SELECT code, display FROM concepts WHERE system_id = ?1 ORDER BY code",
+                        )
+                        .and_then(|mut stmt| {
+                            TextFilter::new(f).read_matches(&mut stmt, &[&system_id], offset, limit)
+                        })
+                        .map_err(storage_err)?;
+                    let concept = |(code, display)| plain_concept(cs_url, None, code, display);
+                    return Ok(matches.into_iter().map(concept).collect());
                 }
                 // Short filter (1–2 chars): use word-prefix FTS so `a*` matches any
                 // token starting with 'a' — O(log N) vs O(N) LIKE scan.
@@ -7062,9 +7030,8 @@ fn bfs_isa_page(
     };
 
     if let Some(f) = filter_lower {
-        if f.len() >= 3 {
+        if let Some(match_expr) = text_index_query(f) {
             ensure_concepts_fts(conn, system_id)?;
-            let match_expr = fts5_quote(f);
             return read(
                 "?5",
                 "?4",
@@ -7087,29 +7054,26 @@ fn bfs_isa_page(
                 ],
             );
         }
-        // Short filter (< 3 chars): LIKE scan on the closure join.
-        let sql_pat = format!("%{f}%");
-        return read(
-            "?5",
-            "?4",
+        // The text index does not serve this filter: each descendant is looked at.
+        let matches = with_closure(
+            conn,
+            Walk::Descendants,
+            (system_id, "?1"),
+            (root_code, "?2"),
             "SELECT c.code, c.display
                  FROM   concept_closure cc
-                 JOIN   concepts c ON c.system_id = ?5 AND c.code = cc.descendant_code
-                 WHERE  cc.system_id = ?5
-                   AND  cc.ancestor_code = ?4
-                   AND  (cc.descendant_code != ?4 OR ?6)
-                   AND  (LOWER(c.code) LIKE ?1 OR LOWER(COALESCE(c.display,'')) LIKE ?1)
-                 ORDER BY cc.descendant_code
-                 LIMIT ?2 OFFSET ?3",
-            rusqlite::params![
-                sql_pat,
-                sql_limit,
-                sql_offset,
-                root_code,
-                system_id,
-                include_root_i
-            ],
-        );
+                 JOIN   concepts c ON c.system_id = ?1 AND c.code = cc.descendant_code
+                 WHERE  cc.system_id = ?1
+                   AND  cc.ancestor_code = ?2
+                   AND  (cc.descendant_code != ?2 OR ?3)
+                 ORDER BY cc.descendant_code",
+            |stmt| {
+                let params = rusqlite::params![system_id, root_code, include_root_i];
+                TextFilter::new(f).read_matches(stmt, params, offset, limit)
+            },
+        )?;
+        let concept = |(code, display)| plain_concept(cs_url, None, code, display);
+        return Ok(matches.into_iter().map(concept).collect());
     }
 
     // The primary key of the closure delivers this order, so SQLite stops at
@@ -7200,6 +7164,45 @@ fn resolve_compose_system_id(
     };
 
     Ok(chosen)
+}
+
+/// Resolves the system of an include clause as [`resolve_compose_system_id`]
+/// does.
+///
+/// A system that is not stored gives a warning and `None`. A stored one without
+/// the `version` is an error, as the IG `version/vs-expand-v-wb` family expects.
+fn resolve_include_system(
+    conn: &Connection,
+    system_url: &str,
+    version: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<(String, Option<String>)>, HtsError> {
+    if let Some(found) = resolve_compose_system_id(conn, system_url, version)? {
+        return Ok(Some(found));
+    }
+    if let Some(version) = version {
+        let stored = cs_all_stored_versions(conn, system_url);
+        let any_row: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM code_systems WHERE url = ?1)",
+                [system_url],
+                |row| row.get(0),
+            )
+            .map_err(storage_err)?;
+        if any_row {
+            let valid = format_valid_versions_msg(&stored);
+            return Err(HtsError::NotFound(format!(
+                "__UNKNOWN_CS_VERSION_EXP__:A definition for CodeSystem '{system_url}' version \
+                 '{version}' could not be found, so the value set cannot be expanded. Valid \
+                 versions: {valid}"
+            )));
+        }
+    }
+    let msg =
+        format!("CodeSystem {system_url} was not found and has been excluded from the expansion");
+    tracing::warn!(%system_url, ?version, "{msg}");
+    warnings.push(msg);
+    Ok(None)
 }
 
 /// Find the canonical URL of a CodeSystem whose `valueSet` property equals `vs_url`.
@@ -9432,6 +9435,7 @@ fn load_implicit_index(
                 .unwrap_or_default();
             ImplicitConceptEntry {
                 system_url,
+                version: None,
                 code,
                 display,
                 code_lower,
@@ -10276,6 +10280,7 @@ fn populate_inline_compose_index(
                 .unwrap_or_default();
             ImplicitConceptEntry {
                 system_url: c.system.clone(),
+                version: None,
                 code: c.code.clone(),
                 display: c.display.clone(),
                 code_lower,
@@ -10344,6 +10349,7 @@ pub(crate) fn prebuild_inline_compose_index(conn: &Connection, index: &super::In
                     .unwrap_or_default();
                 ImplicitConceptEntry {
                     system_url,
+                    version: None,
                     code,
                     display,
                     code_lower,
@@ -10390,6 +10396,7 @@ fn populate_property_cache(
                 .unwrap_or_default();
             ImplicitConceptEntry {
                 system_url: c.system.clone(),
+                version: c.version.as_deref().map(Arc::from),
                 code: c.code.clone(),
                 display: c.display.clone(),
                 code_lower,
@@ -10403,27 +10410,55 @@ fn populate_property_cache(
     );
 }
 
-/// Key of the plain-corpus cache for a compose whose includes are all plain
-/// full-system includes: the hash of the distinct system URLs, sorted. The
-/// corpus depends on nothing else in the body, so two bodies naming the same
+/// Key of the plain-corpus cache for whole code systems, given by URL and
+/// version (none for the default one): the hash of the distinct ones, sorted.
+/// The corpus depends on nothing else in the body, so two bodies naming the same
 /// systems share one entry and a caller cannot mint a new full copy of a
 /// code system by varying the rest of the compose.
-fn plain_fts_cache_key(compose: &serde_json::Value) -> String {
-    let mut systems: Vec<&str> = compose["include"]
-        .as_array()
-        .map(|includes| {
-            includes
-                .iter()
-                .filter_map(|inc| inc["system"].as_str())
-                .collect()
-        })
-        .unwrap_or_default();
+fn plain_fts_cache_key<'a>(
+    systems: impl Iterator<Item = (Option<&'a str>, Option<&'a str>)>,
+) -> String {
+    let mut systems: Vec<_> = systems.collect();
     systems.sort_unstable();
     systems.dedup();
-    format!(
-        "plain-fts:{}",
-        compose_cache_hash(systems.join("\n").as_bytes())
-    )
+    let systems = serde_json::json!(systems).to_string();
+    format!("plain-fts:{}", compose_cache_hash(systems.as_bytes()))
+}
+
+/// The stored ones of the systems that `includes` name.
+#[derive(Default)]
+struct WholeSystems {
+    /// The URL and version of each, by id.
+    by_id: BTreeMap<String, (String, Option<Arc<str>>)>,
+    /// The URLs, with the version where an include names one, whatever its
+    /// spelling. For [`plain_fts_cache_key`].
+    named: Vec<(String, Option<Arc<str>>)>,
+}
+
+impl WholeSystems {
+    fn resolve(
+        conn: &Connection,
+        includes: &[serde_json::Value],
+        warnings: &mut Vec<String>,
+    ) -> Result<Self, HtsError> {
+        let mut systems = Self::default();
+        for include in includes {
+            let url = include["system"].as_str().unwrap_or_default();
+            let wanted = include["version"].as_str();
+            if let Some((id, version)) = resolve_include_system(conn, url, wanted, warnings)? {
+                let version: Option<Arc<str>> = version.map(Arc::from);
+                let named = version.clone().filter(|_| wanted.is_some());
+                systems.named.push((url.to_owned(), named));
+                systems.by_id.insert(id, (url.to_owned(), version));
+            }
+        }
+        Ok(systems)
+    }
+
+    /// The ids as a JSON array, for a statement.
+    fn ids(&self) -> String {
+        serde_json::json!(self.by_id.keys().collect::<Vec<_>>()).to_string()
+    }
 }
 
 /// Maximum number of concepts to load into the PlainFtsCache per compose body.
@@ -10436,10 +10471,13 @@ const PLAIN_FTS_CACHE_MAX_CONCEPTS: usize = 500_000;
 
 /// Load ALL concepts from plain system includes and populate the PlainFtsCache.
 ///
-/// Called by `expand_inline_filtered` on the first filtered request for a
+/// Called by `expand_with_text_filter` on the first filtered request for a
 /// compose body where every include is a plain full-system include (EX07
 /// pattern).  Loads all concepts without any text filter, builds an
-/// `ImplicitConceptIndex`, stores it under `cache_key`, and returns the Arc.
+/// `ImplicitConceptIndex`, stores it in `cache`, and returns the Arc.
+///
+/// The key names the systems found, by the versions found, so the corpus of a
+/// version is stored once however the includes spell it.
 ///
 /// Returns `None` when:
 /// - All systems are missing from the DB (warning emitted for each).
@@ -10448,54 +10486,28 @@ const PLAIN_FTS_CACHE_MAX_CONCEPTS: usize = 500_000;
 ///
 /// A concurrent request that already populated the same key returns the
 /// existing Arc without rebuilding the index.
-fn load_plain_corpus_and_cache(
+fn load_plain_corpus(
     conn: &Connection,
     includes: &[serde_json::Value],
-    cache_key: &str,
     cache: &super::PlainFtsCache,
     warnings: &mut Vec<String>,
-) -> Option<Arc<ImplicitConceptIndex>> {
+) -> Result<Option<Arc<ImplicitConceptIndex>>, HtsError> {
+    let systems = WholeSystems::resolve(conn, includes, warnings)?;
+    if systems.by_id.is_empty() {
+        return Ok(None);
+    }
+    let named = systems.named.iter();
+    let cache_key =
+        &plain_fts_cache_key(named.map(|(url, version)| (Some(url.as_str()), version.as_deref())));
+
     // Fast path: another request already populated the cache.
     // A zero-entry index is a "too-large" sentinel — return None so the
     // caller falls back to the FTS query without re-counting the corpus.
     if let Some(idx) = cache.get(cache_key) {
-        return if idx.entries.is_empty() {
-            None
-        } else {
-            Some(idx)
-        };
+        return Ok(Some(idx).filter(|idx| !idx.entries.is_empty()));
     }
 
-    // Resolve (system_url, system_id) pairs.
-    let mut pairs: Vec<(String, String)> = Vec::with_capacity(includes.len());
-    for inc in includes {
-        let system_url = inc["system"].as_str().unwrap_or("");
-        match resolve_system_id_cached(conn, system_url) {
-            Ok(Some(id)) => pairs.push((system_url.to_owned(), id)),
-            Ok(None) => {
-                let msg = format!(
-                    "CodeSystem {system_url} was not found and has been excluded from the expansion"
-                );
-                tracing::warn!(%system_url, "{msg}");
-                warnings.push(msg);
-            }
-            Err(e) => {
-                tracing::warn!(%system_url, "Error resolving system for plain-fts cache: {e}");
-                return None;
-            }
-        }
-    }
-
-    if pairs.is_empty() {
-        return None;
-    }
-
-    let ids_json =
-        serde_json::to_string(&pairs.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>())
-            .unwrap_or_else(|_| "[]".to_owned());
-
-    let id_to_url: std::collections::HashMap<String, String> =
-        pairs.into_iter().map(|(url, id)| (id, url)).collect();
+    let ids_json = systems.ids();
 
     // COUNT before loading to avoid pulling millions of rows for large systems.
     // On too-large: store a zero-entry sentinel so all subsequent requests
@@ -10509,7 +10521,7 @@ fn load_plain_corpus_and_cache(
         Ok(n) => n,
         Err(e) => {
             tracing::warn!("Failed to count plain corpus: {e}");
-            return None;
+            return Ok(None);
         }
     };
 
@@ -10525,7 +10537,7 @@ fn load_plain_corpus_and_cache(
             cache_key,
             "Plain corpus exceeds cache limit; using FTS fallback"
         );
-        return None;
+        return Ok(None);
     }
 
     let mut stmt = match conn.prepare_cached(
@@ -10536,7 +10548,7 @@ fn load_plain_corpus_and_cache(
         Ok(s) => s,
         Err(e) => {
             tracing::warn!("Failed to prepare plain corpus query: {e}");
-            return None;
+            return Ok(None);
         }
     };
 
@@ -10553,14 +10565,14 @@ fn load_plain_corpus_and_cache(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("Failed to load plain corpus concepts: {e}");
-            return None;
+            return Ok(None);
         }
     };
 
     let entries: Vec<ImplicitConceptEntry> = rows
         .into_iter()
         .filter_map(|(system_id, code, display)| {
-            let system_url = id_to_url.get(&system_id)?.clone();
+            let (system_url, version) = systems.by_id.get(&system_id)?.clone();
             let code_lower = code.to_lowercase();
             let display_lower = display
                 .as_deref()
@@ -10568,6 +10580,7 @@ fn load_plain_corpus_and_cache(
                 .unwrap_or_default();
             Some(ImplicitConceptEntry {
                 system_url,
+                version,
                 code,
                 display,
                 code_lower,
@@ -10576,10 +10589,10 @@ fn load_plain_corpus_and_cache(
         })
         .collect();
 
-    Some(cache.insert(
+    Ok(Some(cache.insert(
         cache_key,
         Arc::new(build_concept_index_from_entries(entries)),
-    ))
+    )))
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
@@ -13075,7 +13088,6 @@ mod tests {
                 budget,
                 &mut vec![],
                 None,
-                None,
             )
         };
         assert_eq!(filtered(&RowBudget::new(4)).unwrap().codes.len(), 1);
@@ -14731,9 +14743,17 @@ mod tests {
             ("c2", "rare", Some(120)),
             ("c2", "some", None),
         ] {
-            let hits = hits_if_fewer(&conn, "sys1", root, &fts5_quote(text)).unwrap();
-            assert_eq!(hits, expected, "{root}, {text}");
+            let hits = |budget| hits_if_fewer(&conn, "sys1", root, &fts5_quote(text), budget);
+            let budget = RowBudget::new(1_000);
+            assert_eq!(hits(&budget).unwrap(), expected, "{root}, {text}");
         }
+
+        // Counting is work too, however often it is done for one request.
+        let budget = RowBudget::new(2_000);
+        let count = || hits_if_fewer(&conn, "sys1", "c1", &fts5_quote("all"), &budget);
+        assert_eq!(count().unwrap(), None);
+        assert_eq!(count().unwrap(), None);
+        assert!(matches!(count(), Err(HtsError::TooCostly(_))));
     }
 
     /// Keeping the best matches while reading gives what sorting them all does.
@@ -14762,6 +14782,22 @@ mod tests {
             hit("1", Some("Back pain")),
             hit("0", Some("\u{c9}paule pain")),
         ];
+        for query in ["pain", "p", "chest pain", "pain ", "\u{e9}paule"] {
+            for c in &hits {
+                let mut text = TextFilter::new(query);
+                text.matches(&c.code, c.display.as_deref());
+                let found = Match {
+                    query,
+                    system: &c.system,
+                    version: None,
+                    code: &c.code,
+                    display: c.display.as_deref(),
+                    code_lower: &text.code,
+                    display_lower: &text.display,
+                };
+                assert!(found.least_score() <= found.score(), "{query}, {c:?}");
+            }
+        }
         let mut sorted = hits.to_vec();
         sort_typeahead_candidates(&mut sorted, " Pain");
         let codes: Vec<&str> = sorted.iter().map(|c| c.code.as_str()).collect();
@@ -14772,10 +14808,19 @@ mod tests {
             let mut ranking = TypeaheadRanking::new(keep);
             for c in &hits {
                 text.matches(&c.code, c.display.as_deref());
-                ranking.offer(text.score(), &c.system, &c.code, c.display.as_deref());
+                ranking.offer(Match {
+                    query: text.lower.trim(),
+                    system: &c.system,
+                    version: None,
+                    code: &c.code,
+                    display: c.display.as_deref(),
+                    code_lower: &text.code,
+                    display_lower: &text.display,
+                });
             }
-            assert_eq!(ranking.total, hits.len());
-            assert_eq!(ranking.into_codes(), sorted[..keep.min(hits.len())]);
+            let found = ranking.into_expansion();
+            assert_eq!(found.total, Some(hits.len()));
+            assert_eq!(found.codes, sorted[..keep.min(hits.len())]);
         }
     }
 
@@ -14795,7 +14840,14 @@ mod tests {
         .expect("fixture should insert");
         let includes = [serde_json::json!({ "system": "http://example.org/cs" })];
         let find = |match_limit, budget: &RowBudget| {
-            expand_inline_plain_fts(&conn, &includes, "term", match_limit, budget, &mut vec![])
+            expand_inline_plain_fts(
+                &conn,
+                &includes,
+                "\"term\"",
+                match_limit,
+                budget,
+                &mut vec![],
+            )
         };
         let all = |budget_rows| TextMatchLimit::All { budget_rows };
 
