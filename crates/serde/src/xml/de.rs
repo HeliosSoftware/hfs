@@ -103,6 +103,9 @@ pub fn from_xml_reader<R: BufRead, T: de::DeserializeOwned>(reader: R) -> Result
 ///
 /// The resource is read, converted and dropped on the deserializer's own stack, so a
 /// document nested as deep as the deserializer allows does not use the caller's.
+///
+/// A document whose JSON is nested more than [`MAX_JSON_DEPTH`] deep is refused, so the
+/// value returned can always be written as JSON text and read back.
 pub fn xml_str_to_json_value<T>(xml: &str) -> Result<serde_json::Value>
 where
     T: de::DeserializeOwned + serde::Serialize,
@@ -112,7 +115,14 @@ where
     let mut deserializer = XmlDeserializer::new(reader);
     stacker::grow(DESERIALIZE_STACK_BYTES, || {
         let resource = T::deserialize(&mut deserializer)?;
-        Ok(serde_json::to_value(&resource)?)
+        let value = serde_json::to_value(&resource)?;
+        if json_depth(&value) > MAX_JSON_DEPTH {
+            return Err(SerdeError::Custom(format!(
+                "The resource is nested more than {} levels deep as JSON",
+                MAX_JSON_DEPTH
+            )));
+        }
+        Ok(value)
     })
 }
 
@@ -124,8 +134,20 @@ fn deserialize_on_own_stack<'de, R: BufRead, T: Deserialize<'de>>(reader: Reader
     })
 }
 
-/// Deepest element nesting the deserializer follows, the same as serde_json's recursion limit.
+/// Deepest element nesting the deserializer follows.
 const MAX_ELEMENT_DEPTH: usize = 128;
+
+/// Deepest nesting of arrays and objects that serde_json reads from text. A repeating
+/// element is two of these levels, an array and the object inside it.
+const MAX_JSON_DEPTH: usize = 127;
+
+fn json_depth(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Array(items) => 1 + items.iter().map(json_depth).max().unwrap_or(0),
+        serde_json::Value::Object(fields) => 1 + fields.values().map(json_depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
 
 /// Stack a document is deserialized on. An unoptimized build uses under 16 MiB for
 /// [`MAX_ELEMENT_DEPTH`] nested extensions, the most of any element measured.
@@ -148,6 +170,8 @@ struct XmlDeserializer<R: BufRead> {
     element_stack: Vec<String>,
     /// Number of elements currently being deserialized, one inside the other
     element_depth: usize,
+    /// Whether the document was refused for nesting elements too deep
+    nesting_refused: bool,
     /// Pending attributes from an empty element that should be provided as struct fields
     pending_attributes: Vec<(String, String)>,
 }
@@ -163,6 +187,7 @@ impl<R: BufRead> XmlDeserializer<R> {
             pending_is_resource: false,
             element_stack: Vec::new(),
             element_depth: 0,
+            nesting_refused: false,
             pending_attributes: Vec::new(),
         }
     }
@@ -1003,6 +1028,7 @@ struct ElementMapAccess<'a, R: BufRead> {
 impl<'a, R: BufRead> ElementMapAccess<'a, R> {
     fn new(de: &'a mut XmlDeserializer<R>) -> Result<Self> {
         if de.element_depth >= MAX_ELEMENT_DEPTH {
+            de.nesting_refused = true;
             return Err(SerdeError::Custom(format!(
                 "XML elements are nested more than {} deep",
                 MAX_ELEMENT_DEPTH
@@ -1163,8 +1189,11 @@ impl<'de, 'a, R: BufRead + 'a> de::MapAccess<'de> for ElementMapAccess<'a, R> {
         // PhantomData<Content> when deserializing untagged enums (which FHIR resources use).
         // This adds overhead but ensures correct deserialization of repeating elements.
         let field_deser = FieldValueDeserializer::new(self.de, field_name.clone())?;
-        seed.deserialize(field_deser)
-            .map_err(|err| SerdeError::Custom(format!("field {}: {}", field_name, err)))
+        let value = seed.deserialize(field_deser);
+        if self.de.nesting_refused {
+            return value;
+        }
+        value.map_err(|err| SerdeError::Custom(format!("field {}: {}", field_name, err)))
     }
 }
 
