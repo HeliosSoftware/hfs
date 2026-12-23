@@ -439,10 +439,10 @@ async fn an_implicit_value_set_can_be_a_tree() {
     .await;
 }
 
-/// Reading every match for a tree counts towards the row budget, as does the
-/// implicit value set that a tree is built from.
+/// Reading every match counts towards the row budget, as does the implicit
+/// value set that a tree is built from.
 #[tokio::test]
-async fn a_filtered_tree_spends_the_row_budget() {
+async fn reading_every_match_spends_the_row_budget() {
     let system = "http://hts.test/cs/many";
     let app = TestApp::with_max_compose_rows(1_000);
     import(&app, common::many_matches(system, common::MANY_MATCHES)).await;
@@ -453,16 +453,21 @@ async fn a_filtered_tree_spends_the_row_budget() {
             "resourceType": "ValueSet", "status": "active", "compose": { "include": include }
         }})
     };
-    for value_set in [
-        inline(json!([is_late])),
-        inline(json!([is_late, { "system": system }])),
-        json!({ "name": "url", "valueUri": format!("{system}?fhir_vs") }),
+    for (value_set, tree) in [
+        (inline(json!([is_late])), true),
+        (inline(json!([is_late])), false),
+        (inline(json!([is_late, { "system": system }])), true),
+        (inline(json!([is_late, { "system": system }])), false),
+        (
+            json!({ "name": "url", "valueUri": format!("{system}?fhir_vs") }),
+            true,
+        ),
     ] {
         let request = json!({ "resourceType": "Parameters", "parameter": [
             value_set,
-            { "name": "hierarchical", "valueBoolean": true },
+            { "name": "hierarchical", "valueBoolean": tree },
             { "name": "filter", "valueString": "term" },
-            { "name": "count", "valueInteger": 1 }
+            { "name": "count", "valueInteger": if tree { 1 } else { 0 } }
         ]});
         let (status, body) = app
             .post_fhir("/ValueSet/$expand", request.to_string())
@@ -477,4 +482,17 @@ async fn a_filtered_tree_spends_the_row_budget() {
             "{value_set}: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_filtered_list_is_complete_or_refused() {
+    let limited = TestApp::with_max_expansion_size(100);
+    let unlimited = app().await;
+    common::assert_a_filtered_list_is_complete(
+        "http://hts.test/cs/flat",
+        common::MANY_MATCHES,
+        async |path: &str, body: String| limited.post_fhir(path, body).await,
+        async |path: &str, body: String| unlimited.post_fhir(path, body).await,
+    )
+    .await;
 }

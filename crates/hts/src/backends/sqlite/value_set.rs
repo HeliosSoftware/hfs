@@ -537,6 +537,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             // the IG enum-* fixtures want a flat expansion even with
             // excludeNested=false.
             let compose_is_enumerated: bool;
+            // Set once the text filter has been applied: whether the codes are
+            // then all there are, or only enough for the page.
+            let mut filtered_complete: Option<bool> = None;
 
             let all_codes = if let Some(vs_resource) = &req.value_set {
                 // Inline ValueSet: extract compose and expand directly.
@@ -596,20 +599,22 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     && inline_ctx.contained.is_empty();
                 let codes = if let Some(filter) = req.filter.as_deref().filter(|_| text_filter_fast)
                 {
-                    let match_limit = TextMatchLimit::of(&req, &inline_ctx.budget, 3);
                     let compose_str = compose.to_string();
                     let prop_key = format!("prop-result:{}", compose_cache_hash(compose_str.as_bytes()));
                     let plain_key = plain_fts_cache_key(compose);
-                    expand_inline_filtered(
+                    let found = expand_with_text_filter(
                         &conn,
                         compose,
                         filter,
-                        match_limit,
+                        &req,
+                        3,
                         &inline_ctx.budget,
                         &mut warnings,
-                        Some((&prop_key, &property_result_cache)),
-                        Some((&plain_key, &plain_fts_cache)),
-                    )?
+                        (&prop_key, &property_result_cache),
+                        (&plain_key, &plain_fts_cache),
+                    )?;
+                    filtered_complete = Some(found.complete);
+                    found.codes
                 } else {
                     let compose_str = compose.to_string();
                     // Cache inline compose expansions so that repeated requests for
@@ -950,19 +955,21 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                             .ok()
                                             .filter(|c| !compose_needs_general_path(c))
                                     {
-                                        let match_limit = TextMatchLimit::of(&req, &budget, 10);
                                         let prop_key = format!("prop-result:{}", compose_cache_hash(compose_str.as_bytes()));
                                         let plain_key = plain_fts_cache_key(&compose);
-                                        expand_inline_filtered(
+                                        let found = expand_with_text_filter(
                                             &conn,
                                             &compose,
                                             filter,
-                                            match_limit,
+                                            &req,
+                                            10,
                                             &budget,
                                             &mut warnings,
-                                            Some((&prop_key, &property_result_cache)),
-                                            Some((&plain_key, &plain_fts_cache)),
-                                        )?
+                                            (&prop_key, &property_result_cache),
+                                            (&plain_key, &plain_fts_cache),
+                                        )?;
+                                        filtered_complete = Some(found.complete);
+                                        found.codes
                                     } else {
                                         compute_expansion_with_versions(
                                             &backend,
@@ -1221,23 +1228,16 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             };
 
             // Apply optional free-text filter (code or display substring match).
-            let filtered: Vec<ExpansionContains> = if let Some(filter) = req.filter.as_deref() {
-                let lower = filter.to_lowercase();
-                let mut hits: Vec<ExpansionContains> = all_codes
-                    .into_iter()
-                    .filter(|c| {
-                        c.code.to_lowercase().contains(&lower)
-                            || c.display
-                                .as_deref()
-                                .map(|d| d.to_lowercase().contains(&lower))
-                                .unwrap_or(false)
-                    })
-                    .collect();
-                // Rank cached full expansions for typeahead UX.
-                sort_typeahead_candidates(&mut hits, &lower);
-                hits
-            } else {
-                all_codes
+            let filtered: Vec<ExpansionContains> = match req.filter.as_deref() {
+                Some(filter) if filtered_complete.is_none() => {
+                    let lower = filter.to_lowercase();
+                    let mut hits = all_codes;
+                    retain_text_matches(&mut hits, &lower);
+                    // Rank cached full expansions for typeahead UX.
+                    sort_typeahead_candidates(&mut hits, &lower);
+                    hits
+                }
+                _ => all_codes,
             };
 
             // Hierarchical mode: build tree from the filtered flat list and
@@ -1286,7 +1286,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             );
 
             Ok(ExpandResponse {
-                total: Some(total),
+                // Unknown when the page did not need every match.
+                total: (filtered_complete != Some(false)).then_some(total),
                 offset: req.offset,
                 contains: page,
                 warnings,
@@ -2538,40 +2539,166 @@ fn fetch_cache_legacy(conn: &Connection, vs_id: &str) -> Result<Vec<ExpansionCon
 enum TextMatchLimit {
     /// Some for a page: about this many codes are wanted.
     Page(usize),
-    /// [`Self::MOST_FLAT`], for a flat expansion without a `count`.
+    /// [`Self::MOST`], for an expansion that is not paged.
     Unpaged,
-    /// Every match, for a tree: it is not paged, and a code that is left out
-    /// also changes where the codes below it appear. `budget_rows` is the row
-    /// budget of the evaluation.
+    /// Every match. `budget_rows` is the row budget of the evaluation. So many
+    /// codes match that the clauses are applied first where there are any.
     All { budget_rows: usize },
 }
 
-impl TextMatchLimit {
-    /// The most matches looked up for a flat expansion.
-    const MOST_FLAT: usize = 5000;
+/// The codes [`expand_inline_filtered`] found.
+struct TextMatches {
+    codes: Vec<ExpansionContains>,
+    /// Whether a lookup stopped at its [`TextMatchLimit`], so that there may be
+    /// more codes. Never with [`TextMatchLimit::All`].
+    cut: bool,
+}
 
-    /// The limit for `req`, whose page is taken from `surplus` times its size.
-    fn of(req: &ExpandRequest, budget: &RowBudget, surplus: usize) -> Self {
-        match req.count {
-            _ if req.hierarchical == Some(true) => Self::All {
-                budget_rows: budget.limit(),
-            },
+/// A filtered expansion that the caller has yet to page.
+struct FilteredExpansion {
+    codes: Vec<ExpansionContains>,
+    /// Whether `codes` is all there is. If not, it still fills the page.
+    complete: bool,
+}
+
+impl TextMatchLimit {
+    /// The most matches looked up at first.
+    const MOST: usize = 5000;
+
+    /// The limit of the first lookup for a page of `count` codes, taken from
+    /// `surplus` times as many.
+    fn first(count: Option<u32>, surplus: usize) -> Self {
+        match count {
             Some(count) => Self::Page((count as usize * surplus).max(100)),
             None => Self::Unpaged,
         }
     }
 
-    /// The SQL `LIMIT` of one lookup, `surplus` times what a page wants. For a
-    /// tree it is one row over the budget: enough for the budget to refuse the
-    /// request, and never a result cut short.
+    /// The SQL `LIMIT` of one lookup, `surplus` times what a page wants. For
+    /// every match it is one row over the budget: enough for the budget to
+    /// refuse the request, and never a result cut short.
     fn rows(self, surplus: usize) -> i64 {
         let rows = match self {
-            Self::Page(wanted) => (wanted * surplus).clamp(100, Self::MOST_FLAT),
-            Self::Unpaged => Self::MOST_FLAT,
+            Self::Page(wanted) => (wanted * surplus).clamp(100, Self::MOST),
+            Self::Unpaged => Self::MOST,
             Self::All { budget_rows } => budget_rows.saturating_add(1),
         };
         i64::try_from(rows).unwrap_or(i64::MAX)
     }
+}
+
+/// Expands `compose` for `req`, which has the text `filter`, in typeahead order.
+///
+/// Common words match a large part of a code system, and a page needs only the
+/// best of them, so the first lookup stops at a [`TextMatchLimit`]. When it did
+/// stop there and does not hold the page asked for, every match is read. The
+/// first codes stay in front then, so the pages of one `count` neither repeat
+/// nor miss a code. A tree is not paged, and `count=0` asks for nothing but the
+/// total: both need every match.
+#[allow(clippy::too_many_arguments)]
+fn expand_with_text_filter(
+    conn: &Connection,
+    compose: &serde_json::Value,
+    filter: &str,
+    req: &ExpandRequest,
+    surplus: usize,
+    budget: &RowBudget,
+    warnings: &mut Vec<String>,
+    prop_cache: (&str, &super::PropertyResultCache),
+    plain_fts_cache: (&str, &super::PlainFtsCache),
+) -> Result<FilteredExpansion, HtsError> {
+    let expand = |limit, warnings: &mut Vec<String>| {
+        let mut found = expand_inline_filtered(
+            conn,
+            compose,
+            filter,
+            limit,
+            budget,
+            warnings,
+            Some(prop_cache),
+            Some(plain_fts_cache),
+        )?;
+        // The search index also finds a concept by its designations.
+        retain_text_matches(&mut found.codes, &filter.to_lowercase());
+        Ok::<_, HtsError>(found)
+    };
+    let sort = |codes: &mut Vec<_>| sort_typeahead_candidates(codes, &filter.to_lowercase());
+
+    let tree = req.hierarchical == Some(true);
+    let count = req.count.filter(|&count| count > 0 && !tree);
+    let mut first = expand(TextMatchLimit::first(count, surplus), warnings)?;
+    if first.cut {
+        let found = first.codes.len();
+        if count.is_some_and(|n| found >= req.offset.unwrap_or(0) as usize + n as usize) {
+            sort(&mut first.codes);
+            return Ok(FilteredExpansion {
+                codes: first.codes,
+                complete: false,
+            });
+        }
+        if let (Err(_), Some(limit)) = (
+            req.check_expansion_size(found, tree),
+            req.max_expansion_size,
+        ) {
+            let found = format_args!("at least {found}");
+            return Err(HtsError::expansion_too_costly(found, limit));
+        }
+        // The first lookup has given any warning there is.
+        let every = TextMatchLimit::All {
+            budget_rows: budget.limit(),
+        };
+        let all = expand(every, &mut vec![])?.codes;
+        sort(&mut first.codes);
+        append_missing(&mut first.codes, all, sort);
+    } else {
+        sort(&mut first.codes);
+    }
+    Ok(FilteredExpansion {
+        codes: first.codes,
+        complete: true,
+    })
+}
+
+/// Appends to `first` what `all` has more of, after `sort`ing that.
+fn append_missing(
+    first: &mut Vec<ExpansionContains>,
+    mut all: Vec<ExpansionContains>,
+    sort: impl Fn(&mut Vec<ExpansionContains>),
+) {
+    // Counted, since a code that two includes select is listed twice.
+    let mut listed: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+    for c in first.iter() {
+        *listed
+            .entry(&c.system)
+            .or_default()
+            .entry(&c.code)
+            .or_default() += 1;
+    }
+    all.retain(|c| {
+        let times = listed
+            .get_mut(c.system.as_str())
+            .and_then(|codes| codes.get_mut(c.code.as_str()));
+        match times {
+            Some(times) if *times > 0 => {
+                *times -= 1;
+                false
+            }
+            _ => true,
+        }
+    });
+    drop(listed);
+    sort(&mut all);
+    first.append(&mut all);
+}
+
+/// Keeps the codes that have `lower` in their code or display.
+fn retain_text_matches(codes: &mut Vec<ExpansionContains>, lower: &str) {
+    codes.retain(|c| {
+        c.code.to_lowercase().contains(lower)
+            || c.display
+                .as_deref()
+                .is_some_and(|d| d.to_lowercase().contains(lower))
+    });
 }
 
 /// Fast path for text-filtered expansions where every include is a plain
@@ -2590,7 +2717,7 @@ fn expand_inline_plain_fts(
     match_limit: TextMatchLimit,
     budget: &RowBudget,
     warnings: &mut Vec<String>,
-) -> Result<Vec<ExpansionContains>, HtsError> {
+) -> Result<TextMatches, HtsError> {
     // Resolve (system_url, system_id) for each include.
     let mut pairs: Vec<(String, String)> = Vec::with_capacity(includes.len());
     for inc in includes {
@@ -2608,7 +2735,10 @@ fn expand_inline_plain_fts(
     }
 
     if pairs.is_empty() {
-        return Ok(vec![]);
+        return Ok(TextMatches {
+            codes: vec![],
+            cut: false,
+        });
     }
 
     // Ensure the FTS index is built for every participating system.
@@ -2659,6 +2789,7 @@ fn expand_inline_plain_fts(
         budget.charge(rows.len())?;
     }
 
+    let cut = rows.len() as i64 >= total_limit;
     let mut results = Vec::with_capacity(rows.len());
     for (system_id, code, display) in rows {
         if let Some(&system_url) = id_to_url.get(system_id.as_str()) {
@@ -2679,7 +2810,10 @@ fn expand_inline_plain_fts(
             });
         }
     }
-    Ok(results)
+    Ok(TextMatches {
+        codes: results,
+        cut,
+    })
 }
 
 /// Expand an inline ValueSet compose with a text filter pushed down to SQL.
@@ -2704,13 +2838,14 @@ fn expand_inline_filtered(
     warnings: &mut Vec<String>,
     prop_cache: Option<(&str, &super::PropertyResultCache)>,
     plain_fts_cache: Option<(&str, &super::PlainFtsCache)>,
-) -> Result<Vec<ExpansionContains>, HtsError> {
+) -> Result<TextMatches, HtsError> {
     ecl::check_compose_focus_budget(compose)?;
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
     let filter_lower = text_filter.to_lowercase();
     let sql_pat = format!("%{filter_lower}%");
     let mut results: Vec<ExpansionContains> = Vec::new();
+    let mut cut = false;
 
     // ── Unified multi-system FTS fast path (EX07) ─────────────────────────────
     // When filter ≥ 3 chars and every include is a plain full-system include
@@ -2732,7 +2867,10 @@ fn expand_inline_filtered(
                     // Apply text filter via trigram index in Rust.
                     // Return all matches (no pagination) — the caller in expand()
                     // handles pagination via the filtered.skip().take() path.
-                    return Ok(page_in_memory(&concept_idx, Some(&filter_lower), 0, -1));
+                    return Ok(TextMatches {
+                        codes: page_in_memory(&concept_idx, Some(&filter_lower), 0, -1),
+                        cut: false,
+                    });
                 }
             }
             return expand_inline_plain_fts(
@@ -2857,18 +2995,25 @@ fn expand_inline_filtered(
             .iter()
             .any(|f| f["property"].as_str() == Some("constraint") && f["op"].as_str() == Some("="));
 
-        // ECL + text filter → FTS-first + filter_candidates + rank.
-        if filter_lower.len() >= 3 && !has_eq_filter && (all_batchable || has_ecl_constraint) {
+        // ECL + text filter → FTS-first + filter_candidates + rank. Not for
+        // every match of a common word: those are most of the code system, and
+        // the clauses select fewer codes, or as many at worst.
+        if filter_lower.len() >= 3
+            && !has_eq_filter
+            && (all_batchable || has_ecl_constraint)
+            && !matches!(match_limit, TextMatchLimit::All { .. })
+        {
             // FTS-first: text index narrows candidates, compose filters (including ECL)
             // intersect in Rust, then rank for typeahead UX.
             ensure_concepts_fts(conn, &system_id)?;
-            let mut candidates = fts_candidates_ranked_for_system(
+            let (mut candidates, candidates_cut) = fts_candidates_ranked_for_system(
                 conn,
                 &system_id,
                 system_url,
                 &filter_lower,
                 match_limit,
             )?;
+            cut |= candidates_cut;
             budget.charge(candidates.len())?;
             if !candidates.is_empty() {
                 candidates = apply_compose_filters_to_candidates(
@@ -2988,6 +3133,7 @@ fn expand_inline_filtered(
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| HtsError::StorageError(e.to_string()))?;
                 budget.charge(rows.len())?;
+                cut |= rows.len() as i64 >= per_sys_limit;
                 results.extend(rows);
             } else {
                 let per_sys_limit = match_limit.rows(3);
@@ -3024,6 +3170,7 @@ fn expand_inline_filtered(
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| HtsError::StorageError(e.to_string()))?;
                 budget.charge(rows.len())?;
+                cut |= rows.len() as i64 >= per_sys_limit;
                 results.extend(rows);
             }
         }
@@ -3035,16 +3182,13 @@ fn expand_inline_filtered(
         if let Some((prop_key, cache)) = prop_cache {
             populate_property_cache(&results, prop_key, cache);
         }
-        results.retain(|c| {
-            c.code.to_lowercase().contains(&filter_lower)
-                || c.display
-                    .as_deref()
-                    .map(|d| d.to_lowercase().contains(&filter_lower))
-                    .unwrap_or(false)
-        });
+        retain_text_matches(&mut results, &filter_lower);
     }
 
-    Ok(results)
+    Ok(TextMatches {
+        codes: results,
+        cut,
+    })
 }
 
 /// Per-request context for resolving `compose.include[].valueSet[]` references.
@@ -5581,7 +5725,8 @@ fn batch_direct_children_in_set(
     Ok(codes)
 }
 
-/// Return concepts in `system_id` matching `filter_lower`, ranked for typeahead.
+/// Return concepts in `system_id` matching `filter_lower`, ranked for typeahead,
+/// and whether the lookup stopped at `match_limit`.
 ///
 /// Prefers
 /// `concepts_search_fts` (preferred display + synonym designations) with FTS5
@@ -5593,7 +5738,7 @@ fn fts_candidates_ranked_for_system(
     system_url: &str,
     filter_lower: &str,
     match_limit: TextMatchLimit,
-) -> Result<Vec<ExpansionContains>, HtsError> {
+) -> Result<(Vec<ExpansionContains>, bool), HtsError> {
     let match_expr = fts5_quote(filter_lower);
     let limit = match_limit.rows(10);
 
@@ -5652,7 +5797,7 @@ fn fts_candidates_ranked_for_system(
     };
 
     if ranked_codes.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     }
 
     let codes: Vec<String> = ranked_codes.iter().map(|(c, _)| c.clone()).collect();
@@ -5672,7 +5817,8 @@ fn fts_candidates_ranked_for_system(
         .collect::<rusqlite::Result<HashMap<_, _>>>()
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
-    Ok(ranked_codes
+    let cut = ranked_codes.len() as i64 >= limit;
+    let candidates = ranked_codes
         .into_iter()
         .filter_map(|(code, _rank)| {
             displays.get(&code).map(|display| ExpansionContains {
@@ -5688,7 +5834,8 @@ fn fts_candidates_ranked_for_system(
                 contains: vec![],
             })
         })
-        .collect())
+        .collect();
+    Ok((candidates, cut))
 }
 
 /// Re-rank typeahead hits for clinician-facing search (exact / short terms first).
@@ -12540,7 +12687,7 @@ mod tests {
                 None,
             )
         };
-        assert_eq!(filtered(&RowBudget::new(4)).unwrap().len(), 1);
+        assert_eq!(filtered(&RowBudget::new(4)).unwrap().codes.len(), 1);
 
         budget.charge(2).unwrap();
         assert!(matches!(page(&budget), Err(HtsError::TooCostly(_))));
@@ -14185,13 +14332,16 @@ mod tests {
         let all = |budget_rows| TextMatchLimit::All { budget_rows };
 
         let budget = RowBudget::new(5_200);
-        assert_eq!(find(all(5_200), &budget).unwrap().len(), 5_200);
+        let found = find(all(5_200), &budget).unwrap();
+        assert_eq!((found.codes.len(), found.cut), (5_200, false));
         let budget = RowBudget::new(5_199);
         let refused = find(all(5_199), &budget);
         assert!(matches!(refused, Err(HtsError::TooCostly(_))));
-        // A flat expansion keeps its bound.
-        assert_eq!(find(TextMatchLimit::Unpaged, &budget).unwrap().len(), 5_000);
-        assert_eq!(find(TextMatchLimit::Page(100), &budget).unwrap().len(), 300);
+        // The first lookup for a flat expansion is bounded, and says so.
+        let found = find(TextMatchLimit::Unpaged, &budget).unwrap();
+        assert_eq!((found.codes.len(), found.cut), (5_000, true));
+        let found = find(TextMatchLimit::Page(100), &budget).unwrap();
+        assert_eq!((found.codes.len(), found.cut), (300, true));
     }
 
     /// Regression for #272. `concepts_search_fts` was queried and populated but
@@ -14218,7 +14368,7 @@ mod tests {
 
         populate_concepts_search_fts_for_system(&conn, "sys1").expect("populate should succeed");
 
-        let hits = fts_candidates_ranked_for_system(
+        let (hits, cut) = fts_candidates_ranked_for_system(
             &conn,
             "sys1",
             "http://example.org/cs",
@@ -14226,6 +14376,7 @@ mod tests {
             TextMatchLimit::Unpaged,
         )
         .expect("ranked search must not error");
+        assert!(!cut);
 
         let mut codes: Vec<&str> = hits.iter().map(|c| c.code.as_str()).collect();
         codes.sort_unstable();

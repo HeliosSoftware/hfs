@@ -1050,3 +1050,119 @@ pub async fn assert_an_implicit_value_set_can_be_a_tree(
         }
     }
 }
+
+/// Checks that a flat expansion with a text filter is complete or refused:
+/// unpaged, page by page and as a bare total. `total` may be left out of a
+/// page, but is never wrong. `limited` has an expansion limit of 100 codes and
+/// `unlimited` one above `matches`; the rest is as for
+/// [`assert_a_filtered_tree_is_complete`].
+pub async fn assert_a_filtered_list_is_complete(
+    system: &str,
+    matches: usize,
+    limited: impl AsyncFn(&str, String) -> (StatusCode, Value),
+    unlimited: impl AsyncFn(&str, String) -> (StatusCode, Value),
+) {
+    use serde_json::json;
+
+    let is_late = json!({ "system": system,
+        "filter": [{ "property": "concept", "op": "is-a", "value": "late" }] });
+    let other = format!("{system}-other");
+    let shapes = [
+        ("is-a", json!([is_late]), 20),
+        ("whole system", json!([{ "system": system }]), matches),
+        ("both", json!([is_late, { "system": other }]), 20 + matches),
+    ];
+    let mut entry = vec![
+        json!({ "resource": many_matches(system, matches) }),
+        json!({ "resource": many_matches(&other, matches) }),
+    ];
+    for (n, (_, include, _)) in shapes.iter().enumerate() {
+        entry.push(json!({ "resource": {
+            "resourceType": "ValueSet", "url": format!("{system}/vs-{n}"), "status": "active",
+            "compose": { "include": include }
+        }}));
+    }
+    let bundle = json!({ "resourceType": "Bundle", "type": "collection", "entry": entry });
+    for (status, body) in [
+        limited("/import", bundle.to_string()).await,
+        unlimited("/import", bundle.to_string()).await,
+    ] {
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    for (n, (shape, include, expected)) in shapes.iter().enumerate() {
+        let inline = json!({ "name": "valueSet", "resource": {
+            "resourceType": "ValueSet", "status": "active", "compose": { "include": include }
+        }});
+        let stored = json!({ "name": "url", "valueUri": format!("{system}/vs-{n}") });
+        for value_set in [inline, stored] {
+            for filter in ["term", "te"] {
+                let case = format!("{shape}, {}, {filter}", value_set["name"]);
+                // "te" is also in "late", which each include has.
+                let includes = include.as_array().unwrap().len();
+                let expected = expected + if filter == "te" { includes } else { 0 };
+                let request = |count: Option<usize>, offset: usize| {
+                    let mut parameter = vec![
+                        value_set.clone(),
+                        json!({ "name": "excludeNested", "valueBoolean": true }),
+                        json!({ "name": "filter", "valueString": filter }),
+                    ];
+                    if let Some(count) = count {
+                        parameter.push(json!({ "name": "count", "valueInteger": count }));
+                        parameter.push(json!({ "name": "offset", "valueInteger": offset }));
+                    }
+                    json!({ "resourceType": "Parameters", "parameter": parameter }).to_string()
+                };
+                let codes = |body: &Value| -> Vec<String> {
+                    let contains = body["expansion"]["contains"].as_array();
+                    let codes = contains.into_iter().flatten();
+                    codes
+                        .map(|c| format!("{}|{}", c["system"], c["code"]))
+                        .collect()
+                };
+                let distinct =
+                    |codes: &[String]| codes.iter().collect::<std::collections::HashSet<_>>().len();
+
+                // Before anything unfiltered has cached the stored value set.
+                let count = if expected > 1_000 { 900 } else { 7 };
+                let mut paged: Vec<String> = vec![];
+                loop {
+                    let request = request(Some(count), paged.len());
+                    let (status, body) = unlimited("/ValueSet/$expand", request).await;
+                    assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                    let total = &body["expansion"]["total"];
+                    assert!(
+                        total.is_null() || *total == expected,
+                        "{case}: total {total}"
+                    );
+                    let page = codes(&body);
+                    let last = page.len() < count;
+                    paged.extend(page);
+                    if last {
+                        break;
+                    }
+                }
+                assert_eq!(paged.len(), expected, "{case}, paged");
+                assert_eq!(distinct(&paged), expected, "{case}, paged");
+
+                let (status, body) = unlimited("/ValueSet/$expand", request(Some(0), 0)).await;
+                assert_eq!(status, StatusCode::OK, "{case}, count=0: {body}");
+                assert_eq!(body["expansion"]["total"], expected, "{case}, count=0");
+
+                let (status, body) = unlimited("/ValueSet/$expand", request(None, 0)).await;
+                assert_eq!(status, StatusCode::OK, "{case}, unpaged");
+                assert_eq!(body["expansion"]["total"], expected, "{case}, unpaged");
+                assert_eq!(distinct(&codes(&body)), expected, "{case}, unpaged");
+
+                let (status, body) = limited("/ValueSet/$expand", request(None, 0)).await;
+                if expected > 100 {
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}, limited");
+                    assert_eq!(body["issue"][0]["code"], "too-costly", "{case}, limited");
+                } else {
+                    assert_eq!(status, StatusCode::OK, "{case}, limited: {body}");
+                    assert_eq!(codes(&body).len(), expected, "{case}, limited");
+                }
+            }
+        }
+    }
+}

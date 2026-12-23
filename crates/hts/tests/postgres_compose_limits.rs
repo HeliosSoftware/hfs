@@ -276,3 +276,16 @@ async fn an_implicit_value_set_can_be_a_tree() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filtered_list_is_complete_or_refused() {
+    let limited = TestAppPg::with_max_expansion_size(100).await;
+    let unlimited = TestAppPg::new().await;
+    common::assert_a_filtered_list_is_complete(
+        "http://pg-3984.example/cs/flat",
+        200,
+        async |path: &str, body: String| limited.post_fhir(path, body).await,
+        async |path: &str, body: String| unlimited.post_fhir(path, body).await,
+    )
+    .await;
+}
