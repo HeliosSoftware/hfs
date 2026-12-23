@@ -1185,6 +1185,103 @@ pub async fn assert_a_filtered_list_is_complete(
     }
 }
 
+/// Checks that a code which a compose selects more than once is listed and
+/// counted once, in the first answer and in later ones. No text filter is used.
+pub async fn assert_an_expansion_lists_a_code_once(
+    post: impl AsyncFn(&str, String) -> (StatusCode, Value),
+) {
+    use serde_json::json;
+
+    let system = "http://hts.test/cs/listed-once";
+    let import = async |resource: Value| {
+        let bundle = json!({
+            "resourceType": "Bundle", "type": "collection", "entry": [{ "resource": resource }]
+        });
+        let (status, body) = post("/import", bundle.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    let upper = json!([{ "code": "region", "valueCode": "upper" }]);
+    import(json!({
+        "resourceType": "CodeSystem", "url": system, "version": "1.0", "name": "ListedOnce",
+        "status": "active", "content": "complete", "hierarchyMeaning": "is-a",
+        "property": [{ "code": "region", "type": "code" }],
+        "concept": [{ "code": "a", "display": "A", "property": upper, "concept": [
+            { "code": "b", "display": "B", "property": upper },
+            { "code": "c", "display": "C", "property": upper }
+        ]}]
+    }))
+    .await;
+    let value_set = |url: &str, compose: Value| {
+        json!({
+            "resourceType": "ValueSet", "url": url, "version": "1.0", "name": "ListedOnce",
+            "status": "active", "compose": compose
+        })
+    };
+    let referenced = "http://hts.test/vs/listed-once";
+    let whole = json!({ "system": system });
+    import(value_set(referenced, json!({ "include": [whole] }))).await;
+
+    let filter = |property: &str, op: &str, value: &str| {
+        json!({ "system": system,
+            "filter": [{ "property": property, "op": op, "value": value }] })
+    };
+    let is_a = filter("concept", "is-a", "a");
+    let region = filter("region", "=", "upper");
+    let list = json!({ "system": system, "concept": [
+        { "code": "c" }, { "code": "a" }, { "code": "b" }, { "code": "c" }
+    ]});
+    let reference = json!({ "valueSet": [referenced] });
+    let selections = [&whole, &is_a, &region, &list, &reference];
+    let mut composes = vec![(json!({ "include": [list] }), "abc")];
+    for first in selections {
+        for second in selections {
+            composes.push((json!({ "include": [first, second] }), "abc"));
+        }
+    }
+    let excluded = json!([{ "system": system, "concept": [{ "code": "b" }] }]);
+    composes.push((
+        json!({ "include": [whole, reference], "exclude": excluded }),
+        "ac",
+    ));
+
+    for (n, (compose, expected)) in composes.iter().enumerate() {
+        for (first, second) in [(None, Some(9)), (Some(9), None)] {
+            // The caches are keyed by the compose, or by the stored value set.
+            let mut compose = compose.clone();
+            compose["id"] = json!(format!("{n}-{first:?}"));
+            let url = format!("http://hts.test/vs/listed-once-{n}-{}", first.is_some());
+            let body = value_set(&url, compose.clone());
+            import(body.clone()).await;
+            for source in [
+                json!({ "name": "valueSet", "resource": body }),
+                json!({ "name": "url", "valueUri": url }),
+            ] {
+                for count in [first, first, second, second] {
+                    let mut parameter = vec![
+                        source.clone(),
+                        json!({ "name": "excludeNested", "valueBoolean": true }),
+                    ];
+                    if let Some(count) = count {
+                        parameter.push(json!({ "name": "count", "valueInteger": count }));
+                    }
+                    let request = json!({ "resourceType": "Parameters", "parameter": parameter });
+                    let (status, body) = post("/ValueSet/$expand", request.to_string()).await;
+                    let case = format!("{compose}, {}, {count:?}: {body}", source["name"]);
+                    assert_eq!(status, StatusCode::OK, "{case}");
+                    let mut codes = codes_in_tree(&body["expansion"]["contains"]);
+                    codes.sort_unstable();
+                    assert_eq!(codes.concat(), *expected, "{case}");
+                    let total = &body["expansion"]["total"];
+                    assert!(
+                        total.is_null() || *total == expected.len(),
+                        "total of {case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Checks that every request that depends on the hierarchy is answered from all
 /// of it while a deferred load leaves `concept_closure` missing or outdated, and
 /// is answered the same once the load is finalized. `post` must reach a database

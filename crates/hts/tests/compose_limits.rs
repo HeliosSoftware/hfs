@@ -655,6 +655,9 @@ async fn a_filter_ignores_case_beyond_ascii_on_every_route() {
         ("\u{e9}a", vec!["2"]),
         ("R\u{e9}a", vec!["2"]),
         ("rea", vec!["3"]),
+        // Anywhere in the text, not only at the start of a word.
+        ("ea", vec!["3"]),
+        ("B", vec!["5", "4"]),
         // `İ` is an `i` with a combining dot in lower case.
         ("\u{130}DE", vec!["4"]),
         ("ab\u{130}", vec!["4"]),
@@ -684,7 +687,8 @@ async fn a_filter_ignores_case_beyond_ascii_on_every_route() {
         format!("{system}?fhir_vs=isa/1"),
     ] {
         for (filter, expected) in &cases {
-            // On a fresh server, as the first request loads the set into memory.
+            // On a fresh server, as the first request has the set loaded into
+            // memory for the ones after it.
             let app = app().await;
             import(&app, flat_code_system(system, "1.0", &concepts)).await;
             let request = json!({ "resourceType": "Parameters", "parameter": [
@@ -692,13 +696,16 @@ async fn a_filter_ignores_case_beyond_ascii_on_every_route() {
                 { "name": "filter", "valueString": filter },
                 { "name": "count", "valueInteger": 9 }
             ]});
-            let (status, body) = app
-                .post_fhir("/ValueSet/$expand", request.to_string())
-                .await;
-            assert_eq!(status, StatusCode::OK, "{url}, {filter}: {body}");
             let mut expected = expected.clone();
             expected.sort_unstable();
-            assert_eq!(codes_of(&body), expected, "{url}, {filter}");
+            for wait in [0, 200] {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                let (status, body) = app
+                    .post_fhir("/ValueSet/$expand", request.to_string())
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{url}, {filter}: {body}");
+                assert_eq!(codes_of(&body), expected, "{url}, {filter}, {wait}");
+            }
         }
     }
 }
@@ -874,6 +881,15 @@ async fn a_filtered_expansion_reads_the_version_asked_for() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn an_expansion_lists_a_code_once() {
+    let app = app().await;
+    common::assert_an_expansion_lists_a_code_once(async |path: &str, body: String| {
+        app.post_fhir(path, body).await
+    })
+    .await;
 }
 
 #[tokio::test]

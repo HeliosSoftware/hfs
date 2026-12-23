@@ -47,6 +47,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::backends::closure_table::{Walk, covered_sql, walk_sql};
 use crate::backends::compose_budget::{MAX_REFERENCE_DEPTH, RowBudget, stored_expansion_key};
+use crate::backends::duplicates::{may_list_twice, retain_first_listed};
 use crate::backends::hierarchy::ConceptKey;
 use crate::ecl;
 use crate::error::HtsError;
@@ -2690,25 +2691,6 @@ fn append_missing(
     first.append(&mut all);
 }
 
-/// Keeps each code of a system version where it is listed first. Includes that
-/// overlap list a code more than once. The version does not tell the codes of a
-/// system apart if one of them has none, as those of a referenced value set.
-fn retain_first_listed(codes: &mut Vec<ExpansionContains>) {
-    let without_version = codes.iter().filter(|c| c.version.is_none());
-    let unversioned: HashSet<&str> = without_version.map(|c| c.system.as_str()).collect();
-    let mut listed = HashSet::with_capacity(codes.len());
-    let first: Vec<bool> = codes
-        .iter()
-        .map(|c| {
-            let versioned = !unversioned.contains(c.system.as_str());
-            let version = c.version.as_deref().filter(|_| versioned);
-            listed.insert((c.system.as_str(), version, c.code.as_str()))
-        })
-        .collect();
-    let mut first = first.into_iter();
-    codes.retain(|_| first.next().unwrap_or(false));
-}
-
 /// An `include` that selects one concept's subtree and nothing else.
 struct Subtree<'a> {
     system_url: &'a str,
@@ -4073,13 +4055,8 @@ fn compute_expansion_depth_inner(
                     warnings,
                 )?
             } else {
-                // That query reads only one version of the system. Clause by
-                // clause a concept can be found twice; list it once as well.
-                let mut codes =
-                    expand_includes_per_clause(backend, conn, includes, warnings, depth, ctx)?;
-                let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
-                codes.retain(|c| seen.insert((c.version.clone(), c.code.clone())));
-                codes
+                // That query reads only one version of the system.
+                expand_includes_per_clause(backend, conn, includes, warnings, depth, ctx)?
             }
         }
         None => expand_includes_per_clause(backend, conn, includes, warnings, depth, ctx)?,
@@ -4175,6 +4152,9 @@ fn compute_expansion_depth_inner(
         }
     }
 
+    if may_list_twice(includes) {
+        retain_first_listed(&mut included);
+    }
     Ok(included)
 }
 
@@ -6656,7 +6636,7 @@ fn compose_page_fast(
             for c in concepts {
                 if let Some(code) = c["code"].as_str() {
                     let version = inc["version"].as_str();
-                    if filter.is_some() && !listed.insert((inc["system"].as_str(), version, code)) {
+                    if !listed.insert((inc["system"].as_str(), version, code)) {
                         continue;
                     }
                     let display = c["display"].as_str().map(|s| s.to_owned());
@@ -6889,53 +6869,18 @@ fn bfs_expand_page(
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|e| HtsError::StorageError(e.to_string()));
                 }
-                if !f.is_ascii() {
-                    // Neither text index finds every match.
-                    let matches = conn
-                        .prepare_cached(
-                            "SELECT code, display FROM concepts WHERE system_id = ?1 ORDER BY code",
-                        )
-                        .and_then(|mut stmt| {
-                            TextFilter::new(f).read_matches(&mut stmt, &[&system_id], offset, limit)
-                        })
-                        .map_err(storage_err)?;
-                    let concept = |(code, display)| plain_concept(cs_url, None, code, display);
-                    return Ok(matches.into_iter().map(concept).collect());
-                }
-                // Short filter (1–2 chars): use word-prefix FTS so `a*` matches any
-                // token starting with 'a' — O(log N) vs O(N) LIKE scan.
-                ensure_concepts_fts(conn, system_id)?;
-                let prefix_expr = fts5_word_prefix(f);
-                let mut stmt = conn
+                // The index does not serve this filter: read in the order of the
+                // page until it is full.
+                let matches = conn
                     .prepare_cached(
-                        "SELECT code, display FROM concepts_word_fts \
-                         WHERE concepts_word_fts MATCH ?1 AND system_id = ?2 \
-                         LIMIT ?3 OFFSET ?4",
+                        "SELECT code, display FROM concepts WHERE system_id = ?1 ORDER BY code",
                     )
-                    .map_err(|e| HtsError::StorageError(e.to_string()))?;
-                stmt.query_map(
-                    rusqlite::params![prefix_expr, system_id, sql_limit, sql_offset],
-                    |r| {
-                        Ok(ExpansionContains {
-                            system: cs_url.to_owned(),
-                            version: None,
-                            code: r.get(0)?,
-                            display: r.get(1)?,
-                            is_abstract: None,
-
-                            inactive: None,
-
-                            designations: vec![],
-
-                            properties: vec![],
-                            extensions: vec![],
-                            contains: vec![],
-                        })
-                    },
-                )
-                .map_err(|e| HtsError::StorageError(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| HtsError::StorageError(e.to_string()))
+                    .and_then(|mut stmt| {
+                        TextFilter::new(f).read_matches(&mut stmt, &[&system_id], offset, limit)
+                    })
+                    .map_err(storage_err)?;
+                let concept = |(code, display)| plain_concept(cs_url, None, code, display);
+                Ok(matches.into_iter().map(concept).collect())
             } else {
                 let mut stmt = conn
                     .prepare_cached(
@@ -9628,7 +9573,7 @@ fn fts5_quote(term: &str) -> String {
     format!("\"{}\"", term.replace('"', "\"\""))
 }
 
-/// Build an FTS5 prefix query expression for the `concepts_word_fts` table.
+/// Build an FTS5 prefix query expression for the `implicit_expansion_word_fts` table.
 ///
 /// Appends `*` to the term so FTS5 with the `unicode61` tokenizer matches any
 /// token that *starts with* `term`.  Internal double-quotes are escaped.
@@ -12945,7 +12890,7 @@ mod tests {
         // (compose, rows it reads, codes it yields)
         let cases = [
             (serde_json::json!({ "include": [system] }), 3, 3),
-            (serde_json::json!({ "include": [system, system] }), 6, 6),
+            (serde_json::json!({ "include": [system, system] }), 6, 3),
             (
                 serde_json::json!({ "include": [system], "exclude": [system] }),
                 6,
@@ -12957,7 +12902,7 @@ mod tests {
                 3,
                 0,
             ),
-            (serde_json::json!({ "include": [system, all, all] }), 6, 9),
+            (serde_json::json!({ "include": [system, all, all] }), 6, 3),
             (
                 serde_json::json!({ "include": [system], "exclude": [all] }),
                 6,

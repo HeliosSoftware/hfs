@@ -291,6 +291,15 @@ async fn a_filtered_list_is_complete_or_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_expansion_lists_a_code_once() {
+    let app = TestAppPg::new().await;
+    common::assert_an_expansion_lists_a_code_once(async |path: &str, body: String| {
+        app.post_fhir(path, body).await
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_deferred_closure_loses_no_codes() {
     let (app, url) = TestAppPg::new_isolated_with_url().await;
     let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)

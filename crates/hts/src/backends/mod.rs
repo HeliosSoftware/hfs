@@ -23,6 +23,9 @@ mod closure_table;
 pub(crate) mod compose_budget;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod duplicates;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod hierarchy;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]

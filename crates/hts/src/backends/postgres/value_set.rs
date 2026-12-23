@@ -10,6 +10,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::backends::closure_table::{Walk, covered_sql, walk_sql};
 use crate::backends::compose_budget::{MAX_REFERENCE_DEPTH, RowBudget, stored_expansion_key};
+use crate::backends::duplicates::{may_list_twice, retain_first_listed};
 use crate::backends::hierarchy::ConceptKey;
 use crate::error::HtsError;
 use crate::traits::ValueSetOperations;
@@ -2822,6 +2823,9 @@ async fn compute_expansion_inner_body(
         });
     }
 
+    if may_list_twice(includes) {
+        retain_first_listed(&mut included);
+    }
     Ok(included)
 }
 
@@ -5743,6 +5747,7 @@ async fn compose_page_fast_pg(
 
     // Collect (system_url, code, embedded_display) triples in compose order.
     let mut all_triples: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut listed = HashSet::new();
     for inc in includes {
         let system_url = match inc["system"].as_str() {
             Some(s) if !s.is_empty() => s.to_owned(),
@@ -5751,6 +5756,10 @@ async fn compose_page_fast_pg(
         if let Some(concepts) = inc["concept"].as_array() {
             for c in concepts {
                 if let Some(code) = c["code"].as_str() {
+                    let version = inc["version"].as_str();
+                    if !listed.insert((inc["system"].as_str(), version, code)) {
+                        continue;
+                    }
                     let display = c["display"].as_str().map(|s| s.to_owned());
                     all_triples.push((system_url.clone(), code.to_owned(), display));
                 }
