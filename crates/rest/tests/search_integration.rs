@@ -6291,3 +6291,67 @@ mod composite_arity {
         response.assert_status_ok();
     }
 }
+
+// =============================================================================
+// `:above` value limits (#4000)
+// =============================================================================
+
+mod above_value_limits {
+    use super::*;
+
+    async fn search(
+        server: &TestServer,
+        how: &str,
+        name: &str,
+        value: &str,
+    ) -> axum_test::TestResponse {
+        let tenant = HeaderValue::from_static("test-tenant");
+        match how {
+            "GET" => {
+                server
+                    .get("/ValueSet")
+                    .add_query_param(name, value)
+                    .add_header(X_TENANT_ID, tenant)
+                    .await
+            }
+            _ => {
+                server
+                    .post("/ValueSet/_search")
+                    .form(&[(name, value)])
+                    .add_header(X_TENANT_ID, tenant)
+                    .await
+            }
+        }
+    }
+
+    /// #4000: an `:above` value with more parents than the limit is a 400
+    /// naming the parameter; one at the limit is searched, and so is the same
+    /// value without the modifier.
+    #[tokio::test]
+    async fn an_above_value_with_too_many_parents_is_a_400() {
+        let (server, _backend) = create_test_server().await;
+        let limit = helios_persistence::search::MAX_PARENT_URIS;
+        let value = |count: usize| format!("http://example.org{}", "/a".repeat(count));
+
+        for how in ["GET", "POST _search"] {
+            search(&server, how, "url:above", &value(limit))
+                .await
+                .assert_status_ok();
+            search(&server, how, "url", &value(limit + 1))
+                .await
+                .assert_status_ok();
+
+            let response = search(&server, how, "url:above", &value(limit + 1)).await;
+            response.assert_status(StatusCode::BAD_REQUEST);
+            let body: Value = response.json();
+            assert_eq!(body["resourceType"], "OperationOutcome", "{how}");
+            assert_eq!(body["issue"][0]["severity"], "error", "{how}");
+            let text = body["issue"][0]["diagnostics"]
+                .as_str()
+                .or_else(|| body["issue"][0]["details"]["text"].as_str())
+                .unwrap_or_default();
+            assert!(text.contains("url:above"), "{how}: {text}");
+            assert!(text.contains("at most 32 parent paths"), "{how}: {text}");
+        }
+    }
+}

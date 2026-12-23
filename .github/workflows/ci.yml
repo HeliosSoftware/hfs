@@ -1907,6 +1907,13 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
+    # The workflow-level DOCKER_HOST points at the self-hosted Docker host on
+    # the private network, which a hosted runner cannot reach. The publish
+    # action is a container action, so the runner's `docker run` read it and
+    # timed out ("dial tcp ...:2375: i/o timeout"), failing v0.2.14's upload.
+    # Docker treats an empty DOCKER_HOST as unset and uses the runner's own.
+    env:
+      DOCKER_HOST: ""
     steps:
       - name: Download all pysof artifacts
         uses: actions/download-artifact@v8
@@ -1954,6 +1961,12 @@ jobs:
       - name: Build book
         run: mdbook build
         working-directory: book
+
+      # Before the test report is copied in, so the sitemap lists book pages
+      # only. Submitted once in Google Search Console as
+      # https://heliossoftware.github.io/hfs/sitemap.xml.
+      - name: Write book sitemap
+        run: .github/scripts/book-sitemap.sh book/book https://heliossoftware.github.io/hfs/
 
       - name: Download all pysof artifacts
         uses: actions/download-artifact@v8
@@ -2063,7 +2076,7 @@ jobs:
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: |
             releases/*

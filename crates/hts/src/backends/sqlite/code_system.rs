@@ -1867,6 +1867,16 @@ fn resolve_code_system_uncached(
         return Err(HtsError::NotFound(format!("CodeSystem not found: {url}")));
     }
 
+    // SNOMED CT edition URIs, edition-only URIs and bare release dates.
+    if let Some(ver) = version
+        && let Some(chosen) =
+            crate::snomed_edition::select(&candidates, |(_, _, v)| v.as_deref(), ver)
+    {
+        return chosen.cloned().ok_or_else(|| {
+            HtsError::NotFound(format!("CodeSystem not found: {url} (version {ver})"))
+        });
+    }
+
     let chosen = match version {
         Some(ver)
             if ver.contains(".x") || ver == "x" || super::code_system_version_is_short(ver) =>

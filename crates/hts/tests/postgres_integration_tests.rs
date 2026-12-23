@@ -3087,3 +3087,98 @@ async fn unranked_content_reports_rows_without_a_rank() {
         .await
         .expect("remove the row");
 }
+
+/// The startup migration (#4049) relabels SNOMED CT rows imported with a bare
+/// release date as the International Edition, once.
+#[tokio::test]
+async fn snomed_edition_version_migration_relabels_legacy_rows() {
+    const INT_20240101: &str = "http://snomed.info/sct/900000000000207008/version/20240101";
+
+    let shared = db_url().await;
+    let db = format!("hts_{}", uuid::Uuid::new_v4().simple());
+    let (admin, conn) = tokio_postgres::connect(shared, tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(conn);
+    admin
+        .batch_execute(&format!("CREATE DATABASE {db}"))
+        .await
+        .expect("create database");
+    let (base, _) = shared.rsplit_once('/').expect("database URL has a path");
+    let url = format!("{base}/{db}");
+
+    // The schema (and with it the migration) is applied once here; rows
+    // written by an older server are simulated by removing the marker.
+    drop(PostgresTerminologyBackend::new(&url).await.expect("init"));
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(conn);
+    client
+        .batch_execute(
+            "DELETE FROM bootstrap_imports WHERE path = '#migration:snomed-edition-versions-4049';
+             INSERT INTO code_systems (id, url, version, name, status, content, created_at, updated_at, resource_json) VALUES
+               ('snomed-ct', 'http://snomed.info/sct', '20240101', 'SNOMED', 'active', 'complete', 'x', 'x',
+                '{\"resourceType\":\"CodeSystem\",\"id\":\"snomed-ct\",\"url\":\"http://snomed.info/sct\",\"version\":\"20240101\",\"status\":\"active\",\"content\":\"complete\"}'),
+               ('vsac-stub', 'http://snomed.info/sct', '20230101', 'SNOMED', 'active', 'not-present', 'x', 'x', NULL),
+               ('loinc-legacy', 'http://loinc.org', '20240101', 'LOINC', 'active', 'complete', 'x', 'x', NULL);
+             INSERT INTO concepts (system_id, code, display)
+               VALUES ('snomed-ct', '123456001', 'Foo');",
+        )
+        .await
+        .expect("seed legacy rows");
+
+    let backend = PostgresTerminologyBackend::new(&url)
+        .await
+        .expect("migrate");
+
+    let version_of = async |id: &str| -> String {
+        client
+            .query_one("SELECT version FROM code_systems WHERE id = $1", &[&id])
+            .await
+            .expect("row")
+            .get(0)
+    };
+    assert_eq!(version_of("snomed-ct").await, INT_20240101);
+    assert_eq!(version_of("vsac-stub").await, "20230101");
+    assert_eq!(version_of("loinc-legacy").await, "20240101");
+    let resource_version: String = client
+        .query_one(
+            "SELECT resource_json->>'version' FROM code_systems WHERE id = 'snomed-ct'",
+            &[],
+        )
+        .await
+        .expect("row")
+        .get(0);
+    assert_eq!(resource_version, INT_20240101);
+
+    // The bare date still reaches the relabelled release.
+    let resp = backend
+        .lookup(
+            &ctx(),
+            LookupRequest {
+                system: "http://snomed.info/sct".into(),
+                code: "123456001".into(),
+                version: Some("20240101".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("lookup by bare date");
+    assert_eq!(resp.version.as_deref(), Some(INT_20240101));
+
+    // Runs once.
+    client
+        .execute(
+            "UPDATE code_systems SET version = '20240101' WHERE id = 'snomed-ct'",
+            &[],
+        )
+        .await
+        .expect("reset");
+    drop(
+        PostgresTerminologyBackend::new(&url)
+            .await
+            .expect("restart"),
+    );
+    assert_eq!(version_of("snomed-ct").await, "20240101");
+}
