@@ -575,23 +575,32 @@ fn prefer_snapshot(paths: Vec<String>) -> Vec<String> {
     }
 }
 
-/// `true` for a file of the Full variant, which holds every past state of a
-/// component: it lies in a `Full` directory, or the content part of its name
-/// ends in `Full` (`sct2_Concept_SpanishExtensionFull_INT_20250101.txt`).
-fn is_full_variant(path: &str) -> bool {
+/// Why a file does not hold the current state of its components, when it is of
+/// the Full or the Delta variant: it lies in a `Full` or `Delta` directory, or
+/// the content part of its name ends so
+/// (`sct2_Concept_SpanishExtensionFull_INT_20250101.txt`).
+fn not_current_state(path: &str) -> Option<&'static str> {
     let lower = path.to_lowercase();
-    !lower.contains("snapshot")
-        && lower.split(['/', '_']).any(|part| {
-            let content = part.split('-').next().unwrap_or(part);
-            content.ends_with("full")
-        })
+    if lower.contains("snapshot") {
+        return None;
+    }
+    lower.split(['/', '_']).find_map(|part| {
+        let content = part.split('-').next().unwrap_or(part);
+        if content.ends_with("full") {
+            Some("holds the full history of its components")
+        } else if content.ends_with("delta") {
+            Some("holds only the components that changed in the release")
+        } else {
+            None
+        }
+    })
 }
 
 /// Pick a single file from candidate paths, preferring Snapshot variants and
 /// sorting for determinism. Production RF2 ZIPs ship `Full/` and `Snapshot/`
-/// side by side; the Full variant must not be parsed by the snapshot-oriented
-/// single-pass parsers, and [`find_rf2_paths`] refuses an archive that has
-/// nothing else.
+/// side by side; the other variants must not be parsed by the
+/// snapshot-oriented single-pass parsers, and [`find_rf2_paths`] refuses an
+/// archive that has nothing else.
 fn pick_single(paths: Vec<String>) -> Option<String> {
     let mut paths = prefer_snapshot(paths);
     paths.sort();
@@ -737,19 +746,21 @@ fn find_rf2_paths(path: &Path, languages: &LanguageFilter) -> Result<Rf2Paths, H
         module_dependencies: prefer_snapshot(dependency_paths),
     };
 
-    // The parsers take each row as current, so the history in a Full file
-    // would bring back retired relationships and associations. The module
-    // dependencies are read by effective time and may come from a Full file.
-    let full = [&paths.concept, &paths.relationship]
+    // The parsers take each row as current and the rows as the whole release:
+    // the history in a Full file would bring back retired relationships and
+    // associations, and a Delta file would store a part of the release as all
+    // of it. The module dependencies are read by effective time and only name
+    // the edition, so they may come from either.
+    let refused = [&paths.concept, &paths.relationship]
         .into_iter()
         .chain(&paths.descriptions)
         .chain(&paths.association_refsets)
         .chain(&paths.language_refsets)
-        .find(|path| is_full_variant(path));
-    if let Some(path) = full {
+        .find_map(|path| not_current_state(path).map(|reason| (path, reason)));
+    if let Some((path, reason)) = refused {
         return Err(HtsError::InvalidRequest(format!(
-            "'{path}' holds the full history of its components and the archive has no Snapshot \
-             file for them. Import an archive with the Snapshot files of the release."
+            "'{path}' {reason} and the archive has no Snapshot file for them. Import an archive \
+             with the Snapshot files of the release."
         )));
     }
     Ok(paths)
@@ -2443,40 +2454,73 @@ A1\t20240101\t1\t900000000000207008\t900000000000526001\t999999001\t123456001\r\
     }
 
     #[test]
-    fn full_variant_files_are_recognised() {
-        for full in [
-            "Full/Terminology/sct2_Concept_Full_INT_20240101.txt",
-            "sct2_Concept_SpanishExtensionFull_INT_20250101.txt",
-            "sct2_Description_Full-en-gb_INT_20240101.txt",
-            "der2_cRefset_LanguageFull-da_DK1000005_20240331.txt",
+    fn full_and_delta_files_are_recognised() {
+        for (path, reason) in [
+            (
+                "Full/Terminology/sct2_Concept_Full_INT_20240101.txt",
+                "full history",
+            ),
+            (
+                "sct2_Concept_SpanishExtensionFull_INT_20250101.txt",
+                "full history",
+            ),
+            (
+                "sct2_Description_Full-en-gb_INT_20240101.txt",
+                "full history",
+            ),
+            (
+                "der2_cRefset_LanguageFull-da_DK1000005_20240331.txt",
+                "full history",
+            ),
+            (
+                "Delta/Terminology/sct2_Concept_Delta_INT_20240101.txt",
+                "changed",
+            ),
+            (
+                "sct2_Concept_SpanishExtensionDelta_INT_20250101.txt",
+                "changed",
+            ),
+            ("sct2_Description_Delta-en_INT_20240101.txt", "changed"),
         ] {
-            assert!(is_full_variant(full), "{full}");
+            assert!(
+                not_current_state(path).is_some_and(|r| r.contains(reason)),
+                "{path}"
+            );
         }
-        for other in [
+        for path in [
             "Snapshot/Terminology/sct2_Concept_Snapshot_INT_20240101.txt",
             "SnomedCT/Snapshot/Terminology/Concept_Full_INT_20240101.txt",
-            "Delta/Terminology/sct2_Concept_Delta_INT_20240101.txt",
             "sct2_Concept_INT_20240101.txt",
         ] {
-            assert!(!is_full_variant(other), "{other}");
+            assert_eq!(not_current_state(path), None, "{path}");
         }
     }
 
-    /// The parsers would import the retired rows of a Full file as current.
+    /// The parsers would import the retired rows of a Full file as current,
+    /// and the changes in a Delta file as the whole release (#4085). What is
+    /// stored for the release stays.
     #[tokio::test]
-    async fn full_only_archive_is_refused() {
+    async fn archives_without_snapshot_files_are_refused() {
         let backend = SqliteTerminologyBackend::in_memory().unwrap();
-        let zip = make_module_zip(
-            "Full/Terminology/{kind}_Full_INT_20250101.txt",
-            &[(snomed_edition::INTERNATIONAL_EDITION, 2)],
-            &[],
-        );
-        let refused = import_edition(&backend, &zip, None).await;
-        assert!(
-            matches!(&refused, Err(HtsError::InvalidRequest(m)) if m.contains("Snapshot")),
-            "{refused:?}"
-        );
-        assert!(stored_snomed_versions(&backend).is_empty());
+        let core = snomed_edition::INTERNATIONAL_EDITION;
+        let stored = make_edition_zip("INT", "20250101", core, "Foo");
+        import_edition(&backend, &stored, None).await.unwrap();
+
+        for variant in ["Full", "Delta"] {
+            let zip = make_module_zip(
+                &format!("{variant}/Terminology/{{kind}}_{variant}_INT_20250101.txt"),
+                &[(core, 2)],
+                &[],
+            );
+            let refused = import_edition(&backend, &zip, None).await;
+            assert!(
+                matches!(&refused, Err(HtsError::InvalidRequest(m)) if m.contains("Snapshot")),
+                "{variant}: {refused:?}"
+            );
+            assert_eq!(stored_snomed_versions(&backend), [int_version("20250101")]);
+            let (display, _) = lookup_parent(&backend, None).await.unwrap();
+            assert_eq!(display.as_deref(), Some("Foo"), "{variant}");
+        }
     }
 
     const UK_EDITION: &str = "83821000000107";
@@ -2554,83 +2598,140 @@ A1\t20240101\t1\t900000000000207008\t900000000000526001\t999999001\t123456001\r\
         .unwrap()
     }
 
-    const GB_FILES: &str = "Snapshot/Terminology/{kind}_UKEDSnapshot_GB1000000_20250101.txt";
-    const ES_FILES: &str = "Snapshot/Terminology/{kind}_SpanishExtensionSnapshot_INT_20250101.txt";
-    const INT_FILES: &str = "Snapshot/Terminology/{kind}_Snapshot_INT_20250101.txt";
-
-    /// The UK Edition is its composition module, which owns almost nothing.
+    /// The edition each shape of archive gives.
+    ///
+    /// When an expectation here changes, archives that a server has already
+    /// imported can belong to another edition: raise
+    /// [`snomed_edition::DETECTION_REVISION`] in the same change (#4086).
     #[test]
-    fn uk_edition_is_the_composition_module() {
-        let core = snomed_edition::INTERNATIONAL_EDITION;
-        let rows = [(core, 2), (UK_CLINICAL, 5), (UK_EDITION, 1)];
-        let dependencies = [
-            (UK_CLINICAL, core),
-            (UK_EDITION, UK_CLINICAL),
-            (UK_EDITION, core),
-        ];
-        assert_eq!(
-            detected_edition(&make_module_zip(GB_FILES, &rows, &dependencies)),
-            UK_EDITION
-        );
-        assert_eq!(
-            detected_edition(&make_module_zip(GB_FILES, &rows, &[])),
-            UK_EDITION,
-            "without a module dependency reference set"
-        );
-        assert_eq!(
-            detected_edition(&make_module_zip(
-                GB_FILES,
-                &[(core, 2), (UK_CLINICAL, 5)],
-                &dependencies
-            )),
-            UK_EDITION,
-            "a composition module without rows of its own"
-        );
-    }
+    fn detection_gives_these_editions() {
+        const GB: &str = "Snapshot/Terminology/{kind}_UKEDSnapshot_GB1000000_20250101.txt";
+        const ES: &str = "Snapshot/Terminology/{kind}_SpanishExtensionSnapshot_INT_20250101.txt";
+        const INT: &str = "Snapshot/Terminology/{kind}_Snapshot_INT_20250101.txt";
+        const XX: &str = "Snapshot/{kind}_Snapshot_XX1000999_20250101.txt";
 
-    /// The Spanish Edition's files are named like the International ones.
-    #[test]
-    fn spanish_edition_is_not_the_international_edition() {
-        let core = snomed_edition::INTERNATIONAL_EDITION;
-        let rows = [(core, 5), (ES_EDITION, 1)];
-        for dependencies in [
-            &[(ES_EDITION, core)][..],
-            &[],
-            // A reference set that does not name the extension (#4069).
-            &[("900000000000012004", core)],
-        ] {
-            assert_eq!(
-                detected_edition(&make_module_zip(ES_FILES, &rows, dependencies)),
-                ES_EDITION,
-                "{dependencies:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn international_archive_is_the_international_edition() {
+        const CORE: &str = snomed_edition::INTERNATIONAL_EDITION;
+        const MODEL: &str = "900000000000012004";
         const ICD10_MAP: &str = "449080006";
-        let core = snomed_edition::INTERNATIONAL_EDITION;
-        let rows = [(core, 5), (ICD10_MAP, 1)];
-        for dependencies in [&[(ICD10_MAP, core)][..], &[]] {
+        const ES_EXTENSION: &str = "450829007";
+        const US: &str = "731000124108";
+        const US_MAP: &str = "5991000124107";
+        const LOCAL: &str = "11000999102";
+        const OTHER: &str = "21000999107";
+
+        type Shape<'a> = (
+            &'a str,
+            &'a str,
+            &'a [(&'a str, usize)],
+            &'a [(&'a str, &'a str)],
+            &'a str,
+        );
+        // Description, file names, concepts per module, dependencies, edition.
+        let shapes: &[Shape] = &[
+            (
+                "International",
+                INT,
+                &[(CORE, 5), (ICD10_MAP, 1)],
+                &[(ICD10_MAP, CORE)],
+                CORE,
+            ),
+            (
+                "International without dependencies",
+                INT,
+                &[(CORE, 5), (ICD10_MAP, 1)],
+                &[],
+                CORE,
+            ),
+            (
+                "UK: the composition module, which owns almost nothing",
+                GB,
+                &[(CORE, 2), (UK_CLINICAL, 5), (UK_EDITION, 1)],
+                &[
+                    (UK_CLINICAL, CORE),
+                    (UK_EDITION, UK_CLINICAL),
+                    (UK_EDITION, CORE),
+                ],
+                UK_EDITION,
+            ),
+            (
+                "UK, the composition module without rows",
+                GB,
+                &[(CORE, 2), (UK_CLINICAL, 5)],
+                &[
+                    (UK_CLINICAL, CORE),
+                    (UK_EDITION, UK_CLINICAL),
+                    (UK_EDITION, CORE),
+                ],
+                UK_EDITION,
+            ),
+            (
+                "UK without dependencies: a published edition before a larger module",
+                GB,
+                &[(CORE, 2), (UK_CLINICAL, 5), (UK_EDITION, 1)],
+                &[],
+                UK_EDITION,
+            ),
+            (
+                "Spanish, in files named like the International ones",
+                ES,
+                &[(CORE, 5), (ES_EDITION, 1)],
+                &[(ES_EDITION, CORE)],
+                ES_EDITION,
+            ),
+            (
+                "Spanish without dependencies",
+                ES,
+                &[(CORE, 5), (ES_EDITION, 1)],
+                &[],
+                ES_EDITION,
+            ),
+            (
+                "Spanish, with dependencies that do not name it (#4069)",
+                ES,
+                &[(CORE, 5), (ES_EDITION, 1)],
+                &[(MODEL, CORE)],
+                ES_EDITION,
+            ),
+            (
+                "Spanish release package: the extension without International content",
+                ES,
+                &[(ES_EXTENSION, 2)],
+                &[
+                    (ES_EXTENSION, CORE),
+                    (ES_EXTENSION, MODEL),
+                    (ES_EXTENSION, ICD10_MAP),
+                ],
+                ES_EXTENSION,
+            ),
+            (
+                "US, with a larger map module on top",
+                XX,
+                &[(CORE, 2), (US, 1), (US_MAP, 3)],
+                &[(US, CORE), (US_MAP, US)],
+                US,
+            ),
+            (
+                "local extension of the US Edition",
+                XX,
+                &[(CORE, 2), (US, 5), (LOCAL, 1)],
+                &[(US, CORE), (LOCAL, US)],
+                LOCAL,
+            ),
+            (
+                "two independent modules: the larger one",
+                XX,
+                &[(CORE, 9), (LOCAL, 1), (OTHER, 3)],
+                &[(LOCAL, CORE), (OTHER, CORE)],
+                OTHER,
+            ),
+        ];
+        for (shape, files, rows, dependencies, edition) in shapes {
             assert_eq!(
-                detected_edition(&make_module_zip(INT_FILES, &rows, dependencies)),
-                core,
-                "{dependencies:?}"
+                detected_edition(&make_module_zip(files, rows, dependencies)),
+                *edition,
+                "{shape}: if this change is intended, raise DETECTION_REVISION"
             );
         }
-    }
-
-    /// Dependencies that leave two unknown modules fall back to the rows.
-    #[test]
-    fn undecided_dependencies_take_the_largest_module() {
-        let core = snomed_edition::INTERNATIONAL_EDITION;
-        let zip = make_module_zip(
-            "Snapshot/{kind}_Snapshot_XX1000999_20250101.txt",
-            &[(core, 9), ("11000999102", 1), ("21000999107", 3)],
-            &[("11000999102", core), ("21000999107", core)],
-        );
-        assert_eq!(detected_edition(&zip), "21000999107");
     }
 
     #[tokio::test]
