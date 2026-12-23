@@ -229,6 +229,10 @@ pub async fn evaluate_fhirpath(
             single_value => vec![single_value],
         };
 
+        let _one_budget = match crate::work_budget::share_budget() {
+            Ok(shared) => shared,
+            Err(e) => return create_error_response(&expression, &extracted, e.to_string()),
+        };
         for (context_index, context_value) in context_items.into_iter().enumerate() {
             // Clear trace outputs before each evaluation
             context.clear_trace_outputs();
@@ -244,6 +248,9 @@ pub async fn evaluate_fhirpath(
                         result,
                         trace_outputs,
                     )?);
+                }
+                Err(e) if crate::work_budget::budget_spent() => {
+                    return create_error_response(&expression, &extracted, e.to_string());
                 }
                 Err(e) => {
                     warn!("Evaluation error for context {}: {}", context_index, e);
@@ -441,6 +448,10 @@ async fn evaluate_fhirpath_with_version(
             single_value => vec![single_value],
         };
 
+        let _one_budget = match crate::work_budget::share_budget() {
+            Ok(shared) => shared,
+            Err(e) => return create_error_response(&expression, &extracted, e.to_string()),
+        };
         for (context_index, context_value) in context_items.into_iter().enumerate() {
             // Clear trace outputs before each evaluation
             context.clear_trace_outputs();
@@ -456,6 +467,9 @@ async fn evaluate_fhirpath_with_version(
                         result,
                         trace_outputs,
                     )?);
+                }
+                Err(e) if crate::work_budget::budget_spent() => {
+                    return create_error_response(&expression, &extracted, e.to_string());
                 }
                 Err(e) => {
                     warn!("Evaluation error for context {}: {}", context_index, e);
