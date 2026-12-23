@@ -1770,12 +1770,14 @@ fn evaluate_unbudgeted(
                 let value = evaluate(field_expr, context, current_item)?;
                 map.insert(field_name.clone(), value);
             }
-            Ok(EvaluationResult::Object {
+            let instance = EvaluationResult::Object {
                 map,
                 type_info: Some(helios_fhirpath_support::TypeInfoResult::new(
                     "FHIR", type_name,
                 )),
-            })
+            };
+            crate::work_budget::check_nesting(&instance)?;
+            Ok(instance)
         }
     };
 

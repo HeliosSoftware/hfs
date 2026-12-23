@@ -203,6 +203,37 @@ fn heap_bytes(value: &EvaluationResult) -> u64 {
     }
 }
 
+/// Most objects and collections, one inside the other, a value built by an
+/// instance selector may have. The same depth a JSON request body may have.
+pub const MAX_VALUE_NESTING: usize = 128;
+
+fn nests_deeper_than(value: &EvaluationResult, levels: usize) -> bool {
+    match value {
+        EvaluationResult::Collection { items, .. } => {
+            levels == 0 || items.iter().any(|item| nests_deeper_than(item, levels - 1))
+        }
+        EvaluationResult::Object { map, .. } => {
+            levels == 0
+                || map
+                    .values()
+                    .any(|field| nests_deeper_than(field, levels - 1))
+        }
+        _ => false,
+    }
+}
+
+/// Refuses `value` when it is nested deeper than [`MAX_VALUE_NESTING`].
+pub(crate) fn check_nesting(value: &EvaluationResult) -> Result<(), EvaluationError> {
+    if nests_deeper_than(value, MAX_VALUE_NESTING) {
+        Err(EvaluationError::InvalidOperation(format!(
+            "FHIRPath evaluation stopped: it would build a value nested more than \
+             {MAX_VALUE_NESTING} levels deep"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 /// Estimated bytes `value` takes in memory. It follows the layout of
 /// [`EvaluationResult`] and ignores the allocator's own overhead, so the
 /// process uses somewhat more than this.
