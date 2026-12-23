@@ -61,7 +61,7 @@ use std::collections::HashSet;
 #[cfg(feature = "sqlite")]
 use rusqlite::Connection;
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 use crate::error::HtsError;
 
 /// Parse an ECL string and evaluate it against the given code system.
@@ -129,7 +129,7 @@ pub const MAX_COMPOSE_FOCUS_CONCEPTS: usize = parser::MAX_FOCUS_CONCEPTS;
 /// # Errors
 ///
 /// Returns `HtsError::ExpansionTooCostly` when the total passes the limit.
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub fn check_compose_focus_budget(compose: &serde_json::Value) -> Result<(), HtsError> {
     let mut total = 0usize;
     for key in ["include", "exclude"] {
@@ -155,7 +155,7 @@ pub fn check_compose_focus_budget(compose: &serde_json::Value) -> Result<(), Hts
 }
 
 /// The hierarchy terms one compose filter asks for.
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 fn filter_focus_concepts(filter: &serde_json::Value) -> usize {
     let property = filter["property"].as_str().unwrap_or("");
     let op = filter["op"].as_str().unwrap_or("");

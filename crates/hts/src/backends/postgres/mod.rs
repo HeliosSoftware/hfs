@@ -336,7 +336,7 @@ impl PostgresTerminologyBackend {
                 SLOT_WAIT,
                 "Too many ValueSet expansions are being computed; retry shortly",
             ),
-            expansion_load_limit: value_set::EXPANSION_LOAD_LIMIT,
+            expansion_load_limit: crate::backends::expansion_budget::MAX_EXPANSION_WORK,
             max_closure_rows: MAX_CLOSURE_ROWS,
             inline_compose_cache: ExpansionCache::new(),
             lookup_response_cache: response_cache(RESPONSE_CACHE_MAX),
@@ -403,7 +403,7 @@ impl PostgresTerminologyBackend {
     /// computed, over all its includes, excludes and referenced ValueSets,
     /// before it is refused as too costly. A server configured for larger
     /// expansions allows 100 times their size instead, whatever limit a
-    /// request asks for. The default is 2,000,000.
+    /// request asks for. The default is 3,000,000.
     pub fn with_expansion_load_limit(mut self, concepts: usize) -> Self {
         self.expansion_load_limit = concepts;
         self

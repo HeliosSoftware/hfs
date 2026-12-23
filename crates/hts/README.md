@@ -454,12 +454,17 @@ Options:
 
 A terminology operation (`$lookup`, `$validate-code`, `$expand`, `$subsumes`,
 `$translate`, `$closure`, `$batch-validate-code`) is refused with `400` when a
-parameter name or a scalar parameter value is longer than 8192 bytes. This
-limit is fixed. It applies to POST bodies and query strings, and to the
-strings inside a `valueCoding` or `valueCodeableConcept`. Inline resources
-(`valueSet`, `tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a
-VCL implicit ValueSet `url` has its own limit (see
+parameter name or a scalar parameter value is longer than 8192 bytes; a number
+counts with every digit it is written with. This limit is fixed. It applies to
+POST bodies and query strings, and to the strings and numbers inside a
+`valueCoding`, `valueCodeableConcept` or `part`. Inline resources (`valueSet`,
+`tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a VCL implicit
+ValueSet `url` has its own limit (see
 [Expand a VCL expression](#expand-a-vcl-expression)).
+
+These operations also refuse with `400` a `valueInteger`, `valueBoolean` or
+`valueDecimal` that carries an array or an object. A JSON string there is read
+as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 
 <a id="request-limits"></a>What one request may ask for, and what its answer may hold, is limited too. These limits are fixed. Over one of them the request is refused with `422` and an OperationOutcome with code `too-costly`; nothing is cut silently except where the table says so.
 
@@ -476,7 +481,17 @@ VCL implicit ValueSet `url` has its own limit (see
 | Size of the expansion written | 64 MiB | `ValueSet/$expand` |
 | Matches | 1000 | `ConceptMap/$translate`, after the maps of weaker authority are left out; no more than 50,000 mappings of the code are read. Pass `url`, `system` or `targetSystem` to narrow the request |
 | `child` properties | 10,000 | `CodeSystem/$lookup` that names `child`; without a `property` list, or with `*`, the first 10,000 by code are listed |
-| Concepts loaded to compute an expansion (PostgreSQL) | 2,000,000, or 100 times `HTS_MAX_EXPANSION_SIZE` if that is more; the `X-TOO-COSTLY-THRESHOLD` header does not raise it | `ValueSet/$expand`, `ValueSet/$validate-code`. Counts every include, exclude and referenced ValueSet, also when `count` asks for one page |
+| Codes gathered to compute an expansion | 3,000,000; on PostgreSQL 100 times `HTS_MAX_EXPANSION_SIZE` if that is more. The `X-TOO-COSTLY-THRESHOLD` header does not raise it | `ValueSet/$expand`, `ValueSet/$validate-code`, also when `count` asks for one page. See [below](#request-work-limits) for what counts |
+| Hierarchy terms of one compose | 1024 | the same |
+| Repeated `compose.include[].concept[]` designations and extensions | 64 MiB | `ValueSet/$expand` |
+| `validation` entries, or codings of a CodeableConcept, times the size of the parameters they all share | 256 MiB | `ValueSet/$batch-validate-code`, `$validate-code` |
+
+<a id="request-work-limits"></a>How the last four of these are counted:
+
+- The codes gathered for one ValueSet compose are those of every `include`, `exclude` and `valueSet` entry, the nested ones included. A `valueSet` reference repeated within one compose is expanded once: its codes count when they are gathered, and again for each further clause that uses it. Resolving a reference and reading a large compose count too, as a few hundred codes at most in ordinary use.
+- Hierarchy terms are counted over all the filters of one compose.
+- The first copy of the designations and extensions of each listed concept does not count, so a compose that gives each code once never reaches that limit.
+- With the most `validation` entries a request may have, the parameters they share may take about 268 KB together.
 
 A code system whose hierarchy has more than 200,000,000 ancestor-descendant pairs (SNOMED CT has about 20 million) gets no precomputed closure, and most hierarchy requests cannot answer without one. Creating or updating it with `POST` or `PUT`, or importing it, is refused with `422` and stores nothing; an import refuses the whole bundle and names the code system. A load in chunks is only measured when it is finalized, once its content is stored: `POST /import?finalize=true` then answers `207` with the code system in `errors`, and `hts import` prints it and exits with `2`. The server logs an error for such a code system at every startup and starts anyway; it does not measure the hierarchy again until the code system is written again or an HTS version has a higher limit. Until it is deleted or replaced by a smaller one, every request that needs its closure is refused with `422` and an OperationOutcome with code `too-costly` that names the code system, on both backends: `$expand` and `$validate-code` on `?fhir_vs=isa/<code>` or on ValueSets with an `is-a`, `descendent-of`, `is-not-a` or `generalizes` filter, and `$subsumes` on SQLite. Requests that walk the stored hierarchy instead still answer: `$subsumes` on PostgreSQL, a ValueSet on SQLite where one of the first three filters is the only one (but not a flat page of an inline `is-a` or `descendent-of`, that is `count` with `excludeNested=true`), `child-of`, ECL and `$closure`. `$lookup` and everything else about the code system work as usual.
 
