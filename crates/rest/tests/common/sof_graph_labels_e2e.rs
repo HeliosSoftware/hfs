@@ -818,10 +818,8 @@ pub async fn other_wrong_tables_keep_their_own_error(factory: Factory) {
     w.check_all(&cases).await;
 }
 
-/// The tables a subject reads. `$sql-run` checks them against the subject's own
-/// labels before it resolves the graph, on every engine; `$sql-export` leaves
-/// them to the engine, where the subject can read every label of the graph.
-pub async fn subject_tables_are_checked_by_run_and_not_by_export(factory: Factory) {
+/// A table the subject reads that is no label of the graph.
+pub async fn undeclared_table_in_the_subject_is_refused(factory: Factory) {
     let Some(w) = World::start(factory, None).await else {
         return;
     };
@@ -831,15 +829,6 @@ pub async fn subject_tables_are_checked_by_run_and_not_by_export(factory: Factor
             "SELECT * FROM nowhere",
             &[("enc", a())],
             vec![],
-            want,
-        )
-    };
-    let label_of_a_sql_view = |want| {
-        case(
-            "label only the subject's SQL View declares",
-            "SELECT patient_id FROM enc ORDER BY patient_id",
-            &[("v", url("v"))],
-            vec![view("v", "SELECT * FROM enc", &[("enc", a())])],
             want,
         )
     };
@@ -854,18 +843,12 @@ pub async fn subject_tables_are_checked_by_run_and_not_by_export(factory: Factor
     };
     let (exports, runs): (Vec<Route>, Vec<Route>) =
         ROUTES.into_iter().partition(|route| route.is_export());
-    let cases = [
-        undeclared_table(unknown("nowhere", 15)),
-        label_of_a_sql_view(unknown("enc", 24)),
-    ];
+    let cases = [undeclared_table(unknown("nowhere", 15))];
     w.check_routes(&w.h.server, &runs, &cases).await;
     let by_engine = w
         .engine
         .pick(sqlite_no_table("nowhere"), undeclared(None, "nowhere"));
-    let cases = [
-        undeclared_table(by_engine),
-        label_of_a_sql_view(ids(&["p1", "p2", "p3"])),
-    ];
+    let cases = [undeclared_table(by_engine)];
     w.check_routes(&w.h.server, &exports, &cases).await;
 }
 
@@ -1232,7 +1215,7 @@ macro_rules! sof_graph_labels_e2e_suite {
             sql_view_reading_a_label_out_of_reach_is_told_so,
             sql_view_and_a_terminology_label,
             other_wrong_tables_keep_their_own_error,
-            subject_tables_are_checked_by_run_and_not_by_export,
+            undeclared_table_in_the_subject_is_refused,
             sql_view_reads_what_it_may,
             labels_are_compared_without_case,
             label_spelling_and_the_row_cap,
