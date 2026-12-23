@@ -446,16 +446,19 @@ async fn reading_every_match_spends_the_row_budget() {
     let system = "http://hts.test/cs/many";
     let app = TestApp::with_max_compose_rows(1_000);
     import(&app, common::many_matches(system, common::MANY_MATCHES)).await;
-    let is_late = json!({ "system": system,
-        "filter": [{ "property": "concept", "op": "is-a", "value": "late" }] });
+    let is_a = |code: &str| {
+        json!({ "system": system,
+            "filter": [{ "property": "concept", "op": "is-a", "value": code }] })
+    };
+    let (is_late, is_top) = (is_a("late"), is_a("top"));
     let inline = |include: Value| {
         json!({ "name": "valueSet", "resource": {
             "resourceType": "ValueSet", "status": "active", "compose": { "include": include }
         }})
     };
     for (value_set, tree) in [
-        (inline(json!([is_late])), true),
-        (inline(json!([is_late])), false),
+        (inline(json!([is_top])), true),
+        (inline(json!([is_top])), false),
         (inline(json!([is_late, { "system": system }])), true),
         (inline(json!([is_late, { "system": system }])), false),
         (
@@ -495,4 +498,157 @@ async fn a_filtered_list_is_complete_or_refused() {
         async |path: &str, body: String| unlimited.post_fhir(path, body).await,
     )
     .await;
+}
+
+/// The filtered expansion of `include`: its total and its codes in order.
+async fn filtered(
+    app: &TestApp,
+    include: &Value,
+    filter: &str,
+    page: Option<(usize, usize)>,
+) -> (Value, Vec<String>) {
+    let mut parameter = vec![
+        json!({ "name": "valueSet", "resource": {
+            "resourceType": "ValueSet", "status": "active", "compose": { "include": include }
+        }}),
+        json!({ "name": "excludeNested", "valueBoolean": true }),
+        json!({ "name": "filter", "valueString": filter }),
+    ];
+    if let Some((offset, count)) = page {
+        parameter.push(json!({ "name": "offset", "valueInteger": offset }));
+        parameter.push(json!({ "name": "count", "valueInteger": count }));
+    }
+    let request = json!({ "resourceType": "Parameters", "parameter": parameter });
+    let (status, body) = app
+        .post_fhir("/ValueSet/$expand", request.to_string())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{include}, {filter}: {body}");
+    let expansion = &body["expansion"];
+    let codes = common::codes_in_tree(&expansion["contains"]);
+    (expansion["total"].clone(), codes)
+}
+
+/// However many codes match, the pages of a subtree are cut from one list and
+/// state its size, whatever their `count`.
+#[tokio::test]
+async fn the_pages_of_a_filtered_subtree_come_from_one_list() {
+    let system = "http://hts.test/cs/subtree";
+    let app = TestApp::with_max_expansion_size(100_000);
+    // The best match for "term" is the last code but one, and the longer
+    // displays come first in the code system.
+    let mut concepts: Vec<Value> = (0..5_100)
+        .map(|i| {
+            let long = "very ".repeat(3 - i * 3 / 5_100);
+            json!({ "code": (10_000 + i).to_string(), "display": format!("A {long}long term {i}") })
+        })
+        .collect();
+    concepts.push(json!({ "code": "99999", "display": "Term" }));
+    concepts.push(json!({ "code": "20000", "display": "Rarely", "concept": [
+        { "code": "20001", "display": "Rare" }, { "code": "20002", "display": "One term" }
+    ]}));
+    let matches = 5_102;
+    let code_system = json!({
+        "resourceType": "CodeSystem", "url": system, "version": "1.0", "status": "active",
+        "content": "complete", "hierarchyMeaning": "is-a",
+        "concept": [{ "code": "1", "display": "Top", "concept": concepts }]
+    });
+    import(&app, code_system).await;
+
+    let include = |property: &str, op: &str, value: &str| {
+        json!([{ "system": system,
+            "filter": [{ "property": property, "op": op, "value": value }] }])
+    };
+    for include in [
+        include("concept", "is-a", "1"),
+        include("code", "descendent-of", "1"),
+        include("constraint", "=", "<< 1 |Top|"),
+    ] {
+        let (total, all) = filtered(&app, &include, "Term", None).await;
+        assert_eq!((total, all.len()), (json!(matches), matches), "{include}");
+        assert_eq!(all[..2], ["99999", "20002"], "{include}");
+        for (offset, count) in [
+            (0, 1),
+            (0, 20),
+            (15, 20),
+            (0, 1_000),
+            (5_090, 50),
+            (6_000, 5),
+        ] {
+            let case = format!("{include}, {offset}+{count}");
+            let (total, page) = filtered(&app, &include, "Term", Some((offset, count))).await;
+            let expected: Vec<String> = all.iter().skip(offset).take(count).cloned().collect();
+            assert_eq!(page, expected, "{case}");
+            assert_eq!(total, matches, "{case}");
+        }
+        let (total, page) = filtered(&app, &include, "rare", Some((0, 1))).await;
+        assert_eq!((total, page), (json!(2), vec!["20001".into()]), "{include}");
+    }
+    // A common word in a small subtree.
+    let small = include("concept", "descendent-of", "20000");
+    let found = filtered(&app, &small, "term", Some((0, 20))).await;
+    assert_eq!(found, (json!(1), vec!["20002".into()]));
+}
+
+/// While a chunked load defers the closure, there is none or an outdated one.
+/// A filtered subtree is complete all the same.
+#[tokio::test]
+async fn a_filtered_subtree_is_complete_while_the_closure_is_not() {
+    let system = "http://hts.test/cs/chunked";
+    let chunk = |concepts: Value| {
+        let code_system = json!({
+            "resourceType": "CodeSystem", "url": system, "version": "1.0", "status": "active",
+            "content": "complete", "hierarchyMeaning": "is-a",
+            "concept": [{ "code": "1", "display": "Top", "concept": concepts }]
+        });
+        json!({ "resourceType": "Bundle", "type": "collection",
+                "entry": [{ "resource": code_system }] })
+        .to_string()
+    };
+    let old = json!({ "code": "2", "display": "Old term" });
+    let new = json!({ "code": "3", "display": "New term",
+                      "concept": [{ "code": "4", "display": "Newest term" }] });
+    let is_a = |value: &str| {
+        json!([{ "system": system,
+            "filter": [{ "property": "concept", "op": "is-a", "value": value }] }])
+    };
+
+    for closure in ["outdated", "missing"] {
+        let app = app().await;
+        let mut loads = vec![("/import?defer_closure=true", chunk(json!([old, new])))];
+        if closure == "outdated" {
+            loads.insert(0, ("/import", chunk(json!([old]))));
+        }
+        for (path, body) in loads {
+            let (status, body) = app.post_fhir(path, body).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        for filter in ["term", "te"] {
+            for (root, expected) in [("1", 3), ("3", 2)] {
+                let (total, codes) = filtered(&app, &is_a(root), filter, Some((0, 9))).await;
+                let case = format!("{closure}, {filter}, {root}");
+                assert_eq!((total, codes.len()), (json!(expected), expected), "{case}");
+            }
+        }
+    }
+}
+
+/// The search index holds sequences of three characters, not of three bytes.
+#[tokio::test]
+async fn a_two_character_filter_beyond_ascii_finds_its_matches() {
+    let system = "http://hts.test/cs/accents";
+    let app = app().await;
+    let code_system = json!({
+        "resourceType": "CodeSystem", "url": system, "version": "1.0", "status": "active",
+        "content": "complete", "hierarchyMeaning": "is-a",
+        "concept": [{ "code": "1", "display": "Top", "concept": [
+            { "code": "2", "display": "R\u{c9}A" }, { "code": "3", "display": "Rea" }
+        ]}]
+    });
+    import(&app, code_system).await;
+    for (property, op, value) in [("concept", "is-a", "1"), ("code", "regex", "[0-9]")] {
+        let include = json!([{ "system": system,
+            "filter": [{ "property": property, "op": op, "value": value }] }]);
+        let found = filtered(&app, &include, "\u{e9}a", Some((0, 9))).await;
+        assert_eq!(found, (json!(1), vec!["2".into()]), "{include}");
+    }
 }

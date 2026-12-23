@@ -885,7 +885,7 @@ pub async fn assert_a_tree_ignores_count(
 }
 
 /// The codes of a nested `expansion.contains`, parents before children.
-fn codes_in_tree(contains: &Value) -> Vec<String> {
+pub fn codes_in_tree(contains: &Value) -> Vec<String> {
     let mut codes = vec![];
     for entry in contains.as_array().into_iter().flatten() {
         codes.push(entry["code"].as_str().unwrap().to_owned());

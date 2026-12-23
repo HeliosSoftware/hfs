@@ -41,7 +41,8 @@ use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::backends::compose_budget::{MAX_REFERENCE_DEPTH, RowBudget, stored_expansion_key};
@@ -537,9 +538,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             // the IG enum-* fixtures want a flat expansion even with
             // excludeNested=false.
             let compose_is_enumerated: bool;
-            // Set once the text filter has been applied: whether the codes are
-            // then all there are, or only enough for the page.
-            let mut filtered_complete: Option<bool> = None;
+            // Set once the text filter has been applied: how many codes it
+            // leaves, if that is known. The codes at hand may then be no more
+            // than the page needs.
+            let mut filtered_total: Option<Option<usize>> = None;
 
             let all_codes = if let Some(vs_resource) = &req.value_set {
                 // Inline ValueSet: extract compose and expand directly.
@@ -613,7 +615,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         (&prop_key, &property_result_cache),
                         (&plain_key, &plain_fts_cache),
                     )?;
-                    filtered_complete = Some(found.complete);
+                    filtered_total = Some(found.total);
                     found.codes
                 } else {
                     let compose_str = compose.to_string();
@@ -968,7 +970,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                             (&prop_key, &property_result_cache),
                                             (&plain_key, &plain_fts_cache),
                                         )?;
-                                        filtered_complete = Some(found.complete);
+                                        filtered_total = Some(found.total);
                                         found.codes
                                     } else {
                                         compute_expansion_with_versions(
@@ -1229,12 +1231,11 @@ impl ValueSetOperations for SqliteTerminologyBackend {
 
             // Apply optional free-text filter (code or display substring match).
             let filtered: Vec<ExpansionContains> = match req.filter.as_deref() {
-                Some(filter) if filtered_complete.is_none() => {
-                    let lower = filter.to_lowercase();
+                Some(filter) if filtered_total.is_none() => {
                     let mut hits = all_codes;
-                    retain_text_matches(&mut hits, &lower);
+                    retain_text_matches(&mut hits, filter);
                     // Rank cached full expansions for typeahead UX.
-                    sort_typeahead_candidates(&mut hits, &lower);
+                    sort_typeahead_candidates(&mut hits, filter);
                     hits
                 }
                 _ => all_codes,
@@ -1250,7 +1251,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             // we suppress tree-building outright in that case.  The legacy
             // HL7-tx `hierarchical=true` convention still asks for an
             // explicit tree on non-enumerated VSes.
-            let total = filtered.len() as u32;
+            let total = filtered_total
+                .unwrap_or(Some(filtered.len()))
+                .map(|total| total as u32);
             let want_tree = req.hierarchical == Some(true) && !compose_is_enumerated;
 
             req.check_expansion_size(filtered.len(), want_tree)?;
@@ -1259,7 +1262,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 let tree =
                     build_hierarchical_expansion(&conn, filtered, req.max_expansion_size)?;
                 return Ok(ExpandResponse {
-                    total: Some(total),
+                    total,
                     offset: None,
                     contains: tree,
                     warnings,
@@ -1287,7 +1290,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
 
             Ok(ExpandResponse {
                 // Unknown when the page did not need every match.
-                total: (filtered_complete != Some(false)).then_some(total),
+                total,
                 offset: req.offset,
                 contains: page,
                 warnings,
@@ -2556,9 +2559,10 @@ struct TextMatches {
 
 /// A filtered expansion that the caller has yet to page.
 struct FilteredExpansion {
+    /// The first codes: all of them, or at least up to the end of the page.
     codes: Vec<ExpansionContains>,
-    /// Whether `codes` is all there is. If not, it still fills the page.
-    complete: bool,
+    /// How many there are, unless not every match was read.
+    total: Option<usize>,
 }
 
 impl TextMatchLimit {
@@ -2589,7 +2593,8 @@ impl TextMatchLimit {
 
 /// Expands `compose` for `req`, which has the text `filter`, in typeahead order.
 ///
-/// Common words match a large part of a code system, and a page needs only the
+/// Subtrees are read in one pass, see [`expand_subtrees`]. For the rest, common
+/// words match a large part of a code system, and a page needs only the
 /// best of them, so the first lookup stops at a [`TextMatchLimit`]. When it did
 /// stop there and does not hold the page asked for, every match is read. The
 /// first codes stay in front then, so the pages of one `count` neither repeat
@@ -2607,6 +2612,11 @@ fn expand_with_text_filter(
     prop_cache: (&str, &super::PropertyResultCache),
     plain_fts_cache: (&str, &super::PlainFtsCache),
 ) -> Result<FilteredExpansion, HtsError> {
+    if let Some(subtrees) = compose_subtrees(compose) {
+        ecl::check_compose_focus_budget(compose)?;
+        return expand_subtrees(conn, &subtrees, filter, req, budget, warnings);
+    }
+
     let expand = |limit, warnings: &mut Vec<String>| {
         let mut found = expand_inline_filtered(
             conn,
@@ -2619,10 +2629,10 @@ fn expand_with_text_filter(
             Some(plain_fts_cache),
         )?;
         // The search index also finds a concept by its designations.
-        retain_text_matches(&mut found.codes, &filter.to_lowercase());
+        retain_text_matches(&mut found.codes, filter);
         Ok::<_, HtsError>(found)
     };
-    let sort = |codes: &mut Vec<_>| sort_typeahead_candidates(codes, &filter.to_lowercase());
+    let sort = |codes: &mut Vec<_>| sort_typeahead_candidates(codes, filter);
 
     let tree = req.hierarchical == Some(true);
     let count = req.count.filter(|&count| count > 0 && !tree);
@@ -2633,7 +2643,7 @@ fn expand_with_text_filter(
             sort(&mut first.codes);
             return Ok(FilteredExpansion {
                 codes: first.codes,
-                complete: false,
+                total: None,
             });
         }
         if let (Err(_), Some(limit)) = (
@@ -2654,8 +2664,8 @@ fn expand_with_text_filter(
         sort(&mut first.codes);
     }
     Ok(FilteredExpansion {
+        total: Some(first.codes.len()),
         codes: first.codes,
-        complete: true,
     })
 }
 
@@ -2691,14 +2701,418 @@ fn append_missing(
     first.append(&mut all);
 }
 
-/// Keeps the codes that have `lower` in their code or display.
-fn retain_text_matches(codes: &mut Vec<ExpansionContains>, lower: &str) {
-    codes.retain(|c| {
-        c.code.to_lowercase().contains(lower)
-            || c.display
-                .as_deref()
-                .is_some_and(|d| d.to_lowercase().contains(lower))
-    });
+/// An `include` that selects one concept's subtree and nothing else.
+struct Subtree<'a> {
+    system_url: &'a str,
+    root: String,
+    include_root: bool,
+}
+
+/// The subtrees that `compose` is the union of, or `None` if it selects by
+/// anything else.
+fn compose_subtrees(compose: &serde_json::Value) -> Option<Vec<Subtree<'_>>> {
+    let includes = compose["include"].as_array().filter(|a| !a.is_empty())?;
+    let subtree = |include: &'_ serde_json::Value| -> Option<(String, bool)> {
+        let [filter] = include["filter"].as_array()?.as_slice() else {
+            return None;
+        };
+        let explicit = include["concept"].as_array();
+        let value = filter["value"].as_str().filter(|v| !v.is_empty())?;
+        if explicit.is_some_and(|codes| !codes.is_empty()) {
+            return None;
+        }
+        match (filter["property"].as_str()?, filter["op"].as_str()?) {
+            ("concept" | "code", "is-a") => Some((value.to_owned(), true)),
+            ("concept" | "code", "descendent-of") => Some((value.to_owned(), false)),
+            ("constraint", "=") => ecl::as_subtree(value),
+            _ => None,
+        }
+    };
+    includes
+        .iter()
+        .map(|include| {
+            let system_url = include["system"].as_str().filter(|s| !s.is_empty())?;
+            let (root, include_root) = subtree(include)?;
+            Some(Subtree {
+                system_url,
+                root,
+                include_root,
+            })
+        })
+        .collect()
+}
+
+/// Expands the union of `subtrees` for `req`, which has the text `filter`.
+///
+/// Every match is counted, and those up to the end of the page are kept, so the
+/// total is exact and all pages are cut from the same list.
+fn expand_subtrees(
+    conn: &Connection,
+    subtrees: &[Subtree<'_>],
+    filter: &str,
+    req: &ExpandRequest,
+    budget: &RowBudget,
+    warnings: &mut Vec<String>,
+) -> Result<FilteredExpansion, HtsError> {
+    let mut text = TextFilter::new(filter);
+    let lower = text.lower.clone();
+    let mut found = Vec::with_capacity(subtrees.len());
+    for subtree in subtrees {
+        let system_url = subtree.system_url;
+        let Some(system_id) = resolve_system_id_cached(conn, system_url)? else {
+            let msg = format!(
+                "CodeSystem {system_url} was not found and has been excluded from the expansion"
+            );
+            tracing::warn!(%system_url, "{msg}");
+            warnings.push(msg);
+            budget.charge(0)?;
+            continue;
+        };
+        if has_trigram(&lower) {
+            ensure_concepts_fts(conn, &system_id)?;
+        }
+        found.push((subtree, system_id));
+    }
+
+    let tree = req.hierarchical == Some(true);
+    let keep = match req.count {
+        Some(count) if !tree => req.offset.unwrap_or(0) as usize + count as usize,
+        _ => usize::MAX,
+    };
+    let mut ranking = TypeaheadRanking::new(keep);
+    // One snapshot, so that an import cannot replace the closure or the search
+    // index between the check of either and its use.
+    let snapshot = conn.unchecked_transaction().map_err(storage_err)?;
+    for (subtree, system_id) in &found {
+        for_each_in_subtree(
+            &snapshot,
+            subtree,
+            system_id,
+            &lower,
+            budget,
+            |code, display| {
+                if !text.matches(code, display) {
+                    return Ok(());
+                }
+                ranking.offer(text.score(), subtree.system_url, code, display);
+                match req.max_expansion_size {
+                    Some(limit) if req.check_expansion_size(ranking.total, tree).is_err() => {
+                        let total = format_args!("at least {}", ranking.total);
+                        Err(HtsError::expansion_too_costly(total, limit))
+                    }
+                    _ => Ok(()),
+                }
+            },
+        )?;
+    }
+    Ok(FilteredExpansion {
+        total: Some(ranking.total),
+        codes: ranking.into_codes(),
+    })
+}
+
+/// Calls `visit` with the code and display of the concepts of `subtree` that
+/// may contain `lower`, each once and in no particular order. Charges the rows
+/// it reads to `budget`.
+fn for_each_in_subtree(
+    conn: &Connection,
+    subtree: &Subtree<'_>,
+    system_id: &str,
+    lower: &str,
+    budget: &RowBudget,
+    mut visit: impl FnMut(&str, Option<&str>) -> Result<(), HtsError>,
+) -> Result<(), HtsError> {
+    let Subtree {
+        root, include_root, ..
+    } = subtree;
+    let quoted = fts5_quote(lower);
+    let mut params: Vec<&dyn rusqlite::ToSql> = vec![&system_id, root, include_root];
+    let mut hits = None;
+    let sql = if !closure_covers(conn, system_id, root)? {
+        SUBTREE_WALK_SQL
+    } else {
+        if has_trigram(lower) && concepts_fts_is_built(conn, system_id)? {
+            hits = hits_if_fewer(conn, system_id, root, &quoted)?;
+        }
+        match hits {
+            Some(_) => {
+                params.push(&quoted);
+                SUBTREE_TEXT_FIRST_SQL
+            }
+            None => SUBTREE_SQL,
+        }
+    };
+    if let Some(hits) = hits {
+        budget.charge(hits)?;
+    }
+
+    let mut stmt = conn.prepare_cached(sql).map_err(storage_err)?;
+    let mut rows = stmt.query(params.as_slice()).map_err(storage_err)?;
+    // Charged in blocks: each charge also checks that the request is still on.
+    const BLOCK: usize = 1000;
+    let mut read = 0;
+    while let Some(row) = rows.next().map_err(storage_err)? {
+        read += 1;
+        if read == BLOCK {
+            budget.charge(read)?;
+            read = 0;
+        }
+        let code = row.get_ref(0).map_err(storage_err)?;
+        let display = row.get_ref(1).map_err(storage_err)?;
+        visit(
+            code.as_str().map_err(|e| storage_err(e.into()))?,
+            display
+                .as_str_or_null()
+                .map_err(|e| storage_err(e.into()))?,
+        )?;
+    }
+    budget.charge(read)
+}
+
+/// How many rows of the text index match `quoted`, if those are so few that
+/// checking each against the subtree of `root` is faster than to read that.
+///
+/// A check takes about as long as reading three concepts of a subtree. Counting
+/// takes a fraction of either.
+fn hits_if_fewer(
+    conn: &Connection,
+    system_id: &str,
+    root: &str,
+    quoted: &str,
+) -> Result<Option<usize>, HtsError> {
+    /// So few that they are not worth counting the subtree.
+    const FEW: usize = 1000;
+    const CONCEPTS_PER_CHECK: usize = 3;
+
+    // Of all systems: the index knows the system of a row only by reading it.
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM
+                 (SELECT rowid FROM concepts_fts WHERE concepts_fts MATCH ?1 LIMIT ?2)",
+        )
+        .map_err(storage_err)?;
+    let mut hits_below = |most: usize| -> Result<Option<usize>, HtsError> {
+        let hits: i64 = stmt
+            .query_row(rusqlite::params![quoted, most as i64], |row| row.get(0))
+            .map_err(storage_err)?;
+        Ok(Some(hits as usize).filter(|&hits| hits < most))
+    };
+    if let Some(hits) = hits_below(FEW)? {
+        return Ok(Some(hits));
+    }
+    let concepts: i64 = conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM concept_closure WHERE system_id = ?1 AND ancestor_code = ?2",
+        )
+        .and_then(|mut stmt| stmt.query_row([system_id, root], |row| row.get(0)))
+        .map_err(storage_err)?;
+    let most = concepts as usize / CONCEPTS_PER_CHECK + 1;
+    if most <= FEW {
+        return Ok(None);
+    }
+    hits_below(most)
+}
+
+/// The code and display of every concept below `?2` in system `?1`, and of `?2`
+/// itself if `?3`. Only where [`closure_covers`] the root.
+const SUBTREE_SQL: &str = "
+    SELECT c.code, c.display
+    FROM   concept_closure cc
+    CROSS JOIN concepts c
+    WHERE  cc.system_id = ?1 AND cc.ancestor_code = ?2
+      AND  c.system_id = ?1 AND c.code = cc.descendant_code
+      AND  (c.code != ?2 OR ?3)
+";
+
+/// Those of [`SUBTREE_SQL`] that match `?4` in `concepts_fts`, whose rowids are
+/// the ids of `concepts`.
+const SUBTREE_TEXT_FIRST_SQL: &str = "
+    SELECT c.code, c.display
+    FROM   concepts_fts f
+    CROSS JOIN concepts c
+    CROSS JOIN concept_closure cc
+    WHERE  concepts_fts MATCH ?4
+      AND  c.id = f.rowid AND c.system_id = ?1
+      AND  cc.system_id = ?1 AND cc.ancestor_code = ?2 AND cc.descendant_code = c.code
+      AND  (c.code != ?2 OR ?3)
+";
+
+/// The same as [`SUBTREE_SQL`] without the closure.
+const SUBTREE_WALK_SQL: &str = "
+    WITH RECURSIVE subtree(code) AS (
+        SELECT ?2
+        UNION
+        SELECT h.child_code
+        FROM   subtree s
+        CROSS JOIN concept_hierarchy h
+        WHERE  h.system_id = ?1 AND h.parent_code = s.code
+    )
+    SELECT c.code, c.display
+    FROM   subtree s
+    CROSS JOIN concepts c
+    WHERE  c.system_id = ?1 AND c.code = s.code
+      AND  (c.code != ?2 OR ?3)
+";
+
+/// Whether `concept_closure` holds every descendant of `root`.
+///
+/// A plain import drops the closure until its concepts are committed, and a
+/// deferred one leaves none, or the previous one marked as stale.
+fn closure_covers(conn: &Connection, system_id: &str, root: &str) -> Result<bool, HtsError> {
+    // A closure links every concept to itself.
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM concept_closure
+                       WHERE system_id = ?1 AND ancestor_code = ?2 AND descendant_code = ?2)
+            AND NOT EXISTS(SELECT 1 FROM concept_closure_stale WHERE system_id = ?1)",
+    )
+    .and_then(|mut stmt| stmt.query_row([system_id, root], |row| row.get(0)))
+    .map_err(storage_err)
+}
+
+/// Whether `text` is long enough for the trigram indexes, which are over
+/// characters and not bytes.
+fn has_trigram(text: &str) -> bool {
+    text.chars().nth(2).is_some()
+}
+
+/// A text filter: a concept matches if its code or display contains it,
+/// whatever the case.
+struct TextFilter {
+    lower: String,
+    // The last concept looked at, in lower case. Kept for `score`, and to not
+    // allocate for each concept.
+    code: String,
+    display: String,
+}
+
+impl TextFilter {
+    fn new(filter: &str) -> Self {
+        Self {
+            lower: filter.to_lowercase(),
+            code: String::new(),
+            display: String::new(),
+        }
+    }
+
+    fn matches(&mut self, code: &str, display: Option<&str>) -> bool {
+        let set = |lower: &mut String, text: &str| {
+            lower.clear();
+            if text.is_ascii() {
+                lower.push_str(text);
+                lower.make_ascii_lowercase();
+            } else {
+                lower.push_str(&text.to_lowercase());
+            }
+        };
+        set(&mut self.code, code);
+        set(&mut self.display, display.unwrap_or(""));
+        self.code.contains(&self.lower) || self.display.contains(&self.lower)
+    }
+
+    /// How well the concept last given to [`Self::matches`] does: less is
+    /// better.
+    fn score(&self) -> i32 {
+        typeahead_match_score(self.lower.trim(), &self.code, &self.display)
+    }
+}
+
+/// Keeps the codes that have `filter` in their code or display.
+fn retain_text_matches(codes: &mut Vec<ExpansionContains>, filter: &str) {
+    let mut text = TextFilter::new(filter);
+    codes.retain(|c| text.matches(&c.code, c.display.as_deref()));
+}
+
+/// Counts matches, and keeps the first `keep` of them in the order of
+/// [`sort_typeahead_candidates`].
+struct TypeaheadRanking {
+    keep: usize,
+    total: usize,
+    /// The last one kept is on top.
+    first: BinaryHeap<RankedMatch>,
+}
+
+struct RankedMatch {
+    score: i32,
+    code: String,
+    display: Option<String>,
+    system: String,
+    /// The place among all matches, so that equal ones keep their order.
+    place: usize,
+}
+
+impl RankedMatch {
+    fn key(&self) -> (i32, usize, &str, usize) {
+        let length = self.display.as_deref().map_or(0, str::len);
+        (self.score, length, &self.code, self.place)
+    }
+}
+
+impl Ord for RankedMatch {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl PartialOrd for RankedMatch {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedMatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for RankedMatch {}
+
+impl TypeaheadRanking {
+    fn new(keep: usize) -> Self {
+        Self {
+            keep,
+            total: 0,
+            first: BinaryHeap::new(),
+        }
+    }
+
+    fn offer(&mut self, score: i32, system: &str, code: &str, display: Option<&str>) {
+        let place = self.total;
+        self.total += 1;
+        if self.first.len() >= self.keep {
+            let key = (score, display.map_or(0, str::len), code, place);
+            if self.first.peek().is_none_or(|last| key >= last.key()) {
+                return;
+            }
+            self.first.pop();
+        }
+        self.first.push(RankedMatch {
+            score,
+            code: code.to_owned(),
+            display: display.map(str::to_owned),
+            system: system.to_owned(),
+            place,
+        });
+    }
+
+    fn into_codes(self) -> Vec<ExpansionContains> {
+        self.first
+            .into_sorted_vec()
+            .into_iter()
+            .map(|found| ExpansionContains {
+                system: found.system,
+                version: None,
+                code: found.code,
+                display: found.display,
+                is_abstract: None,
+                inactive: None,
+                designations: vec![],
+                properties: vec![],
+                extensions: vec![],
+                contains: vec![],
+            })
+            .collect()
+    }
 }
 
 /// Fast path for text-filtered expansions where every include is a plain
@@ -2843,6 +3257,7 @@ fn expand_inline_filtered(
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
     let filter_lower = text_filter.to_lowercase();
+    let indexed = has_trigram(&filter_lower);
     let sql_pat = format!("%{filter_lower}%");
     let mut results: Vec<ExpansionContains> = Vec::new();
     let mut cut = false;
@@ -2852,7 +3267,7 @@ fn expand_inline_filtered(
     // (no compose filters, no explicit concept list, no nested valueSets), issue
     // a single FTS query across all systems instead of N sequential per-system
     // queries.  The single MATCH eliminates N−1 FTS round-trips.
-    if filter_lower.len() >= 3 && !includes.is_empty() {
+    if indexed && !includes.is_empty() {
         let all_plain = includes.iter().all(|inc| {
             inc["system"].as_str().is_some_and(|s| !s.is_empty())
                 && inc["filter"].as_array().is_none_or(|a| a.is_empty())
@@ -2985,7 +3400,7 @@ fn expand_inline_filtered(
             f["op"].as_str().unwrap_or("") == "="
                 && f["property"].as_str().unwrap_or("") != "constraint"
         });
-        let sql_text = if has_eq_filter && filter_lower.len() >= 3 && !all_prop_cacheable {
+        let sql_text = if has_eq_filter && indexed && !all_prop_cacheable {
             Some(filter_lower.as_str())
         } else {
             None
@@ -2998,7 +3413,7 @@ fn expand_inline_filtered(
         // ECL + text filter → FTS-first + filter_candidates + rank. Not for
         // every match of a common word: those are most of the code system, and
         // the clauses select fewer codes, or as many at worst.
-        if filter_lower.len() >= 3
+        if indexed
             && !has_eq_filter
             && (all_batchable || has_ecl_constraint)
             && !matches!(match_limit, TextMatchLimit::All { .. })
@@ -3095,7 +3510,7 @@ fn expand_inline_filtered(
             // Trigram FTS5 needs ≥ 3 chars; shorter filters fall back to LIKE.
             // `ensure_concepts_fts` builds the index lazily on the first call
             // (uses BEGIN IMMEDIATE so only one thread does the work).
-            if filter_lower.len() >= 3 {
+            if indexed {
                 ensure_concepts_fts(conn, &system_id)?;
                 let match_expr = fts5_quote(&filter_lower);
                 // Per-system FTS limit: use hint×3 headroom (multi-system requests need surplus),
@@ -5365,6 +5780,22 @@ fn batch_descendants_in_set(
     let json_candidates =
         serde_json::to_string(candidates).map_err(|e| HtsError::StorageError(e.to_string()))?;
 
+    if !closure_covers(conn, system_id, root_code)? {
+        let candidates: HashSet<&str> = candidates.iter().map(String::as_str).collect();
+        let mut stmt = conn.prepare_cached(SUBTREE_WALK_SQL).map_err(storage_err)?;
+        return stmt
+            .query_map(rusqlite::params![system_id, root_code, include_self], |r| {
+                r.get(0)
+            })
+            .map_err(storage_err)?
+            .filter(|code: &rusqlite::Result<String>| {
+                code.as_ref()
+                    .map_or(true, |c| candidates.contains(c.as_str()))
+            })
+            .collect::<rusqlite::Result<_>>()
+            .map_err(storage_err);
+    }
+
     // O(1) closure lookup per candidate via a single JOIN.
     // The closure stores self-links so include_self is handled by the
     // `(j.value != ?1 OR ?4)` predicate (1 = include self, 0 = exclude).
@@ -5843,42 +6274,33 @@ fn fts_candidates_ranked_for_system(
 /// Secondary sort after FTS5 `bm25` in [`fts_candidates_ranked_for_system`].
 /// Aligns with SNOMED Search and Data Entry Guide: prefer exact/preferred terms
 /// and short common phrases over long FSNs.
-fn sort_typeahead_candidates(candidates: &mut [ExpansionContains], query: &str) {
-    candidates.sort_by(|a, b| {
-        typeahead_match_score(query, a)
-            .cmp(&typeahead_match_score(query, b))
-            .then_with(|| {
-                a.display
-                    .as_deref()
-                    .unwrap_or("")
-                    .len()
-                    .cmp(&b.display.as_deref().unwrap_or("").len())
-            })
-            .then_with(|| a.code.cmp(&b.code))
+fn sort_typeahead_candidates(candidates: &mut [ExpansionContains], filter: &str) {
+    let mut text = TextFilter::new(filter);
+    candidates.sort_by_cached_key(|c| {
+        text.matches(&c.code, c.display.as_deref());
+        let length = c.display.as_deref().map_or(0, str::len);
+        (text.score(), length, c.code.clone())
     });
 }
 
-fn typeahead_match_score(query: &str, hit: &ExpansionContains) -> i32 {
-    let q = query.trim().to_lowercase();
+/// Scores a hit for the query `q`, both in lower case.
+fn typeahead_match_score(q: &str, code: &str, display: &str) -> i32 {
     if q.is_empty() {
         return i32::MAX;
     }
-    let display = hit.display.as_deref().unwrap_or("").to_lowercase();
-    let code = hit.code.to_lowercase();
-
     if display == q {
         return 0;
     }
     if code == q {
         return 1;
     }
-    if typeahead_word_match(&display, &q) {
+    if typeahead_word_match(display, q) {
         return 20 + display.len() as i32;
     }
-    if display.starts_with(&q) {
+    if display.starts_with(q) {
         return 10 + display.len() as i32;
     }
-    if let Some(pos) = display.find(&q) {
+    if let Some(pos) = display.find(q) {
         return 30 + pos as i32 + display.len() as i32;
     }
     i32::MAX
@@ -9333,6 +9755,13 @@ fn ensure_implicit_fts(conn: &Connection, url: &str) -> Result<(), HtsError> {
         .map_err(|e| HtsError::StorageError(e.to_string()))
 }
 
+/// Whether the search indexes hold the concepts of `system_id`.
+fn concepts_fts_is_built(conn: &Connection, system_id: &str) -> Result<bool, HtsError> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM concepts_fts_built WHERE system_id = ?1)")
+        .and_then(|mut stmt| stmt.query_row([system_id], |row| row.get(0)))
+        .map_err(storage_err)
+}
+
 /// Ensure the FTS5 trigram index on `concepts_fts` is populated for `system_id`.
 ///
 /// Populated lazily on the first filtered inline expand for a given system.
@@ -9341,15 +9770,7 @@ fn ensure_implicit_fts(conn: &Connection, url: &str) -> Result<(), HtsError> {
 fn ensure_concepts_fts(conn: &Connection, system_id: &str) -> Result<(), HtsError> {
     // O(1) primary-key lookup via the tracker table; avoids the old O(N_total)
     // FTS content scan that read through every row before finding the target system.
-    let populated: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM concepts_fts_built WHERE system_id = ?1)",
-            [system_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-    if populated {
+    if concepts_fts_is_built(conn, system_id)? {
         return Ok(());
     }
 
@@ -14309,6 +14730,83 @@ mod tests {
             .await
             .unwrap();
         assert!(!v_out.result, "code C must not be found in vs-import");
+    }
+
+    /// The text index is read first if few concepts match, or few for the size
+    /// of the subtree.
+    #[test]
+    fn the_text_is_looked_up_first_where_it_is_rarer_than_the_subtree() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        crate::backends::sqlite::schema::apply(&conn).expect("schema should apply");
+        conn.execute_batch(
+            "INSERT INTO code_systems(id, url, created_at, updated_at)
+                 VALUES ('sys1', 'http://example.org/cs', '2026-01-01', '2026-01-01');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 12000)
+             INSERT INTO concepts(id, system_id, code, display)
+                 SELECT i, 'sys1', 'c' || i, 'all' || iif(i % 100, '', ' rare')
+                     || iif(i % 4, '', ' some') || iif(i % 2, '', ' half') FROM n;
+             INSERT INTO concept_closure(system_id, ancestor_code, descendant_code)
+                 SELECT 'sys1', 'c1', code FROM concepts
+                 UNION ALL SELECT 'sys1', 'c2', code FROM concepts WHERE id BETWEEN 2 AND 9;",
+        )
+        .expect("fixture should insert");
+        ensure_concepts_fts(&conn, "sys1").unwrap();
+
+        for (root, text, expected) in [
+            ("c1", "rare", Some(120)),
+            ("c1", "some", Some(3_000)),
+            ("c1", "half", None),
+            ("c1", "all", None),
+            ("c1", "none", Some(0)),
+            ("c2", "rare", Some(120)),
+            ("c2", "some", None),
+        ] {
+            let hits = hits_if_fewer(&conn, "sys1", root, &fts5_quote(text)).unwrap();
+            assert_eq!(hits, expected, "{root}, {text}");
+        }
+    }
+
+    /// Keeping the best matches while reading gives what sorting them all does.
+    #[test]
+    fn the_typeahead_ranking_keeps_the_start_of_the_sorted_list() {
+        let hit = |code: &str, display: Option<&str>| ExpansionContains {
+            system: "http://example.org/cs".into(),
+            code: code.into(),
+            display: display.map(str::to_owned),
+            version: None,
+            is_abstract: None,
+            inactive: None,
+            designations: vec![],
+            properties: vec![],
+            extensions: vec![],
+            contains: vec![],
+        };
+        // The same code twice, as from two includes that overlap.
+        let hits = [
+            hit("5", Some("Chest pain")),
+            hit("4", Some("Painful")),
+            hit("3", Some("PAIN")),
+            hit("pain", None),
+            hit("5", Some("Chest pain")),
+            hit("2", Some("Spain")),
+            hit("1", Some("Back pain")),
+            hit("0", Some("\u{c9}paule pain")),
+        ];
+        let mut sorted = hits.to_vec();
+        sort_typeahead_candidates(&mut sorted, " Pain");
+        let codes: Vec<&str> = sorted.iter().map(|c| c.code.as_str()).collect();
+        assert_eq!(codes, ["3", "pain", "4", "1", "5", "5", "0", "2"]);
+
+        for keep in 0..=hits.len() + 1 {
+            let mut text = TextFilter::new(" Pain");
+            let mut ranking = TypeaheadRanking::new(keep);
+            for c in &hits {
+                text.matches(&c.code, c.display.as_deref());
+                ranking.offer(text.score(), &c.system, &c.code, c.display.as_deref());
+            }
+            assert_eq!(ranking.total, hits.len());
+            assert_eq!(ranking.into_codes(), sorted[..keep.min(hits.len())]);
+        }
     }
 
     /// The single query over whole code systems, which serves those too large
