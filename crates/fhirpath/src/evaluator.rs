@@ -75,7 +75,7 @@
 
 use crate::parser::{Expression, Invocation, Literal, Term, TypeSpecifier};
 use crate::terminology_functions::TerminologySession;
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Duration, Local, Months, NaiveDate, NaiveDateTime, Timelike};
 use helios_fhir::{FhirResource, FhirVersion};
 use helios_fhirpath_support::{
     EvaluationError, EvaluationResult, IntoEvaluationResult, PrimitiveElement, TypeInfoResult,
@@ -1006,6 +1006,54 @@ fn dec_mul(l: Decimal, r: Decimal) -> Result<Decimal, EvaluationError> {
 fn shift_date(date: NaiveDate, delta: Option<Duration>) -> Result<NaiveDate, EvaluationError> {
     delta
         .and_then(|delta| date.checked_add_signed(delta))
+        .ok_or(EvaluationError::ArithmeticOverflow)
+}
+
+/// A calendar shift of `amount` years (`months_per_unit` 12) or months
+/// (`months_per_unit` 1) as a month count and a direction, or `None` when the
+/// count does not fit chrono's `Months`.
+fn calendar_months(amount: i64, months_per_unit: i64) -> Option<(Months, bool)> {
+    let months = amount.checked_mul(months_per_unit)?;
+    let count = u32::try_from(months.unsigned_abs()).ok()?;
+    Some((Months::new(count), months < 0))
+}
+
+/// `date` moved by `amount` calendar years or months, per FHIRPath Date/Time
+/// Arithmetic: the year and month components move, and a day that does not
+/// exist in the resulting month becomes that month's last day (Feb 29 + 1
+/// year = Feb 28). `ArithmeticOverflow` when the result is outside chrono's
+/// range.
+fn shift_date_months(
+    date: NaiveDate,
+    amount: i64,
+    months_per_unit: i64,
+) -> Result<NaiveDate, EvaluationError> {
+    calendar_months(amount, months_per_unit)
+        .and_then(|(months, backwards)| {
+            if backwards {
+                date.checked_sub_months(months)
+            } else {
+                date.checked_add_months(months)
+            }
+        })
+        .ok_or(EvaluationError::ArithmeticOverflow)
+}
+
+/// `dt` moved by `amount` calendar years or months, with the same
+/// last-day-of-month rule as [`shift_date_months`]; the time of day is kept.
+fn shift_datetime_months(
+    dt: NaiveDateTime,
+    amount: i64,
+    months_per_unit: i64,
+) -> Result<NaiveDateTime, EvaluationError> {
+    calendar_months(amount, months_per_unit)
+        .and_then(|(months, backwards)| {
+            if backwards {
+                dt.checked_sub_months(months)
+            } else {
+                dt.checked_add_months(months)
+            }
+        })
         .ok_or(EvaluationError::ArithmeticOverflow)
 }
 
@@ -7428,38 +7476,10 @@ fn add_duration_to_date(
 
     // Calculate new date based on unit
     let new_date = match ucum_unit.as_str() {
-        "a" => {
-            // Add years by adjusting year component
-            let new_year = date.year() + amount as i32;
-            NaiveDate::from_ymd_opt(new_year, date.month(), date.day()).unwrap_or(date)
-        }
-        "mo" => {
-            // Add months by adjusting month component
-            let mut year = date.year();
-            let mut month = date.month() as i32 + amount as i32;
-            while month > 12 {
-                month -= 12;
-                year += 1;
-            }
-            while month < 1 {
-                month += 12;
-                year -= 1;
-            }
-            // Handle day overflow (e.g., Jan 31 + 1 month = Feb 28/29)
-            let max_day = if month == 2 {
-                if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
-                    29
-                } else {
-                    28
-                }
-            } else if month == 4 || month == 6 || month == 9 || month == 11 {
-                30
-            } else {
-                31
-            };
-            let day = date.day().min(max_day);
-            NaiveDate::from_ymd_opt(year, month as u32, day).unwrap_or(date)
-        }
+        // Calendar years and months; the day is clamped to the last day of
+        // the resulting month.
+        "a" => shift_date_months(date, amount, 12)?,
+        "mo" => shift_date_months(date, amount, 1)?,
         "wk" => shift_date(date, Duration::try_weeks(amount))?,
         "d" => shift_date(date, Duration::try_days(amount))?,
         "h" => shift_date(date, Duration::try_hours(amount))?,
@@ -7520,6 +7540,15 @@ fn add_duration_to_datetime(
     )
     .map_err(|e| EvaluationError::TypeError(format!("Invalid datetime format: {}", e)))?;
 
+    // The UCUM definite durations 'a' and 'mo' are not calendar years and
+    // months, and the spec makes date/time arithmetic with them an error.
+    if unit == "mo" || unit == "a" {
+        return Err(EvaluationError::TypeError(format!(
+            "Cannot add UCUM unit '{}' to a DateTime. Use word units 'month' or 'year' instead",
+            unit
+        )));
+    }
+
     // Convert to UCUM unit for consistent handling
     let ucum_unit = crate::ucum::calendar_to_ucum_unit(unit);
 
@@ -7548,9 +7577,10 @@ fn add_duration_to_datetime(
 
         // Calculate new datetime based on unit
         match ucum_unit.as_str() {
-            // Approximate a year as 365 days and a month as 30.
-            "a" => shift_datetime(dt, amount.checked_mul(365).and_then(Duration::try_days))?,
-            "mo" => shift_datetime(dt, amount.checked_mul(30).and_then(Duration::try_days))?,
+            // Calendar years and months: the date part moves with the
+            // last-day-of-month rule, the time of day and offset are kept.
+            "a" => shift_datetime_months(dt, amount, 12)?,
+            "mo" => shift_datetime_months(dt, amount, 1)?,
             "wk" => shift_datetime(dt, Duration::try_weeks(amount))?,
             "d" => shift_datetime(dt, Duration::try_days(amount))?,
             "h" => shift_datetime(dt, Duration::try_hours(amount))?,
