@@ -783,10 +783,11 @@ before responding, so `$subsumes` and `is-a` filters see the new hierarchy
 immediately. For a large CodeSystem loaded as a series of chunked bundles that
 rebuild is O(n²) across the load, so pass `?defer_closure=true` on every chunk
 except the last, and `?finalize=true` on the **last** chunk. Deferred chunks
-leave the system with hierarchy edges but no closure until it is finalized (or
-the server restarts), during which `$subsumes` answers `not-subsumed`. On SQLite
-an `is-a` or `descendent-of` filter combined with a text `filter` reads the
-hierarchy edges meanwhile. The finalizing response includes `closures_rebuilt`.
+leave the system with an outdated closure, or none, until it is finalized (or
+the server restarts). Meanwhile `$expand` and `$validate-code` read the hierarchy
+edges instead: they miss no codes, but large subtrees take longer. `$subsumes`
+does so on PostgreSQL only; on SQLite it answers `not-subsumed` for pairs that the
+closure lacks. The finalizing response includes `closures_rebuilt`.
 
 ```bash
 curl -X POST "http://localhost:8090/import?finalize=true" \

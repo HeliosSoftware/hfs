@@ -495,9 +495,10 @@ fn write_code_system(
 
     // A plain write drops the closure; the caller rebuilds it as soon as the
     // transaction commits. A deferred (chunked) write keeps the closure the
-    // system already has and marks it stale: readers keep answering from it
-    // until the load's finalize or the next startup rebuilds it, instead of
-    // answering not-subsumed for every pair while the load is in flight.
+    // system already has and marks it stale until the load's finalize or the
+    // next startup rebuilds it. `$subsumes` keeps answering from it, instead of
+    // not-subsumed for every pair while the load is in flight; `$expand` and
+    // `$validate-code` read the hierarchy edges.
     if defer_closure {
         // Not ignored: a kept closure with no marker would never be rebuilt.
         conn.execute(

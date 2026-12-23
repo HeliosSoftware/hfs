@@ -45,6 +45,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::backends::closure_table::{Walk, covered_sql, walk_sql};
 use crate::backends::compose_budget::{MAX_REFERENCE_DEPTH, RowBudget, stored_expansion_key};
 use crate::backends::hierarchy::ConceptKey;
 use crate::ecl;
@@ -2828,8 +2829,10 @@ fn for_each_in_subtree(
     let quoted = fts5_quote(lower);
     let mut params: Vec<&dyn rusqlite::ToSql> = vec![&system_id, root, include_root];
     let mut hits = None;
+    let walked;
     let sql = if !closure_covers(conn, system_id, root)? {
-        SUBTREE_WALK_SQL
+        walked = walk_sql(Walk::Descendants, "?1", "?2") + SUBTREE_SQL;
+        &walked
     } else {
         if has_trigram(lower) && concepts_fts_is_built(conn, system_id)? {
             hits = hits_if_fewer(conn, system_id, root, &quoted)?;
@@ -2914,7 +2917,7 @@ fn hits_if_fewer(
 }
 
 /// The code and display of every concept below `?2` in system `?1`, and of `?2`
-/// itself if `?3`. Only where [`closure_covers`] the root.
+/// itself if `?3`.
 const SUBTREE_SQL: &str = "
     SELECT c.code, c.display
     FROM   concept_closure cc
@@ -2937,36 +2940,42 @@ const SUBTREE_TEXT_FIRST_SQL: &str = "
       AND  (c.code != ?2 OR ?3)
 ";
 
-/// The same as [`SUBTREE_SQL`] without the closure.
-const SUBTREE_WALK_SQL: &str = "
-    WITH RECURSIVE subtree(code) AS (
-        SELECT ?2
-        UNION
-        SELECT h.child_code
-        FROM   subtree s
-        CROSS JOIN concept_hierarchy h
-        WHERE  h.system_id = ?1 AND h.parent_code = s.code
-    )
-    SELECT c.code, c.display
-    FROM   subtree s
-    CROSS JOIN concepts c
-    WHERE  c.system_id = ?1 AND c.code = s.code
-      AND  (c.code != ?2 OR ?3)
-";
+/// Whether `concept_closure` holds every ancestor and descendant of `code`.
+fn closure_covers(conn: &Connection, system_id: &str, code: &str) -> Result<bool, HtsError> {
+    conn.prepare_cached(&format!("SELECT {}", covered_sql("?1", "?2")))
+        .and_then(|mut stmt| stmt.query_row([system_id, code], |row| row.get(0)))
+        .map_err(storage_err)
+}
 
-/// Whether `concept_closure` holds every descendant of `root`.
+/// Runs `read` on the statement `sql`, which reads the rows of `concept_closure`
+/// for one code. While the table does not cover the code, the statement gets
+/// the rows from the hierarchy instead.
 ///
-/// A plain import drops the closure until its concepts are committed, and a
-/// deferred one leaves none, or the previous one marked as stale.
-fn closure_covers(conn: &Connection, system_id: &str, root: &str) -> Result<bool, HtsError> {
-    // A closure links every concept to itself.
-    conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM concept_closure
-                       WHERE system_id = ?1 AND ancestor_code = ?2 AND descendant_code = ?2)
-            AND NOT EXISTS(SELECT 1 FROM concept_closure_stale WHERE system_id = ?1)",
-    )
-    .and_then(|mut stmt| stmt.query_row([system_id, root], |row| row.get(0)))
-    .map_err(storage_err)
+/// `system` and `code` are values with their placeholders in `sql`.
+fn with_closure<T>(
+    conn: &Connection,
+    walk: Walk,
+    system: (&str, &str),
+    code: (&str, &str),
+    sql: &str,
+    read: impl FnOnce(&mut rusqlite::Statement<'_>) -> rusqlite::Result<T>,
+) -> Result<T, HtsError> {
+    // One snapshot, so that no import changes the closure in between.
+    let _snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()
+        .map_err(storage_err)?;
+    let walked;
+    let sql = if closure_covers(conn, system.0, code.0)? {
+        sql
+    } else {
+        walked = walk_sql(walk, system.1, code.1) + sql;
+        &walked
+    };
+    conn.prepare_cached(sql)
+        .and_then(|mut stmt| read(&mut stmt))
+        .map_err(storage_err)
 }
 
 /// Whether `text` is long enough for the trigram indexes, which are over
@@ -5554,14 +5563,20 @@ fn query_subtree_with_property(
         contains: vec![],
     };
 
+    let read = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
+        let (system, root) = ((system_id, "?2"), (root_code, "?1"));
+        with_closure(conn, Walk::Descendants, system, root, sql, |stmt| {
+            stmt.query_map(params, row_fn)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+    };
     let pairs: Vec<(String, Option<String>)> =
         if let Some(tf) = text_filter.filter(|t| !t.is_empty()) {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT c.code, c.display
+            read(
+                "SELECT c.code, c.display
                  FROM   concept_properties cp
                  JOIN   concepts c ON c.id = cp.concept_id AND c.system_id = ?2
-                 JOIN   concept_closure cc
+                 CROSS JOIN concept_closure cc
                         ON cc.system_id = ?2
                         AND cc.ancestor_code = ?1
                         AND cc.descendant_code = c.code
@@ -5570,37 +5585,22 @@ fn query_subtree_with_property(
                    AND  (c.code != ?1 OR ?5)
                    AND  (instr(lower(c.display), ?6) > 0
                          OR instr(lower(c.code), ?6) > 0)",
-                )
-                .map_err(|e| HtsError::StorageError(e.to_string()))?;
-            stmt.query_map(
                 rusqlite::params![root_code, system_id, property, value, include_self_i, tf],
-                row_fn,
-            )
-            .map_err(|e| HtsError::StorageError(e.to_string()))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| HtsError::StorageError(e.to_string()))?
+            )?
         } else {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT c.code, c.display
+            read(
+                "SELECT c.code, c.display
                  FROM   concept_properties cp
                  JOIN   concepts c ON c.id = cp.concept_id AND c.system_id = ?2
-                 JOIN   concept_closure cc
+                 CROSS JOIN concept_closure cc
                         ON cc.system_id = ?2
                         AND cc.ancestor_code = ?1
                         AND cc.descendant_code = c.code
                  WHERE  cp.property = ?3
                    AND  cp.value = ?4
                    AND  (c.code != ?1 OR ?5)",
-                )
-                .map_err(|e| HtsError::StorageError(e.to_string()))?;
-            stmt.query_map(
                 rusqlite::params![root_code, system_id, property, value, include_self_i],
-                row_fn,
-            )
-            .map_err(|e| HtsError::StorageError(e.to_string()))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| HtsError::StorageError(e.to_string()))?
+            )?
         };
 
     Ok(pairs.into_iter().map(make).collect())
@@ -5780,46 +5780,27 @@ fn batch_descendants_in_set(
     let json_candidates =
         serde_json::to_string(candidates).map_err(|e| HtsError::StorageError(e.to_string()))?;
 
-    if !closure_covers(conn, system_id, root_code)? {
-        let candidates: HashSet<&str> = candidates.iter().map(String::as_str).collect();
-        let mut stmt = conn.prepare_cached(SUBTREE_WALK_SQL).map_err(storage_err)?;
-        return stmt
-            .query_map(rusqlite::params![system_id, root_code, include_self], |r| {
-                r.get(0)
-            })
-            .map_err(storage_err)?
-            .filter(|code: &rusqlite::Result<String>| {
-                code.as_ref()
-                    .map_or(true, |c| candidates.contains(c.as_str()))
-            })
-            .collect::<rusqlite::Result<_>>()
-            .map_err(storage_err);
-    }
-
     // O(1) closure lookup per candidate via a single JOIN.
     // The closure stores self-links so include_self is handled by the
     // `(j.value != ?1 OR ?4)` predicate (1 = include self, 0 = exclude).
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT j.value
-             FROM   json_each(?3) j
-             JOIN   concept_closure cc
-                    ON cc.system_id = ?2 AND cc.ancestor_code = ?1 AND cc.descendant_code = j.value
-             WHERE  (j.value != ?1 OR ?4)",
-        )
-        .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-    let include_self_i = i64::from(include_self);
-    let codes = stmt
-        .query_map(
-            rusqlite::params![root_code, system_id, json_candidates, include_self_i],
-            |r| r.get(0),
-        )
-        .map_err(|e| HtsError::StorageError(e.to_string()))?
-        .collect::<rusqlite::Result<HashSet<String>>>()
-        .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-    Ok(codes)
+    with_closure(
+        conn,
+        Walk::Descendants,
+        (system_id, "?2"),
+        (root_code, "?1"),
+        "SELECT j.value
+         FROM   json_each(?3) j
+         JOIN   concept_closure cc
+                ON cc.system_id = ?2 AND cc.ancestor_code = ?1 AND cc.descendant_code = j.value
+         WHERE  (j.value != ?1 OR ?4)",
+        |stmt| {
+            stmt.query_map(
+                rusqlite::params![root_code, system_id, json_candidates, include_self],
+                |r| r.get(0),
+            )?
+            .collect()
+        },
+    )
 }
 
 /// Returns the subset of `candidates` that are ancestors-or-self of `value_code`,
@@ -5841,25 +5822,23 @@ fn batch_ancestors_in_set(
 
     // O(1) closure lookup: `generalizes value` ⟺ C is ancestor-or-self of value.
     // The closure stores self-links so this naturally returns value_code itself.
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT j.value
-             FROM   json_each(?3) j
-             JOIN   concept_closure cc
-                    ON cc.system_id = ?2 AND cc.descendant_code = ?1 AND cc.ancestor_code = j.value",
-        )
-        .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-    let codes = stmt
-        .query_map(
-            rusqlite::params![value_code, system_id, json_candidates],
-            |r| r.get(0),
-        )
-        .map_err(|e| HtsError::StorageError(e.to_string()))?
-        .collect::<rusqlite::Result<HashSet<String>>>()
-        .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-    Ok(codes)
+    with_closure(
+        conn,
+        Walk::Ancestors,
+        (system_id, "?2"),
+        (value_code, "?1"),
+        "SELECT j.value
+         FROM   json_each(?3) j
+         JOIN   concept_closure cc
+                ON cc.system_id = ?2 AND cc.descendant_code = ?1 AND cc.ancestor_code = j.value",
+        |stmt| {
+            stmt.query_map(
+                rusqlite::params![value_code, system_id, json_candidates],
+                |r| r.get(0),
+            )?
+            .collect()
+        },
+    )
 }
 
 /// Return all ancestors (including self) of `value_code` in `system_id`.
@@ -5873,38 +5852,37 @@ fn query_ancestors_full(
     system_id: &str,
     value_code: &str,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT cc.ancestor_code, c.display
-             FROM   concept_closure cc
-             JOIN   concepts c ON c.system_id = ?2 AND c.code = cc.ancestor_code
-             WHERE  cc.system_id = ?2 AND cc.descendant_code = ?1",
-        )
-        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let make = |r: &rusqlite::Row<'_>| {
+        Ok(ExpansionContains {
+            system: system_url.to_owned(),
+            version: None,
+            code: r.get(0)?,
+            display: r.get(1)?,
+            is_abstract: None,
 
-    let rows = stmt
-        .query_map(rusqlite::params![value_code, system_id], |r| {
-            Ok(ExpansionContains {
-                system: system_url.to_owned(),
-                version: None,
-                code: r.get(0)?,
-                display: r.get(1)?,
-                is_abstract: None,
+            inactive: None,
 
-                inactive: None,
+            designations: vec![],
 
-                designations: vec![],
-
-                properties: vec![],
-                extensions: vec![],
-                contains: vec![],
-            })
+            properties: vec![],
+            extensions: vec![],
+            contains: vec![],
         })
-        .map_err(|e| HtsError::StorageError(e.to_string()))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-    Ok(rows)
+    };
+    with_closure(
+        conn,
+        Walk::Ancestors,
+        (system_id, "?2"),
+        (value_code, "?1"),
+        "SELECT cc.ancestor_code, c.display
+         FROM   concept_closure cc
+         JOIN   concepts c ON c.system_id = ?2 AND c.code = cc.ancestor_code
+         WHERE  cc.system_id = ?2 AND cc.descendant_code = ?1",
+        |stmt| {
+            stmt.query_map(rusqlite::params![value_code, system_id], make)?
+                .collect()
+        },
+    )
 }
 
 /// Compile a ValueSet compose-filter regex with FHIR full-string semantics.
@@ -7036,8 +7014,7 @@ fn bfs_expand_page(
 ///
 /// Queries the precomputed `concept_closure` table.  The closure primary key
 /// `(system_id, ancestor_code, descendant_code)` already delivers rows in
-/// `descendant_code` order — no explicit ORDER BY is needed, and SQLite can
-/// stop the join after `limit` rows rather than materialising all descendants
+/// `descendant_code` order, so SQLite can stop the join after `limit` rows rather than materialising all descendants
 /// to sort them.  This reduces EX02-style hierarchy page requests from
 /// O(N_descendants) to O(limit).
 ///
@@ -7077,13 +7054,21 @@ fn bfs_isa_page(
         })
     };
 
+    let read = |system: &str, root: &str, sql: &str, params: &[&dyn rusqlite::ToSql]| {
+        let (system, root) = ((system_id, system), (root_code, root));
+        with_closure(conn, Walk::Descendants, system, root, sql, |stmt| {
+            stmt.query_map(params, row_mapper)?.collect()
+        })
+    };
+
     if let Some(f) = filter_lower {
         if f.len() >= 3 {
             ensure_concepts_fts(conn, system_id)?;
             let match_expr = fts5_quote(f);
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT cf.code, cf.display
+            return read(
+                "?5",
+                "?4",
+                "SELECT cf.code, cf.display
                      FROM   concepts_fts cf
                      JOIN   concept_closure cc
                             ON cc.system_id = ?5 AND cc.ancestor_code = ?4
@@ -7092,78 +7077,56 @@ fn bfs_isa_page(
                        AND  concepts_fts MATCH ?1
                        AND  (cf.code != ?4 OR ?6)
                      LIMIT ?2 OFFSET ?3",
-                )
-                .map_err(|e| HtsError::StorageError(e.to_string()))?;
-            return stmt
-                .query_map(
-                    rusqlite::params![
-                        match_expr,
-                        sql_limit,
-                        sql_offset,
-                        root_code,
-                        system_id,
-                        include_root_i
-                    ],
-                    row_mapper,
-                )
-                .map_err(|e| HtsError::StorageError(e.to_string()))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| HtsError::StorageError(e.to_string()));
-        }
-        // Short filter (< 3 chars): LIKE scan on the closure join.
-        let sql_pat = format!("%{f}%");
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT c.code, c.display
-                 FROM   concept_closure cc
-                 JOIN   concepts c ON c.system_id = ?5 AND c.code = cc.descendant_code
-                 WHERE  cc.system_id = ?5
-                   AND  cc.ancestor_code = ?4
-                   AND  (cc.descendant_code != ?4 OR ?6)
-                   AND  (LOWER(c.code) LIKE ?1 OR LOWER(COALESCE(c.display,'')) LIKE ?1)
-                 LIMIT ?2 OFFSET ?3",
-            )
-            .map_err(|e| HtsError::StorageError(e.to_string()))?;
-        return stmt
-            .query_map(
                 rusqlite::params![
-                    sql_pat,
+                    match_expr,
                     sql_limit,
                     sql_offset,
                     root_code,
                     system_id,
                     include_root_i
                 ],
-                row_mapper,
-            )
-            .map_err(|e| HtsError::StorageError(e.to_string()))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| HtsError::StorageError(e.to_string()));
+            );
+        }
+        // Short filter (< 3 chars): LIKE scan on the closure join.
+        let sql_pat = format!("%{f}%");
+        return read(
+            "?5",
+            "?4",
+            "SELECT c.code, c.display
+                 FROM   concept_closure cc
+                 JOIN   concepts c ON c.system_id = ?5 AND c.code = cc.descendant_code
+                 WHERE  cc.system_id = ?5
+                   AND  cc.ancestor_code = ?4
+                   AND  (cc.descendant_code != ?4 OR ?6)
+                   AND  (LOWER(c.code) LIKE ?1 OR LOWER(COALESCE(c.display,'')) LIKE ?1)
+                 ORDER BY cc.descendant_code
+                 LIMIT ?2 OFFSET ?3",
+            rusqlite::params![
+                sql_pat,
+                sql_limit,
+                sql_offset,
+                root_code,
+                system_id,
+                include_root_i
+            ],
+        );
     }
 
-    // No filter: pure closure lookup.
-    // No ORDER BY: the closure PK (system_id, ancestor_code, descendant_code)
-    // already delivers rows in descendant_code order, so SQLite can stop the
-    // nested-loop join at LIMIT without materialising all descendants.
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT c.code, c.display
+    // The primary key of the closure delivers this order, so SQLite stops at
+    // LIMIT without reading and sorting all descendants.
+    read(
+        "?4",
+        "?1",
+        "SELECT c.code, c.display
              FROM   concept_closure cc
              JOIN   concepts c ON c.system_id = ?4 AND c.code = cc.descendant_code
              WHERE  cc.system_id = ?4
                AND  cc.ancestor_code = ?1
                AND  (cc.descendant_code != ?1 OR ?5)
+             ORDER BY cc.descendant_code
              LIMIT ?2 OFFSET ?3",
-        )
-        .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-    stmt.query_map(
         rusqlite::params![root_code, sql_limit, sql_offset, system_id, include_root_i],
-        row_mapper,
     )
-    .map_err(|e| HtsError::StorageError(e.to_string()))?
-    .collect::<rusqlite::Result<Vec<_>>>()
-    .map_err(|e| HtsError::StorageError(e.to_string()))
 }
 
 /// Look up the storage id of a code_systems row given a canonical URL and an
@@ -8745,8 +8708,7 @@ fn finish_validate_code_response(
 /// without materializing the full expansion into the cache.
 ///
 /// - `AllConcepts` — O(1) point lookup in the `concepts` table.
-/// - `IsA(root)` — O(depth) recursive CTE walking *up* from `code` through
-///   `concept_hierarchy` to check whether `root` is an ancestor-or-self.
+/// - `IsA(root)` — one lookup in `concept_closure`.
 ///
 /// Returns the matching [`ExpansionContains`] on success, or `None` when the
 /// code is not a member of the implicit ValueSet.
@@ -8806,16 +8768,17 @@ fn validate_fhir_vs(
         }
         FhirVsPattern::IsA(root_code) => {
             // O(1) closure lookup: is root_code an ancestor-or-self of code?
-            let is_member: bool = conn
-                .query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM concept_closure
-                         WHERE system_id = ?1 AND ancestor_code = ?2 AND descendant_code = ?3
-                     )",
-                    rusqlite::params![system_id, root_code, code],
-                    |r| r.get(0),
-                )
-                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            let is_member: bool = with_closure(
+                conn,
+                Walk::Descendants,
+                (&system_id, "?1"),
+                (root_code, "?2"),
+                "SELECT EXISTS(
+                     SELECT 1 FROM concept_closure
+                     WHERE system_id = ?1 AND ancestor_code = ?2 AND descendant_code = ?3
+                 )",
+                |stmt| stmt.query_row([&system_id, root_code, code], |r| r.get(0)),
+            )?;
 
             if !is_member {
                 return Ok(None);
@@ -9087,18 +9050,22 @@ fn implicit_vs_size(
     pattern: &FhirVsPattern,
 ) -> Result<i64, HtsError> {
     match pattern {
-        FhirVsPattern::AllConcepts => conn.query_row(
-            "SELECT COUNT(*) FROM concepts WHERE system_id = ?1",
-            [system_id],
-            |r| r.get(0),
-        ),
-        FhirVsPattern::IsA(root_code) => conn.query_row(
+        FhirVsPattern::AllConcepts => conn
+            .query_row(
+                "SELECT COUNT(*) FROM concepts WHERE system_id = ?1",
+                [system_id],
+                |r| r.get(0),
+            )
+            .map_err(storage_err),
+        FhirVsPattern::IsA(root_code) => with_closure(
+            conn,
+            Walk::Descendants,
+            (system_id, "?1"),
+            (root_code, "?2"),
             "SELECT COUNT(*) FROM concept_closure WHERE system_id = ?1 AND ancestor_code = ?2",
-            rusqlite::params![system_id, root_code],
-            |r| r.get(0),
+            |stmt| stmt.query_row([system_id, root_code], |r| r.get(0)),
         ),
     }
-    .map_err(storage_err)
 }
 
 /// Whether `implicit_expansion_cache` holds rows for `url`.
@@ -9153,25 +9120,27 @@ fn ensure_implicit_cache(
         }
 
         let inserted = match &pattern {
-            FhirVsPattern::AllConcepts => conn.execute(
-                "INSERT OR IGNORE INTO implicit_expansion_cache (url, system_url, code, display)
-                 SELECT ?1, ?2, code, display FROM concepts WHERE system_id = ?3",
-                rusqlite::params![url, cs_url, system_id],
-            ),
-            FhirVsPattern::IsA(root_code) => {
-                // O(1) closure JOIN replaces the recursive CTE.
-                // << semantics: all descendants plus the root itself (self-link in closure).
-                conn.execute(
+            FhirVsPattern::AllConcepts => conn
+                .execute(
                     "INSERT OR IGNORE INTO implicit_expansion_cache (url, system_url, code, display)
-                     SELECT ?1, ?2, c.code, c.display
-                     FROM   concept_closure cc
-                     JOIN   concepts c ON c.system_id = ?3 AND c.code = cc.descendant_code
-                     WHERE  cc.system_id = ?3 AND cc.ancestor_code = ?4",
-                    rusqlite::params![url, cs_url, system_id, root_code],
+                     SELECT ?1, ?2, code, display FROM concepts WHERE system_id = ?3",
+                    rusqlite::params![url, cs_url, system_id],
                 )
-            }
-        }
-        .map_err(storage_err)?;
+                .map_err(storage_err)?,
+            // << semantics: all descendants plus the root itself.
+            FhirVsPattern::IsA(root_code) => with_closure(
+                conn,
+                Walk::Descendants,
+                (&system_id, "?3"),
+                (root_code, "?4"),
+                "INSERT OR IGNORE INTO implicit_expansion_cache (url, system_url, code, display)
+                 SELECT ?1, ?2, c.code, c.display
+                 FROM   concept_closure cc
+                 JOIN   concepts c ON c.system_id = ?3 AND c.code = cc.descendant_code
+                 WHERE  cc.system_id = ?3 AND cc.ancestor_code = ?4",
+                |stmt| stmt.execute(rusqlite::params![url, cs_url, system_id, root_code]),
+            )?,
+        };
 
         if inserted > 0 {
             stamp_implicit_cache_key(conn, url).map_err(storage_err)?;
@@ -9359,20 +9328,24 @@ fn lookup_implicit_vs_code(
                 rusqlite::params![system_id, code],
                 |r| r.get(0),
             )
-            .optional(),
-        FhirVsPattern::IsA(root_code) => conn
-            .query_row(
-                "SELECT c.display \
-                 FROM   concept_closure cc \
-                 JOIN   concepts c ON c.system_id = ?1 AND c.code = cc.descendant_code \
-                 WHERE  cc.system_id = ?1 AND cc.ancestor_code = ?3 \
-                   AND  cc.descendant_code = ?2",
-                rusqlite::params![system_id, code, root_code],
-                |r| r.get(0),
-            )
-            .optional(),
-    }
-    .map_err(storage_err)?;
+            .optional()
+            .map_err(storage_err)?,
+        FhirVsPattern::IsA(root_code) => with_closure(
+            conn,
+            Walk::Descendants,
+            (&system_id, "?1"),
+            (root_code, "?3"),
+            "SELECT c.display
+             FROM   concept_closure cc
+             JOIN   concepts c ON c.system_id = ?1 AND c.code = cc.descendant_code
+             WHERE  cc.system_id = ?1 AND cc.ancestor_code = ?3
+               AND  cc.descendant_code = ?2",
+            |stmt| {
+                stmt.query_row(rusqlite::params![system_id, code, root_code], |r| r.get(0))
+                    .optional()
+            },
+        )?,
+    };
     Ok(display.map(|display| ExpansionContains {
         system: cs_url,
         version: None,
@@ -9432,24 +9405,21 @@ fn load_implicit_index(
                     .map_err(storage_err)?;
                 let rows = stmt.query_map([&system_id], map_row).map_err(storage_err)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(storage_err)?
             }
-            FhirVsPattern::IsA(root_code) => {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT c.code, c.display \
-                         FROM   concept_closure cc \
-                         JOIN   concepts c ON c.system_id = ?1 AND c.code = cc.descendant_code \
-                         WHERE  cc.system_id = ?1 AND cc.ancestor_code = ?2 \
-                         ORDER BY c.code",
-                    )
-                    .map_err(storage_err)?;
-                let rows = stmt
-                    .query_map(rusqlite::params![system_id, root_code], map_row)
-                    .map_err(storage_err)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-            }
+            FhirVsPattern::IsA(root_code) => with_closure(
+                conn,
+                Walk::Descendants,
+                (&system_id, "?1"),
+                (root_code, "?2"),
+                "SELECT c.code, c.display
+                 FROM   concept_closure cc
+                 JOIN   concepts c ON c.system_id = ?1 AND c.code = cc.descendant_code
+                 WHERE  cc.system_id = ?1 AND cc.ancestor_code = ?2
+                 ORDER BY c.code",
+                |stmt| stmt.query_map([&system_id, root_code], map_row)?.collect(),
+            )?,
         }
-        .map_err(storage_err)?
     };
 
     let entries: Vec<ImplicitConceptEntry> = rows

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::OwnedSemaphorePermit;
 
+use crate::backends::closure_table::{Walk, covered_sql, walk_sql};
 use crate::backends::compose_budget::{MAX_REFERENCE_DEPTH, RowBudget, stored_expansion_key};
 use crate::backends::hierarchy::ConceptKey;
 use crate::error::HtsError;
@@ -377,26 +378,23 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     // entirely. Every (count, offset) combo for this root
                     // then serves warm from the cached prefix.
                     let prefix_limit = (CLOSURE_PREFIX_LEN as i64) + 1;
-                    let rows = client
-                        .query(
-                            "SELECT cc.descendant_code, c.display
+                    let rows = query_closure(
+                        &client,
+                        Walk::Descendants,
+                        "SELECT cc.descendant_code, c.display
                                FROM concept_closure cc
                                JOIN concepts c
                                  ON c.system_id = $1 AND c.code = cc.descendant_code
                               WHERE cc.system_id = $1 AND cc.ancestor_code = $2
                               ORDER BY cc.descendant_code
                               LIMIT $3",
-                            &[&system_id, &root_code, &prefix_limit],
-                        )
-                        .await
-                        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+                        &[&system_id, &root_code, &prefix_limit],
+                    )
+                    .await?;
 
                     let complete = rows.len() <= CLOSURE_PREFIX_LEN;
-                    let prefix: Vec<(String, Option<String>)> = rows
-                        .into_iter()
-                        .take(CLOSURE_PREFIX_LEN)
-                        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-                        .collect();
+                    let prefix: Vec<(String, Option<String>)> =
+                        rows.into_iter().take(CLOSURE_PREFIX_LEN).collect();
 
                     // Total for `ExpandResponse.total`: free when the prefix
                     // is complete; otherwise the process-wide memoised
@@ -406,16 +404,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     } else if let Some(c) = closure_count_get(&system_id, &root_code) {
                         c
                     } else {
-                        let total_row = client
-                            .query_one(
-                                "SELECT COUNT(*) FROM concept_closure \
-                                  WHERE system_id = $1 AND ancestor_code = $2",
-                                &[&system_id, &root_code],
-                            )
-                            .await
-                            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-                        let c: i64 = total_row.get(0);
-                        c.max(0) as u32
+                        count_descendants(&client, &system_id, &root_code).await?
                     };
                     closure_count_put(&system_id, &root_code, total);
 
@@ -793,16 +782,8 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             {
                                 c
                             } else {
-                                let total_row = client
-                                    .query_one(
-                                        "SELECT COUNT(*) FROM concept_closure \
-                                          WHERE system_id = $1 AND ancestor_code = $2",
-                                        &[&system_id_isa, &root_code_isa],
-                                    )
-                                    .await
-                                    .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-                                let c: i64 = total_row.get(0);
-                                let c = c.max(0) as u32;
+                                let c = count_descendants(&client, &system_id_isa, &root_code_isa)
+                                    .await?;
                                 closure_count_put(&system_id_isa, &root_code_isa, c);
                                 c
                             };
@@ -836,18 +817,21 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                       ORDER BY cc.descendant_code
                                       LIMIT $3 OFFSET $4"
                             };
-                            let rows = client
-                                .query(page_sql, &[&system_id_isa, &root_code_isa, &limit, &offset])
-                                .await
-                                .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+                            let rows = query_closure(
+                                &client,
+                                Walk::Descendants,
+                                page_sql,
+                                &[&system_id_isa, &root_code_isa, &limit, &offset],
+                            )
+                            .await?;
 
                             let contains: Vec<ExpansionContains> = rows
                                 .into_iter()
-                                .map(|r| ExpansionContains {
+                                .map(|(code, display)| ExpansionContains {
                                     system: cs_url_isa.clone(),
                                     version: None,
-                                    code: r.get(0),
-                                    display: r.get(1),
+                                    code,
+                                    display,
                                     is_abstract: None,
                                     inactive: None,
                                     designations: vec![],
@@ -3358,6 +3342,53 @@ async fn pg_filter_property_ne(
         .collect())
 }
 
+/// The codes and displays that `sql` selects from the rows of `concept_closure`
+/// for one code. If the table does not cover that code, `sql` runs again on the
+/// hierarchy instead.
+///
+/// In `sql`, `$1` is the system and `$2` the code.
+async fn query_closure(
+    client: &tokio_postgres::Client,
+    walk: Walk,
+    sql: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<Vec<(String, Option<String>)>, HtsError> {
+    let error = |e: tokio_postgres::Error| HtsError::StorageError(error_chain(&e));
+    // The check is part of the query, so that both see the same snapshot and a
+    // covered code costs no other round trip. It adds a row without a code.
+    let covered = covered_sql("$1", "$2");
+    let checked = format!("SELECT NULL::text, NULL::text WHERE NOT {covered} UNION ALL ({sql})");
+    let rows = client.query(&checked, params).await.map_err(error)?;
+    let concepts: Option<Vec<_>> = rows
+        .iter()
+        .map(|row| Some((row.get::<_, Option<String>>(0)?, row.get(1))))
+        .collect();
+    if let Some(concepts) = concepts {
+        return Ok(concepts);
+    }
+    let walked = walk_sql(walk, "$1", "$2") + sql;
+    let rows = client.query(&walked, params).await.map_err(error)?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+}
+
+/// How many concepts are below `root_code`, itself included.
+async fn count_descendants(
+    client: &tokio_postgres::Client,
+    system_id: &str,
+    root_code: &str,
+) -> Result<u32, HtsError> {
+    let count = query_closure(
+        client,
+        Walk::Descendants,
+        "SELECT COUNT(*)::text, NULL::text FROM concept_closure
+          WHERE system_id = $1 AND ancestor_code = $2",
+        &[&system_id, &root_code],
+    )
+    .await?;
+    let count = count.first().and_then(|(count, _)| count.parse().ok());
+    Ok(count.unwrap_or(0))
+}
+
 /// Resolve `is-a` filter: the root code itself plus every descendant.
 ///
 /// Queries the precomputed `concept_closure` table (PK
@@ -3365,12 +3396,8 @@ async fn pg_filter_property_ne(
 /// instead of a per-request recursive CTE on `concept_hierarchy`. Mirrors the
 /// SQLite is-a path.
 ///
-/// Assumes the closure has been built for `system_id` —
-/// `PostgresTerminologyBackend::new` runs `migrate_concept_closure_pg` before
-/// serving the first request, and the CLI bulk import runs the same migration
-/// at end-of-import. If a system somehow lacks closure rows (bypassed
-/// migration?), an empty result falls through here — same UX as an unknown
-/// root code.
+/// While an import has yet to build the closure, see [`query_closure`]. An
+/// unknown root code gives an empty result.
 async fn pg_filter_is_a(
     client: &tokio_postgres::Client,
     system_url: &str,
@@ -3379,21 +3406,16 @@ async fn pg_filter_is_a(
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
     require_filter_value(system_url, "is-a", root_code)?;
 
-    let rows = client
-        .query(
-            "SELECT c.code, c.display
+    query_closure(
+        client,
+        Walk::Descendants,
+        "SELECT c.code, c.display
                FROM concept_closure cc
                JOIN concepts c ON c.system_id = $1 AND c.code = cc.descendant_code
               WHERE cc.system_id = $1 AND cc.ancestor_code = $2",
-            &[&system_id, &root_code],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-        .collect())
+        &[&system_id, &root_code],
+    )
+    .await
 }
 
 /// `is-not-a`: every concept in `system_id` except `root_code` and its
@@ -3406,9 +3428,10 @@ async fn pg_filter_is_not_a(
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
     require_filter_value(system_url, "is-not-a", root_code)?;
 
-    let rows = client
-        .query(
-            "SELECT c.code, c.display
+    query_closure(
+        client,
+        Walk::Descendants,
+        "SELECT c.code, c.display
                FROM concepts c
               WHERE c.system_id = $1
                 AND NOT EXISTS (
@@ -3417,15 +3440,9 @@ async fn pg_filter_is_not_a(
                        AND cc.ancestor_code = $2
                        AND cc.descendant_code = c.code
                 )",
-            &[&system_id, &root_code],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-        .collect())
+        &[&system_id, &root_code],
+    )
+    .await
 }
 
 /// `generalizes`: `code` itself plus every ancestor (closure rows where
@@ -3438,21 +3455,16 @@ async fn pg_filter_generalizes(
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
     require_filter_value(system_url, "generalizes", code)?;
 
-    let rows = client
-        .query(
-            "SELECT c.code, c.display
+    query_closure(
+        client,
+        Walk::Ancestors,
+        "SELECT c.code, c.display
                FROM concept_closure cc
                JOIN concepts c ON c.system_id = $1 AND c.code = cc.ancestor_code
               WHERE cc.system_id = $1 AND cc.descendant_code = $2",
-            &[&system_id, &code],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-        .collect())
+        &[&system_id, &code],
+    )
+    .await
 }
 
 /// Direct children of `parent_code` (one level only, parent NOT included).
@@ -4407,40 +4419,26 @@ async fn validate_fhir_vs(
             }))
         }
         FhirVsPattern::IsA(root_code) => {
-            // Closure-table fast path: a single PK lookup decides membership.
-            // Same assumption as `pg_filter_is_a` — closure is built by the
-            // time we serve requests.
-            let is_member: bool = client
-                .query_one(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM concept_closure
-                          WHERE system_id = $1
-                            AND ancestor_code = $2
-                            AND descendant_code = $3
-                     )",
-                    &[&system_id, &root_code, &code],
-                )
-                .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?
-                .get(0);
-
-            if !is_member {
+            // A single primary key lookup decides membership.
+            let member = query_closure(
+                client,
+                Walk::Descendants,
+                "SELECT c.code, c.display
+                   FROM concept_closure cc
+                   JOIN concepts c ON c.system_id = $1 AND c.code = cc.descendant_code
+                  WHERE cc.system_id = $1 AND cc.ancestor_code = $2
+                    AND cc.descendant_code = $3",
+                &[&system_id, root_code, &code],
+            )
+            .await?;
+            let Some((code, display)) = member.into_iter().next() else {
                 return Ok(None);
-            }
-
-            let display: Option<String> = client
-                .query_opt(
-                    "SELECT display FROM concepts WHERE system_id = $1 AND code = $2",
-                    &[&system_id, &code],
-                )
-                .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?
-                .and_then(|r| r.get::<_, Option<String>>(0));
+            };
 
             Ok(Some(ExpansionContains {
                 system: cs_url.to_owned(),
                 version: None,
-                code: code.to_owned(),
+                code,
                 display,
                 is_abstract: None,
                 inactive: None,

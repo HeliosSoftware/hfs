@@ -289,3 +289,19 @@ async fn a_filtered_list_is_complete_or_refused() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferred_closure_loses_no_codes() {
+    let (app, url) = TestAppPg::new_isolated_with_url().await;
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    common::assert_a_deferred_closure_loses_no_codes(
+        async |path: &str, body: String| app.post_fhir(path, body).await,
+        async |sql: &str| {
+            client.execute(sql, &[]).await.unwrap();
+        },
+    )
+    .await;
+}

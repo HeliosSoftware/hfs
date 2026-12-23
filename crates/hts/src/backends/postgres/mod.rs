@@ -2007,8 +2007,8 @@ async fn write_code_system(
 
     // A plain write drops the closure; the caller rebuilds it once the
     // transaction commits. A deferred (chunked) write keeps the closure the
-    // system already has and marks it stale, so readers keep answering from
-    // it until the load's finalize or the next startup rebuilds it. Mirrors
+    // system already has and marks it stale, so readers use the hierarchy
+    // edges until the load's finalize or the next startup rebuilds it. Mirrors
     // sqlite/import/fhir_bundle.rs.
     if defer_closure {
         client

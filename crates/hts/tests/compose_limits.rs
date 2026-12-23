@@ -589,49 +589,6 @@ async fn the_pages_of_a_filtered_subtree_come_from_one_list() {
     assert_eq!(found, (json!(1), vec!["20002".into()]));
 }
 
-/// While a chunked load defers the closure, there is none or an outdated one.
-/// A filtered subtree is complete all the same.
-#[tokio::test]
-async fn a_filtered_subtree_is_complete_while_the_closure_is_not() {
-    let system = "http://hts.test/cs/chunked";
-    let chunk = |concepts: Value| {
-        let code_system = json!({
-            "resourceType": "CodeSystem", "url": system, "version": "1.0", "status": "active",
-            "content": "complete", "hierarchyMeaning": "is-a",
-            "concept": [{ "code": "1", "display": "Top", "concept": concepts }]
-        });
-        json!({ "resourceType": "Bundle", "type": "collection",
-                "entry": [{ "resource": code_system }] })
-        .to_string()
-    };
-    let old = json!({ "code": "2", "display": "Old term" });
-    let new = json!({ "code": "3", "display": "New term",
-                      "concept": [{ "code": "4", "display": "Newest term" }] });
-    let is_a = |value: &str| {
-        json!([{ "system": system,
-            "filter": [{ "property": "concept", "op": "is-a", "value": value }] }])
-    };
-
-    for closure in ["outdated", "missing"] {
-        let app = app().await;
-        let mut loads = vec![("/import?defer_closure=true", chunk(json!([old, new])))];
-        if closure == "outdated" {
-            loads.insert(0, ("/import", chunk(json!([old]))));
-        }
-        for (path, body) in loads {
-            let (status, body) = app.post_fhir(path, body).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-        }
-        for filter in ["term", "te"] {
-            for (root, expected) in [("1", 3), ("3", 2)] {
-                let (total, codes) = filtered(&app, &is_a(root), filter, Some((0, 9))).await;
-                let case = format!("{closure}, {filter}, {root}");
-                assert_eq!((total, codes.len()), (json!(expected), expected), "{case}");
-            }
-        }
-    }
-}
-
 /// The search index holds sequences of three characters, not of three bytes.
 #[tokio::test]
 async fn a_two_character_filter_beyond_ascii_finds_its_matches() {
@@ -651,4 +608,21 @@ async fn a_two_character_filter_beyond_ascii_finds_its_matches() {
         let found = filtered(&app, &include, "\u{e9}a", Some((0, 9))).await;
         assert_eq!(found, (json!(1), vec!["2".into()]), "{include}");
     }
+}
+
+#[tokio::test]
+async fn a_deferred_closure_loses_no_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hts.db");
+    let app = TestApp::with_database(path.to_str().unwrap());
+    common::assert_a_deferred_closure_loses_no_codes(
+        async |path: &str, body: String| app.post_fhir(path, body).await,
+        async |sql: &str| {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            conn.execute(sql, []).unwrap();
+        },
+    )
+    .await;
 }

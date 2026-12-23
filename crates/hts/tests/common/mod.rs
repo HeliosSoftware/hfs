@@ -149,6 +149,14 @@ impl TestApp {
         Self::with_max_compose_rows(HtsConfig::default().max_compose_rows)
     }
 
+    /// Like [`Self::new`], with the database in the file `path`.
+    #[cfg(feature = "sqlite")]
+    pub fn with_database(path: &str) -> Self {
+        let config = HtsConfig::default();
+        let backend = SqliteTerminologyBackend::new(path).expect("failed to create HTS backend");
+        Self::with_backend(backend, config.max_expansion_size)
+    }
+
     /// Like [`Self::new`], with `HTS_MAX_COMPOSE_ROWS` set to `rows`.
     #[cfg(feature = "sqlite")]
     pub fn with_max_compose_rows(rows: usize) -> Self {
@@ -166,6 +174,11 @@ impl TestApp {
         let backend = SqliteTerminologyBackend::in_memory()
             .expect("failed to create in-memory HTS backend")
             .with_max_compose_rows(max_compose_rows);
+        Self::with_backend(backend, max_expansion_size)
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn with_backend(backend: SqliteTerminologyBackend, max_expansion_size: u32) -> Self {
         let state = AppState::new(backend).with_max_expansion_size(max_expansion_size);
         let config = HtsConfig::default();
         let router = helios_hts::server::create_app(&config, state);
@@ -377,6 +390,11 @@ impl TestAppPg {
     /// closure missing on purpose would otherwise race every other test in
     /// the binary starting up concurrently.
     pub async fn new_isolated() -> Self {
+        Self::new_isolated_with_url().await.0
+    }
+
+    /// Like [`Self::new_isolated`], with the URL of the database.
+    pub async fn new_isolated_with_url() -> (Self, String) {
         use helios_persistence::backends::postgres::PostgresBackend;
 
         let shared = pg_http_url().await;
@@ -400,7 +418,7 @@ impl TestAppPg {
             .await
             .expect("Failed to initialize PostgreSQL resource store schema (isolated)");
 
-        Self::connect(&url).await
+        (Self::connect(&url).await, url)
     }
 
     async fn connect(url: &str) -> Self {
@@ -1164,5 +1182,190 @@ pub async fn assert_a_filtered_list_is_complete(
                 }
             }
         }
+    }
+}
+
+/// Checks that every request that depends on the hierarchy is answered from all
+/// of it while a deferred load leaves `concept_closure` missing or outdated, and
+/// is answered the same once the load is finalized. `post` must reach a database
+/// that no other test uses, in which `execute` runs an SQL statement.
+pub async fn assert_a_deferred_closure_loses_no_codes(
+    post: impl AsyncFn(&str, String) -> (StatusCode, Value),
+    execute: impl AsyncFn(&str),
+) {
+    use serde_json::json;
+
+    for closure in ["missing", "outdated"] {
+        let system = &format!("http://hts.test/cs/{closure}-closure");
+        let concept = |code: &str, parent: &str| {
+            let mut property = vec![json!({ "code": "kind", "valueString": "x" })];
+            if !parent.is_empty() {
+                property.push(json!({ "code": "parent", "valueCode": parent }));
+            }
+            json!({ "code": code, "display": format!("Term {code}"), "property": property })
+        };
+        // `value_sets` belong to the first load only.
+        let load = |concepts: Value, value_sets: Vec<Value>| {
+            let code_system = json!({
+                "resourceType": "CodeSystem", "url": system, "version": "1.0",
+                "status": "active", "content": "complete", "hierarchyMeaning": "is-a",
+                "property": [
+                    { "code": "kind", "type": "string" },
+                    { "code": "parent", "type": "code",
+                      "uri": "http://hl7.org/fhir/concept-properties#parent" }
+                ],
+                "concept": concepts
+            });
+            let mut entry = vec![json!({ "resource": code_system })];
+            entry.extend(value_sets.iter().map(|v| json!({ "resource": v })));
+            json!({ "resourceType": "Bundle", "type": "collection", "entry": entry }).to_string()
+        };
+        let filter = |property: &str, op: &str, value: &str| json!({ "property": property, "op": op, "value": value });
+        let include = |filters: Value| json!({ "system": system, "filter": filters });
+        let is_a = |code: &str| include(json!([filter("concept", "is-a", code)]));
+
+        // top > mid > low, top > side, and the unrelated `other`. The last load
+        // brings `low` and `side`.
+        let composes = [
+            (json!([is_a("top")]), "low mid side top"),
+            (
+                json!([include(json!([filter("concept", "descendent-of", "top")]))]),
+                "low mid side",
+            ),
+            (
+                json!([include(json!([filter("concept", "generalizes", "low")]))]),
+                "low mid top",
+            ),
+            (
+                json!([include(json!([filter("concept", "is-not-a", "top")]))]),
+                "other",
+            ),
+            (json!([is_a("mid"), is_a("side")]), "low mid side"),
+            (
+                json!([
+                    is_a("side"),
+                    include(json!([filter("concept", "generalizes", "low")]))
+                ]),
+                "low mid side top",
+            ),
+            (
+                json!([include(json!([
+                    filter("concept", "is-a", "top"),
+                    filter("kind", "=", "x")
+                ]))]),
+                "low mid side top",
+            ),
+            (
+                json!([include(json!([
+                    filter("concept", "generalizes", "low"),
+                    filter("kind", "=", "x")
+                ]))]),
+                "low mid top",
+            ),
+            (
+                json!([include(json!([
+                    filter("concept", "is-a", "top"),
+                    filter("concept", "generalizes", "low")
+                ]))]),
+                "low mid top",
+            ),
+            (json!([is_a("unknown")]), ""),
+        ];
+        let value_set = |n: usize, include: &Value| {
+            json!({ "resourceType": "ValueSet", "url": format!("{system}/vs-{n}"),
+                    "status": "active", "compose": { "include": include } })
+        };
+        let mut cases: Vec<(Value, &str)> = vec![];
+        for (n, (include, expected)) in composes.iter().enumerate() {
+            let resource = json!({ "resourceType": "ValueSet", "status": "active",
+                                   "compose": { "include": include } });
+            cases.push((
+                json!({ "name": "valueSet", "resource": resource }),
+                expected,
+            ));
+            cases.push((
+                json!({ "name": "url", "valueUri": value_set(n, include)["url"] }),
+                expected,
+            ));
+        }
+        for (root, expected) in [
+            ("top", "low mid side top"),
+            ("mid", "low mid"),
+            ("unknown", ""),
+        ] {
+            let url = format!("{system}?fhir_vs=isa/{root}");
+            cases.push((json!({ "name": "url", "valueUri": url }), expected));
+        }
+
+        // `expected` is only given for the answers that must be complete.
+        let ask_all = async |state: &str, complete: bool| {
+            for (value_set, expected) in &cases {
+                let expected: Vec<&str> = expected.split_whitespace().collect();
+                for (count, text) in [
+                    (Some(9), None),
+                    (None, None),
+                    (Some(9), Some("term")),
+                    (Some(9), Some("te")),
+                ] {
+                    let mut parameter = vec![value_set.clone()];
+                    parameter.extend(count.map(|n| json!({ "name": "count", "valueInteger": n })));
+                    parameter.extend(text.map(|t| json!({ "name": "filter", "valueString": t })));
+                    let request = json!({ "resourceType": "Parameters", "parameter": parameter });
+                    let (status, body) = post("/ValueSet/$expand", request.to_string()).await;
+                    let case = format!("{closure}, {state}: {request}: {body}");
+                    if complete {
+                        assert_eq!(status, StatusCode::OK, "{case}");
+                        let mut codes = codes_in_tree(&body["expansion"]["contains"]);
+                        codes.sort();
+                        assert_eq!(codes, expected, "{case}");
+                        let total = &body["expansion"]["total"];
+                        assert!(total.is_null() || *total == expected.len(), "{case}");
+                    }
+                }
+                for code in ["top", "mid", "low", "side", "other", "unknown"] {
+                    let request = json!({ "resourceType": "Parameters", "parameter": [
+                        value_set, { "name": "code", "valueCode": code },
+                        { "name": "system", "valueUri": system }
+                    ]});
+                    let (status, body) =
+                        post("/ValueSet/$validate-code", request.to_string()).await;
+                    let case = format!("{closure}, {state}: {request}: {body}");
+                    if complete {
+                        assert_eq!(status, StatusCode::OK, "{case}");
+                        let result = body["parameter"].as_array().unwrap().iter();
+                        let result = result.clone().find(|p| p["name"] == "result").unwrap();
+                        assert_eq!(result["valueBoolean"], expected.contains(&code), "{case}");
+                    }
+                }
+            }
+        };
+
+        const DEFER: &str = "/import?defer_closure=true";
+        let value_sets = composes.iter().enumerate();
+        let value_sets = value_sets
+            .map(|(n, (include, _))| value_set(n, include))
+            .collect();
+        let start = json!([
+            concept("top", ""),
+            concept("mid", "top"),
+            concept("other", "")
+        ]);
+        let rest = json!([concept("low", "mid"), concept("side", "top")]);
+        let (status, body) = post("/import", load(start, value_sets)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Fills the caches, which must not outlive the next load.
+        ask_all("before the last load", false).await;
+        let (status, body) = post(DEFER, load(rest, vec![])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if closure == "missing" {
+            // As between a plain import and its rebuild of the closure.
+            execute("DELETE FROM concept_closure").await;
+            execute("DELETE FROM concept_closure_stale").await;
+        }
+        ask_all("deferred", true).await;
+        let (status, body) = post("/import?finalize=true", load(json!([]), vec![])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["closures_rebuilt"], 1, "{body}");
+        ask_all("finalized", true).await;
     }
 }
