@@ -50,7 +50,7 @@ use thiserror::Error;
 /// two server-fault variants are answered with [`SERVER_FAULT_MESSAGE`] and
 /// their message is written to the server log instead. See the module-level
 /// documentation for the HTTP status code each variant maps to.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 #[allow(dead_code)]
 pub enum HtsError {
     /// A requested resource (CodeSystem, ValueSet, ConceptMap, or concept) does
