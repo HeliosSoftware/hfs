@@ -776,6 +776,64 @@ mod tests {
         assert_eq!(marked(), 0);
     }
 
+    /// `hts import` is another process on the same database file: what it
+    /// refuses or builds counts for the very next request of a running server
+    /// that reads the closure. (`$validate-code` keeps its answers in a cache
+    /// that no other process can flush, so each round asks about another code.)
+    #[tokio::test]
+    async fn a_refusal_written_by_another_process_is_seen_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hts.db");
+        let open = || SqliteTerminologyBackend::new(path.to_str().unwrap()).unwrap();
+        let server = open();
+        let app = create_app(&HtsConfig::default(), AppState::new(server));
+        // Its own pool and caches: only the file is shared.
+        let importer = open();
+        let status = async |uri: &str| {
+            let req = Request::get(uri).body(Body::empty()).unwrap();
+            app.clone().oneshot(req).await.unwrap().status()
+        };
+        let subsumes = "/CodeSystem/$subsumes?system=http://x/chain&codeA=a&codeB=c";
+        let member = |code: &str| {
+            format!(
+                "/ValueSet/$validate-code?url=http://x/chain%3Ffhir_vs%3Disa/a\
+                 &system=http://x/chain&code={code}"
+            )
+        };
+        let chain = serde_json::json!({"resourceType": "Bundle", "type": "collection", "entry": [
+            {"resource": {"resourceType": "CodeSystem", "url": "http://x/chain",
+              "status": "active", "content": "complete", "concept": [
+                {"code": "a", "concept": [{"code": "b", "concept": [{"code": "c"}]}]}]}}
+        ]});
+        let (loaded, json) = post(&app, "/import", chain.to_string()).await;
+        assert_eq!(loaded, StatusCode::OK, "{json}");
+
+        for code in ["b", "c"] {
+            let member = member(code);
+            assert_eq!(status(subsumes).await, StatusCode::OK);
+            importer
+                .pool()
+                .get()
+                .unwrap()
+                .execute_batch(
+                    "INSERT INTO concept_closure_stale (system_id)
+                     SELECT id FROM code_systems WHERE url = 'http://x/chain'",
+                )
+                .unwrap();
+            let limited = importer.clone().with_max_closure_rows(5);
+            limited.rebuild_missing_closures().await.unwrap_err();
+            for uri in [subsumes, &member] {
+                assert_eq!(status(uri).await, StatusCode::UNPROCESSABLE_ENTITY, "{uri}");
+            }
+
+            let larger = importer.clone().with_max_closure_rows(6);
+            assert_eq!(larger.rebuild_missing_closures().await.unwrap(), 1);
+            for uri in [subsumes, &member] {
+                assert_eq!(status(uri).await, StatusCode::OK, "{uri}");
+            }
+        }
+    }
+
     /// Make every concept insert fail with [`DRIVER_TEXT`].
     fn break_concept_writes(backend: &SqliteTerminologyBackend) {
         backend

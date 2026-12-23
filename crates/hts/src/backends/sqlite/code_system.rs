@@ -609,6 +609,14 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 None,
             )?;
 
+            // One read transaction for all the lookups: the closure read is the
+            // one the refusal check was about, also while an import commits,
+            // and the shared read lock is taken once instead of per statement,
+            // which pays for the check (#3994).
+            let conn = conn
+                .unchecked_transaction()
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+
             // Both codes must exist in this system.
             find_concept(&conn, &system_id, &req.code_a)?;
             find_concept(&conn, &system_id, &req.code_b)?;

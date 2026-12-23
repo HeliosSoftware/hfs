@@ -464,9 +464,26 @@ fn store_concept_closure(
     clear_refused_closure(conn, system_id)
 }
 
+/// Names the code system whose refused closure is `?1`, if it is refused.
+///
+/// The name comes from a subquery and not from a join because of what SQLite
+/// does with its `ANALYZE` samples (`SQLITE_ENABLE_STAT4`): when the planner
+/// looks a parameter up in them, every new binding recompiles the statement,
+/// so `prepare_cached` saves nothing. It is even worse than preparing it each
+/// time, because statements prepared to be kept are compiled without the
+/// lookaside memory of the connection and every allocation takes the global
+/// allocator lock (#3994). A lookup of one table by its whole key, as both
+/// parts are here, is planned without the samples.
+const REFUSED_CLOSURE_SQL: &str = "SELECT (SELECT cs.url || COALESCE('|' || cs.version, '')
+             FROM   code_systems cs
+             WHERE  cs.id = r.system_id)
+     FROM   concept_closure_refused r
+     WHERE  r.system_id = ?1";
+
 /// Refuses a read that needs the closure of `system_id` when that closure was
 /// not built because of its size. Every query on `concept_closure` that
-/// answers a request comes after this check, one primary-key lookup.
+/// answers a request comes after this check, one primary-key lookup. It reads
+/// the table each time, because another process (`hts import`) can write it.
 ///
 /// # Errors
 ///
@@ -477,16 +494,13 @@ pub(crate) fn ensure_closure_usable(
 ) -> Result<(), HtsError> {
     use rusqlite::OptionalExtension as _;
 
-    let refused: Option<String> = conn
-        .prepare_cached(
-            "SELECT cs.url || COALESCE('|' || cs.version, '')
-             FROM   concept_closure_refused r
-             JOIN   code_systems cs ON cs.id = r.system_id
-             WHERE  r.system_id = ?1",
-        )
+    let refused: Option<Option<String>> = conn
+        .prepare_cached(REFUSED_CLOSURE_SQL)
         .and_then(|mut stmt| stmt.query_row([system_id], |r| r.get(0)).optional())
         .map_err(db)?;
-    refused.map_or(Ok(()), |canonical| Err(refused_closure(&canonical)))
+    refused
+        .flatten()
+        .map_or(Ok(()), |canonical| Err(refused_closure(&canonical)))
 }
 
 /// Forgets that the closure of `system_id` was refused.
@@ -1239,6 +1253,45 @@ mod tests {
         conn.execute_batch(stale).unwrap();
         assert_eq!(rebuild(5).0, 1);
         assert_eq!(rebuild(5), (0, vec![]));
+    }
+
+    /// The refusal check runs on hot paths, so its cached statement must not
+    /// be compiled again for every request, also with `ANALYZE` samples.
+    #[test]
+    fn the_refusal_check_keeps_its_compiled_statement() {
+        use rusqlite::StatementStatus::RePrepare;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50)
+             INSERT INTO code_systems (id, url, version, status, content, created_at, updated_at)
+             SELECT 's' || i, 'http://x/' || i, '1', 'active', 'complete', '', '' FROM n;
+             INSERT INTO concept_closure_refused (system_id, row_limit)
+             SELECT id, 5 FROM code_systems WHERE id > 's25';
+             ANALYZE;",
+        )
+        .unwrap();
+        let compiled_again = || {
+            let stmt = conn.prepare_cached(REFUSED_CLOSURE_SQL).unwrap();
+            stmt.get_status(RePrepare)
+        };
+
+        // The first run may still pick up the new statistics.
+        ensure_closure_usable(&conn, "s1").unwrap();
+        let before = compiled_again();
+        for i in 1..=50 {
+            let system_id = format!("s{i}");
+            match ensure_closure_usable(&conn, &system_id) {
+                Ok(()) => assert!(system_id.as_str() <= "s25", "{system_id}"),
+                Err(HtsError::TooCostly(reason)) => {
+                    assert!(system_id.as_str() > "s25", "{system_id}");
+                    assert!(reason.contains(&format!("'http://x/{i}|1'")), "{reason}");
+                }
+                Err(other) => panic!("{system_id}: {other}"),
+            }
+        }
+        assert_eq!(compiled_again(), before);
     }
 
     #[test]
