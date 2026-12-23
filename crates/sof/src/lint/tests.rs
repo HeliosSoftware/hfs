@@ -1916,3 +1916,97 @@ fn node_keys_returns_none_for_a_scalar_or_unmodeled_pointer() {
     assert_eq!(node_keys("/notAField"), None);
     assert_eq!(node_keys("/select/0/column/0/notAField"), None);
 }
+
+// ---------------------------------------------------------------------------
+// Documents sized by the caller (#3985)
+// ---------------------------------------------------------------------------
+
+/// Many columns sharing one name: every duplicate gets its own free suffix,
+/// in order, the one a real column already uses skipped.
+#[test]
+fn many_duplicates_of_one_name_each_get_the_next_free_suffix() {
+    let mut columns = vec![json!({ "name": "a_3", "path": "id" })];
+    columns.extend((0..20_000).map(|_| json!({ "name": "a", "path": "id" })));
+    let mut doc = valid_doc();
+    doc["select"][0]["column"] = json!(columns);
+
+    let diagnostics = lint_view_definition(&doc);
+    let dups = diagnostics_of(&diagnostics, DiagnosticCode::DuplicateColumnName);
+    assert_eq!(dups.len(), 19_999);
+    let fix_value = |index: usize| match &dups[index].fixes[0] {
+        Fix::SetString { value, .. } => value.clone(),
+        other => panic!("unexpected fix {other:?}"),
+    };
+    assert_eq!(fix_value(0), "a_2");
+    assert_eq!(fix_value(1), "a_4");
+    assert_eq!(fix_value(19_998), "a_20001");
+}
+
+/// Many `unionAll` branches under a row with many columns: a branch repeats
+/// a row column, the next branch does not see the first one's own column.
+#[test]
+fn many_union_all_branches_each_see_the_row_and_not_each_other() {
+    let columns: Vec<Value> = (0..2_000)
+        .map(|n| json!({ "name": format!("c{n}"), "path": "id" }))
+        .collect();
+    let mut branches = vec![json!({}); 2_000];
+    branches.push(json!({ "column": [
+        { "name": "c7", "path": "id" },
+        { "name": "own", "path": "id" }
+    ] }));
+    branches.push(json!({ "column": [{ "name": "own", "path": "id" }] }));
+    let mut doc = valid_doc();
+    doc["select"] = json!([{ "column": columns, "unionAll": branches }]);
+
+    let diagnostics = lint_view_definition(&doc);
+    let dups = diagnostics_of(&diagnostics, DiagnosticCode::DuplicateColumnName);
+    assert_eq!(dups.len(), 1, "{dups:?}");
+    assert_eq!(dups[0].pointer, "/select/0/unionAll/2000/column/0/name");
+}
+
+/// Many unknown keys on one object come back in the order the document
+/// declares them, and a very long one gets no rename suggestion.
+#[test]
+fn many_unknown_keys_keep_document_order() {
+    let mut doc = serde_json::Map::new();
+    doc.insert("resourceType".to_string(), json!("ViewDefinition"));
+    doc.insert("x".repeat(200_000), json!(1));
+    for n in (0..5_000).rev() {
+        doc.insert(format!("unknown{n}"), json!(1));
+    }
+    doc.insert("status".to_string(), json!("active"));
+    doc.insert("resource".to_string(), json!("Patient"));
+    doc.insert("select".to_string(), valid_doc()["select"].clone());
+    let doc = Value::Object(doc);
+
+    let diagnostics = lint_view_definition(&doc);
+    let unknown = diagnostics_of(&diagnostics, DiagnosticCode::UnknownKey);
+    assert_eq!(unknown.len(), 5_001);
+    assert!(
+        !unknown[0]
+            .fixes
+            .iter()
+            .any(|fix| matches!(fix, Fix::RenameKey { .. })),
+        "{:?}",
+        unknown[0].fixes
+    );
+    assert_eq!(unknown[1].pointer, "/unknown4999");
+    assert_eq!(unknown[5_000].pointer, "/unknown0");
+}
+
+#[test]
+fn a_key_one_edit_from_a_field_is_still_suggested() {
+    let mut doc = valid_doc();
+    doc["resorce"] = doc["resource"].take();
+    doc.as_object_mut().unwrap().remove("resource");
+    let diagnostics = lint_view_definition(&doc);
+    let unknown = diagnostics_of(&diagnostics, DiagnosticCode::UnknownKey);
+    assert!(
+        unknown[0].fixes.iter().any(|fix| matches!(
+            fix,
+            Fix::RenameKey { to, .. } if to == "resource"
+        )),
+        "{:?}",
+        unknown[0].fixes
+    );
+}
