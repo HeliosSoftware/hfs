@@ -350,8 +350,18 @@ fn add_schemas_at_depth(
         }
     }
 
+    // A type's own schema names itself in `type`, so that hop adds nothing.
+    // It is skipped, not followed: an overlay profile may carry the type's
+    // name (`pdex-provenance` is named `Provenance`), and the bare name then
+    // resolves to that profile. Following it would mark the profile as seen
+    // without keeping it in the set, and an instance that claims the profile
+    // would no longer be held to it.
+    let names_itself = schema.derivation.as_deref() != Some("constraint")
+        && schema.name.is_some()
+        && schema.name == schema.type_;
     if let Some(type_ref) = schema.type_.clone()
         && !schema.is_primitive()
+        && !names_itself
         && !set.contains_key(&type_ref)
     {
         match ctx.resolver.resolve(&type_ref) {

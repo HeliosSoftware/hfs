@@ -178,3 +178,87 @@ fn a_versioned_canonical_profile_claim_still_resolves() {
         "{errors:?}"
     );
 }
+
+/// An overlay profile that carries its type's name and adds a rule the core
+/// type does not have: `location` is required.
+fn provenance_named_profile(base: &str) -> Arc<dyn SchemaResolver> {
+    let mut overlay = SchemaRegistry::new();
+    let profile: FhirSchema = serde_json::from_value(json!({
+        "url": NAMED_LIKE_ITS_TYPE_URL,
+        "name": "Provenance",
+        "kind": "resource",
+        "type": "Provenance",
+        "derivation": "constraint",
+        "base": base,
+        "required": ["location"]
+    }))
+    .expect("profile schema");
+    assert!(overlay.insert(profile));
+    Arc::new(CompositeResolver::new(vec![
+        Arc::new(overlay),
+        helios_fhir_validator::packs::core_registry(FhirVersion::R4),
+    ]))
+}
+
+const NAMED_LIKE_ITS_TYPE_URL: &str = "http://example.org/StructureDefinition/provenance-located";
+const PROVENANCE_BASES: [&str; 2] = [
+    "Provenance",
+    "http://hl7.org/fhir/StructureDefinition/Provenance",
+];
+
+fn provenance(claimed: bool) -> Value {
+    let mut resource = json!({
+        "resourceType": "Provenance",
+        "recorded": "2020-01-01T00:00:00Z",
+        "agent": [{ "who": { "display": "x" } }],
+        "target": [{ "reference": "Patient/1" }]
+    });
+    if claimed {
+        resource["meta"] = json!({ "profile": [NAMED_LIKE_ITS_TYPE_URL] });
+    }
+    resource
+}
+
+fn required_messages(base: &str, resource: &Value, options: &ValidationOptions) -> Vec<String> {
+    Validator::new(provenance_named_profile(base))
+        .validate_sync(resource, options)
+        .errors
+        .into_iter()
+        .filter(|e| e.kind == helios_fhir_validator::ErrorKind::Required)
+        .map(|e| e.message)
+        .collect()
+}
+
+#[test]
+fn a_claimed_profile_named_like_its_type_is_still_enforced() {
+    for base in PROVENANCE_BASES {
+        let messages = required_messages(base, &provenance(true), &ValidationOptions::default());
+        assert!(
+            messages.iter().any(|m| m.contains("location")),
+            "base {base}: {messages:?}"
+        );
+    }
+}
+
+#[test]
+fn a_requested_profile_named_like_its_type_is_still_enforced() {
+    let options = ValidationOptions {
+        profiles: vec![NAMED_LIKE_ITS_TYPE_URL.to_string()],
+        ..Default::default()
+    };
+    for base in PROVENANCE_BASES {
+        let messages = required_messages(base, &provenance(false), &options);
+        assert!(
+            messages.iter().any(|m| m.contains("location")),
+            "base {base}: {messages:?}"
+        );
+    }
+}
+
+#[test]
+fn a_profile_named_like_its_type_binds_only_an_instance_that_claims_it() {
+    for base in PROVENANCE_BASES {
+        let messages = required_messages(base, &provenance(false), &ValidationOptions::default());
+        assert!(messages.is_empty(), "base {base}: {messages:?}");
+    }
+}
