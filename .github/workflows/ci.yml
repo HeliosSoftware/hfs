@@ -1962,6 +1962,12 @@ jobs:
         run: mdbook build
         working-directory: book
 
+      # Before the test report is copied in, so the sitemap lists book pages
+      # only. Submitted once in Google Search Console as
+      # https://heliossoftware.github.io/hfs/sitemap.xml.
+      - name: Write book sitemap
+        run: .github/scripts/book-sitemap.sh book/book https://heliossoftware.github.io/hfs/
+
       - name: Download all pysof artifacts
         uses: actions/download-artifact@v8
         with:
