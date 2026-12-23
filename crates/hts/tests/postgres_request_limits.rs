@@ -301,12 +301,18 @@ async fn an_expansion_stops_loading_at_the_load_limit() {
         refused(fixture.expand(request).await);
     }
 
-    // A request that allows a larger expansion may load more for it.
-    let larger = ExpandRequest {
-        max_expansion_size: Some(1),
-        ..fixture.whole_system(2)
+    // A server configured for larger expansions may load more for them; a
+    // request that only raises its own limit may not.
+    let request = fixture.whole_system(2);
+    let limited = |configured, requested| ExpandRequest {
+        persisted_expansion_limit: Some(configured),
+        max_expansion_size: Some(requested),
+        ..request.clone()
     };
-    assert_eq!(fixture.expand(larger).await.unwrap().contains.len(), 1);
+    let answer = fixture.expand(limited(1, 1)).await.unwrap();
+    assert_eq!(answer.contains.len(), 1);
+    fixture.backend = fixture.backend.clone().with_expansion_cache_bytes(0);
+    refused(fixture.expand(limited(0, 1000)).await);
 }
 
 #[tokio::test]
@@ -513,6 +519,44 @@ async fn requests_that_need_a_refused_closure_are_refused() {
     for request in &expansions {
         fixture.expand(request.clone()).await.unwrap();
     }
+}
+
+/// A startup neither loads nor walks a hierarchy it has refused before, until
+/// the system is written again or the limit is higher.
+#[tokio::test]
+async fn a_refused_closure_is_not_measured_again() {
+    let fixture = Fixture::isolated().await;
+    let system = fixture.system_id().await;
+    let rebuild = async |limit: usize| {
+        let backend = fixture.backend.clone().with_max_closure_rows(limit);
+        BundleImportBackend::rebuild_missing_closures(&backend).await
+    };
+    let refused = async |limit: usize| {
+        let Err(HtsError::TooCostly(reason)) = rebuild(limit).await else {
+            panic!("not refused");
+        };
+        assert!(reason.contains(&fixture.url("cs|1.0")), "{reason}");
+    };
+    let sql = async |sql: &str| {
+        let client = fixture.backend.pool().get().await.unwrap();
+        client.execute(sql, &[&system]).await.unwrap()
+    };
+    let stale = "INSERT INTO concept_closure_stale (system_id) VALUES ($1)";
+
+    // The first one has a closure from before, the second one none.
+    sql(stale).await;
+    refused(5).await;
+    refused(4).await;
+    assert_eq!(rebuild(6).await.unwrap(), 1, "a higher limit measures it");
+    sql("DELETE FROM concept_closure WHERE system_id = $1").await;
+    refused(5).await;
+
+    // Small enough now, which only a walk could tell.
+    sql("DELETE FROM concept_hierarchy WHERE system_id = $1 AND child_code = 'c'").await;
+    refused(5).await;
+    sql(stale).await;
+    assert_eq!(rebuild(5).await.unwrap(), 1);
+    assert_eq!(rebuild(5).await.unwrap(), 0);
 }
 
 /// Whatever answers a page (the computation, the stored rows, the memory, or

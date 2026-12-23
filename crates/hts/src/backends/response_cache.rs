@@ -11,9 +11,9 @@ use std::sync::{Arc, RwLock};
 use serde::Serialize;
 
 use crate::state::{BoundedCache, CacheCost};
-#[cfg(feature = "postgres")]
-use crate::types::{ExpansionContains, SubsumesResponse, TranslateResponse};
 use crate::types::{LookupRequest, LookupResponse};
+#[cfg(feature = "postgres")]
+use crate::types::{SubsumesResponse, TranslateResponse};
 
 /// Bytes one response memo may retain, keys included.
 pub(crate) const RESPONSE_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -75,7 +75,8 @@ pub(crate) fn lookup_cache_key(req: &LookupRequest) -> Option<String> {
     )))
 }
 
-fn text(value: &Option<String>) -> usize {
+/// Bytes of an optional string.
+pub(super) fn text(value: &Option<String>) -> usize {
     value.as_ref().map_or(0, String::len)
 }
 
@@ -127,45 +128,6 @@ impl CacheCost for TranslateResponse {
 impl CacheCost for SubsumesResponse {
     fn cache_cost(&self) -> usize {
         size_of::<Self>()
-    }
-}
-
-/// Charges the fields a backend expansion fills. The operations layer adds
-/// designations, properties and extensions to its own copy.
-#[cfg(feature = "postgres")]
-fn json(values: &[serde_json::Value]) -> usize {
-    values.iter().map(crate::state::json_cost).sum()
-}
-
-#[cfg(feature = "postgres")]
-impl CacheCost for Vec<ExpansionContains> {
-    fn cache_cost(&self) -> usize {
-        self.iter()
-            .map(|c| {
-                size_of_val(c)
-                    + c.system.len()
-                    + text(&c.version)
-                    + c.code.len()
-                    + text(&c.display)
-                    + c.designations
-                        .iter()
-                        .map(|d| {
-                            size_of_val(d)
-                                + text(&d.language)
-                                + text(&d.use_system)
-                                + text(&d.use_code)
-                                + d.value.len()
-                                + json(&d.extensions)
-                        })
-                        .sum::<usize>()
-                    + c.properties
-                        .iter()
-                        .map(|p| size_of_val(p) + p.code.len() + p.value_type.len() + p.value.len())
-                        .sum::<usize>()
-                    + json(&c.extensions)
-                    + c.contains.cache_cost()
-            })
-            .sum()
     }
 }
 

@@ -6,6 +6,7 @@
 pub mod schema;
 
 mod code_system;
+mod compact_expansion;
 mod concept_map;
 mod expansion_cache;
 pub(crate) mod resource_identity;
@@ -400,8 +401,9 @@ impl PostgresTerminologyBackend {
 
     /// Replaces how many concepts one ValueSet expansion may load while it is
     /// computed, over all its includes, excludes and referenced ValueSets,
-    /// before it is refused as too costly. A request that allows a larger
-    /// expansion gets 100 times that many instead. The default is 2,000,000.
+    /// before it is refused as too costly. A server configured for larger
+    /// expansions allows 100 times their size instead, whatever limit a
+    /// request asks for. The default is 2,000,000.
     pub fn with_expansion_load_limit(mut self, concepts: usize) -> Self {
         self.expansion_load_limit = concepts;
         self

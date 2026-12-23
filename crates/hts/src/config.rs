@@ -116,7 +116,7 @@ pub struct HtsConfig {
 
     /// Bytes of computed ValueSet expansions the PostgreSQL backend keeps in
     /// memory, so that another page or filter of the same expansion is not
-    /// computed again. A code takes about 300 bytes; one expansion may take
+    /// computed again. A code takes about 75 bytes; one expansion may take
     /// half of the total, and a larger one is not kept. Once it is full, a
     /// new expansion evicts others. The SQLite backend does not use it.
     #[arg(
@@ -283,8 +283,8 @@ pub const DEFAULT_MAX_SEARCH_PAGE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Default for `HTS_EXPANSION_CACHE_BYTES`: 1 GiB.
 ///
-/// About 3.5 million codes: several whole code systems of the size of
-/// SNOMED CT, or the 10,000-code expansions of more than 300 different
+/// About 14 million codes: several whole code systems of the size of
+/// SNOMED CT, or the 10,000-code expansions of more than 1,400 different
 /// composes. With less than clients keep asking for, their next page is a full
 /// computation instead of a memory read.
 pub const DEFAULT_EXPANSION_CACHE_BYTES: usize = 1024 * 1024 * 1024;

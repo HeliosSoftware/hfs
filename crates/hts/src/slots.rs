@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{BUSY_RETRY_AFTER_SECS, HtsError};
 
@@ -39,15 +39,16 @@ impl RequestSlots {
 
     /// A slot if one is free right now.
     #[cfg(any(feature = "postgres", test))]
-    pub(crate) fn try_acquire(&self) -> Option<SemaphorePermit<'_>> {
-        self.semaphore.try_acquire().ok()
+    pub(crate) fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.semaphore).try_acquire_owned().ok()
     }
 
     /// Waits for a slot, and refuses with [`HtsError::Busy`] when none frees
     /// up in time. Call it without a pooled connection in hand, so that
     /// waiting requests do not occupy the pool.
-    pub(crate) async fn acquire(&self) -> Result<SemaphorePermit<'_>, HtsError> {
-        match tokio::time::timeout(self.wait, self.semaphore.acquire()).await {
+    pub(crate) async fn acquire(&self) -> Result<OwnedSemaphorePermit, HtsError> {
+        let permit = Arc::clone(&self.semaphore).acquire_owned();
+        match tokio::time::timeout(self.wait, permit).await {
             Ok(Ok(permit)) => Ok(permit),
             _ => Err(HtsError::Busy(self.busy.into())),
         }

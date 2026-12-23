@@ -1,7 +1,8 @@
 //! Computed ValueSet expansions, kept in memory and computed once.
 //!
 //! Each entry is the full, unfiltered code list of one compose under one set
-//! of version pins; a request filters and pages it in memory. A request whose
+//! of version pins, as a [`CompactExpansion`]; a request filters and pages it
+//! in memory. A request whose
 //! expansion is already being computed waits for that computation instead of
 //! starting its own, whether or not the result is kept afterwards.
 
@@ -11,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::OnceCell;
 
+use super::compact_expansion::CompactExpansion;
 use crate::backends::response_cache::{ResponseCache, recall};
 use crate::config::DEFAULT_EXPANSION_CACHE_BYTES;
 use crate::error::HtsError;
@@ -20,13 +22,13 @@ use crate::types::ExpansionContains;
 /// Most expansions kept.
 const MAX_ENTRIES: usize = 16_384;
 
-type Codes = Arc<Vec<ExpansionContains>>;
+type Codes = Arc<CompactExpansion>;
 type Cell = Arc<OnceCell<Codes>>;
 
 /// The cache; clones share it.
 #[derive(Clone)]
 pub(crate) struct ExpansionCache {
-    ready: ResponseCache<Vec<ExpansionContains>>,
+    ready: ResponseCache<CompactExpansion>,
     /// Expansions some request is computing or waiting for right now. Lock it
     /// before `ready` when both are needed.
     in_flight: Arc<Mutex<HashMap<String, Cell>>>,
@@ -79,13 +81,13 @@ impl ExpansionCache {
             .get_or_try_init(|| async {
                 let codes = compute.await?;
                 computed = true;
-                Ok::<_, HtsError>(Arc::new(codes))
+                Ok::<_, HtsError>(Arc::new(codes.into()))
             })
             .await?
             .clone();
         if computed {
-            // Measured before and freed after the locks: both walk every code
-            // of an expansion, and all requests go through these locks.
+            // Measured before and freed after the locks: an expansion may be
+            // large, and all requests go through these locks.
             let bytes = codes.cache_cost();
             let evicted = self.keep(key, &cell, &codes, bytes);
             drop(evicted);
@@ -250,7 +252,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_kept_expansions_stay_within_the_byte_budget() {
-        let budget = 1024 * 1024;
+        let budget = 256 * 1024;
         let cache = ExpansionCache::with_budget(budget);
         for i in 0..20 {
             let key = format!("k{i}");
@@ -263,5 +265,49 @@ mod tests {
         let ready = cache.ready.read().unwrap();
         assert!(ready.len() < 20, "{} kept", ready.len());
         assert!(ready.bytes() <= budget);
+    }
+
+    #[tokio::test]
+    async fn a_budget_holds_over_twice_the_codes_of_plain_lists() {
+        let snomed = |i: usize| ExpansionContains {
+            system: "http://snomed.info/sct".into(),
+            version: Some("http://snomed.info/sct/900000000000207008/version/20250101".into()),
+            code: format!("{}", 100_000_000 + i),
+            display: Some(format!("Structure of left upper body part {i:06}")),
+            ..codes(1).remove(0)
+        };
+        for versioned in [true, false] {
+            let code = |i| {
+                let mut code = snomed(i);
+                code.version = code.version.filter(|_| versioned);
+                code
+            };
+            // What a code took in a `Vec<ExpansionContains>`.
+            let plain = code(0);
+            let plain_bytes = size_of_val(&plain)
+                + plain.system.len()
+                + plain.version.map_or(0, |v| v.len())
+                + plain.code.len()
+                + plain.display.map_or(0, |d| d.len());
+
+            let budget = 2 * 1024 * 1024;
+            let cache = ExpansionCache::with_budget(budget);
+            for i in 0..100 {
+                let expansion = (0..1000).map(|c| code(i * 1000 + c)).collect();
+                cache
+                    .get_or_compute(&format!("k{i}"), async { Ok(expansion) })
+                    .await
+                    .unwrap();
+            }
+            let ready = cache.ready.read().unwrap();
+            assert!(ready.len() < 100, "the budget is full");
+            let (kept, before) = (ready.len() * 1000, budget / plain_bytes);
+            println!(
+                "versioned {versioned}: {kept} codes instead of {before} ({:.2}x), {} bytes a code instead of {plain_bytes}",
+                kept as f64 / before as f64,
+                ready.bytes() / kept,
+            );
+            assert!(kept >= 2 * before, "{kept} codes, before {before}");
+        }
     }
 }

@@ -30,7 +30,6 @@
 //! the principal VS does not need to be persistently stored.
 
 use axum::{
-    Json,
     extract::{RawQuery, State},
     http::{HeaderMap, header},
     response::Response,
@@ -41,7 +40,7 @@ use crate::error::HtsError;
 use crate::state::AppState;
 use crate::traits::TerminologyBackend;
 
-use super::batch::ResponseEntries;
+use super::batch::{BatchBody, ResponseEntries};
 use super::expand::inject_accept_language;
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
@@ -234,7 +233,6 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
         None => principal_value_set(&params),
     };
 
-    let _slot = state.batch_slots().acquire().await?;
     let mut output_validations = ResponseEntries::with_capacity(validations);
 
     for v in params.iter().filter(|p| is_validation(p)) {
@@ -285,7 +283,7 @@ pub async fn vs_batch_validate_handler<B: TerminologyBackend>(
     State(state): State<AppState<B>>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    BatchBody { body, slot: _slot }: BatchBody,
 ) -> Result<Response, HtsError> {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);

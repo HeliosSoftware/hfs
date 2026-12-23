@@ -24,8 +24,8 @@
 //! whole Bundle is refused the same way and the remaining entries do not run.
 //!
 //! At most [`BATCH_SLOTS`] batches run at once, `$batch-validate-code`
-//! included; another one waits for a slot and is then refused with `503` /
-//! `throttled`.  The loop yields to the runtime once per entry, so the request
+//! included; another one waits for a slot, before its body is read, and is then
+//! refused with `503` / `throttled` (see [`BatchBody`]).  The loop yields to the runtime once per entry, so the request
 //! timeout can end it.
 //!
 //! # FHIR specification
@@ -33,11 +33,12 @@
 
 use axum::{
     Json,
-    extract::{RawQuery, State},
+    extract::{FromRequest, RawQuery, Request, State},
     http::{HeaderMap, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::error::HtsError;
 use crate::state::AppState;
@@ -70,6 +71,33 @@ pub const MAX_BATCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// of results at most. With 4 slots, 16 clients that send batches of 500
 /// ValueSet validations had a third or more of them refused.
 pub const BATCH_SLOTS: usize = 16;
+
+/// The JSON body of a batch request, `POST /` or `$batch-validate-code`, and
+/// the batch slot it was read in.
+///
+/// A parsed body takes several times its size in memory, so the slot is taken
+/// before the body is read: requests waiting for one hold nothing. Keep
+/// `slot` until the batch is answered.
+pub struct BatchBody {
+    pub(crate) body: Value,
+    pub(crate) slot: OwnedSemaphorePermit,
+}
+
+impl<B: TerminologyBackend> FromRequest<AppState<B>> for BatchBody {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &AppState<B>) -> Result<Self, Response> {
+        let slot = state
+            .batch_slots()
+            .acquire()
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let Json(body) = Json::from_request(request, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        Ok(Self { body, slot })
+    }
+}
 
 /// The entries of a batch answer, holding at most
 /// [`MAX_BATCH_RESPONSE_BYTES`] between them.
@@ -162,7 +190,7 @@ pub async fn batch_handler<B: TerminologyBackend>(
     State(state): State<AppState<B>>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    BatchBody { body, slot: _slot }: BatchBody,
 ) -> Result<Response, HtsError> {
     // ── Validate the outer Bundle ─────────────────────────────────────────────
     let rt = body["resourceType"].as_str().unwrap_or("");
@@ -195,7 +223,6 @@ pub async fn batch_handler<B: TerminologyBackend>(
             entries.len()
         )));
     }
-    let _slot = state.batch_slots().acquire().await?;
     let mut response_entries = ResponseEntries::with_capacity(entries.len());
 
     for entry in entries {
@@ -238,6 +265,7 @@ mod tests {
     use axum::{Router, body::Body, extract::DefaultBodyLimit, http::Request, routing::post};
     use tower::ServiceExt;
 
+    use super::super::batch_validate::vs_batch_validate_handler;
     use super::super::validate_code::{
         get_vs_validate_by_id, validate_code_handler, vs_validate_by_id_post,
         vs_validate_code_handler,
@@ -610,17 +638,51 @@ mod tests {
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
         assert_eq!(body_json(resp).await["issue"][0]["code"], "throttled");
 
-        // Refused for its size, a batch does not wait for a slot.
-        let resp = post_json(
-            app_of(state.clone()),
-            bundle_of("batch", MAX_BATCH_ENTRIES + 1),
-        )
-        .await;
-        assert_eq!(resp.status(), 422);
-
         drop(held);
         let resp = post_json(app_of(state), valid_bundle(1)).await;
         assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_batch_body_is_read_only_in_a_slot() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const ROUTES: [&str; 2] = ["/", "/ValueSet/$batch-validate-code"];
+        let state = make_state().with_batch_slots(1, Duration::from_millis(20));
+        let app = app_of(state.clone()).merge(
+            Router::new()
+                .route(
+                    ROUTES[1],
+                    post(vs_batch_validate_handler::<SqliteTerminologyBackend>),
+                )
+                .with_state(state.clone()),
+        );
+        // The status, and whether the body was read.
+        let send = async |uri: &str, content_type: &str, body: &'static str| {
+            let read = std::sync::Arc::new(AtomicBool::new(false));
+            let reading = read.clone();
+            let body = futures::stream::once(async move {
+                reading.store(true, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(body)
+            });
+            let request = Request::post(uri)
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from_stream(body))
+                .unwrap();
+            let resp = app.clone().oneshot(request).await.unwrap();
+            let retry = resp.headers().contains_key(header::RETRY_AFTER);
+            assert_eq!(retry, resp.status() == 503);
+            (resp.status().as_u16(), read.load(Ordering::SeqCst))
+        };
+        for uri in ROUTES {
+            let held = state.batch_slots().acquire().await.unwrap();
+            assert_eq!(send(uri, "application/fhir+json", "{}").await, (503, false));
+            drop(held);
+            assert_eq!(send(uri, "application/fhir+json", "{}").await, (400, true));
+            assert_eq!(send(uri, "application/fhir+json", "{").await, (400, true));
+            assert_eq!(send(uri, "application/xml", "<a/>").await, (415, false));
+            assert!(state.batch_slots().try_acquire().is_some(), "given back");
+        }
     }
 
     /// Entries that fail before any backend call never wait, so without a

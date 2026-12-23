@@ -241,10 +241,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     .url
                     .as_deref()
                     .is_some_and(|url| parse_fhir_vs_url(url).is_some());
-            enforce_cap(&codes, cap_enforced, req.max_expansion_size, implicit)?;
-            return Ok(serve_from_cached(&codes, &req));
+            enforce_cap(codes.len(), cap_enforced, req.max_expansion_size, implicit)?;
+            return Ok(codes.page(&req));
         }
-        let load_limit = self.load_limit(req.max_expansion_size);
+        let load_limit = self.load_limit(req.persisted_expansion_limit.or(req.max_expansion_size));
 
         // ── Root-prefix warm-hit fast path (EX01) ────────────────────────
         // `?fhir_vs=isa/X` descendant prefixes are cached per root; a warm
@@ -564,9 +564,13 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             }
                             // An expansion that is refused below is not
                             // written either.
-                            let answered =
-                                enforce_cap(&codes, cap_enforced, req.max_expansion_size, false)
-                                    .is_ok();
+                            let answered = enforce_cap(
+                                codes.len(),
+                                cap_enforced,
+                                req.max_expansion_size,
+                                false,
+                            )
+                            .is_ok();
                             if answered && !bypass_persistent_cache {
                                 populate_cache(client, &vs_id, &codes).await?;
                             }
@@ -597,7 +601,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         )
                         .await?;
                         enforce_cap(
-                            &codes,
+                            codes.len(),
                             cap_enforced,
                             req.max_expansion_size,
                             /*implicit=*/ true,
@@ -889,7 +893,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             // cap applies even when count was sent (`cap_enforced` is false
             // then, and the checks above let the full set through).
             enforce_cap(
-                &filtered,
+                filtered.len(),
                 true,
                 req.max_expansion_size,
                 /*implicit=*/ false,
@@ -2044,11 +2048,12 @@ impl ExpansionRun {
 }
 
 impl PostgresTerminologyBackend {
-    /// How many concepts an expansion of at most `max_expansion_size` codes
-    /// may load. The same with and without `count`: a page is cut from the
-    /// whole expansion.
-    fn load_limit(&self, max_expansion_size: Option<u32>) -> usize {
-        let allowed = max_expansion_size.map_or(0, |size| (size as usize).saturating_mul(100));
+    /// How many concepts one expansion may load on a server configured for
+    /// expansions of `configured_size` codes. Not the limit of the request:
+    /// a caller can raise that one. The same with and without `count`: a page
+    /// is cut from the whole expansion.
+    fn load_limit(&self, configured_size: Option<u32>) -> usize {
+        let allowed = configured_size.map_or(0, |size| (size as usize).saturating_mul(100));
         self.expansion_load_limit.max(allowed)
     }
 
@@ -2064,15 +2069,15 @@ impl PostgresTerminologyBackend {
         let cap_enforced = req.count.is_none();
         let Some(key) = key else {
             let codes = compute.await?;
-            enforce_cap(&codes, cap_enforced, req.max_expansion_size, implicit)?;
+            enforce_cap(codes.len(), cap_enforced, req.max_expansion_size, implicit)?;
             return Ok(Computed::Codes(codes));
         };
         let codes = self
             .inline_compose_cache
             .get_or_compute(key, compute)
             .await?;
-        enforce_cap(&codes, cap_enforced, req.max_expansion_size, implicit)?;
-        Ok(Computed::Page(serve_from_cached(&codes, req)))
+        enforce_cap(codes.len(), cap_enforced, req.max_expansion_size, implicit)?;
+        Ok(Computed::Page(codes.page(req)))
     }
 }
 
@@ -5819,7 +5824,7 @@ async fn compose_page_fast_pg(
 /// behaviour). `implicit` toggles the diagnostic message phrasing to match
 /// the prior call-site error texts byte-for-byte.
 fn enforce_cap(
-    codes: &[ExpansionContains],
+    codes: usize,
     cap_enforced: bool,
     max_expansion_size: Option<u32>,
     implicit: bool,
@@ -5828,60 +5833,14 @@ fn enforce_cap(
         return Ok(());
     }
     if let Some(limit) = max_expansion_size {
-        if codes.len() as u64 > u64::from(limit) {
+        if codes as u64 > u64::from(limit) {
             let prefix = if implicit {
                 "Implicit ValueSet expansion"
             } else {
                 "ValueSet expansion"
             };
-            return Err(HtsError::expansion_too_costly(prefix, codes.len(), limit));
+            return Err(HtsError::expansion_too_costly(prefix, codes, limit));
         }
     }
     Ok(())
-}
-
-/// Apply request-level filter (substring on code|display) + offset + count to
-/// a cached, unfiltered code list. Returns a fresh `ExpandResponse` whose
-/// `contains` holds at most `count` entries.
-fn serve_from_cached(codes: &[ExpansionContains], req: &ExpandRequest) -> ExpandResponse {
-    let filter_lower = req.filter.as_deref().map(str::to_lowercase);
-    let offset = req.offset.unwrap_or(0) as usize;
-    let count = req.count.map(|c| c as usize).unwrap_or(usize::MAX);
-
-    if let Some(lower) = filter_lower.as_deref() {
-        // Two-pass: count total matching, then page. Single allocator pass via
-        // an iterator over indices keeps memory bounded by `count`.
-        let mut total: u32 = 0;
-        let mut page: Vec<ExpansionContains> = Vec::new();
-        let mut seen: usize = 0;
-        for c in codes.iter() {
-            let m = c.code.to_lowercase().contains(lower)
-                || c.display
-                    .as_deref()
-                    .map(|d| d.to_lowercase().contains(lower))
-                    .unwrap_or(false);
-            if m {
-                total = total.saturating_add(1);
-                if seen >= offset && page.len() < count {
-                    page.push(c.clone());
-                }
-                seen += 1;
-            }
-        }
-        ExpandResponse {
-            total: Some(total),
-            offset: req.offset,
-            contains: page,
-            warnings: vec![],
-        }
-    } else {
-        let total = codes.len() as u32;
-        let page: Vec<ExpansionContains> = codes.iter().skip(offset).take(count).cloned().collect();
-        ExpandResponse {
-            total: Some(total),
-            offset: req.offset,
-            contains: page,
-            warnings: vec![],
-        }
-    }
 }

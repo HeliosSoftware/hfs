@@ -246,9 +246,11 @@ CREATE TABLE IF NOT EXISTS concept_closure_stale (
     system_id TEXT PRIMARY KEY REFERENCES code_systems(id) ON DELETE CASCADE
 );
 -- Systems whose closure was not built because of its size. Reads that need it
--- are refused instead of answering from an absent or outdated closure.
+-- are refused instead of answering from an absent or outdated closure. It is
+-- not measured again under `row_limit` or less until the system is written.
 CREATE TABLE IF NOT EXISTS concept_closure_refused (
-    system_id TEXT PRIMARY KEY REFERENCES code_systems(id) ON DELETE CASCADE
+    system_id TEXT PRIMARY KEY REFERENCES code_systems(id) ON DELETE CASCADE,
+    row_limit BIGINT NOT NULL
 );
 
 -- ── Bootstrap import ledger ───────────────────────────────────────────────────
@@ -759,31 +761,67 @@ pub(crate) async fn ensure_closure_usable(
     refused.map_or(Ok(()), |row| Err(refused_closure(row.get(0))))
 }
 
-/// Records that the closure of `system_id` was refused. The first time, the
-/// stored expansions go too: any of them may have been answered from the
+/// Records that the closure of `system_id` takes more than `max_rows` rows, in
+/// the transaction that measured it, so that a write in between stays marked
+/// as stale. The first time, the stored expansions go too: any of them may have been answered from the
 /// closure the system had, or as if it had no hierarchy. An expansion that
 /// excludes by hierarchy may hold no concept of the system, so it cannot be
 /// told from the others.
 async fn mark_closure_refused(
-    client: &mut tokio_postgres::Client,
+    tx: &impl tokio_postgres::GenericClient,
     system_id: &str,
+    max_rows: usize,
 ) -> Result<(), HtsError> {
-    let tx = client.transaction().await.map_err(db)?;
-    let marked = tx
+    let row_limit = row_limit(max_rows);
+    let known = tx
         .execute(
-            "INSERT INTO concept_closure_refused (system_id)
-             SELECT id FROM code_systems WHERE id = $1
-             ON CONFLICT DO NOTHING",
-            &[&system_id],
+            "UPDATE concept_closure_refused SET row_limit = $2 WHERE system_id = $1",
+            &[&system_id, &row_limit],
         )
         .await
         .map_err(db)?;
-    if marked > 0 {
+    if known == 0 {
+        tx.execute(
+            "INSERT INTO concept_closure_refused (system_id, row_limit) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+            &[&system_id, &row_limit],
+        )
+        .await
+        .map_err(db)?;
         tx.execute("DELETE FROM value_set_expansions", &[])
             .await
             .map_err(db)?;
     }
-    tx.commit().await.map_err(db)
+    tx.execute(
+        "DELETE FROM concept_closure_stale WHERE system_id = $1",
+        &[&system_id],
+    )
+    .await
+    .map(drop)
+    .map_err(db)
+}
+
+/// `max_rows` as stored in `concept_closure_refused.row_limit`.
+fn row_limit(max_rows: usize) -> i64 {
+    i64::try_from(max_rows).unwrap_or(i64::MAX)
+}
+
+/// [`build_concept_closure_within`] that also records a refusal.
+async fn build_or_refuse_closure(
+    client: &mut tokio_postgres::Client,
+    system_id: &str,
+    max_rows: usize,
+) -> Result<(), HtsError> {
+    let tx = client.transaction().await.map_err(db)?;
+    let built = write_concept_closure(&tx, system_id, max_rows).await;
+    match &built {
+        // Refused before anything was written.
+        Err(HtsError::TooCostly(_)) => mark_closure_refused(&tx, system_id, max_rows).await?,
+        Err(_) => return built,
+        Ok(()) => {}
+    }
+    tx.commit().await.map_err(db)?;
+    built
 }
 
 /// Populate `concept_closure` for every code system that has hierarchy edges
@@ -800,8 +838,8 @@ async fn mark_closure_refused(
 /// the dynamic-shared-memory segment on CI containers with a 64 MB `/dev/shm`
 /// — even when no closure work was actually needed.
 ///
-/// A system refused for the size of its closure is logged, reported in the
-/// result and marked, so that [`ensure_closure_usable`] refuses the reads that
+/// A system refused for the size of its closure, now or before (then it is not
+/// measured again), is logged, reported in the result and marked, so that [`ensure_closure_usable`] refuses the reads that
 /// need it: it cannot keep the server from starting, and the callers that
 /// finish an import turn it into an error.
 pub async fn migrate_concept_closure_pg(
@@ -814,9 +852,13 @@ pub(crate) async fn migrate_concept_closure_within(
     client: &mut tokio_postgres::Client,
     max_rows: usize,
 ) -> Result<ClosureRebuild, HtsError> {
-    let systems_needing_closure: Vec<(String, String)> = client
+    let systems_needing_closure: Vec<(String, String, bool)> = client
         .query(
-            "SELECT cs.id, cs.url || COALESCE('|' || cs.version, '') FROM code_systems cs
+            "SELECT cs.id, cs.url || COALESCE('|' || cs.version, ''),
+                    r.row_limit IS NOT NULL AND r.row_limit >= $1 AND s.system_id IS NULL
+             FROM code_systems cs
+             LEFT JOIN concept_closure_refused r ON r.system_id = cs.id
+             LEFT JOIN concept_closure_stale s ON s.system_id = cs.id
              WHERE (EXISTS (
                        SELECT 1 FROM concept_hierarchy h
                        WHERE  h.system_id = cs.id
@@ -827,28 +869,30 @@ pub(crate) async fn migrate_concept_closure_within(
                        WHERE  c.system_id = cs.id
                        LIMIT  1
                    ))
-                OR EXISTS (
-                       SELECT 1 FROM concept_closure_stale s
-                       WHERE  s.system_id = cs.id
-                   )",
-            &[],
+                OR s.system_id IS NOT NULL
+                OR r.system_id IS NOT NULL",
+            &[&row_limit(max_rows)],
         )
         .await
         .map_err(db)?
         .into_iter()
-        .map(|r| (r.get(0), r.get(1)))
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
         .collect();
 
     let mut outcome = ClosureRebuild::default();
-    for (sid, canonical) in &systems_needing_closure {
-        match build_concept_closure_within(client, sid, max_rows).await {
+    for (sid, canonical, still_refused) in &systems_needing_closure {
+        let built = if *still_refused {
+            Err(refused_closure(canonical))
+        } else {
+            build_or_refuse_closure(client, sid, max_rows).await
+        };
+        match built {
             Err(HtsError::TooCostly(reason)) => {
                 tracing::error!(
                     code_system = %canonical, reason,
                     "Skipping the concept closure; requests that need this code system's \
                      hierarchy index are refused"
                 );
-                mark_closure_refused(client, sid).await?;
                 outcome.refused.push(canonical.clone());
                 continue;
             }
