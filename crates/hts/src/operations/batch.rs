@@ -24,16 +24,17 @@
 //! whole Bundle is refused the same way and the remaining entries do not run.
 //!
 //! At most [`BATCH_SLOTS`] batches run at once, `$batch-validate-code`
-//! included; another one waits for a slot, before its body is read, and is then
-//! refused with `503` / `throttled` (see [`BatchBody`]).  The loop yields to the runtime once per entry, so the request
-//! timeout can end it.
+//! included; another one waits for a slot, before its body is parsed, and is
+//! then refused with `503` / `throttled` (see [`BatchBody`]).  The loop yields
+//! to the runtime once per entry, so the request timeout can end it.
 //!
 //! # FHIR specification
 //! <https://hl7.org/fhir/http.html#transaction>
 
 use axum::{
     Json,
-    extract::{FromRequest, RawQuery, Request, State},
+    body::{Body, Bytes},
+    extract::{FromRequest, RawQuery, Request, State, rejection::JsonRejection},
     http::{HeaderMap, header},
     response::{IntoResponse, Response},
 };
@@ -73,11 +74,11 @@ pub const MAX_BATCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const BATCH_SLOTS: usize = 16;
 
 /// The JSON body of a batch request, `POST /` or `$batch-validate-code`, and
-/// the batch slot it was read in.
+/// the batch slot it was parsed in.
 ///
-/// A parsed body takes several times its size in memory, so the slot is taken
-/// before the body is read: requests waiting for one hold nothing. Keep
-/// `slot` until the batch is answered.
+/// The slot is taken once the body has arrived, so that a slow upload does not
+/// keep it from other batches, and before the body is parsed, which takes
+/// several times its size in memory. Keep `slot` until the batch is answered.
 pub struct BatchBody {
     pub(crate) body: Value,
     pub(crate) slot: OwnedSemaphorePermit,
@@ -87,14 +88,24 @@ impl<B: TerminologyBackend> FromRequest<AppState<B>> for BatchBody {
     type Rejection = Response;
 
     async fn from_request(request: Request, state: &AppState<B>) -> Result<Self, Response> {
+        let (parts, body) = request.into_parts();
+        // `Json` checks the content type first: asked without the body, it
+        // refuses a wrong one before the upload and the wait for a slot.
+        let headers_only = Request::from_parts(parts.clone(), Body::empty());
+        if let Err(wrong @ JsonRejection::MissingJsonContentType(_)) =
+            Json::<Value>::from_request(headers_only, state).await
+        {
+            return Err(wrong.into_response());
+        }
+        let bytes = Bytes::from_request(Request::from_parts(parts, body), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
         let slot = state
             .batch_slots()
             .acquire()
             .await
             .map_err(IntoResponse::into_response)?;
-        let Json(body) = Json::from_request(request, state)
-            .await
-            .map_err(IntoResponse::into_response)?;
+        let Json(body) = Json::from_bytes(&bytes).map_err(IntoResponse::into_response)?;
         Ok(Self { body, slot })
     }
 }
@@ -262,7 +273,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use axum::{Router, body::Body, extract::DefaultBodyLimit, http::Request, routing::post};
+    use axum::{Router, extract::DefaultBodyLimit, routing::post};
     use tower::ServiceExt;
 
     use super::super::batch_validate::vs_batch_validate_handler;
@@ -643,45 +654,59 @@ mod tests {
         assert_eq!(resp.status(), 200);
     }
 
+    /// The slot covers what is expensive, parsing and answering, not the
+    /// upload or a request that its headers already refuse.
     #[tokio::test]
-    async fn a_batch_body_is_read_only_in_a_slot() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
+    async fn a_batch_takes_its_slot_between_the_upload_and_the_parsing() {
         const ROUTES: [&str; 2] = ["/", "/ValueSet/$batch-validate-code"];
+        const JSON: &str = "application/fhir+json";
         let state = make_state().with_batch_slots(1, Duration::from_millis(20));
-        let app = app_of(state.clone()).merge(
-            Router::new()
-                .route(
-                    ROUTES[1],
-                    post(vs_batch_validate_handler::<SqliteTerminologyBackend>),
-                )
-                .with_state(state.clone()),
-        );
-        // The status, and whether the body was read.
-        let send = async |uri: &str, content_type: &str, body: &'static str| {
-            let read = std::sync::Arc::new(AtomicBool::new(false));
-            let reading = read.clone();
-            let body = futures::stream::once(async move {
-                reading.store(true, Ordering::SeqCst);
-                Ok::<_, std::io::Error>(body)
-            });
+        let app = app_of(state.clone())
+            .merge(
+                Router::new()
+                    .route(
+                        ROUTES[1],
+                        post(vs_batch_validate_handler::<SqliteTerminologyBackend>),
+                    )
+                    .with_state(state.clone()),
+            )
+            .layer(DefaultBodyLimit::max(100));
+        let send = |uri: &str, content_type: &str, body: Body| {
             let request = Request::post(uri)
                 .header(header::CONTENT_TYPE, content_type)
-                .body(Body::from_stream(body))
+                .body(body)
                 .unwrap();
-            let resp = app.clone().oneshot(request).await.unwrap();
+            app.clone().oneshot(request)
+        };
+        let status = async |uri: &str, content_type: &str, body: &str| {
+            let resp = send(uri, content_type, body.to_owned().into()).await;
+            let resp = resp.unwrap();
             let retry = resp.headers().contains_key(header::RETRY_AFTER);
             assert_eq!(retry, resp.status() == 503);
-            (resp.status().as_u16(), read.load(Ordering::SeqCst))
+            resp.status().as_u16()
         };
         for uri in ROUTES {
+            // One upload that never ends.
+            let started = std::sync::Arc::new(tokio::sync::Notify::new());
+            let reading = started.clone();
+            let stalled = Body::from_stream(futures::stream::once(async move {
+                reading.notify_one();
+                std::future::pending::<Result<&str, std::io::Error>>().await
+            }));
+            let upload = tokio::spawn(send(uri, JSON, stalled));
+            started.notified().await;
+            assert_eq!(status(uri, JSON, "{}").await, 400, "answered meanwhile");
+            assert!(!upload.is_finished());
+
             let held = state.batch_slots().acquire().await.unwrap();
-            assert_eq!(send(uri, "application/fhir+json", "{}").await, (503, false));
+            assert_eq!(status(uri, JSON, "{}").await, 503);
+            assert_eq!(status(uri, JSON, "{").await, 503, "not parsed yet");
+            assert_eq!(status(uri, "application/xml", "<a/>").await, 415);
+            assert_eq!(status(uri, JSON, &" ".repeat(101)).await, 413);
             drop(held);
-            assert_eq!(send(uri, "application/fhir+json", "{}").await, (400, true));
-            assert_eq!(send(uri, "application/fhir+json", "{").await, (400, true));
-            assert_eq!(send(uri, "application/xml", "<a/>").await, (415, false));
+            assert_eq!(status(uri, JSON, "{").await, 400);
             assert!(state.batch_slots().try_acquire().is_some(), "given back");
+            upload.abort();
         }
     }
 
