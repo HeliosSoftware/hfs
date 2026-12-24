@@ -310,11 +310,19 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     .properties
                     .iter()
                     .any(|p| p == "parent" || p == "child" || p == "inactive");
-            let synth_props = if needs_synth {
+            let mut synth_props = if needs_synth {
                 fetch_synthesised_properties(&conn, &system_id, &req.code, &stored_props)?
             } else {
                 Vec::new()
             };
+            // The description of a parent or child is that code's display,
+            // so it follows `displayLanguage` as the display itself does.
+            if let Some(lang) = req.display_language.as_deref()
+                && synth_props.iter().any(|p| p.description.is_some())
+            {
+                let related = fetch_related_designations(&conn, &system_id, &req.code)?;
+                crate::language::localise_related_descriptions(&mut synth_props, lang, &related);
+            }
 
             let properties = if want_all {
                 let mut out = stored_props;
@@ -368,6 +376,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             // BCP-47-aware (RFC 4647 Lookup): an exact tag wins, then a
             // stored dialect of the requested tag (`de` → `de-CH`), then
             // truncations of the requested tag (`de-DE` → `de`).
+            let code_system_display = display.clone();
             let display = if let Some(lang) = req.display_language.as_deref() {
                 crate::language::best_lang_match_index(
                     lang,
@@ -397,6 +406,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 name: cs_name,
                 version: cs_version,
                 display,
+                code_system_display,
                 definition,
                 properties,
                 designations,
@@ -2132,6 +2142,37 @@ fn fetch_synthesised_properties(
     Ok(out)
 }
 
+/// The language-tagged designations of the parents and children of `code`, as
+/// `(code, language, value)` in stored order.
+fn fetch_related_designations(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    code: &str,
+) -> Result<Vec<(String, Option<String>, String)>, HtsError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT c.code, d.language, d.value
+             FROM concepts c
+             JOIN concept_designations d ON d.concept_id = c.id
+             WHERE c.system_id = ?1
+               AND d.language IS NOT NULL
+               AND c.code IN (
+                   SELECT parent_code FROM concept_hierarchy
+                   WHERE system_id = ?1 AND child_code = ?2
+                   UNION
+                   SELECT child_code FROM concept_hierarchy
+                   WHERE system_id = ?1 AND parent_code = ?2)
+             ORDER BY d.id",
+        )
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    stmt.query_map(rusqlite::params![system_id, code], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .map_err(|e| HtsError::StorageError(e.to_string()))?
+    .map(|r| r.map_err(|e| HtsError::StorageError(e.to_string())))
+    .collect()
+}
+
 /// Fetch all designations for a concept.
 fn fetch_designations(
     conn: &rusqlite::Connection,
@@ -3245,6 +3286,72 @@ mod tests {
         assert_eq!(children[0].value, "CHILD_A");
         assert_eq!(children[0].description.as_deref(), Some("Child A display"));
         assert_eq!(children[1].value, "CHILD_B");
+    }
+
+    #[tokio::test]
+    async fn lookup_display_language_applies_to_parent_and_child_descriptions() {
+        let b = backend();
+        seed_synth(&b);
+        b.pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO concept_designations (concept_id, language, use_system, use_code, value)
+                 VALUES (200, 'es', NULL, NULL, 'Padre'),
+                        (200, 'de', NULL, NULL, 'Eltern'),
+                        (201, 'de', NULL, NULL, 'Mitte'),
+                        (202, 'de-CH', NULL, NULL, 'Kind A'),
+                        (203, 'es', NULL, NULL, 'Hijo B');",
+            )
+            .unwrap();
+
+        let tenant = ctx();
+        let lookup = |language: Option<&str>| {
+            b.lookup(
+                &tenant,
+                LookupRequest {
+                    system: "http://example.org/syn".into(),
+                    code: "MIDDLE".into(),
+                    display_language: language.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+        };
+        let descriptions = |resp: &LookupResponse| -> Vec<(String, Option<String>)> {
+            resp.properties
+                .iter()
+                .filter(|p| p.code == "parent" || p.code == "child")
+                .map(|p| (p.value.clone(), p.description.clone()))
+                .collect()
+        };
+
+        let german = lookup(Some("de")).await.unwrap();
+        assert_eq!(german.display.as_deref(), Some("Mitte"));
+        assert_eq!(
+            german.code_system_display.as_deref(),
+            Some("Middle display")
+        );
+        assert_eq!(
+            descriptions(&german),
+            [
+                ("PARENT".to_string(), Some("Eltern".to_string())),
+                // A stored dialect of the language asked for.
+                ("CHILD_A".to_string(), Some("Kind A".to_string())),
+                // No German designation: the code system's display.
+                ("CHILD_B".to_string(), Some("Child B display".to_string())),
+            ]
+        );
+
+        let plain = lookup(None).await.unwrap();
+        assert_eq!(plain.display, plain.code_system_display);
+        assert_eq!(
+            descriptions(&plain),
+            [
+                ("PARENT".to_string(), Some("Parent display".to_string())),
+                ("CHILD_A".to_string(), Some("Child A display".to_string())),
+                ("CHILD_B".to_string(), Some("Child B display".to_string())),
+            ]
+        );
     }
 
     #[tokio::test]

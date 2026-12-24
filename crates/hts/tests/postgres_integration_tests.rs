@@ -561,6 +561,89 @@ async fn lookup_display_language_preferred() {
 }
 
 #[tokio::test]
+async fn lookup_display_language_applies_to_parent_and_child_descriptions() {
+    let backend = fresh_backend().await;
+    let cs_url = format!("{}cs", base_url!("lkp-rel"));
+    let uid = uuid::Uuid::new_v4().simple().to_string();
+    let bundle = serde_json::json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [{
+            "resource": {
+                "resourceType": "CodeSystem",
+                "id": format!("cs-{uid}"),
+                "url": cs_url,
+                "language": "en",
+                "version": "1.0",
+                "status": "active",
+                "content": "complete",
+                "concept": [{
+                    "code": "parent",
+                    "display": "Parent",
+                    "designation": [
+                        {"language": "es", "value": "Padre"},
+                        {"language": "de", "value": "Eltern"}
+                    ],
+                    "concept": [{
+                        "code": "middle",
+                        "display": "Middle",
+                        "designation": [{"language": "de", "value": "Mitte"}],
+                        "concept": [
+                            {
+                                "code": "child-a",
+                                "display": "Child A",
+                                "designation": [{"language": "de-CH", "value": "Kind A"}]
+                            },
+                            {
+                                "code": "child-b",
+                                "display": "Child B",
+                                "designation": [{"language": "es", "value": "Hijo B"}]
+                            }
+                        ]
+                    }]
+                }]
+            }
+        }]
+    });
+    backend
+        .import_bundle(&ctx(), &serde_json::to_vec(&bundle).unwrap())
+        .await
+        .expect("Seed import should succeed");
+
+    let resp = CodeSystemOperations::lookup(
+        &backend,
+        &ctx(),
+        LookupRequest {
+            system: cs_url,
+            code: "middle".into(),
+            display_language: Some("de".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(resp.display.as_deref(), Some("Mitte"));
+    assert_eq!(resp.code_system_display.as_deref(), Some("Middle"));
+    let descriptions: Vec<(&str, Option<&str>)> = resp
+        .properties
+        .iter()
+        .filter(|p| p.code == "parent" || p.code == "child")
+        .map(|p| (p.value.as_str(), p.description.as_deref()))
+        .collect();
+    assert_eq!(
+        descriptions,
+        [
+            ("parent", Some("Eltern")),
+            // A stored dialect of the language asked for.
+            ("child-a", Some("Kind A")),
+            // No German designation: the code system's display.
+            ("child-b", Some("Child B")),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn lookup_unknown_system_returns_not_found() {
     let backend = fresh_backend().await;
 

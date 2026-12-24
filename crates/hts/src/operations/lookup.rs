@@ -306,7 +306,10 @@ async fn process_lookup_inner<B: TerminologyBackend>(
             .ok()
             .flatten()
     };
-    if let (Some(lang), Some(disp)) = (cs_language.as_deref(), resp.display.clone()) {
+    // The row is the code system's own display, which is not `resp.display`
+    // once `displayLanguage` has selected a designation for that.
+    let own_display = resp.code_system_display.clone().or(resp.display.clone());
+    if let (Some(lang), Some(disp)) = (cs_language.as_deref(), own_display) {
         let already = resp
             .designations
             .iter()
@@ -840,6 +843,82 @@ mod tests {
         let params = json["parameter"].as_array().unwrap();
         let display_param = params.iter().find(|p| p["name"] == "display").unwrap();
         assert_eq!(display_param["valueString"], "Alpha Bêta Charlie");
+    }
+
+    /// The code system's own display is a designation in the code system's
+    /// language. `displayLanguage` changes `display`, not that designation.
+    #[tokio::test]
+    async fn lookup_display_language_keeps_the_code_system_display_as_a_designation() {
+        // A url of its own: the code system language is cached per url for
+        // the whole process.
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO code_systems
+                     (id, url, version, name, status, content, resource_json,
+                      created_at, updated_at)
+                 VALUES ('own', 'http://example.org/cs-own-display', '1.0', 'Own',
+                         'active', 'complete', '{\"language\":\"en\"}',
+                         '2024-01-01', '2024-01-01');
+                 INSERT INTO concepts (id, system_id, code, display)
+                 VALUES (1, 'own', 'ABC', 'Alpha Beta Charlie');
+                 INSERT INTO concept_designations (concept_id, language, use_system, use_code, value)
+                 VALUES (1, 'fr', NULL, NULL, 'Alpha Bêta Charlie');",
+            )
+            .unwrap();
+        let state = AppState::new(backend);
+        let app = Router::new()
+            .route(
+                "/CodeSystem/$lookup",
+                post(lookup_handler::<SqliteTerminologyBackend>),
+            )
+            .with_state(state);
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "system", "valueUri": "http://example.org/cs-own-display"},
+                {"name": "code", "valueCode": "ABC"},
+                {"name": "displayLanguage", "valueCode": "fr"}
+            ]
+        });
+        let json = body_json(post_json(app, "/CodeSystem/$lookup", body).await).await;
+        let params = json["parameter"].as_array().unwrap();
+        let display = params.iter().find(|p| p["name"] == "display").unwrap();
+        assert_eq!(display["valueString"], "Alpha Bêta Charlie");
+
+        let part = |p: &Value, name: &str| -> Option<String> {
+            p["part"]
+                .as_array()?
+                .iter()
+                .find(|x| x["name"] == name)
+                .and_then(|x| {
+                    x["valueCode"]
+                        .as_str()
+                        .or(x["valueString"].as_str())
+                        .map(str::to_string)
+                })
+        };
+        let designations: Vec<(Option<String>, Option<String>)> = params
+            .iter()
+            .filter(|p| p["name"] == "designation")
+            .map(|p| (part(p, "language"), part(p, "value")))
+            .collect();
+        assert_eq!(
+            designations,
+            [
+                (
+                    Some("fr".to_string()),
+                    Some("Alpha Bêta Charlie".to_string())
+                ),
+                (
+                    Some("en".to_string()),
+                    Some("Alpha Beta Charlie".to_string())
+                ),
+            ]
+        );
     }
 
     /// A realistic browser header carries a region-qualified primary tag

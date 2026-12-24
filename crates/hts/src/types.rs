@@ -90,6 +90,11 @@ pub struct LookupResponse {
     pub name: String,
     pub version: Option<String>,
     pub display: Option<String>,
+    /// The display the code system itself gives the code, in the code
+    /// system's language. `display` differs from it when `displayLanguage`
+    /// selected a designation.
+    #[serde(default)]
+    pub code_system_display: Option<String>,
     /// Optional concept definition text — surfaced as a top-level
     /// `definition` parameter in the FHIR Parameters response.
     #[serde(default)]

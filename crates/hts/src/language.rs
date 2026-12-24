@@ -64,6 +64,32 @@ pub(crate) fn lang_matches(requested: &str, stored: &str) -> bool {
     lang_match_rank(requested, stored).is_some()
 }
 
+/// Give the `parent` and `child` properties of a `$lookup` the display of the
+/// code they name in the language `requested`, where that code has a
+/// designation in it. `designations` are `(code, language, value)` rows of the
+/// named codes, in stored order. A property whose code has no matching
+/// designation keeps the description it has.
+pub(crate) fn localise_related_descriptions(
+    properties: &mut [crate::types::PropertyValue],
+    requested: &str,
+    designations: &[(String, Option<String>, String)],
+) {
+    for property in properties
+        .iter_mut()
+        .filter(|p| matches!(p.code.as_str(), "parent" | "child"))
+    {
+        let of_code = || {
+            designations
+                .iter()
+                .filter(|(code, ..)| *code == property.value)
+        };
+        let best = best_lang_match_index(requested, of_code().map(|(_, lang, _)| lang.as_deref()));
+        if let Some((.., value)) = best.and_then(|idx| of_code().nth(idx)) {
+            property.description = Some(value.clone());
+        }
+    }
+}
+
 /// Index of the best-matching language among `langs` for `requested`, or
 /// `None` when nothing matches. Ties keep the earliest item, so callers that
 /// order designations preferred-first retain that preference.
@@ -85,6 +111,48 @@ pub(crate) fn best_lang_match_index<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn related_descriptions_take_the_best_designation_of_their_own_code() {
+        let property =
+            |code: &str, value: &str, description: Option<&str>| crate::types::PropertyValue {
+                code: code.into(),
+                value_type: "code".into(),
+                value: value.into(),
+                description: description.map(str::to_string),
+            };
+        let mut properties = vec![
+            property("parent", "p", Some("Parent")),
+            property("child", "a", Some("Child A")),
+            property("child", "b", None),
+            // Not a related code: the value is not looked up.
+            property("status", "p", None),
+        ];
+        let row = |code: &str, lang: Option<&str>, value: &str| {
+            (
+                code.to_string(),
+                lang.map(str::to_string),
+                value.to_string(),
+            )
+        };
+        let designations = [
+            row("p", Some("de-CH"), "Eltern (CH)"),
+            row("p", Some("de"), "Eltern"),
+            row("p", Some("es"), "Padre"),
+            row("a", Some("es"), "Hijo A"),
+            row("a", None, "untagged"),
+            row("b", Some("de-CH"), "Kind B"),
+        ];
+        localise_related_descriptions(&mut properties, "de", &designations);
+        let descriptions: Vec<_> = properties
+            .iter()
+            .map(|p| p.description.as_deref())
+            .collect();
+        assert_eq!(
+            descriptions,
+            [Some("Eltern"), Some("Child A"), Some("Kind B"), None]
+        );
+    }
 
     #[test]
     fn exact_match_is_best() {

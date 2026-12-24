@@ -143,8 +143,16 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // Per FHIR spec, property="*" is the wildcard meaning "include
         // every property the concept has".
         let want_all = req.properties.is_empty() || req.properties.iter().any(|p| p == "*");
-        let synth_props =
+        let mut synth_props =
             fetch_synthesised_properties(&client, &system_id, &req.code, &stored_props).await?;
+        // The description of a parent or child is that code's display, so it
+        // follows `displayLanguage` as the display itself does.
+        if let Some(lang) = req.display_language.as_deref()
+            && synth_props.iter().any(|p| p.description.is_some())
+        {
+            let related = fetch_related_designations(&client, &system_id, &req.code).await?;
+            crate::language::localise_related_descriptions(&mut synth_props, lang, &related);
+        }
         let properties = if want_all {
             let mut out = stored_props;
             out.extend(synth_props);
@@ -198,6 +206,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // Matching is BCP-47-aware (RFC 4647 Lookup): an exact tag wins,
         // then a stored dialect of the requested tag (`de` → `de-CH`), then
         // truncations of the requested tag (`de-DE` → `de`).
+        let code_system_display = display.clone();
         let display = if let Some(lang) = req.display_language.as_deref() {
             crate::language::best_lang_match_index(
                 lang,
@@ -226,6 +235,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             name: cs_name,
             version: cs_version,
             display,
+            code_system_display,
             definition,
             properties,
             designations,
@@ -1766,6 +1776,37 @@ async fn fetch_synthesised_properties(
     }
 
     Ok(out)
+}
+
+/// The language-tagged designations of the parents and children of `code`, as
+/// `(code, language, value)` in stored order.
+async fn fetch_related_designations(
+    client: &tokio_postgres::Client,
+    system_id: &str,
+    code: &str,
+) -> Result<Vec<(String, Option<String>, String)>, HtsError> {
+    let rows = client
+        .query(
+            "SELECT c.code, d.language, d.value
+             FROM concepts c
+             JOIN concept_designations d ON d.concept_id = c.id
+             WHERE c.system_id = $1
+               AND d.language IS NOT NULL
+               AND c.code IN (
+                   SELECT parent_code FROM concept_hierarchy
+                   WHERE system_id = $1 AND child_code = $2
+                   UNION
+                   SELECT child_code FROM concept_hierarchy
+                   WHERE system_id = $1 AND parent_code = $2)
+             ORDER BY d.id",
+            &[&system_id, &code],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect())
 }
 
 /// Fetch all designations for a concept.
