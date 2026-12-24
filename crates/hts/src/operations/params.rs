@@ -21,6 +21,9 @@ use crate::error::HtsError;
 
 /// Validate that `body` is a FHIR Parameters resource and return its
 /// `parameter` array (empty vec if the field is absent).
+///
+/// Refuses, with [`HtsError::UnknownModifier`], a `Parameters` resource with
+/// unknown `implicitRules` or with a `modifierExtension` on a parameter.
 pub fn extract_parameter_array(body: &Value) -> Result<Vec<Value>, HtsError> {
     match body.get("resourceType").and_then(|v| v.as_str()) {
         Some("Parameters") => {}
@@ -33,6 +36,11 @@ pub fn extract_parameter_array(body: &Value) -> Result<Vec<Value>, HtsError> {
         }
     }
 
+    // The request itself may carry something that changes its meaning.
+    if let Some(refusal) = crate::modifiers::find_parameters_refusal(body) {
+        return Err(refusal.into());
+    }
+
     let arr = body
         .get("parameter")
         .and_then(|v| v.as_array())
@@ -40,6 +48,23 @@ pub fn extract_parameter_array(body: &Value) -> Result<Vec<Value>, HtsError> {
         .unwrap_or_default();
 
     Ok(arr)
+}
+
+/// The `parameter` array of the optional body of an instance-level operation.
+///
+/// A body that is absent or is not a `Parameters` resource contributes no
+/// parameters, as these routes have always treated it. A `Parameters`
+/// resource the server must not use is still refused.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::UnknownModifier`].
+pub fn optional_parameter_array(body: Option<&Value>) -> Result<Vec<Value>, HtsError> {
+    match body.map(extract_parameter_array) {
+        Some(Ok(params)) => Ok(params),
+        Some(Err(refused @ HtsError::UnknownModifier(..))) => Err(refused),
+        Some(Err(_)) | None => Ok(Vec::new()),
+    }
 }
 
 /// Longest scalar an operation parameter may carry, in bytes: a parameter

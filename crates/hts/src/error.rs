@@ -21,6 +21,7 @@
 //! | [`PreconditionFailed`] | 412 | `conflict` | `conflict` |
 //! | [`TooCostly`] | 422 | `too-costly` | `too-costly` |
 //! | [`Busy`] | 503 | `throttled` | `throttled` |
+//! | [`UnknownModifier`] | 422 | `business-rule` | `vs-invalid` (ValueSet modifier extension) or none |
 //!
 //! [`NotFound`]: HtsError::NotFound
 //! [`Gone`]: HtsError::Gone
@@ -34,6 +35,7 @@
 //! [`PreconditionFailed`]: HtsError::PreconditionFailed
 //! [`TooCostly`]: HtsError::TooCostly
 //! [`Busy`]: HtsError::Busy
+//! [`UnknownModifier`]: HtsError::UnknownModifier
 
 use axum::{
     Json,
@@ -120,6 +122,13 @@ pub enum HtsError {
     /// `Retry-After` header and FHIR issue code `throttled`.
     #[error("Server busy: {0}")]
     Busy(String),
+
+    /// The operation would use a resource that carries a modifier extension
+    /// or implicit rules this server does not understand (see
+    /// [`crate::modifiers`]). Carries the finding and its message. Maps to
+    /// HTTP 422 with FHIR issue code `business-rule`.
+    #[error("{1}")]
+    UnknownModifier(Box<crate::modifiers::Refusal>, String),
 }
 
 /// The text a response carries in place of the message of an
@@ -153,7 +162,8 @@ impl HtsError {
             | HtsError::Conflict(msg)
             | HtsError::PreconditionFailed(msg)
             | HtsError::TooCostly(msg)
-            | HtsError::Busy(msg) => msg,
+            | HtsError::Busy(msg)
+            | HtsError::UnknownModifier(_, msg) => msg,
         }
     }
 
@@ -183,6 +193,39 @@ impl HtsError {
     }
 }
 
+/// The OperationOutcome for [`HtsError::UnknownModifier`], in the shape the
+/// tx-ecosystem IG's `modifiers` and `implicit-rules` suites expect: issue
+/// code `business-rule`, the message id, the path of the element as
+/// `location` and `expression`, and a tx-issue-type coding only where
+/// [`crate::modifiers::Refusal::tx_issue_type`] has one.
+pub(crate) fn unknown_modifier_outcome(
+    refusal: &crate::modifiers::Refusal,
+    message: &str,
+) -> serde_json::Value {
+    let mut details = json!({ "text": message });
+    if let Some(code) = refusal.tx_issue_type() {
+        details["coding"] = json!([{
+            "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+            "code": code,
+        }]);
+    }
+    json!({
+        "resourceType": "OperationOutcome",
+        "issue": [{
+            "extension": [{
+                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                "valueString": refusal.message_id(),
+            }],
+            "severity": "error",
+            "code": "business-rule",
+            "details": details,
+            "diagnostics": message,
+            "location": [refusal.path],
+            "expression": [refusal.path],
+        }]
+    })
+}
+
 impl HtsError {
     /// The HTTP status this error is answered with.
     pub fn status_code(&self) -> StatusCode {
@@ -196,7 +239,9 @@ impl HtsError {
             HtsError::Internal(_) | HtsError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             HtsError::Conflict(_) => StatusCode::CONFLICT,
             HtsError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
-            HtsError::TooCostly(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            HtsError::TooCostly(_) | HtsError::UnknownModifier(..) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             HtsError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -234,6 +279,9 @@ impl HtsError {
                 }]
             });
         }
+        if let HtsError::UnknownModifier(refusal, msg) = self {
+            return unknown_modifier_outcome(refusal, msg);
+        }
 
         let diagnostics = self.client_message();
 
@@ -252,7 +300,9 @@ impl HtsError {
             HtsError::VsInvalid(_) => ("invalid", "vs-invalid"),
             HtsError::Internal(_) | HtsError::StorageError(_) => ("exception", "exception"),
             HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => ("conflict", "conflict"),
-            HtsError::TooCostly(_) => unreachable!("handled above"),
+            HtsError::TooCostly(_) | HtsError::UnknownModifier(..) => {
+                unreachable!("handled above")
+            }
             HtsError::Busy(_) => ("throttled", "throttled"),
         };
 

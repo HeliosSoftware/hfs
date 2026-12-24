@@ -1227,6 +1227,35 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         Ok(out)
     }
 
+    async fn refused_resources(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<Arc<crate::modifiers::RefusedIndex>, HtsError> {
+        let pool = self.pool.clone();
+        self.refused_index
+            .get_or_load(move || async move {
+                let client = pool.get().await.map_err(|e| {
+                    HtsError::StorageError(format!("Pool error: {}", error_chain(&e)))
+                })?;
+                super::use_refusal::load(&client).await
+            })
+            .await
+    }
+
+    async fn value_set_references(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HtsError> {
+        self.refused_index.count_reference_statement();
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        super::use_refusal::value_set_references(&client, urls).await
+    }
+
     async fn supplement_target(
         &self,
         _ctx: &TenantContext,
@@ -1290,6 +1319,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             "SELECT url, version, resource_json->>'supplements' \
              FROM code_systems \
              WHERE content = 'supplement' \
+               AND (use_refusal IS NULL OR use_refusal = '') \
                AND resource_json @> jsonb_build_object('extension', jsonb_build_array( \
                        jsonb_build_object('url', $1::text, 'valueBoolean', true))) \
              ORDER BY url, {}",

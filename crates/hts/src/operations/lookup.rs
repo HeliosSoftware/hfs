@@ -186,6 +186,7 @@ async fn process_lookup_selected<B: TerminologyBackend>(
     instance: Option<&ResourceIdentity>,
 ) -> Result<Value, HtsError> {
     super::params::ensure_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(state, &params).await?;
     // `system=X|V` is looked up as `system=X` + `version=V` (#2122). Done
     // before the cache key so both spellings share one entry.
     if instance.is_none() {
@@ -722,9 +723,7 @@ pub async fn lookup_by_id_post<B: TerminologyBackend>(
         .resource_identity_by_id("CodeSystem", &id)?
         .ok_or_else(|| HtsError::NotFound(format!("CodeSystem/{id}")))?;
 
-    let raw_params = body
-        .and_then(|Json(v)| extract_parameter_array(&v).ok())
-        .unwrap_or_default();
+    let raw_params = super::params::optional_parameter_array(body.as_ref().map(|Json(v)| v))?;
     let mut params = inject_instance(raw_params, &instance);
     let language_from_header = inject_display_language(&headers, &mut params);
     let value = process_lookup_selected(&state, params, Some(&instance)).await?;

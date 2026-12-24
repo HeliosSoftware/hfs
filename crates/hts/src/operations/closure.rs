@@ -258,6 +258,7 @@ pub async fn closure_handler<B: TerminologyBackend>(
 ) -> Result<Response, HtsError> {
     let params = extract_parameter_array(&body)?;
     super::params::ensure_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(&state, &params).await?;
     let req = closure_request(&params)?;
 
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());

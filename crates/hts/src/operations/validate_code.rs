@@ -2286,6 +2286,7 @@ pub(crate) async fn process_validate_code<B: TerminologyBackend>(
     mut params: Vec<Value>,
 ) -> Result<Value, HtsError> {
     super::params::ensure_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(state, &params).await?;
     // `url=X|V` (or the `system` alias) is validated as `X` + `version=V`
     // (#2122). Done before the cache key so both spellings share one entry.
     split_versioned_canonical(&mut params, "url", "version");
@@ -4444,6 +4445,7 @@ async fn process_vs_validate_code_selected<B: TerminologyBackend>(
     instance: Option<&Value>,
 ) -> Result<Value, HtsError> {
     super::params::ensure_value_set_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(state, &params).await?;
     // ── Handler-level response cache (VS path) ───────────────────────────────
     // The VS validate-code handler is dominated by pre-call helpers that hit
     // the DB even when no work is needed:
@@ -6660,9 +6662,7 @@ pub async fn vs_validate_by_id_post<B: TerminologyBackend>(
         .resource_by_id("ValueSet", &id)?
         .ok_or_else(|| HtsError::NotFound(format!("ValueSet/{id}")))?;
 
-    let raw_params = body
-        .and_then(|Json(v)| extract_parameter_array(&v).ok())
-        .unwrap_or_default();
+    let raw_params = super::params::optional_parameter_array(body.as_ref().map(|Json(v)| v))?;
     let mut params = instance_validate_params(raw_params, &instance)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(

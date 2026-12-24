@@ -608,6 +608,128 @@ The PostgreSQL pool holds 32 connections. A ValueSet expansion that no cache ans
 | $translate (instance) | GET/POST | `/ConceptMap/{id}/$translate` |
 | $closure | POST | `/$closure`, `/ConceptMap/$closure` |
 
+### Modifier extensions and implicit rules
+
+A `modifierExtension` changes the meaning of the element that carries it, and
+`implicitRules` may change the meaning of anything in a resource. HTS
+understands no modifier extension, and one set of implicit rules:
+`https://hl7.org/fhir/implicit-rules/omitted-mandatory-interversion-code`.
+A CodeSystem, ValueSet, ConceptMap or request `Parameters` that carries
+anything else of either kind is not used by an operation: the operation that
+names it is refused, and an operation that would have picked it on its own
+leaves it out. The cases this does not cover yet are listed at the end of
+this section.
+
+The operation is refused with **422 Unprocessable Entity** and an
+`OperationOutcome` whose issue has code `business-rule`, the path of the
+element in `expression` and `location` (`ValueSet.compose.include[0].filter[0]`,
+`CodeSystem.implicitRules`, `Parameters.parameter[2]`), the URL of the
+extension or of the rules in `details.text`, and a message id such as
+`VALUESET_MODIFIER_EXTENSION_UNKNOWN` or `CODESYSTEM_IMPLICIT_RULES_UNKNOWN`.
+A modifier extension in a ValueSet also carries the `vs-invalid` tx-issue-type.
+The first finding is reported: `implicitRules` before modifier extensions,
+then in document order.
+
+What counts as use:
+
+- The request's `Parameters` resource: its `implicitRules`, and a
+  `modifierExtension` on any parameter or part, whether or not the operation
+  defines that parameter.
+- A resource in a parameter other than `tx-resource` (`valueSet`,
+  `codeSystem`, …): always.
+- A `tx-resource`, or a stored resource, whose canonical URL the request
+  names: in a parameter that carries a canonical, in an instance route's own
+  resource, or in a resource that is itself used, for example the code
+  system and the value sets a `compose` includes.
+- What a stored ValueSet the request names references in turn: the systems
+  and value sets of its `compose`, and the canonicals of its root extensions,
+  such as the supplement a `valueset-supplement` extension requires. The
+  references are followed from ValueSet to ValueSet for 32 levels, far more
+  than an expansion follows imports. A request that reaches more than 10,000
+  stored value sets this way is refused with 422 `too-costly`, because it
+  could not be checked; the names a request sends do not count, only value
+  sets the store holds.
+
+A parameter carries a canonical when its value is a `valueUri`,
+`valueCanonical` or `valueUrl`, a `Coding` or `CodeableConcept` (its
+systems), or when it is one of the parameters that name a resource and
+arrives as a string, as it does in a query: `url`, `system`, `valueSet`,
+`useSupplement`, `conceptMap`, `source`, `target`, `sourceSystem`,
+`targetSystem` (and `targetsystem`), `context`, `system-version`,
+`check-system-version`, `force-system-version` and
+`default-valueset-version`. Other text is not a reference, so `filter=` or
+`display=` may equal the URL of a refused resource.
+
+A `$translate` that names no ConceptMap (`url`, or an instance route)
+searches the maps the server holds for the source and target. A refused map
+is left out of that search, in both directions, and the other maps answer as
+before: the request named no map, so there is none to refuse it for, and the
+answers of the usable maps do not depend on the one left out. Named by `url`
+or by id, the same map is refused with the 422 above.
+
+A global CodeSystem supplement is the other resource the server picks on its
+own (see "CodeSystem supplements"). A refused one is not applied, and the
+code system it supplements answers without it; named by `useSupplement` or
+by a `valueset-supplement` extension, it refuses the request.
+
+A `tx-resource` that travels with the request and is not named is ignored.
+A reference `url|version` selects that version; a reference without a version
+matches every stored version of the URL, so one refused version of a canonical
+refuses requests that do not pin another. HTS reads `tx-resource` ValueSets
+only, but it refuses a named `tx-resource` CodeSystem or ConceptMap all the
+same: answering from the stored copy would ignore what the client supplied.
+
+Storing is not use. `POST`, `PUT`, `POST /import`, `hts import` and the
+bootstrap sync accept these resources, and read, version read and search
+return them unchanged, so a server can hold content it cannot interpret. Each
+write records the verdict in the `use_refusal` column of `code_systems`,
+`value_sets` and `concept_maps`.
+
+Cost of the check. Operations consult an in-process index of the refused
+rows. A write drops it, and the next request reads it again with one
+statement over three partial indexes that hold only the refused rows;
+requests that arrive meanwhile wait for that one read, which is not
+abandoned if the request that started it times out. While nothing in the
+store is refused, a request runs no other statement for the check. Once
+something is, a request also asks what the stored ValueSets it names
+reference: one statement per level of ValueSets, whatever the number of
+refused resources or of ValueSets that depend on them. The answers are kept
+until the next write, so a repeated request runs none. What is kept is
+bounded at 8 MiB per server whatever requests send: a name longer than 2 KB
+is not kept, and the memo is emptied when it is full. It is only a cache;
+a request never depends on finding in it what it or another request put
+there. Like the other in-process caches, the index of one server does not see
+a write made through another process until that server writes or restarts.
+
+First start after the upgrade. A database from before the `use_refusal`
+column gets the column and two partial indexes per table, and every stored
+resource is assessed once, 500 rows at a time. A resource whose JSON
+mentions neither `modifierExtension` nor `implicitRules` is settled inside
+the database; the others are read one at a time and scanned as text without
+building the document. Reading such a resource and writing its row back
+still takes a few times the size of its JSON for a moment (about 330 MB
+above the normal start for a 74 MB CodeSystem on SQLite), so give the first
+start that much room when the store holds very large flagged resources. The
+start takes as long as one pass over the stored
+resource JSON (seconds for a typical store, longer with full SNOMED CT or
+LOINC resources kept as JSON); later starts find nothing to do through an
+index. On PostgreSQL, start one instance of the new version first and let it
+finish before the others: adding the column and the indexes takes a short
+exclusive lock on each table, waits at most 3 seconds at a time for it (so
+requests of running servers are not queued behind it for longer), retries
+for about a minute and a half, and then fails the start with an error that
+says which table was busy. Nothing is left half done; start it again.
+
+Not covered yet:
+
+- Not every path honors the version a request selects: one refused version
+  of a canonical can take its other versions out of use (#4189).
+- A CodeSystem reached through a VCL expression or through
+  `CodeSystem.valueSet` is used even when it is refused, and `implicitRules`
+  inside a `contained` resource is not checked (#4190).
+- A server from before this check that rewrites a resource (rollback, rolling
+  upgrade) leaves the earlier verdict in place; it is not reassessed (#4191).
+
 ### CRUD & Search
 
 | Interaction | Method | URL |

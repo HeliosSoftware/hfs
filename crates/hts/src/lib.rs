@@ -46,6 +46,7 @@ pub mod ecl;
 pub mod error;
 pub mod import;
 pub(crate) mod language;
+pub mod modifiers;
 pub mod operations;
 pub mod server;
 pub mod snomed_edition;

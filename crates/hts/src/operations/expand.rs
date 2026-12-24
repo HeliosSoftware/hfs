@@ -2002,6 +2002,7 @@ async fn process_expand_target<B: TerminologyBackend>(
     instance: Option<&InstanceValueSet>,
 ) -> Result<Bytes, HtsError> {
     super::params::ensure_value_set_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(state, &params).await?;
     // A VCL implicit-ValueSet `url` becomes an inline `valueSet` before any
     // cache key is computed, so the keys hash the translated body and the
     // `url|version` split / negative cache never see the VCL expression.
@@ -4952,9 +4953,7 @@ pub async fn expand_by_id_post<B: TerminologyBackend>(
         .resource_by_id("ValueSet", &id)?
         .ok_or_else(|| HtsError::NotFound(format!("ValueSet/{id}")))?;
 
-    let raw_params = body
-        .and_then(|Json(v)| extract_parameter_array(&v).ok())
-        .unwrap_or_default();
+    let raw_params = super::params::optional_parameter_array(body.as_ref().map(|Json(v)| v))?;
     let mut params = instance_expand_params(raw_params, &resource)?;
     let instance = InstanceValueSet { id, resource };
     inject_accept_language(&headers, &mut params);

@@ -77,6 +77,7 @@ pub(crate) async fn process_translate<B: TerminologyBackend>(
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
     super::params::ensure_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(state, &params).await?;
     // R4 names: `code`, `system`. R5 names: `sourceCode`, `sourceSystem`,
     // `targetCode`, `targetSystem`. Accept either form.
     let mut source_code =
@@ -290,9 +291,7 @@ pub async fn translate_by_id_post<B: TerminologyBackend>(
         .resource_url_by_id("ConceptMap", &id)
         .ok_or_else(|| HtsError::NotFound(format!("ConceptMap/{id}")))?;
 
-    let raw_params = body
-        .and_then(|Json(v)| extract_parameter_array(&v).ok())
-        .unwrap_or_default();
+    let raw_params = super::params::optional_parameter_array(body.as_ref().map(|Json(v)| v))?;
     Ok(fhir_respond(
         process_translate(&state, inject_url(raw_params, url)).await?,
         format,
