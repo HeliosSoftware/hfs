@@ -1710,6 +1710,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
             .and_then(|v| v.get("inactive").and_then(|b| b.as_bool()))
             == Some(false);
+        let in_value_set_definition = found.is_some();
         let found = if compose_inactive_false {
             match found {
                 Some(c) => {
@@ -1724,6 +1725,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         } else {
             found
         };
+        // The value set selects the code and leaves it out only because it
+        // is inactive.
+        let left_out_as_inactive = in_value_set_definition && found.is_none();
 
         let system_for_msg: Option<String> = req
             .system
@@ -1816,7 +1820,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             None
         };
 
-        finish_validate_code_response(
+        let mut response = finish_validate_code_response(
             found,
             &req.code,
             &url,
@@ -1834,7 +1838,11 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             cs_is_fragment,
             cs_display_lookup.as_deref(),
             normalized_code.as_deref(),
-        )
+        )?;
+        if inactive_in_cs && !left_out_as_inactive {
+            crate::backends::forget_not_active_rule(&mut response);
+        }
+        Ok(response)
     }
 
     async fn count(
@@ -3107,7 +3115,16 @@ async fn apply_compose_filters_pg(
         // `query_property_in` / `is_concept_prop`.
         let is_concept_prop = property == "concept" || property == "code";
 
+        // Filters on a property with a built-in meaning, and `exists`
+        // filters: one statement each (see `backends::known_properties`).
+        let known_matches = match known_filter_predicate_pg(client, system_id, property, op, value)
+            .await?
+        {
+            Some(predicate) => Some(pg_filter_known_property(client, system_id, &predicate).await?),
+            None => None,
+        };
         let matches: Vec<(String, Option<String>)> = match op {
+            _ if known_matches.is_some() => known_matches.unwrap_or_default(),
             "in" if is_concept_prop => pg_filter_code_in(client, system_id, value, true).await?,
             "not-in" if is_concept_prop => {
                 pg_filter_code_in(client, system_id, value, false).await?
@@ -3178,8 +3195,7 @@ async fn apply_compose_filters_pg(
             // `generalizes`: the concept itself plus all of its ancestors.
             "generalizes" => pg_filter_generalizes(client, system_url, system_id, value).await?,
             other => {
-                // TODO: parity — SQLite also handles exists. Treat unknown
-                // ops as the empty set so the
+                // Treat unknown ops as the empty set so the
                 // include collapses (rather than panicking or accidentally
                 // returning every concept).
                 tracing::warn!(
@@ -3234,6 +3250,84 @@ async fn apply_compose_filters_pg(
     Ok(Some(out))
 }
 
+use crate::backends::known_properties::{self, KnownPropertyCodes, Probe, PropertyPredicate};
+
+/// The property codes a filter that compares stored values reads: the code
+/// the filter names, and the local codes declared with a uri ending in
+/// `#<property>`. The named code is always one of them - a code system that
+/// declares `notSelectable` with a uri of its own still filters on it.
+async fn literal_property_codes(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    property: &str,
+) -> Vec<String> {
+    let mut codes = cs_property_local_codes(client, system_url, property).await;
+    if !codes.iter().any(|c| c == property) {
+        codes.insert(0, property.to_string());
+    }
+    codes
+}
+
+/// The predicate for a filter that `backends::known_properties` answers, or
+/// `None` for every other filter. Mirrors SQLite's `known_filter_predicate`:
+/// the property declarations are read only for a filter that names one of the
+/// built-in properties.
+async fn known_filter_predicate_pg(
+    client: &tokio_postgres::Client,
+    system_id: &str,
+    property: &str,
+    op: &str,
+    value: &str,
+) -> Result<Option<PropertyPredicate>, HtsError> {
+    if !known_properties::filter_may_apply(property, op) {
+        return Ok(None);
+    }
+    let codes = if known_properties::filter_needs_declarations(property) {
+        let declared: Option<serde_json::Value> = client
+            .query_opt(
+                "SELECT resource_json -> 'property' FROM code_systems WHERE id = $1",
+                &[&system_id],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+            .and_then(|row| row.get::<_, Option<serde_json::Value>>(0));
+        KnownPropertyCodes::from_declarations(declared.as_ref())
+    } else {
+        KnownPropertyCodes::default()
+    };
+    PropertyPredicate::new(&codes, property, op, value)
+}
+
+/// The concepts of `system_id` that `predicate` selects, in one statement.
+/// Like [`pg_filter_property_eq`], it reads the concepts that have a property
+/// from `idx_props_property_value` instead of probing every concept of the
+/// system.
+async fn pg_filter_known_property(
+    client: &tokio_postgres::Client,
+    system_id: &str,
+    predicate: &PropertyPredicate,
+) -> Result<Vec<(String, Option<String>)>, HtsError> {
+    let mut texts: Vec<String> = vec![system_id.to_string()];
+    let condition = predicate.sql("c.id", Probe::Sets, &mut |value| {
+        texts.push(value.to_string());
+        format!("${}", texts.len())
+    });
+    let sql =
+        format!("SELECT c.code, c.display FROM concepts c WHERE c.system_id = $1 AND {condition}");
+    let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = texts
+        .iter()
+        .map(|t| t as &(dyn tokio_postgres::types::ToSql + Sync))
+        .collect();
+    let rows = client
+        .query(&sql, params.as_slice())
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
+        .collect())
+}
+
 /// Resolve every concept in `system_id` matching the FHIR property/value
 /// equality (strict). Honours locally-renamed property aliases. Returns the
 /// concepts that have an EXPLICIT row in `concept_properties` matching
@@ -3251,7 +3345,7 @@ async fn pg_filter_property_eq(
     property: &str,
     value: &str,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
-    let property_aliases = cs_property_local_codes(client, system_url, property).await;
+    let property_aliases = literal_property_codes(client, system_url, property).await;
 
     // Drive the query from `idx_props_property_value` (property, value,
     // concept_id): the inner scan returns the (small) set of concept ids
@@ -3324,7 +3418,7 @@ async fn pg_filter_property_ne(
     property: &str,
     value: &str,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
-    let property_aliases = cs_property_local_codes(client, system_url, property).await;
+    let property_aliases = literal_property_codes(client, system_url, property).await;
 
     let rows = client
         .query(
@@ -4621,45 +4715,27 @@ async fn cs_version_exists(
 }
 
 /// Returns the local property codes that map to the FHIR-canonical
-/// `<canonical>` URI for the given CodeSystem URL. Always includes
-/// `<canonical>` itself plus any locally-renamed aliases declared on the
-/// CodeSystem `property[]` array (e.g. `not-selectable` aliased to
-/// `notSelectable` via `uri: http://hl7.org/fhir/concept-properties#notSelectable`).
-///
-/// Mirrors `sqlite/code_system.rs:1599`. Tx-ecosystem fixtures rename these
-/// properties locally and the FHIR spec allows it — queries hardcoded to the
-/// canonical name miss those concepts.
+/// `<canonical>` URI for the given CodeSystem URL: any locally-renamed aliases
+/// declared on the CodeSystem `property[]` array (e.g. `not-selectable` aliased
+/// to `notSelectable` via `uri: http://hl7.org/fhir/concept-properties#notSelectable`),
+/// and `<canonical>` itself unless the CodeSystem declares that code with the
+/// uri of another property (the rule is
+/// [`crate::backends::known_properties::local_property_codes`], shared with
+/// SQLite).
 pub(super) async fn cs_property_local_codes(
     client: &tokio_postgres::Client,
     system_url: &str,
     canonical: &str,
 ) -> Vec<String> {
-    let mut codes: Vec<String> = vec![canonical.to_string()];
     let sql = format!(
-        "SELECT resource_json FROM code_systems WHERE url = $1 ORDER BY {} LIMIT 1",
+        "SELECT resource_json -> 'property' FROM code_systems WHERE url = $1 ORDER BY {} LIMIT 1",
         crate::backends::cs_precedence_order_by("code_systems")
     );
-    let row = match client.query_opt(&sql, &[&system_url]).await {
-        Ok(Some(r)) => r,
-        _ => return codes,
+    let declared: Option<serde_json::Value> = match client.query_opt(&sql, &[&system_url]).await {
+        Ok(Some(row)) => row.get::<_, Option<serde_json::Value>>(0),
+        _ => None,
     };
-    let Some(v) = row.get::<_, Option<serde_json::Value>>(0) else {
-        return codes;
-    };
-    let suffix = format!("#{canonical}");
-    if let Some(props) = v.get("property").and_then(|p| p.as_array()) {
-        for p in props {
-            let uri = p.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-            if uri.ends_with(&suffix) || uri == canonical {
-                if let Some(local_code) = p.get("code").and_then(|c| c.as_str()) {
-                    if !codes.iter().any(|c| c == local_code) {
-                        codes.push(local_code.to_string());
-                    }
-                }
-            }
-        }
-    }
-    codes
+    crate::backends::known_properties::local_property_codes(declared.as_ref(), canonical)
 }
 
 /// `true` when the concept is flagged inactive in the underlying CodeSystem.
@@ -4676,31 +4752,20 @@ pub(super) async fn is_concept_inactive(
     code: &str,
 ) -> bool {
     let inactive_codes = cs_property_local_codes(client, system_url, "inactive").await;
-    let placeholders = (3..=inactive_codes.len() + 2)
-        .map(|i| format!("${i}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT EXISTS(
-             SELECT 1 FROM concept_properties cp
-             JOIN concepts c ON c.id = cp.concept_id
-             JOIN code_systems s ON s.id = c.system_id
-             WHERE s.url = $1 AND c.code = $2
-               AND (
-                   (cp.property = 'status' AND cp.value IN ('retired', 'inactive'))
-                OR (cp.property IN ({placeholders}) AND cp.value = 'true')
-               )
-         )"
-    );
-    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-        Vec::with_capacity(inactive_codes.len() + 2);
-    params.push(&system_url);
-    params.push(&code);
-    for c in inactive_codes.iter() {
-        params.push(c as &(dyn tokio_postgres::types::ToSql + Sync));
-    }
     client
-        .query_one(&sql, params.as_slice())
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM concept_properties cp
+                 JOIN concepts c ON c.id = cp.concept_id
+                 JOIN code_systems s ON s.id = c.system_id
+                 WHERE s.url = $1 AND c.code = $2
+                   AND (
+                       (cp.property = 'status' AND cp.value IN ('retired', 'inactive'))
+                    OR (cp.property = ANY($3::text[]) AND cp.value = 'true')
+                   )
+             )",
+            &[&system_url, &code, &inactive_codes],
+        )
         .await
         .map(|r| r.get::<_, bool>(0))
         .unwrap_or(false)
@@ -4716,29 +4781,18 @@ pub(super) async fn is_concept_abstract(
     code: &str,
 ) -> bool {
     let abstract_codes = cs_property_local_codes(client, system_url, "notSelectable").await;
-    let placeholders = (3..=abstract_codes.len() + 2)
-        .map(|i| format!("${i}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT EXISTS(
-             SELECT 1 FROM concept_properties cp
-             JOIN concepts c ON c.id = cp.concept_id
-             JOIN code_systems s ON s.id = c.system_id
-             WHERE s.url = $1 AND c.code = $2
-               AND cp.property IN ({placeholders})
-               AND cp.value = 'true'
-         )"
-    );
-    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-        Vec::with_capacity(abstract_codes.len() + 2);
-    params.push(&system_url);
-    params.push(&code);
-    for c in abstract_codes.iter() {
-        params.push(c as &(dyn tokio_postgres::types::ToSql + Sync));
-    }
     client
-        .query_one(&sql, params.as_slice())
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM concept_properties cp
+                 JOIN concepts c ON c.id = cp.concept_id
+                 JOIN code_systems s ON s.id = c.system_id
+                 WHERE s.url = $1 AND c.code = $2
+                   AND cp.property = ANY($3::text[])
+                   AND cp.value = 'true'
+             )",
+            &[&system_url, &code, &abstract_codes],
+        )
         .await
         .map(|r| r.get::<_, bool>(0))
         .unwrap_or(false)

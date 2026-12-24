@@ -1000,6 +1000,49 @@ curl -X POST http://localhost:8090/ValueSet/\$expand \
   }'
 ```
 
+#### Concept properties in an expansion
+
+`contains[].property` is filled when properties are asked for, with the
+repeatable `property` request parameter or with `ValueSet.compose.property`
+(in an R4 value set, the
+`http://hl7.org/fhir/5.0/StructureDefinition/extension-ValueSet.compose.property`
+extension on `compose`). Either takes property codes or `*` for every property
+the concepts have. Whatever is asked, a code that is not active carries a
+`status` property: the stated one, or `inactive` / `deprecated` when the code
+system only sets the `inactive` or `deprecated` flag. `expansion.property`
+declares each property the expansion returns, with the `uri` of the
+CodeSystem's declaration; a requested property the code system does not have
+is not declared, and an expansion that returns no property has no
+`expansion.property`.
+
+#### Filters on `notSelectable`, `status`, `inactive` and `deprecated`
+
+`compose.include.filter` on these four names follows the code system's
+declarations, on both storage backends:
+
+- A property the CodeSystem declares with the uri
+  `http://hl7.org/fhir/concept-properties#<name>` is the standard one whatever
+  code it has there (`notSelectable` declared as `abstract`, say). When the
+  CodeSystem declares no such uri, the standard code is used. A property
+  declared under the standard code with another uri is a property of its own:
+  the filter compares its stored values, and it marks nothing `abstract` or
+  `inactive`.
+- `inactive` is true for a concept whose `inactive` property is `true` or whose
+  `status` is `retired` or `inactive`. `deprecated` is true for a concept whose
+  `deprecated` property is `true` or whose `status` is `deprecated`; a retired
+  concept is not deprecated. Both always have a value, `true` or `false`.
+- `status` is the stated status, else `inactive` or `deprecated` when the flag
+  is set. `notSelectable` has a value only when stated.
+- Operators: `=`, `in`, `not-in` and `exists` (`value` `true` or `false`,
+  anything else is a `400`). A concept that has no value is selected only by
+  `not-in` and by `exists` = `false`. Values are compared case-sensitively:
+  `inactive = TRUE` selects nothing.
+
+`exists` also works on any other property stored for the concepts.
+`ValueSet/$validate-code` applies the same rules. A deprecated code stays
+valid: the answer has `status` = `deprecated` and a `DEPRECATED_CONCEPT_FOUND`
+warning, and no `inactive` parameter.
+
 ### Expand a VCL expression
 
 A [VCL](https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html) expression is passed as the implicit ValueSet URL `http://fhir.org/VCL?v1=<percent-encoded expression>` in the `url` parameter. HTS translates it to a `ValueSet.compose` and evaluates it like an inline ValueSet, on SQLite and PostgreSQL. The expression below is `(http://snomed.info/sct)<<404684003 - (http://snomed.info/sct)<<64572001`:

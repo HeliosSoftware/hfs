@@ -22,6 +22,29 @@ pub(crate) mod expansion_budget;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod hierarchy;
 
+pub(crate) mod known_properties;
+
+/// Take the "valid but is not active" rule violation out of a
+/// `ValueSet/$validate-code` answer.
+///
+/// That issue says the value set would hold the code if the code were
+/// active. A code that is inactive in its code system and that the value set
+/// does not select at all is just not in the value set: the answer keeps the
+/// `not-in-vs` error and the warning that the concept is inactive.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn forget_not_active_rule(response: &mut crate::types::ValidateCodeResponse) {
+    let before = response.issues.len();
+    response
+        .issues
+        .retain(|issue| issue.message_id.as_deref() != Some("STATUS_CODE_WARNING_CODE"));
+    if response.issues.len() == before {
+        return;
+    }
+    let mut texts: Vec<&str> = response.issues.iter().map(|i| i.text.as_str()).collect();
+    texts.sort_unstable();
+    response.message = Some(texts.join("; "));
+}
+
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod regex_filter;
 

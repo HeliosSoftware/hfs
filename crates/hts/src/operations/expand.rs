@@ -49,6 +49,7 @@ use indexmap::IndexSet;
 use serde_json::{Value, json};
 
 use super::supplements::{applicable_global_supplements, supplement_wrong_version};
+use crate::backends::known_properties::{KnownProperty, KnownPropertyCodes};
 use crate::error::HtsError;
 use crate::state::{AppState, CacheEpoch, ExpandCacheKey, ExpandHandlerCache, NotFoundCache};
 use crate::traits::{SupplementInfo, TerminologyBackend, ValueSetOperations};
@@ -457,27 +458,88 @@ fn set_designations(
     }
 }
 
+/// The property a concept's status is reported under in an expansion.
+const STATUS_PROPERTY: &str = "status";
+
+/// The properties `ValueSet.compose.property` asks an expansion to return:
+/// the R5 element, and the cross-version extension an R4 value set carries it
+/// in. `*` asks for every property.
+fn compose_requested_properties(value_set: &Value) -> Vec<String> {
+    const COMPOSE_PROPERTY_EXTENSION: &str =
+        "http://hl7.org/fhir/5.0/StructureDefinition/extension-ValueSet.compose.property";
+    let Some(compose) = value_set.get("compose") else {
+        return Vec::new();
+    };
+    let element = compose
+        .get("property")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let extension = compose
+        .get("extension")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.get("url").and_then(Value::as_str) == Some(COMPOSE_PROPERTY_EXTENSION))
+        .filter_map(|e| {
+            e.get("valueString")
+                .or_else(|| e.get("valueCode"))
+                .and_then(Value::as_str)
+        });
+    element
+        .chain(extension)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// What [`set_properties`] needs to know about one code system.
+#[derive(Default)]
+struct SystemProperties {
+    /// `CodeSystem.property[].type` by property code.
+    types: HashMap<String, String>,
+    /// The local codes of the properties with a built-in meaning.
+    known: KnownPropertyCodes,
+}
+
 /// Populate `properties` on each expansion entry from a per-system batched
-/// lookup of the named properties. Mirrors `populate_designations`. Walks
-/// nested `contains[]` recursively.
+/// lookup: the properties the caller asked for (`requested`; `*` is every
+/// property), and the concept's status when it is not `active`.
+///
+/// The status is the `status` property, or - for a concept that has none -
+/// `inactive` when the concept is inactive and `deprecated` when its
+/// `deprecated` property is true, so an expansion always says why a code is
+/// inactive or deprecated. Both are looked up with the properties asked for,
+/// in the same statement. Mirrors `populate_designations`. Walks nested
+/// `contains[]` recursively.
 fn populate_properties<'a, B: TerminologyBackend>(
     backend: &'a B,
     ctx: &'a TenantContext,
     contains: &'a mut [ExpansionContains],
-    properties: &'a [String],
+    requested: &'a IndexSet<String>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
         use crate::types::PropertyValue;
+        let every_property = requested.contains("*");
+        let lookup: Vec<String> = if every_property {
+            vec!["*".to_string()]
+        } else {
+            let mut names: IndexSet<String> = requested.clone();
+            names.insert(STATUS_PROPERTY.to_string());
+            names.insert(KnownProperty::Deprecated.name().to_string());
+            names.into_iter().collect()
+        };
+        let lookup = &lookup;
         let by_system = codes_by_system(contains);
         let mut map: HashMap<(String, String), Vec<PropertyValue>> = HashMap::new();
-        // `prop_types_by_system` holds the (property_code → FHIR type) mapping
-        // declared on each contributing CodeSystem (and any supplements that
-        // share its URL). We consult it when serialising the property values
-        // so that e.g. a CS-declared `prop1: type=string` surfaces as
-        // `valueString` rather than the default `valueCode`. Drives the
-        // `parameters/parameters-expand-supplement-good` fixture's `prop1`
-        // entry which the IG pins as a `valueString`.
-        let mut prop_types_by_system: HashMap<String, HashMap<String, String>> = HashMap::new();
+        // Per contributing CodeSystem: the (property_code → FHIR type) mapping
+        // it declares, consulted when serialising the property values so that
+        // e.g. a CS-declared `prop1: type=string` surfaces as `valueString`
+        // rather than the default `valueCode` (drives the
+        // `parameters/parameters-expand-supplement-good` fixture's `prop1`),
+        // and the local codes of its built-in properties.
+        let mut by_system_properties: HashMap<String, SystemProperties> = HashMap::new();
         // Per-system: issue (property-values, CS-search) concurrently inside
         // each task via `tokio::join!`, and fan all per-system tasks out via
         // `join_all` so multi-system VS expansions don't pay N×serialised
@@ -487,8 +549,7 @@ fn populate_properties<'a, B: TerminologyBackend>(
             let system_owned: String = (*system).to_string();
             let codes = codes.clone();
             async move {
-                let pv_fut =
-                    backend.concept_property_values(ctx, &system_owned, &codes, properties);
+                let pv_fut = backend.concept_property_values(ctx, &system_owned, &codes, lookup);
                 let cs_fut = crate::traits::CodeSystemOperations::search(
                     backend,
                     ctx,
@@ -499,18 +560,13 @@ fn populate_properties<'a, B: TerminologyBackend>(
                     },
                 );
                 let (pv_res, cs_res) = tokio::join!(pv_fut, cs_fut);
-                (system_owned, pv_res.ok(), cs_res.ok())
+                (system_owned, codes, pv_res.ok(), cs_res.ok())
             }
         });
         let results = futures::future::join_all(queries).await;
-        for (system, pv_opt, cs_opt) in results {
-            if let Some(props) = pv_opt {
-                for (code, list) in props {
-                    map.insert((system.clone(), code), list);
-                }
-            }
+        for (system, codes, pv_opt, cs_opt) in results {
+            let mut properties = SystemProperties::default();
             if let Some(hits) = cs_opt {
-                let mut type_map: HashMap<String, String> = HashMap::new();
                 for cs in &hits {
                     if let Some(props) = cs.get("property").and_then(|p| p.as_array()) {
                         for entry in props {
@@ -518,35 +574,65 @@ fn populate_properties<'a, B: TerminologyBackend>(
                                 entry.get("code").and_then(|v| v.as_str()),
                                 entry.get("type").and_then(|v| v.as_str()),
                             ) {
-                                type_map
+                                properties
+                                    .types
                                     .entry(code.to_string())
                                     .or_insert_with(|| ty.to_string());
                             }
                         }
                     }
                 }
-                if !type_map.is_empty() {
-                    prop_types_by_system.insert(system, type_map);
+                if let Some(declared) = hits.iter().find_map(|cs| cs.get("property")) {
+                    properties.known = KnownPropertyCodes::from_declarations(Some(declared));
                 }
             }
+            let mut values = pv_opt.unwrap_or_default();
+            // A code system that holds its status or its deprecated flag
+            // under a local code: one more lookup for that system.
+            let local: Vec<String> = [KnownProperty::Status, KnownProperty::Deprecated]
+                .into_iter()
+                .flat_map(|known| properties.known.codes(known))
+                .filter(|code| !lookup.contains(code))
+                .cloned()
+                .collect();
+            if !every_property && !local.is_empty() {
+                if let Ok(more) = backend
+                    .concept_property_values(ctx, &system, &codes, &local)
+                    .await
+                {
+                    for (code, list) in more {
+                        values.entry(code).or_default().extend(list);
+                    }
+                }
+            }
+            for (code, list) in values {
+                map.insert((system.clone(), code), list);
+            }
+            by_system_properties.insert(system, properties);
         }
-        set_properties(contains, &map, &prop_types_by_system);
+        set_properties(contains, &map, &by_system_properties, requested);
     })
 }
 
 fn set_properties(
     contains: &mut [ExpansionContains],
     map: &std::collections::HashMap<(String, String), Vec<crate::types::PropertyValue>>,
-    prop_types_by_system: &std::collections::HashMap<
-        String,
-        std::collections::HashMap<String, String>,
-    >,
+    by_system: &std::collections::HashMap<String, SystemProperties>,
+    requested: &IndexSet<String>,
 ) {
     use crate::types::ExpansionContainsProperty;
+    let every_property = requested.contains("*");
+    let no_properties = SystemProperties::default();
     let first = first_in_level(contains);
     for (c, first) in contains.iter_mut().zip(first) {
-        if first && let Some(list) = map.get(&(c.system.clone(), c.code.clone())) {
-            let cs_types = prop_types_by_system.get(&c.system);
+        if first {
+            let list: &[crate::types::PropertyValue] = map
+                .get(&(c.system.clone(), c.code.clone()))
+                .map_or(&[], Vec::as_slice);
+            let system = by_system.get(&c.system).unwrap_or(&no_properties);
+            let cs_types = &system.types;
+            let status_codes = system.known.codes(KnownProperty::Status);
+            let is_status = |code: &str| status_codes.iter().any(|s| s == code);
             // Dedupe identical (property, value) pairs. `concept_property_values`
             // joins by CodeSystem URL only, so when the same URL is stored
             // in more than one version (e.g. v3-ActReason from UTG plus the
@@ -562,15 +648,18 @@ fn set_properties(
             c.properties = list
                 .iter()
                 .filter(|property| {
-                    // The `status` property is auto-included in the
-                    // population lookup so retired/deprecated/withdrawn
-                    // concepts get a per-concept marker without the
-                    // caller asking. Active codes carry no marker — the
-                    // IG `tho/expand-vs-act-class`, `fragment/fragment-expand`,
-                    // and `parameters/parameters-expand-supplement-good`
-                    // fixtures all omit `status:active` from contains[].
-                    // Only emit when the status is non-active.
-                    !(property.code == "status" && property.value == "active")
+                    // The status is looked up for every code, so that
+                    // retired/deprecated/withdrawn concepts get a per-concept
+                    // marker without the caller asking. Active codes carry
+                    // no marker — the IG `tho/expand-vs-act-class`,
+                    // `fragment/fragment-expand`, and
+                    // `parameters/parameters-expand-supplement-good`
+                    // fixtures all omit `status:active` from contains[] -
+                    // unless the caller asked for the status. Everything
+                    // else looked up is returned only when the caller asked
+                    // for it.
+                    let asked = every_property || requested.contains(&property.code);
+                    asked || (is_status(&property.code) && property.value != "active")
                 })
                 .filter(|property| {
                     seen.insert((
@@ -592,7 +681,7 @@ fn set_properties(
                     let value_type = if property.value_type == "Coding" {
                         "Coding".to_string()
                     } else {
-                        match cs_types.and_then(|m| m.get(&property.code)) {
+                        match cs_types.get(&property.code) {
                             Some(ty) => fhir_property_type_to_value_type(ty),
                             None if property.code == "definition" => "string".to_string(),
                             None => "Code".to_string(),
@@ -605,8 +694,29 @@ fn set_properties(
                     }
                 })
                 .collect();
+            // A concept with no status property still has a status when it
+            // is inactive or flagged deprecated: say which.
+            let known = system
+                .known
+                .values(list.iter().map(|p| (p.code.as_str(), p.value.as_str())));
+            if !known.stated_status {
+                let implied = if c.inactive == Some(true) {
+                    Some("inactive")
+                } else if known.deprecated {
+                    Some("deprecated")
+                } else {
+                    None
+                };
+                if let Some(status) = implied {
+                    c.properties.push(ExpansionContainsProperty {
+                        code: STATUS_PROPERTY.to_string(),
+                        value_type: "Code".to_string(),
+                        value: status.to_string(),
+                    });
+                }
+            }
         }
-        set_properties(&mut c.contains, map, prop_types_by_system);
+        set_properties(&mut c.contains, map, by_system, requested);
     }
 }
 
@@ -2973,6 +3083,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // expansions (language/exclude/search/...) gain a spurious
     // `expansion.property[{code: status}]` that the IG fixtures don't
     // expect.
+    //
+    // `ValueSet.compose.property` of the value set being expanded asks for
+    // properties the same way the `property` parameter does.
     let requested_properties: IndexSet<String> = params
         .iter()
         .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("property"))
@@ -2982,6 +3095,12 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
         })
+        .chain(
+            source_vs
+                .as_ref()
+                .map(compose_requested_properties)
+                .unwrap_or_default(),
+        )
         .collect();
     let mut population_properties: Vec<String> = requested_properties.iter().cloned().collect();
     if !population_properties.iter().any(|p| p == "status") {
@@ -2991,7 +3110,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
         state.backend(),
         &ctx,
         &mut resp.contains,
-        &population_properties,
+        &requested_properties,
     )
     .await;
     if !bare_supplement_urls.is_empty() {
@@ -4251,7 +4370,13 @@ async fn process_expand_inner<B: TerminologyBackend>(
         let mut surfaced = IndexSet::new();
         collect_property_codes(&resp.contains, &mut surfaced);
         emitted_codes.extend(synthetic_order.into_iter().filter(|c| surfaced.contains(c)));
-        emitted_codes.extend(requested_properties.iter().map(String::as_str));
+        // `*` asks for every property; it is not one itself.
+        emitted_codes.extend(
+            requested_properties
+                .iter()
+                .map(String::as_str)
+                .filter(|code| *code != "*"),
+        );
         emitted_codes.extend(&surfaced);
 
         if !emitted_codes.is_empty() {
@@ -4262,6 +4387,10 @@ async fn process_expand_inner<B: TerminologyBackend>(
             // the supplement, not the base CS.
             let primary_system = resp.contains.first().map(|c| c.system.clone());
             let mut uri_by_code: HashMap<String, String> = HashMap::new();
+            // The property codes the consulted CodeSystems declare, and
+            // whether any CodeSystem was found to consult.
+            let mut declared_codes: HashSet<String> = HashSet::new();
+            let mut consulted = false;
             let mut lookup_urls: IndexSet<String> = IndexSet::new();
             lookup_urls.extend(primary_system);
             for s in &applied_supplements {
@@ -4285,8 +4414,12 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 .await
                 {
                     if let Some(cs) = hits.pop() {
+                        consulted = true;
                         if let Some(props) = cs.get("property").and_then(|p| p.as_array()) {
                             for entry in props {
+                                if let Some(code) = entry.get("code").and_then(|v| v.as_str()) {
+                                    declared_codes.insert(code.to_string());
+                                }
                                 if let (Some(code), Some(uri)) = (
                                     entry.get("code").and_then(|v| v.as_str()),
                                     entry.get("uri").and_then(|v| v.as_str()),
@@ -4303,8 +4436,17 @@ async fn process_expand_inner<B: TerminologyBackend>(
                     }
                 }
             }
+            // A property the caller asked for is declared when the expansion
+            // returns it, or when the server knows it: a property no code
+            // system here defines is ignored, not declared.
             let prop_decls: Vec<Value> = emitted_codes
                 .iter()
+                .filter(|code| {
+                    !consulted
+                        || surfaced.contains(*code)
+                        || declared_codes.contains(**code)
+                        || well_known_property_uri(code).is_some()
+                })
                 .map(|code| {
                     let mut entry = json!({"code": code});
                     if let Some(uri) = uri_by_code.get(*code) {
@@ -4315,7 +4457,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
                     entry
                 })
                 .collect();
-            expansion["property"] = json!(prop_decls);
+            if !prop_decls.is_empty() {
+                expansion["property"] = json!(prop_decls);
+            }
         }
     }
 
