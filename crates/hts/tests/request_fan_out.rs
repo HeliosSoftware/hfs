@@ -15,6 +15,8 @@ const COLOURS: &str = "http://fan-out.example/cs/colours";
 const MANY: &str = "http://fan-out.example/cs/many";
 /// Codes in the `MANY` CodeSystem.
 const MANY_CODES: usize = 3000;
+/// `a` with `a1` and `a2` below it, and `b`; `a` and `a2` are round.
+const TREE: &str = "http://fan-out.example/cs/tree";
 /// A stored ValueSet with every code of `MANY`.
 const MANY_VS: &str = "http://fan-out.example/vs/many";
 
@@ -32,12 +34,21 @@ fn bundle() -> String {
         }})
     };
     let colours = ["red", "green", "blue", "white"].map(String::from).to_vec();
+    let node = |code: &str, shape: &str, below: Vec<Value>| {
+        json!({
+            "code": code, "display": format!("Display {code}"), "concept": below,
+            "property": [{"code": "shape", "valueCode": shape}]
+        })
+    };
+    let leaves = vec![node("a1", "square", vec![]), node("a2", "round", vec![])];
+    let tree = vec![node("a", "round", leaves), node("b", "square", vec![])];
     json!({
         "resourceType": "Bundle",
         "type": "collection",
         "entry": [
             code_system(COLOURS, concepts(colours)),
             code_system(MANY, concepts((0..MANY_CODES).map(|n| format!("c{n}")).collect())),
+            code_system(TREE, tree),
             {"resource": {
                 "resourceType": "ValueSet", "url": MANY_VS, "version": "1.0.0",
                 "status": "active", "compose": {"include": [{"system": MANY}]}
@@ -81,6 +92,14 @@ fn codes(body: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// The codes of a nested expansion, parents first.
+fn flatten<'a>(node: &'a Value, into: &mut Vec<&'a str>) {
+    for child in node["contains"].as_array().into_iter().flatten() {
+        into.extend(child["code"].as_str());
+        flatten(child, into);
+    }
+}
+
 fn assert_too_costly((status, body): (StatusCode, Value)) {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["issue"][0]["code"], "too-costly", "{body}");
@@ -107,7 +126,7 @@ macro_rules! scenarios {
             use super::*;
 
             #[tokio::test(flavor = "multi_thread")]
-            async fn repeated_references_keep_order_and_duplicates() {
+            async fn repeated_references_keep_order() {
                 let app = $app;
                 app.import_bundle_ok(&bundle()).await;
                 let sets = || {
@@ -130,9 +149,7 @@ macro_rules! scenarios {
                 assert_eq!(codes(&first), ["blue", "green"]);
                 assert_eq!(codes(&second), ["blue", "green"]);
 
-                // Several clauses: each adds its codes, as it does for
-                // references that differ. SQLite stores the expansion of an
-                // inline compose, so it keeps the first of each code only.
+                // Several clauses: each adds the codes no clause before it has.
                 let (_, clauses) = app
                     .post_fhir(
                         "/ValueSet/$expand",
@@ -154,11 +171,327 @@ macro_rules! scenarios {
                         ),
                     )
                     .await;
-                let expected: &[&str] = match stringify!($backend) {
-                    "sqlite" => &["blue", "red"],
-                    _ => &["blue", "blue", "red", "blue"],
+                assert_eq!(codes(&clauses), ["blue", "red"]);
+            }
+
+            /// Includes that overlap give each code once, in every form of the
+            /// answer: whole, filtered, nested, and page by page. Every request
+            /// is sent twice, so that the second may come from a cache, and the
+            /// paged ones also before the whole expansion was ever asked for.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn overlapping_includes_give_each_code_once() {
+                let app = $app;
+                app.import_bundle_ok(&bundle()).await;
+                let system = json!({"system": TREE});
+                let listed = |codes: &[&str]| {
+                    let concept: Vec<Value> = codes
+                        .iter()
+                        .map(|c| json!({"code": c, "display": format!("Display {c}")}))
+                        .collect();
+                    json!({"system": TREE, "concept": concept})
                 };
-                assert_eq!(codes(&clauses), expected);
+                let below = |op: &str, code: &str| {
+                    json!({"system": TREE, "filter": [
+                        {"property": "concept", "op": op, "value": code}
+                    ]})
+                };
+                let shape = |op: &str, value: &str| {
+                    json!({"system": TREE, "filter": [
+                        {"property": "shape", "op": op, "value": value}
+                    ]})
+                };
+                let own = contained("own", json!({"include": [listed(&["a", "a2"])]}));
+                let all = ["a", "a1", "a2", "b"];
+                // Name, includes, contained ValueSets, codes.
+                let cases = [
+                    ("systems", vec![system.clone(), system.clone()], vec![], &all[..]),
+                    (
+                        "lists",
+                        vec![listed(&["b", "a2", "b"]), listed(&["a2", "a1", "b"])],
+                        vec![],
+                        &["b", "a2", "a1"],
+                    ),
+                    (
+                        "system and list",
+                        vec![listed(&["a2", "b"]), system.clone()],
+                        vec![],
+                        &["a2", "b", "a", "a1"],
+                    ),
+                    (
+                        "subtrees",
+                        vec![below("is-a", "a"), below("descendent-of", "a"), below("is-a", "a2")],
+                        vec![],
+                        &all[..3],
+                    ),
+                    (
+                        "properties",
+                        vec![shape("=", "round"), shape("=", "round")],
+                        vec![],
+                        &["a", "a2"],
+                    ),
+                    (
+                        "regex and list",
+                        vec![shape("regex", "r.*"), listed(&["a2", "b"])],
+                        vec![],
+                        &["a", "a2", "b"],
+                    ),
+                    (
+                        "contained",
+                        vec![json!({"valueSet": ["#own"]}), system.clone()],
+                        vec![own],
+                        &["a", "a2", "a1", "b"],
+                    ),
+                ];
+                // SQLite does not count what lies past the page of a subtree.
+                let no_total = stringify!($backend) == "sqlite";
+                let wrong = std::cell::RefCell::new(Vec::new());
+                for (n, (name, include, contained, expected)) in cases.into_iter().enumerate() {
+                    let url = |form: &str| format!("http://fan-out.example/vs/{form}-{n}");
+                    let compose = json!({"include": include});
+                    let stored = |form: &str| {
+                        json!({"resource": {
+                            "resourceType": "ValueSet", "url": url(form), "version": "1.0.0",
+                            "status": "active", "contained": contained, "compose": compose
+                        }})
+                    };
+                    app.import_bundle_ok(
+                        &json!({"resourceType": "Bundle", "type": "collection",
+                                "entry": [stored("paged"), stored("whole")]})
+                        .to_string(),
+                    )
+                    .await;
+                    // `pinned` changes nothing but keeps the answer out of the
+                    // tables of stored expansions.
+                    let pinned = json!({"name": "system-version", "valueUri": format!("{TREE}|1.0.0")});
+                    for (source, pin) in [
+                        (json!({"name": "valueSet", "resource": {
+                            "resourceType": "ValueSet", "status": "active",
+                            "contained": contained, "compose": compose
+                        }}), false),
+                        (json!({"name": "url", "valueUri": url("paged")}), false),
+                        (json!({"name": "url", "valueUri": url("whole")}), true),
+                    ] {
+                        // A stored ValueSet does not resolve its own `contained`.
+                        if !contained.is_empty() && source["name"] == "url" {
+                            continue;
+                        }
+                        let ask = async |more: Vec<Value>| {
+                            let mut parameter = vec![source.clone()];
+                            if pin {
+                                parameter.push(pinned.clone());
+                            }
+                            parameter.extend(more);
+                            let body = json!({"resourceType": "Parameters", "parameter": parameter});
+                            let (status, answer) =
+                                app.post_fhir("/ValueSet/$expand", body.to_string()).await;
+                            assert_eq!(status, StatusCode::OK, "{name}: {answer}");
+                            answer
+                        };
+                        let nested = |on: bool| json!({"name": "hierarchical", "valueBoolean": on});
+                        let flat = || json!({"name": "excludeNested", "valueBoolean": true});
+                        let check = |form: &str, answer: &Value, expected: Vec<&str>, total: usize| {
+                            let stated = &answer["expansion"]["total"];
+                            let got = codes(answer);
+                            if got != expected || !(*stated == total || no_total && stated.is_null()) {
+                                wrong.borrow_mut().push(format!("{name}, {} pin={pin}, {form}: {got:?} of {stated}, not {expected:?} of {total}", source["name"]));
+                            }
+                        };
+                        let paged = |filter: Option<&str>, offset: usize| {
+                            let mut more = vec![
+                                flat(),
+                                json!({"name": "count", "valueInteger": 2}),
+                                json!({"name": "offset", "valueInteger": offset}),
+                            ];
+                            more.extend(filter.map(|f| json!({"name": "filter", "valueString": f})));
+                            more
+                        };
+                        let with_2: Vec<&str> =
+                            expected.iter().copied().filter(|c| c.contains('2')).collect();
+                        for pass in ["first", "again", "after the whole"] {
+                            for offset in [0, 2, 4] {
+                                let page = |all: &[&'static str]| -> Vec<&'static str> {
+                                    all.iter().skip(offset).take(2).copied().collect()
+                                };
+                                let answer = ask(paged(None, offset)).await;
+                                check(&format!("page {offset} {pass}"), &answer, page(expected), expected.len());
+                                let answer = ask(paged(Some("display a2"), offset)).await;
+                                check(&format!("filtered page {offset} {pass}"), &answer, page(&with_2), with_2.len());
+                            }
+                            if pass == "first" {
+                                continue;
+                            }
+                            let answer = ask(vec![flat()]).await;
+                            check(&format!("whole {pass}"), &answer, expected.to_vec(), expected.len());
+                            let filter = json!({"name": "filter", "valueString": "display a2"});
+                            let answer = ask(vec![flat(), filter]).await;
+                            check(&format!("filtered {pass}"), &answer, with_2.clone(), with_2.len());
+                            let answer = ask(vec![nested(true)]).await;
+                            let mut nodes = Vec::new();
+                            flatten(&answer["expansion"], &mut nodes);
+                            nodes.sort_unstable();
+                            let mut sorted = expected.to_vec();
+                            sorted.sort_unstable();
+                            if nodes != sorted || answer["expansion"]["total"] != expected.len() {
+                                wrong.borrow_mut().push(format!("{name}, {} pin={pin}, nested {pass}: {nodes:?} of {}", source["name"], answer["expansion"]["total"]));
+                            }
+                        }
+                    }
+                }
+                let wrong = wrong.into_inner();
+                assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+            }
+
+            /// Pages of any size, cut before and after the whole expansion was
+            /// asked for, give the same codes in the same order.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn pages_keep_the_order_of_the_whole() {
+                let app = $app;
+                let system = "http://fan-out.example/cs/order";
+                // Not in the order of the codes, and `r`, `z` have the longest
+                // displays: each way to order the codes gives another result.
+                let node = |code: &str, shape: &str, below: Vec<Value>| {
+                    let long = if code.len() == 1 { " long" } else { "" };
+                    json!({
+                        "code": code, "display": format!("Display {code}{long}"),
+                        "property": [{"code": "shape", "valueCode": shape}], "concept": below
+                    })
+                };
+                let z = node("z", "round", vec![node("zb", "round", vec![]), node("za", "square", vec![])]);
+                let m = node("m", "round", vec![node("ma", "round", vec![])]);
+                let concept = [node("r", "round", vec![z, m]), node("q", "round", vec![])];
+                let listed = |codes: &[&str]| {
+                    let concept: Vec<Value> = codes
+                        .iter()
+                        .map(|c| {
+                            let long = if c.len() == 1 { " long" } else { "" };
+                            json!({"code": c, "display": format!("Display {c}{long}")})
+                        })
+                        .collect();
+                    json!({"system": system, "concept": concept})
+                };
+                let by = |property: &str, op: &str, value: &str| {
+                    json!({"system": system, "filter": [
+                        {"property": property, "op": op, "value": value}
+                    ]})
+                };
+                let all = json!({"system": system});
+                let cases = [
+                    ("lists", vec![listed(&["q", "ma", "za"]), listed(&["r", "za", "zb", "q"])]),
+                    ("list and system", vec![listed(&["q", "ma"]), all.clone()]),
+                    ("system", vec![all]),
+                    ("subtrees", vec![by("concept", "is-a", "m"), by("concept", "is-a", "r")]),
+                    ("properties", vec![by("shape", "=", "square"), by("shape", "=", "round"), by("shape", "=", "square")]),
+                    ("regex and list", vec![by("shape", "regex", "s.*"), listed(&["q", "za", "r"])]),
+                ];
+                let url = |n: usize| format!("http://fan-out.example/vs/order-{n}");
+                let mut entry = vec![json!({"resource": {
+                    "resourceType": "CodeSystem", "url": system, "version": "1.0.0",
+                    "status": "active", "content": "complete", "concept": concept
+                }})];
+                entry.extend(cases.iter().enumerate().map(|(n, (_, include))| {
+                    json!({"resource": {
+                        "resourceType": "ValueSet", "url": url(n), "version": "1.0.0",
+                        "status": "active", "compose": {"include": include}
+                    }})
+                }));
+                let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": entry});
+                app.import_bundle_ok(&bundle.to_string()).await;
+
+                let mut wrong = Vec::new();
+                for (n, (name, include)) in cases.iter().enumerate() {
+                    for source in [
+                        json!({"name": "valueSet", "resource": {
+                            "resourceType": "ValueSet", "status": "active",
+                            "compose": {"include": include}
+                        }}),
+                        json!({"name": "url", "valueUri": url(n)}),
+                    ] {
+                        let ask = async |filter: Option<&str>, page: Option<(usize, usize)>| {
+                            let mut parameter = vec![
+                                source.clone(),
+                                json!({"name": "excludeNested", "valueBoolean": true}),
+                            ];
+                            parameter.extend(filter.map(|f| json!({"name": "filter", "valueString": f})));
+                            if let Some((count, offset)) = page {
+                                parameter.push(json!({"name": "count", "valueInteger": count}));
+                                parameter.push(json!({"name": "offset", "valueInteger": offset}));
+                            }
+                            let body = json!({"resourceType": "Parameters", "parameter": parameter});
+                            let (status, answer) =
+                                app.post_fhir("/ValueSet/$expand", body.to_string()).await;
+                            assert_eq!(status, StatusCode::OK, "{name}: {answer}");
+                            codes(&answer).into_iter().map(str::to_owned).collect::<Vec<_>>()
+                        };
+                        // The last round finds the whole expansion stored.
+                        let mut sets = Vec::new();
+                        for filter in [Some("display"), None, Some("display")] {
+                            let mut seen = Vec::new();
+                            for count in [2, 3, 1] {
+                                let mut pages = Vec::new();
+                                for offset in (0..9).step_by(count) {
+                                    pages.extend(ask(filter, Some((count, offset))).await);
+                                }
+                                seen.push(pages);
+                                seen.push(ask(filter, None).await);
+                            }
+                            // Every display matches the filter.
+                            let mut sorted = seen[0].clone();
+                            sorted.sort_unstable();
+                            sorted.dedup();
+                            if sorted.len() != seen[0].len() || seen.iter().any(|s| *s != seen[0]) {
+                                wrong.push(format!("{name}, {} {filter:?}: {seen:?}", source["name"]));
+                            }
+                            sets.push(sorted);
+                        }
+                        assert!(sets.iter().all(|s| *s == sets[0]), "{name}: {sets:?}");
+                    }
+                }
+                assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+            }
+
+            /// A code in two versions of a system is two codes, whole and paged.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn pinned_versions_of_a_system_keep_their_codes() {
+                let app = $app;
+                let url = "http://fan-out.example/cs/versions";
+                let version = |v: &str| {
+                    json!({"resource": {
+                        "resourceType": "CodeSystem", "id": format!("versions-{v}"),
+                        "url": url, "version": v, "status": "active", "content": "complete",
+                        "concept": [{"code": "x", "display": format!("X {v}")}, {"code": "y"}]
+                    }})
+                };
+                let systems = json!({"resourceType": "Bundle", "type": "collection",
+                                     "entry": [version("1.0.0"), version("2.0.0")]});
+                app.import_bundle_ok(&systems.to_string()).await;
+                let list = json!([{"code": "x"}, {"code": "y"}]);
+                // Equal codes of two versions are put side by side in the answer.
+                fn sorted(answer: &Value) -> Vec<&str> {
+                    let mut codes = codes(answer);
+                    codes.sort_unstable();
+                    codes
+                }
+                for include in [
+                    json!([{"system": url, "version": "1.0.0"}, {"system": url, "version": "2.0.0"}]),
+                    json!([{"system": url, "version": "1.0.0", "concept": list},
+                           {"system": url, "version": "2.0.0", "concept": list}]),
+                ] {
+                    let whole = expand_body(vec![], json!({"include": include}));
+                    let mut paged: Value = serde_json::from_str(&whole).unwrap();
+                    paged["parameter"].as_array_mut().unwrap().extend([
+                        json!({"name": "count", "valueInteger": 2}),
+                        json!({"name": "offset", "valueInteger": 1}),
+                    ]);
+                    for _ in 0..2 {
+                        let (_, answer) = app.post_fhir("/ValueSet/$expand", whole.clone()).await;
+                        assert_eq!(sorted(&answer), ["x", "x", "y", "y"], "{answer}");
+                        let (_, answer) = app
+                            .post_fhir("/ValueSet/$expand", paged.to_string())
+                            .await;
+                        assert_eq!(sorted(&answer), ["x", "y"], "{answer}");
+                        assert_eq!(answer["expansion"]["total"], 4, "{answer}");
+                    }
+                }
             }
 
             /// A repeated reference denies the same codes in every exclude that

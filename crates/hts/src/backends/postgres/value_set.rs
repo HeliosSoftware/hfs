@@ -563,7 +563,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 load_limit,
                             )
                             .await?;
-                            if !bypass_persistent_cache {
+                            if !multi_version {
                                 keep_first_of_each_code(&mut codes);
                             }
                             // An expansion that is refused below is not
@@ -811,15 +811,24 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 // Shared by compose + version pins — EX02/05/06/07/08 POST
                 // identical inline composes per pool entry. `tx-resource`
                 // fixtures can change what the compose resolves to.
-                let compute = compute_expansion_with_contained(
-                    &client,
-                    Some(&compose_str),
-                    &req.force_system_versions,
-                    &req.system_version_defaults,
-                    &req.default_value_set_versions,
-                    &contained_vec,
-                    load_limit,
-                );
+                let compute = async {
+                    let mut codes = compute_expansion_with_contained(
+                        &client,
+                        Some(&compose_str),
+                        &req.force_system_versions,
+                        &req.system_version_defaults,
+                        &req.default_value_set_versions,
+                        &contained_vec,
+                        load_limit,
+                    )
+                    .await?;
+                    // Overlapping includes repeat codes. A compose that pins
+                    // two versions of a system keeps the codes of both.
+                    if !multi_version_pins(compose_val) {
+                        keep_first_of_each_code(&mut codes);
+                    }
+                    Ok(codes)
+                };
                 match self
                     .expand_shared(
                         shared_key.as_deref(),
@@ -1976,14 +1985,13 @@ fn compose_is_enumerated_json(compose_json: Option<&str>) -> bool {
 ///
 /// Mirrors `sqlite/value_set.rs:compose_has_multi_version_pins`.
 fn compose_has_multi_version_pins(compose_json: Option<&str>) -> bool {
-    let cj = match compose_json {
-        Some(s) => s,
-        None => return false,
-    };
-    let compose: serde_json::Value = match serde_json::from_str(cj) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
+    compose_json
+        .and_then(|cj| serde_json::from_str(cj).ok())
+        .is_some_and(|compose| multi_version_pins(&compose))
+}
+
+/// [`compose_has_multi_version_pins`] for a compose already parsed.
+fn multi_version_pins(compose: &serde_json::Value) -> bool {
     let mut by_system: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     for key in ["include", "exclude"] {
         if let Some(arr) = compose.get(key).and_then(|v| v.as_array()) {
@@ -5715,17 +5723,16 @@ async fn compose_page_fast_pg(
     }
 
     // Collect (system_url, code, embedded_display) triples in compose order.
-    let mut all_triples: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut all_triples: Vec<(&str, &str, Option<&str>)> = Vec::new();
     for inc in includes {
         let system_url = match inc["system"].as_str() {
-            Some(s) if !s.is_empty() => s.to_owned(),
+            Some(s) if !s.is_empty() => s,
             _ => continue,
         };
         if let Some(concepts) = inc["concept"].as_array() {
             for c in concepts {
                 if let Some(code) = c["code"].as_str() {
-                    let display = c["display"].as_str().map(|s| s.to_owned());
-                    all_triples.push((system_url.clone(), code.to_owned(), display));
+                    all_triples.push((system_url, code, c["display"].as_str()));
                 }
             }
         }
@@ -5734,20 +5741,26 @@ async fn compose_page_fast_pg(
     // Apply exclusions (pure code-based, no DB).
     if let Some(excl) = compose["exclude"].as_array() {
         if !excl.is_empty() {
-            let mut exclude_set: HashSet<(String, String)> = HashSet::new();
+            let mut exclude_set: HashSet<(&str, &str)> = HashSet::new();
             for exc in excl {
-                let sys = exc["system"].as_str().unwrap_or("").to_owned();
+                let sys = exc["system"].as_str().unwrap_or("");
                 if let Some(concepts) = exc["concept"].as_array() {
                     for c in concepts {
                         if let Some(code) = c["code"].as_str() {
-                            exclude_set.insert((sys.clone(), code.to_owned()));
+                            exclude_set.insert((sys, code));
                         }
                     }
                 }
             }
-            all_triples
-                .retain(|(sys, code, _)| !exclude_set.contains(&(sys.clone(), code.clone())));
+            all_triples.retain(|(sys, code, _)| !exclude_set.contains(&(*sys, *code)));
         }
+    }
+
+    // Each code once, the first one, as in the full expansion: before the
+    // text filter, which may match the display of a later repeat only.
+    if !multi_version_pins(&compose) {
+        let mut seen = HashSet::with_capacity(all_triples.len());
+        all_triples.retain(|(sys, code, _)| seen.insert((*sys, *code)));
     }
 
     // Apply text filter against compose-embedded code and display — pure
@@ -5757,17 +5770,14 @@ async fn compose_page_fast_pg(
         let lower = f.to_lowercase();
         all_triples.retain(|(_, code, display)| {
             code.to_lowercase().contains(&lower)
-                || display
-                    .as_deref()
-                    .map(|d| d.to_lowercase().contains(&lower))
-                    .unwrap_or(false)
+                || display.is_some_and(|d| d.to_lowercase().contains(&lower))
         });
     }
 
     let total = all_triples.len() as u32;
 
     // Paginate.
-    let page_triples: Vec<(String, String, Option<String>)> =
+    let page_triples: Vec<(&str, &str, Option<&str>)> =
         all_triples.into_iter().skip(offset).take(limit).collect();
 
     if page_triples.is_empty() {
@@ -5777,17 +5787,17 @@ async fn compose_page_fast_pg(
     // Build result. Use the compose-embedded display when present; only fall
     // back to a DB lookup when the compose entry omitted it (rare for VSAC).
     let mut result = Vec::with_capacity(page_triples.len());
-    let mut system_id_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut system_id_cache: HashMap<&str, Option<String>> = HashMap::new();
 
-    for (system_url, code, embedded_display) in &page_triples {
-        let display = if embedded_display.is_some() {
-            embedded_display.clone()
+    for (system_url, code, embedded_display) in page_triples {
+        let display = if let Some(display) = embedded_display {
+            Some(display.to_owned())
         } else {
             let system_id = if let Some(sid) = system_id_cache.get(system_url) {
                 sid.clone()
             } else {
                 let sid = resolve_system_id_pg(client, system_url).await?;
-                system_id_cache.insert(system_url.clone(), sid.clone());
+                system_id_cache.insert(system_url, sid.clone());
                 sid
             };
             if let Some(sid) = system_id {
@@ -5805,9 +5815,9 @@ async fn compose_page_fast_pg(
         };
 
         result.push(ExpansionContains {
-            system: system_url.clone(),
+            system: system_url.to_owned(),
             version: None,
-            code: code.clone(),
+            code: code.to_owned(),
             display,
             is_abstract: None,
             inactive: None,

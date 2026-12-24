@@ -548,6 +548,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             // the IG enum-* fixtures want a flat expansion even with
             // excludeNested=false.
             let compose_is_enumerated: bool;
+            // True when `all_codes` are in the order of an in-memory index
+            // that answers the other pages of the same request.
+            let mut index_order = false;
 
             let all_codes = if let Some(vs_resource) = req.value_set {
                 // Inline ValueSet: extract compose and expand directly.
@@ -607,7 +610,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     let compose_str = compose.to_string();
                     let prop_key = format!("prop-result:{}", sha256_hex(compose_str.as_bytes()));
                     let plain_key = plain_fts_cache_key(compose);
-                    expand_inline_filtered(
+                    let (codes, indexed) = expand_inline_filtered(
                         &conn,
                         compose,
                         filter,
@@ -615,7 +618,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         &mut warnings,
                         Some((&prop_key, &property_result_cache)),
                         Some((&plain_key, &plain_fts_cache)),
-                    )?
+                    )?;
+                    index_order = indexed;
+                    codes
                 } else {
                     let compose_str = compose.to_string();
                     // Cache inline compose expansions so that repeated requests for
@@ -977,6 +982,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                             Some((&prop_key, &property_result_cache)),
                                             Some((&plain_key, &plain_fts_cache)),
                                         )?
+                                        .0
                                     } else {
                                         compute_expansion_with_versions(
                                             &backend,
@@ -1010,6 +1016,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                     &req.default_value_set_versions,
                                 )?
                             };
+                            if !multi_version {
+                                keep_first_of_each_code(&mut codes);
+                            }
                             // Cache only when no version overrides were
                             // applied — caching with overrides would poison
                             // subsequent unforced requests with the wrong
@@ -1023,7 +1032,6 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 && req.default_value_set_versions.is_empty()
                                 && !multi_version
                             {
-                                keep_first_of_each_code(&mut codes);
                                 populate_cache(&conn, &vs_id, &codes)?;
                             }
                             codes
@@ -1034,7 +1042,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             // Cached entries reflect the default (unforced)
                             // expansion; ignore the cache when the request
                             // pins specific CS / VS versions and recompute.
-                            compute_expansion_with_versions(
+                            // (Never a multi-version compose: `cached` holds
+                            // codes here.)
+                            let mut codes = compute_expansion_with_versions(
                                 &backend,
                                 &conn,
                                 compose_json.as_deref(),
@@ -1042,7 +1052,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 &req.force_system_versions,
                                 &req.system_version_defaults,
                                 &req.default_value_set_versions,
-                            )?
+                            )?;
+                            keep_first_of_each_code(&mut codes);
+                            codes
                         } else {
                             cached
                         }
@@ -1232,7 +1244,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     })
                     .collect();
                 // Rank cached full expansions for typeahead UX.
-                sort_typeahead_candidates(&mut hits, &lower);
+                if !index_order {
+                    sort_typeahead_candidates(&mut hits, &lower);
+                }
                 hits
             } else {
                 all_codes
@@ -2637,6 +2651,10 @@ fn expand_inline_plain_fts(
 /// evaluated by `apply_compose_filters` and the text filter is then applied in
 /// Rust over the (already bounded) result set.  Explicit `concept[]` lists are
 /// also filtered in Rust since they are already small.
+///
+/// The flag returned with the codes is true when an in-memory index now holds
+/// them: `expand` answers the next pages from it, in its order, so this page
+/// must keep that order too.
 fn expand_inline_filtered(
     conn: &Connection,
     compose: &serde_json::Value,
@@ -2645,7 +2663,7 @@ fn expand_inline_filtered(
     warnings: &mut Vec<String>,
     prop_cache: Option<(&str, &super::PropertyResultCache)>,
     plain_fts_cache: Option<(&str, &super::PlainFtsCache)>,
-) -> Result<Vec<ExpansionContains>, HtsError> {
+) -> Result<(Vec<ExpansionContains>, bool), HtsError> {
     ecl::check_compose_focus_budget(compose)?;
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
@@ -2673,10 +2691,15 @@ fn expand_inline_filtered(
                     // Apply text filter via trigram index in Rust.
                     // Return all matches (no pagination) — the caller in expand()
                     // handles pagination via the filtered.skip().take() path.
-                    return Ok(page_in_memory(&concept_idx, Some(&filter_lower), 0, -1));
+                    return Ok((
+                        page_in_memory(&concept_idx, Some(&filter_lower), 0, -1),
+                        true,
+                    ));
                 }
             }
-            return expand_inline_plain_fts(conn, includes, &filter_lower, limit_hint, warnings);
+            let codes =
+                expand_inline_plain_fts(conn, includes, &filter_lower, limit_hint, warnings)?;
+            return Ok((codes, false));
         }
     }
 
@@ -2968,11 +2991,17 @@ fn expand_inline_filtered(
     // The codes the last include added.
     budget.charge_codes(results.len() - counted)?;
 
+    if !multi_version_pins(compose) {
+        keep_first_of_each_code(&mut results);
+    }
+
     // When all includes were prop-cacheable, populate the property result cache
     // with the full (unfiltered) concept set, then apply the text filter in Rust.
+    let mut indexed = false;
     if all_prop_cacheable {
         if let Some((prop_key, cache)) = prop_cache {
             populate_property_cache(&results, prop_key, cache);
+            indexed = cache.get(prop_key).is_some();
         }
         results.retain(|c| {
             c.code.to_lowercase().contains(&filter_lower)
@@ -2983,7 +3012,7 @@ fn expand_inline_filtered(
         });
     }
 
-    Ok(results)
+    Ok((results, indexed))
 }
 
 /// Per-request context for resolving `compose.include[].valueSet[]` references.
@@ -3735,7 +3764,8 @@ fn expand_single_include_local(
         // exist in the concepts table — the IG `simple-expand-enum-bad`
         // fixture explicitly asserts that an unknown code in
         // compose.include[].concept[] is silently filtered out of the
-        // expansion rather than appearing as a phantom entry.
+        // expansion rather than appearing as a phantom entry. In the order of
+        // the list, which is also the order of `compose_page_fast`.
         let codes_json: serde_json::Value = explicit_codes
             .iter()
             .filter_map(|e| e["code"].as_str())
@@ -3747,8 +3777,9 @@ fn expand_single_include_local(
             .prepare_cached(
                 "SELECT c.code, c.display
                  FROM json_each(?1) je
-                 JOIN concepts c
-                     ON c.system_id = ?2 AND c.code = je.value",
+                 CROSS JOIN concepts c
+                     ON c.system_id = ?2 AND c.code = je.value
+                 ORDER BY je.key",
             )
             .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -5452,26 +5483,31 @@ fn fts_candidates_ranked_for_system(
 /// and short common phrases over long FSNs.
 fn sort_typeahead_candidates(candidates: &mut [ExpansionContains], query: &str) {
     candidates.sort_by(|a, b| {
-        typeahead_match_score(query, a)
-            .cmp(&typeahead_match_score(query, b))
-            .then_with(|| {
-                a.display
-                    .as_deref()
-                    .unwrap_or("")
-                    .len()
-                    .cmp(&b.display.as_deref().unwrap_or("").len())
-            })
-            .then_with(|| a.code.cmp(&b.code))
+        typeahead_rank(query, &a.code, a.display.as_deref()).cmp(&typeahead_rank(
+            query,
+            &b.code,
+            b.display.as_deref(),
+        ))
     });
 }
 
-fn typeahead_match_score(query: &str, hit: &ExpansionContains) -> i32 {
+/// Where a hit goes in the order of [`sort_typeahead_candidates`].
+fn typeahead_rank<'c>(query: &str, code: &'c str, display: Option<&str>) -> (i32, usize, &'c str) {
+    let display = display.unwrap_or("");
+    (
+        typeahead_match_score(query, code, display),
+        display.len(),
+        code,
+    )
+}
+
+fn typeahead_match_score(query: &str, code: &str, display: &str) -> i32 {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return i32::MAX;
     }
-    let display = hit.display.as_deref().unwrap_or("").to_lowercase();
-    let code = hit.code.to_lowercase();
+    let display = display.to_lowercase();
+    let code = code.to_lowercase();
 
     if display == q {
         return 0;
@@ -5891,17 +5927,16 @@ fn compose_page_fast(
     // Using the compose-embedded display avoids per-code DB lookups for systems
     // not in the DB (e.g. VSAC ValueSets with RxNorm codes) and also enables
     // filter matching against embedded display names.
-    let mut all_triples: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut all_triples: Vec<(&str, &str, Option<&str>)> = Vec::new();
     for inc in includes {
         let system_url = match inc["system"].as_str() {
-            Some(s) if !s.is_empty() => s.to_owned(),
+            Some(s) if !s.is_empty() => s,
             _ => continue,
         };
         if let Some(concepts) = inc["concept"].as_array() {
             for c in concepts {
                 if let Some(code) = c["code"].as_str() {
-                    let display = c["display"].as_str().map(|s| s.to_owned());
-                    all_triples.push((system_url.clone(), code.to_owned(), display));
+                    all_triples.push((system_url, code, c["display"].as_str()));
                 }
             }
         }
@@ -5911,20 +5946,25 @@ fn compose_page_fast(
     let excludes = compose["exclude"].as_array();
     if let Some(excl) = excludes {
         if !excl.is_empty() {
-            let mut exclude_set: HashSet<(String, String)> = HashSet::new();
+            let mut exclude_set: HashSet<(&str, &str)> = HashSet::new();
             for exc in excl {
-                let sys = exc["system"].as_str().unwrap_or("").to_owned();
+                let sys = exc["system"].as_str().unwrap_or("");
                 if let Some(concepts) = exc["concept"].as_array() {
                     for c in concepts {
                         if let Some(code) = c["code"].as_str() {
-                            exclude_set.insert((sys.clone(), code.to_owned()));
+                            exclude_set.insert((sys, code));
                         }
                     }
                 }
             }
-            all_triples
-                .retain(|(sys, code, _)| !exclude_set.contains(&(sys.clone(), code.clone())));
+            all_triples.retain(|(sys, code, _)| !exclude_set.contains(&(*sys, *code)));
         }
+    }
+
+    // Each code once, the first one, as in the full expansion.
+    if !multi_version_pins(&compose) {
+        let mut seen = HashSet::with_capacity(all_triples.len());
+        all_triples.retain(|(sys, code, _)| seen.insert((*sys, *code)));
     }
 
     // Apply text filter against compose-embedded code and display — pure in-memory,
@@ -5935,17 +5975,16 @@ fn compose_page_fast(
         let lower = f.to_lowercase();
         all_triples.retain(|(_, code, display)| {
             code.to_lowercase().contains(&lower)
-                || display
-                    .as_deref()
-                    .map(|d| d.to_lowercase().contains(&lower))
-                    .unwrap_or(false)
+                || display.is_some_and(|d| d.to_lowercase().contains(&lower))
         });
+        // Ranked, as the pages cut from the stored expansion are.
+        all_triples.sort_by_cached_key(|&(_, code, display)| typeahead_rank(&lower, code, display));
     }
 
     let total = all_triples.len() as u32;
 
     // Paginate: take only the slice we need.
-    let page_triples: Vec<(String, String, Option<String>)> =
+    let page_triples: Vec<(&str, &str, Option<&str>)> =
         all_triples.into_iter().skip(offset).take(limit).collect();
 
     if page_triples.is_empty() {
@@ -5955,14 +5994,14 @@ fn compose_page_fast(
     // Use compose-embedded display; fall back to DB lookup only when the
     // embedded display is absent (rare — VSAC always includes display names).
     let mut result = Vec::with_capacity(page_triples.len());
-    let mut system_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut system_cache: HashMap<&str, Option<String>> = HashMap::new();
 
-    for (system_url, code, embedded_display) in &page_triples {
-        let display = if embedded_display.is_some() {
-            embedded_display.clone()
+    for (system_url, code, embedded_display) in page_triples {
+        let display = if let Some(display) = embedded_display {
+            Some(display.to_owned())
         } else {
             let system_id: Option<String> = system_cache
-                .entry(system_url.clone())
+                .entry(system_url)
                 .or_insert_with(|| resolve_system_id_cached(conn, system_url).ok().flatten())
                 .clone();
 
@@ -5981,9 +6020,9 @@ fn compose_page_fast(
         };
 
         result.push(ExpansionContains {
-            system: system_url.clone(),
+            system: system_url.to_owned(),
             version: None,
-            code: code.clone(),
+            code: code.to_owned(),
             display,
             is_abstract: None,
 
@@ -7003,14 +7042,13 @@ fn vs_all_pinned_include_versions(
 /// not include `version`, so caching would silently dedupe `(system, code)`
 /// pairs that legitimately differ across versions.
 fn compose_has_multi_version_pins(compose_json: Option<&str>) -> bool {
-    let cj = match compose_json {
-        Some(s) => s,
-        None => return false,
-    };
-    let compose: serde_json::Value = match serde_json::from_str(cj) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
+    compose_json
+        .and_then(|cj| serde_json::from_str(cj).ok())
+        .is_some_and(|compose| multi_version_pins(&compose))
+}
+
+/// [`compose_has_multi_version_pins`] for a compose already parsed.
+fn multi_version_pins(compose: &serde_json::Value) -> bool {
     let mut by_system: std::collections::HashMap<String, std::collections::HashSet<String>> =
         std::collections::HashMap::new();
     for key in ["include", "exclude"] {
