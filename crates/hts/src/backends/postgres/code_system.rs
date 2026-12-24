@@ -534,6 +534,11 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                     ),
                     None => format!("Unknown code '{}' in the CodeSystem '{}'", req.code, system),
                 };
+                // The message id says whether the text names a version.
+                let unknown_code_id = match cs_version_str {
+                    Some(_) => "Unknown_Code_in_Version",
+                    None => "Unknown_Code_in",
+                };
                 return Ok(ValidateCodeResponse {
                     result: false,
                     message: Some(text.clone()),
@@ -548,7 +553,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                         text,
                         expression: Some(code_loc.into()),
                         location: None,
-                        message_id: Some("Unknown_Code_in_Version".into()),
+                        message_id: Some(unknown_code_id.into()),
                     }],
                     caused_by_unknown_system: None,
                     concept_status: None,

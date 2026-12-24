@@ -159,6 +159,8 @@ async fn reads_and_read_operations_stay_open_with_a_token() {
     let batch = r#"{"resourceType":"Bundle","type":"batch","entry":[]}"#;
     for (uri, body) in [
         ("/ValueSet/$expand", parameters),
+        ("/ValueSet/$batch-validate-code", parameters),
+        ("/CodeSystem/$batch-validate-code", parameters),
         ("/ConceptMap/$closure", closure),
         ("/", batch),
     ] {

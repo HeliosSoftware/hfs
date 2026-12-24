@@ -1,33 +1,34 @@
-//! Handler for `POST /ValueSet/$batch-validate-code`.
+//! Handlers for `POST /ValueSet/$batch-validate-code` and
+//! `POST /CodeSystem/$batch-validate-code`.
 //!
 //! The `$batch-validate-code` operation, used by the HL7 FHIR Tx Ecosystem
 //! conformance suite, accepts an input Parameters resource that bundles:
 //!
-//! * one or more `tx-resource` parameters carrying transient ValueSet
-//!   resources (or other terminology resources) to validate against,
-//! * a `url` parameter naming the principal ValueSet,
+//! * parameters shared by every validation: `url` (the ValueSet, or the
+//!   CodeSystem, to validate against), `lenient-display-validation`,
+//!   `displayLanguage` and so on;
+//! * on `ValueSet`, one or more `tx-resource` parameters carrying transient
+//!   ValueSet resources (or other terminology resources) to validate against;
 //! * one or more `validation` parameters, each whose value is a Parameters
-//!   resource describing a single coding to validate.
+//!   resource describing a single code to validate. A parameter it gives
+//!   itself replaces the shared one of that name.
 //!
 //! The response is a Parameters resource with one output entry per input
 //! `validation` parameter, in the same order. Each output entry is either:
 //!
-//! * a Parameters resource carrying the per-coding `$validate-code` result —
-//!   identical in shape to what `POST /ValueSet/$validate-code` produces (so
-//!   `code`, `display`, `inactive`, `issues`, `message`, `result`, `status`,
-//!   `system`, `version` are all surfaced when applicable, in alphabetical
-//!   order); or
-//! * an OperationOutcome carrying an `invalid` issue when the input
-//!   validation Parameters did not name a coding/code/codeableConcept.
+//! * the Parameters resource `$validate-code` of the same resource type
+//!   answers for the entry's parameters together with the shared ones; or
+//! * the OperationOutcome `$validate-code` answers for them where it fails,
+//!   for example because the entry names no coding/code/codeableConcept. One
+//!   entry that fails does not fail the batch.
 //!
-//! Implementation strategy: this handler does NOT reimplement validation. It
-//! merges batch-level inheritable parameters (`lenient-display-validation`,
-//! `displayLanguage`, `valueSetVersion`, `default-valueset-version`,
-//! `useSupplement`) with each per-validation Parameters and delegates to
-//! `process_vs_validate_code` (the same code path used by
-//! `POST /ValueSet/$validate-code`). The principal `tx-resource` ValueSet is
-//! validated against as an inline `valueSet`, expanded once for the whole
-//! batch — that way it does not need to be persistently stored.
+//! Implementation strategy: this module does NOT reimplement validation. It
+//! merges the shared parameters into each entry and delegates to
+//! `process_vs_validate_code` or `process_validate_code` (the code paths of
+//! `POST /ValueSet/$validate-code` and `POST /CodeSystem/$validate-code`). On
+//! `ValueSet`, the principal `tx-resource` ValueSet is validated against as an
+//! inline `valueSet`, expanded once for the whole batch — that way it does
+//! not need to be persistently stored.
 
 use axum::{
     Json,
@@ -43,21 +44,23 @@ use crate::traits::TerminologyBackend;
 
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
-    ensure_fan_out_within_limit, extract_codeable_concept, extract_coding_full,
-    extract_parameter_array, find_str_param, shared_param_bytes,
+    ensure_fan_out_within_limit, ensure_scalar_params_within_limit,
+    ensure_value_set_scalar_params_within_limit, extract_parameter_array, find_str_param,
+    shared_param_bytes,
 };
 use super::validate_code::{
-    InlineValueSet, process_vs_validate_code, process_vs_validate_code_against,
+    InlineValueSet, cs_validate_code_failure, process_validate_code, process_vs_validate_code,
+    process_vs_validate_code_against, vs_validate_code_failure,
 };
 
-/// Per-validation Parameters keys that, when present at the batch level, are
-/// forwarded into each delegated `$validate-code` call. Per-validation params
-/// take precedence (the per-validation entry is forwarded first; `find_str_param`
+/// Parameters of a `ValueSet/$batch-validate-code` request that are forwarded
+/// into each delegated `$validate-code` call. Per-validation params take
+/// precedence (the per-validation entry is forwarded first; `find_str_param`
 /// returns the first match).
 ///
-/// `useSupplement` is a repeated parameter — handled specially below so all
-/// occurrences propagate, not just the first.
-const BATCH_INHERITED_KEYS: &[&str] = &[
+/// `useSupplement` is a repeated parameter — [`inherited_params`] forwards
+/// all its occurrences, not just the first.
+const VS_BATCH_INHERITED_KEYS: &[&str] = &[
     "lenient-display-validation",
     "displayLanguage",
     "valueSetVersion",
@@ -69,13 +72,21 @@ const BATCH_INHERITED_KEYS: &[&str] = &[
     "date",
 ];
 
-/// IG-pinned text for the "no coding/code/codeableConcept supplied" error.
-/// Matches the reference tx.fhir.org behaviour and the IG
-/// `batch/batch-validate-bad-response-bundle.json` fixture (which deliberately
-/// includes a validation entry with the parameter name `codingX` to exercise
-/// this path).
-const NO_CODE_TO_VALIDATE_TEXT: &str = "Unable to find code to validate \
-     (looked for coding | codeableConcept | code+system | code+inferSystem in parameters";
+/// Parameters of a `CodeSystem/$batch-validate-code` request that are
+/// forwarded into each delegated `$validate-code` call: `url` and `version`
+/// name the code system, the others are the ones [`VS_BATCH_INHERITED_KEYS`]
+/// has that `CodeSystem/$validate-code` reads.
+const CS_BATCH_INHERITED_KEYS: &[&str] = &[
+    "url",
+    "version",
+    "lenient-display-validation",
+    "displayLanguage",
+    "abstract",
+    "system-version",
+    "force-system-version",
+    "check-system-version",
+    "date",
+];
 
 /// Pick the principal `tx-resource` ValueSet to validate against.
 ///
@@ -110,64 +121,16 @@ fn principal_value_set(params: &[Value]) -> Option<&Value> {
     first_vs
 }
 
-/// Returns true if the per-validation Parameters carries a usable code input —
-/// `coding`, `codeableConcept`, or bare `code` (with or without `system`).
-/// Mirrors the discovery rules in `process_inline_vs_validate_code`.
-fn has_validatable_input(v_params: &[Value]) -> bool {
-    if extract_coding_full(v_params, "coding").is_some() {
-        return true;
-    }
-    if extract_codeable_concept(v_params, "codeableConcept").is_some() {
-        return true;
-    }
-    if find_str_param(v_params, "code").is_some() {
-        return true;
-    }
-    false
-}
-
-/// Build the IG-pinned OperationOutcome for the "no validatable input" path.
-fn no_code_to_validate_outcome() -> Value {
-    json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "severity": "error",
-            "code": "invalid",
-            "details": { "text": NO_CODE_TO_VALIDATE_TEXT }
-        }]
-    })
-}
-
-/// Convert an `HtsError` into an OperationOutcome resource for embedding in a
-/// per-validation slot. Keeps the diagnostic text in the `details.text` field
-/// (where the IG fixtures compare it). A server fault carries
-/// [`crate::error::SERVER_FAULT_MESSAGE`] and its own message goes to the log.
-fn err_to_outcome(err: &HtsError) -> Value {
-    err.log_server_fault();
-    let (severity, code, text) = match err {
-        HtsError::InvalidRequest(m) => ("error", "invalid", m.clone()),
-        HtsError::NotFound(m) => ("error", "not-found", m.clone()),
-        HtsError::VsInvalid(m) => ("error", "invalid", m.clone()),
-        HtsError::Internal(_) | HtsError::StorageError(_) => {
-            ("error", "exception", err.client_message().to_string())
-        }
-        other => ("error", "exception", other.to_string()),
-    };
-    json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "severity": severity,
-            "code": code,
-            "details": { "text": text }
-        }]
-    })
-}
-
-/// The batch-level parameters forwarded into every `$validate-code` call: the
-/// [`BATCH_INHERITED_KEYS`] in that order, then every `useSupplement`.
-fn inherited_params(batch_params: &[Value]) -> Vec<Value> {
-    BATCH_INHERITED_KEYS
+fn has_param(params: &[Value], name: &str) -> bool {
+    params
         .iter()
+        .any(|p| p.get("name").and_then(|v| v.as_str()) == Some(name))
+}
+
+/// The batch-level parameters forwarded into every `$validate-code` call:
+/// those named in `keys`, in that order, then every `useSupplement`.
+fn inherited_params(batch_params: &[Value], keys: &[&str]) -> Vec<Value> {
+    keys.iter()
         .chain(&["useSupplement"])
         .flat_map(|key| {
             batch_params
@@ -178,7 +141,34 @@ fn inherited_params(batch_params: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Validate the code of one `validation` entry.
+/// The `validation` entries of a batch request, in the order given.
+fn validation_entries(params: &[Value]) -> Vec<&Value> {
+    params
+        .iter()
+        .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("validation"))
+        .collect()
+}
+
+/// The parameters of one `validation` entry. An entry with no Parameters
+/// resource has none, and is answered like a `$validate-code` with none.
+fn entry_params(validation: &Value) -> &[Value] {
+    validation
+        .get("resource")
+        .and_then(|r| r.get("parameter"))
+        .and_then(|p| p.as_array())
+        .map_or(&[][..], Vec::as_slice)
+}
+
+/// The response: one `validation` per answered entry.
+fn batch_response(answers: Vec<Value>) -> Value {
+    let parameter: Vec<Value> = answers
+        .into_iter()
+        .map(|resource| json!({ "name": "validation", "resource": resource }))
+        .collect();
+    json!({ "resourceType": "Parameters", "parameter": parameter })
+}
+
+/// Validate the code of one `validation` entry of the `ValueSet` form.
 ///
 /// The entry's own parameters come FIRST so they override the inherited ones
 /// via `find_str_param`'s first-match semantics. An entry that names its own
@@ -191,10 +181,8 @@ async fn validate_entry<B: TerminologyBackend>(
     inherited: &[Value],
     principal: Option<&InlineValueSet>,
 ) -> Result<Value, HtsError> {
-    let names_value_set = find_str_param(v_params, "url").is_some()
-        || v_params
-            .iter()
-            .any(|p| p.get("name").and_then(|v| v.as_str()) == Some("valueSet"));
+    let names_value_set =
+        find_str_param(v_params, "url").is_some() || has_param(v_params, "valueSet");
     let params = [v_params, inherited].concat();
     match principal {
         Some(value_set) if !names_value_set => {
@@ -204,12 +192,12 @@ async fn validate_entry<B: TerminologyBackend>(
     }
 }
 
-/// Process a `$batch-validate-code` request body.
+/// Process a `ValueSet/$batch-validate-code` request body.
 pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
-    super::params::ensure_value_set_scalar_params_within_limit(&params)?;
+    ensure_value_set_scalar_params_within_limit(&params)?;
     // A batch-level VCL `url` is translated once into the principal ValueSet
     // that every item validates against.
     let principal = match find_str_param(&params, "url").filter(|u| crate::vcl::is_vcl_url(u)) {
@@ -217,12 +205,9 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
         None => principal_value_set(&params).cloned(),
     }
     .map(InlineValueSet::new);
-    let inherited = inherited_params(&params);
+    let inherited = inherited_params(&params, VS_BATCH_INHERITED_KEYS);
 
-    let validations: Vec<&Value> = params
-        .iter()
-        .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("validation"))
-        .collect();
+    let validations = validation_entries(&params);
     // Each entry reads the inherited parameters, and its messages may name the
     // principal ValueSet.
     let label_bytes = principal.as_ref().map_or(0, |vs| vs.label().len());
@@ -231,31 +216,57 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
         shared_param_bytes(&inherited) + label_bytes,
     )?;
 
-    let mut output_validations: Vec<Value> = Vec::with_capacity(validations.len());
+    let mut answers: Vec<Value> = Vec::with_capacity(validations.len());
     for v in validations {
-        let v_params = v
-            .get("resource")
-            .and_then(|r| r.get("parameter"))
-            .and_then(|p| p.as_array())
-            .map_or(&[][..], Vec::as_slice);
-
-        // Pre-detect "no usable code input" — emit the IG-pinned
-        // OperationOutcome rather than delegating (the delegated path's
-        // error text differs from the IG fixture).
-        let resource = if has_validatable_input(v_params) {
-            validate_entry(state, v_params, &inherited, principal.as_ref())
-                .await
-                .unwrap_or_else(|err| err_to_outcome(&err))
-        } else {
-            no_code_to_validate_outcome()
-        };
-        output_validations.push(json!({ "name": "validation", "resource": resource }));
+        // An entry that cannot be validated is answered with what
+        // `ValueSet/$validate-code` answers for it.
+        let answer = validate_entry(state, entry_params(v), &inherited, principal.as_ref())
+            .await
+            .unwrap_or_else(|err| {
+                err.log_server_fault();
+                vs_validate_code_failure(&err).1
+            });
+        answers.push(answer);
     }
+    Ok(batch_response(answers))
+}
 
-    Ok(json!({
-        "resourceType": "Parameters",
-        "parameter": output_validations
-    }))
+/// Process a `CodeSystem/$batch-validate-code` request body.
+///
+/// Every entry is a `CodeSystem/$validate-code` of its own parameters and the
+/// inherited ones ([`CS_BATCH_INHERITED_KEYS`], `useSupplement`). An entry
+/// that names its code system itself, with `url` or its alias `system`, does
+/// not inherit `url` and `version`; and one with no `url` at all is validated
+/// against the code system its `coding` / `codeableConcept` names.
+pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
+    state: &AppState<B>,
+    params: Vec<Value>,
+) -> Result<Value, HtsError> {
+    ensure_scalar_params_within_limit(&params)?;
+    let inherited = inherited_params(&params, CS_BATCH_INHERITED_KEYS);
+    let validations = validation_entries(&params);
+    ensure_fan_out_within_limit(validations.len(), shared_param_bytes(&inherited))?;
+
+    let mut answers: Vec<Value> = Vec::with_capacity(validations.len());
+    for v in validations {
+        let v_params = entry_params(v);
+        let names_code_system = has_param(v_params, "url") || has_param(v_params, "system");
+        let shared = inherited.iter().filter(|p| {
+            let name = p.get("name").and_then(|v| v.as_str());
+            !(names_code_system && matches!(name, Some("url" | "version")))
+        });
+        // The entry's own parameters come first: the first of a name is the
+        // one `$validate-code` reads.
+        let entry: Vec<Value> = v_params.iter().chain(shared).cloned().collect();
+        let answer = process_validate_code(state, entry)
+            .await
+            .unwrap_or_else(|err| {
+                err.log_server_fault();
+                cs_validate_code_failure(&err).1
+            });
+        answers.push(answer);
+    }
+    Ok(batch_response(answers))
 }
 
 /// `POST /ValueSet/$batch-validate-code`
@@ -274,6 +285,22 @@ pub async fn vs_batch_validate_handler<B: TerminologyBackend>(
     ))
 }
 
+/// `POST /CodeSystem/$batch-validate-code`
+pub async fn cs_batch_validate_handler<B: TerminologyBackend>(
+    State(state): State<AppState<B>>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response, HtsError> {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let format = negotiate_format(raw.as_deref(), accept);
+    let params = extract_parameter_array(&body)?;
+    Ok(fhir_respond(
+        process_cs_batch_validate(&state, params).await?,
+        format,
+    ))
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -283,30 +310,30 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::backends::sqlite::SqliteTerminologyBackend;
+    use crate::operations::validate_code::{validate_code_handler, vs_validate_code_handler};
     use crate::state::AppState;
 
     #[test]
     fn server_faults_do_not_put_their_message_in_a_validation_slot() {
         use crate::error::SERVER_FAULT_MESSAGE;
 
-        for error in [
-            HtsError::Internal("JSON serialization failed: key must be a string".into()),
-            HtsError::StorageError("Pool error: unable to open database file hts.db".into()),
-        ] {
-            let outcome = err_to_outcome(&error);
-            assert_eq!(outcome["issue"][0]["code"], "exception");
-            assert_eq!(outcome["issue"][0]["details"]["text"], SERVER_FAULT_MESSAGE);
-            let text = outcome.to_string();
-            assert!(!text.contains("Pool error"));
-            assert!(!text.contains("hts.db"));
-            assert!(!text.contains("serialization"));
-        }
+        for failure in [vs_validate_code_failure, cs_validate_code_failure] {
+            for error in [
+                HtsError::Internal("JSON serialization failed: key must be a string".into()),
+                HtsError::StorageError("Pool error: unable to open database file hts.db".into()),
+            ] {
+                let outcome = failure(&error).1;
+                assert_eq!(outcome["issue"][0]["code"], "exception");
+                assert_eq!(outcome["issue"][0]["details"]["text"], SERVER_FAULT_MESSAGE);
+                let text = outcome.to_string();
+                assert!(!text.contains("Pool error"));
+                assert!(!text.contains("hts.db"));
+                assert!(!text.contains("serialization"));
+            }
 
-        let outcome = err_to_outcome(&HtsError::NotSupported("post-coordination".into()));
-        assert_eq!(
-            outcome["issue"][0]["details"]["text"],
-            "Operation not supported: post-coordination"
-        );
+            let outcome = failure(&HtsError::NotSupported("post-coordination".into())).1;
+            assert_eq!(outcome["issue"][0]["details"]["text"], "post-coordination");
+        }
     }
 
     fn make_app() -> Router {
@@ -320,9 +347,16 @@ mod tests {
                          '0.1.0', 'SimpleCS', 'active', 'complete',
                          '2024-01-01', '2024-01-01');
 
+                 INSERT INTO code_systems
+                     (id, url, version, name, status, content, created_at, updated_at)
+                 VALUES ('cs-other', 'http://hl7.org/fhir/test/CodeSystem/other',
+                         NULL, 'OtherCS', 'active', 'complete',
+                         '2024-01-01', '2024-01-01');
+
                  INSERT INTO concepts (id, system_id, code, display)
                  VALUES (1, 'cs-simple', 'code1', 'Display 1'),
-                        (2, 'cs-simple', 'code2', 'Display 2');",
+                        (2, 'cs-simple', 'code2', 'Display 2'),
+                        (3, 'cs-other', 'other1', 'Other 1');",
             )
             .unwrap();
         }
@@ -332,14 +366,30 @@ mod tests {
                 "/ValueSet/$batch-validate-code",
                 post(vs_batch_validate_handler::<SqliteTerminologyBackend>),
             )
+            .route(
+                "/CodeSystem/$batch-validate-code",
+                post(cs_batch_validate_handler::<SqliteTerminologyBackend>),
+            )
+            .route(
+                "/ValueSet/$validate-code",
+                post(vs_validate_code_handler::<SqliteTerminologyBackend>),
+            )
+            .route(
+                "/CodeSystem/$validate-code",
+                post(validate_code_handler::<SqliteTerminologyBackend>),
+            )
             .with_state(state)
     }
 
     async fn post_json(app: Router, body: Value) -> axum::response::Response {
+        post_to(app, "/ValueSet/$batch-validate-code", body).await
+    }
+
+    async fn post_to(app: Router, uri: &str, body: Value) -> axum::response::Response {
         app.oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/ValueSet/$batch-validate-code")
+                .uri(uri)
                 .header("content-type", "application/fhir+json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -448,44 +498,62 @@ mod tests {
         assert_eq!(find_named(r, "result").unwrap()["valueBoolean"], false);
     }
 
+    /// What the single operation answers for `parameter`, which it refuses.
+    async fn single_failure(uri: &str, parameter: Value) -> Value {
+        let body = json!({"resourceType": "Parameters", "parameter": parameter});
+        let response = post_to(make_app(), uri, body).await;
+        assert_eq!(response.status(), 400);
+        body_json(response).await
+    }
+
+    fn validation(parameter: Value) -> Value {
+        json!({"name": "validation", "resource": {
+            "resourceType": "Parameters", "parameter": parameter
+        }})
+    }
+
+    fn tx_issue_type(outcome: &Value) -> &Value {
+        let coding = &outcome["issue"][0]["details"]["coding"][0];
+        assert_eq!(
+            coding["system"],
+            "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type"
+        );
+        &coding["code"]
+    }
+
     #[tokio::test]
     async fn validation_without_coding_returns_operation_outcome() {
         // Mirrors the IG `batch-validate-bad` fixture: a validation entry that
-        // names `codingX` (typo) instead of `coding` must come back as an
-        // OperationOutcome carrying the IG-pinned "Unable to find code …" text.
-        let app = make_app();
+        // names `codingX` (typo) instead of `coding` must come back as the
+        // OperationOutcome `ValueSet/$validate-code` answers for it, with the
+        // "Unable to find code …" text and the `invalid-data` issue type.
+        let value_set = json!({
+            "resourceType": "ValueSet",
+            "url": "urn:uuid:test-vs",
+            "status": "active",
+            "compose": {"include": [{
+                "system": "http://hl7.org/fhir/test/CodeSystem/simple",
+                "concept": [{"code": "code1"}]
+            }]}
+        });
+        let coding_x = json!({
+            "name": "codingX",
+            "valueCoding": {
+                "system": "http://hl7.org/fhir/test/CodeSystem/simple",
+                "code": "code2"
+            }
+        });
         let body = json!({
             "resourceType": "Parameters",
             "parameter": [
-                {
-                    "name": "tx-resource",
-                    "resource": {
-                        "resourceType": "ValueSet",
-                        "url": "urn:uuid:test-vs",
-                        "status": "active",
-                        "compose": {"include": [{
-                            "system": "http://hl7.org/fhir/test/CodeSystem/simple",
-                            "concept": [{"code": "code1"}]
-                        }]}
-                    }
-                },
+                {"name": "tx-resource", "resource": value_set},
                 {"name": "url", "valueUri": "urn:uuid:test-vs"},
-                {
-                    "name": "validation",
-                    "resource": {
-                        "resourceType": "Parameters",
-                        "parameter": [{
-                            "name": "codingX",
-                            "valueCoding": {
-                                "system": "http://hl7.org/fhir/test/CodeSystem/simple",
-                                "code": "code2"
-                            }
-                        }]
-                    }
-                }
+                validation(json!([coding_x])),
+                validation(json!([])),
+                {"name": "validation"}
             ]
         });
-        let resp = post_json(app, body).await;
+        let resp = post_json(make_app(), body).await;
         assert_eq!(resp.status(), 200);
 
         let body = body_json(resp).await;
@@ -494,11 +562,261 @@ mod tests {
         let issue = &r["issue"][0];
         assert_eq!(issue["severity"], "error");
         assert_eq!(issue["code"], "invalid");
-        let text = issue["details"]["text"].as_str().unwrap_or("");
-        assert!(
-            text.contains("Unable to find code to validate"),
-            "expected IG 'Unable to find code…' text, got: {text}"
+        assert_eq!(tx_issue_type(r), "invalid-data");
+        assert_eq!(
+            issue["details"]["text"],
+            "Unable to find code to validate (looked for coding | codeableConcept | \
+             code+system | code+inferSystem in parameters)"
         );
+        assert_eq!(r, validation_resource(&body, 1));
+        assert_eq!(r, validation_resource(&body, 2));
+
+        let single = single_failure(
+            "/ValueSet/$validate-code",
+            json!([{"name": "valueSet", "resource": value_set}, coding_x]),
+        )
+        .await;
+        assert_eq!(r, &single);
+    }
+
+    /// An entry that fails for another reason is answered like the single
+    /// operation too: the same issue type and text.
+    #[tokio::test]
+    async fn a_failed_entry_is_what_validate_code_answers() {
+        let bad_language = json!([
+            {"name": "url", "valueUri": "http://hl7.org/fhir/test/CodeSystem/simple"},
+            {"name": "code", "valueCode": "code1"},
+            {"name": "displayLanguage", "valueCode": "-x-"}
+        ]);
+        let no_system = json!([{"name": "code", "valueCode": "code1"}]);
+        let body = json!({"resourceType": "Parameters", "parameter": [
+            validation(bad_language.clone()),
+            validation(no_system.clone())
+        ]});
+        let answer =
+            body_json(post_to(make_app(), "/CodeSystem/$batch-validate-code", body).await).await;
+
+        for (i, parameter) in [bad_language, no_system].into_iter().enumerate() {
+            let single = single_failure("/CodeSystem/$validate-code", parameter).await;
+            assert_eq!(validation_resource(&answer, i), &single, "{answer}");
+        }
+        assert_eq!(
+            tx_issue_type(validation_resource(&answer, 0)),
+            "invalid-display"
+        );
+    }
+
+    fn cs_batch(shared: Value, validations: Vec<Value>) -> Value {
+        let mut parameter = shared.as_array().unwrap().clone();
+        parameter.extend(validations);
+        json!({"resourceType": "Parameters", "parameter": parameter})
+    }
+
+    async fn cs_batch_answer(body: Value) -> Value {
+        let response = post_to(make_app(), "/CodeSystem/$batch-validate-code", body).await;
+        assert_eq!(response.status(), 200);
+        body_json(response).await
+    }
+
+    fn result(answer: &Value, i: usize) -> Value {
+        find_named(validation_resource(answer, i), "result").unwrap()["valueBoolean"].clone()
+    }
+
+    const SIMPLE: &str = "http://hl7.org/fhir/test/CodeSystem/simple";
+    const OTHER: &str = "http://hl7.org/fhir/test/CodeSystem/other";
+
+    #[tokio::test]
+    async fn code_system_batch_validates_each_entry_against_the_shared_url() {
+        let code = |c: &str| validation(json!([{"name": "code", "valueCode": c}]));
+        let answer = cs_batch_answer(cs_batch(
+            json!([{"name": "url", "valueUri": SIMPLE}]),
+            vec![
+                code("code1"),
+                code("nope"),
+                validation(json!([
+                    {"name": "coding", "valueCoding": {"system": SIMPLE, "code": "code2"}}
+                ])),
+            ],
+        ))
+        .await;
+
+        assert_eq!(answer["parameter"].as_array().unwrap().len(), 3);
+        for entry in answer["parameter"].as_array().unwrap() {
+            assert_eq!(entry["name"], "validation");
+            assert_eq!(entry["resource"]["resourceType"], "Parameters");
+        }
+        assert_eq!(result(&answer, 0), true, "{answer}");
+        assert_eq!(result(&answer, 1), false, "{answer}");
+        assert_eq!(result(&answer, 2), true, "{answer}");
+        let first = validation_resource(&answer, 0);
+        assert_eq!(
+            find_named(first, "display").unwrap()["valueString"],
+            "Display 1"
+        );
+        assert_eq!(find_named(first, "system").unwrap()["valueUri"], SIMPLE);
+    }
+
+    #[tokio::test]
+    async fn code_system_batch_entries_name_their_own_code_system() {
+        let coding = |system: &str, code: &str| {
+            validation(json!([
+                {"name": "coding", "valueCoding": {"system": system, "code": code}}
+            ]))
+        };
+        // No shared `url`: each coding names its code system.
+        let answer = cs_batch_answer(cs_batch(
+            json!([]),
+            vec![
+                coding(SIMPLE, "code1"),
+                coding(OTHER, "other1"),
+                coding(OTHER, "code1"),
+                coding("http://hl7.org/fhir/test/CodeSystem/unknown", "code1"),
+            ],
+        ))
+        .await;
+        let results: Vec<Value> = (0..4).map(|i| result(&answer, i)).collect();
+        assert_eq!(results, [true, true, false, false], "{answer}");
+
+        // A shared `url` and `version` do not reach the entry that names its
+        // code system with `url` or `system`.
+        let named = |name: &str| {
+            validation(json!([
+                {"name": name, "valueUri": OTHER},
+                {"name": "code", "valueCode": "other1"}
+            ]))
+        };
+        let answer = cs_batch_answer(cs_batch(
+            json!([
+                {"name": "url", "valueUri": SIMPLE},
+                {"name": "version", "valueString": "0.1.0"}
+            ]),
+            vec![
+                named("url"),
+                named("system"),
+                validation(json!([{"name": "code", "valueCode": "other1"}])),
+            ],
+        ))
+        .await;
+        let results: Vec<Value> = (0..3).map(|i| result(&answer, i)).collect();
+        assert_eq!(results, [true, true, false], "{answer}");
+    }
+
+    #[tokio::test]
+    async fn code_system_batch_entry_overrides_a_shared_parameter() {
+        let wrong_display = |extra: Value| {
+            let mut parameter = vec![
+                json!({"name": "code", "valueCode": "code1"}),
+                json!({"name": "display", "valueString": "Wrong"}),
+            ];
+            parameter.extend(extra.as_array().unwrap().clone());
+            validation(Value::Array(parameter))
+        };
+        let answer = cs_batch_answer(cs_batch(
+            json!([
+                {"name": "lenient-display-validation", "valueBoolean": true},
+                {"name": "url", "valueUri": SIMPLE}
+            ]),
+            vec![
+                wrong_display(json!([])),
+                wrong_display(json!([
+                    {"name": "lenient-display-validation", "valueBoolean": false}
+                ])),
+            ],
+        ))
+        .await;
+        assert_eq!(result(&answer, 0), true, "{answer}");
+        assert_eq!(result(&answer, 1), false, "{answer}");
+    }
+
+    /// Mirrors the IG `cs-batch-validate-bad` fixture: the entry that names
+    /// nothing to validate gets the OperationOutcome
+    /// `CodeSystem/$validate-code` answers, and the others are still answered.
+    #[tokio::test]
+    async fn code_system_batch_answers_an_entry_with_no_code_with_an_outcome() {
+        let coding_x =
+            json!({"name": "codingX", "valueCoding": {"system": SIMPLE, "code": "code2"}});
+        let answer = cs_batch_answer(cs_batch(
+            json!([{"name": "url", "valueUri": SIMPLE}]),
+            vec![
+                validation(json!([coding_x])),
+                validation(json!([{"name": "code", "valueCode": "code1"}])),
+                json!({"name": "validation"}),
+            ],
+        ))
+        .await;
+
+        let outcome = validation_resource(&answer, 0);
+        assert_eq!(outcome["resourceType"], "OperationOutcome", "{answer}");
+        assert_eq!(outcome["issue"][0]["code"], "invalid");
+        assert_eq!(tx_issue_type(outcome), "invalid-data");
+        assert_eq!(
+            outcome["issue"][0]["details"]["text"],
+            "Unable to find code to validate \
+             (looked for coding | codeableConcept | code in parameters)"
+        );
+        assert_eq!(result(&answer, 1), true, "{answer}");
+        assert_eq!(outcome, validation_resource(&answer, 2));
+
+        let single = single_failure(
+            "/CodeSystem/$validate-code",
+            json!([{"name": "url", "valueUri": SIMPLE}, coding_x]),
+        )
+        .await;
+        assert_eq!(outcome, &single);
+    }
+
+    #[tokio::test]
+    async fn code_system_batch_has_the_limits_of_the_value_set_form() {
+        use crate::operations::params::{MAX_FAN_OUT_BYTES, MAX_SCALAR_PARAM_BYTES};
+
+        // No entries: an empty answer. Not a Parameters resource: refused.
+        let empty = cs_batch_answer(cs_batch(json!([]), vec![])).await;
+        assert_eq!(empty["parameter"].as_array().unwrap().len(), 0);
+        let not_parameters = json!({"resourceType": "CodeSystem"});
+        let response = post_to(
+            make_app(),
+            "/CodeSystem/$batch-validate-code",
+            not_parameters,
+        )
+        .await;
+        assert_eq!(response.status(), 400);
+
+        // A shared scalar past the limit refuses the request; one in an entry
+        // is that entry's failure.
+        let too_long = "a".repeat(MAX_SCALAR_PARAM_BYTES + 1);
+        let body = cs_batch(json!([{"name": "url", "valueUri": too_long}]), vec![]);
+        let response = post_to(make_app(), "/CodeSystem/$batch-validate-code", body).await;
+        assert_eq!(response.status(), 400);
+        let answer = cs_batch_answer(cs_batch(
+            json!([{"name": "url", "valueUri": SIMPLE}]),
+            vec![
+                validation(json!([{"name": "code", "valueCode": too_long}])),
+                validation(json!([{"name": "code", "valueCode": "code1"}])),
+            ],
+        ))
+        .await;
+        let refused = validation_resource(&answer, 0);
+        assert_eq!(refused["resourceType"], "OperationOutcome", "{answer}");
+        assert_eq!(refused["issue"][0]["code"], "invalid");
+        assert_eq!(result(&answer, 1), true, "{answer}");
+
+        // Entries times the shared parameters, as for the ValueSet form.
+        let shared = json!({"name": "date", "valueDateTime": "2".repeat(8000)});
+        let entries = MAX_FAN_OUT_BYTES / 8000 + 1;
+        let within = cs_batch(json!([shared]), vec![json!({"name": "validation"}); 2]);
+        assert_eq!(
+            post_to(make_app(), "/CodeSystem/$batch-validate-code", within)
+                .await
+                .status(),
+            200
+        );
+        let past = cs_batch(
+            json!([shared]),
+            vec![json!({"name": "validation"}); entries],
+        );
+        let response = post_to(make_app(), "/CodeSystem/$batch-validate-code", past).await;
+        assert_eq!(response.status(), 422);
+        assert_eq!(body_json(response).await["issue"][0]["code"], "too-costly");
     }
 
     #[tokio::test]
@@ -560,39 +878,6 @@ mod tests {
     }
 
     #[test]
-    fn has_validatable_input_finds_coding() {
-        let params = vec![json!({
-            "name": "coding",
-            "valueCoding": {"system": "http://x", "code": "A"}
-        })];
-        assert!(has_validatable_input(&params));
-    }
-
-    #[test]
-    fn has_validatable_input_finds_bare_code() {
-        let params = vec![json!({"name": "code", "valueCode": "A"})];
-        assert!(has_validatable_input(&params));
-    }
-
-    #[test]
-    fn has_validatable_input_finds_codeable_concept() {
-        let params = vec![json!({
-            "name": "codeableConcept",
-            "valueCodeableConcept": {"coding": [{"system": "http://x", "code": "A"}]}
-        })];
-        assert!(has_validatable_input(&params));
-    }
-
-    #[test]
-    fn has_validatable_input_rejects_typo_param_name() {
-        let params = vec![json!({
-            "name": "codingX",
-            "valueCoding": {"system": "http://x", "code": "A"}
-        })];
-        assert!(!has_validatable_input(&params));
-    }
-
-    #[test]
     fn inherited_params_follow_the_key_order_and_keep_repeats() {
         let batch = vec![
             json!({"name": "useSupplement", "valueCanonical": "http://s|1"}),
@@ -602,7 +887,7 @@ mod tests {
             json!({"name": "lenient-display-validation", "valueBoolean": true}),
             json!({"name": "validation"}),
         ];
-        let inherited = inherited_params(&batch);
+        let inherited = inherited_params(&batch, VS_BATCH_INHERITED_KEYS);
         let expected = [&batch[4], &batch[1], &batch[0], &batch[3]];
         assert_eq!(inherited.iter().collect::<Vec<_>>(), expected);
     }
