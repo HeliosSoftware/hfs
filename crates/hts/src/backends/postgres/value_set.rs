@@ -2815,6 +2815,7 @@ async fn pg_expand_clause_refs<'r>(
     memo: &mut RefMemo<'r>,
 ) -> Result<Vec<Arc<RefExpansion>>, HtsError> {
     for ref_url in memo.missing(clause) {
+        tokio::task::yield_now().await;
         walk.budget.charge_reference()?;
         let codes = pg_resolve_vs_reference(
             client,

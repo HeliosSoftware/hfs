@@ -20,6 +20,9 @@ mod container_cleanup;
 #[path = "common/sof_terminology_e2e.rs"]
 mod sof_terminology_e2e;
 
+#[path = "common/sof_graph_labels_e2e.rs"]
+mod sof_graph_labels_e2e;
+
 #[path = "common/sof_peek_library.rs"]
 mod sof_peek_library;
 
@@ -200,9 +203,12 @@ async fn postgres_elasticsearch(terminology: Option<String>) -> Option<Harness> 
 
 sof_terminology_e2e_suite!(postgres_elasticsearch);
 
+sof_graph_labels_e2e_suite!(postgres_elasticsearch);
+
 #[tokio::test]
 async fn postgres_elasticsearch_composite_inline_library_prefix_peek() {
-    let Some(harness) = postgres_elasticsearch(None).await else {
+    let Some(harness) = sof_terminology_e2e::harness_or_skip(postgres_elasticsearch(None).await)
+    else {
         return;
     };
     sof_peek_library::seed_patients_and_observations(harness.storage.as_ref(), &harness.tenant, 8)

@@ -9,7 +9,7 @@
 //! backwards-compatible behaviour.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use helios_persistence::core::database_url::redact_database_url;
@@ -600,6 +600,13 @@ pub struct ImportArgs {
     #[arg(long)]
     pub edition: Option<String>,
 
+    /// RF2 archive of the release that a SNOMED CT extension package is based
+    /// on, usually the International Edition. The two are merged and stored as
+    /// one edition. Needed for packages that hold only the extension, such as
+    /// the Spanish release. Only for a single `snomed-rf2` archive.
+    #[arg(long, value_name = "ARCHIVE")]
+    pub base: Option<PathBuf>,
+
     /// Parse and count resources without writing anything to the database
     #[arg(long)]
     pub dry_run: bool,
@@ -623,6 +630,7 @@ impl fmt::Debug for ImportArgs {
             batch_size,
             languages,
             edition,
+            base,
             dry_run,
             verbose,
         } = self;
@@ -638,6 +646,7 @@ impl fmt::Debug for ImportArgs {
             .field("batch_size", batch_size)
             .field("languages", languages)
             .field("edition", edition)
+            .field("base", base)
             .field("dry_run", dry_run)
             .field("verbose", verbose)
             .finish()
@@ -1062,6 +1071,7 @@ mod tests {
             batch_size: 500,
             languages: String::new(),
             edition: None,
+            base: None,
             dry_run: false,
             verbose: false,
         };

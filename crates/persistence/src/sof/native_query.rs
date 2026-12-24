@@ -25,8 +25,10 @@
 //! everything else (dates included: a FHIR date may be partial) as text.
 //!
 //! Caller-written SQL enters only through
-//! [`helios_sof::sqlquery::prepare_native_sql`], which is the check that keeps
-//! it from naming anything but these relations.
+//! [`helios_sof::sqlquery::prepare_native_sql_with_options`], which is the
+//! check that keeps it from naming anything but these relations. The subject's
+//! SQL may read every label; a dependency SQL View's, only the labels defined
+//! before it.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -34,7 +36,7 @@ use std::future::Future;
 use helios_fhir::FhirVersion;
 use helios_sof::sqlquery::{
     ColumnFhirType, NativeDialect, NativeSqlOptions, RESERVED_RELATION_PREFIX, SqlQueryError,
-    SqlValue, TableSchema, is_single_unjoined_table_query, prepare_native_sql,
+    SqlValue, TableSchema, duplicate_label_message, is_single_unjoined_table_query,
     prepare_native_sql_with_options,
 };
 use serde_json::Value;
@@ -298,6 +300,50 @@ fn label_keys(dialect: SqlDialect, label: &str) -> Vec<String> {
     }
 }
 
+/// The [`label_keys`] of every label of `relation`, each once: labels that
+/// differ only in case (`Obs` in one Library, `OBS` in another) share a key.
+fn relation_label_keys(dialect: SqlDialect, relation: &NativeRelation) -> Vec<String> {
+    let mut seen = HashSet::new();
+    relation
+        .labels
+        .iter()
+        .flat_map(|label| label_keys(dialect, label))
+        .filter(|key| seen.insert(key.clone()))
+        .collect()
+}
+
+/// The lookup keys of all labels of `relations`, refusing a reserved label and
+/// one key for two relations (which would be one table name for two artifacts).
+fn all_label_keys(
+    dialect: SqlDialect,
+    relations: &[NativeRelation],
+) -> Result<HashSet<String>, SqlQueryError> {
+    // Each key with the relation and the label that first declared it.
+    let mut keys: HashMap<String, (usize, &str)> = HashMap::new();
+    for (index, relation) in relations.iter().enumerate() {
+        for label in &relation.labels {
+            let lower = label.to_lowercase();
+            if STORED_TABLES.contains(&lower.as_str())
+                || lower.starts_with(RESERVED_RELATION_PREFIX)
+            {
+                return Err(SqlQueryError::MalformedLibrary(format!(
+                    "relatedArtifact.label '{label}' is reserved on this server; use another \
+                     label"
+                )));
+            }
+            for key in label_keys(dialect, label) {
+                let (owner, first) = *keys.entry(key).or_insert((index, label));
+                if owner != index {
+                    return Err(SqlQueryError::MalformedLibrary(duplicate_label_message(
+                        first, label,
+                    )));
+                }
+            }
+        }
+    }
+    Ok(keys.into_keys().collect())
+}
+
 struct Composer<'a> {
     dialect: SqlDialect,
     fhir_version: FhirVersion,
@@ -353,10 +399,8 @@ impl Composer<'_> {
         let schema = TableSchema::try_from_view_definition(view).map_err(|e| {
             SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {e}"))
         })?;
-        for label in &relation.labels {
-            for key in label_keys(self.dialect, label) {
-                self.leaf_schemas.insert(key, schema.clone());
-            }
+        for key in relation_label_keys(self.dialect, relation) {
+            self.leaf_schemas.insert(key, schema.clone());
         }
         let node = quoted(&relation.name)?;
         let filters = ViewFilters {
@@ -544,12 +588,16 @@ impl Composer<'_> {
     }
 
     fn add_sql_view(&mut self, relation: &NativeRelation, sql: &str) -> Result<(), SqlQueryError> {
-        let prepared = prepare_native_sql(
+        let prepared = prepare_native_sql_with_options(
             sql,
             native_dialect(self.dialect),
             &self.defined,
             &[],
             self.params.len() + 1,
+            NativeSqlOptions {
+                declared_labels: Some(&self.labels),
+                ..NativeSqlOptions::default()
+            },
         )
         .map_err(|e| in_sql_view(&relation.display, e))?;
         self.has_join |= prepared.has_join;
@@ -609,12 +657,10 @@ impl Composer<'_> {
 
     fn add_labels(&mut self, relation: &NativeRelation) -> Result<(), SqlQueryError> {
         let node = quoted(&relation.name)?;
-        for label in &relation.labels {
-            for key in label_keys(self.dialect, label) {
-                self.ctes
-                    .push(format!("{} AS (SELECT * FROM {node})", quoted(&key)?));
-                self.defined.insert(key);
-            }
+        for key in relation_label_keys(self.dialect, relation) {
+            self.ctes
+                .push(format!("{} AS (SELECT * FROM {node})", quoted(&key)?));
+            self.defined.insert(key);
         }
         Ok(())
     }
@@ -676,20 +722,9 @@ pub(super) fn is_full_sql_query(query: &NativeSqlQuery) -> bool {
 /// runs any `search_index` probes.
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 fn query_sql_passes_validation(dialect: SqlDialect, query: &NativeSqlQuery) -> bool {
-    let mut labels = HashSet::new();
-    for relation in &query.relations {
-        for label in &relation.labels {
-            for key in label_keys(dialect, label) {
-                let lower = key.to_lowercase();
-                if STORED_TABLES.contains(&lower.as_str())
-                    || lower.starts_with(RESERVED_RELATION_PREFIX)
-                {
-                    return false;
-                }
-                labels.insert(key);
-            }
-        }
-    }
+    let Ok(labels) = all_label_keys(dialect, &query.relations) else {
+        return false;
+    };
     let mut visible = HashSet::new();
     for relation in &query.relations {
         if let NativeRelationSource::Sql(sql) = &relation.source {
@@ -710,11 +745,7 @@ fn query_sql_passes_validation(dialect: SqlDialect, query: &NativeSqlQuery) -> b
                 }
             }
         }
-        for label in &relation.labels {
-            for key in label_keys(dialect, label) {
-                visible.insert(key);
-            }
-        }
+        visible.extend(relation_label_keys(dialect, relation));
     }
     let Ok(subject) = prepare_native_sql_with_options(
         &query.sql,
@@ -852,22 +883,7 @@ where
             "slice filters are not supported on NativeSqlQuery.filters".to_string(),
         ));
     }
-    let mut labels = HashSet::new();
-    for relation in &query.relations {
-        for label in &relation.labels {
-            for key in label_keys(dialect, label) {
-                if STORED_TABLES.contains(&key.to_lowercase().as_str())
-                    || key.to_lowercase().starts_with(RESERVED_RELATION_PREFIX)
-                {
-                    return Err(SqlQueryError::MalformedLibrary(format!(
-                        "relatedArtifact.label '{label}' is reserved on this server; use another \
-                         label"
-                    )));
-                }
-                labels.insert(key);
-            }
-        }
-    }
+    let labels = all_label_keys(dialect, &query.relations)?;
     let has_sql_view = query
         .relations
         .iter()
@@ -936,6 +952,7 @@ where
             materialize_expensive_join_ctes: allow_pg_rewrites,
             decorrelate_select_subqueries: allow_pg_rewrites && options.decorrelate,
             eager_agg_schemas: allow_pg_rewrites.then_some(&composer.leaf_schemas),
+            declared_labels: None,
         },
     )?;
     for name in &subject.cte_names {
@@ -2093,32 +2110,57 @@ mod tests {
             source: NativeRelationSource::View(view.clone()),
             slice: None,
         };
+        // Each query with the refused SQL View and the table it names.
         let cases = [
             // Its own label.
-            make(
-                vec![sql_view(
-                    0,
-                    "login_sessions",
+            (
+                make(
+                    vec![sql_view(
+                        0,
+                        "login_sessions",
+                        "SELECT * FROM login_sessions",
+                    )],
                     "SELECT * FROM login_sessions",
-                )],
-                "SELECT * FROM login_sessions",
+                ),
+                "login_sessions",
+                "login_sessions",
             ),
             // The label of a relation after it.
-            make(
-                vec![
-                    sql_view(0, "a", "SELECT * FROM resource_history"),
-                    sql_view(1, "resource_history", "SELECT 1 AS x"),
-                ],
-                "SELECT * FROM a",
+            (
+                make(
+                    vec![
+                        sql_view(0, "a", "SELECT * FROM resource_history"),
+                        sql_view(1, "resource_history", "SELECT 1 AS x"),
+                    ],
+                    "SELECT * FROM a",
+                ),
+                "a",
+                "resource_history",
             ),
             // The same under the subject's WITH RECURSIVE.
-            make(
-                vec![sql_view(0, "tenants", "SELECT * FROM tenants")],
-                "WITH RECURSIVE q AS (SELECT * FROM tenants) SELECT * FROM q",
+            (
+                make(
+                    vec![sql_view(0, "tenants", "SELECT * FROM tenants")],
+                    "WITH RECURSIVE q AS (SELECT * FROM tenants) SELECT * FROM q",
+                ),
+                "tenants",
+                "tenants",
+            ),
+            // The second label of a relation with two.
+            (
+                make(
+                    vec![NativeRelation {
+                        labels: vec!["first".to_string(), "second".to_string()],
+                        ..sql_view(0, "first", "SELECT * FROM second")
+                    }],
+                    "SELECT * FROM first",
+                ),
+                "first",
+                "second",
             ),
         ];
         for dialect in [SqlDialect::Postgres, SqlDialect::Sqlite] {
-            for query in &cases {
+            for (query, display, table) in &cases {
                 let error = compose(
                     dialect,
                     FhirVersion::default_enabled(),
@@ -2129,11 +2171,40 @@ mod tests {
                 .await
                 .expect_err("a self or forward label reference must be refused");
                 assert!(
-                    matches!(&error, SqlQueryError::Unsupported(m) if m.contains("is not a label")),
+                    matches!(
+                        &error,
+                        SqlQueryError::Unsupported(m)
+                            if m.starts_with(&format!("SQL View '{display}': table '{table}' "))
+                                && m.contains("this SQL View cannot read it")
+                    ),
                     "{dialect:?}: {error:?}"
                 );
             }
-            // A label defined before the SQL View is still readable.
+            // A table that is no label at all keeps the undeclared message.
+            let error = compose(
+                dialect,
+                FhirVersion::default_enabled(),
+                "t",
+                &make(
+                    vec![leaf(), sql_view(1, "ids", "SELECT * FROM resources")],
+                    "SELECT * FROM ids",
+                ),
+                |_| async { Ok(Vec::new()) },
+            )
+            .await
+            .expect_err("an undeclared table must be refused");
+            assert!(
+                matches!(
+                    &error,
+                    SqlQueryError::Unsupported(m)
+                        if m.starts_with("SQL View 'ids': ")
+                            && m.contains("'resources' is not a label this Library declares")
+                ),
+                "{dialect:?}: {error:?}"
+            );
+            // A label defined before the SQL View is still readable. A relation
+            // carries no edges, so this holds whether or not the SQL View lists
+            // the artifact in its own relatedArtifact.
             let composed = compose(
                 dialect,
                 FhirVersion::default_enabled(),
@@ -2151,6 +2222,168 @@ mod tests {
                 "{}",
                 composed.sql
             );
+        }
+    }
+
+    /// On PostgreSQL a label `Obs` is found as `obs`, `OBS` and `"Obs"`, so
+    /// each of those from the SQL View labelled `Obs` names its own label;
+    /// `"OBS"` is another name, which nothing declares.
+    #[tokio::test]
+    async fn postgres_own_mixed_case_label_is_recognized_in_every_readable_form() {
+        for (table, own_label) in [
+            ("obs", true),
+            ("OBS", true),
+            ("\"Obs\"", true),
+            ("\"OBS\"", false),
+        ] {
+            let query = NativeSqlQuery {
+                relations: vec![NativeRelation {
+                    name: "__sof_node_0".to_string(),
+                    display: "Obs".to_string(),
+                    labels: vec!["Obs".to_string()],
+                    source: NativeRelationSource::Sql(format!("SELECT * FROM {table}")),
+                    slice: None,
+                }],
+                sql: "SELECT * FROM obs".to_string(),
+                bindings: Vec::new(),
+                filters: ViewFilters::default(),
+                max_rows: 100,
+                timeout: std::time::Duration::from_secs(30),
+                peek: false,
+                peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+                export: false,
+            };
+            let error = compose(
+                SqlDialect::Postgres,
+                FhirVersion::default_enabled(),
+                "t",
+                &query,
+                |_| async { Ok(Vec::new()) },
+            )
+            .await
+            .expect_err("a SQL View cannot read its own label");
+            let reason = if own_label {
+                "this SQL View cannot read it"
+            } else {
+                "is not a label this Library declares"
+            };
+            assert!(
+                matches!(
+                    &error,
+                    SqlQueryError::Unsupported(m)
+                        if m.starts_with(&format!("SQL View 'Obs': table '{table}' "))
+                            && m.contains(reason)
+                ),
+                "{table}: {error:?}"
+            );
+        }
+    }
+
+    /// A relation over one Patient view, under `labels`.
+    fn labelled_view(index: usize, labels: &[&str]) -> NativeRelation {
+        NativeRelation {
+            name: format!("__sof_node_{index}"),
+            display: format!("view{index}"),
+            labels: labels.iter().map(|l| (*l).to_string()).collect(),
+            source: NativeRelationSource::View(serde_json::json!({
+                "resourceType": "ViewDefinition",
+                "status": "active",
+                "resource": "Patient",
+                "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+            })),
+            slice: None,
+        }
+    }
+
+    fn query_over(relations: Vec<NativeRelation>, sql: &str) -> NativeSqlQuery {
+        NativeSqlQuery {
+            relations,
+            sql: sql.to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        }
+    }
+
+    /// One artifact labelled `OBS` in one Library and `Obs` in another: every
+    /// declared spelling is found, and no table name is defined twice.
+    #[tokio::test]
+    async fn labels_of_one_relation_differing_only_in_case_are_each_defined_once() {
+        for (dialect, defined, refused) in [
+            (
+                SqlDialect::Postgres,
+                &["obs", "OBS", "Obs"][..],
+                &["\"oBS\""][..],
+            ),
+            (SqlDialect::Sqlite, &["obs"][..], &[][..]),
+        ] {
+            let run = |table: &str| {
+                let query = query_over(
+                    vec![labelled_view(0, &["OBS", "Obs"])],
+                    &format!("SELECT id FROM {table}"),
+                );
+                async move {
+                    let valid = query_sql_passes_validation(dialect, &query);
+                    let composed = compose(
+                        dialect,
+                        FhirVersion::default_enabled(),
+                        "t",
+                        &query,
+                        |_| async { Ok(Vec::new()) },
+                    )
+                    .await;
+                    assert_eq!(valid, composed.is_ok(), "{dialect:?}: {:?}", query.sql);
+                    composed
+                }
+            };
+            for table in ["obs", "oBs", "\"obs\"", "\"Obs\"", "\"OBS\""] {
+                let sql = run(table).await.expect(table).sql;
+                for key in defined {
+                    let cte = format!("\"{key}\" AS (SELECT * FROM \"__sof_node_0\")");
+                    assert_eq!(sql.matches(&cte).count(), 1, "{dialect:?} {key}: {sql}");
+                }
+                assert_eq!(
+                    sql.matches("AS (SELECT * FROM \"__sof_node_0\")").count(),
+                    defined.len(),
+                    "{dialect:?}: {sql}"
+                );
+            }
+            for table in refused {
+                assert!(run(table).await.is_err(), "{dialect:?} {table}");
+            }
+        }
+    }
+
+    /// Two relations whose labels are one table name are refused: skipping
+    /// the second would read the first one's rows under its name.
+    #[tokio::test]
+    async fn labels_of_two_relations_differing_only_in_case_are_refused() {
+        for dialect in [SqlDialect::Postgres, SqlDialect::Sqlite] {
+            for second in ["Obs", "obs", "OBS"] {
+                let query = query_over(
+                    vec![labelled_view(0, &["Obs"]), labelled_view(1, &[second])],
+                    "SELECT id FROM obs",
+                );
+                assert!(!query_sql_passes_validation(dialect, &query));
+                let error = compose(
+                    dialect,
+                    FhirVersion::default_enabled(),
+                    "t",
+                    &query,
+                    |_| async { Ok(Vec::new()) },
+                )
+                .await
+                .expect_err("one table name for two relations");
+                assert!(
+                    matches!(&error, SqlQueryError::MalformedLibrary(m)
+                        if *m == duplicate_label_message("Obs", second)),
+                    "{dialect:?} {second}: {error:?}"
+                );
+            }
         }
     }
 }

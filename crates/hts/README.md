@@ -483,10 +483,11 @@ as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 | `child` properties | 10,000 | `CodeSystem/$lookup` that names `child`; without a `property` list, or with `*`, the first 10,000 by code are listed |
 | Codes gathered to compute an expansion | 3,000,000; on PostgreSQL 100 times `HTS_MAX_EXPANSION_SIZE` if that is more. The `X-TOO-COSTLY-THRESHOLD` header does not raise it | `ValueSet/$expand`, `ValueSet/$validate-code`, also when `count` asks for one page. See [below](#request-work-limits) for what counts |
 | Hierarchy terms of one compose | 1024 | the same |
+| Concepts read by the terms of one ECL expression | 3,000,000 | the same, on SQLite; also a single `is-a`, `descendent-of`, `is-not-a` or `generalizes` filter that is evaluated as ECL. A concept that several terms read counts for each |
 | Repeated `compose.include[].concept[]` designations and extensions | 64 MiB | `ValueSet/$expand` |
 | `validation` entries, or codings of a CodeableConcept, times the size of the parameters they all share | 256 MiB | `ValueSet/$batch-validate-code`, `$validate-code` |
 
-<a id="request-work-limits"></a>How the last four of these are counted:
+<a id="request-work-limits"></a>How the limits from "Codes gathered" on are counted:
 
 - The codes gathered for one ValueSet compose are those of every `include`, `exclude` and `valueSet` entry, the nested ones included. A `valueSet` reference repeated within one compose is expanded once: its codes count when they are gathered, and again for each further clause that uses it. Resolving a reference and reading a large compose count too, as a few hundred codes at most in ordinary use.
 - Hierarchy terms are counted over all the filters of one compose.
@@ -1124,7 +1125,7 @@ Owned by [SNOMED International](https://www.snomed.org) and licensed under the [
 - **United States:** Register at [nlm.nih.gov/healthit/snomedct](https://www.nlm.nih.gov/healthit/snomedct/index.html)
 - **Other member countries:** Register via [MLDS](https://mlds.ihtsdotools.org/) or your [National Release Center](https://www.snomed.org/snomed-ct/get-snomed)
 
-Download the **Snapshot** ZIP (not Full or Delta) - it contains the current state of all concepts without historical versions. A ZIP that also contains Full files is fine: the Snapshot files are used. A ZIP with only Full files is refused, because retired relationships would be imported as current.
+Download the **Snapshot** ZIP (not Full or Delta) - it contains the current state of all concepts without historical versions. A ZIP that also contains Full or Delta files is fine: the Snapshot files are used. A ZIP without Snapshot files is refused: from Full files, retired relationships would be imported as current, and Delta files hold only what changed in the release.
 
 ```bash
 hts import ./SnomedCT_InternationalRF2_PRODUCTION_20250901T120000Z.zip --format snomed-rf2
@@ -1179,7 +1180,7 @@ kept side by side, even when two editions share a release date.
 
 HTS reads the edition from the archive's Module Dependency reference set. The
 edition is the most dependent extension module, for example `83821000000107`
-for the UK Edition and `449081005` for the Spanish Edition. A module that only
+for the UK Edition and `11000274103` for the German Edition. A module that only
 accompanies a published edition, such as the ICD-10-CM map module of the US
 Edition, is not taken for the edition. If the reference set is missing, names
 no extension module or leaves several, the extension module that owns the most
@@ -1190,6 +1191,32 @@ editions. A release without extension content is the International Edition
 The published editions that HTS knows are listed in `src/snomed_edition.rs`.
 An edition that is not listed is detected too. Check it with `--dry-run` if its
 release carries further modules of the same publisher.
+
+Some publishers release only an extension, to be used together with an
+International release. The `SnomedCT_SpanishRelease-es` package is one: it has
+two concepts of its own, and its Spanish terms describe concepts that the
+archive does not hold. Name the archive of the base release with `--base`:
+
+```bash
+hts import ./SnomedCT_SpanishRelease-es_PRODUCTION_20261110T120000Z.zip \
+  --base ./SnomedCT_InternationalRF2_PRODUCTION_20261001T120000Z.zip \
+  --format snomed-rf2
+```
+
+The two are merged and stored as one complete edition, under the module and
+the release date of the extension; the Spanish one becomes
+`http://snomed.info/sct/449081005/version/20261110`. Of a component that both
+archives hold, the row with the later `effectiveTime` counts, so an extension
+can retire or change content of its base. HTS logs a warning when the base is
+not the International release that the extension names in its module
+dependencies. The merged edition is a full copy: the
+Spanish one takes about 3.9 GB in SQLite, and its import peaks at about 3.6 GB
+of memory.
+
+An extension imported without its base is stored with a warning, and holds only
+its own concepts. `--base` works for a single archive. The server's bootstrap
+directory and directory imports do not merge archives: leave the extension out
+of them, and import it with `hts import`.
 
 Run the import with `--dry-run` to see the version it would store. If the
 edition is wrong, give the module SCTID with `--edition`. For a directory, give
