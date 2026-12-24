@@ -3164,6 +3164,7 @@ fn expand_clause_refs<'r>(
     excluding: bool,
 ) -> Result<Vec<Arc<RefExpansion>>, HtsError> {
     for ref_url in memo.missing(clause) {
+        super::request_scope::check()?;
         ctx.budget.borrow_mut().charge_reference()?;
         let mut ref_ctx = ctx.clone();
         if excluding && ref_ctx.exclude_chain.is_none() {
@@ -14162,5 +14163,30 @@ mod tests {
             Some("one")
         );
         assert_eq!(resolve("urn:vs|3", &[]), None);
+    }
+
+    /// A walk down contained ValueSets that hold only references runs no
+    /// statement, so nothing else would end it once its request is dropped
+    /// (#3983).
+    #[test]
+    fn reference_walk_stops_for_an_abandoned_request() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let conn = backend.pool().get().unwrap();
+        let inline = serde_json::json!({"contained": [
+            {"resourceType": "ValueSet", "id": "a",
+             "compose": {"include": [{"valueSet": ["#b"]}]}},
+            {"resourceType": "ValueSet", "id": "b",
+             "compose": {"include": [{"valueSet": ["#missing"]}]}}
+        ]});
+        let compose = r##"{"include":[{"valueSet":["#a"]}]}"##;
+        let none = HashMap::new();
+        let expand = || {
+            let ctx = InlineResolutionContext::new(Some(&inline), &[], &none, &none, &none);
+            compute_expansion_with_ctx(&backend, &conn, Some(compose), &mut Vec::new(), &ctx)
+        };
+        assert!(expand().is_ok());
+
+        let _abandoned = super::super::request_scope::abandoned_for_test();
+        assert!(matches!(expand(), Err(HtsError::TooCostly(_))));
     }
 }
