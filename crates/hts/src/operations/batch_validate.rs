@@ -194,7 +194,19 @@ async fn validate_entry<B: TerminologyBackend>(
 }
 
 /// Process a `ValueSet/$batch-validate-code` request body.
+///
+/// The batch's ValueSet is evaluated once for all the items that use it; when
+/// it is too costly, each of them reports that. An item with a ValueSet of
+/// its own succeeds or fails on its own, but the rows of all of them count
+/// towards one total, and the items after it is spent are too costly as well.
 pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
+    state: &AppState<B>,
+    params: Vec<Value>,
+) -> Result<Value, HtsError> {
+    crate::backends::request_rows::with_total(validate_vs_batch(state, params)).await
+}
+
+async fn validate_vs_batch<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {

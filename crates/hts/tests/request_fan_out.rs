@@ -107,7 +107,7 @@ macro_rules! scenarios {
             use super::*;
 
             #[tokio::test(flavor = "multi_thread")]
-            async fn repeated_references_keep_order_and_duplicates() {
+            async fn repeated_references_keep_order_and_list_a_code_once() {
                 let app = $app;
                 app.import_bundle_ok(&bundle()).await;
                 let sets = || {
@@ -130,8 +130,8 @@ macro_rules! scenarios {
                 assert_eq!(codes(&first), ["blue", "green"]);
                 assert_eq!(codes(&second), ["blue", "green"]);
 
-                // Several clauses: each adds its codes, as it does for
-                // references that differ.
+                // Several clauses: each adds its codes, and a code that
+                // several of them select is listed once, where it is first.
                 let (_, clauses) = app
                     .post_fhir(
                         "/ValueSet/$expand",
@@ -153,7 +153,7 @@ macro_rules! scenarios {
                         ),
                     )
                     .await;
-                assert_eq!(codes(&clauses), ["blue", "blue", "red", "blue"]);
+                assert_eq!(codes(&clauses), ["blue", "red"]);
             }
 
             /// A repeated reference denies the same codes in every exclude that

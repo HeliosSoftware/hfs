@@ -5,6 +5,7 @@
 //! `$translate`, and `$closure`.
 #![allow(dead_code)]
 
+use crate::error::HtsError;
 use serde::{Deserialize, Serialize};
 
 // ─── Shared helpers ────────────────────────────────────────────────────────────
@@ -404,8 +405,8 @@ pub struct ExpandRequest {
     pub count: Option<u32>,
     /// Zero-based offset for pagination.
     pub offset: Option<u32>,
-    /// Server-side ceiling: if the full (unfiltered) expansion exceeds this
-    /// value the backend returns `HtsError::TooCostly`. `None` means no limit.
+    /// Server-side ceiling on the codes that `filter` leaves; see
+    /// [`Self::check_expansion_size`]. `None` means no limit.
     #[serde(skip)]
     pub max_expansion_size: Option<u32>,
     /// The server's configured expansion limit, which the per-request
@@ -463,6 +464,26 @@ pub struct ExpandRequest {
     /// pinned versions.
     #[serde(default)]
     pub default_value_set_versions: std::collections::HashMap<String, String>,
+}
+
+impl ExpandRequest {
+    /// Refuses, with `HtsError::TooCostly`, an answer that would return more
+    /// than `max_expansion_size` codes. `total` counts the codes that `filter`
+    /// leaves, before `count` and `offset`.
+    ///
+    /// A flat request with a `count` is not refused, because its answer is one
+    /// page. A `tree` ignores `count` and always is.
+    ///
+    /// Call this on every path that answers, cached results included: a cache
+    /// holds what earlier requests left, and those may have asked for a page.
+    pub(crate) fn check_expansion_size(&self, total: usize, tree: bool) -> Result<(), HtsError> {
+        match self.max_expansion_size {
+            Some(limit) if (tree || self.count.is_none()) && total as u64 > u64::from(limit) => {
+                Err(HtsError::expansion_too_costly(total, limit))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Response from `ValueSet/$expand`.

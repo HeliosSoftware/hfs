@@ -3944,7 +3944,9 @@ impl InlineValueSet {
     /// `contained[]` array as the first lookup tier, so `#vs1` resolves to the
     /// inline contained ValueSet.
     ///
-    /// A failure of the server is not kept: the next code tries again.
+    /// A refusal is kept: when the ValueSet is too costly, evaluating it again
+    /// would read as many rows to be refused again. A failure of the server is
+    /// not kept: the next code tries again.
     async fn expansion<B: TerminologyBackend>(
         &self,
         state: &AppState<B>,
@@ -4482,7 +4484,11 @@ async fn process_vs_validate_code_selected<B: TerminologyBackend>(
     );
     // Taken before the store is read; see `CacheEpoch`.
     let epoch = state.cache_epoch();
-    let result = process_vs_validate_code_inner(state, params, instance).await;
+    // The codings of a codeableConcept are validated one by one.
+    let result = crate::backends::request_rows::with_total(process_vs_validate_code_inner(
+        state, params, instance,
+    ))
+    .await;
     if let (Ok(value), Some(key)) = (&result, cache_key) {
         validate_code_cache_put(
             &state.vs_validate_code_handler_cache,

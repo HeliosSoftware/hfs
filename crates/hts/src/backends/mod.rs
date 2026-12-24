@@ -17,6 +17,15 @@ use std::sync::LazyLock;
 pub(crate) mod closure;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod closure_table;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod compose_budget;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod duplicates;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod expansion_budget;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -27,6 +36,8 @@ pub(crate) mod regex_filter;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod request_scope;
+
+pub(crate) mod request_rows;
 
 pub(crate) mod resource_identity;
 

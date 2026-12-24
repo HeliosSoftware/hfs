@@ -28,6 +28,7 @@ pub(crate) use request_scope::request_blocking;
 pub(crate) use value_set::invalidate_cs_id_cache;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -359,6 +360,12 @@ pub(crate) type PlainFtsCache = Arc<concept_index_cache::ConceptIndexCache>;
 #[derive(Clone)]
 pub struct SqliteTerminologyBackend {
     pool: Pool<SqliteConnectionManager>,
+    /// Most rows one evaluation of a ValueSet `compose` may read.
+    pub(crate) max_compose_rows: usize,
+    /// Advanced by every `invalidate_caches`. Part of the key under which a
+    /// request keeps the expansion of a stored value set, so that a write made
+    /// meanwhile is seen.
+    pub(crate) store_generation: Arc<AtomicU64>,
     /// In-process concept index for text-filtered implicit ValueSet expansions.
     ///
     /// Keyed by the implicit ValueSet URL; values are pre-sorted slices of
@@ -676,6 +683,8 @@ impl SqliteTerminologyBackend {
 
         Ok(Self {
             pool,
+            max_compose_rows: crate::config::DEFAULT_MAX_COMPOSE_ROWS,
+            store_generation: Arc::default(),
             implicit_index,
             bg_index_pending: Arc::new(Mutex::new(HashSet::new())),
             implicit_fill_queue: Arc::default(),
@@ -772,7 +781,6 @@ impl SqliteTerminologyBackend {
     #[allow(dead_code)]
     pub fn in_memory() -> Result<Self, HtsError> {
         // Use a shared-cache URI so all pool connections share the same in-memory DB.
-        use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let uri = format!("file:hts_mem_{id}?mode=memory&cache=shared");
@@ -837,6 +845,8 @@ impl SqliteTerminologyBackend {
 
         Ok(Self {
             pool,
+            max_compose_rows: crate::config::DEFAULT_MAX_COMPOSE_ROWS,
+            store_generation: Arc::default(),
             implicit_index: Arc::default(),
             bg_index_pending: Arc::new(Mutex::new(HashSet::new())),
             implicit_fill_queue: Arc::default(),
@@ -857,6 +867,14 @@ impl SqliteTerminologyBackend {
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
             global_supplements_cache: Arc::new(RwLock::new(None)),
         })
+    }
+
+    /// Sets how many rows one evaluation of a ValueSet `compose` may read
+    /// (`HTS_MAX_COMPOSE_ROWS`). The default is
+    /// [`DEFAULT_MAX_COMPOSE_ROWS`](crate::config::DEFAULT_MAX_COMPOSE_ROWS).
+    pub fn with_max_compose_rows(mut self, rows: usize) -> Self {
+        self.max_compose_rows = rows;
+        self
     }
 
     /// Borrow the underlying r2d2 connection pool.
@@ -1066,6 +1084,10 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         let Self {
             // Not a cache: the connection pool itself.
             pool: _,
+            // Not a cache: a configured limit.
+            max_compose_rows: _,
+            // Not a cache: advanced below.
+            store_generation,
             // Not a cache: a dedup guard for in-flight background index builds.
             // Clearing it would permit duplicate populate threads, not fresher
             // data — the threads it guards write to caches that this method is
@@ -1093,6 +1115,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_exists_cache,
             global_supplements_cache,
         } = self;
+        store_generation.fetch_add(1, Ordering::SeqCst);
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
         // cache is already unusable, and failing a write because some unrelated

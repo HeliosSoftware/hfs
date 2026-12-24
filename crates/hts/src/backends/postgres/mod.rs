@@ -13,11 +13,12 @@ mod value_set;
 
 use async_trait::async_trait;
 use deadpool_postgres::{Config, GenericClient, Pool, Runtime};
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
 use crate::error::HtsError;
@@ -47,9 +48,124 @@ use helios_persistence::tenant::TenantContext;
 /// and `populate_cache`; the other 49 await the cell's value and clone its
 /// `Arc` in O(1). Without this, the bench's cold-miss stampede burned
 /// 50× redundant 5,975-row INSERTs on a single VSAC VS (EX04). On error the
-/// cell stays empty so the next caller retries cleanly.
-pub type ComposeExpansionCache =
-    Arc<RwLock<HashMap<u64, Arc<tokio::sync::OnceCell<Arc<Vec<ExpansionContains>>>>>>>;
+/// entry is removed, so the next caller retries cleanly and failed requests
+/// take no room.
+///
+/// Callers choose the keys, so the cache is bounded by entries
+/// ([`PG_COMPOSE_CACHE_MAX`]) and by the rows they hold together
+/// ([`PG_COMPOSE_CACHE_MAX_ROWS`]). A result that needs room takes the place
+/// of the entries used longest ago.
+pub type ComposeExpansionCache = Arc<RwLock<ComposeExpansions>>;
+
+/// The entries of a [`ComposeExpansionCache`] and how many rows they hold.
+pub struct ComposeExpansions {
+    entries: HashMap<u64, ComposeExpansion>,
+    /// The sum of [`ComposeExpansion::rows`].
+    rows: usize,
+    /// Most `entries`: [`PG_COMPOSE_CACHE_MAX`] outside tests.
+    max_entries: usize,
+    /// Most `rows`: [`PG_COMPOSE_CACHE_MAX_ROWS`] outside tests.
+    max_rows: usize,
+    /// Advanced by every use of an entry.
+    clock: AtomicU64,
+}
+
+/// One entry of [`ComposeExpansions`].
+struct ComposeExpansion {
+    cell: Arc<tokio::sync::OnceCell<Arc<Vec<ExpansionContains>>>>,
+    /// Rows counted for this entry; `None` until the first request that used
+    /// its result is done with it. Only a counted entry is evicted.
+    rows: Option<usize>,
+    /// The clock at the last use. Set under the shared lock, so a hit never
+    /// takes the write lock.
+    last_used: AtomicU64,
+}
+
+impl ComposeExpansions {
+    fn new(max_entries: usize, max_rows: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            rows: 0,
+            max_entries,
+            max_rows,
+            clock: AtomicU64::new(0),
+        }
+    }
+
+    /// The entry for `key`, marked as just used.
+    fn touch(&self, key: u64) -> Option<&ComposeExpansion> {
+        let entry = self.entries.get(&key)?;
+        let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        entry.last_used.store(now, Ordering::Relaxed);
+        Some(entry)
+    }
+
+    /// Removes the entries used longest ago until `entries` more entries and
+    /// `rows` more rows fit, or nothing is left to evict. The caller drops
+    /// what is returned after it releases the lock: freeing it can be slow.
+    ///
+    /// Finding the oldest entries reads all of them, so of the limit that was
+    /// reached this then frees a few more, at most 1/[`EVICTION_BATCH`]: a full
+    /// cache is read once for many new results and not for each one. Those few
+    /// are the oldest except large ones, which cost the most to compute again.
+    #[must_use]
+    fn make_room(&mut self, entries: usize, rows: usize) -> Vec<ComposeExpansion> {
+        let fits = |cache: &Self| {
+            cache.entries.len() + entries <= cache.max_entries
+                && cache.rows.saturating_add(rows) <= cache.max_rows
+        };
+        let mut evicted = Vec::new();
+        if fits(self) {
+            return evicted;
+        }
+        let short_of_entries = self.entries.len() + entries > self.max_entries;
+        // Scanned once: one large result can displace thousands of small ones.
+        let mut oldest_first: BinaryHeap<Reverse<(u64, u64)>> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.rows.is_some())
+            .map(|(key, entry)| Reverse((entry.last_used.load(Ordering::Relaxed), *key)))
+            .collect();
+        while !fits(self)
+            && let Some(Reverse((_, key))) = oldest_first.pop()
+        {
+            evicted.extend(self.remove(key));
+        }
+        let mut batch = self.max_entries / EVICTION_BATCH;
+        let row_batch = self.max_rows / EVICTION_BATCH;
+        // Twice the average of a cache that is full of both.
+        let large = if short_of_entries {
+            2 * self.max_rows / self.max_entries
+        } else {
+            row_batch
+        };
+        let mut freed = 0;
+        while batch > 0
+            && (short_of_entries || freed < row_batch)
+            && let Some(Reverse((_, key))) = oldest_first.pop()
+        {
+            let rows = self.entries.get(&key).and_then(|e| e.rows).unwrap_or(0);
+            if rows > large || (rows == 0 && !short_of_entries) {
+                continue;
+            }
+            batch -= 1;
+            freed += rows;
+            evicted.extend(self.remove(key));
+        }
+        evicted
+    }
+
+    fn remove(&mut self, key: u64) -> Option<ComposeExpansion> {
+        let removed = self.entries.remove(&key)?;
+        self.rows -= removed.rows.unwrap_or(0);
+        Some(removed)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.rows = 0;
+    }
+}
 
 /// `$lookup` response memo. Mirrors SQLite's `lookup_response_cache`
 /// (backends/sqlite/code_system.rs:240+).
@@ -76,12 +192,27 @@ pub type SubsumesResponseCache = Arc<RwLock<HashMap<String, Arc<SubsumesResponse
 /// Key = `"url|system|code|source|target|target_system|target_code|reverse|date"`.
 pub type TranslateResponseCache = Arc<RwLock<HashMap<String, Arc<TranslateResponse>>>>;
 
-/// Soft cap on cache entries. Once full, new entries are dropped silently
-/// (warm-set wins). 16384 mirrors SQLite's iter-9 cap-raise: each LK*/VC*
+/// Cap on the entries of the `inline_compose_cache`.
+/// 16384 mirrors SQLite's iter-9 cap-raise: each LK*/VC*
 /// pool holds 2000 distinct codes across 3-5 systems = 6-10K keys; the
 /// previous 4096 was being filled by the first two systems' keys, leaving
 /// later systems (LK04 RxNorm, etc.) entirely uncached.
 pub const PG_COMPOSE_CACHE_MAX: usize = 16384;
+
+/// One eviction from the `inline_compose_cache` may free this part, 1/64, of
+/// the limit that was reached beyond what it needs.
+const EVICTION_BATCH: usize = 64;
+
+/// Cap on the expansion rows that all entries of the `inline_compose_cache`
+/// hold together. [`PG_COMPOSE_CACHE_MAX`] alone does not bound memory: one
+/// entry can be a whole SNOMED CT edition, and clients choose the keys.
+pub const PG_COMPOSE_CACHE_MAX_ROWS: usize = 2_000_000;
+
+/// Most rows of one inline compose that the `inline_compose_cache` keeps; a
+/// larger one is answered but evaluated again for its next page. Holds a
+/// whole SNOMED CT edition, and leaves room for other entries: a request can
+/// put any number of large code systems in one inline body.
+pub const PG_COMPOSE_CACHE_MAX_INLINE_ROWS: usize = PG_COMPOSE_CACHE_MAX_ROWS / 2;
 
 /// Soft cap on `lookup_response_cache` entries — mirrors SQLite's
 /// `lookup_response_cache_max()` (backends/sqlite/code_system.rs:131-135).
@@ -292,11 +423,19 @@ where
 #[derive(Clone)]
 pub struct PostgresTerminologyBackend {
     pub(super) pool: Pool,
+    /// Most rows one evaluation of a ValueSet `compose` may read.
+    pub(super) max_compose_rows: usize,
+    /// Advanced by every `invalidate_caches`. Part of the key under which a
+    /// request keeps the expansion of a stored value set, so that a write made
+    /// meanwhile is seen.
+    pub(super) store_generation: Arc<AtomicU64>,
     /// How many [`MaintenanceGuard`]s are alive. While any is, imports and
     /// closure rebuilds run without the statement timeout.
     maintenance: Arc<AtomicUsize>,
     /// Bounds how many pooled connections uncached ValueSet expansions hold.
     pub(super) expansion_slots: ExpansionSlots,
+    /// Bounds how many text filters over large expansions run at once.
+    pub(super) filter_slots: ExpansionSlots,
     /// Process-local inline-compose expansion cache. Hot path for repeated
     /// POST $expand requests with identical compose bodies — k6 EX02/04/05/06
     /// pool entries hit the same compose hundreds of times during a 30s run.
@@ -374,15 +513,33 @@ impl PostgresTerminologyBackend {
 
         Ok(Self {
             pool,
+            max_compose_rows: crate::config::DEFAULT_MAX_COMPOSE_ROWS,
+            store_generation: Arc::default(),
             maintenance: Arc::new(AtomicUsize::new(0)),
-            expansion_slots: ExpansionSlots::new(EXPANSION_SLOTS, EXPANSION_SLOT_WAIT),
-            inline_compose_cache: Arc::new(RwLock::new(HashMap::new())),
+            expansion_slots: ExpansionSlots::new(
+                EXPANSION_SLOTS,
+                EXPANSION_SLOT_WAIT,
+                EXPANSIONS_BUSY,
+            ),
+            filter_slots: ExpansionSlots::new(FILTER_SLOTS, FILTER_SLOT_WAIT, FILTERS_BUSY),
+            inline_compose_cache: Arc::new(RwLock::new(ComposeExpansions::new(
+                PG_COMPOSE_CACHE_MAX,
+                PG_COMPOSE_CACHE_MAX_ROWS,
+            ))),
             lookup_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
             subsumes_response_cache: Arc::new(RwLock::new(HashMap::new())),
             translate_response_cache: Arc::new(RwLock::new(HashMap::new())),
             global_supplements_cache: Arc::new(RwLock::new(None)),
         })
+    }
+
+    /// Sets how many rows one evaluation of a ValueSet `compose` may read
+    /// (`HTS_MAX_COMPOSE_ROWS`). The default is
+    /// [`DEFAULT_MAX_COMPOSE_ROWS`](crate::config::DEFAULT_MAX_COMPOSE_ROWS).
+    pub fn with_max_compose_rows(mut self, rows: usize) -> Self {
+        self.max_compose_rows = rows;
+        self
     }
 
     /// Borrow the underlying `deadpool-postgres` connection pool.
@@ -434,7 +591,15 @@ impl PostgresTerminologyBackend {
     /// them at once, each waiting up to `wait` for one before it is refused
     /// with [`HtsError::Busy`]. The default is a quarter of the pool and 5 s.
     pub fn with_expansion_slots(mut self, slots: usize, wait: Duration) -> Self {
-        self.expansion_slots = ExpansionSlots::new(slots, wait);
+        self.expansion_slots = ExpansionSlots::new(slots, wait, EXPANSIONS_BUSY);
+        self
+    }
+
+    /// Replaces the slots text filters over large expansions run in: `slots`
+    /// of them at once, each waiting up to `wait` for one before it is refused
+    /// with [`HtsError::Busy`]. The default is 8 and 5 s.
+    pub fn with_filter_slots(mut self, slots: usize, wait: Duration) -> Self {
+        self.filter_slots = ExpansionSlots::new(slots, wait, FILTERS_BUSY);
         self
     }
 
@@ -627,8 +792,13 @@ impl TerminologyCaches for PostgresTerminologyBackend {
         let Self {
             // Not a cache: the connection pool itself.
             pool: _,
+            // Not a cache: a configured limit.
+            max_compose_rows: _,
+            // Not a cache: advanced below.
+            store_generation,
             // Not a cache: the slots uncached expansions run in.
             expansion_slots: _,
+            filter_slots: _,
             // Not a cache: the count of live maintenance guards.
             maintenance: _,
             inline_compose_cache,
@@ -638,6 +808,7 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             translate_response_cache,
             global_supplements_cache,
         } = self;
+        store_generation.fetch_add(1, Ordering::SeqCst);
 
         if let Ok(mut guard) = global_supplements_cache.write() {
             *guard = None;
@@ -745,35 +916,56 @@ const _: () = assert!(EXPANSION_SLOTS >= 1 && EXPANSION_SLOTS * 2 <= POOL_SIZE);
 /// connection while it waits.
 const EXPANSION_SLOT_WAIT: Duration = Duration::from_secs(5);
 
-/// The slots uncached ValueSet expansions run in; see [`EXPANSION_SLOTS`].
+/// What an expansion that finds no slot in time is refused with.
+const EXPANSIONS_BUSY: &str = "Too many ValueSet expansions are being computed; retry shortly";
+
+/// How many text filters over large expansions run at once, each on a blocking
+/// thread. They need a processor and no connection, so they have slots of their
+/// own: a filter over a cached set does not wait for slow expansions.
+///
+/// Wait for one of these with no [`EXPANSION_SLOTS`] slot in hand, or waiting
+/// filters would keep other expansions out.
+const FILTER_SLOTS: usize = 8;
+
+/// How long a text filter waits for a slot before it is refused.
+const FILTER_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// What a text filter that finds no slot in time is refused with.
+pub(super) const FILTERS_BUSY: &str =
+    "Too many text filters over large ValueSet expansions are running; retry shortly";
+
+/// A bounded number of slots for one kind of expansion work; see
+/// [`EXPANSION_SLOTS`] and [`FILTER_SLOTS`].
 #[derive(Clone)]
 pub(super) struct ExpansionSlots {
     semaphore: Arc<Semaphore>,
     wait: Duration,
+    /// The message of the refusal when no slot frees up.
+    busy: &'static str,
 }
 
 impl ExpansionSlots {
-    fn new(slots: usize, wait: Duration) -> Self {
+    pub(super) fn new(slots: usize, wait: Duration, busy: &'static str) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(slots)),
             wait,
+            busy,
         }
     }
 
     /// A slot if one is free right now.
-    pub(super) fn try_acquire(&self) -> Option<SemaphorePermit<'_>> {
-        self.semaphore.try_acquire().ok()
+    pub(super) fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.semaphore).try_acquire_owned().ok()
     }
 
     /// Waits for a slot, and refuses with [`HtsError::Busy`] when none frees
     /// up in time. Call it without a pooled connection in hand, so that
     /// waiting requests do not occupy the pool.
-    pub(super) async fn acquire(&self) -> Result<SemaphorePermit<'_>, HtsError> {
-        match tokio::time::timeout(self.wait, self.semaphore.acquire()).await {
+    pub(super) async fn acquire(&self) -> Result<OwnedSemaphorePermit, HtsError> {
+        let permit = Arc::clone(&self.semaphore).acquire_owned();
+        match tokio::time::timeout(self.wait, permit).await {
             Ok(Ok(permit)) => Ok(permit),
-            _ => Err(HtsError::Busy(
-                "Too many ValueSet expansions are being computed; retry shortly".into(),
-            )),
+            _ => Err(HtsError::Busy(self.busy.into())),
         }
     }
 }
@@ -784,7 +976,7 @@ mod expansion_slot_tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_expansion_is_refused_when_no_slot_frees_up_in_time() {
-        let slots = ExpansionSlots::new(2, Duration::from_secs(5));
+        let slots = ExpansionSlots::new(2, Duration::from_secs(5), EXPANSIONS_BUSY);
         let first = slots.acquire().await.expect("first slot");
         let _second = slots.acquire().await.expect("second slot");
         assert!(slots.try_acquire().is_none());
@@ -800,7 +992,7 @@ mod expansion_slot_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_waiting_expansion_takes_the_slot_another_one_releases() {
-        let slots = ExpansionSlots::new(1, Duration::from_secs(5));
+        let slots = ExpansionSlots::new(1, Duration::from_secs(5), EXPANSIONS_BUSY);
         let held = slots.acquire().await.expect("the only slot");
 
         let waiter = {
@@ -1826,8 +2018,8 @@ async fn write_code_system(
 
     // A plain write drops the closure; the caller rebuilds it once the
     // transaction commits. A deferred (chunked) write keeps the closure the
-    // system already has and marks it stale, so readers keep answering from
-    // it until the load's finalize or the next startup rebuilds it. Mirrors
+    // system already has and marks it stale, so readers use the hierarchy
+    // edges until the load's finalize or the next startup rebuilds it. Mirrors
     // sqlite/import/fhir_bundle.rs.
     if defer_closure {
         client

@@ -71,7 +71,7 @@ impl ExpansionBudget {
 /// What one `valueSet[]` reference expanded to.
 #[derive(Debug, Default)]
 pub(crate) struct RefExpansion {
-    pub(crate) codes: Vec<ExpansionContains>,
+    pub(crate) codes: Arc<Vec<ExpansionContains>>,
     /// Warnings raised while expanding it, repeated for every use.
     pub(crate) warnings: Vec<String>,
 }
@@ -211,7 +211,7 @@ mod tests {
 
     fn expansion(codes: usize, warning: &str) -> RefExpansion {
         RefExpansion {
-            codes: vec![ExpansionContains::for_test("s", "c"); codes],
+            codes: Arc::new(vec![ExpansionContains::for_test("s", "c"); codes]),
             warnings: vec![warning.to_string()],
         }
     }
