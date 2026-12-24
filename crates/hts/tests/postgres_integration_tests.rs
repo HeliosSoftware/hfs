@@ -624,7 +624,7 @@ async fn lookup_display_language_applies_to_parent_and_child_descriptions() {
     .unwrap();
 
     assert_eq!(resp.display.as_deref(), Some("Mitte"));
-    assert_eq!(resp.code_system_display.as_deref(), Some("Middle"));
+    assert_eq!(resp.default_display.as_deref(), Some("Middle"));
     let descriptions: Vec<(&str, Option<&str>)> = resp
         .properties
         .iter()

@@ -24,7 +24,7 @@
 //! handler from capturing requests that end with an operation suffix.
 
 use crate::operations::batch::batch_handler;
-use crate::operations::batch_validate::vs_batch_validate_handler;
+use crate::operations::batch_validate::{cs_batch_validate_handler, vs_batch_validate_handler};
 use axum::extract::DefaultBodyLimit;
 use axum::{
     Router,
@@ -197,6 +197,10 @@ where
         .route(
             "/CodeSystem/$validate-code",
             get(get_validate_code_handler::<B>).post(validate_code_handler::<B>),
+        )
+        .route(
+            "/CodeSystem/$batch-validate-code",
+            post(cs_batch_validate_handler::<B>),
         )
         .route(
             "/CodeSystem/$subsumes",
