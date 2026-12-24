@@ -431,7 +431,7 @@ pub(crate) fn share_budget() -> Result<SharedBudget, EvaluationError> {
 pub(crate) fn budget_spent() -> bool {
     EXPIRED.with(Cell::get)
         || max_steps().is_some_and(|limit| USED.with(Cell::get) > limit)
-        || max_bytes().is_some_and(|limit| held_bytes() > limit)
+        || max_bytes().is_some_and(|limit| held_bytes().saturating_add(stored_bytes()) > limit)
 }
 
 /// Charges `steps` to the evaluation running on this thread.
@@ -933,6 +933,23 @@ mod tests {
         with_byte_limit(Some(200_000), || {
             let (status, body) = context_request("name.given.take(2)", &expression);
             assert_eq!(status, 200, "{body}");
+            let (status, body) = context_request("name.given", &expression);
+            assert_eq!(status, 422, "{body}");
+            assert_byte_refusal(&body);
+        });
+    }
+
+    /// What `trace()` keeps for the context items counts against the same
+    /// byte budget as their results (#3992): a request that traces more than
+    /// the limit over all its items is refused, not answered in part.
+    #[cfg(feature = "R4")]
+    #[test]
+    fn context_traced_values_share_one_byte_budget() {
+        let expression = format!("{HUNDRED}.select('{}').trace('t').count()", "x".repeat(50));
+        with_byte_limit(Some(200_000), || {
+            let (status, body) = context_request("name.given.take(2)", &expression);
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body.matches("name.given.take(2)[").count(), 2, "{body}");
             let (status, body) = context_request("name.given", &expression);
             assert_eq!(status, 422, "{body}");
             assert_byte_refusal(&body);
