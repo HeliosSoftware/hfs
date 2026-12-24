@@ -554,6 +554,110 @@ async fn a_refusal_in_a_batch_is_what_the_operation_answers(app: &impl App, url:
     }
 }
 
+/// A value set answered from the expansion it carries is asked about
+/// supplements only through what that expansion records (`used-supplement`).
+/// Whether the server has the supplement, what code system it is for and
+/// which version it names decide nothing: those are checks of an expansion
+/// that is made here.
+async fn supplements_are_what_the_expansion_records(app: &impl App, url: &str) {
+    let recorded = format!("{url}/supplement-recorded");
+    let elsewhere = format!("{url}/supplement-elsewhere");
+    let unknown = format!("{url}/supplement-unknown");
+    // On the server: a supplement for another code system, in version 1.0.0.
+    let bundle = json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [
+            {"resource": {
+                "resourceType": "CodeSystem", "url": format!("{url}/other-cs"),
+                "version": "1.0.0", "status": "active", "content": "complete",
+                "concept": [{"code": "x", "display": "X"}]
+            }},
+            {"resource": {
+                "resourceType": "CodeSystem", "url": elsewhere, "version": "1.0.0",
+                "status": "active", "content": "supplement",
+                "supplements": format!("{url}/other-cs|1.0.0"),
+                "concept": [{"code": "x", "designation": [{"language": "de", "value": "Ix"}]}]
+            }},
+        ],
+    });
+    let (status, body) = app.post("/import", bundle.to_string()).await;
+    assert!(status.is_success(), "{status}: {body}");
+
+    // The value set names a supplement itself, one the server does not have.
+    let mut value_set = stored_value_set(url);
+    value_set["extension"] = json!([{
+        "url": "http://hl7.org/fhir/StructureDefinition/valueset-supplement",
+        "valueCanonical": recorded,
+    }]);
+    value_set["expansion"]["parameter"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "used-supplement", "valueUri": format!("{recorded}|2.0.0")}));
+    let request = |operation: &str, supplements: &[String]| {
+        let mut entries = vec![json!({"name": "valueSet", "resource": value_set})];
+        if operation == "$validate-code" {
+            entries.push(json!({"name": "system", "valueUri": CS}));
+            entries.push(json!({"name": "code", "valueCode": "a"}));
+        }
+        for supplement in supplements {
+            entries.push(json!({"name": "useSupplement", "valueCanonical": supplement}));
+        }
+        parameters(Value::Array(entries))
+    };
+    let expand = |supplements: Vec<String>| {
+        let body = request("$expand", &supplements);
+        async move { app.post("/ValueSet/$expand", body).await }
+    };
+
+    // None asked for, and the one it was made with, in that version or none.
+    for asked in [
+        vec![],
+        vec![recorded.clone()],
+        vec![format!("{recorded}|2.0.0")],
+    ] {
+        let (status, body) = expand(asked.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{asked:?}: {body}");
+        assert_eq!(codes(&body), ["a", "b", "c", ">c1"], "{asked:?}: {body}");
+    }
+    // One it was not made with: not on the server, on the server for another
+    // code system (in its version and in another), and another version of
+    // the one it was made with. Each is refused as a stored expansion that
+    // does not have it, not as a supplement that is not found.
+    for asked in [
+        unknown.clone(),
+        elsewhere.clone(),
+        format!("{elsewhere}|1.0.0"),
+        format!("{elsewhere}|9.9.9"),
+        format!("{recorded}|1.0.0"),
+    ] {
+        let (status, body) = expand(vec![asked.clone()]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{asked}: {body}");
+        assert_refused(status, &body, "VALUESET_STORED_EXPANSION_MISSING");
+    }
+
+    // Supplements do not decide membership.
+    for asked in [
+        vec![],
+        vec![recorded.clone()],
+        vec![unknown.clone()],
+        vec![elsewhere.clone()],
+    ] {
+        let (status, body) = app
+            .post(
+                "/ValueSet/$validate-code",
+                request("$validate-code", &asked),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{asked:?}: {body}");
+        assert_eq!(
+            param(&body, "result").unwrap()["valueBoolean"],
+            true,
+            "{asked:?}: {body}"
+        );
+    }
+}
+
 #[cfg(feature = "sqlite")]
 mod sqlite {
     use super::*;
@@ -561,7 +665,7 @@ mod sqlite {
 
     #[tokio::test]
     async fn a_value_set_created_over_rest_is_answered_from_its_expansion() {
-        let (app, _directory) = TestApp::with_resource_store();
+        let app = TestApp::with_resource_store();
         created_over_rest(&app, "http://hts.test/stored-expansion/rest").await;
     }
 
@@ -582,7 +686,7 @@ mod sqlite {
 
     #[tokio::test]
     async fn an_import_of_a_value_set_with_a_stored_expansion_is_expanded() {
-        let (app, _directory) = TestApp::with_resource_store();
+        let app = TestApp::with_resource_store();
         imported_by_another_value_set(&app, "http://hts.test/stored-expansion/inner").await;
     }
 
@@ -597,6 +701,15 @@ mod sqlite {
         a_refusal_in_a_batch_is_what_the_operation_answers(
             &TestApp::new(),
             "http://hts.test/stored-expansion/batch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn supplements_are_checked_against_what_the_expansion_records() {
+        supplements_are_what_the_expansion_records(
+            &TestApp::new(),
+            "http://hts.test/stored-expansion/supp",
         )
         .await;
     }
@@ -653,6 +766,16 @@ mod postgres {
         a_refusal_in_a_batch_is_what_the_operation_answers(
             &app,
             "http://hts.test/stored-expansion/pg-batch",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn supplements_are_checked_against_what_the_expansion_records() {
+        let app = TestAppPg::new_isolated().await;
+        supplements_are_what_the_expansion_records(
+            &app,
+            "http://hts.test/stored-expansion/pg-supp",
         )
         .await;
     }
