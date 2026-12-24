@@ -44,8 +44,9 @@ use crate::traits::TerminologyBackend;
 
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
-    ensure_fan_out_within_limit, ensure_scalar_params_within_limit,
-    ensure_value_set_scalar_params_within_limit, extract_parameter_array, find_str_param,
+    coding_entries_from_codeable_concept, ensure_fan_out_within_limit,
+    ensure_scalar_params_within_limit, ensure_value_set_scalar_params_within_limit,
+    extract_coding_full, extract_parameter_array, find_codeable_concept_param, find_str_param,
     shared_param_bytes,
 };
 use super::validate_code::{
@@ -231,12 +232,52 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
     Ok(batch_response(answers))
 }
 
+/// Whether a `CodeSystem/$batch-validate-code` entry names a code system
+/// other than the shared `url`, so that the shared `url` and `version` are not
+/// its own. `$validate-code` would apply that `version` to whatever system the
+/// entry validates against.
+///
+/// In the order `CodeSystem/$validate-code` reads its input:
+///
+/// * `url` or its alias `system`: the entry names its code system;
+/// * else a bare `code`: it is validated against the shared `url`;
+/// * else a `coding`, or a `codeableConcept`: the entry names its own code
+///   system when the system of the coding, or of ANY of the codings, is not
+///   the shared `url` (compared without a `|version`). The shared `version`
+///   is one parameter for the whole entry, so a CodeableConcept that mixes
+///   the shared code system with another one gets it for neither coding: the
+///   coding on the shared system is then validated at its own
+///   `Coding.version`, or the version the server picks, rather than the
+///   other coding at a version of a different code system.
+fn names_own_code_system(v_params: &[Value], shared_url: Option<&str>) -> bool {
+    if has_param(v_params, "url") || has_param(v_params, "system") {
+        return true;
+    }
+    if has_param(v_params, "code") {
+        return false;
+    }
+    let shared = shared_url.map(|url| url.split('|').next().unwrap_or(url));
+    let differs = |system: &str| !system.is_empty() && Some(system) != shared;
+    if let Some((system, ..)) = extract_coding_full(v_params, "coding") {
+        return differs(&system);
+    }
+    find_codeable_concept_param(v_params)
+        .as_ref()
+        .and_then(coding_entries_from_codeable_concept)
+        .is_some_and(|codings| {
+            codings
+                .iter()
+                .filter_map(|c| c.get("system").and_then(Value::as_str))
+                .any(differs)
+        })
+}
+
 /// Process a `CodeSystem/$batch-validate-code` request body.
 ///
 /// Every entry is a `CodeSystem/$validate-code` of its own parameters and the
 /// inherited ones ([`CS_BATCH_INHERITED_KEYS`], `useSupplement`). An entry
-/// that names its code system itself, with `url` or its alias `system`, does
-/// not inherit `url` and `version`; and one with no `url` at all is validated
+/// that names its code system itself ([`names_own_code_system`]) does not
+/// inherit `url` and `version`; and one with no `url` at all is validated
 /// against the code system its `coding` / `codeableConcept` names.
 pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
     state: &AppState<B>,
@@ -246,11 +287,12 @@ pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
     let inherited = inherited_params(&params, CS_BATCH_INHERITED_KEYS);
     let validations = validation_entries(&params);
     ensure_fan_out_within_limit(validations.len(), shared_param_bytes(&inherited))?;
+    let shared_url = find_str_param(&params, "url");
 
     let mut answers: Vec<Value> = Vec::with_capacity(validations.len());
     for v in validations {
         let v_params = entry_params(v);
-        let names_code_system = has_param(v_params, "url") || has_param(v_params, "system");
+        let names_code_system = names_own_code_system(v_params, shared_url.as_deref());
         let shared = inherited.iter().filter(|p| {
             let name = p.get("name").and_then(|v| v.as_str());
             !(names_code_system && matches!(name, Some("url" | "version")))
@@ -699,6 +741,72 @@ mod tests {
         .await;
         let results: Vec<Value> = (0..3).map(|i| result(&answer, i)).collect();
         assert_eq!(results, [true, true, false], "{answer}");
+    }
+
+    #[test]
+    fn an_entry_on_another_code_system_names_its_own() {
+        let coding = |system: &str| json!({"name": "coding", "valueCoding": {"system": system, "code": "a"}});
+        let concept = |systems: &[&str]| {
+            let codings: Vec<Value> = systems
+                .iter()
+                .map(|s| json!({"system": s, "code": "a"}))
+                .collect();
+            json!({"name": "codeableConcept", "valueCodeableConcept": {"coding": codings}})
+        };
+        let code = json!({"name": "code", "valueCode": "a"});
+        let versioned = format!("{SIMPLE}|0.1.0");
+        for (entry, shared, own) in [
+            (vec![coding(OTHER)], Some(SIMPLE), true),
+            (vec![coding(SIMPLE)], Some(SIMPLE), false),
+            (vec![coding(SIMPLE)], Some(versioned.as_str()), false),
+            (vec![coding(SIMPLE)], None, true),
+            (vec![concept(&[OTHER])], Some(SIMPLE), true),
+            (vec![concept(&[SIMPLE])], Some(SIMPLE), false),
+            (vec![concept(&[SIMPLE, OTHER])], Some(SIMPLE), true),
+            (vec![concept(&[])], Some(SIMPLE), false),
+            (vec![code.clone()], Some(SIMPLE), false),
+            // A bare `code` is what `$validate-code` reads first.
+            (vec![code.clone(), coding(OTHER)], Some(SIMPLE), false),
+            (
+                vec![code.clone(), json!({"name": "system", "valueUri": OTHER})],
+                Some(SIMPLE),
+                true,
+            ),
+            (vec![], Some(SIMPLE), false),
+        ] {
+            assert_eq!(
+                names_own_code_system(&entry, shared),
+                own,
+                "{entry:?} {shared:?}"
+            );
+        }
+    }
+
+    /// The shared `version` belongs to the shared `url`: an entry whose coding
+    /// is on another code system is not validated at it.
+    #[tokio::test]
+    async fn code_system_batch_keeps_the_shared_version_off_other_code_systems() {
+        let coding = |system: &str, code: &str| json!({"name": "coding", "valueCoding": {"system": system, "code": code}});
+        let answer = cs_batch_answer(cs_batch(
+            json!([
+                {"name": "url", "valueUri": SIMPLE},
+                {"name": "version", "valueString": "0.1.0"}
+            ]),
+            vec![
+                validation(json!([coding(OTHER, "other1")])),
+                validation(json!([{"name": "codeableConcept", "valueCodeableConcept": {
+                    "coding": [{"system": OTHER, "code": "other1"}]
+                }}])),
+                validation(json!([coding(SIMPLE, "code1")])),
+                validation(json!([{"name": "code", "valueCode": "code1"}])),
+            ],
+        ))
+        .await;
+        let results: Vec<Value> = (0..4).map(|i| result(&answer, i)).collect();
+        assert_eq!(results, [true, true, true, true], "{answer}");
+        let version = |i| find_named(validation_resource(&answer, i), "version").cloned();
+        assert!(version(0).is_none(), "{answer}");
+        assert_eq!(version(2).unwrap()["valueString"], "0.1.0", "{answer}");
     }
 
     #[tokio::test]

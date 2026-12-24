@@ -2664,14 +2664,23 @@ async fn finish_code_system_answer<B: TerminologyBackend>(
         return;
     }
 
-    // An unknown code has no flags. The code the backend matched may differ
-    // from the one given by case.
+    // A code or a version the code system does not have matched no concept,
+    // so there is nothing to look up.
+    if resp.issues.iter().any(|i| {
+        i.severity == "error" && matches!(i.tx_code.as_str(), "invalid-code" | "not-found")
+    }) {
+        return;
+    }
+    // A backend that looked the flag up itself says so either way; the
+    // others are asked. The code the backend matched may differ from the one
+    // given by case.
     let matched = resp
         .normalized_code
         .clone()
         .unwrap_or_else(|| code.to_string());
-    let inactive = resp.inactive == Some(true)
-        || CodeSystemOperations::concept_expansion_flags(
+    let inactive = match resp.inactive {
+        Some(inactive) => inactive,
+        None => CodeSystemOperations::concept_expansion_flags(
             backend,
             ctx,
             system,
@@ -2680,13 +2689,9 @@ async fn finish_code_system_answer<B: TerminologyBackend>(
         .await
         .ok()
         .and_then(|flags| flags.get(&matched).map(|f| f.inactive))
-        .unwrap_or(false);
-    if !inactive
-        || resp
-            .issues
-            .iter()
-            .any(|i| is(i, "Unknown_Code_in_Version") || is(i, "Unknown_Code_in"))
-    {
+        .unwrap_or(false),
+    };
+    if !inactive {
         return;
     }
     resp.inactive = Some(true);

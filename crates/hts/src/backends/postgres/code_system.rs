@@ -681,7 +681,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             display,
             system: Some(system.clone()),
             cs_version: resolved_cs_version.or(cs_version_for_msg(&client, &system).await),
-            inactive: if is_inactive { Some(true) } else { None },
+            // `Some(false)` tells the operations layer the flag was looked up.
+            inactive: Some(is_inactive),
             issues,
             caused_by_unknown_system: None,
             concept_status: None,

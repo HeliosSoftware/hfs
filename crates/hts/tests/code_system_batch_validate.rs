@@ -106,8 +106,22 @@ macro_rules! scenarios {
                         "system": VERSIONED, "code": "one"
                     }})],
                     vec![],
+                    // The shared `version` is the shared code system's: it
+                    // does not reach a coding on another one.
+                    vec![coding(PLAIN, "one")],
+                    vec![json!({"name": "codeableConcept", "valueCodeableConcept": {
+                        "coding": [{"system": PLAIN, "code": "one"}]
+                    }})],
+                    vec![json!({"name": "codeableConcept", "valueCodeableConcept": {
+                        "coding": [
+                            {"system": VERSIONED, "code": "one"},
+                            {"system": PLAIN, "code": "one"}
+                        ]
+                    }})],
+                    vec![coding(VERSIONED, "one")],
                 ];
-                let mut batch = vec![url.clone(), lenient.clone()];
+                let version = json!({"name": "version", "valueString": "1.0.0"});
+                let mut batch = vec![url.clone(), version.clone(), lenient.clone()];
                 batch.extend(entries.iter().map(|e| validation(e)));
                 let (status, answer) = app
                     .post_fhir("/CodeSystem/$batch-validate-code", parameters(batch))
@@ -133,19 +147,27 @@ macro_rules! scenarios {
                         Some(false),
                         Some(true),
                         None,
-                        None
+                        None,
+                        Some(true),
+                        Some(true),
+                        Some(true),
+                        Some(true)
                     ],
                     "{answer}"
                 );
 
                 for (entry, batched) in entries.iter().zip(answers) {
                     assert_eq!(batched["name"], "validation");
-                    // An entry that names its code system does not get the
-                    // shared `url`.
-                    let own_url = entry.iter().any(|p| p["name"] == "url");
+                    // An entry that names its code system, with `url` or
+                    // with a coding on another one, gets neither the shared
+                    // `url` nor the shared `version`.
+                    let own = entry.iter().any(|p| p["name"] == "url")
+                        || entry.iter().any(|p| p.to_string().contains(PLAIN))
+                        || entry.iter().any(|p| p.to_string().contains(UNKNOWN));
                     let mut single = entry.clone();
-                    if !own_url {
+                    if !own {
                         single.push(url.clone());
+                        single.push(version.clone());
                     }
                     single.push(lenient.clone());
                     let (status, alone) = app
@@ -157,7 +179,7 @@ macro_rules! scenarios {
                 }
 
                 // The entries with nothing to validate.
-                for refused in &answers[9..] {
+                for refused in &answers[9..11] {
                     let issue = &refused["resource"]["issue"][0];
                     assert_eq!(issue["code"], "invalid", "{answer}");
                     assert_eq!(issue["details"]["coding"][0]["code"], "invalid-data");
@@ -167,6 +189,14 @@ macro_rules! scenarios {
                          (looked for coding | codeableConcept | code in parameters)"
                     );
                 }
+
+                // The coding on the shared code system is validated at the
+                // shared version.
+                assert_eq!(
+                    named(&answers[14]["resource"], "version").unwrap()["valueString"],
+                    "1.0.0",
+                    "{answer}"
+                );
             }
 
             /// An inactive concept is valid, and reported as inactive on the

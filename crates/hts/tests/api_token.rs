@@ -159,8 +159,6 @@ async fn reads_and_read_operations_stay_open_with_a_token() {
     let batch = r#"{"resourceType":"Bundle","type":"batch","entry":[]}"#;
     for (uri, body) in [
         ("/ValueSet/$expand", parameters),
-        ("/ValueSet/$batch-validate-code", parameters),
-        ("/CodeSystem/$batch-validate-code", parameters),
         ("/ConceptMap/$closure", closure),
         ("/", batch),
     ] {
@@ -173,5 +171,19 @@ async fn reads_and_read_operations_stay_open_with_a_token() {
             StatusCode::UNAUTHORIZED,
             "POST {uri}"
         );
+    }
+
+    // Both forms of `$batch-validate-code` are routed, and are read
+    // operations: an empty batch is answered without the token.
+    let empty = r#"{"resourceType":"Parameters","parameter":[]}"#;
+    for uri in [
+        "/ValueSet/$batch-validate-code",
+        "/CodeSystem/$batch-validate-code",
+    ] {
+        let request = Request::post(uri)
+            .header(header::CONTENT_TYPE, "application/fhir+json")
+            .body(Body::from(empty))
+            .unwrap();
+        assert_eq!(status(&router, request).await, StatusCode::OK, "POST {uri}");
     }
 }
