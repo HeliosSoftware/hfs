@@ -855,6 +855,33 @@ mod tests {
         assert!(single.contains("99"), "{single}");
     }
 
+    /// `intersect()`, `exclude()` and `union()` compare every item of one
+    /// collection with the items of the other. Each comparison is a step
+    /// (#3982): two disjoint 99-item collections are about 9,800 of them.
+    #[test]
+    fn set_operation_comparisons_are_charged() {
+        let other = format!("{HUNDRED}.select($this + 1000)");
+        with_limit(Some(6_000), || {
+            let combined = run(&format!("{HUNDRED}.combine({other}).count()")).expect("evaluates");
+            assert!(combined.contains("198"), "{combined}");
+            for operation in ["intersect", "exclude", "union"] {
+                let error =
+                    run(&format!("{HUNDRED}.{operation}({other}).count()")).expect_err("refused");
+                assert!(
+                    error.contains("FHIRPATH_MAX_EVALUATION_STEPS"),
+                    "{operation}: {error}"
+                );
+            }
+        });
+        with_limit(Some(60_000), || {
+            let excluded = run(&format!("{HUNDRED}.exclude({other}).count()")).expect("evaluates");
+            assert!(excluded.contains("99"), "{excluded}");
+            let intersected =
+                run(&format!("{HUNDRED}.intersect({HUNDRED}).count()")).expect("evaluates");
+            assert!(intersected.contains("99"), "{intersected}");
+        });
+    }
+
     /// About 99 * 99 * 99 inner iterations: seconds of work.
     fn long_running() -> String {
         format!("{HUNDRED}.select({HUNDRED}.select({HUNDRED}.count()).count()).count()")
