@@ -829,3 +829,73 @@ pub async fn the_check_costs_a_bounded_number_of_statements(
     );
     assert!(references <= TOGETHER, "{references} reference statements");
 }
+
+/// A global supplement is used without anything naming it, so one the server
+/// must not use is not applied; the code system it supplements answers
+/// without it, and a usable global supplement is applied as before.
+pub async fn a_refused_global_supplement_is_left_out(router: &Router, ns: &str) {
+    let global = |name: &str, base: &str, designation: &str| {
+        json!({
+            "resourceType": "CodeSystem",
+            "url": format!("{ns}/{name}"),
+            "version": "1.0.0",
+            "status": "active",
+            "content": "supplement",
+            "supplements": format!("{ns}/{base}"),
+            "extension": [{
+                "url": "http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global",
+                "valueBoolean": true
+            }],
+            "concept": [{"code": "a", "designation": [{"language": "de", "value": designation}]}]
+        })
+    };
+    let mut refused = global("supplement-refused", "one", "Refused-Ah");
+    refused["modifierExtension"] = modifier();
+    let (status, body) = post(
+        router,
+        "/import",
+        &bundle(&[
+            code_system(&format!("{ns}/one")),
+            code_system(&format!("{ns}/two")),
+            refused,
+            global("supplement-clean", "two", "Clean-Ah"),
+        ]),
+    )
+    .await;
+    assert!(status.is_success(), "import: {status} {body}");
+
+    let lookup = |base: &str| {
+        parameters(&[
+            ("system", "valueUri", &format!("{ns}/{base}")),
+            ("code", "valueCode", "a"),
+        ])
+    };
+    let (status, body) = post(router, "/CodeSystem/$lookup", &lookup("two")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("Clean-Ah"), "{body}");
+
+    let (status, body) = post(router, "/CodeSystem/$lookup", &lookup("one")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains("Refused-Ah"), "{body}");
+    assert!(!body.to_string().contains("supplement-refused"), "{body}");
+    let expand = json!({"resourceType": "Parameters", "parameter": [
+        {"name": "valueSet", "resource": value_set(
+            &format!("{ns}/vs"), json!({"system": format!("{ns}/one")}))},
+        {"name": "includeDesignations", "valueBoolean": true}
+    ]});
+    let (status, body) = post(router, "/ValueSet/$expand", &expand).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains("Refused-Ah"), "{body}");
+
+    // Named, it is refused.
+    let named = with(
+        lookup("one"),
+        json!({"name": "useSupplement", "valueCanonical": format!("{ns}/supplement-refused")}),
+    );
+    assert_refused(
+        &post(router, "/CodeSystem/$lookup", &named).await,
+        "CODESYSTEM_MODIFIER_EXTENSION_UNKNOWN",
+        "CodeSystem",
+        UNKNOWN,
+    );
+}

@@ -141,6 +141,9 @@ async fn ensure_pg_schemas(url: &str) {
 /// by an isolated in-memory SQLite database.
 pub struct TestApp {
     router: Router,
+    /// Holds the database file of an app made with
+    /// [`TestApp::with_resource_store`].
+    _directory: Option<tempfile::TempDir>,
 }
 
 impl TestApp {
@@ -152,7 +155,30 @@ impl TestApp {
         let state = AppState::new(backend);
         let config = HtsConfig::default();
         let router = helios_hts::server::create_app(&config, state);
-        TestApp { router }
+        TestApp {
+            router,
+            _directory: None,
+        }
+    }
+
+    /// Create a `TestApp` on a SQLite file that also holds the resource
+    /// store, which `POST`, `PUT` and `DELETE` of a resource need.
+    #[cfg(feature = "sqlite")]
+    pub fn with_resource_store() -> Self {
+        use helios_persistence::backends::sqlite::SqliteBackend;
+
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let path = directory.path().join("hts.db");
+        let store = SqliteBackend::open(&path).expect("open resource store");
+        store.init_schema().expect("initialize resource store");
+        let backend = SqliteTerminologyBackend::new(path.to_str().unwrap())
+            .expect("failed to open HTS backend");
+        let state = AppState::new(backend).with_resource_store(store);
+        let router = helios_hts::server::create_app(&HtsConfig::default(), state);
+        TestApp {
+            router,
+            _directory: Some(directory),
+        }
     }
 
     /// POST a FHIR JSON body to `path`, returning `(status, response_body)`.
@@ -200,6 +226,47 @@ impl TestApp {
             .unwrap();
         let json = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
         (status, json)
+    }
+
+    /// PUT a FHIR JSON body to `path`, returning `(status, response_body)`.
+    pub async fn put_fhir(&self, path: &str, body: impl Into<String>) -> (StatusCode, Value) {
+        let response = self
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(path)
+                    .header("content-type", "application/fhir+json")
+                    .body(Body::from(body.into()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    /// DELETE `path`, returning status code.
+    pub async fn delete_fhir(&self, path: &str) -> StatusCode {
+        let response = self
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        response.status()
     }
 
     /// POST a FHIR JSON body to `path` requesting XML, returning `(status, body_string)`.

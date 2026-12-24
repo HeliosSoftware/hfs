@@ -325,6 +325,10 @@ pub struct PostgresTerminologyBackend {
     /// extensions or implicit rules), read from the `use_refusal` columns.
     /// See [`crate::modifiers`].
     pub(super) refused_index: Arc<crate::modifiers::RefusedIndexCache>,
+    /// The stored global CodeSystem supplements
+    /// (`CodeSystemOperations::global_supplements`), asked for on every
+    /// `$lookup`, `$expand` and `$validate-code`.
+    pub(super) global_supplements_cache: Arc<RwLock<Option<crate::traits::GlobalSupplements>>>,
 }
 
 impl PostgresTerminologyBackend {
@@ -389,6 +393,7 @@ impl PostgresTerminologyBackend {
             subsumes_response_cache: Arc::new(RwLock::new(HashMap::new())),
             translate_response_cache: Arc::new(RwLock::new(HashMap::new())),
             refused_index: Arc::default(),
+            global_supplements_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -644,8 +649,13 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             subsumes_response_cache,
             translate_response_cache,
             refused_index,
+            global_supplements_cache,
         } = self;
         refused_index.clear();
+
+        if let Ok(mut guard) = global_supplements_cache.write() {
+            *guard = None;
+        }
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
         // cache is already unusable, and failing a write because some unrelated

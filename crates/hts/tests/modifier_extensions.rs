@@ -93,6 +93,16 @@ async fn a_stored_value_set_with_a_refused_supplement_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refused_global_supplement_is_left_out() {
+    let app = App::new();
+    modifier_scenarios::a_refused_global_supplement_is_left_out(
+        &app.router,
+        "http://example.org/i",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn text_equal_to_a_refused_url_is_not_a_reference() {
     let app = App::new();
     modifier_scenarios::text_equal_to_a_refused_url_is_not_a_reference(

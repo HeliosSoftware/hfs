@@ -636,6 +636,11 @@ before: the request named no map, so there is none to refuse it for, and the
 answers of the usable maps do not depend on the one left out. Named by `url`
 or by id, the same map is refused with the 422 above.
 
+A global CodeSystem supplement is the other resource the server picks on its
+own (see "CodeSystem supplements"). A refused one is not applied, and the
+code system it supplements answers without it; named by `useSupplement` or
+by a `valueset-supplement` extension, it refuses the request.
+
 A `tx-resource` that travels with the request and is not named is ignored.
 A reference `url|version` selects that version; a reference without a version
 matches every stored version of the URL, so one refused version of a canonical
@@ -995,6 +1000,65 @@ curl -X POST http://localhost:8090/CodeSystem/\$validate-code \
 > the resources' FHIR version — an opt-in superset of the published
 > definitions. The default (parameter absent or `false`) is the spec-mandated
 > behaviour across all versions: an invalid display fails validation.
+
+A display that matches a designation marked withdrawn or deprecated (the
+`structuredefinition-standards-status` extension on the designation) is no
+longer a correct display. It is reported as a `display-comment` issue that
+names the status and the correct display: an `error` with `result=false`, or
+a `warning` with `lenient-display-validation`.
+
+### CodeSystem supplements
+
+A supplement (a CodeSystem with `content=supplement`) adds designations,
+displays and properties to the concepts of the code system named in its
+`supplements` element. `$lookup`, `$expand` and `$validate-code` use a
+supplement in two cases:
+
+- **It is referenced**: by a `useSupplement` parameter of the request, or by
+  the `valueset-supplement` extension of the value set. A referenced supplement
+  that is not stored, or that supplements another code system, fails the
+  request with a 404 `not-found` OperationOutcome that names it.
+- **It is global**: it carries the
+  [`codesystem-supplement-global`](http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global)
+  extension with the value `true`. A global supplement is used with the code
+  system it supplements whether or not anything refers to it. Any other stored
+  supplement is used only when it is referenced.
+
+`supplements` is a canonical, so it may name a version
+(`http://example.org/cs|1.0.0`). Such a supplement applies to that version of
+the code system only: a global one is left out for other versions, and a
+referenced one fails the request, since a supplement that is required and
+does not apply cannot be honoured. A supplement whose `supplements` has no
+version applies to every version.
+
+What a supplement in use contributes:
+
+- `$lookup` lists its designations with a `source` part (`url|version` of the
+  supplement). A display the supplement gives a concept is listed the same
+  way, as a designation in the language of the supplement
+  (`CodeSystem.language`).
+- With `displayLanguage` (or `Accept-Language`), a designation of the
+  supplement in that language is the `display` in `$lookup` and `$expand`,
+  and in `$lookup` the description of the `parent` and `child` properties,
+  unless the code system has its own designation in that language, which
+  wins.
+- `$validate-code` accepts its displays and designations. A display or
+  designation without a language, in a supplement, is valid in any language;
+  one with a language is valid in that language.
+- `used-supplement` reports every referenced supplement, and a global one
+  when it contributed a display or a designation to the response.
+
+`$lookup` adds a `warning` parameter when `displayLanguage` asks for a language
+in which neither the code system nor a supplement in use has a display, so
+that the display returned is in the language of the code system. The warning
+is not added when the language only comes from the `Accept-Language` header.
+`displayLanguage` may be a list (`es,en`, with or without `;q=` weights): the
+warning is added only when none of the listed languages has a display, and
+never when the list holds the wildcard `*`.
+
+Not supported: supplements passed in `tx-resource`, compose filters on a
+property that only a supplement defines, and `extension-codes` supplements
+(codes in a code system's reserved code space).
 
 ### Expand a ValueSet
 

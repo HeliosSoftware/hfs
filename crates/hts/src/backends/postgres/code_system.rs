@@ -198,6 +198,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // Matching is BCP-47-aware (RFC 4647 Lookup): an exact tag wins,
         // then a stored dialect of the requested tag (`de` → `de-CH`), then
         // truncations of the requested tag (`de-DE` → `de`).
+        let default_display = display.clone();
         let display = if let Some(lang) = req.display_language.as_deref() {
             crate::language::best_lang_match_index(
                 lang,
@@ -226,6 +227,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             name: cs_name,
             version: cs_version,
             display,
+            default_display,
             definition,
             properties,
             designations,
@@ -1273,17 +1275,67 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         }
         let version: Option<String> = r.get(1);
         let target: Option<String> = r.get(2);
-        let Some(target_url) = target else {
+        let Some(target) = target else {
             return Ok(None);
         };
-        let supplement_canonical = match version {
-            Some(v) => format!("{supplement_url}|{v}"),
-            None => supplement_url.to_owned(),
-        };
-        Ok(Some(SupplementInfo {
-            target_url,
-            supplement_canonical,
-        }))
+        Ok(Some(SupplementInfo::from_canonical(
+            &target,
+            supplement_url,
+            version.as_deref(),
+        )))
+    }
+
+    async fn global_supplements(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<crate::traits::GlobalSupplements, HtsError> {
+        if let Ok(read) = self.global_supplements_cache.read() {
+            if let Some(cached) = read.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        // Mirrors the SQLite query: the supplements that carry the
+        // `codesystem-supplement-global` extension with the value `true`,
+        // rows of one URL in the server's order of preference.
+        let sql = format!(
+            "SELECT url, version, resource_json->>'supplements' \
+             FROM code_systems \
+             WHERE content = 'supplement' \
+               AND (use_refusal IS NULL OR use_refusal = '') \
+               AND resource_json @> jsonb_build_object('extension', jsonb_build_array( \
+                       jsonb_build_object('url', $1::text, 'valueBoolean', true))) \
+             ORDER BY url, {}",
+            crate::backends::cs_precedence_order_by("code_systems")
+        );
+        let rows = client
+            .query(&sql, &[&crate::traits::SUPPLEMENT_GLOBAL_EXTENSION_URL])
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+        let mut out: Vec<SupplementInfo> = Vec::new();
+        for row in rows {
+            let url: String = row.get(0);
+            let version: Option<String> = row.get(1);
+            let target: Option<String> = row.get(2);
+            let Some(target) = target else { continue };
+            if out.last().is_some_and(|prev| prev.supplement_url() == url) {
+                continue;
+            }
+            out.push(SupplementInfo::from_canonical(
+                &target,
+                &url,
+                version.as_deref(),
+            ));
+        }
+        let found = std::sync::Arc::new(out);
+        if let Ok(mut w) = self.global_supplements_cache.write() {
+            *w = Some(found.clone());
+        }
+        Ok(found)
     }
 
     async fn supplement_designations(
@@ -1338,6 +1390,45 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 value,
                 source: Some(source),
             });
+        }
+
+        // A display the supplement gives a concept is a designation too: a
+        // display of the code in the language of the supplement
+        // (`CodeSystem.language`, which a supplement may leave out). It goes
+        // before the supplement's designations for the code.
+        let rows = client
+            .query(
+                "SELECT c.code, c.display, s.resource_json->>'language', s.url, s.version
+                   FROM concepts c
+                   JOIN code_systems s ON s.id = c.system_id
+                  WHERE s.url = ANY($1)
+                    AND s.content = 'supplement'
+                    AND c.code = ANY($2)
+                    AND c.display IS NOT NULL AND c.display <> ''",
+                &[&supplement_urls, &codes],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+        for row in rows {
+            let code: String = row.get(0);
+            let display: String = row.get(1);
+            let language: Option<String> = row.get(2);
+            let supp_url: String = row.get(3);
+            let supp_ver: Option<String> = row.get(4);
+            let source = match supp_ver {
+                Some(v) => format!("{supp_url}|{v}"),
+                None => supp_url,
+            };
+            out.entry(code).or_default().insert(
+                0,
+                ConceptDesignation {
+                    language,
+                    use_system: None,
+                    use_code: None,
+                    value: display,
+                    source: Some(source),
+                },
+            );
         }
         Ok(out)
     }

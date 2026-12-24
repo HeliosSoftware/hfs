@@ -1886,6 +1886,16 @@ async fn modifier_a_stored_value_set_with_a_refused_supplement_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn modifier_a_refused_global_supplement_is_left_out() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::a_refused_global_supplement_is_left_out(
+        app.router(),
+        "http://pg-modifiers.example/global",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn modifier_text_equal_to_a_refused_url_is_not_a_reference() {
     let app = TestAppPg::new_isolated().await;
     common::modifier_scenarios::text_equal_to_a_refused_url_is_not_a_reference(
