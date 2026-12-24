@@ -414,6 +414,26 @@ pub(crate) fn enter() -> Result<Step, EvaluationError> {
     Ok(Step(()))
 }
 
+/// Makes every evaluation run on this thread share one budget until dropped.
+pub(crate) struct SharedBudget(#[allow(dead_code)] Step);
+
+/// Starts one budget for all the evaluations the caller runs on this thread
+/// while it keeps the returned value, as if they were the nested calls of one
+/// evaluation: their steps add up, and so do the bytes of the results they
+/// return. For a caller that evaluates an expression once per item of a
+/// collection and keeps every result.
+pub(crate) fn share_budget() -> Result<SharedBudget, EvaluationError> {
+    enter().map(SharedBudget)
+}
+
+/// Whether the evaluations on this thread have passed the step limit, the
+/// byte limit or their deadline, so that every further one would be refused.
+pub(crate) fn budget_spent() -> bool {
+    EXPIRED.with(Cell::get)
+        || max_steps().is_some_and(|limit| USED.with(Cell::get) > limit)
+        || max_bytes().is_some_and(|limit| held_bytes().saturating_add(stored_bytes()) > limit)
+}
+
 /// Charges `steps` to the evaluation running on this thread.
 pub(crate) fn charge(steps: u64) -> Result<(), EvaluationError> {
     let limit = max_steps();
@@ -853,6 +873,87 @@ mod tests {
         });
         let single = single.expect("evaluates");
         assert!(single.contains("99"), "{single}");
+    }
+
+    /// The server's request for `expression` evaluated once per item of
+    /// `context`, on a Patient with 50 given names.
+    #[cfg(feature = "R4")]
+    fn context_request(context: &str, expression: &str) -> (u16, String) {
+        let given: Vec<String> = (0..50).map(|n| format!("g{n}")).collect();
+        let params: crate::models::FhirPathParameters = serde_json::from_value(serde_json::json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                { "name": "expression", "valueString": expression },
+                { "name": "context", "valueString": context },
+                { "name": "resource", "resource": {
+                    "resourceType": "Patient", "name": [{ "given": given }]
+                } }
+            ]
+        }))
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let response = crate::handlers::evaluate_fhirpath(None, axum::Json(params))
+                .await
+                .map_err(|error| format!("{error:?}"))
+                .unwrap();
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        })
+    }
+
+    /// The server evaluates the expression once per context item. The items
+    /// share one step budget (#3981): what fits for a few of them is refused
+    /// for all fifty, with the limit's error instead of an empty answer.
+    #[cfg(feature = "R4")]
+    #[test]
+    fn context_items_share_one_step_budget() {
+        let expression = format!("{HUNDRED}.count()");
+        with_limit(Some(20_000), || {
+            let (status, body) = context_request("name.given.take(3)", &expression);
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body.matches("name.given.take(3)[").count(), 3, "{body}");
+
+            let (status, body) = context_request("name.given", &expression);
+            assert_eq!(status, 422, "{body}");
+            assert!(body.contains("FHIRPATH_MAX_EVALUATION_STEPS"), "{body}");
+        });
+    }
+
+    /// The results kept for the context items share one byte budget.
+    #[cfg(feature = "R4")]
+    #[test]
+    fn context_results_share_one_byte_budget() {
+        let expression = format!("{HUNDRED}.select('{}')", "x".repeat(50));
+        with_byte_limit(Some(200_000), || {
+            let (status, body) = context_request("name.given.take(2)", &expression);
+            assert_eq!(status, 200, "{body}");
+            let (status, body) = context_request("name.given", &expression);
+            assert_eq!(status, 422, "{body}");
+            assert_byte_refusal(&body);
+        });
+    }
+
+    /// What `trace()` keeps for the context items counts against the same
+    /// byte budget as their results (#3992): a request that traces more than
+    /// the limit over all its items is refused, not answered in part.
+    #[cfg(feature = "R4")]
+    #[test]
+    fn context_traced_values_share_one_byte_budget() {
+        let expression = format!("{HUNDRED}.select('{}').trace('t').count()", "x".repeat(50));
+        with_byte_limit(Some(200_000), || {
+            let (status, body) = context_request("name.given.take(2)", &expression);
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body.matches("name.given.take(2)[").count(), 2, "{body}");
+            let (status, body) = context_request("name.given", &expression);
+            assert_eq!(status, 422, "{body}");
+            assert_byte_refusal(&body);
+        });
     }
 
     /// `intersect()`, `exclude()` and `union()` compare every item of one

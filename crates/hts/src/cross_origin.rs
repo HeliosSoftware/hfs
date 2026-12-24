@@ -55,13 +55,19 @@ fn normalise_origin(origin: &str) -> String {
 
 /// Whether `method` on `path` changes what HTS stores. Every `PUT`, `DELETE`
 /// and `PATCH`; of the `POST`s, the import, the resource creates and
-/// `$closure`. The other `POST`s are read operations.
+/// `$closure` on both its routes, which maintains closure tables the server
+/// keeps. The other `POST`s are read operations.
 pub(crate) fn is_write(method: &Method, path: &str) -> bool {
     match *method {
         Method::PUT | Method::DELETE | Method::PATCH => true,
         Method::POST => matches!(
             path.trim_end_matches('/'),
-            "/import" | "/CodeSystem" | "/ValueSet" | "/ConceptMap" | "/ConceptMap/$closure"
+            "/import"
+                | "/CodeSystem"
+                | "/ValueSet"
+                | "/ConceptMap"
+                | "/$closure"
+                | "/ConceptMap/$closure"
         ),
         _ => false,
     }
@@ -136,6 +142,8 @@ mod tests {
             (Method::POST, "/import"),
             (Method::POST, "/CodeSystem"),
             (Method::POST, "/ValueSet/"),
+            (Method::POST, "/$closure"),
+            (Method::POST, "/$closure/"),
             (Method::POST, "/ConceptMap/$closure"),
             (Method::PUT, "/CodeSystem/x"),
             (Method::DELETE, "/ValueSet/x"),

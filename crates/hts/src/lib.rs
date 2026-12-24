@@ -15,7 +15,7 @@
 //! | `$subsumes` | `POST /CodeSystem/$subsumes` |
 //! | `$expand` | `POST /ValueSet/$expand` |
 //! | `$translate` | `POST /ConceptMap/$translate` |
-//! | `$closure` | `POST /ConceptMap/$closure` |
+//! | `$closure` | `POST /$closure`, `POST /ConceptMap/$closure` |
 //! | Bundle import | `POST /import` |
 //! | CRUD | `GET/POST/PUT/DELETE /CodeSystem`, `/ValueSet`, `/ConceptMap` |
 //!

@@ -2,7 +2,7 @@
 name: hts-api-skill
 description: >-
   Expert reference for building UI on top of the Helios Terminology Server
-  (HTS) HTTP API. Covers all 43 HTS routes ($lookup, $validate-code, $expand,
+  (HTS) HTTP API. Covers all 44 HTS routes ($lookup, $validate-code, $expand,
   $subsumes, $translate, $closure, $batch-validate-code,
   CodeSystem/ValueSet/ConceptMap CRUD, /import, /metadata, /health,
   /metrics); FHIR content
@@ -96,7 +96,7 @@ actually reads are in `crates/hts/src/operations/`.
 | ValueSet `$batch-validate-code` | `POST /ValueSet/$batch-validate-code` | Bulk validation grid with inherited defaults + per-row overrides |
 | CodeSystem `$batch-validate-code` | `POST /CodeSystem/$batch-validate-code` | The same grid against code systems: a shared `url`, or each row's own coding system |
 | ConceptMap `$translate` | `GET/POST /ConceptMap/$translate`, `/{id}/$translate` | Forward/reverse translation with match grid, equivalence/relationship column. Without `url`, only the strongest-ranked matching maps answer (an owner-ranked map hides unattributed ones); show `originMap` per match |
-| ConceptMap `$closure` | `POST /ConceptMap/$closure` | Stateless hierarchy edge builder — must be labeled non-persistent |
+| `$closure` | `POST /$closure`, `POST /ConceptMap/$closure` | Closure-table workbench: initialise a named table, add Codings one call at a time, resync from a version, dispose. The table is kept by HTS |
 | Root batch | `POST /` | Bundle workbench limited to the three supported entry URLs (see §7 for design, §10 for behavior) |
 | Import | `POST /import` | JSON Bundle upload with counts + non-fatal error list (no XML) |
 | Metadata | `GET /metadata` | CapabilityStatement / TerminologyCapabilities switcher |
@@ -205,8 +205,9 @@ UI implications:
   `POST /import`) are unauthenticated at the server unless `HTS_API_TOKEN`
   is set; then they, and `POST /ui/hts/import`, answer `401` with
   `WWW-Authenticate: Bearer` and an OperationOutcome (code `login`) without
-  `Authorization: Bearer <token>`. Read routes, the read operations sent by
-  `POST` (`$closure` and the read-only `POST /` batch included) stay open.
+  `Authorization: Bearer <token>`; so does `$closure` on both its routes,
+  which maintains closure tables HTS keeps. Read routes and the read
+  operations sent by `POST` (the read-only `POST /` batch included) stay open.
   A server-side proxy that writes must send the token; `/ui/hts/import`
   passes the caller's `Authorization` header on to `POST /import`. Editor
   and admin pages **must** be gated by deployment-level auth before
@@ -423,7 +424,8 @@ Before requesting review on any `/ui/hts/*` change:
       `system|code` uses GET
 - [ ] Expansion pagination uses `count`/`offset`; tree mode ignores paging;
       `X-TOO-COSTLY-THRESHOLD` surfaced when the user requests larger pages
-- [ ] `$closure` UI clearly labeled stateless / non-persistent
+- [ ] `$closure` UI shows the table name and version, and says that the table
+      is kept by HTS until it is disposed of
 - [ ] Root batch UI restricted to the three supported entry URLs; transaction
       bundles labeled non-atomic
 - [ ] `/import` UI JSON-only (no XML); errors surfaced from the non-FHIR
@@ -458,7 +460,8 @@ Any UI that surfaces these must reflect the reality, not the advertised metadata
 - `_sort`, `_include`, `_id`, `_elements`, chained params, modifiers, and
   accurate `_total` are not implemented.
 - Root `transaction` bundles are **not atomic**.
-- `$closure` is stateless — prior requests are not persisted or merged.
+- `$closure` answers `404` for a table that was not initialised; a
+  name-only request (re-)initialises and empties the table.
 - GET operation inputs are strings only.
 - POST operation query parameters are not merged with body Parameters.
 - Errors do not honor XML negotiation.
@@ -467,7 +470,7 @@ Any UI that surfaces these must reflect the reality, not the advertised metadata
 
 ## 11. References
 
-- [endpoints-quickref.md](endpoints-quickref.md) — grouped 43-route matrix
+- [endpoints-quickref.md](endpoints-quickref.md) — grouped 44-route matrix
 - [ui-design-map.md](ui-design-map.md) — per-operation UI surfaces
 - [crates/hts/src/server.rs](../../crates/hts/src/server.rs) — the route table
   reference (parameter matrices, error mapping, bundled data, source map)

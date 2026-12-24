@@ -206,6 +206,19 @@ pub async fn stored_resources_are_refused_on_use(router: &Router, ns: &str) {
         UNKNOWN,
     );
 
+    for route in ["/$closure", "/ConceptMap/$closure"] {
+        let closure = json!({"resourceType": "Parameters", "parameter": [
+            {"name": "name", "valueString": format!("{ns}-closure")},
+            {"name": "concept", "valueCoding": {"system": cs, "code": "a"}}
+        ]});
+        assert_refused(
+            &post(router, route, &closure).await,
+            cs_id,
+            cs_path,
+            UNKNOWN,
+        );
+    }
+
     // Value sets that depend on it, one and two steps away.
     for url in [&vs, &vs_outer] {
         let expand = parameters(&[("url", "valueUri", url)]);
