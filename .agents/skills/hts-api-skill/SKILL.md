@@ -2,7 +2,7 @@
 name: hts-api-skill
 description: >-
   Expert reference for building UI on top of the Helios Terminology Server
-  (HTS) HTTP API. Covers all 42 HTS routes ($lookup, $validate-code, $expand,
+  (HTS) HTTP API. Covers all 43 HTS routes ($lookup, $validate-code, $expand,
   $subsumes, $translate, $closure, $batch-validate-code,
   CodeSystem/ValueSet/ConceptMap CRUD, /import, /metadata, /health,
   /metrics); FHIR content
@@ -94,6 +94,7 @@ actually reads are in `crates/hts/src/operations/`.
 | ValueSet `$expand` | `GET/POST /ValueSet/$expand`, `/{id}/$expand` | Expansion browser with filter, flat/tree, pagination, language, designations, supplements, `tx-resource`; 422 `too-costly` needs an `X-TOO-COSTLY-THRESHOLD` escape hatch. `url=http://fhir.org/VCL?v1=<percent-encoded VCL>` expands a VCL expression (see `work-with-hts`); VCL is not advertised in `/metadata` and the UI has no VCL input yet |
 | ValueSet `$validate-code` | `GET/POST /ValueSet/$validate-code`, `/{id}/$validate-code` | Membership validator with `tx-resource`, version pins, language |
 | ValueSet `$batch-validate-code` | `POST /ValueSet/$batch-validate-code` | Bulk validation grid with inherited defaults + per-row overrides |
+| CodeSystem `$batch-validate-code` | `POST /CodeSystem/$batch-validate-code` | The same grid against code systems: a shared `url`, or each row's own coding system |
 | ConceptMap `$translate` | `GET/POST /ConceptMap/$translate`, `/{id}/$translate` | Forward/reverse translation with match grid, equivalence/relationship column. Without `url`, only the strongest-ranked matching maps answer (an owner-ranked map hides unattributed ones); show `originMap` per match |
 | ConceptMap `$closure` | `POST /ConceptMap/$closure` | Stateless hierarchy edge builder — must be labeled non-persistent |
 | Root batch | `POST /` | Bundle workbench limited to the three supported entry URLs (see §7 for design, §10 for behavior) |
@@ -466,7 +467,7 @@ Any UI that surfaces these must reflect the reality, not the advertised metadata
 
 ## 11. References
 
-- [endpoints-quickref.md](endpoints-quickref.md) — grouped 42-route matrix
+- [endpoints-quickref.md](endpoints-quickref.md) — grouped 43-route matrix
 - [ui-design-map.md](ui-design-map.md) — per-operation UI surfaces
 - [crates/hts/src/server.rs](../../crates/hts/src/server.rs) — the route table
   reference (parameter matrices, error mapping, bundled data, source map)

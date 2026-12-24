@@ -1339,7 +1339,15 @@ async fn build_validate_response_async<B: TerminologyBackend>(
             } else {
                 false
             };
-        if sys_matches_vs_include {
+        // `CodeSystem/$validate-code` has already reported the unknown system
+        // (`finish_code_system_answer`).
+        let reported = value_set_url.is_none()
+            && resp.caused_by_unknown_system.as_deref() == effective_system
+            && resp
+                .issues
+                .iter()
+                .any(|i| i.message_id.as_deref() == Some("UNKNOWN_CODESYSTEM"));
+        if sys_matches_vs_include || reported {
             // Only set caused_by when nothing else has claimed it — version
             // mismatch detection (`detect_cs_version_mismatch`) sets this on
             // CSes that exist at *some* version but not the requested one,
@@ -2390,6 +2398,15 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             &mut resp,
         )
         .await;
+        finish_code_system_answer(
+            state.backend(),
+            &ctx,
+            &system,
+            &code,
+            RequestPath::BareCode,
+            &mut resp,
+        )
+        .await;
         let mut value = build_validate_response_async(
             state.backend(),
             &ctx,
@@ -2470,6 +2487,15 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             &system,
             &code,
             display.as_deref(),
+            &mut resp,
+        )
+        .await;
+        finish_code_system_answer(
+            state.backend(),
+            &ctx,
+            &system,
+            &code,
+            RequestPath::Coding,
             &mut resp,
         )
         .await;
@@ -2592,11 +2618,129 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
         ));
     }
 
-    Err(HtsError::InvalidRequest(
-        "Must provide one of: code, coding (valueCoding), or \
-         codeableConcept (valueCodeableConcept)"
-            .into(),
-    ))
+    Err(HtsError::InvalidData(NO_CODE_FOR_CODE_SYSTEM.into()))
+}
+
+/// What `CodeSystem/$validate-code` of one `code` or `coding` adds to the
+/// answer of the backend, whichever backend it is:
+///
+/// * a code system the server does not know is reported once, as
+///   `UNKNOWN_CODESYSTEM` on the element that names it, and the answer carries
+///   `x-caused-by-unknown-system`;
+/// * a concept that is inactive is reported as such (`inactive`, and the
+///   `INACTIVE_CONCEPT_FOUND` warning on the element that was validated), as
+///   `ValueSet/$validate-code` reports it.
+async fn finish_code_system_answer<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    system: &str,
+    code: &str,
+    path: RequestPath,
+    resp: &mut ValidateCodeResponse,
+) {
+    let is = |issue: &ValidationIssue, id: &str| issue.message_id.as_deref() == Some(id);
+
+    if !resp.result
+        && resp.caused_by_unknown_system.is_none()
+        && resp.issues.iter().any(|i| is(i, "UNKNOWN_CODESYSTEM"))
+        && !canonical_is_stored(backend, ctx, system).await
+    {
+        let element = match path {
+            RequestPath::BareCode => "system",
+            _ => "Coding.system",
+        };
+        resp.issues.retain(|i| !is(i, "UNKNOWN_CODESYSTEM"));
+        resp.issues.push(ValidationIssue {
+            severity: "error".into(),
+            fhir_code: "not-found".into(),
+            tx_code: "not-found".into(),
+            text: format!(
+                "A definition for CodeSystem '{system}' could not be found, so the code cannot be validated"
+            ),
+            expression: Some(element.into()),
+            location: Some(element.into()),
+            message_id: Some("UNKNOWN_CODESYSTEM".into()),
+        });
+        resp.caused_by_unknown_system = Some(system.to_string());
+        return;
+    }
+
+    // A code or a version the code system does not have matched no concept,
+    // so there is nothing to look up.
+    if resp.issues.iter().any(|i| {
+        i.severity == "error" && matches!(i.tx_code.as_str(), "invalid-code" | "not-found")
+    }) {
+        return;
+    }
+    // A backend that looked the flag up itself says so either way; the
+    // others are asked. The code the backend matched may differ from the one
+    // given by case.
+    let matched = resp
+        .normalized_code
+        .clone()
+        .unwrap_or_else(|| code.to_string());
+    let inactive = match resp.inactive {
+        Some(inactive) => inactive,
+        None => CodeSystemOperations::concept_expansion_flags(
+            backend,
+            ctx,
+            system,
+            std::slice::from_ref(&matched),
+        )
+        .await
+        .ok()
+        .and_then(|flags| flags.get(&matched).map(|f| f.inactive))
+        .unwrap_or(false),
+    };
+    if !inactive {
+        return;
+    }
+    resp.inactive = Some(true);
+    let element = match path {
+        RequestPath::BareCode => "code",
+        _ => "Coding",
+    };
+    match resp
+        .issues
+        .iter_mut()
+        .find(|i| is(i, "INACTIVE_CONCEPT_FOUND"))
+    {
+        Some(issue) => {
+            issue.expression = Some(element.into());
+            issue.location = Some(element.into());
+        }
+        None => resp.issues.push(ValidationIssue {
+            severity: "warning".into(),
+            fhir_code: "business-rule".into(),
+            tx_code: "code-comment".into(),
+            text: format!(
+                "The concept '{matched}' has a status of inactive and its use should be reviewed"
+            ),
+            expression: Some(element.into()),
+            location: Some(element.into()),
+            message_id: Some("INACTIVE_CONCEPT_FOUND".into()),
+        }),
+    }
+}
+
+/// Whether `url` is the canonical of a stored CodeSystem or ValueSet.
+async fn canonical_is_stored<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    url: &str,
+) -> bool {
+    let query = || crate::types::ResourceSearchQuery {
+        url: Some(url.to_string()),
+        count: Some(1),
+        ..Default::default()
+    };
+    let code_system = CodeSystemOperations::search(backend, ctx, query())
+        .await
+        .is_ok_and(|hits| !hits.is_empty());
+    code_system
+        || ValueSetOperations::search(backend, ctx, query())
+            .await
+            .is_ok_and(|hits| !hits.is_empty())
 }
 
 /// POST /CodeSystem/$validate-code
@@ -3874,11 +4018,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 })
                 .collect()
         } else {
-            return Err(HtsError::InvalidRequest(
-                "Must provide one of: code, coding (valueCoding), or codeableConcept \
-                 (valueCodeableConcept)"
-                    .into(),
-            ));
+            return Err(HtsError::InvalidData(NO_CODE_FOR_VALUE_SET.into()));
         };
 
     // Determine the request path so issue locations / parameter echoes match
@@ -6236,12 +6376,20 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         return Ok(value);
     }
 
-    Err(HtsError::InvalidRequest(
-        "Must provide one of: code, coding (valueCoding), or \
-         codeableConcept (valueCodeableConcept)"
-            .into(),
-    ))
+    Err(HtsError::InvalidData(NO_CODE_FOR_VALUE_SET.into()))
 }
+
+/// What `CodeSystem/$validate-code` answers when the request names nothing to
+/// validate. The wording is the one the tx-ecosystem tests give for
+/// tx.fhir.org.
+const NO_CODE_FOR_CODE_SYSTEM: &str =
+    "Unable to find code to validate (looked for coding | codeableConcept | code in parameters)";
+
+/// What `ValueSet/$validate-code` answers when the request names nothing to
+/// validate. `batch/batch-validate-bad` of the tx-ecosystem tests compares
+/// this text.
+const NO_CODE_FOR_VALUE_SET: &str = "Unable to find code to validate \
+     (looked for coding | codeableConcept | code+system | code+inferSystem in parameters)";
 
 /// Sentinel marker prepended to a [`HtsError::VsInvalid`] when a
 /// validate-code request fails because `displayLanguage` is not a
@@ -6290,6 +6438,11 @@ fn is_well_formed_display_language(lang: &str) -> bool {
 /// language2 fixtures expect.  Returns `None` when `err` is unrelated.
 fn invalid_display_language_response(err: &HtsError) -> Option<Response> {
     use axum::response::IntoResponse;
+    invalid_display_language_outcome(err).map(|(status, body)| (status, Json(body)).into_response())
+}
+
+/// The status and body of [`invalid_display_language_response`].
+fn invalid_display_language_outcome(err: &HtsError) -> Option<(StatusCode, Value)> {
     let HtsError::VsInvalid(msg) = err else {
         return None;
     };
@@ -6312,7 +6465,22 @@ fn invalid_display_language_response(err: &HtsError) -> Option<Response> {
             }
         }]
     });
-    Some((StatusCode::BAD_REQUEST, Json(body)).into_response())
+    Some((StatusCode::BAD_REQUEST, body))
+}
+
+/// The OperationOutcome `CodeSystem/$validate-code` answers when it fails
+/// with `err`, and the status it answers it with.
+pub(crate) fn cs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
+    invalid_display_language_outcome(err)
+        .unwrap_or_else(|| (err.status_code(), err.operation_outcome()))
+}
+
+/// The OperationOutcome `ValueSet/$validate-code` answers when it fails with
+/// `err`, and the status it answers it with.
+pub(crate) fn vs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
+    invalid_display_language_outcome(err)
+        .or_else(|| vs_cyclic_validate_outcome(err))
+        .unwrap_or_else(|| (err.status_code(), err.operation_outcome()))
 }
 
 /// Build a `code: "processing"` cycle-detection OperationOutcome for
@@ -6323,6 +6491,11 @@ fn invalid_display_language_response(err: &HtsError) -> Option<Response> {
 /// [`IntoResponse`] path.
 fn vs_cyclic_validate_response(err: &HtsError) -> Option<Response> {
     use axum::response::IntoResponse;
+    vs_cyclic_validate_outcome(err).map(|(status, body)| (status, Json(body)).into_response())
+}
+
+/// The status and body of [`vs_cyclic_validate_response`].
+fn vs_cyclic_validate_outcome(err: &HtsError) -> Option<(StatusCode, Value)> {
     let HtsError::VsInvalid(msg) = err else {
         return None;
     };
@@ -6348,7 +6521,7 @@ fn vs_cyclic_validate_response(err: &HtsError) -> Option<Response> {
             "diagnostics": msg
         }]
     });
-    Some((StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response())
+    Some((StatusCode::UNPROCESSABLE_ENTITY, body))
 }
 
 /// POST /ValueSet/$validate-code

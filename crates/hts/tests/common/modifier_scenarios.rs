@@ -448,6 +448,28 @@ pub async fn request_resources_are_refused_on_use(router: &Router, ns: &str) {
         .expect("entry outcome");
     assert_eq!(outcome["issue"][0]["code"], "business-rule", "{body}");
     assert_eq!(body["entry"][1]["response"]["status"], "200", "{body}");
+
+    // An entry of `CodeSystem/$batch-validate-code` is answered as
+    // `$validate-code` answers it: refused on its own, the others validated.
+    let mut refused = parameters(&[("code", "valueCode", "a")]);
+    refused["implicitRules"] = json!(RULES);
+    let batch = json!({"resourceType": "Parameters", "parameter": [
+        {"name": "url", "valueUri": other},
+        {"name": "validation", "resource": refused},
+        {"name": "validation", "resource": parameters(&[("code", "valueCode", "a")])}
+    ]});
+    let (status, body) = post(router, "/CodeSystem/$batch-validate-code", &batch).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first = &body["parameter"][0]["resource"];
+    assert_eq!(first["resourceType"], "OperationOutcome", "{body}");
+    assert_eq!(first["issue"][0]["code"], "business-rule", "{body}");
+    assert_eq!(
+        first["issue"][0]["expression"],
+        json!(["Parameters.implicitRules"]),
+        "{body}"
+    );
+    let second = &body["parameter"][1]["resource"];
+    assert_eq!(second["resourceType"], "Parameters", "{body}");
 }
 
 /// The codes of the `match` concepts of a `$translate` response.

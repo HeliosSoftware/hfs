@@ -43,7 +43,7 @@ fn error_status(e: &HtsError) -> &'static str {
         HtsError::NotFound(_) => "404",
         HtsError::Gone(_) => "410",
         HtsError::NotSupported(_) => "501",
-        HtsError::InvalidRequest(_) | HtsError::VsInvalid(_) => "400",
+        HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => "400",
         HtsError::Internal(_) | HtsError::StorageError(_) => "500",
         HtsError::Conflict(_) => "409",
         HtsError::PreconditionFailed(_) => "412",
@@ -71,7 +71,9 @@ fn error_to_outcome(e: &HtsError) -> Value {
         // top-level error response (see `HtsError::into_response`). Inside a
         // batch entry the fine-grained tx-issue-type is not surfaced; the
         // entry-level `invalid` code is sufficient for batch reporting.
-        HtsError::InvalidRequest(_) | HtsError::VsInvalid(_) => "invalid",
+        HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => {
+            "invalid"
+        }
         HtsError::Internal(_) | HtsError::StorageError(_) => "exception",
         HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => "conflict",
         HtsError::TooCostly(_) => "too-costly",
