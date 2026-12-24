@@ -492,6 +492,69 @@ mod tests {
         assert!(error.contains("FHIRPATH_MAX_EVALUATION_BYTES"), "{error}");
     }
 
+    /// A document whose one section refers `references` times to one
+    /// Condition carrying about 10 kB of note.
+    #[cfg(feature = "R4")]
+    fn document_context(references: usize) -> EvaluationContext {
+        let entries = vec![serde_json::json!({ "reference": "Condition/c1" }); references];
+        let bundle: helios_fhir::r4::Resource = serde_json::from_value(serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "document",
+            "entry": [
+                {
+                    "fullUrl": "http://example.org/fhir/Composition/comp",
+                    "resource": {
+                        "resourceType": "Composition",
+                        "id": "comp",
+                        "status": "final",
+                        "type": { "text": "summary" },
+                        "date": "2026-11-01",
+                        "author": [{ "display": "x" }],
+                        "title": "t",
+                        "section": [{
+                            "code": { "coding": [{ "system": "http://loinc.org", "code": "11450-4" }] },
+                            "entry": entries
+                        }]
+                    }
+                },
+                {
+                    "fullUrl": "http://example.org/fhir/Condition/c1",
+                    "resource": {
+                        "resourceType": "Condition",
+                        "id": "c1",
+                        "code": { "coding": [{ "system": "http://snomed.info/sct", "code": "1" }] },
+                        "subject": { "display": "p" },
+                        "note": [{ "text": "x".repeat(10_000) }]
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        EvaluationContext::new(vec![helios_fhir::FhirResource::R4(Box::new(bundle))])
+    }
+
+    /// `entry()` copies a resource once per reference that matches. The copies
+    /// are refused while they are gathered, and references that do not match
+    /// cost nothing (#3989).
+    #[cfg(feature = "R4")]
+    #[test]
+    fn entry_copies_count_against_the_byte_limit() {
+        const SECTION: &str = "Bundle.section('http://loinc.org', '11450-4')";
+        let matching = format!("{SECTION}.entry('http://snomed.info/sct', '1').count()");
+        let other = format!("{SECTION}.entry('http://snomed.info/sct', '2').count()");
+        let run = |expression: &str, references: usize| {
+            evaluate_expression(expression, &document_context(references))
+                .map(|result| format!("{result:?}"))
+        };
+        let few = run(&matching, 2).unwrap();
+        assert!(few.contains("Integer(2"), "{few}");
+        with_byte_limit(Some(1_000_000), || {
+            assert!(run(&matching, 20).is_ok());
+            assert_byte_refusal(&run(&matching, 500).unwrap_err());
+            assert!(run(&other, 500).is_ok());
+        });
+    }
+
     #[test]
     fn max_bytes_parsing() {
         assert_eq!(parse_max_bytes(None), Some(DEFAULT_MAX_EVALUATION_BYTES));
@@ -733,6 +796,33 @@ mod tests {
         });
         let single = single.expect("evaluates");
         assert!(single.contains("99"), "{single}");
+    }
+
+    /// `intersect()`, `exclude()` and `union()` compare every item of one
+    /// collection with the items of the other. Each comparison is a step
+    /// (#3982): two disjoint 99-item collections are about 9,800 of them.
+    #[test]
+    fn set_operation_comparisons_are_charged() {
+        let other = format!("{HUNDRED}.select($this + 1000)");
+        with_limit(Some(6_000), || {
+            let combined = run(&format!("{HUNDRED}.combine({other}).count()")).expect("evaluates");
+            assert!(combined.contains("198"), "{combined}");
+            for operation in ["intersect", "exclude", "union"] {
+                let error =
+                    run(&format!("{HUNDRED}.{operation}({other}).count()")).expect_err("refused");
+                assert!(
+                    error.contains("FHIRPATH_MAX_EVALUATION_STEPS"),
+                    "{operation}: {error}"
+                );
+            }
+        });
+        with_limit(Some(60_000), || {
+            let excluded = run(&format!("{HUNDRED}.exclude({other}).count()")).expect("evaluates");
+            assert!(excluded.contains("99"), "{excluded}");
+            let intersected =
+                run(&format!("{HUNDRED}.intersect({HUNDRED}).count()")).expect("evaluates");
+            assert!(intersected.contains("99"), "{intersected}");
+        });
     }
 
     /// About 99 * 99 * 99 inner iterations: seconds of work.

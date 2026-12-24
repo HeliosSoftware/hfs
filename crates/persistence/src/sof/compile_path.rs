@@ -492,6 +492,17 @@ fn lower_invocation(
         return lower_where_exists(Some(base), &args[0], false, env);
     }
 
+    if let Invocation::Function(name, _) = inv
+        && is_boundary_function(name)
+        && ast_calls_boundary(base)
+    {
+        return Err(SofError::Uncompilable {
+            reason: "lowBoundary()/highBoundary() of a value that is itself a boundary is not \
+                     supported by the in-DB runner"
+                .to_string(),
+        });
+    }
+
     let base_sql = lower_expression(base, env)?;
     match inv {
         Invocation::Member(name) => extend_path(base_sql, PathStep::Field(name.clone()), env),
@@ -1990,6 +2001,52 @@ fn lower_type_op(
         other => Err(SofError::Uncompilable {
             reason: format!("unsupported type operator '{other}'"),
         }),
+    }
+}
+
+fn is_boundary_function(name: &str) -> bool {
+    name == "lowBoundary" || name == "highBoundary"
+}
+
+/// Returns true if the parsed FHIRPath `expr` calls `lowBoundary()` or
+/// `highBoundary()` anywhere in its AST. Each boundary lowers to an
+/// expression that repeats its operand several times, so one applied to
+/// another multiplies the emitted query at every level.
+fn ast_calls_boundary(expr: &Expression) -> bool {
+    match expr {
+        Expression::Term(term) => match term {
+            Term::Invocation(inv) => invocation_calls_boundary(inv),
+            Term::Parenthesized(inner) => ast_calls_boundary(inner),
+            Term::ExternalConstant(_) | Term::Literal(_) => false,
+        },
+        Expression::Invocation(base, inv) => {
+            ast_calls_boundary(base) || invocation_calls_boundary(inv)
+        }
+        Expression::Polarity(_, inner)
+        | Expression::Type(inner, _, _)
+        | Expression::Lambda(_, inner) => ast_calls_boundary(inner),
+        Expression::Indexer(a, b)
+        | Expression::Multiplicative(a, _, b)
+        | Expression::Additive(a, _, b)
+        | Expression::Union(a, b)
+        | Expression::Inequality(a, _, b)
+        | Expression::Equality(a, _, b)
+        | Expression::Membership(a, _, b)
+        | Expression::And(a, b)
+        | Expression::Or(a, _, b)
+        | Expression::Implies(a, b) => ast_calls_boundary(a) || ast_calls_boundary(b),
+        Expression::InstanceSelector(_, fields) => {
+            fields.iter().any(|(_, val)| ast_calls_boundary(val))
+        }
+    }
+}
+
+fn invocation_calls_boundary(inv: &Invocation) -> bool {
+    match inv {
+        Invocation::Function(name, args) => {
+            is_boundary_function(name) || args.iter().any(ast_calls_boundary)
+        }
+        Invocation::Member(_) | Invocation::This | Invocation::Index | Invocation::Total => false,
     }
 }
 

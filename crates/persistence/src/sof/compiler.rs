@@ -2978,4 +2978,91 @@ mod tests {
             of_type_row_index.sql
         );
     }
+
+    fn boundary_view(path: &str, column_type: &str) -> serde_json::Value {
+        json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "select": [{ "column": [{ "name": "b", "path": path, "type": column_type }] }],
+        })
+    }
+
+    const BOUNDARY_OF_A_BOUNDARY: [(&str, &str); 5] = [
+        (
+            "value.ofType(Quantity).value.lowBoundary().lowBoundary()",
+            "decimal",
+        ),
+        (
+            "value.ofType(Quantity).value.lowBoundary().highBoundary()",
+            "decimal",
+        ),
+        (
+            "effective.ofType(dateTime).highBoundary().highBoundary()",
+            "dateTime",
+        ),
+        (
+            "(value.ofType(Quantity).value.lowBoundary()).highBoundary()",
+            "decimal",
+        ),
+        (
+            "value.ofType(Quantity).value.lowBoundary().lowBoundary().lowBoundary().lowBoundary().lowBoundary().lowBoundary().lowBoundary().lowBoundary().lowBoundary().lowBoundary()",
+            "decimal",
+        ),
+    ];
+
+    fn assert_boundary_refusal<T: std::fmt::Debug>(path: &str, compiled: Result<T, SofError>) {
+        match compiled {
+            Err(SofError::Uncompilable { reason }) => {
+                assert!(reason.contains("itself a boundary"), "{path}: {reason}")
+            }
+            other => panic!("{path}: expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_boundary_of_a_boundary_is_refused_in_sql() {
+        for (path, column_type) in BOUNDARY_OF_A_BOUNDARY {
+            for dialect in [SqlDialect::Sqlite, SqlDialect::Postgres] {
+                assert_boundary_refusal(
+                    path,
+                    compile_view_definition_dialect(
+                        &boundary_view(path, column_type),
+                        dialect,
+                        FhirVersion::R4,
+                    )
+                    .map(|query| query.sql.len()),
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "mongodb")]
+    #[test]
+    fn a_boundary_of_a_boundary_is_refused_for_mongodb() {
+        for (path, column_type) in BOUNDARY_OF_A_BOUNDARY {
+            assert_boundary_refusal(
+                path,
+                compile_view_definition_mongo(&boundary_view(path, column_type), FhirVersion::R4)
+                    .map(|_| ()),
+            );
+        }
+    }
+
+    #[test]
+    fn one_boundary_per_value_still_compiles() {
+        for (path, column_type) in [
+            ("value.ofType(Quantity).value.lowBoundary()", "decimal"),
+            ("value.ofType(Quantity).value.highBoundary()", "decimal"),
+            ("effective.ofType(dateTime).lowBoundary()", "dateTime"),
+        ] {
+            for dialect in [SqlDialect::Sqlite, SqlDialect::Postgres] {
+                let compiled = compile_view_definition_dialect(
+                    &boundary_view(path, column_type),
+                    dialect,
+                    FhirVersion::R4,
+                );
+                assert!(compiled.is_ok(), "{path}: {compiled:?}");
+            }
+        }
+    }
 }
