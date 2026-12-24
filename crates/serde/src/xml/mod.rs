@@ -146,4 +146,4 @@ mod utils;
 pub use ser::{to_xml_string, to_xml_vec, to_xml_writer};
 
 // Re-export deserialization functions
-pub use de::{from_xml_reader, from_xml_slice, from_xml_str};
+pub use de::{from_xml_reader, from_xml_slice, from_xml_str, xml_str_to_json_value};

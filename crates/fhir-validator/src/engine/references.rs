@@ -158,7 +158,7 @@ fn literal_target_type(resolver: &dyn SchemaResolver, literal: &str) -> Option<S
 
 /// The shape of a FHIR type name. A `urn:` reference, a path, or a URL is
 /// not one.
-fn is_type_name(name: &str) -> bool {
+pub(crate) fn is_type_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_uppercase()) && chars.all(|c| c.is_ascii_alphanumeric())
 }
@@ -173,7 +173,11 @@ fn is_id(id: &str) -> bool {
 
 /// A concrete resource type known to the resolver. Profiles resolve by name
 /// too (`ActualGroup`), so the schema has to be the type it names.
-fn is_known_resource_type(resolver: &dyn SchemaResolver, name: &str) -> bool {
+///
+/// The same test decides whether a `resourceType` value is a resource type
+/// (#3975): the registry also holds canonical URLs, datatype names, profile
+/// names and, after the `|version` fallback, `Name|version`.
+pub(crate) fn is_known_resource_type(resolver: &dyn SchemaResolver, name: &str) -> bool {
     is_type_name(name)
         && resolver.resolve(name).is_some_and(|schema| {
             schema.kind.as_deref() == Some(kind::RESOURCE)
