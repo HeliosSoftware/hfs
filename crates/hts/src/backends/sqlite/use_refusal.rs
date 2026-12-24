@@ -107,7 +107,7 @@ fn assess(conn: &Connection) -> Result<(), HtsError> {
                 };
                 transaction
                     .prepare_cached(&format!(
-                        "UPDATE {table} SET use_refusal = ?1 WHERE id = ?2"
+                        "UPDATE {table} SET use_refusal = ?1 WHERE id = ?2 AND use_refusal IS NULL"
                     ))
                     .and_then(|mut stmt| stmt.execute(rusqlite::params![verdict, id]))
                     .map_err(storage_error)?;

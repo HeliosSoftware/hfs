@@ -160,12 +160,37 @@ async fn migrate_locked(client: &Client) -> Result<(), HtsError> {
 /// `"implicitRules"` is settled without leaving the database. The others are
 /// fetched as text and scanned ([`column_value_of_text`]), one at a time.
 async fn assess(client: &Client, table: &str) -> Result<(), HtsError> {
+    // Every later start ends here, with one probe of the partial index.
+    let pending = client
+        .query_opt(
+            &format!(
+                "SELECT 1 FROM {table}
+                  WHERE use_refusal IS NULL AND resource_json IS NOT NULL LIMIT 1"
+            ),
+            &[],
+        )
+        .await
+        .map_err(storage_error)?;
+    if pending.is_none() {
+        return Ok(());
+    }
+    // The table has no statistics for the column it just got, and without
+    // them the planner sorts every remaining row for each batch. With them
+    // it walks `idx_<table>_unassessed` in id order.
+    client
+        .batch_execute(&format!("ANALYZE {table}"))
+        .await
+        .map_err(storage_error)?;
+    // The text of a resource is only looked at for the rows of the batch:
+    // the expression is above the LIMIT, so whatever plan finds the rows,
+    // no other row is read out of its TOAST storage.
     let select = format!(
         "SELECT id, position('\"modifierExtension\"' in resource_json::text) > 0
                   OR position('\"implicitRules\"' in resource_json::text) > 0
-           FROM {table}
-          WHERE use_refusal IS NULL AND resource_json IS NOT NULL AND id > $1
-          ORDER BY id LIMIT {ASSESS_BATCH}"
+           FROM (SELECT id, resource_json FROM {table}
+                  WHERE use_refusal IS NULL AND resource_json IS NOT NULL AND id > $1
+                  ORDER BY id LIMIT {ASSESS_BATCH}) batch
+          ORDER BY id"
     );
     let mut last_id = String::new();
     loop {
@@ -198,7 +223,10 @@ async fn assess(client: &Client, table: &str) -> Result<(), HtsError> {
             drop(stored);
             client
                 .execute(
-                    &format!("UPDATE {table} SET use_refusal = $1 WHERE id = $2"),
+                    &format!(
+                        "UPDATE {table} SET use_refusal = $1
+                          WHERE id = $2 AND use_refusal IS NULL"
+                    ),
                     &[&verdict, &id],
                 )
                 .await
@@ -207,7 +235,10 @@ async fn assess(client: &Client, table: &str) -> Result<(), HtsError> {
         if !clean.is_empty() {
             client
                 .execute(
-                    &format!("UPDATE {table} SET use_refusal = '' WHERE id = ANY($1)"),
+                    &format!(
+                        "UPDATE {table} SET use_refusal = ''
+                          WHERE id = ANY($1) AND use_refusal IS NULL"
+                    ),
                     &[&clean],
                 )
                 .await
