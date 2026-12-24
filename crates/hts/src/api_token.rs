@@ -3,10 +3,12 @@
 //!
 //! When `HTS_API_TOKEN` is set, a request that writes needs
 //! `Authorization: Bearer <token>`: every `PUT`, `DELETE` and `PATCH`, and
-//! the `POST`s that create a resource or import a Bundle (`/import` and the
-//! UI's `/ui/hts/import`). Reads and the operations sent by `POST` stay open,
-//! `$closure` and the `POST /` batch included, as they store nothing. Without
-//! the token, or with an empty one, nothing changes.
+//! the `POST`s that create a resource, import a Bundle (`/import` and the
+//! UI's `/ui/hts/import`) or maintain a closure table (`$closure`, at
+//! `/$closure` and `/ConceptMap/$closure`: the tables are kept by the
+//! server). Reads and the other operations sent by `POST` stay open, the
+//! `POST /` batch included, as they store nothing. Without the token, or with
+//! an empty one, nothing changes.
 
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -57,7 +59,13 @@ pub(crate) fn needs_token(method: &Method, path: &str) -> bool {
         Method::PUT | Method::DELETE | Method::PATCH => true,
         Method::POST => matches!(
             path.trim_end_matches('/'),
-            "/import" | "/CodeSystem" | "/ValueSet" | "/ConceptMap" | "/ui/hts/import"
+            "/import"
+                | "/CodeSystem"
+                | "/ValueSet"
+                | "/ConceptMap"
+                | "/$closure"
+                | "/ConceptMap/$closure"
+                | "/ui/hts/import"
         ),
         _ => false,
     }
@@ -131,6 +139,9 @@ mod tests {
             (Method::POST, "/CodeSystem"),
             (Method::POST, "/ValueSet/"),
             (Method::POST, "/ConceptMap"),
+            (Method::POST, "/$closure"),
+            (Method::POST, "/ConceptMap/$closure"),
+            (Method::POST, "/ConceptMap/$closure/"),
             (Method::POST, "/ui/hts/import"),
             (Method::PUT, "/CodeSystem/x"),
             (Method::DELETE, "/ValueSet/x"),
@@ -145,7 +156,6 @@ mod tests {
             (Method::POST, "/ValueSet/$batch-validate-code"),
             (Method::POST, "/CodeSystem/$batch-validate-code"),
             (Method::POST, "/ConceptMap/$translate"),
-            (Method::POST, "/ConceptMap/$closure"),
             (Method::GET, "/CodeSystem"),
             (Method::GET, "/ui/hts/import"),
             (Method::GET, "/metrics"),

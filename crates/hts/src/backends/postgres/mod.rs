@@ -5,6 +5,7 @@
 
 pub mod schema;
 
+mod closure_table;
 mod code_system;
 mod concept_map;
 pub(crate) mod resource_identity;

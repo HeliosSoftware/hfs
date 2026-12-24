@@ -9,6 +9,24 @@
 /// dependency in this crate instead of every crate that uses the derive.
 pub use erased_serde;
 
+/// Stack left below which [`with_stack_for_nesting`] moves to a new segment. One level of
+/// a nested FHIR type, from one generated impl to the next, uses about 130 KiB of it in an
+/// unoptimized build.
+const NESTING_RED_ZONE_BYTES: usize = 512 * 1024;
+
+/// Size of each new segment.
+const NESTING_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Runs `run` with enough stack for a FHIR type nested inside itself.
+///
+/// The `FhirSerde` derive wraps every generated `Serialize` and `Deserialize` body in
+/// this, so a resource nested as deep as its source allows is read and written on any
+/// thread, whatever stack that thread has left.
+#[inline]
+pub fn with_stack_for_nesting<R>(run: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(NESTING_RED_ZONE_BYTES, NESTING_SEGMENT_BYTES, run)
+}
+
 mod flat_map;
 pub use flat_map::{FlatMapEntries, FlatMapSerializer};
 
