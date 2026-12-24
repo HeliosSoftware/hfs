@@ -162,6 +162,17 @@ async fn create_table(
     resources: &[String],
 ) -> Result<TableState, HtsError> {
     drop_table(tx, name).await?;
+    // The table's own lock orders calls on one name only. Counting and
+    // inserting under one more lock, the same for every name, keeps
+    // initialisations of different names from each finding room for the last
+    // table. It is taken after the name's lock by every caller, and is
+    // released with the transaction.
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('hts-closure-table-count', 0))",
+        &[],
+    )
+    .await
+    .map_err(db)?;
     let tables: i64 = tx
         .query_one("SELECT COUNT(*) FROM closure_tables", &[])
         .await

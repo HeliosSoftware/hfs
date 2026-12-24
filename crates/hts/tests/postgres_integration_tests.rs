@@ -2328,6 +2328,91 @@ async fn closure_keeps_the_code_system_sent_at_initialisation() {
     );
 }
 
+/// With room for one more table, initialisations of different names that
+/// arrive together make exactly one: the count and the insert are one step
+/// for every name. Runs in a database of its own, as the limit is for the
+/// whole database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closure_table_limit_holds_for_initialisations_that_arrive_together() {
+    const LIMIT: i64 = 1_000;
+    const CALLERS: usize = 16;
+
+    let shared = db_url().await;
+    let db = format!("hts_{}", uuid::Uuid::new_v4().simple());
+    let (admin, conn) = tokio_postgres::connect(shared, tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(conn);
+    admin
+        .batch_execute(&format!("CREATE DATABASE {db}"))
+        .await
+        .expect("create database");
+    let (base, _) = shared.rsplit_once('/').expect("database URL has a path");
+    let url = format!("{base}/{db}");
+
+    let backend = PostgresTerminologyBackend::new(&url).await.expect("init");
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(conn);
+    client
+        .execute(
+            "INSERT INTO closure_tables (name)
+             SELECT 'filler-' || n FROM generate_series(1, $1::bigint) AS n",
+            &[&(LIMIT - 1)],
+        )
+        .await
+        .expect("fill the database to one table short of the limit");
+
+    // Each caller first makes a call that changes nothing, so that it has an
+    // open pooled connection, and all then initialise at the same moment:
+    // opening connections one after the other would space the calls out.
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(CALLERS));
+    let calls: Vec<_> = (0..CALLERS)
+        .map(|i| {
+            let backend = backend.clone();
+            let start = start.clone();
+            tokio::spawn(async move {
+                let name = format!("racer-{i}");
+                let dispose = ClosureRequest {
+                    name: name.clone(),
+                    dispose: true,
+                    ..Default::default()
+                };
+                ConceptMapOperations::closure(&backend, &ctx(), dispose).await?;
+                start.wait().await;
+                ConceptMapOperations::closure(&backend, &ctx(), closure_adding(&name, "", &[]))
+                    .await
+            })
+        })
+        .collect();
+    let mut made = 0;
+    for call in calls {
+        match call.await.expect("the call does not panic") {
+            Ok(_) => made += 1,
+            Err(err) => assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}"),
+        }
+    }
+    assert_eq!(made, 1, "one caller gets the last table");
+    let tables: i64 = client
+        .query_one("SELECT COUNT(*) FROM closure_tables", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(tables, LIMIT);
+
+    // A table that exists is initialised again at the limit.
+    ConceptMapOperations::closure(&backend, &ctx(), closure_adding("filler-1", "", &[]))
+        .await
+        .expect("re-initialising is not one more table");
+
+    drop(backend);
+    drop(client);
+    let _ = admin
+        .batch_execute(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .await;
+}
+
 /// Codes of a code system the server does not have are kept in the table and
 /// relate to nothing.
 #[tokio::test]

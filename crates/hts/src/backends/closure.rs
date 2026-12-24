@@ -207,12 +207,21 @@ impl TxHierarchies {
                     .iter()
                     .filter(|property| property.is_parent_edge)
                     .filter_map(|property| property.parent_code_value.as_ref());
-                for parent in nested.chain(by_property) {
-                    let above = edges.entry(concept.code.clone()).or_default();
-                    if !above.contains(parent) {
-                        above.push(parent.clone());
-                    }
+                let mut above = nested.chain(by_property).peekable();
+                if above.peek().is_some() {
+                    edges
+                        .entry(concept.code.clone())
+                        .or_default()
+                        .extend(above.cloned());
                 }
+            }
+            // A parent stated more than once counts once. Each list is
+            // sorted and deduplicated once here, rather than searched for
+            // every parent as it is added: a client can send a concept with
+            // as many `parent` properties as the kept bytes allow.
+            for above in edges.values_mut() {
+                above.sort_unstable();
+                above.dedup();
             }
             parents.insert(parsed.url, edges);
         }
@@ -611,6 +620,51 @@ mod tests {
         assert!(
             kept.ancestors("http://example.org/elsewhere", "leaf")
                 .is_none()
+        );
+    }
+
+    /// One concept may carry as many `parent` properties as the bytes kept
+    /// with a table allow. Reading them is linear: 200,000 parents take well
+    /// under a second, where searching the list for each parent added (20
+    /// billion comparisons) takes minutes. A parent that is repeated counts
+    /// once.
+    #[test]
+    fn a_concept_with_very_many_parents_is_read_in_linear_time() {
+        const PARENTS: usize = 200_000;
+        let mut property: Vec<Value> = (0..PARENTS)
+            .map(|i| json!({"code": "parent", "valueCode": format!("p{i:06}")}))
+            .collect();
+        property.push(json!({"code": "parent", "valueCode": "p000000"}));
+        property.push(json!({"code": "parent", "valueCode": "p199999"}));
+        let resource = json!({
+            "resourceType": "CodeSystem",
+            "url": "http://example.org/cs",
+            "concept": [
+                {"code": "child", "property": property},
+                {"code": "p000007", "property": [
+                    {"code": "parent", "valueCode": "top"},
+                    {"code": "parent", "valueCode": "top"}
+                ]}
+            ]
+        });
+
+        let started = std::time::Instant::now();
+        let kept = TxHierarchies::from_resources(&[resource]);
+        let mut found = kept.ancestors("http://example.org/cs", "child").unwrap();
+        let elapsed = started.elapsed();
+
+        found.sort();
+        assert_eq!(found.len(), PARENTS + 1, "each parent once, and `top`");
+        assert_eq!(found[0], "p000000");
+        assert_eq!(found[PARENTS - 1], "p199999");
+        assert_eq!(found[PARENTS], "top");
+        assert_eq!(
+            kept.ancestors("http://example.org/cs", "p000007").unwrap(),
+            ["top"]
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "reading {PARENTS} parents took {elapsed:?}"
         );
     }
 
