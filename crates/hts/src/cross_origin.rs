@@ -153,6 +153,8 @@ mod tests {
         for (method, path) in [
             (Method::POST, "/ValueSet/$expand"),
             (Method::POST, "/CodeSystem/$validate-code"),
+            (Method::POST, "/ValueSet/$batch-validate-code"),
+            (Method::POST, "/CodeSystem/$batch-validate-code"),
             (Method::POST, "/"),
             (Method::GET, "/CodeSystem"),
         ] {

@@ -154,6 +154,7 @@ mod tests {
             (Method::POST, "/ValueSet/$expand"),
             (Method::POST, "/CodeSystem/$validate-code"),
             (Method::POST, "/ValueSet/$batch-validate-code"),
+            (Method::POST, "/CodeSystem/$batch-validate-code"),
             (Method::POST, "/ConceptMap/$translate"),
             (Method::GET, "/CodeSystem"),
             (Method::GET, "/ui/hts/import"),

@@ -1,6 +1,6 @@
 # HTS endpoints quick reference
 
-All 43 method/path pairs registered by the HTS binary, grouped by resource
+All 44 method/path pairs registered by the HTS binary, grouped by resource
 family. The registration itself is one function — `create_app` in
 [crates/hts/src/server.rs](../../crates/hts/src/server.rs) — and each handler's
 parameters are in `crates/hts/src/operations/`.
@@ -15,8 +15,8 @@ Legend:
   so the operation suffix is not captured as an id (visible in the order of
   the `.route(...)` calls in `create_app`)
 
-Route count: **43**
-(6 utility + 13 CodeSystem + 14 ValueSet + 10 ConceptMap; count them in
+Route count: **44**
+(6 utility + 14 CodeSystem + 14 ValueSet + 10 ConceptMap; count them in
 `create_app` if you need to confirm it after a change).
 
 ---
@@ -38,7 +38,7 @@ Root batch entry `request.url` values recognized:
 
 ---
 
-## CodeSystem (13)
+## CodeSystem (14)
 
 ### Operations
 
@@ -48,6 +48,7 @@ Root batch entry `request.url` values recognized:
 | POST | `/CodeSystem/$lookup` | Params | Structured lookup (property=*, supplements, dates) |
 | GET | `/CodeSystem/$validate-code` | – | Scalar `url`/`system` + `code` validation |
 | POST | `/CodeSystem/$validate-code` | Params | Coding / CodeableConcept validation |
+| POST | `/CodeSystem/$batch-validate-code` | Params | Bulk validation — shared `url` and other parameters + repeated `validation`, each answered as `$validate-code` answers it |
 | GET | `/CodeSystem/$subsumes` | – | `system` + `codeA` + `codeB` |
 | POST | `/CodeSystem/$subsumes` | Params | Structured `codingA` / `codingB` |
 | GET | `/CodeSystem/{id}/$lookup` | – | Instance lookup (id overrides `system`) |
@@ -67,6 +68,8 @@ Read/update return XML when `_format=xml` or an XML `Accept` is sent
 (`application/fhir+xml; charset=utf-8`); search and delete are JSON-only.
 
 Notable: no CodeSystem instance-level `$validate-code` route.
+`POST /CodeSystem/$batch-validate-code` is not advertised in
+CapabilityStatement, like the ValueSet form.
 
 ---
 
@@ -80,7 +83,7 @@ Notable: no CodeSystem instance-level `$validate-code` route.
 | POST | `/ValueSet/$expand` | Params | Expand + inline `valueSet` and full param matrix |
 | GET | `/ValueSet/$validate-code` | – | Membership validation |
 | POST | `/ValueSet/$validate-code` | Params | Coding / CodeableConcept / inline ValueSet |
-| POST | `/ValueSet/$batch-validate-code` | Params | Bulk validation — principal `tx-resource` + repeated `validation` |
+| POST | `/ValueSet/$batch-validate-code` | Params | Bulk validation — principal `tx-resource` + repeated `validation`; an entry that cannot be validated is answered with the OperationOutcome of `$validate-code` |
 | GET | `/ValueSet/{id}/$expand` | – | Instance expansion |
 | POST | `/ValueSet/{id}/$expand` | Params | Instance expansion |
 | GET | `/ValueSet/{id}/$validate-code` | – | Instance validation |
