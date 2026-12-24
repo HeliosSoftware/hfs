@@ -78,7 +78,7 @@ where
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
-    deserialize_on_own_stack(reader)
+    T::deserialize(&mut XmlDeserializer::new(reader))
 }
 
 /// Deserialize a FHIR resource from XML bytes.
@@ -96,13 +96,10 @@ pub fn from_xml_reader<R: BufRead, T: de::DeserializeOwned>(reader: R) -> Result
     let mut xml_reader = Reader::from_reader(reader);
     xml_reader.config_mut().trim_text(true);
 
-    deserialize_on_own_stack(xml_reader)
+    T::deserialize(&mut XmlDeserializer::new(xml_reader))
 }
 
 /// Deserialize a FHIR resource of type `T` from an XML string and return it as JSON.
-///
-/// The resource is read, converted and dropped on the deserializer's own stack, so a
-/// document nested as deep as the deserializer allows does not use the caller's.
 ///
 /// A document whose JSON is nested more than [`MAX_JSON_DEPTH`] deep is refused, so the
 /// value returned can always be written as JSON text and read back.
@@ -112,26 +109,15 @@ where
 {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
-    let mut deserializer = XmlDeserializer::new(reader);
-    stacker::grow(DESERIALIZE_STACK_BYTES, || {
-        let resource = T::deserialize(&mut deserializer)?;
-        let value = serde_json::to_value(&resource)?;
-        if json_depth(&value) > MAX_JSON_DEPTH {
-            return Err(SerdeError::Custom(format!(
-                "The resource is nested more than {} levels deep as JSON",
-                MAX_JSON_DEPTH
-            )));
-        }
-        Ok(value)
-    })
-}
-
-/// Deserializes on a stack of [`DESERIALIZE_STACK_BYTES`], whatever is left of the caller's.
-fn deserialize_on_own_stack<'de, R: BufRead, T: Deserialize<'de>>(reader: Reader<R>) -> Result<T> {
-    let mut deserializer = XmlDeserializer::new(reader);
-    stacker::grow(DESERIALIZE_STACK_BYTES, || {
-        T::deserialize(&mut deserializer)
-    })
+    let resource = T::deserialize(&mut XmlDeserializer::new(reader))?;
+    let value = serde_json::to_value(&resource)?;
+    if json_depth(&value) > MAX_JSON_DEPTH {
+        return Err(SerdeError::Custom(format!(
+            "The resource is nested more than {} levels deep as JSON",
+            MAX_JSON_DEPTH
+        )));
+    }
+    Ok(value)
 }
 
 /// Deepest element nesting the deserializer follows.
@@ -149,9 +135,12 @@ fn json_depth(value: &serde_json::Value) -> usize {
     }
 }
 
-/// Stack a document is deserialized on. An unoptimized build uses under 16 MiB for
-/// [`MAX_ELEMENT_DEPTH`] nested extensions, the most of any element measured.
-const DESERIALIZE_STACK_BYTES: usize = 32 * 1024 * 1024;
+fn visit_element<'de, R: BufRead, V: Visitor<'de>>(
+    de: &mut XmlDeserializer<R>,
+    visitor: V,
+) -> Result<V::Value> {
+    helios_serde_support::with_stack_for_nesting(|| visitor.visit_map(ElementMapAccess::new(de)?))
+}
 
 /// XML Deserializer that reads quick-xml events.
 struct XmlDeserializer<R: BufRead> {
@@ -796,7 +785,7 @@ impl<'de, R: BufRead> de::Deserializer<'de> for &mut XmlDeserializer<R> {
         V: Visitor<'de>,
     {
         // Maps/structs deserialize the same way in XML
-        visitor.visit_map(ElementMapAccess::new(self)?)
+        visit_element(self, visitor)
     }
 
     fn deserialize_struct<V>(
@@ -811,7 +800,7 @@ impl<'de, R: BufRead> de::Deserializer<'de> for &mut XmlDeserializer<R> {
         // If we already have a pending element (e.g., from an empty element like <foo/>),
         // use that directly without looking for a new Start event
         if self.pending_element_name.is_some() {
-            return visitor.visit_map(ElementMapAccess::new(self)?);
+            return visit_element(self, visitor);
         }
 
         // Skip to the start element (handle XML declaration, etc.)
@@ -823,7 +812,7 @@ impl<'de, R: BufRead> de::Deserializer<'de> for &mut XmlDeserializer<R> {
                     self.pending_element_name = Some(element_name);
                     self.pending_is_resource = self.element_stack.is_empty();
                     // Pass control to map access to read fields
-                    return visitor.visit_map(ElementMapAccess::new(self)?);
+                    return visit_element(self, visitor);
                 }
                 Event::Decl(_) | Event::Comment(_) | Event::DocType(_) => continue,
                 Event::Eof => {
