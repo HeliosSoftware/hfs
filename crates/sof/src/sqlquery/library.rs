@@ -357,6 +357,23 @@ fn extract_depends_on(library_json: &Value) -> Result<Vec<DependsOnView>, SqlQue
     Ok(out)
 }
 
+/// The refusal of `first` and `second`, labels that name one SQL table but were
+/// declared for two different artifacts of a request.
+pub fn duplicate_label_message(first: &str, second: &str) -> String {
+    if first == second {
+        format!(
+            "label '{first}' is used for two different dependencies in this request; each label \
+             must resolve to exactly one artifact"
+        )
+    } else {
+        format!(
+            "labels '{first}' and '{second}' are used for two different dependencies in this \
+             request; SQL table names are compared without case, so each label must resolve to \
+             exactly one artifact"
+        )
+    }
+}
+
 /// Spec invariant `sql-name`: `^[A-Za-z][A-Za-z0-9_]*$`.
 pub fn is_valid_sql_label(name: &str) -> bool {
     let mut chars = name.chars();
