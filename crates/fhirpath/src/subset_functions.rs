@@ -2,9 +2,35 @@
 //!
 //! Implements subset testing functions: `subsetOf()` and `supersetOf()` for collection comparison.
 
+use crate::distinct_functions::fast_key;
+use crate::evaluator::EvaluationContext;
+use crate::set_operations::holds_equal;
 use helios_fhirpath_support::EvaluationError;
 use helios_fhirpath_support::EvaluationResult;
 use std::collections::HashSet;
+
+/// Whether every item of `items` is equal ('=') to some item of `other`.
+fn all_held(
+    items: &[EvaluationResult],
+    other: &[EvaluationResult],
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    // Fast path: booleans, strings, integers and decimals hash on a canonical key.
+    if let (Some(keys), Some(other_keys)) = (
+        items.iter().map(fast_key).collect::<Option<Vec<_>>>(),
+        other.iter().map(fast_key).collect::<Option<HashSet<_>>>(),
+    ) {
+        return Ok(keys.iter().all(|key| other_keys.contains(key)));
+    }
+
+    // General path: '=' (complex types, quantities, dates and times).
+    for item in items {
+        if !holds_equal(other, item, context)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 /// Implements the FHIRPath `subsetOf` function
 ///
@@ -33,6 +59,7 @@ use std::collections::HashSet;
 pub fn subset_of_function(
     invocation_base: &EvaluationResult,
     other_collection: &EvaluationResult,
+    context: &EvaluationContext,
 ) -> Result<EvaluationResult, EvaluationError> {
     let self_items = match invocation_base {
         EvaluationResult::Collection { items, .. } => items,
@@ -46,11 +73,8 @@ pub fn subset_of_function(
         single => &[single.clone()][..],    // Treat single item as slice
     };
 
-    // Use HashSet for efficient lookup in the 'other' collection
-    let other_set: HashSet<_> = other_items.iter().collect();
-
-    // Check if every item in self_items is present in other_set
-    let is_subset = self_items.iter().all(|item| other_set.contains(item));
+    // Check if every item in self_items is present in other_items
+    let is_subset = all_held(self_items, other_items, context)?;
 
     Ok(EvaluationResult::boolean(is_subset))
 }
@@ -82,6 +106,7 @@ pub fn subset_of_function(
 pub fn superset_of_function(
     invocation_base: &EvaluationResult,
     other_collection: &EvaluationResult,
+    context: &EvaluationContext,
 ) -> Result<EvaluationResult, EvaluationError> {
     let self_items = match invocation_base {
         EvaluationResult::Collection { items, .. } => items,
@@ -95,11 +120,8 @@ pub fn superset_of_function(
         single => &[single.clone()][..],
     };
 
-    // Use HashSet for efficient lookup in the 'self' collection
-    let self_set: HashSet<_> = self_items.iter().collect();
-
-    // Check if every item in other_items is present in self_set
-    let is_superset = other_items.iter().all(|item| self_set.contains(item));
+    // Check if every item in other_items is present in self_items
+    let is_superset = all_held(other_items, self_items, context)?;
 
     Ok(EvaluationResult::boolean(is_superset))
 }
@@ -107,6 +129,10 @@ pub fn superset_of_function(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context() -> EvaluationContext {
+        EvaluationContext::new_empty_with_default_version()
+    }
 
     #[test]
     fn test_subset_of_simple_collections() {
@@ -128,11 +154,11 @@ mod tests {
         };
 
         // Test [1, 2].subsetOf([1, 2, 3]) should be true
-        let result = subset_of_function(&collection1, &collection2).unwrap();
+        let result = subset_of_function(&collection1, &collection2, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(true));
 
         // Test [1, 2, 3].subsetOf([1, 2]) should be false
-        let result = subset_of_function(&collection2, &collection1).unwrap();
+        let result = subset_of_function(&collection2, &collection1, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(false));
     }
 
@@ -147,11 +173,11 @@ mod tests {
         };
 
         // Test [].subsetOf([1, 2]) should be true (empty set is subset of anything)
-        let result = subset_of_function(&empty, &collection).unwrap();
+        let result = subset_of_function(&empty, &collection, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(true));
 
         // Test [1, 2].subsetOf([]) should be false
-        let result = subset_of_function(&collection, &empty).unwrap();
+        let result = subset_of_function(&collection, &empty, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(false));
     }
 
@@ -166,14 +192,14 @@ mod tests {
         };
 
         // Test 1.subsetOf([1, 2]) should be true
-        let result = subset_of_function(&item1, &collection).unwrap();
+        let result = subset_of_function(&item1, &collection, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(true));
 
         // Create a single item not in the collection
         let item3 = EvaluationResult::integer(3);
 
         // Test 3.subsetOf([1, 2]) should be false
-        let result = subset_of_function(&item3, &collection).unwrap();
+        let result = subset_of_function(&item3, &collection, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(false));
     }
 
@@ -197,11 +223,11 @@ mod tests {
         };
 
         // Test [1, 2, 3].supersetOf([1, 2]) should be true
-        let result = superset_of_function(&collection2, &collection1).unwrap();
+        let result = superset_of_function(&collection2, &collection1, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(true));
 
         // Test [1, 2].supersetOf([1, 2, 3]) should be false
-        let result = superset_of_function(&collection1, &collection2).unwrap();
+        let result = superset_of_function(&collection1, &collection2, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(false));
     }
 
@@ -216,11 +242,11 @@ mod tests {
         };
 
         // Test [1, 2].supersetOf([]) should be true (any set is superset of empty set)
-        let result = superset_of_function(&collection, &empty).unwrap();
+        let result = superset_of_function(&collection, &empty, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(true));
 
         // Test [].supersetOf([1, 2]) should be false
-        let result = superset_of_function(&empty, &collection).unwrap();
+        let result = superset_of_function(&empty, &collection, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(false));
     }
 
@@ -235,14 +261,14 @@ mod tests {
         };
 
         // Test [1, 2].supersetOf(1) should be true
-        let result = superset_of_function(&collection, &item1).unwrap();
+        let result = superset_of_function(&collection, &item1, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(true));
 
         // Create a single item not in the collection
         let item3 = EvaluationResult::integer(3);
 
         // Test [1, 2].supersetOf(3) should be false
-        let result = superset_of_function(&collection, &item3).unwrap();
+        let result = superset_of_function(&collection, &item3, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(false));
     }
 
@@ -262,11 +288,11 @@ mod tests {
         };
 
         // Test [1, 2].subsetOf([1, 2]) should be true
-        let result = subset_of_function(&collection1, &collection2).unwrap();
+        let result = subset_of_function(&collection1, &collection2, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(true));
 
         // Test [1, 2].supersetOf([1, 2]) should be true
-        let result = superset_of_function(&collection1, &collection2).unwrap();
+        let result = superset_of_function(&collection1, &collection2, &context()).unwrap();
         assert_eq!(result, EvaluationResult::boolean(true));
     }
 }
