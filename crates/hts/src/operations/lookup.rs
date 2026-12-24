@@ -32,6 +32,9 @@ use serde_json::{Value, json};
 
 use std::sync::Arc;
 
+use super::supplements::{
+    applicable_global_supplements, canonical_url, supplement_not_found, supplement_wrong_version,
+};
 use crate::error::HtsError;
 use crate::state::{AppState, CacheEpoch, LookupHandlerCache, NotFoundCache};
 use crate::traits::{SupplementInfo, TerminologyBackend};
@@ -273,18 +276,47 @@ async fn process_lookup_inner<B: TerminologyBackend>(
     let supplement_inputs: Vec<String> = collect_supplement_inputs(&params);
     let mut applied_supplements: Vec<SupplementInfo> = Vec::new();
     for raw in &supplement_inputs {
-        let bare = raw.split('|').next().unwrap_or(raw).to_string();
-        match state.backend().supplement_target(&ctx, &bare).await? {
-            Some(info) if info.target_url == system => applied_supplements.push(info),
-            _ => {
-                return Err(HtsError::NotFound(format!(
-                    "Required supplement not found: {bare}"
-                )));
-            }
+        let bare = canonical_url(raw);
+        match state.backend().supplement_target(&ctx, bare).await? {
+            Some(info) if info.targets(&system) => applied_supplements.push(info),
+            _ => return Err(supplement_not_found(bare)),
         }
     }
+    let display_language = req.display_language.clone();
 
     let mut resp = state.backend().lookup(&ctx, req).await?;
+
+    // A supplement whose `supplements` canonical names a version only applies
+    // to that version of the code system. The version in use is only known
+    // once the code system has been resolved.
+    for info in &applied_supplements {
+        if !info.applies_to_version(resp.version.as_deref()) {
+            return Err(supplement_wrong_version(
+                info,
+                &system,
+                resp.version.as_deref(),
+            ));
+        }
+    }
+    // Global supplements are used whether or not the request refers to them.
+    let global_supplements = applicable_global_supplements(
+        state.backend(),
+        &ctx,
+        &system,
+        resp.version.as_deref(),
+        &applied_supplements,
+    )
+    .await?;
+    // True when the code system itself has a display in the language asked
+    // for: one of its designations (the backend has already made that one the
+    // display, and kept only the designations in the language).
+    let base_designation_in_language = display_language.as_deref().is_some_and(|lang| {
+        resp.designations.iter().any(|d| {
+            d.language
+                .as_deref()
+                .is_some_and(|l| crate::language::lang_matches(lang, l))
+        })
+    });
 
     // Surface the default display as a synthesised "preferredForLanguage"
     // designation tagged with the CodeSystem's primary language. The IG
@@ -306,7 +338,13 @@ async fn process_lookup_inner<B: TerminologyBackend>(
             .ok()
             .flatten()
     };
-    if let (Some(lang), Some(disp)) = (cs_language.as_deref(), resp.display.clone()) {
+    // The display that is in the code system's language is the concept's
+    // own, not a designation that `displayLanguage` made the display.
+    let own_display = resp
+        .default_display
+        .clone()
+        .or_else(|| resp.display.clone());
+    if let (Some(lang), Some(disp)) = (cs_language.as_deref(), own_display) {
         let already = resp
             .designations
             .iter()
@@ -322,15 +360,38 @@ async fn process_lookup_inner<B: TerminologyBackend>(
         }
     }
 
+    let display_in_cs_language = match (display_language.as_deref(), cs_language.as_deref()) {
+        (Some(lang), Some(cs_lang)) => crate::language::lang_matches(lang, cs_lang),
+        _ => false,
+    };
+    // A display in another language is looked for in the supplements when
+    // the code system has none in the language asked for.
+    let wants_supplement_display =
+        display_language.is_some() && !base_designation_in_language && !display_in_cs_language;
+    let mut display_from_supplement = false;
+    // The global supplements that contribute to this response. Only those
+    // are reported as `used-supplement`; a referenced one always is.
+    let mut used_global_supplements: Vec<&SupplementInfo> = Vec::new();
+
     // Merge supplement designations and properties (matched on concept code).
-    if !applied_supplements.is_empty() {
+    if !applied_supplements.is_empty() || !global_supplements.is_empty() {
         // The lookup keys for the supplement queries are the supplement CS
         // URLs themselves (not their `supplements` targets).
-        let bare_supp_urls: Vec<String> = supplement_inputs
+        let bare_supp_urls: Vec<String> = applied_supplements
             .iter()
-            .map(|s| s.split('|').next().unwrap_or(s).to_string())
+            .chain(&global_supplements)
+            .map(|s| s.supplement_url().to_string())
             .collect();
-        let codes = vec![code.clone()];
+        // The codes the `parent` and `child` properties name are fetched
+        // too: their descriptions are displays of those codes.
+        let mut codes = vec![code.clone()];
+        if wants_supplement_display {
+            for p in &resp.properties {
+                if matches!(p.code.as_str(), "parent" | "child") && !codes.contains(&p.value) {
+                    codes.push(p.value.clone());
+                }
+            }
+        }
 
         // Designations: tag with `source = "url|version"` (set by the
         // backend). Append AFTER base designations so the IG fixture order
@@ -342,6 +403,14 @@ async fn process_lookup_inner<B: TerminologyBackend>(
             .unwrap_or_default();
         if let Some(list) = supp_desigs.get(&code) {
             for d in list {
+                if let Some(global) = global_supplements
+                    .iter()
+                    .find(|g| d.source.as_deref() == Some(g.supplement_canonical.as_str()))
+                {
+                    if !used_global_supplements.contains(&global) {
+                        used_global_supplements.push(global);
+                    }
+                }
                 resp.designations.push(DesignationValue {
                     language: d.language.clone(),
                     use_system: d.use_system.clone(),
@@ -349,6 +418,27 @@ async fn process_lookup_inner<B: TerminologyBackend>(
                     value: d.value.clone(),
                     source: d.source.clone(),
                 });
+            }
+        }
+        if let (true, Some(lang)) = (wants_supplement_display, display_language.as_deref()) {
+            let in_language = |for_code: &str| -> Option<String> {
+                let list = supp_desigs.get(for_code)?;
+                crate::language::best_lang_match_index(
+                    lang,
+                    list.iter().map(|d| d.language.as_deref()),
+                )
+                .map(|idx| list[idx].value.clone())
+            };
+            if let Some(display) = in_language(&code) {
+                resp.display = Some(display);
+                display_from_supplement = true;
+            }
+            for p in &mut resp.properties {
+                if matches!(p.code.as_str(), "parent" | "child") {
+                    if let Some(display) = in_language(&p.value) {
+                        p.description = Some(display);
+                    }
+                }
             }
         }
 
@@ -363,12 +453,29 @@ async fn process_lookup_inner<B: TerminologyBackend>(
         } else {
             requested_props_raw
         };
-        let supp_props = state
-            .backend()
-            .supplement_property_values(&ctx, &bare_supp_urls, &codes, &prop_filter)
-            .await
-            .unwrap_or_default();
-        if let Some(list) = supp_props.get(&code) {
+        let codes = vec![code.clone()];
+        // One query per supplement, so that a global supplement that adds a
+        // property can be told from one that adds nothing.
+        for info in applied_supplements.iter().chain(&global_supplements) {
+            let supp_props = state
+                .backend()
+                .supplement_property_values(
+                    &ctx,
+                    &[info.supplement_url().to_string()],
+                    &codes,
+                    &prop_filter,
+                )
+                .await
+                .unwrap_or_default();
+            let Some(list) = supp_props.get(&code) else {
+                continue;
+            };
+            if list.is_empty() {
+                continue;
+            }
+            if global_supplements.contains(info) && !used_global_supplements.contains(&info) {
+                used_global_supplements.push(info);
+            }
             resp.properties
                 .extend(list.iter().cloned().map(|mut property| {
                     if property.value_type != "Coding" {
@@ -378,6 +485,28 @@ async fn process_lookup_inner<B: TerminologyBackend>(
                 }));
         }
     }
+
+    // Say so when a display language was asked for and the display is in
+    // another one: the code system states its language, it is not the one
+    // asked for, and neither it nor a supplement in use has a designation in
+    // that language.
+    let language_warning = match (display_language.as_deref(), cs_language.as_deref()) {
+        (Some(lang), Some(cs_lang))
+            if !display_in_cs_language
+                && !base_designation_in_language
+                && !display_from_supplement =>
+        {
+            let canonical = match resp.version.as_deref() {
+                Some(v) => format!("{system}|{v}"),
+                None => system.clone(),
+            };
+            Some(format!(
+                "There is no display in the language '{lang}' for the code '{code}' in \
+                 {canonical}, so the display is in the default language '{cs_lang}'"
+            ))
+        }
+        _ => None,
+    };
 
     // ── Build FHIR Parameters response ─────────────────────────────────────────
     let mut parameter: Vec<Value> = vec![json!({"name": "name", "valueString": resp.name})];
@@ -449,11 +578,14 @@ async fn process_lookup_inner<B: TerminologyBackend>(
     // Echo each applied supplement as a `used-supplement` parameter so the
     // caller can see which supplements actually contributed to the response
     // (matches IG fixture `parameters-lookup-supplement-good-response`).
-    for info in &applied_supplements {
+    for info in applied_supplements.iter().chain(used_global_supplements) {
         parameter.push(json!({
             "name": "used-supplement",
             "valueCanonical": info.supplement_canonical,
         }));
+    }
+    if let Some(text) = language_warning {
+        parameter.push(json!({"name": "warning", "valueString": text}));
     }
 
     Ok(json!({
@@ -477,8 +609,12 @@ pub async fn lookup_handler<B: TerminologyBackend>(
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = extract_parameter_array(&body)?;
-    crate::operations::expand::inject_accept_language(&headers, &mut params);
-    Ok(fhir_respond(process_lookup(&state, params).await?, format))
+    let language_from_header = inject_display_language(&headers, &mut params);
+    let value = process_lookup(&state, params).await?;
+    Ok(fhir_respond(
+        without_header_language_warning(value, language_from_header),
+        format,
+    ))
 }
 
 /// `GET /CodeSystem/$lookup?system=<url>&code=<code>`
@@ -495,8 +631,39 @@ pub async fn get_lookup_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let mut params = query_params_to_fhir_params(pairs);
-    crate::operations::expand::inject_accept_language(&headers, &mut params);
-    Ok(fhir_respond(process_lookup(&state, params).await?, format))
+    let language_from_header = inject_display_language(&headers, &mut params);
+    let value = process_lookup(&state, params).await?;
+    Ok(fhir_respond(
+        without_header_language_warning(value, language_from_header),
+        format,
+    ))
+}
+
+/// Apply the `Accept-Language` header as `displayLanguage` when the request
+/// has no such parameter. Returns `true` when the language came from the
+/// header.
+fn inject_display_language(headers: &HeaderMap, params: &mut Vec<Value>) -> bool {
+    let has_parameter = |params: &[Value]| {
+        params
+            .iter()
+            .any(|p| p.get("name").and_then(|v| v.as_str()) == Some("displayLanguage"))
+    };
+    let asked_by_parameter = has_parameter(params);
+    crate::operations::expand::inject_accept_language(headers, params);
+    !asked_by_parameter && has_parameter(params)
+}
+
+/// Drop the `warning` that there is no display in the language asked for
+/// when the language was not asked for with `displayLanguage`, but came from
+/// the `Accept-Language` header: clients send that header with every request,
+/// so a display in another language is not worth a warning there.
+fn without_header_language_warning(mut value: Value, language_from_header: bool) -> Value {
+    if language_from_header {
+        if let Some(parameters) = value.get_mut("parameter").and_then(Value::as_array_mut) {
+            parameters.retain(|p| p.get("name").and_then(Value::as_str) != Some("warning"));
+        }
+    }
+    value
 }
 
 /// Collect every `useSupplement` input from a Parameters body, accepting
@@ -556,9 +723,10 @@ pub async fn lookup_by_id_post<B: TerminologyBackend>(
         .and_then(|Json(v)| extract_parameter_array(&v).ok())
         .unwrap_or_default();
     let mut params = inject_instance(raw_params, &instance);
-    crate::operations::expand::inject_accept_language(&headers, &mut params);
+    let language_from_header = inject_display_language(&headers, &mut params);
+    let value = process_lookup_selected(&state, params, Some(&instance)).await?;
     Ok(fhir_respond(
-        process_lookup_selected(&state, params, Some(&instance)).await?,
+        without_header_language_warning(value, language_from_header),
         format,
     ))
 }
@@ -586,9 +754,10 @@ pub async fn get_lookup_by_id<B: TerminologyBackend>(
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let params = query_params_to_fhir_params(pairs);
     let mut params = inject_instance(params, &instance);
-    crate::operations::expand::inject_accept_language(&headers, &mut params);
+    let language_from_header = inject_display_language(&headers, &mut params);
+    let value = process_lookup_selected(&state, params, Some(&instance)).await?;
     Ok(fhir_respond(
-        process_lookup_selected(&state, params, Some(&instance)).await?,
+        without_header_language_warning(value, language_from_header),
         format,
     ))
 }
@@ -1283,6 +1452,50 @@ mod tests {
             used["valueCanonical"],
             "http://hl7.org/fhir/test/CodeSystem/supplement|0.1.1",
         );
+    }
+
+    #[test]
+    fn no_display_warning_is_kept_for_the_parameter_and_dropped_for_the_header() {
+        let response = || {
+            json!({"resourceType": "Parameters", "parameter": [
+                {"name": "display", "valueString": "One"},
+                {"name": "warning", "valueString": "There is no display in the language 'fr'"}
+            ]})
+        };
+        let names = |value: &Value| -> Vec<String> {
+            value["parameter"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_LANGUAGE, "fr".parse().unwrap());
+
+        // Asked for with the parameter: the header changes nothing.
+        let mut params = vec![json!({"name": "displayLanguage", "valueCode": "de"})];
+        assert!(!inject_display_language(&headers, &mut params));
+        assert_eq!(params.len(), 1);
+        assert_eq!(
+            names(&without_header_language_warning(response(), false)),
+            ["display", "warning"]
+        );
+
+        // Only the header: it becomes the display language, without the warning.
+        let mut params = Vec::new();
+        assert!(inject_display_language(&headers, &mut params));
+        assert_eq!(params[0]["valueCode"], "fr");
+        assert_eq!(
+            names(&without_header_language_warning(response(), true)),
+            ["display"]
+        );
+
+        // Neither.
+        let mut params = Vec::new();
+        assert!(!inject_display_language(&HeaderMap::new(), &mut params));
+        assert!(params.is_empty());
     }
 
     #[tokio::test]
