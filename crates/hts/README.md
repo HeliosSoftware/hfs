@@ -912,6 +912,56 @@ curl -X POST http://localhost:8090/ValueSet/\$expand \
   }'
 ```
 
+### ValueSets that carry an expansion
+
+A ValueSet can carry an expansion of its own (`ValueSet.expansion`), for example one a
+publisher shipped because the code system is not freely available. HTS follows the rule of
+the tx-ecosystem `stored-expansion` tests. It is the same for a ValueSet that was imported,
+created over REST, sent as the `valueSet` parameter or supplied as a `tx-resource`, and on
+both storage backends:
+
+- **The compose wins when it can be used.** The stored expansion is used only when there is
+  no `compose.include`, when a code system an include names is not on the server (no version
+  of it is loaded), or when a value set an include imports cannot be found. A compose that
+  can be expanded is expanded, and the stored expansion is ignored, even when it is stale.
+- **The stored expansion is an expansion made with the parameters it records** in
+  `expansion.parameter`. A parameter that is not recorded had its default.
+- **Applied to it:** `count`, `offset`, `filter` (on code, display and designations),
+  `activeOnly`, `excludeNotForUI` and `excludeNested`. A page (`count` / `offset`) is a flat
+  list; `expansion.total` counts every code after the filters.
+- **Has to match what it was made with:** `displayLanguage` (the recorded one, else
+  `ValueSet.language`, else `en`; `en-US` matches `en`; a request that names no language is
+  given the stored one), `includeDesignations`, `designation`, `property` (declared in
+  `expansion.property`; `property=*` never matches), `useSupplement` (a recorded
+  `used-supplement`), `excludePostCoordinated`, and `force-system-version` /
+  `check-system-version` / `system-version` against the recorded `used-codesystem`. A
+  version parameter for a code system the expansion has nothing from does not apply, and
+  `system-version` does not apply where the compose fixes the version. A SNOMED CT edition
+  URI matches every version of that edition.
+- **Part of an expansion is not the value set:** a stored expansion with an `offset`, with a
+  `total` above the number of its codes, with no `total` and as many codes as the `count` it
+  records, or made with `activeOnly`, `excludeNotForUI` or a `filter` the request does not
+  repeat.
+- **When it cannot answer, the request is refused** with HTTP 400 and an OperationOutcome:
+  issue code `not-supported`, `tx-issue-type` `vs-invalid`, and the message id
+  `VALUESET_STORED_EXPANSION_PARAMETER`, `_MISSING`, `_VERSION` or `_PARTIAL`. An expansion
+  made some other way is never returned in its place.
+
+`ValueSet/$validate-code` uses the same rule, and checks only what decides membership (not
+the language, designations, properties or supplements). The display and the inactive status
+come from the code system when the server has it, else from the stored expansion. A code
+system that the request supplies as a `tx-resource` is not reported as unknown.
+
+A ValueSet that imports such a value set (`compose.include[].valueSet`) is expanded from the
+imported stored expansions as a flat list, with `used-valueset` for each import: the codes
+that are in every import of one include, for all includes together. A compose that combines
+such an import with a code system, with an import that is expanded from its compose, or with
+an `exclude` is refused (`VALUESET_STORED_EXPANSION_IMPORT`). Only the imports of the value
+set itself are looked at (not imports of imports), and at most 256 of them.
+
+A `CodeSystem` supplied as a `tx-resource` is not expanded from: a compose over a code system
+that is only supplied that way counts as one that cannot be used.
+
 ### Expand a VCL expression
 
 A [VCL](https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html) expression is passed as the implicit ValueSet URL `http://fhir.org/VCL?v1=<percent-encoded expression>` in the `url` parameter. HTS translates it to a `ValueSet.compose` and evaluates it like an inline ValueSet, on SQLite and PostgreSQL. The expression below is `(http://snomed.info/sct)<<404684003 - (http://snomed.info/sct)<<64572001`:

@@ -154,6 +154,24 @@ impl TestApp {
         TestApp { router }
     }
 
+    /// Create a `TestApp` on a database file with the resource store that
+    /// REST writes (`POST /ValueSet`, …) go through. The directory holds the
+    /// database: keep it for as long as the app is used.
+    #[cfg(feature = "sqlite")]
+    pub fn with_resource_store() -> (Self, tempfile::TempDir) {
+        use helios_persistence::backends::sqlite::SqliteBackend;
+
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let path = directory.path().join("hts.db");
+        let store = SqliteBackend::open(&path).expect("open resource store");
+        store.init_schema().expect("initialize resource store");
+        let backend =
+            SqliteTerminologyBackend::new(path.to_str().unwrap()).expect("open terminology store");
+        let state = AppState::new(backend).with_resource_store(store);
+        let router = helios_hts::server::create_app(&HtsConfig::default(), state);
+        (TestApp { router }, directory)
+    }
+
     /// POST a FHIR JSON body to `path`, returning `(status, response_body)`.
     pub async fn post_fhir(&self, path: &str, body: impl Into<String>) -> (StatusCode, Value) {
         let response = self
