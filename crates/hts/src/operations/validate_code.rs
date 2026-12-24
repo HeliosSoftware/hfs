@@ -560,6 +560,7 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     expected_display: Option<&str>,
     supplements: &[SupplementInfo],
     lenient_display_validation: bool,
+    version_in_use: Option<&str>,
     resp: &mut ValidateCodeResponse,
 ) {
     // CodeSystem.language is the language of the primary `display` field.
@@ -584,19 +585,21 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     // This is what lets `display="ectenoot"` validate against a base CS with
     // no Dutch designation when a supplement provides one (IG
     // `extensions/validate-coding-good-supplement` fixtures).
+    let supplements = super::supplements::supplements_in_use(
+        backend,
+        ctx,
+        supplements,
+        system_url,
+        version_in_use,
+    )
+    .await;
     let supplement_designations: Vec<crate::traits::ConceptDesignation> = if supplements.is_empty()
     {
         Vec::new()
     } else {
         let supp_urls: Vec<String> = supplements
             .iter()
-            .map(|s| {
-                s.supplement_canonical
-                    .split('|')
-                    .next()
-                    .unwrap_or(&s.supplement_canonical)
-                    .to_string()
-            })
+            .map(|s| s.supplement_url().to_string())
             .collect();
         backend
             .supplement_designations(ctx, &supp_urls, &[code.to_string()])
@@ -655,7 +658,13 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
                 .iter()
                 .any(|(v, _)| v.eq_ignore_ascii_case(&desig.value))
         {
-            displays_for_lang.push((desig.value.clone(), desig.language.clone()));
+            // A supplement display or designation that has no language is a
+            // correct display in any language, so in the one asked for.
+            let language = desig
+                .language
+                .clone()
+                .or_else(|| first_requested_language(display_language));
+            displays_for_lang.push((desig.value.clone(), language));
         }
     }
 
@@ -919,11 +928,14 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
 /// warning and surface the status as `resp.concept_status` (rendered as the
 /// top-level `status` parameter).  When a designation matching the supplied
 /// `expected_display` is marked deprecated/withdrawn, emit an
-/// `INACTIVE_DISPLAY_FOUND` warning and replace `resp.display` with the
-/// concept's primary display so the response advertises the still-valid name.
+/// `INACTIVE_DISPLAY_FOUND` issue that names the designation's status - an
+/// error, or a warning with `lenient-display-validation` - and replace
+/// `resp.display` with the concept's primary display so the response
+/// advertises the still-valid name.
 ///
 /// Drives the IG `extensions/validate-code-inactive` and
 /// `extensions/validate-code-inactive-display` fixtures.
+#[allow(clippy::too_many_arguments)]
 async fn apply_concept_extension_status<B: TerminologyBackend>(
     backend: &B,
     ctx: &TenantContext,
@@ -931,6 +943,7 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
     code: &str,
     request_path: RequestPath,
     expected_display: Option<&str>,
+    lenient_display_validation: bool,
     resp: &mut ValidateCodeResponse,
 ) {
     let entry_map = match backend
@@ -1043,7 +1056,7 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
                 }
             }
         }
-        let Some(_status_code) = desig_status else {
+        let Some(status_code) = desig_status else {
             continue;
         };
         // Replace the response display with the concept's primary display so
@@ -1055,14 +1068,11 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
         // matched a known designation, just an inactive one.
         resp.issues.retain(|i| i.tx_code != "invalid-display");
         let valid_str = match primary_display.as_deref() {
-            Some(d) => format!("\"{d}\""),
+            Some(d) => format!("'{d}'"),
             None => "(none)".to_string(),
         };
-        // The IG fixture wording uses "(status = deprecated)" regardless of
-        // whether the designation is marked deprecated or withdrawn — the
-        // concept of "inactive display" subsumes both per the IG.
         let text = format!(
-            "'{expected}' is no longer considered a correct display for code '{code}' (status = deprecated). The correct display is one of {valid_str}."
+            "'{expected}' is no longer considered a correct display for code '{code}' (status = {status_code}). The correct display is {valid_str}"
         );
         let already = resp
             .issues
@@ -1077,19 +1087,26 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
                 ),
                 _ => ("Coding.display".to_string(), "Coding.display".to_string()),
             };
+            // A display that is no longer correct is a wrong display: an
+            // error, unless the caller asked for lenient display validation,
+            // which makes it a warning.
+            let severity = if lenient_display_validation {
+                "warning"
+            } else {
+                "error"
+            };
             resp.issues.push(ValidationIssue {
-                severity: "warning".into(),
+                severity: severity.into(),
                 fhir_code: "invalid".into(),
                 tx_code: "display-comment".into(),
-                text,
+                text: text.clone(),
                 expression: Some(expr_path),
                 location: Some(loc_path),
                 message_id: Some("INACTIVE_DISPLAY_FOUND".into()),
             });
         }
-        // Mark result=true so the response is "validated with warnings".
-        resp.result = true;
-        resp.message = None;
+        resp.result = lenient_display_validation;
+        resp.message = Some(text);
         break;
     }
 }
@@ -1478,6 +1495,7 @@ async fn build_validate_response_async<B: TerminologyBackend>(
             expected_display,
             supplements,
             lenient_display_validation,
+            version.as_deref(),
             &mut resp,
         )
         .await;
@@ -1495,6 +1513,7 @@ async fn build_validate_response_async<B: TerminologyBackend>(
             cd,
             request_path,
             expected_display,
+            lenient_display_validation,
             &mut resp,
         )
         .await;
@@ -1772,6 +1791,16 @@ fn status_message_id(status: &str) -> &'static str {
     }
 }
 
+/// The first language of a `displayLanguage` value, which may be a
+/// comma-separated list.
+fn first_requested_language(display_language: Option<&str>) -> Option<String> {
+    display_language?
+        .split(',')
+        .map(str::trim)
+        .find(|part| !part.is_empty())
+        .map(str::to_string)
+}
+
 /// Resolve every `useSupplement` request param against the backend.
 ///
 /// For each supplement URL provided by the caller:
@@ -1812,7 +1841,7 @@ async fn resolve_supplements<B: TerminologyBackend>(
             }
         };
         if let Some(target) = expected_target {
-            if info.target_url != target {
+            if !info.targets(target) {
                 return Err(HtsError::NotFound(format!(
                     "Required supplement not found: {bare}"
                 )));
@@ -1841,13 +1870,7 @@ async fn display_matches_supplement<B: TerminologyBackend>(
     }
     let supp_urls: Vec<String> = supplements
         .iter()
-        .map(|s| {
-            s.supplement_canonical
-                .split('|')
-                .next()
-                .unwrap_or(&s.supplement_canonical)
-                .to_string()
-        })
+        .map(|s| s.supplement_url().to_string())
         .collect();
     let codes = vec![code.to_string()];
     let designs = match backend
@@ -1857,7 +1880,7 @@ async fn display_matches_supplement<B: TerminologyBackend>(
         Ok(d) => d,
         Err(_) => return false,
     };
-    let _ = system_url; // supplements are already filtered by their own URL list
+    let _ = system_url; // the caller passes the supplements in use for this system
     if let Some(list) = designs.get(code) {
         for d in list {
             if d.value.eq_ignore_ascii_case(expected) {
@@ -1894,12 +1917,25 @@ async fn rescue_via_supplements<B: TerminologyBackend>(
     expected_display: Option<&str>,
     resp: &mut ValidateCodeResponse,
 ) {
-    if supplements.is_empty() || resp.result {
+    if resp.result {
         return;
     }
     let Some(expected) = expected_display else {
         return;
     };
+    // The referenced supplements that apply to this code system, and the
+    // global ones, which apply without being referenced.
+    let supplements = &super::supplements::supplements_in_use(
+        backend,
+        ctx,
+        supplements,
+        system_url,
+        resp.cs_version.as_deref(),
+    )
+    .await;
+    if supplements.is_empty() {
+        return;
+    }
     // Heuristic: only "rescue" display-mismatch failures, not
     // code-not-in-VS or unknown-code rejections. The backend's display
     // mismatch message starts with one of:
@@ -2387,6 +2423,11 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             default_value_set_versions: std::collections::HashMap::new(),
         };
         let mut resp = CodeSystemOperations::validate_code(state.backend(), &ctx, req).await?;
+        super::supplements::check_supplement_versions(
+            &supplements,
+            &system,
+            resp.cs_version.as_deref(),
+        )?;
         rescue_via_supplements(
             state.backend(),
             &ctx,
@@ -2479,6 +2520,11 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             default_value_set_versions: std::collections::HashMap::new(),
         };
         let mut resp = CodeSystemOperations::validate_code(state.backend(), &ctx, req).await?;
+        super::supplements::check_supplement_versions(
+            &supplements,
+            &system,
+            resp.cs_version.as_deref(),
+        )?;
         rescue_via_supplements(
             state.backend(),
             &ctx,
