@@ -510,6 +510,50 @@ async fn one_body_gets_one_answer(app: &impl App, url: &str) {
     }
 }
 
+/// A `$batch-validate-code` entry that a stored expansion refuses carries
+/// what `ValueSet/$validate-code` answers for the same entry, and the other
+/// entries of the batch are answered.
+async fn a_refusal_in_a_batch_is_what_the_operation_answers(app: &impl App, url: &str) {
+    // Made with a filter the request does not repeat.
+    let mut value_set = stored_value_set(url);
+    value_set.as_object_mut().unwrap().remove("compose");
+    value_set["expansion"]["parameter"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "filter", "valueString": "a"}));
+
+    let single = parameters(json!([
+        {"name": "valueSet", "resource": value_set},
+        {"name": "system", "valueUri": CS},
+        {"name": "code", "valueCode": "a"},
+    ]));
+    let (status, refused) = app.post("/ValueSet/$validate-code", single).await;
+    assert_refused(status, &refused, "VALUESET_STORED_EXPANSION_PARAMETER");
+
+    let entry = |code: &str| {
+        json!({"name": "validation", "resource": {
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "system", "valueUri": CS},
+                {"name": "code", "valueCode": code},
+            ],
+        }})
+    };
+    let batch = parameters(json!([
+        {"name": "tx-resource", "resource": value_set},
+        entry("a"),
+        entry("b"),
+    ]));
+    let (status, body) = app.post("/ValueSet/$batch-validate-code", batch).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let slots = body["parameter"].as_array().unwrap();
+    assert_eq!(slots.len(), 2, "{body}");
+    for slot in slots {
+        assert_eq!(slot["name"], "validation", "{body}");
+        assert_eq!(slot["resource"], refused, "{body}");
+    }
+}
+
 #[cfg(feature = "sqlite")]
 mod sqlite {
     use super::*;
@@ -546,6 +590,15 @@ mod sqlite {
     async fn a_code_system_supplied_with_the_request_is_not_unknown() {
         a_supplied_code_system_is_known(&TestApp::new(), "http://hts.test/stored-expansion/tx")
             .await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_in_a_batch_is_what_validate_code_answers() {
+        a_refusal_in_a_batch_is_what_the_operation_answers(
+            &TestApp::new(),
+            "http://hts.test/stored-expansion/batch",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -592,6 +645,16 @@ mod postgres {
     async fn a_code_system_supplied_with_the_request_is_not_unknown() {
         let app = TestAppPg::new_isolated().await;
         a_supplied_code_system_is_known(&app, "http://hts.test/stored-expansion/pg-tx").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_in_a_batch_is_what_validate_code_answers() {
+        let app = TestAppPg::new_isolated().await;
+        a_refusal_in_a_batch_is_what_the_operation_answers(
+            &app,
+            "http://hts.test/stored-expansion/pg-batch",
+        )
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
