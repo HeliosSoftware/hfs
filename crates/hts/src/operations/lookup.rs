@@ -310,13 +310,11 @@ async fn process_lookup_inner<B: TerminologyBackend>(
     // True when the code system itself has a display in the language asked
     // for: one of its designations (the backend has already made that one the
     // display, and kept only the designations in the language).
-    let base_designation_in_language = display_language.as_deref().is_some_and(|lang| {
-        resp.designations.iter().any(|d| {
-            d.language
-                .as_deref()
-                .is_some_and(|l| crate::language::lang_matches(lang, l))
-        })
-    });
+    let requested = requested_languages(display_language.as_deref());
+    let base_designation_in_language = resp
+        .designations
+        .iter()
+        .any(|d| d.language.as_deref().is_some_and(|l| requested.matches(l)));
 
     // Surface the default display as a synthesised "preferredForLanguage"
     // designation tagged with the CodeSystem's primary language. The IG
@@ -360,14 +358,13 @@ async fn process_lookup_inner<B: TerminologyBackend>(
         }
     }
 
-    let display_in_cs_language = match (display_language.as_deref(), cs_language.as_deref()) {
-        (Some(lang), Some(cs_lang)) => crate::language::lang_matches(lang, cs_lang),
-        _ => false,
-    };
+    let display_in_cs_language = cs_language
+        .as_deref()
+        .is_some_and(|cs_lang| requested.matches(cs_lang));
     // A display in another language is looked for in the supplements when
     // the code system has none in the language asked for.
     let wants_supplement_display =
-        display_language.is_some() && !base_designation_in_language && !display_in_cs_language;
+        !requested.tags.is_empty() && !base_designation_in_language && !display_in_cs_language;
     let mut display_from_supplement = false;
     // The global supplements that contribute to this response. Only those
     // are reported as `used-supplement`; a referenced one always is.
@@ -420,14 +417,17 @@ async fn process_lookup_inner<B: TerminologyBackend>(
                 });
             }
         }
-        if let (true, Some(lang)) = (wants_supplement_display, display_language.as_deref()) {
+        if wants_supplement_display {
+            // The languages are tried in the order the request lists them.
             let in_language = |for_code: &str| -> Option<String> {
                 let list = supp_desigs.get(for_code)?;
-                crate::language::best_lang_match_index(
-                    lang,
-                    list.iter().map(|d| d.language.as_deref()),
-                )
-                .map(|idx| list[idx].value.clone())
+                requested.tags.iter().find_map(|lang| {
+                    crate::language::best_lang_match_index(
+                        lang,
+                        list.iter().map(|d| d.language.as_deref()),
+                    )
+                    .map(|idx| list[idx].value.clone())
+                })
             };
             if let Some(display) = in_language(&code) {
                 resp.display = Some(display);
@@ -489,10 +489,13 @@ async fn process_lookup_inner<B: TerminologyBackend>(
     // Say so when a display language was asked for and the display is in
     // another one: the code system states its language, it is not the one
     // asked for, and neither it nor a supplement in use has a designation in
-    // that language.
+    // that language. `displayLanguage` may list several languages: one that
+    // is satisfied is enough, and a wildcard (`*`) accepts any language.
     let language_warning = match (display_language.as_deref(), cs_language.as_deref()) {
         (Some(lang), Some(cs_lang))
-            if !display_in_cs_language
+            if !requested.tags.is_empty()
+                && !requested.wildcard
+                && !display_in_cs_language
                 && !base_designation_in_language
                 && !display_from_supplement =>
         {
@@ -637,6 +640,56 @@ pub async fn get_lookup_handler<B: TerminologyBackend>(
         without_header_language_warning(value, language_from_header),
         format,
     ))
+}
+
+/// The languages a `displayLanguage` value asks for.
+///
+/// The value is a language tag or, like `Accept-Language`, a comma-separated
+/// list of them, each with an optional weight (`de-CH, de;q=0.8, *;q=0.1`).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RequestedLanguages {
+    /// The tags, in the order given. A tag with `q=0` is not acceptable and
+    /// is left out.
+    tags: Vec<String>,
+    /// True when the list has the wildcard `*` (not with `q=0`): any
+    /// language is acceptable.
+    wildcard: bool,
+}
+
+impl RequestedLanguages {
+    /// True when `stored` is one of the languages asked for, under the
+    /// BCP-47 matching of [`crate::language`].
+    fn matches(&self, stored: &str) -> bool {
+        self.tags
+            .iter()
+            .any(|tag| crate::language::lang_matches(tag, stored))
+    }
+}
+
+fn requested_languages(display_language: Option<&str>) -> RequestedLanguages {
+    let mut out = RequestedLanguages::default();
+    for entry in display_language.unwrap_or_default().split(',') {
+        let mut parts = entry.split(';').map(str::trim);
+        let tag = parts.next().unwrap_or_default();
+        if tag.is_empty() {
+            continue;
+        }
+        let refused = parts.any(|param| {
+            param
+                .strip_prefix("q=")
+                .and_then(|q| q.trim().parse::<f32>().ok())
+                .is_some_and(|q| q <= 0.0)
+        });
+        if refused {
+            continue;
+        }
+        if tag == "*" {
+            out.wildcard = true;
+        } else {
+            out.tags.push(tag.to_string());
+        }
+    }
+    out
 }
 
 /// Apply the `Accept-Language` header as `displayLanguage` when the request
@@ -1452,6 +1505,85 @@ mod tests {
             used["valueCanonical"],
             "http://hl7.org/fhir/test/CodeSystem/supplement|0.1.1",
         );
+    }
+
+    #[test]
+    fn requested_languages_reads_a_list_with_weights_and_a_wildcard() {
+        let one = requested_languages(Some("de"));
+        assert_eq!(one.tags, ["de"]);
+        assert!(!one.wildcard);
+        assert!(one.matches("de-CH"));
+        assert!(!one.matches("en"));
+
+        let list = requested_languages(Some("es, en;q=0.8"));
+        assert_eq!(list.tags, ["es", "en"]);
+        assert!(!list.wildcard);
+        assert!(list.matches("en"));
+
+        let wildcard = requested_languages(Some("*"));
+        assert!(wildcard.tags.is_empty());
+        assert!(wildcard.wildcard);
+
+        let refused = requested_languages(Some("de, en;q=0, *; q=0"));
+        assert_eq!(refused.tags, ["de"]);
+        assert!(!refused.wildcard);
+
+        assert_eq!(requested_languages(None), RequestedLanguages::default());
+    }
+
+    async fn lookup_warnings(display_language: &str) -> Vec<Value> {
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "system", "valueUri": "http://example.org/english"},
+                {"name": "code", "valueCode": "A"},
+                {"name": "displayLanguage", "valueCode": display_language}
+            ]
+        });
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO code_systems
+                     (id, url, version, name, status, content, created_at, updated_at, resource_json)
+                 VALUES ('en', 'http://example.org/english', '1', 'English', 'active', 'complete',
+                         '2024-01-01', '2024-01-01',
+                         '{\"resourceType\":\"CodeSystem\",\"url\":\"http://example.org/english\",\"language\":\"en\"}');
+                 INSERT INTO concepts (id, system_id, code, display) VALUES (1, 'en', 'A', 'Alpha');",
+            )
+            .unwrap();
+        let app = Router::new()
+            .route(
+                "/CodeSystem/$lookup",
+                post(lookup_handler::<SqliteTerminologyBackend>),
+            )
+            .with_state(AppState::new(backend));
+        let resp = post_json(app, "/CodeSystem/$lookup", body).await;
+        assert_eq!(resp.status(), 200);
+        body_json(resp).await["parameter"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["name"] == "warning")
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn lookup_warns_only_when_no_listed_language_has_a_display() {
+        // The code system is English and has no other designation.
+        assert_eq!(lookup_warnings("es").await.len(), 1);
+        assert_eq!(lookup_warnings("es,fr").await.len(), 1);
+        // One language of the list is the code system's.
+        assert!(lookup_warnings("es,en").await.is_empty());
+        assert!(lookup_warnings("es, en-US;q=0.5").await.is_empty());
+        // A wildcard accepts any language.
+        assert!(lookup_warnings("*").await.is_empty());
+        assert!(lookup_warnings("es,*").await.is_empty());
+        // A refused wildcard does not.
+        assert_eq!(lookup_warnings("es, *;q=0").await.len(), 1);
     }
 
     #[test]

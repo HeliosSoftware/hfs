@@ -1201,14 +1201,6 @@ fn merge_concept_extension_data(
     }
 }
 
-/// Remove the designations of every entry of an expansion.
-fn clear_designations(contains: &mut [ExpansionContains]) {
-    for c in contains {
-        c.designations.clear();
-        clear_designations(&mut c.contains);
-    }
-}
-
 /// How many codes one supplement designation query asks for.
 const SUPPLEMENT_QUERY_CODES: usize = 500;
 
@@ -1249,6 +1241,7 @@ fn apply_display_language<'a, B: TerminologyBackend>(
     spec: &'a DisplayLangSpec,
     cs_lang_by_url: &'a std::collections::HashMap<String, Option<String>>,
     supplements_by_system: &'a std::collections::HashMap<String, Vec<String>>,
+    keep_replaced_display: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BTreeSet<String>> + Send + 'a>> {
     Box::pin(async move {
         let language = spec.preferred.as_str();
@@ -1315,7 +1308,13 @@ fn apply_display_language<'a, B: TerminologyBackend>(
             }
         }
 
-        swap_display_language(contains, spec, cs_lang_by_url, &match_map);
+        swap_display_language(
+            contains,
+            spec,
+            cs_lang_by_url,
+            &match_map,
+            keep_replaced_display,
+        );
         sources
     })
 }
@@ -1325,6 +1324,7 @@ fn swap_display_language(
     spec: &DisplayLangSpec,
     cs_lang_by_url: &std::collections::HashMap<String, Option<String>>,
     match_map: &std::collections::HashMap<(String, String), (Option<String>, String)>,
+    keep_replaced_display: bool,
 ) {
     use crate::types::ExpansionContainsDesignation;
     let language = spec.preferred.as_str();
@@ -1342,7 +1342,13 @@ fn swap_display_language(
         let cs_lang_already_matches = cs_lang.as_deref() == Some(language);
         if cs_lang_already_matches {
             // Skip the swap entirely; designations are preserved as-is.
-            swap_display_language(&mut c.contains, spec, cs_lang_by_url, match_map);
+            swap_display_language(
+                &mut c.contains,
+                spec,
+                cs_lang_by_url,
+                match_map,
+                keep_replaced_display,
+            );
             continue;
         }
         let matched = if first {
@@ -1371,7 +1377,7 @@ fn swap_display_language(
                     .designations
                     .iter()
                     .any(|d| d.language == cs_lang && d.value == orig);
-                if !already {
+                if !already && keep_replaced_display {
                     // Insert at the FRONT: the rotated entry represents the
                     // CodeSystem's primary `display`, which the IG
                     // `language/expand-xform-*` fixtures list ahead of any
@@ -1424,7 +1430,13 @@ fn swap_display_language(
             c.display = None;
         }
 
-        swap_display_language(&mut c.contains, spec, cs_lang_by_url, match_map);
+        swap_display_language(
+            &mut c.contains,
+            spec,
+            cs_lang_by_url,
+            match_map,
+            keep_replaced_display,
+        );
     }
 }
 
@@ -3037,15 +3049,12 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 &spec,
                 &cs_lang_by_url,
                 &supplements_by_system,
+                // The swap keeps the display it replaced as a designation
+                // only for a caller who asked for designations.
+                include_designations,
             )
             .await;
             used_global_supplements.extend(sources);
-            // The swap keeps the display it replaced as a designation. That
-            // is for a caller who asked for designations; without
-            // `includeDesignations` an entry has none.
-            if !include_designations {
-                clear_designations(&mut resp.contains);
-            }
         }
     }
 

@@ -37,6 +37,25 @@ impl SupplementApp {
         response
     }
 
+    async fn put(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let body = body.to_string();
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(app) => app.put_fhir(path, body).await,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(app) => app.put_fhir(path, body, None).await,
+        }
+    }
+
+    async fn delete(&self, path: &str) -> StatusCode {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(app) => app.delete_fhir(path).await,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(app) => app.delete_fhir(path).await,
+        }
+    }
+
     async fn import(&self, bundle: Value) {
         let bundle = bundle.to_string();
         match self {
@@ -476,6 +495,35 @@ async fn assert_supplement_contract(app: SupplementApp) {
     for entry in response["expansion"]["contains"].as_array().unwrap() {
         assert!(entry.get("designation").is_none(), "{response}");
     }
+    // A designation the value set itself gives a concept is still returned;
+    // only the replaced display is left out.
+    let response = app
+        .post_ok(
+            "/ValueSet/$expand",
+            parameters(json!([
+                {"name": "valueSet", "resource": {
+                    "resourceType": "ValueSet", "status": "active",
+                    "compose": {"include": [{
+                        "system": base, "version": "1.0.0",
+                        "concept": [{"code": "c1", "designation": [
+                            {"language": "es", "value": "Uno (vs)"}
+                        ]}]
+                    }]}
+                }},
+                {"name": "displayLanguage", "valueCode": "de"}
+            ])),
+        )
+        .await;
+    assert_eq!(
+        expansion_displays(&response),
+        vec![("c1".to_string(), "Eins".to_string())],
+        "{response}"
+    );
+    let listed: Vec<&str> = response["expansion"]["contains"][0]["designation"]
+        .as_array()
+        .map(|list| list.iter().filter_map(|d| d["value"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(listed, vec!["Uno (vs)"], "{response}");
 
     // The pack for another version is not used, and not reported.
     let response = app
@@ -561,12 +609,150 @@ async fn assert_supplement_contract(app: SupplementApp) {
         designations(&response).contains(&("es".into(), "Uno (es)".into(), format!("{pack_es}|2"))),
         "{response}"
     );
+
+    // ── A supplement written with PUT, and one deleted ───────────────────────
+    let pack_it = format!("{root}/pack-it");
+    let italian = |extensions: Value| {
+        json!({
+            "resourceType": "CodeSystem", "url": pack_it, "version": "1",
+            "status": "active", "content": "supplement", "language": "it",
+            "supplements": base,
+            "extension": extensions,
+            "concept": [{"code": "c1", "display": "Uno (it)"}]
+        })
+    };
+    let lookup_italian = || {
+        parameters(json!([
+            {"name": "system", "valueUri": base},
+            {"name": "code", "valueCode": "c1"},
+            {"name": "displayLanguage", "valueCode": "it"}
+        ]))
+    };
+    // Created without the global mark, it is not used.
+    let (status, created) = app.post("/CodeSystem", italian(json!([lang_pack]))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"]
+        .as_str()
+        .expect("id of the created CodeSystem");
+    let response = app.post_ok("/CodeSystem/$lookup", lookup_italian()).await;
+    assert_eq!(value(&response, "display"), "One", "{response}");
+    // Updated to be global, it is.
+    let mut updated = italian(json!([lang_pack, global]));
+    updated["id"] = json!(id);
+    let (status, body) = app.put(&format!("/CodeSystem/{id}"), updated).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response = app.post_ok("/CodeSystem/$lookup", lookup_italian()).await;
+    assert_eq!(value(&response, "display"), "Uno (it)", "{response}");
+    assert!(
+        values(&response, "used-supplement").contains(&&json!(format!("{pack_it}|1"))),
+        "{response}"
+    );
+    // Deleted, it no longer is.
+    let status = app.delete(&format!("/CodeSystem/{id}")).await;
+    assert!(status.is_success(), "{status}");
+    let response = app.post_ok("/CodeSystem/$lookup", lookup_italian()).await;
+    assert_eq!(value(&response, "display"), "One", "{response}");
+    assert!(
+        !values(&response, "used-supplement").contains(&&json!(format!("{pack_it}|1"))),
+        "{response}"
+    );
+
+    // ── A global supplement for one of two stored versions ───────────────────
+    // Version 2.0.0 of the code system, and a global pack that names it. Its
+    // display is valid on 2.0.0 and not on 1.0.0.
+    let pack_pt = format!("{root}/pack-pt");
+    let value_set_v1 = format!("{root}/all-v1");
+    let value_set_v2 = format!("{root}/all-v2");
+    app.import(json!({
+        "resourceType": "Bundle", "type": "collection",
+        "entry": [
+            {"resource": {
+                "resourceType": "CodeSystem", "url": base, "version": "2.0.0",
+                "name": "Base", "status": "active", "content": "complete",
+                "language": "en", "caseSensitive": true,
+                "concept": [{"code": "c1", "display": "One"}]
+            }},
+            {"resource": {
+                "resourceType": "CodeSystem", "url": pack_pt, "version": "1.0.0",
+                "status": "active", "content": "supplement",
+                "supplements": format!("{base}|2.0.0"),
+                "extension": [lang_pack, global],
+                "concept": [
+                    {"code": "c1", "designation": [{"language": "pt", "value": "Um"}]}
+                ]
+            }},
+            {"resource": {
+                "resourceType": "ValueSet", "url": value_set_v1, "version": "1.0.0",
+                "status": "active",
+                "compose": {"include": [{"system": base, "version": "1.0.0"}]}
+            }},
+            {"resource": {
+                "resourceType": "ValueSet", "url": value_set_v2, "version": "1.0.0",
+                "status": "active",
+                "compose": {"include": [{"system": base, "version": "2.0.0"}]}
+            }}
+        ]
+    }))
+    .await;
+    for (version, valid) in [("1.0.0", false), ("2.0.0", true)] {
+        for language in [Some("pt"), None] {
+            let mut entries = vec![
+                json!({"name": "url", "valueUri": base}),
+                json!({"name": "version", "valueString": version}),
+                json!({"name": "code", "valueCode": "c1"}),
+                json!({"name": "display", "valueString": "Um"}),
+            ];
+            if let Some(language) = language {
+                entries.push(json!({"name": "displayLanguage", "valueCode": language}));
+            }
+            let response = app
+                .post_ok(
+                    "/CodeSystem/$validate-code",
+                    parameters(Value::Array(entries)),
+                )
+                .await;
+            assert_eq!(
+                value(&response, "result"),
+                valid,
+                "version {version}, language {language:?}: {response}"
+            );
+        }
+    }
+    // A wrong display on 1.0.0 is not told that the pack's display is valid.
+    let response = app
+        .post_ok(
+            "/CodeSystem/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": base},
+                {"name": "version", "valueString": "1.0.0"},
+                {"name": "code", "valueCode": "c1"},
+                {"name": "display", "valueString": "Errado"}
+            ])),
+        )
+        .await;
+    assert_eq!(value(&response, "result"), false, "{response}");
+    let message = value(&response, "message").as_str().unwrap_or_default();
+    assert!(!message.contains("'Um'"), "{response}");
+    // The same through a value set that includes one version.
+    for (url, valid) in [(&value_set_v1, false), (&value_set_v2, true)] {
+        let response = app
+            .post_ok(
+                "/ValueSet/$validate-code",
+                parameters(json!([
+                    {"name": "url", "valueUri": url},
+                    {"name": "coding", "valueCoding": {"system": base, "code": "c1", "display": "Um"}},
+                    {"name": "displayLanguage", "valueCode": "pt"}
+                ])),
+            )
+            .await;
+        assert_eq!(value(&response, "result"), valid, "{url}: {response}");
+    }
 }
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn supplements_in_use_sqlite() {
-    assert_supplement_contract(SupplementApp::Sqlite(common::TestApp::new())).await;
+    assert_supplement_contract(SupplementApp::Sqlite(common::TestApp::with_resource_store())).await;
 }
 
 #[cfg(feature = "postgres")]

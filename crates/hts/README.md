@@ -935,6 +935,9 @@ What a supplement in use contributes:
 in which neither the code system nor a supplement in use has a display, so
 that the display returned is in the language of the code system. The warning
 is not added when the language only comes from the `Accept-Language` header.
+`displayLanguage` may be a list (`es,en`, with or without `;q=` weights): the
+warning is added only when none of the listed languages has a display, and
+never when the list holds the wildcard `*`.
 
 Not supported: supplements passed in `tx-resource`, compose filters on a
 property that only a supplement defines, and `extension-codes` supplements

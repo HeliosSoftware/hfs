@@ -560,6 +560,7 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     expected_display: Option<&str>,
     supplements: &[SupplementInfo],
     lenient_display_validation: bool,
+    version_in_use: Option<&str>,
     resp: &mut ValidateCodeResponse,
 ) {
     // CodeSystem.language is the language of the primary `display` field.
@@ -589,7 +590,7 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
         ctx,
         supplements,
         system_url,
-        resp.cs_version.as_deref(),
+        version_in_use,
     )
     .await;
     let supplement_designations: Vec<crate::traits::ConceptDesignation> = if supplements.is_empty()
@@ -1486,6 +1487,7 @@ async fn build_validate_response_async<B: TerminologyBackend>(
             expected_display,
             supplements,
             lenient_display_validation,
+            version.as_deref(),
             &mut resp,
         )
         .await;
