@@ -33,6 +33,7 @@ All six standard [FHIR Terminology Service](http://hl7.org/fhir/terminology-serv
 
 - [CRUD and search](https://hl7.org/fhir/http.html) for CodeSystem, ValueSet, and ConceptMap resources
 - [Batch](https://hl7.org/fhir/http.html#transaction) endpoint supporting `$validate-code` and `$translate` in a single request
+- `$batch-validate-code` on `ValueSet` and on `CodeSystem` (`POST /ValueSet/$batch-validate-code`, `POST /CodeSystem/$batch-validate-code`), as the [HL7 terminology ecosystem IG](https://build.fhir.org/ig/HL7/fhir-tx-ecosystem-ig/) describes it: the parameters given once at the top level (`url`, `lenient-display-validation`, `displayLanguage`, ...) apply to every `validation` entry, an entry's own parameter replaces the shared one, and each entry is answered, in order, with what `$validate-code` of that resource type answers for it: its `Parameters`, or its `OperationOutcome` when the entry cannot be validated, which does not fail the batch. On `CodeSystem`, an entry with no `url` is validated against the code system its `coding` names
 - Implicit ValueSet expansion: when a CodeSystem's `valueSet` URL is requested and no explicit ValueSet exists, all codes in that system are returned ([FHIR R5 §4.8.7](https://hl7.org/fhir/codesystem.html#implicit))
 - [Value Set Composition Language (VCL)](https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html) expressions as implicit ValueSets (`http://fhir.org/VCL?v1=<expr>`) in `$expand`, `$validate-code` and `$batch-validate-code`; see [Expand a VCL expression](#expand-a-vcl-expression)
 - Dual `/metadata` response modes: `CapabilityStatement` (default) and `TerminologyCapabilities`
@@ -883,6 +884,65 @@ curl -X POST http://localhost:8090/CodeSystem/\$validate-code \
 > the resources' FHIR version — an opt-in superset of the published
 > definitions. The default (parameter absent or `false`) is the spec-mandated
 > behaviour across all versions: an invalid display fails validation.
+
+A display that matches a designation marked withdrawn or deprecated (the
+`structuredefinition-standards-status` extension on the designation) is no
+longer a correct display. It is reported as a `display-comment` issue that
+names the status and the correct display: an `error` with `result=false`, or
+a `warning` with `lenient-display-validation`.
+
+### CodeSystem supplements
+
+A supplement (a CodeSystem with `content=supplement`) adds designations,
+displays and properties to the concepts of the code system named in its
+`supplements` element. `$lookup`, `$expand` and `$validate-code` use a
+supplement in two cases:
+
+- **It is referenced**: by a `useSupplement` parameter of the request, or by
+  the `valueset-supplement` extension of the value set. A referenced supplement
+  that is not stored, or that supplements another code system, fails the
+  request with a 404 `not-found` OperationOutcome that names it.
+- **It is global**: it carries the
+  [`codesystem-supplement-global`](http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global)
+  extension with the value `true`. A global supplement is used with the code
+  system it supplements whether or not anything refers to it. Any other stored
+  supplement is used only when it is referenced.
+
+`supplements` is a canonical, so it may name a version
+(`http://example.org/cs|1.0.0`). Such a supplement applies to that version of
+the code system only: a global one is left out for other versions, and a
+referenced one fails the request, since a supplement that is required and
+does not apply cannot be honoured. A supplement whose `supplements` has no
+version applies to every version.
+
+What a supplement in use contributes:
+
+- `$lookup` lists its designations with a `source` part (`url|version` of the
+  supplement). A display the supplement gives a concept is listed the same
+  way, as a designation in the language of the supplement
+  (`CodeSystem.language`).
+- With `displayLanguage` (or `Accept-Language`), a designation of the
+  supplement in that language is the `display` in `$lookup` and `$expand`,
+  and in `$lookup` the description of the `parent` and `child` properties,
+  unless the code system has its own designation in that language, which
+  wins.
+- `$validate-code` accepts its displays and designations. A display or
+  designation without a language, in a supplement, is valid in any language;
+  one with a language is valid in that language.
+- `used-supplement` reports every referenced supplement, and a global one
+  when it contributed a display or a designation to the response.
+
+`$lookup` adds a `warning` parameter when `displayLanguage` asks for a language
+in which neither the code system nor a supplement in use has a display, so
+that the display returned is in the language of the code system. The warning
+is not added when the language only comes from the `Accept-Language` header.
+`displayLanguage` may be a list (`es,en`, with or without `;q=` weights): the
+warning is added only when none of the listed languages has a display, and
+never when the list holds the wildcard `*`.
+
+Not supported: supplements passed in `tx-resource`, compose filters on a
+property that only a supplement defines, and `extension-codes` supplements
+(codes in a code system's reserved code space).
 
 ### Expand a ValueSet
 

@@ -37,6 +37,10 @@
 //! `evaluate`, such as `descendants()`, checks it while building with
 //! [`reserve`].
 //!
+//! A value the evaluation keeps aside from its results, such as what
+//! `trace()` records, is counted with [`store`] from then until the top-level
+//! call ends.
+//!
 //! The input resources and the variables of the context are not counted.
 //!
 //! # Deadline
@@ -76,6 +80,8 @@ thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     static USED: Cell<u64> = const { Cell::new(0) };
     static HELD: Cell<u64> = const { Cell::new(0) };
+    /// Estimated bytes of the values counted with [`store`].
+    static STORED: Cell<u64> = const { Cell::new(0) };
     /// See [`with_evaluation_deadline`].
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The step count at which the clock is read next.
@@ -260,7 +266,7 @@ pub(crate) fn hold_result(held: u64, result: &EvaluationResult) -> Result<(), Ev
     };
     let total = held.saturating_add(estimated_bytes(result));
     HELD.with(|bytes| bytes.set(total));
-    if total > limit {
+    if total.saturating_add(stored_bytes()) > limit {
         Err(byte_limit_error(limit))
     } else {
         Ok(())
@@ -281,7 +287,31 @@ pub(crate) fn reserve(
     *building = items.iter().fold(*building, |sum, item| {
         sum.saturating_add(estimated_bytes(item))
     });
-    if held_bytes().saturating_add(*building) > limit {
+    if held_bytes()
+        .saturating_add(stored_bytes())
+        .saturating_add(*building)
+        > limit
+    {
+        Err(byte_limit_error(limit))
+    } else {
+        Ok(())
+    }
+}
+
+fn stored_bytes() -> u64 {
+    STORED.with(Cell::get)
+}
+
+/// Counts `value` as kept aside from the results until the top-level call
+/// ends, and refuses it when the evaluation would then hold more than the
+/// limit. Called before the value is kept.
+pub(crate) fn store(value: &EvaluationResult) -> Result<(), EvaluationError> {
+    let Some(limit) = max_bytes() else {
+        return Ok(());
+    };
+    let stored = stored_bytes().saturating_add(estimated_bytes(value));
+    STORED.with(|bytes| bytes.set(stored));
+    if held_bytes().saturating_add(stored) > limit {
         Err(byte_limit_error(limit))
     } else {
         Ok(())
@@ -375,6 +405,7 @@ pub(crate) fn enter() -> Result<Step, EvaluationError> {
     if depth == 0 {
         USED.with(|used| used.set(0));
         HELD.with(|held| held.set(0));
+        STORED.with(|stored| stored.set(0));
         CLOCK_DUE.with(|due| due.set(0));
         EXPIRED.with(|expired| expired.set(false));
     }
@@ -510,6 +541,32 @@ mod tests {
 
     fn assert_byte_refusal(error: &str) {
         assert!(error.contains("FHIRPATH_MAX_EVALUATION_BYTES"), "{error}");
+    }
+
+    /// `trace()` keeps a copy of what it traces. The copies count although the
+    /// expression's own results stay small (#3992).
+    #[test]
+    fn traced_values_count_against_the_byte_limit() {
+        let traced = format!("{HUNDRED}.where(%node.trace('t').exists()).count()");
+        let untraced = format!("{HUNDRED}.where(%node.exists()).count()");
+        with_byte_limit(Some(copies_bytes() / 2), || {
+            assert_byte_refusal(&run_with_node(&traced).unwrap_err());
+            assert!(run_with_node(&untraced).is_ok());
+        });
+        with_byte_limit(Some(copies_bytes() * 2), || {
+            assert!(run_with_node(&traced).is_ok());
+        });
+    }
+
+    /// What one evaluation traced is not counted against the next one.
+    #[test]
+    fn traced_values_are_counted_per_evaluation() {
+        let traced = format!("{HUNDRED}.where(%node.trace('t').exists()).count()");
+        with_byte_limit(Some(copies_bytes() * 3 / 2), || {
+            for _ in 0..3 {
+                assert!(run_with_node(&traced).is_ok());
+            }
+        });
     }
 
     /// A document whose one section refers `references` times to one

@@ -90,6 +90,11 @@ pub struct LookupResponse {
     pub name: String,
     pub version: Option<String>,
     pub display: Option<String>,
+    /// The concept's own display, in the language of the code system. It
+    /// differs from `display` when a designation in the requested
+    /// `displayLanguage` was chosen as the display.
+    #[serde(default)]
+    pub default_display: Option<String>,
     /// Optional concept definition text — surfaced as a top-level
     /// `definition` parameter in the FHIR Parameters response.
     #[serde(default)]
@@ -207,6 +212,8 @@ pub struct ValidateCodeResponse {
     /// `Some(true)` when the matched concept is inactive (status in
     /// retired/deprecated/withdrawn/inactive). The IG fixtures expect this
     /// to surface as a top-level `inactive` parameter on the response.
+    /// `Some(false)` when the backend looked the flag up and the concept is
+    /// active; `None` when it did not look.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inactive: Option<bool>,
     /// Structured per-concern issues. The operations layer renders these as

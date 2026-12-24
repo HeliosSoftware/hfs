@@ -160,6 +160,7 @@ pub fn trace_function(
         invocation_base.clone()
     };
 
+    crate::work_budget::store(&trace_value)?;
     // Store the trace output in the context using Mutex
     context
         .trace_outputs
