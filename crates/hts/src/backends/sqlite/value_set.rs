@@ -8857,7 +8857,7 @@ fn storage_err(e: rusqlite::Error) -> HtsError {
 /// The transaction is shielded from the cancellation of its request, so it is
 /// not started for a request that has already been dropped: what that request
 /// computed so far may rest on an interrupted statement.
-fn with_immediate_txn<T>(
+pub(super) fn with_immediate_txn<T>(
     conn: &Connection,
     body: impl FnOnce(&Connection) -> Result<T, HtsError>,
 ) -> Result<T, HtsError> {
