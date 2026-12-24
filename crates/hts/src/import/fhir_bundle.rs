@@ -339,7 +339,8 @@ fn write_code_system(
            content        = ?4,
            resource_json  = ?5,
            updated_at     = ?6,
-           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9)
+           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9),
+           use_refusal    = ?10
          WHERE url = ?7 AND COALESCE(version, '') = COALESCE(?8, '')",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
     );
@@ -355,6 +356,7 @@ fn write_code_system(
             cs.url,
             cs.version,
             cs.authority_rank,
+            crate::modifiers::column_value(&cs.resource_json),
         ],
     )
     .map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -691,7 +693,8 @@ fn write_value_set(
            compose_json   = ?4,
            resource_json  = ?5,
            updated_at     = ?6,
-           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9)
+           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9),
+           use_refusal    = ?10
          WHERE url = ?7 AND COALESCE(version, '') = COALESCE(?8, '')",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
     );
@@ -707,6 +710,7 @@ fn write_value_set(
             vs.url,
             vs.version,
             vs.authority_rank,
+            crate::modifiers::column_value(&vs.resource_json),
         ],
     )
     .map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -779,8 +783,8 @@ fn write_concept_map(
     let upsert = format!(
         "INSERT INTO concept_maps
          (id, url, version, name, title, source_uri, target_uri, status, resource_json, created_at,
-          authority_rank)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+          authority_rank, use_refusal)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET
            version        = excluded.version,
            name           = excluded.name,
@@ -789,6 +793,7 @@ fn write_concept_map(
            target_uri     = excluded.target_uri,
            status         = excluded.status,
            resource_json  = excluded.resource_json,
+           use_refusal    = excluded.use_refusal,
            authority_rank = MIN(COALESCE(concept_maps.authority_rank, {unclaimed}),
                                 excluded.authority_rank)",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
@@ -806,7 +811,8 @@ fn write_concept_map(
                 cm.status,
                 resource_json,
                 now,
-                cm.authority_rank
+                cm.authority_rank,
+                crate::modifiers::column_value(&cm.resource_json)
             ])
         })
         .map_err(|e| HtsError::StorageError(e.to_string()))?;

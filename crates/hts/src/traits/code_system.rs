@@ -185,6 +185,21 @@ pub trait CodeSystemOperations: Send + Sync {
         codes: &[String],
     ) -> Result<std::collections::HashMap<String, ConceptExpansionFlags>, HtsError>;
 
+    /// The stored CodeSystems, ValueSets and ConceptMaps that operations
+    /// refuse to use because they carry a modifier extension or implicit
+    /// rules this server does not understand, plus the stored ValueSets whose
+    /// `compose` names one of them. See [`crate::modifiers`].
+    ///
+    /// Asked for by every operation, so implementations keep the index in a
+    /// [`crate::modifiers::RefusedIndexCache`] and drop it in
+    /// [`invalidate_caches`](crate::traits::TerminologyCaches::invalidate_caches).
+    /// There is no default: a backend that answered "none" without looking
+    /// would use resources it must refuse.
+    async fn refused_resources(
+        &self,
+        ctx: &TenantContext,
+    ) -> Result<std::sync::Arc<crate::modifiers::RefusedIndex>, HtsError>;
+
     /// Resolve a supplement CS canonical URL to the (system_url, version)
     /// pair stored on the supplement resource itself.
     ///

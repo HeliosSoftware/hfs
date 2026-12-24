@@ -73,6 +73,8 @@ through `CrudTransaction::authority_rank` on each backend. `DELETE` stays
 allowed, and reimporting the package restores the content. REST-created,
 unattributed and unranked rows stay writable.
 
+Unknown `modifierExtension` / `implicitRules` (#4125): CRUD, `/import` and `hts import` store such a CodeSystem, ValueSet or ConceptMap and reads return it, but every operation that would use it answers 422 `business-rule` with the element path in `issue.expression` (`HtsError::UnknownModifier`). The same holds for a resource or parameter of the request. The rule, the walker and the request check are in `crates/hts/src/modifiers.rs` (`ensure_request_usable`, called at the top of each `process_*`); the stored verdict is the `use_refusal` column (`backends/*/use_refusal.rs`), read through an in-process index that `invalidate_caches` drops. Understood: no modifier extension, and the implicit rules `https://hl7.org/fhir/implicit-rules/omitted-mandatory-interversion-code`. Details: "Modifier extensions and implicit rules" in `crates/hts/README.md`.
+
 ## Quick Examples
 
 ```bash

@@ -1206,6 +1206,24 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         Ok(out)
     }
 
+    async fn refused_resources(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<Arc<crate::modifiers::RefusedIndex>, HtsError> {
+        if let Some(index) = self.refused_index.get() {
+            return Ok(index);
+        }
+        let generation = self.refused_index.generation();
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        let index = Arc::new(super::use_refusal::load(&client).await?);
+        self.refused_index.store(generation, index.clone());
+        Ok(index)
+    }
+
     async fn supplement_target(
         &self,
         _ctx: &TenantContext,

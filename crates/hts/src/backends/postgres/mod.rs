@@ -8,6 +8,7 @@ pub mod schema;
 mod code_system;
 mod concept_map;
 pub(crate) mod resource_identity;
+pub(crate) mod use_refusal;
 mod value_set;
 
 use async_trait::async_trait;
@@ -314,6 +315,10 @@ pub struct PostgresTerminologyBackend {
     /// `$translate` response memo — CM01/CM02 hot paths repeat the same
     /// (system, code, target) tuples across pool entries.
     pub(super) translate_response_cache: TranslateResponseCache,
+    /// The stored resources operations refuse to use (unknown modifier
+    /// extensions or implicit rules), read from the `use_refusal` columns.
+    /// See [`crate::modifiers`].
+    pub(super) refused_index: Arc<crate::modifiers::RefusedIndexCache>,
 }
 
 impl PostgresTerminologyBackend {
@@ -345,6 +350,7 @@ impl PostgresTerminologyBackend {
             })?;
 
             resource_identity::migrate(&mut client).await?;
+            use_refusal::migrate(&client).await?;
 
             // Backfill `concept_closure` for any system that has hierarchy edges
             // but no closure rows yet. Idempotent and per-system, so existing
@@ -376,6 +382,7 @@ impl PostgresTerminologyBackend {
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
             subsumes_response_cache: Arc::new(RwLock::new(HashMap::new())),
             translate_response_cache: Arc::new(RwLock::new(HashMap::new())),
+            refused_index: Arc::default(),
         })
     }
 
@@ -630,7 +637,9 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             cs_resolved_meta_cache,
             subsumes_response_cache,
             translate_response_cache,
+            refused_index,
         } = self;
+        refused_index.clear();
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
         // cache is already unusable, and failing a write because some unrelated
@@ -1661,7 +1670,8 @@ async fn write_code_system(
            content        = $4,
            resource_json  = $5,
            updated_at     = $6,
-           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9)
+           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9),
+           use_refusal    = $10
          WHERE url = $7 AND COALESCE(version, '') = COALESCE($8, '')
          RETURNING id",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
@@ -1679,6 +1689,7 @@ async fn write_code_system(
                 &cs.url,
                 &cs.version,
                 &cs.authority_rank,
+                &crate::modifiers::column_value(&cs.resource_json),
             ],
         )
         .await
@@ -1971,7 +1982,8 @@ async fn write_value_set(
            compose_json   = $4,
            resource_json  = $5,
            updated_at     = $6,
-           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9)
+           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9),
+           use_refusal    = $10
          WHERE url = $7 AND COALESCE(version, '') = COALESCE($8, '')",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
     );
@@ -1988,6 +2000,7 @@ async fn write_value_set(
                 &vs.url,
                 &vs.version,
                 &vs.authority_rank,
+                &crate::modifiers::column_value(&vs.resource_json),
             ],
         )
         .await
@@ -2149,7 +2162,8 @@ async fn write_concept_map(
            target_uri     = $5,
            status         = $6,
            resource_json  = $7,
-           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9)
+           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9),
+           use_refusal    = $10
          WHERE url = $8
          RETURNING id",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
@@ -2167,6 +2181,7 @@ async fn write_concept_map(
                 &resource_json,
                 &cm.url,
                 &cm.authority_rank,
+                &crate::modifiers::column_value(&cm.resource_json),
             ],
         )
         .await

@@ -47,7 +47,7 @@ fn error_status(e: &HtsError) -> &'static str {
         HtsError::Internal(_) | HtsError::StorageError(_) => "500",
         HtsError::Conflict(_) => "409",
         HtsError::PreconditionFailed(_) => "412",
-        HtsError::TooCostly(_) => "422",
+        HtsError::TooCostly(_) | HtsError::UnknownModifier(..) => "422",
         HtsError::Busy(_) => "503",
     }
 }
@@ -58,6 +58,9 @@ fn error_status(e: &HtsError) -> &'static str {
 /// the fixed sentence and its own message goes to the log.
 fn error_to_outcome(e: &HtsError) -> Value {
     e.log_server_fault();
+    if let HtsError::UnknownModifier(refusal, message) = e {
+        return crate::error::unknown_modifier_outcome(refusal, message);
+    }
     let diagnostics = e.client_message();
     let code = match e {
         HtsError::NotFound(_) => "not-found",
@@ -73,6 +76,7 @@ fn error_to_outcome(e: &HtsError) -> Value {
         HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => "conflict",
         HtsError::TooCostly(_) => "too-costly",
         HtsError::Busy(_) => "throttled",
+        HtsError::UnknownModifier(..) => "business-rule",
     };
     json!({
         "resourceType": "OperationOutcome",

@@ -579,6 +579,57 @@ The PostgreSQL pool holds 32 connections. A ValueSet expansion that no cache ans
 | $translate (instance) | GET/POST | `/ConceptMap/{id}/$translate` |
 | $closure | POST | `/ConceptMap/$closure` |
 
+### Modifier extensions and implicit rules
+
+A `modifierExtension` changes the meaning of the element that carries it, and
+`implicitRules` may change the meaning of anything in a resource. HTS
+understands no modifier extension, and one set of implicit rules:
+`https://hl7.org/fhir/implicit-rules/omitted-mandatory-interversion-code`.
+A CodeSystem, ValueSet, ConceptMap or request `Parameters` that carries
+anything else of either kind is not used by any operation.
+
+The operation is refused with **422 Unprocessable Entity** and an
+`OperationOutcome` whose issue has code `business-rule`, the path of the
+element in `expression` and `location` (`ValueSet.compose.include[0].filter[0]`,
+`CodeSystem.implicitRules`, `Parameters.parameter[2]`), the URL of the
+extension or of the rules in `details.text`, and a message id such as
+`VALUESET_MODIFIER_EXTENSION_UNKNOWN` or `CODESYSTEM_IMPLICIT_RULES_UNKNOWN`.
+A modifier extension in a ValueSet also carries the `vs-invalid` tx-issue-type.
+The first finding is reported: `implicitRules` before modifier extensions,
+then in document order.
+
+What counts as use:
+
+- The request's `Parameters` resource: its `implicitRules`, and a
+  `modifierExtension` on any parameter or part, whether or not the operation
+  defines that parameter.
+- A resource in a parameter other than `tx-resource` (`valueSet`,
+  `codeSystem`, …): always.
+- A `tx-resource`, or a stored resource, whose canonical URL the request
+  names: in a parameter value (`url`, `system`, a `Coding`, `useSupplement`,
+  an instance route's own resource, …) or in a resource that is itself used,
+  for example the code system and the value sets a `compose` includes. A
+  stored ValueSet whose `compose` names a refused stored resource is refused
+  too, however many value sets lie between them.
+
+A `tx-resource` that travels with the request and is not named is ignored.
+A reference `url|version` selects that version; a reference without a version
+matches every stored version of the URL, so one refused version of a canonical
+refuses requests that do not pin another. HTS reads `tx-resource` ValueSets
+only, but it refuses a named `tx-resource` CodeSystem or ConceptMap all the
+same: answering from the stored copy would ignore what the client supplied.
+
+Storing is not use. `POST`, `PUT`, `POST /import`, `hts import` and the
+bootstrap sync accept these resources, and read, version read and search
+return them unchanged, so a server can hold content it cannot interpret. Each
+write records the verdict in the `use_refusal` column of `code_systems`,
+`value_sets` and `concept_maps`. A database from before the column is assessed
+once, on the first start after the upgrade. Operations consult an in-process
+index of the refused rows that is rebuilt after a write, so an ordinary
+request runs no statement for the check; like the other in-process caches, the
+index of one server does not see a write made through another process until
+that server writes or restarts.
+
 ### CRUD & Search
 
 | Interaction | Method | URL |

@@ -1826,3 +1826,77 @@ mod vcl {
         assert_eq!(results, [Some(true), Some(false)], "{out}");
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Unknown modifier extensions and implicit rules (issue #4125)
+// ═══════════════════════════════════════════════════════════════════════════════
+//
+// Each test has a database of its own: the index of refused resources covers
+// the whole database, and these tests import hierarchies, whose closure
+// rebuild the tests on the shared database must not observe.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_stored_resources_are_refused_on_use() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::stored_resources_are_refused_on_use(
+        app.router(),
+        "http://pg-modifiers.example/stored",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_a_write_changes_the_verdict() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::a_write_changes_the_verdict(
+        app.router(),
+        "http://pg-modifiers.example/write",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_request_resources_are_refused_on_use() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::request_resources_are_refused_on_use(
+        app.router(),
+        "http://pg-modifiers.example/request",
+    )
+    .await;
+}
+
+/// A database written before the `use_refusal` column existed is assessed
+/// when a server opens it.
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_a_database_from_before_the_column_is_assessed_on_open() {
+    let url = TestAppPg::isolated_database_url().await;
+    let app = TestAppPg::connect(&url).await;
+    let ns = "http://pg-modifiers.example/upgrade";
+    common::modifier_scenarios::stored_resources_are_refused_on_use(app.router(), ns).await;
+
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect to the isolated database");
+    tokio::spawn(connection);
+    for table in ["code_systems", "value_sets", "concept_maps"] {
+        client
+            .batch_execute(&format!("ALTER TABLE {table} DROP COLUMN use_refusal"))
+            .await
+            .expect("drop the column");
+    }
+
+    let reopened = TestAppPg::connect(&url).await;
+    let lookup = TestAppPg::params(&[
+        ("system", "valueUri", &format!("{ns}/cs")),
+        ("code", "valueCode", "a"),
+    ]);
+    let (status, body) = reopened.post_fhir("/CodeSystem/$lookup", lookup).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["issue"][0]["code"], "business-rule", "{body}");
+    let lookup = TestAppPg::params(&[
+        ("system", "valueUri", &format!("{ns}/clean")),
+        ("code", "valueCode", "a"),
+    ]);
+    let (status, body) = reopened.post_fhir("/CodeSystem/$lookup", lookup).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

@@ -2,6 +2,7 @@
 #![allow(dead_code)] // items are shared across test binaries; not all are used in each
 
 pub mod bundles;
+pub mod modifier_scenarios;
 
 #[cfg(feature = "sqlite")]
 use helios_hts::{backends::SqliteTerminologyBackend, config::HtsConfig, state::AppState};
@@ -341,6 +342,12 @@ impl TestAppPg {
     /// closure missing on purpose would otherwise race every other test in
     /// the binary starting up concurrently.
     pub async fn new_isolated() -> Self {
+        Self::connect(&Self::isolated_database_url().await).await
+    }
+
+    /// Create a fresh database in the shared container, with the resource
+    /// store schema applied, and return its URL for [`Self::connect`].
+    pub async fn isolated_database_url() -> String {
         use helios_persistence::backends::postgres::PostgresBackend;
 
         let shared = pg_http_url().await;
@@ -364,10 +371,12 @@ impl TestAppPg {
             .await
             .expect("Failed to initialize PostgreSQL resource store schema (isolated)");
 
-        Self::connect(&url).await
+        url
     }
 
-    async fn connect(url: &str) -> Self {
+    /// Open a server on the database at `url`, applying the HTS schema and
+    /// its migrations as a starting server does.
+    pub async fn connect(url: &str) -> Self {
         use helios_hts::backends::PostgresTerminologyBackend;
         use helios_persistence::backends::postgres::PostgresBackend;
 
@@ -384,6 +393,11 @@ impl TestAppPg {
         let config = PgHtsConfig::default();
         let router = helios_hts::server::create_app(&config, state);
         TestAppPg { router }
+    }
+
+    /// The router, for scenarios shared with the SQLite tests.
+    pub fn router(&self) -> &Router {
+        &self.router
     }
 
     /// POST a FHIR JSON body to `path` with one extra request header,

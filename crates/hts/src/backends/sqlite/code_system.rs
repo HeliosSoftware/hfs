@@ -1353,6 +1353,28 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
     // the base CS being modified. We deliberately do NOT add a column to the
     // schema for the supplement target — the value lives in `resource_json`
     // and is read on demand. This keeps the schema migration-free.
+    async fn refused_resources(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<Arc<crate::modifiers::RefusedIndex>, HtsError> {
+        if let Some(index) = self.refused_index.get() {
+            return Ok(index);
+        }
+        let generation = self.refused_index.generation();
+        let pool = self.pool().clone();
+        let index = super::request_blocking(move || {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            super::use_refusal::load(&conn)
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
+        let index = Arc::new(index);
+        self.refused_index.store(generation, index.clone());
+        Ok(index)
+    }
+
     async fn supplement_target(
         &self,
         _ctx: &TenantContext,

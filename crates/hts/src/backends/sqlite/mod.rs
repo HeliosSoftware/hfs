@@ -20,6 +20,7 @@ pub(crate) mod concept_index_cache;
 mod concept_map;
 mod request_scope;
 pub(crate) mod resource_identity;
+pub(crate) mod use_refusal;
 mod value_set;
 
 pub(crate) use code_system::invalidate_cs_language_cache;
@@ -465,6 +466,11 @@ pub struct SqliteTerminologyBackend {
     /// `resource_json` only to discard everything except `is_empty()`.
     /// Invalidated alongside the other per-instance caches on `import_bundle`.
     pub(crate) cs_exists_cache: Arc<RwLock<BoolMap>>,
+
+    /// The stored resources operations refuse to use (unknown modifier
+    /// extensions or implicit rules), read from the `use_refusal` columns.
+    /// See [`crate::modifiers`].
+    pub(crate) refused_index: Arc<crate::modifiers::RefusedIndexCache>,
 }
 
 impl SqliteTerminologyBackend {
@@ -618,6 +624,8 @@ impl SqliteTerminologyBackend {
                     "Failed to apply SNOMED CT edition version migration: {e}"
                 ))
             })?;
+            // After every migration that rebuilds a resource table.
+            use_refusal::migrate(&conn)?;
 
             // FTS prebuild + index pre-warm. Skipped when `prebuild_fts` is
             // false (server startup path): bootstrap re-imports run first and
@@ -687,6 +695,7 @@ impl SqliteTerminologyBackend {
             validate_code_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_url_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
+            refused_index: Arc::default(),
         })
     }
 
@@ -825,6 +834,8 @@ impl SqliteTerminologyBackend {
                     "Failed to apply SNOMED CT edition version migration: {e}"
                 ))
             })?;
+            // After every migration that rebuilds a resource table.
+            use_refusal::migrate(&conn)?;
         }
 
         Ok(Self {
@@ -847,6 +858,7 @@ impl SqliteTerminologyBackend {
             validate_code_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_url_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
+            refused_index: Arc::default(),
         })
     }
 
@@ -1082,6 +1094,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             validate_code_response_cache,
             cs_version_for_url_cache,
             cs_exists_cache,
+            refused_index,
         } = self;
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
@@ -1098,6 +1111,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         inline_compose_index.clear();
         property_result_cache.clear();
         plain_fts_cache.clear();
+        refused_index.clear();
 
         clear!(
             cs_abstract_prop_cache,
