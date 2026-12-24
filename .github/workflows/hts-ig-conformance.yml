@@ -460,11 +460,24 @@ jobs:
       # these by canonical URL — the server must already know them, otherwise
       # every $expand / $validate-code returns 404. Bundle them all into one
       # collection Bundle and import.
+      #
+      # The validator reads each fixture into its FHIR model before it sends
+      # it to a server (as a `tx-resource`), so a server never sees a key
+      # that is not a FHIR element. This step reads the files as plain JSON,
+      # so it drops such keys itself (`title:en` in
+      # language/codesystem-de-multi.json, as of 2026-12): HTS refuses a
+      # resource that has one (#3395), and would skip the whole fixture.
+      #
+      # A fixture that is a copy of a resource one of the packages imported
+      # above owns (same type, url and version, url under the package's
+      # canonical: tho/cs-act-reason.json is THO's v3-ActReason 4.0.0) is
+      # left out. HTS keeps the package's resource and refuses the copy
+      # (#2780), so importing it only adds an error to the import report.
       - name: Import IG test fixtures
         run: |
           set +e
           python3 - <<'PY'
-          import json, os
+          import json, os, re, tarfile
           base = 'tx-ecosystem-ig/tests'
           # Drive imports from the test-cases.json setup arrays — that's the
           # authoritative list of fixture files each suite needs loaded
@@ -490,16 +503,57 @@ jobs:
           # "wins" the import — leading to non-reproducible 404 churn in the
           # version test suite.
           paths = sorted(paths)
+
+          # The rule HTS applies to element names (`is_xml_element_name` in
+          # crates/hts/src/operations/format.rs).
+          ELEMENT_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]*')
+          dropped = []
+          def fhir_only(value, where):
+              if isinstance(value, dict):
+                  kept = {}
+                  for key, child in value.items():
+                      if ELEMENT_NAME.fullmatch(key):
+                          kept[key] = fhir_only(child, where)
+                      else:
+                          dropped.append((where, key))
+                  return kept
+              if isinstance(value, list):
+                  return [fhir_only(item, where) for item in value]
+              return value
+
+          # (type, url, version) of what the imported packages own.
+          owned = set()
+          for pkg in ('utg.tgz', 'core.tgz'):
+              if not os.path.exists(pkg):
+                  continue
+              try:
+                  with tarfile.open(pkg) as tar:
+                      canonical = json.load(tar.extractfile('package/package.json')).get('canonical') or ''
+                      index = json.load(tar.extractfile('package/.index.json'))
+              except (KeyError, OSError, ValueError, tarfile.TarError) as e:
+                  print(f'WARNING: cannot read the index of {pkg}: {e}')
+                  continue
+              canonical = canonical.rstrip('/')
+              for f in index.get('files', []) or []:
+                  url = f.get('url') or ''
+                  if canonical and (url == canonical or url.startswith(canonical + '/')):
+                      owned.add((f.get('resourceType'), url, f.get('version')))
+
           entries = []
           missing = []
+          in_package = []
           for path in paths:
               if not os.path.exists(path):
                   missing.append(path)
                   continue
               with open(path) as f:
                   r = json.load(f)
-              if r.get('resourceType') in ('CodeSystem', 'ValueSet', 'ConceptMap'):
-                  entries.append({'resource': r})
+              if r.get('resourceType') not in ('CodeSystem', 'ValueSet', 'ConceptMap'):
+                  continue
+              if (r.get('resourceType'), r.get('url'), r.get('version')) in owned:
+                  in_package.append(path)
+                  continue
+              entries.append({'resource': fhir_only(r, path)})
           bundle = {'resourceType': 'Bundle', 'type': 'collection', 'entry': entries}
           with open('tx-fixtures.json', 'w') as f:
               json.dump(bundle, f)
@@ -508,6 +562,10 @@ jobs:
               print(f'WARNING: {len(missing)} setup file(s) referenced in test-cases.json were not found:')
               for p in missing:
                   print(f'  - {p}')
+          for where, key in dropped:
+              print(f'Dropped non-FHIR key {key!r} from {where}')
+          for p in in_package:
+              print(f'Left out, an imported package owns this url and version: {p}')
           PY
           ./hts import tx-fixtures.json \
             --batch-size 500 \
