@@ -1972,11 +1972,15 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
                 .and_then(|v| v.get("inactive").and_then(|b| b.as_bool()))
                 == Some(false);
+            let in_value_set_definition = found.is_some();
             let found = if compose_inactive_false {
                 found.filter(|c| !is_concept_inactive(&backend, &conn,&c.system, &c.code))
             } else {
                 found
             };
+            // The value set selects the code and leaves it out only because
+            // it is inactive.
+            let left_out_as_inactive = in_value_set_definition && found.is_none();
 
             // When req.version is set (exact, not wildcard), override the found
             // concept's display with the one from that specific CS version.
@@ -2104,7 +2108,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             } else {
                 None
             };
-            finish_validate_code_response(
+            let mut response = finish_validate_code_response(
                 found,
                 &req.code,
                 &url,
@@ -2122,7 +2126,11 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 cs_is_fragment,
                 echo_display_lookup.as_deref(),
                 normalized_code.as_deref(),
-            )
+            )?;
+            if inactive_in_cs && !left_out_as_inactive {
+                crate::backends::forget_not_active_rule(&mut response);
+            }
+            Ok(response)
             };
             let response = compute(req)?;
             // Populate the response cache (bounded). We clone the assembled
@@ -2765,9 +2773,13 @@ fn expand_inline_filtered(
         // property result cache is active (all_prop_cacheable), we skip the SQL
         // text push so that the FULL property-matched set is returned and cached;
         // the text filter is applied in Rust after the loop.
+        // A filter on a built-in property is not one of them: no statement
+        // that takes the text filter answers it.
         let has_eq_filter = compose_filters.iter().any(|f| {
+            let property = f["property"].as_str().unwrap_or("");
             f["op"].as_str().unwrap_or("") == "="
-                && f["property"].as_str().unwrap_or("") != "constraint"
+                && property != "constraint"
+                && !known_properties::filter_needs_declarations(property)
         });
         let sql_text = if has_eq_filter && filter_lower.len() >= 3 && !all_prop_cacheable {
             Some(filter_lower.as_str())
@@ -4145,14 +4157,13 @@ fn apply_compose_filters(
             f
         })
         .collect();
-    let filters: &[serde_json::Value] = &filters_owned;
 
     // Validate every filter carries a non-empty `value`. ValueSet.compose.
     // include.filter.value is mandatory per the FHIR spec; the HL7 IG
     // `errors/broken-filter` fixtures expect a 400 with diagnostic text
     // "The system <url> filter with property = <p>, op = <o> has no value"
     // and `tx-issue-type=vs-invalid` whenever it is missing or empty.
-    for f in filters {
+    for f in &filters_owned {
         let value_present = f
             .get("value")
             .and_then(|v| v.as_str())
@@ -4165,6 +4176,20 @@ fn apply_compose_filters(
             )));
         }
     }
+
+    // Filters on a property with a built-in meaning (`notSelectable`,
+    // `status`, `inactive`, `deprecated`) and `exists` filters are answered by
+    // one statement each (see `backends::known_properties`), after the other
+    // filters: they intersect whatever those selected.
+    let mut known_filters: Vec<PropertyPredicate> = Vec::new();
+    let mut plain_filters: Vec<serde_json::Value> = Vec::with_capacity(filters_owned.len());
+    for f in filters_owned {
+        match known_filter_predicate(conn, system_id, &f)? {
+            Some(predicate) => known_filters.push(predicate),
+            None => plain_filters.push(f),
+        }
+    }
+    let filters: &[serde_json::Value] = &plain_filters;
 
     // Partition into property= filters (fast, indexed), regex filters (must
     // load candidates and match in Rust), and the remaining hierarchy / ECL
@@ -4247,7 +4272,13 @@ fn apply_compose_filters(
                 None => result = Some(concepts),
             }
         }
-        return Ok(result.or_else(|| Some(vec![])));
+        return apply_known_filters(
+            conn,
+            system_url,
+            system_id,
+            &known_filters,
+            result.or_else(|| Some(vec![])),
+        );
     }
 
     let mut result: Option<Vec<ExpansionContains>> = None;
@@ -4542,10 +4573,166 @@ fn apply_compose_filters(
     }
 
     if any_filter_seen && result.is_none() {
-        return Ok(Some(vec![]));
+        result = Some(vec![]);
     }
 
+    apply_known_filters(conn, system_url, system_id, &known_filters, result)
+}
+
+use crate::backends::known_properties::{self, KnownPropertyCodes, Probe, PropertyPredicate};
+
+/// The predicate for a filter that `backends::known_properties` answers, or
+/// `None` for every other filter.
+///
+/// The code system's property declarations are read only for a filter that
+/// names one of the built-in properties, and through `json_extract`, so the
+/// rest of the resource is not parsed.
+fn known_filter_predicate(
+    conn: &Connection,
+    system_id: &str,
+    f: &serde_json::Value,
+) -> Result<Option<PropertyPredicate>, HtsError> {
+    let property = f["property"].as_str().unwrap_or("");
+    let op = f["op"].as_str().unwrap_or("");
+    if !known_properties::filter_may_apply(property, op) {
+        return Ok(None);
+    }
+    let codes = if known_properties::filter_needs_declarations(property) {
+        let declared: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(resource_json, '$.property') FROM code_systems WHERE id = ?1",
+                [system_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| HtsError::StorageError(e.to_string()))?
+            .flatten();
+        let declared: Option<serde_json::Value> =
+            declared.and_then(|json| serde_json::from_str(&json).ok());
+        KnownPropertyCodes::from_declarations(declared.as_ref())
+    } else {
+        KnownPropertyCodes::default()
+    };
+    PropertyPredicate::new(&codes, property, op, f["value"].as_str().unwrap_or(""))
+}
+
+/// Intersect `result` with each of `known`; with no result yet, the first
+/// predicate selects from the whole code system.
+fn apply_known_filters(
+    conn: &Connection,
+    system_url: &str,
+    system_id: &str,
+    known: &[PropertyPredicate],
+    mut result: Option<Vec<ExpansionContains>>,
+) -> Result<Option<Vec<ExpansionContains>>, HtsError> {
+    for predicate in known {
+        match result.as_mut() {
+            Some(prev) if prev.is_empty() => break,
+            Some(prev) => {
+                let codes: Vec<String> = prev.iter().map(|c| c.code.clone()).collect();
+                let keep = batch_known_property_in_set(conn, system_id, predicate, &codes)?;
+                prev.retain(|c| keep.contains(&c.code));
+            }
+            None => {
+                result = Some(query_known_property(
+                    conn, system_url, system_id, predicate,
+                )?)
+            }
+        }
+    }
     Ok(result)
+}
+
+/// The predicate as SQL on `c.id`, with the text parameters it binds after
+/// the `leading` ones the caller's statement already has.
+fn known_property_sql(
+    predicate: &PropertyPredicate,
+    probe: Probe,
+    leading: Vec<String>,
+) -> (String, Vec<String>) {
+    let mut params = leading;
+    let sql = predicate.sql("c.id", probe, &mut |value| {
+        params.push(value.to_string());
+        format!("?{}", params.len())
+    });
+    (sql, params)
+}
+
+/// The concepts of `system_id` that `predicate` selects, in one statement.
+/// A filter that selects few concepts (`status = retired`,
+/// `notSelectable = true`) is driven from the `(property, value, concept_id)`
+/// index, like [`query_property_eq`]; only one that selects most of the
+/// system (`inactive = false`) visits every concept of it.
+fn query_known_property(
+    conn: &Connection,
+    system_url: &str,
+    system_id: &str,
+    predicate: &PropertyPredicate,
+) -> Result<Vec<ExpansionContains>, HtsError> {
+    let (condition, params) =
+        known_property_sql(predicate, Probe::Sets, vec![system_id.to_string()]);
+    let sql = format!(
+        "SELECT c.code, c.display FROM concepts c \
+         WHERE c.system_id = ?1 AND {condition} ORDER BY c.code"
+    );
+    let mut stmt = conn
+        .prepare_cached(&sql)
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|e| HtsError::StorageError(e.to_string()))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    Ok(rows
+        .into_iter()
+        .map(|(code, display)| ExpansionContains {
+            system: system_url.to_owned(),
+            version: None,
+            code,
+            display,
+            is_abstract: None,
+            inactive: None,
+            designations: vec![],
+            properties: vec![],
+            extensions: vec![],
+            contains: vec![],
+        })
+        .collect())
+}
+
+/// Which of `candidates` `predicate` selects, in one statement: one index
+/// lookup per candidate and property, whatever the size of the code system.
+fn batch_known_property_in_set(
+    conn: &Connection,
+    system_id: &str,
+    predicate: &PropertyPredicate,
+    candidates: &[String],
+) -> Result<HashSet<String>, HtsError> {
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let json_candidates =
+        serde_json::to_string(candidates).map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let (condition, params) = known_property_sql(
+        predicate,
+        Probe::PerConcept,
+        vec![system_id.to_string(), json_candidates],
+    );
+    let sql = format!(
+        "SELECT c.code FROM concepts c \
+         WHERE c.system_id = ?1 AND c.code IN (SELECT value FROM json_each(?2)) AND {condition}"
+    );
+    let mut stmt = conn
+        .prepare_cached(&sql)
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+        r.get::<_, String>(0)
+    })
+    .map_err(|e| HtsError::StorageError(e.to_string()))?
+    .collect::<rusqlite::Result<HashSet<_>>>()
+    .map_err(|e| HtsError::StorageError(e.to_string()))
 }
 
 /// Returns `true` when a compose include entry uses only property-equality
@@ -4564,10 +4751,14 @@ fn is_property_only_include(inc: &serde_json::Value) -> bool {
     let Some(filters) = inc["filter"].as_array() else {
         return false;
     };
+    // A filter on a built-in property is not a comparison of stored values
+    // (see `backends::known_properties`), so it takes the general path.
     !filters.is_empty()
         && filters.iter().all(|f| {
+            let property = f["property"].as_str().unwrap_or("");
             f["op"].as_str().unwrap_or("") == "="
-                && f["property"].as_str().unwrap_or("") != "constraint"
+                && property != "constraint"
+                && !known_properties::filter_needs_declarations(property)
         })
 }
 
@@ -5505,6 +5696,13 @@ fn apply_compose_filters_to_candidates(
         let property = f["property"].as_str().unwrap_or("");
         let op = f["op"].as_str().unwrap_or("");
         let value = f["value"].as_str().unwrap_or("");
+
+        if let Some(predicate) = known_filter_predicate(conn, system_id, f)? {
+            let codes: Vec<String> = candidates.iter().map(|c| c.code.clone()).collect();
+            let keep = batch_known_property_in_set(conn, system_id, &predicate, &codes)?;
+            candidates.retain(|c| keep.contains(&c.code));
+            continue;
+        }
 
         // `code` and `concept` both refer to the concept-id property in
         // various IG fixtures (search/* uses `code`, simple/* uses

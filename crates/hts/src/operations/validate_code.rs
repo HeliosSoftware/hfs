@@ -225,6 +225,13 @@ fn build_validate_response_inner(
                     }
                 }
             }
+            // An inactive code is reported on the `code` parameter that
+            // carried it.
+            if issue.message_id.as_deref() == Some("INACTIVE_CONCEPT_FOUND")
+                && issue.expression.is_none()
+            {
+                issue.expression = Some("code".to_string());
+            }
         }
     }
     // For the CodeableConcept request path, rewrite `Coding.X` → `CodeableConcept.coding[0].X`
@@ -922,6 +929,71 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     }
 }
 
+/// The codings of a CodeableConcept, other than the validated one, whose
+/// code is inactive in its code system: `(index in the concept, code)`.
+/// One lookup per code system the other codings name; a coding that repeats
+/// the validated one is not reported twice.
+async fn inactive_other_codings<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    codings: &[(String, String)],
+    validated_idx: usize,
+    validated: (&str, &str),
+) -> Vec<(usize, String)> {
+    let mut by_system: indexmap::IndexMap<&str, Vec<(usize, &str)>> = indexmap::IndexMap::new();
+    for (idx, (system, code)) in codings.iter().enumerate() {
+        if idx == validated_idx || (system.as_str(), code.as_str()) == validated {
+            continue;
+        }
+        by_system
+            .entry(system.as_str())
+            .or_default()
+            .push((idx, code.as_str()));
+    }
+    let mut inactive = Vec::new();
+    for (system, entries) in by_system {
+        let codes: Vec<String> = entries.iter().map(|(_, code)| code.to_string()).collect();
+        let Ok(flags) = backend.concept_expansion_flags(ctx, system, &codes).await else {
+            continue;
+        };
+        for (idx, code) in entries {
+            if flags.get(code).is_some_and(|f| f.inactive) {
+                inactive.push((idx, code.to_string()));
+            }
+        }
+    }
+    inactive.sort();
+    inactive
+}
+
+/// Whether a stored `CodeSystem.concept` entry is deprecated by its
+/// properties: `deprecated` is `true`, or `status` is `deprecated`, under the
+/// codes `declared` (the `CodeSystem.property` array) gives those properties.
+fn concept_is_deprecated(entry: &Value, declared: Option<&Value>) -> bool {
+    let Some(properties) = entry.get("property").and_then(Value::as_array) else {
+        return false;
+    };
+    let pairs: Vec<(&str, String)> = properties
+        .iter()
+        .filter_map(|p| {
+            let code = p.get("code").and_then(Value::as_str)?;
+            let value = p.as_object()?.iter().find_map(|(key, value)| {
+                key.strip_prefix("value")
+                    .filter(|rest| !rest.is_empty())
+                    .and(match value {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Bool(b) => Some(b.to_string()),
+                        _ => None,
+                    })
+            })?;
+            Some((code, value))
+        })
+        .collect();
+    crate::backends::known_properties::KnownPropertyCodes::from_declarations(declared)
+        .values(pairs.iter().map(|(code, value)| (*code, value.as_str())))
+        .deprecated
+}
+
 /// Inspect the concept's stored `extension[]` and `designation[].extension[]`
 /// arrays for `structuredefinition-standards-status` markers. When the concept
 /// itself is marked `deprecated`/`withdrawn`, emit a `DEPRECATED_CONCEPT_FOUND`
@@ -944,6 +1016,7 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
     request_path: RequestPath,
     expected_display: Option<&str>,
     lenient_display_validation: bool,
+    declared_properties: Option<&Value>,
     resp: &mut ValidateCodeResponse,
 ) {
     let entry_map = match backend
@@ -1007,6 +1080,30 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
             }
             break;
         }
+    }
+
+    // (a2) The `deprecated` built-in property: a `deprecated` flag, or a
+    // `status` of `deprecated`, stated under whatever code the code system
+    // gives those properties. A deprecated code stays valid (it is not
+    // inactive), so this is a warning plus the `status` parameter whatever
+    // the outcome of the validation.
+    let already_deprecated = resp
+        .issues
+        .iter()
+        .any(|i| i.message_id.as_deref() == Some("DEPRECATED_CONCEPT_FOUND"));
+    if !already_deprecated && concept_is_deprecated(entry, declared_properties) {
+        if resp.concept_status.is_none() {
+            resp.concept_status = Some("deprecated".to_string());
+        }
+        resp.issues.push(ValidationIssue {
+            severity: "warning".into(),
+            fhir_code: "business-rule".into(),
+            tx_code: "code-comment".into(),
+            text: format!("The concept '{code}' is deprecated and its use should be reviewed"),
+            expression: None,
+            location: None,
+            message_id: Some("DEPRECATED_CONCEPT_FOUND".into()),
+        });
     }
 
     // (b) Designation-level standards-status: only fires when the caller
@@ -1514,6 +1611,7 @@ async fn build_validate_response_async<B: TerminologyBackend>(
             request_path,
             expected_display,
             lenient_display_validation,
+            cs_resource.as_ref().and_then(|cs| cs.get("property")),
             &mut resp,
         )
         .await;
@@ -6020,6 +6118,42 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 }
                 let has_bad_codings = !accumulated_issues.is_empty();
                 let mut hybrid_resp = resp.clone();
+                // An inactive coding is reported on that coding: the one
+                // that was validated at its own index, and every other
+                // inactive coding of the concept at its index too (the IG
+                // `inactive-4-validate` / `inactive-5-validate` cases).
+                let coding_path = |index: usize| format!("CodeableConcept.coding[{index}]");
+                for issue in &mut hybrid_resp.issues {
+                    if issue.message_id.as_deref() == Some("INACTIVE_CONCEPT_FOUND")
+                        && issue.expression.as_deref() == Some("Coding")
+                    {
+                        issue.expression = Some(coding_path(success_idx));
+                        issue.location = Some(coding_path(success_idx));
+                    }
+                }
+                if codings.len() > 1 {
+                    let inactive_others = inactive_other_codings(
+                        state.backend(),
+                        &ctx,
+                        &codings,
+                        success_idx,
+                        (system.as_str(), code.as_str()),
+                    )
+                    .await;
+                    for (other_idx, other_code) in inactive_others {
+                        hybrid_resp.issues.push(ValidationIssue {
+                            severity: "warning".into(),
+                            fhir_code: "business-rule".into(),
+                            tx_code: "code-comment".into(),
+                            text: format!(
+                                "The concept '{other_code}' has a status of inactive and its use should be reviewed"
+                            ),
+                            expression: Some(coding_path(other_idx)),
+                            location: Some(coding_path(other_idx)),
+                            message_id: Some("INACTIVE_CONCEPT_FOUND".into()),
+                        });
+                    }
+                }
                 if has_bad_codings {
                     hybrid_resp.result = false;
                     hybrid_resp.issues.extend(accumulated_issues);

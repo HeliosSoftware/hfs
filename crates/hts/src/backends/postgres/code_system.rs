@@ -922,6 +922,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .get()
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        // `*` asks for every property the concepts have.
+        let every_property = properties.iter().any(|p| p == "*");
         let rows = client
             .query(
                 "SELECT c.code, cp.property, cp.value, cp.value_type
@@ -930,8 +932,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                  JOIN code_systems s ON s.id = c.system_id
                  WHERE s.url = $1
                    AND c.code = ANY($2)
-                   AND cp.property = ANY($3)",
-                &[&system_url, &codes, &properties],
+                   AND ($4 OR cp.property = ANY($3))",
+                &[&system_url, &codes, &properties, &every_property],
             )
             .await
             .map_err(|e| HtsError::StorageError(error_chain(&e)))?;

@@ -995,6 +995,14 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
                 .join(",");
+            // `*` asks for every property the concepts have: the statement
+            // then has no property condition (and binds no property names).
+            let every_property = properties.iter().any(|p| p == "*");
+            let property_condition = if every_property {
+                String::new()
+            } else {
+                format!("AND cp.property IN ({prop_ph})")
+            };
             let sql = format!(
                 "SELECT c.code, cp.property, cp.value, cp.value_type
                  FROM concept_properties cp
@@ -1002,7 +1010,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                  JOIN code_systems s ON s.id = c.system_id
                  WHERE s.url = ?1
                    AND c.code IN ({code_ph})
-                   AND cp.property IN ({prop_ph})",
+                   {property_condition}",
             );
             let mut stmt = conn
                 .prepare(&sql)
@@ -1013,8 +1021,10 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             for c in &codes {
                 params.push(c as &dyn rusqlite::ToSql);
             }
-            for p in &properties {
-                params.push(p as &dyn rusqlite::ToSql);
+            if !every_property {
+                for p in &properties {
+                    params.push(p as &dyn rusqlite::ToSql);
+                }
             }
             let mut out: std::collections::HashMap<String, Vec<PropertyValue>> =
                 std::collections::HashMap::new();
@@ -1904,44 +1914,29 @@ pub(super) fn inactive_property_codes(
         .clone()
 }
 
-/// Resolve the local property code(s) on `system_url`'s CodeSystem that
-/// declare a `uri` ending in `#<canonical>` (or `<canonical>` exactly).
-/// Always includes `<canonical>` as a fallback so a CS that didn't declare
-/// `property[]` still reports correctly.
+/// The local property code(s) under which `system_url`'s CodeSystem holds the
+/// standard concept property `canonical`: every declaration whose `uri` ends
+/// in `#<canonical>`, and the standard code itself unless the CodeSystem
+/// declares that code with the uri of another property (see
+/// [`crate::backends::known_properties::local_property_codes`]).
 fn cs_property_local_codes(
     conn: &rusqlite::Connection,
     system_url: &str,
     canonical: &str,
 ) -> Vec<String> {
-    let mut codes: Vec<String> = vec![canonical.to_string()];
     let sql = format!(
-        "SELECT resource_json FROM code_systems WHERE url = ?1 ORDER BY {} LIMIT 1",
+        "SELECT json_extract(resource_json, '$.property') FROM code_systems \
+         WHERE url = ?1 ORDER BY {} LIMIT 1",
         crate::backends::cs_precedence_order_by("code_systems")
     );
-    let resource_json: Option<String> = conn
+    let declared: Option<serde_json::Value> = conn
         .query_row(&sql, rusqlite::params![system_url], |row| {
             row.get::<_, Option<String>>(0)
         })
         .ok()
-        .flatten();
-    let suffix = format!("#{canonical}");
-    if let Some(json) = resource_json {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
-            if let Some(props) = v.get("property").and_then(|p| p.as_array()) {
-                for p in props {
-                    let uri = p.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-                    if uri.ends_with(&suffix) || uri == canonical {
-                        if let Some(local_code) = p.get("code").and_then(|c| c.as_str()) {
-                            if !codes.iter().any(|c| c == local_code) {
-                                codes.push(local_code.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    codes
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok());
+    crate::backends::known_properties::local_property_codes(declared.as_ref(), canonical)
 }
 
 fn check_ancestor(
