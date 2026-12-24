@@ -124,6 +124,18 @@ async fn the_check_costs_a_bounded_number_of_statements() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn names_in_the_request_do_not_weaken_the_check() {
+    let app = App::new();
+    let index = app.index.clone();
+    modifier_scenarios::names_in_the_request_do_not_weaken_the_check(
+        &app.router,
+        "http://example.org/j",
+        &move || index.get().map(|i| i.remembered_size()).unwrap_or_default(),
+    )
+    .await;
+}
+
 /// A database written before the `use_refusal` column existed is assessed
 /// when it is opened.
 #[tokio::test(flavor = "multi_thread")]

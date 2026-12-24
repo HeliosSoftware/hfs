@@ -473,6 +473,15 @@ impl TestAppPg {
         self.refused_index.statement_counts()
     }
 
+    /// `(entries, bytes)` the backend remembers about the URLs requests
+    /// named, see `helios_hts::modifiers::RefusedIndex::remembered_size`.
+    pub fn refused_index_memo(&self) -> (usize, usize) {
+        self.refused_index
+            .get()
+            .map(|index| index.remembered_size())
+            .unwrap_or_default()
+    }
+
     /// The router, for scenarios shared with the SQLite tests.
     pub fn router(&self) -> &Router {
         &self.router

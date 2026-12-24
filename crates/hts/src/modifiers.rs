@@ -86,17 +86,30 @@ pub const UNDERSTOOD_MODIFIER_EXTENSIONS: &[&str] = &[];
 pub const UNDERSTOOD_IMPLICIT_RULES: &[&str] =
     &["https://hl7.org/fhir/implicit-rules/omitted-mandatory-interversion-code"];
 
-/// Most canonical URLs one request is followed through, from the stored
-/// ValueSets it names to what they reference. Past it references are not
-/// followed further.
+/// Most stored ValueSets one request is followed through. Only ValueSets
+/// the store holds count, not the URLs a request names. A request that
+/// reaches more is refused as too costly: answering it would use content
+/// nobody checked.
 pub const MAX_FOLLOWED_VALUE_SETS: usize = 10_000;
 
 /// Most rounds of following: the depth of ValueSet-includes-ValueSet chains
-/// that is still checked.
+/// that is checked. Deeper levels are not looked at, and need not be: the
+/// expander stops following imports long before (four levels down, six on
+/// SQLite), so nothing at level 33 is ever used.
 pub const MAX_REFERENCE_DEPTH: usize = 32;
 
-/// Most stored ValueSets a [`RefusedIndex`] remembers the references of.
-pub const MAX_REMEMBERED_VALUE_SETS: usize = 20_000;
+/// Most bytes a [`RefusedIndex`] keeps of what it remembers about the URLs
+/// requests have named (keys, references and a fixed charge per entry).
+/// Reaching it empties the memo.
+pub const MAX_REMEMBERED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Longest URL the memo keeps an answer for. A canonical is far shorter;
+/// longer names come from requests and are asked for again each time.
+pub const MAX_REMEMBERED_URL_BYTES: usize = 2048;
+
+/// What one memo entry is charged on top of its strings: the map slot and
+/// the allocations' headers, rounded up.
+const REMEMBERED_ENTRY_OVERHEAD: usize = 96;
 
 /// Why a resource cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,10 +552,42 @@ pub struct RefusedResource {
 /// a ValueSet to a refused resource costs a statement only the first time.
 /// Both parts live and die together: a backend drops the whole index after a
 /// write.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RefusedIndex {
     by_url: HashMap<String, Vec<RefusedResource>>,
-    references: RwLock<HashMap<String, Arc<[String]>>>,
+    references: RwLock<Memo>,
+    memo_budget: usize,
+}
+
+impl Default for RefusedIndex {
+    fn default() -> Self {
+        Self {
+            by_url: HashMap::new(),
+            references: RwLock::default(),
+            memo_budget: MAX_REMEMBERED_BYTES,
+        }
+    }
+}
+
+/// What the stored ValueSets at one URL reference; `None` when the store
+/// holds no ValueSet at that URL.
+type StoredReferences = Option<Arc<[String]>>;
+
+/// The remembered answers and what they are charged.
+#[derive(Debug, Default)]
+struct Memo {
+    entries: HashMap<String, StoredReferences>,
+    bytes: usize,
+}
+
+/// What an entry is charged against the memo's budget.
+fn remembered_bytes(url: &str, references: &StoredReferences) -> usize {
+    let strings: usize = references
+        .iter()
+        .flat_map(|references| references.iter())
+        .map(|reference| reference.len() + std::mem::size_of::<String>())
+        .sum();
+    REMEMBERED_ENTRY_OVERHEAD + url.len() + strings
 }
 
 impl RefusedIndex {
@@ -580,22 +625,44 @@ impl RefusedIndex {
         })
     }
 
-    /// What the stored ValueSets at `url` reference, if a request has asked
-    /// before. Empty for a URL that is no stored ValueSet.
-    pub fn remembered(&self, url: &str) -> Option<Arc<[String]>> {
-        self.references.read().ok()?.get(url).cloned()
+    /// What a request found out about `url` before, if the memo still has
+    /// it. The memo is a cache that may lose any entry at any time: nothing
+    /// may depend on finding here what it stored.
+    fn remembered(&self, url: &str) -> Option<StoredReferences> {
+        self.references.read().ok()?.entries.get(url).cloned()
     }
 
-    /// Keeps what the stored ValueSets at `url` reference. The memo is
-    /// emptied when it reaches [`MAX_REMEMBERED_VALUE_SETS`]: request URLs
-    /// decide its keys.
-    pub fn remember(&self, url: String, references: Vec<String>) {
-        if let Ok(mut memo) = self.references.write() {
-            if memo.len() >= MAX_REMEMBERED_VALUE_SETS {
-                memo.clear();
-            }
-            memo.insert(url, references.into());
+    /// Keeps what the stored ValueSets at `url` reference.
+    ///
+    /// Requests choose the URLs, so what is kept is bounded in bytes whatever
+    /// they send: a URL over [`MAX_REMEMBERED_URL_BYTES`], or an entry over an
+    /// eighth of the budget, is not kept, and the memo is emptied when the
+    /// next entry would take it past its budget ([`MAX_REMEMBERED_BYTES`]).
+    fn remember(&self, url: &str, references: &StoredReferences) {
+        let bytes = remembered_bytes(url, references);
+        if url.len() > MAX_REMEMBERED_URL_BYTES || bytes > self.memo_budget / 8 {
+            return;
         }
+        let Ok(mut memo) = self.references.write() else {
+            return;
+        };
+        if memo.entries.contains_key(url) {
+            return;
+        }
+        if memo.bytes + bytes > self.memo_budget {
+            // Dropped whole, so the allocation goes back too.
+            *memo = Memo::default();
+        }
+        memo.bytes += bytes;
+        memo.entries.insert(url.to_string(), references.clone());
+    }
+
+    /// (entries, bytes charged) of the memo.
+    pub fn remembered_size(&self) -> (usize, usize) {
+        self.references
+            .read()
+            .map(|memo| (memo.entries.len(), memo.bytes))
+            .unwrap_or_default()
     }
 }
 
@@ -898,46 +965,89 @@ pub async fn ensure_request_usable<B: TerminologyBackend>(
 
 /// Follows the stored ValueSets among `named` through what they reference,
 /// and refuses when a refused CodeSystem or ValueSet is reached.
-///
-/// One statement per round reads what all the ValueSets of that round
-/// reference, unless the index remembers them; rounds are bounded by
-/// [`MAX_REFERENCE_DEPTH`] and the ValueSets by [`MAX_FOLLOWED_VALUE_SETS`],
-/// past which references are not followed further.
 async fn follow_stored_value_sets<B: TerminologyBackend>(
     backend: &B,
     ctx: &TenantContext,
     stored: &RefusedIndex,
     named: Vec<String>,
 ) -> Result<(), HtsError> {
+    follow_references(stored, named, |urls| async move {
+        backend.value_set_references(ctx, &urls).await
+    })
+    .await
+}
+
+/// The walk of [`follow_stored_value_sets`], with `fetch` reading what the
+/// stored ValueSets at a list of URLs reference (a URL that is no stored
+/// ValueSet is left out of its answer).
+///
+/// One `fetch` per round asks for all URLs of the round the memo of `stored`
+/// does not know. What was learned is kept for this request in a map of its
+/// own: the memo is shared and lossy, and an answer it dropped must never
+/// read as "references nothing".
+///
+/// ## Errors
+///
+/// [`HtsError::UnknownModifier`] when a refused resource is reached;
+/// [`HtsError::TooCostly`] when the request reaches more than
+/// [`MAX_FOLLOWED_VALUE_SETS`] stored ValueSets, because going on would
+/// answer from content that was not checked. Chains are followed for
+/// [`MAX_REFERENCE_DEPTH`] rounds, see there for why that is enough.
+async fn follow_references<F, Fut>(
+    stored: &RefusedIndex,
+    named: Vec<String>,
+    mut fetch: F,
+) -> Result<(), HtsError>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<HashMap<String, Vec<String>>, HtsError>>,
+{
     let mut visited: HashSet<String> = named.iter().cloned().collect();
     let mut frontier = named;
+    let mut followed = 0usize;
     for _ in 0..MAX_REFERENCE_DEPTH {
         if frontier.is_empty() {
             break;
         }
-        let unknown: Vec<String> = frontier
-            .iter()
-            .filter(|url| stored.remembered(url).is_none())
-            .cloned()
-            .collect();
+        // This round's answers, for this request only.
+        let mut known: HashMap<String, StoredReferences> = HashMap::new();
+        let mut unknown: Vec<String> = Vec::new();
+        for url in &frontier {
+            match stored.remembered(url) {
+                Some(references) => {
+                    known.insert(url.clone(), references);
+                }
+                None => unknown.push(url.clone()),
+            }
+        }
         if !unknown.is_empty() {
-            let mut fetched = backend.value_set_references(ctx, &unknown).await?;
+            let mut fetched = fetch(unknown.clone()).await?;
             for url in unknown {
-                let references = fetched.remove(&url).unwrap_or_default();
-                stored.remember(url, references);
+                let references: StoredReferences = fetched.remove(&url).map(Arc::from);
+                stored.remember(&url, &references);
+                known.insert(url, references);
             }
         }
         let mut next = Vec::new();
         for url in &frontier {
-            let Some(references) = stored.remembered(url) else {
+            let Some(Some(references)) = known.get(url) else {
                 continue;
             };
+            followed += 1;
+            if followed > MAX_FOLLOWED_VALUE_SETS {
+                return Err(HtsError::TooCostly(format!(
+                    "The request reaches more than {MAX_FOLLOWED_VALUE_SETS} stored value sets \
+                     through the value sets it names, which is more than the server checks for \
+                     modifier extensions and implicit rules it does not understand, so it \
+                     cannot be answered"
+                )));
+            }
             for reference in references.iter() {
                 if let Some(entry) = stored.refused_dependency(reference) {
                     return Err((*entry.refusal).clone().into());
                 }
                 let base = canonical_base(reference);
-                if visited.len() < MAX_FOLLOWED_VALUE_SETS && !visited.contains(base) {
+                if !visited.contains(base) {
                     visited.insert(base.to_string());
                     next.push(base.to_string());
                 }
@@ -1501,22 +1611,163 @@ mod tests {
         assert!(index.refused_dependency("http://example.org/c").is_none());
     }
 
-    #[test]
-    fn the_index_remembers_references_up_to_its_bound() {
-        let index = stored_index();
-        assert!(index.remembered("http://example.org/vs").is_none());
-        index.remember(
-            "http://example.org/vs".into(),
-            vec!["http://example.org/cs".into()],
-        );
-        assert_eq!(
-            index.remembered("http://example.org/vs").as_deref(),
-            Some(&["http://example.org/cs".to_string()][..])
-        );
-        for n in 0..MAX_REMEMBERED_VALUE_SETS {
-            index.remember(format!("http://example.org/vs/{n}"), Vec::new());
+    fn small_memo(budget: usize) -> RefusedIndex {
+        RefusedIndex {
+            memo_budget: budget,
+            ..stored_index()
         }
-        assert!(index.references.read().unwrap().len() <= MAX_REMEMBERED_VALUE_SETS);
+    }
+
+    /// What the test store answers a round with.
+    type Fetched = std::future::Ready<Result<HashMap<String, Vec<String>>, HtsError>>;
+
+    /// A store for [`follow_references`]: URL to references, counting calls.
+    fn store<'a>(
+        value_sets: &'a HashMap<String, Vec<String>>,
+        calls: &'a std::cell::Cell<usize>,
+    ) -> impl FnMut(Vec<String>) -> Fetched + 'a {
+        move |urls| {
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok(urls
+                .into_iter()
+                .filter_map(|url| value_sets.get(&url).map(|refs| (url, refs.clone())))
+                .collect()))
+        }
+    }
+
+    fn chain_to_the_refused_code_system() -> HashMap<String, Vec<String>> {
+        HashMap::from([
+            (
+                "http://example.org/vs/a".to_string(),
+                vec!["http://example.org/vs/b|1".to_string()],
+            ),
+            (
+                "http://example.org/vs/b".to_string(),
+                vec!["http://example.org/vs/c".to_string()],
+            ),
+            (
+                "http://example.org/vs/c".to_string(),
+                vec!["http://example.org/cs".to_string()],
+            ),
+            (
+                "http://example.org/vs/clean".to_string(),
+                vec!["http://example.org/other".to_string()],
+            ),
+        ])
+    }
+
+    fn is_refused(result: &Result<(), HtsError>) -> bool {
+        matches!(result, Err(HtsError::UnknownModifier(..)))
+    }
+
+    #[tokio::test]
+    async fn the_memo_answers_again_and_is_bounded_in_bytes() {
+        let value_sets = chain_to_the_refused_code_system();
+        let calls = std::cell::Cell::new(0);
+        let index = stored_index();
+        let clean = vec!["http://example.org/vs/clean".to_string()];
+        assert!(
+            follow_references(&index, clean.clone(), store(&value_sets, &calls))
+                .await
+                .is_ok()
+        );
+        let asked = calls.get();
+        assert!(asked >= 1);
+        assert!(
+            follow_references(&index, clean, store(&value_sets, &calls))
+                .await
+                .is_ok()
+        );
+        assert_eq!(calls.get(), asked, "the second request reads the memo");
+
+        // Names a request chooses: long ones are not kept, and many distinct
+        // ones never take the memo past its budget.
+        let budget = 64 * 1024;
+        let index = small_memo(budget);
+        index.remember(&"x".repeat(MAX_REMEMBERED_URL_BYTES + 1), &None);
+        assert_eq!(index.remembered_size(), (0, 0));
+        let wide: StoredReferences = Some(vec!["r".repeat(budget / 8)].into());
+        index.remember("http://example.org/wide", &wide);
+        assert_eq!(index.remembered_size(), (0, 0));
+        let mut most = 0;
+        for n in 0..5_000 {
+            index.remember(
+                &format!("http://example.org/{n}/{}", "n".repeat(1500)),
+                &None,
+            );
+            let (entries, bytes) = index.remembered_size();
+            assert!(bytes <= budget, "{bytes} bytes");
+            assert!(entries * 1500 <= bytes);
+            most = most.max(entries);
+        }
+        assert!(most > 1 && most < 5_000);
+    }
+
+    #[tokio::test]
+    async fn an_answer_the_memo_dropped_is_not_read_as_no_references() {
+        let value_sets = chain_to_the_refused_code_system();
+        let calls = std::cell::Cell::new(0);
+        // A memo with room for a handful of entries: every round of the
+        // request below overflows it and loses what the request just stored.
+        let index = small_memo(8 * 200);
+        let mut named = vec!["http://example.org/vs/a".to_string()];
+        named.extend((0..500).map(|n| format!("http://example.org/unrelated/{n}")));
+        let result = follow_references(&index, named.clone(), store(&value_sets, &calls)).await;
+        assert!(is_refused(&result), "{result:?}");
+
+        // And when another task empties the memo between the rounds.
+        let index = small_memo(MAX_REMEMBERED_BYTES);
+        let result = follow_references(&index, named, |urls| {
+            if let Ok(mut memo) = index.references.write() {
+                *memo = Memo::default();
+            }
+            store(&value_sets, &calls)(urls)
+        })
+        .await;
+        assert!(is_refused(&result), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn names_of_the_request_do_not_use_up_the_budget_and_the_budget_fails_closed() {
+        let mut value_sets = chain_to_the_refused_code_system();
+        let calls = std::cell::Cell::new(0);
+        // More unrelated names than the budget of followed ValueSets.
+        let mut named: Vec<String> = (0..MAX_FOLLOWED_VALUE_SETS + 50)
+            .map(|n| format!("http://example.org/unrelated/{n}"))
+            .collect();
+        named.push("http://example.org/vs/a".to_string());
+        let index = stored_index();
+        let result = follow_references(&index, named, store(&value_sets, &calls)).await;
+        assert!(is_refused(&result), "{result:?}");
+
+        // A ValueSet that imports more stored ValueSets than are followed,
+        // the refused chain last: refused as too costly, not answered.
+        let mut imports: Vec<String> = (0..MAX_FOLLOWED_VALUE_SETS)
+            .map(|n| format!("http://example.org/many/{n}"))
+            .collect();
+        for url in &imports {
+            value_sets.insert(url.clone(), Vec::new());
+        }
+        imports.push("http://example.org/vs/a".to_string());
+        value_sets.insert("http://example.org/vs/huge".to_string(), imports);
+        let index = stored_index();
+        let named = vec!["http://example.org/vs/huge".to_string()];
+        let result = follow_references(&index, named.clone(), store(&value_sets, &calls)).await;
+        assert!(matches!(result, Err(HtsError::TooCostly(_))), "{result:?}");
+        // The same from the memo.
+        let result = follow_references(&index, named, store(&value_sets, &calls)).await;
+        assert!(matches!(result, Err(HtsError::TooCostly(_))), "{result:?}");
+
+        // Just inside the budget, everything is followed.
+        let within: Vec<String> = (0..MAX_FOLLOWED_VALUE_SETS - 5)
+            .map(|n| format!("http://example.org/many/{n}"))
+            .chain(["http://example.org/vs/a".to_string()])
+            .collect();
+        value_sets.insert("http://example.org/vs/large".to_string(), within);
+        let index = stored_index();
+        let named = vec!["http://example.org/vs/large".to_string()];
+        let result = follow_references(&index, named, store(&value_sets, &calls)).await;
+        assert!(is_refused(&result), "{result:?}");
     }
 
     #[test]

@@ -899,3 +899,128 @@ pub async fn a_refused_global_supplement_is_left_out(router: &Router, ns: &str) 
         UNKNOWN,
     );
 }
+
+/// What a request sends cannot talk the check out of following a stored
+/// ValueSet to a refused resource: not thousands of other names, and not
+/// names long enough to fill what the server remembers. `memo` reads the
+/// `(entries, bytes)` the backend remembers about named URLs.
+pub async fn names_in_the_request_do_not_weaken_the_check(
+    router: &Router,
+    ns: &str,
+    memo: &(dyn Fn() -> (usize, usize) + Sync),
+) {
+    let cs = format!("{ns}/cs");
+    let level = |n: usize| format!("{ns}/level-{n}");
+    let mut refused = code_system(&cs);
+    refused["implicitRules"] = json!(RULES);
+    let (status, body) = post(
+        router,
+        "/import",
+        &bundle(&[
+            refused,
+            value_set(&level(0), json!({"system": cs})),
+            value_set(&level(1), json!({"valueSet": [level(0)]})),
+            value_set(&level(2), json!({"valueSet": [level(1)]})),
+        ]),
+    )
+    .await;
+    assert!(status.is_success(), "import: {status} {body}");
+    let message_id = "CODESYSTEM_IMPLICIT_RULES_UNKNOWN";
+    let path = "CodeSystem.implicitRules";
+
+    // More names than the check follows stored ValueSets, before and after
+    // the one that matters, as strings and as URIs.
+    for (count, key, first) in [
+        (20_050, "valueString", true),
+        (20_050, "valueString", false),
+        (10_050, "valueUri", true),
+        (40_050, "valueString", false),
+    ] {
+        let mut parameter: Vec<Value> = (0..count)
+            .map(|n| json!({"name": "system-version", key: format!("http://d{count}.example/{n}|1")}))
+            .collect();
+        let target = json!({"name": "url", "valueUri": level(if first { 0 } else { 2 })});
+        if first {
+            parameter.insert(0, target);
+        } else {
+            parameter.push(target);
+        }
+        let expand = json!({"resourceType": "Parameters", "parameter": parameter});
+        assert_refused(
+            &post(router, "/ValueSet/$expand", &expand).await,
+            message_id,
+            path,
+            RULES,
+        );
+    }
+    // The same in an inline ValueSet that imports the stored one.
+    let mut include: Vec<Value> = (0..9_999)
+        .map(|n| json!({"system": format!("http://i.example/{n}"), "concept": [{"code": "z"}]}))
+        .collect();
+    include.push(json!({"valueSet": [level(2)]}));
+    let mut inline = value_set(&format!("{ns}/inline"), json!({}));
+    inline["compose"]["include"] = json!(include);
+    let expand = json!({"resourceType": "Parameters", "parameter": [
+        {"name": "valueSet", "resource": inline}
+    ]});
+    assert_refused(
+        &post(router, "/ValueSet/$expand", &expand).await,
+        message_id,
+        path,
+        RULES,
+    );
+
+    // Long names are not kept, and what is kept stays within its bound.
+    for request in 0..4 {
+        let include: Vec<Value> = (0..12)
+            .map(|n| {
+                let system = format!("http://m.example/{request}-{n}-{}", "x".repeat(300_000));
+                json!({"system": system, "concept": [{"code": "z"}]})
+            })
+            .collect();
+        let mut inline = value_set(&format!("{ns}/long"), json!({}));
+        inline["compose"]["include"] = json!(include);
+        let expand = json!({"resourceType": "Parameters", "parameter": [
+            {"name": "valueSet", "resource": inline}
+        ]});
+        let (status, body) = post(router, "/ValueSet/$expand", &expand).await;
+        assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let (_, bytes) = memo();
+        assert!(
+            bytes <= helios_hts::modifiers::MAX_REMEMBERED_BYTES,
+            "{bytes} bytes remembered"
+        );
+    }
+    let (entries, bytes) = memo();
+    assert!(
+        bytes < entries * 4096 + 1,
+        "{entries} entries, {bytes} bytes"
+    );
+
+    // While other requests keep naming new URLs, a plain request is refused
+    // every time.
+    let flood = {
+        let router = router.clone();
+        let url = level(2);
+        tokio::spawn(async move {
+            for round in 0..30 {
+                let mut parameter: Vec<Value> = (0..5_000)
+                    .map(|n| {
+                        json!({"name": "system-version",
+                                    "valueString": format!("http://f{round}.example/{n}|1")})
+                    })
+                    .collect();
+                parameter.push(json!({"name": "url", "valueUri": url}));
+                let expand = json!({"resourceType": "Parameters", "parameter": parameter});
+                let (status, _) = post(&router, "/ValueSet/$expand", &expand).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            }
+        })
+    };
+    let query = format!("/ValueSet/$expand?url={}", level(2));
+    while !flood.is_finished() {
+        let (status, body) = call(router, "GET", &query, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    flood.await.unwrap();
+}

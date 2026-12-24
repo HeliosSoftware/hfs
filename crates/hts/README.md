@@ -616,8 +616,11 @@ What counts as use:
 - What a stored ValueSet the request names references in turn: the systems
   and value sets of its `compose`, and the canonicals of its root extensions,
   such as the supplement a `valueset-supplement` extension requires. The
-  references are followed from ValueSet to ValueSet, up to 32 levels and
-  10,000 value sets per request; past that they are not followed further.
+  references are followed from ValueSet to ValueSet for 32 levels, far more
+  than an expansion follows imports. A request that reaches more than 10,000
+  stored value sets this way is refused with 422 `too-costly`, because it
+  could not be checked; the names a request sends do not count, only value
+  sets the store holds.
 
 A parameter carries a canonical when its value is a `valueUri`,
 `valueCanonical` or `valueUrl`, a `Coding` or `CodeableConcept` (its
@@ -663,8 +666,11 @@ store is refused, a request runs no other statement for the check. Once
 something is, a request also asks what the stored ValueSets it names
 reference: one statement per level of ValueSets, whatever the number of
 refused resources or of ValueSets that depend on them. The answers are kept
-until the next write (up to 20,000 ValueSets), so a repeated request runs
-none. Like the other in-process caches, the index of one server does not see
+until the next write, so a repeated request runs none. What is kept is
+bounded at 8 MiB per server whatever requests send: a name longer than 2 KB
+is not kept, and the memo is emptied when it is full. It is only a cache;
+a request never depends on finding in it what it or another request put
+there. Like the other in-process caches, the index of one server does not see
 a write made through another process until that server writes or restarts.
 
 First start after the upgrade. A database from before the `use_refusal`

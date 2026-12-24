@@ -1916,6 +1916,17 @@ async fn modifier_the_check_costs_a_bounded_number_of_statements() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_names_in_the_request_do_not_weaken_the_check() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::names_in_the_request_do_not_weaken_the_check(
+        app.router(),
+        "http://pg-modifiers.example/names",
+        &|| app.refused_index_memo(),
+    )
+    .await;
+}
+
 /// A database written before the `use_refusal` column existed is assessed
 /// when a server opens it.
 #[tokio::test(flavor = "multi_thread")]
