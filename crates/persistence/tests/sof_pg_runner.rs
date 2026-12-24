@@ -7196,6 +7196,7 @@ mod total_order_acceptance {
                     materialize_expensive_join_ctes: false,
                     decorrelate_select_subqueries: false,
                     eager_agg_schemas: Some(&leaf_schemas),
+                    declared_labels: None,
                 },
             ) && prep.statement.contains("__sof_ea_g")
             {

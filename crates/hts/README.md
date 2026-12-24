@@ -415,7 +415,7 @@ Options:
       --max-expansion-size <N>     Max codes in a ValueSet expansion [env: HTS_MAX_EXPANSION_SIZE=]
                                    [default: 3500]
       --max-compose-rows <N>       Max rows read to evaluate a ValueSet [env: HTS_MAX_COMPOSE_ROWS=]
-                                   [default: 2000000]
+                                   [default: 3000000]
       --api-token <API_TOKEN>      Shared bearer token for the routes that change content
                                    [env: HTS_API_TOKEN]
   -h, --help                       Print help
@@ -441,7 +441,7 @@ Options:
 | `HTS_MAX_SEARCH_PAGE_BYTES` | 10485760 | Max size in bytes of the entries on one search page (`GET /CodeSystem`, `/ValueSet`, `/ConceptMap`). A page that would exceed it ends early, with fewer entries than `_count`, and carries a `next` link for the rest. A page always holds at least one entry, so a single resource larger than the limit is still returned, alone. |
 | `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. With a text `filter` the limit applies to the codes that it leaves. The answer does not depend on what earlier requests left in a cache. A request that sets `count` is served a page instead: the total is not checked, and a `count` above the limit in force for the request is lowered to it (`expansion.parameter` reports the page size served). On SQLite a page of a text `filter` that matches very many codes may come without `expansion.total`, because the matches were not all read. No code is left out: later pages read further, and `count=0` returns the exact total. Value sets made only of subtrees (every `include` has one filter, `is-a`, `descendent-of`, `<< X` or `< X`) always have the total. A tree (`hierarchical=true`) expansion ignores `count` and is always checked. A tree lists a concept under each of its parents, so it can hold more entries than `expansion.total` reports; the limit applies to the entries of the tree as well as to the total. |
 | `HTS_MAX_EXPANSION_SIZE_CEILING` | 100000 | Largest value a request may set the limit to through the `X-TOO-COSTLY-THRESHOLD` header. The header lowers the limit for its own request or raises it up to this ceiling, never beyond. A ceiling below `HTS_MAX_EXPANSION_SIZE` is treated as `HTS_MAX_EXPANSION_SIZE`, with a warning at startup. The built-in web UI offers thresholds up to this value. |
-| `HTS_MAX_COMPOSE_ROWS` | 2000000 | Most rows one evaluation of a ValueSet may read across the `include`, `exclude` and `valueSet` clauses of its `compose`, with or without `count`. Past it the request returns HTTP 422 with issue code `too-costly`. See [Request Limits](#request-limits) for what counts. |
+| `HTS_MAX_COMPOSE_ROWS` | 3000000 | Most rows one evaluation of a ValueSet may read across the `include`, `exclude` and `valueSet` clauses of its `compose`, with or without `count`. Past it the request returns HTTP 422 with issue code `too-costly`. See [Request Limits](#request-limits) for what counts. |
 | `HTS_BOOTSTRAP_DIR` | (none) | Directory of terminology files synchronized into the database on startup. The Docker image sets this to `/app/terminology-data`. |
 | `HTS_BOOTSTRAP_BATCH_SIZE` | 5000 | Concepts per import batch during bootstrap sync. Larger batches amortize per-batch transaction/bookkeeping overhead for big terminologies (SNOMED CT, LOINC) at the cost of peak memory. |
 | `HTS_IMPORT_LANGUAGES` | (all) | Comma-separated BCP-47 tags restricting which translation languages are imported from multilingual distributions (SNOMED RF2 descriptions, LOINC linguistic variants), e.g. `de,fr-FR`. Matching is BCP-47-aware and *best-tier*: a specific `es-ES` imports only `es-ES` (not the siblings `es-AR`/`es-MX`), while a bare `es` imports every `es-*`. English is always retained. Also available as `--languages` on `hts import`. Changing it re-triggers bootstrap imports of affected files. |
@@ -450,16 +450,27 @@ Options:
 
 A terminology operation (`$lookup`, `$validate-code`, `$expand`, `$subsumes`,
 `$translate`, `$closure`, `$batch-validate-code`) is refused with `400` when a
-parameter name or a scalar parameter value is longer than 8192 bytes. This
-limit is fixed. It applies to POST bodies and query strings, and to the
-strings inside a `valueCoding` or `valueCodeableConcept`. Inline resources
-(`valueSet`, `tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a
-VCL implicit ValueSet `url` has its own limit (see
+parameter name or a scalar parameter value is longer than 8192 bytes; a number
+counts with every digit it is written with. This limit is fixed. It applies to
+POST bodies and query strings, and to the strings and numbers inside a
+`valueCoding`, `valueCodeableConcept` or `part`. Inline resources (`valueSet`,
+`tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a VCL implicit
+ValueSet `url` has its own limit (see
 [Expand a VCL expression](#expand-a-vcl-expression)).
+
+These operations also refuse with `400` a `valueInteger`, `valueBoolean` or
+`valueDecimal` that carries an array or an object. A JSON string there is read
+as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 
 <a id="closure-limits"></a>A `ConceptMap/$closure` request may carry at most 1000 `concept` parameters, and its answer may hold at most 50,000 `target` entries over all code systems; more of either is refused with `422` and an OperationOutcome with code `too-costly`. The answer is kept as positions among the input codes and written once into the response buffer, rather than built as a JSON tree first.
 
 At most 8 answers are built at once, on either backend. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. A request refused for its size or for a malformed body does not take a slot. These limits are fixed.
+
+<a id="request-work-limits"></a>A small request can ask for far more work than its size suggests. Three more fixed limits bound that; past any of them the request is refused with `422` and an OperationOutcome with code `too-costly`:
+
+- Expanding one ValueSet compose may gather at most 3,000,000 codes, counted over every `include`, `exclude` and `valueSet` entry, the nested ones included. A `valueSet` reference repeated within one compose is expanded once: its codes count when they are gathered, and again for each further clause that uses it. Resolving a reference and reading a large compose count too, as a few hundred codes at most in ordinary use. The hierarchy terms of one compose are limited to 1024 on either backend.
+- `$expand` repeats at most 64 MiB of `compose.include[].concept[]` designations and extensions on the expansion. The first copy of each listed concept does not count, so a compose that gives each code once never reaches the limit.
+- In `$batch-validate-code` and in the validation of a CodeableConcept, the number of `validation` entries (or codings) times the size of the parameters they all share may be at most 256 MiB. With 1 KiB of shared parameters that is 262,144 codes. The number of `validation` entries, or of `entry` elements in a batch Bundle, has no limit of its own.
 
 Request bodies sent with `Content-Encoding: gzip` (also `deflate`, `br`,
 `zstd`) are decompressed transparently; unsupported encodings are rejected
@@ -931,11 +942,10 @@ curl -G http://localhost:8090/ValueSet/\$expand \
 
 These apply to any `compose`, whether it comes from VCL, an inline ValueSet or a stored one:
 
-- Evaluating one ValueSet may read at most `HTS_MAX_COMPOSE_ROWS` rows (default 2,000,000) across its `include`, `exclude` and referenced value sets; beyond that the answer is 422 `too-costly`, with or without `count`. The set read for each `filter` counts, not only what is left once all of them are combined, and a clause that matches nothing counts as one row.
+- Evaluating one ValueSet may read at most `HTS_MAX_COMPOSE_ROWS` rows (default 3,000,000) across its `include`, `exclude` and referenced value sets; beyond that the answer is 422 `too-costly`, with or without `count`. The set read for each `filter` counts, not only what is left once all of them are combined, and a clause that matches nothing counts as one row.
 - A value set referenced several times in one evaluation is read, and counted, once. The rows its later uses add are held to the same number separately.
 - `$validate-code` and `$batch-validate-code` may evaluate several value sets for one request. Together they may read 10 times `HTS_MAX_COMPOSE_ROWS`. A stored ValueSet that several of them use is loaded and counted once per request, as long as those kept for the request hold at most `HTS_MAX_COMPOSE_ROWS` rows together.
 - `$batch-validate-code` evaluates the ValueSet of the batch once for all the items that use it. When that is too costly, each of those items reports it (issue code `too-costly`); an item with a `url` or `valueSet` of its own is still answered, until the total above is spent.
-- `$batch-validate-code` accepts at most 10,000 `validation` parameters (400 beyond).
 
 On PostgreSQL evaluated value sets are kept in memory, so that later pages and text filters over the same set do not evaluate it again. They hold at most 2,000,000 rows together, and one inline `compose` at most 1,000,000; a new set takes the place of those used longest ago. Both numbers are fixed: `HTS_MAX_COMPOSE_ROWS` does not change them. All callers share this memory: one that expands many or large sets can displace the sets of others, whose next request is then slower but gets the same answer. A text `filter` over a set of more than 10,000 codes, kept or not, runs in one of 8 slots of its own; one that finds no free slot within 5 seconds is answered 503 with `Retry-After`. The filter of a tree runs in the slot of its expansion instead.
 
@@ -1088,7 +1098,7 @@ Owned by [SNOMED International](https://www.snomed.org) and licensed under the [
 - **United States:** Register at [nlm.nih.gov/healthit/snomedct](https://www.nlm.nih.gov/healthit/snomedct/index.html)
 - **Other member countries:** Register via [MLDS](https://mlds.ihtsdotools.org/) or your [National Release Center](https://www.snomed.org/snomed-ct/get-snomed)
 
-Download the **Snapshot** ZIP (not Full or Delta) - it contains the current state of all concepts without historical versions.
+Download the **Snapshot** ZIP (not Full or Delta) - it contains the current state of all concepts without historical versions. A ZIP that also contains Full or Delta files is fine: the Snapshot files are used. A ZIP without Snapshot files is refused: from Full files, retired relationships would be imported as current, and Delta files hold only what changed in the release.
 
 ```bash
 hts import ./SnomedCT_InternationalRF2_PRODUCTION_20250901T120000Z.zip --format snomed-rf2
@@ -1143,13 +1153,43 @@ kept side by side, even when two editions share a release date.
 
 HTS reads the edition from the archive's Module Dependency reference set. The
 edition is the most dependent extension module, for example `83821000000107`
-for the UK Edition and `449081005` for the Spanish Edition. A module that only
+for the UK Edition and `11000274103` for the German Edition. A module that only
 accompanies a published edition, such as the ICD-10-CM map module of the US
-Edition, is not taken for the edition. A release without extension modules is
-the International Edition (`900000000000207008`), whatever its files are
-called. If the reference set is missing or leaves several modules, the module
-that owns the most active concepts and descriptions is taken, with preference
-for the published editions.
+Edition, is not taken for the edition. If the reference set is missing, names
+no extension module or leaves several, the extension module that owns the most
+active concepts and descriptions is taken, with preference for the published
+editions. A release without extension content is the International Edition
+(`900000000000207008`), whatever its files are called.
+
+The published editions that HTS knows are listed in `src/snomed_edition.rs`.
+An edition that is not listed is detected too. Check it with `--dry-run` if its
+release carries further modules of the same publisher.
+
+Some publishers release only an extension, to be used together with an
+International release. The `SnomedCT_SpanishRelease-es` package is one: it has
+two concepts of its own, and its Spanish terms describe concepts that the
+archive does not hold. Name the archive of the base release with `--base`:
+
+```bash
+hts import ./SnomedCT_SpanishRelease-es_PRODUCTION_20261110T120000Z.zip \
+  --base ./SnomedCT_InternationalRF2_PRODUCTION_20261001T120000Z.zip \
+  --format snomed-rf2
+```
+
+The two are merged and stored as one complete edition, under the module and
+the release date of the extension; the Spanish one becomes
+`http://snomed.info/sct/449081005/version/20261110`. Of a component that both
+archives hold, the row with the later `effectiveTime` counts, so an extension
+can retire or change content of its base. HTS logs a warning when the base is
+not the International release that the extension names in its module
+dependencies. The merged edition is a full copy: the
+Spanish one takes about 3.9 GB in SQLite, and its import peaks at about 3.6 GB
+of memory.
+
+An extension imported without its base is stored with a warning, and holds only
+its own concepts. `--base` works for a single archive. The server's bootstrap
+directory and directory imports do not merge archives: leave the extension out
+of them, and import it with `hts import`.
 
 Run the import with `--dry-run` to see the version it would store. If the
 edition is wrong, give the module SCTID with `--edition`. For a directory, give
@@ -1167,6 +1207,12 @@ same kind of list. Correcting an edition imports the archive again and stores
 it under the right version, but does not remove the release stored under the
 wrong one: delete that CodeSystem. If the wrong version is also the version of
 an edition you use, import that edition's archive again afterwards.
+
+When an upgrade of HTS changes how editions are detected, the next startup
+checks each unchanged archive in the bootstrap directory once. If the version
+detected now is not stored, the archive is imported again and a warning names
+the version. The release stored under the old version stays: delete it as
+described above.
 
 A requested SNOMED CT version is resolved as follows. This applies to the
 `version` parameter of `$lookup`, `$validate-code` and `$subsumes`, and to
@@ -1187,7 +1233,8 @@ A database written by an earlier HTS stores each SNOMED CT release under its
 bare date. The first start of this version relabels those releases as
 International Edition releases, and logs a warning that names them. A
 national edition imported before then keeps the wrong label: delete it and
-import its archive again. ConceptMaps built from the association refsets keep
+import its archive again (an archive in the bootstrap directory is imported
+again by itself). ConceptMaps built from the association refsets keep
 their old version until SNOMED CT is imported again.
 
 When the requested `displayLanguage` has no designation in that version,

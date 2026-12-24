@@ -274,10 +274,10 @@ mod tests {
         for rows in [520_000, 390_000, 110_000, 100_000] {
             budget.charge(rows).unwrap();
         }
-        budget.charge(880_000).unwrap();
+        budget.charge(1_880_000).unwrap();
         let err = budget.charge(1).unwrap_err();
         assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}");
-        assert!(err.to_string().contains("2000000 codes"), "{err}");
+        assert!(err.to_string().contains("3000000 codes"), "{err}");
     }
 
     #[test]

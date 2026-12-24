@@ -76,16 +76,21 @@ pub enum PatchError {
     /// A JSON Patch `test` operation compared unequal (RFC 6902 §4.6). The
     /// document is well-formed and every path resolved; the resource is just
     /// not in the state the client expected.
-    #[error("Failed to apply JSON Patch: {message}")]
+    #[error("Failed to apply {format}: {message}")]
     TestFailed {
+        /// The format, as a client would name it (`JSON Patch`).
+        format: &'static str,
         /// Which operation failed, and where.
         message: String,
     },
 
-    /// A JSON Patch operation could not be carried out against this resource:
-    /// a path that does not resolve, a `move` into its own source.
-    #[error("Failed to apply JSON Patch: {message}")]
+    /// A JSON Patch or FHIRPath Patch operation could not be carried out
+    /// against this resource: a path that does not resolve, a `move` into its
+    /// own source, an `add` of an element that already exists.
+    #[error("Failed to apply {format}: {message}")]
     OperationFailed {
+        /// The format, as a client would name it (`FHIRPath Patch`).
+        format: &'static str,
         /// Which operation failed, and where.
         message: String,
     },
@@ -192,6 +197,7 @@ fn apply_json_patch(
     for (index, operation) in operations.iter().enumerate() {
         check_json_patch_operation(resource, operation, &mut allowance).map_err(|reason| {
             PatchError::OperationFailed {
+                format: "JSON Patch",
                 message: format!(
                     "operation '/{index}' failed at path '{}': {reason}",
                     operation.path()
@@ -202,8 +208,14 @@ fn apply_json_patch(
             e.operation = index;
             let message = e.to_string();
             match e.kind {
-                json_patch::PatchErrorKind::TestFailed => PatchError::TestFailed { message },
-                _ => PatchError::OperationFailed { message },
+                json_patch::PatchErrorKind::TestFailed => PatchError::TestFailed {
+                    format: "JSON Patch",
+                    message,
+                },
+                _ => PatchError::OperationFailed {
+                    format: "JSON Patch",
+                    message,
+                },
             }
         })?;
     }
@@ -417,6 +429,7 @@ fn malformed(message: impl Into<String>) -> PatchError {
 
 fn failed(message: impl Into<String>) -> PatchError {
     PatchError::OperationFailed {
+        format: "FHIRPath Patch",
         message: message.into(),
     }
 }
@@ -1451,7 +1464,7 @@ mod tests {
 
     fn refusal(patch: Value) -> String {
         match apply_patch(&patient(), &PatchFormat::JsonPatch(patch)) {
-            Err(PatchError::OperationFailed { message }) => message,
+            Err(PatchError::OperationFailed { message, .. }) => message,
             other => panic!("expected OperationFailed, got {other:?}"),
         }
     }
@@ -1609,7 +1622,7 @@ mod tests {
             ("replace", vec![value(rest + 3)]),
         ] {
             match apply(kind, &path, extra) {
-                Err(PatchError::OperationFailed { message }) => assert!(
+                Err(PatchError::OperationFailed { message, .. }) => assert!(
                     message.contains("nested more than 127 levels deep"),
                     "{kind}: {message}"
                 ),
@@ -1692,6 +1705,55 @@ mod tests {
 
     fn operations(operations: Vec<Value>) -> Value {
         json!({"resourceType":"Parameters","parameter":operations})
+    }
+
+    /// A failure names the format the client sent, not always JSON Patch
+    /// (#4073).
+    #[cfg(feature = "R4")]
+    #[test]
+    fn a_failure_names_the_format_that_was_sent() {
+        let json_patch = [
+            json!([{"op": "test", "path": "/active", "value": true}]),
+            json!([{"op": "replace", "path": "/nope/deeper", "value": 1}]),
+        ];
+        for document in json_patch {
+            let err = apply_patch(&patient(), &PatchFormat::JsonPatch(document.clone()))
+                .expect_err("the JSON Patch cannot apply");
+            assert!(
+                err.to_string().starts_with("Failed to apply JSON Patch: "),
+                "{document}: {err}"
+            );
+        }
+
+        let add_existing = operations(vec![operation(
+            "add",
+            "Patient",
+            vec![
+                json!({"name":"name","valueString":"active"}),
+                json!({"name":"value","valueBoolean":true}),
+            ],
+        )]);
+        let err = apply_patch_for_version(
+            &patient(),
+            &PatchFormat::FhirPathPatch(add_existing),
+            FhirVersion::R4,
+        )
+        .expect_err("active already exists");
+        assert!(
+            matches!(
+                err,
+                PatchError::OperationFailed {
+                    format: "FHIRPath Patch",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .starts_with("Failed to apply FHIRPath Patch: "),
+            "{err}"
+        );
     }
 
     #[cfg(feature = "R4")]

@@ -1,6 +1,6 @@
 //! Limits on the work one ValueSet request can cause: large `compose` bodies
-//! are answered or refused without a server error, and
-//! `$batch-validate-code` takes a bounded number of items (SQLite backend).
+//! are answered or refused without a server error, and a
+//! `$batch-validate-code` reads a bounded number of rows (SQLite backend).
 
 #![cfg(feature = "sqlite")]
 
@@ -8,7 +8,6 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{TestApp, bundles};
-use helios_hts::operations::batch_validate::MAX_BATCH_VALIDATIONS;
 use serde_json::{Value, json};
 
 const SYS: &str = bundles::VCL_CS_URL;
@@ -98,44 +97,6 @@ async fn expand_accepts_more_property_filters_than_sqlite_binds() {
     let (status, body) = expand(&app, &compose, &[]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(codes_of(&body), ["arm", "head", "leg"]);
-}
-
-/// A batch of `n` items that name no code, each answered without a lookup.
-fn batch_of(n: usize) -> String {
-    let mut parameter = vec![json!({
-        "name": "url", "valueUri": bundles::VCL_LIMBS_VS_URL
-    })];
-    parameter.resize(
-        n + 1,
-        json!({
-            "name": "validation",
-            "resource": { "resourceType": "Parameters", "parameter": [] }
-        }),
-    );
-    json!({ "resourceType": "Parameters", "parameter": parameter }).to_string()
-}
-
-#[tokio::test]
-async fn batch_validate_code_refuses_more_items_than_the_limit() {
-    let app = app().await;
-    let path = "/ValueSet/$batch-validate-code";
-
-    let (status, body) = app.post_fhir(path, batch_of(MAX_BATCH_VALIDATIONS)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body["parameter"].as_array().map(Vec::len),
-        Some(MAX_BATCH_VALIDATIONS)
-    );
-
-    let (status, body) = app
-        .post_fhir(path, batch_of(MAX_BATCH_VALIDATIONS + 1))
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["resourceType"], "OperationOutcome", "{body}");
-    assert!(
-        body.to_string().contains("at most 10000 are accepted"),
-        "{body}"
-    );
 }
 
 /// `body` without what differs between two runs of the same expansion.

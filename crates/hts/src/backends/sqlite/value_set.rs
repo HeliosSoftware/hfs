@@ -41,17 +41,23 @@ use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::backends::closure_table::{Walk, covered_sql, walk_sql};
 use crate::backends::compose_budget::{MAX_REFERENCE_DEPTH, RowBudget, stored_expansion_key};
 use crate::backends::duplicates::{may_list_twice, retain_first_listed};
+use crate::backends::expansion_budget::{
+    ExpansionBudget, RefExpansion, RefMemo, contained_value_sets,
+};
 use crate::backends::hierarchy::ConceptKey;
 use crate::ecl;
 use crate::error::HtsError;
 use crate::traits::ValueSetOperations;
+use crate::tx_resources::TxValueSets;
 use crate::types::{
     ExpandRequest, ExpandResponse, ExpansionContains, ResourceSearchQuery, ValidateCodeRequest,
     ValidateCodeResponse,
@@ -59,6 +65,7 @@ use crate::types::{
 
 use super::SqliteTerminologyBackend;
 use super::concept_index_cache::{CONCEPT_INDEX_CACHE_MAX_KEYS, ConceptIndexCache, now_ms};
+use crate::backends::truncate_url_for_probe;
 
 // ─── Process-wide CodeSystem URL → (system_id, version) cache ───────────────
 //
@@ -87,20 +94,6 @@ static SYSTEM_ID_CACHE: OnceLock<RwLock<SystemIdCacheMap>> = OnceLock::new();
 
 fn cs_id_cache() -> &'static RwLock<SystemIdCacheMap> {
     SYSTEM_ID_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-/// Truncate a URL to at most 80 characters for `hts::probe` log labels,
-/// appending an ellipsis when it was shortened. Operates on `char` boundaries,
-/// so a URL with a multibyte character straddling byte 80 is truncated safely
-/// rather than panicking as a raw `&u[..80]` byte slice would.
-fn truncate_url_for_probe(u: &str) -> String {
-    let mut chars = u.chars();
-    let head: String = chars.by_ref().take(80).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
 }
 
 /// Clear the process-wide URL→system_id cache. Called by code paths that
@@ -558,23 +551,20 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 // Build the inline-resolution context up front so every nested
                 // `compose.include[].valueSet[]` lookup can find `#contained`
                 // refs in the request body and `tx-resource` shadowed VS bodies.
-                let mut inline_ctx =
-                    InlineResolutionContext::from_inline(Some(vs_resource), &req.tx_resources, budget);
-                inline_ctx
-                    .force_system_versions
-                    .clone_from(&req.force_system_versions);
-                inline_ctx
-                    .system_version_defaults
-                    .clone_from(&req.system_version_defaults);
-                inline_ctx
-                    .default_value_set_versions
-                    .clone_from(&req.default_value_set_versions);
+                let inline_ctx = InlineResolutionContext::new(
+                    Some(vs_resource),
+                    &req.tx_resources,
+                    &req.force_system_versions,
+                    &req.system_version_defaults,
+                    &req.default_value_set_versions,
+                    budget,
+                );
                 // `expand_inline_filtered` reads neither `exclude`, nor
                 // `include[].valueSet`, nor `contained`; composes that use them
                 // go through the general path and the text filter is applied
                 // afterwards over the full result.
                 let text_filter_fast = !compose_needs_general_path(compose)
-                    && inline_ctx.contained.is_empty();
+                    && inline_ctx.request.contained_count == 0;
                 let codes = if let Some(filter) = req.filter.as_deref().filter(|_| text_filter_fast)
                 {
                     let compose_str = compose.to_string();
@@ -762,8 +752,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         // would not encode those supplemental resources and a
                         // later request without them could hit the wrong row.
                         let safe_to_cache = warnings.is_empty()
-                            && inline_ctx.contained.is_empty()
-                            && inline_ctx.tx_resources.is_empty();
+                            && inline_ctx.request.contained_count == 0
+                            && inline_ctx.request.tx_value_sets.count == 0;
                         if safe_to_cache {
                             // EX04_PROBE: persistence cost of the cache populate.
                             let probe_t_pop = std::time::Instant::now();
@@ -800,8 +790,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 "EX04_PROBE: skip_cache cache_key={} warnings={} contained={} tx_resources={}",
                                 cache_key,
                                 warnings.len(),
-                                inline_ctx.contained.len(),
-                                inline_ctx.tx_resources.len(),
+                                inline_ctx.request.contained_count,
+                                inline_ctx.request.tx_value_sets.count,
                             );
                         }
                         codes
@@ -3440,7 +3430,13 @@ fn expand_inline_filtered(
                 && inc["valueSet"].as_array().is_none_or(|a| a.is_empty())
         });
 
+    let mut work = ExpansionBudget::default();
+    let mut counted = 0;
     for inc in includes {
+        // The codes the previous include added.
+        work.charge_codes(results.len() - counted)?;
+        counted = results.len();
+
         let system_url = match inc["system"].as_str() {
             Some(s) if !s.is_empty() => s,
             _ => continue,
@@ -3598,6 +3594,9 @@ fn expand_inline_filtered(
         }
     }
 
+    // The codes the last include added.
+    work.charge_codes(results.len() - counted)?;
+
     if all_prop_cacheable {
         retain_first_listed(&mut results);
         if let Some((prop_key, cache)) = prop_cache {
@@ -3621,15 +3620,14 @@ fn expand_inline_filtered(
 /// caller supplied. Both lists are checked **before** falling back to the
 /// `value_sets` table when nested refs are resolved during expansion.
 ///
-/// `visited` tracks the canonical URLs (and `#fragment` ids) currently being
-/// expanded so a self-reference such as
-/// `vs1.compose.include.valueSet = ["vs1"]` does not infinite-loop. The
-/// depth counter is enforced separately by `compute_expansion_depth_inner`.
-#[derive(Clone)]
-struct InlineResolutionContext<'a> {
-    contained: Vec<&'a serde_json::Value>,
-    tx_resources: Vec<&'a serde_json::Value>,
-    visited: std::collections::BTreeSet<String>,
+/// Indexed once per request, since every reference is looked up here first.
+#[derive(Default)]
+struct RequestResolution<'a> {
+    /// First contained ValueSet per id.
+    contained: HashMap<&'a str, &'a serde_json::Value>,
+    /// Length of the inline body's `contained[]`, whatever its resource types.
+    contained_count: usize,
+    tx_value_sets: TxValueSets<'a>,
     /// `force-system-version` overrides (system URL → version pin).  Applied
     /// even when the include carries an explicit `version` field.
     force_system_versions: std::collections::HashMap<String, String>,
@@ -3641,6 +3639,22 @@ struct InlineResolutionContext<'a> {
     /// top-level `url`) when it does not already carry a `|version` suffix.
     /// FHIR R5 §$expand `default-valueset-version` parameter.
     default_value_set_versions: std::collections::HashMap<String, String>,
+}
+
+/// [`RequestResolution`] plus the state of the walk down the references.
+/// Cloned for every nested reference, so what it shares is reference-counted.
+///
+/// `visited` tracks the canonical URLs (and `#fragment` ids) currently being
+/// expanded so a self-reference such as
+/// `vs1.compose.include.valueSet = ["vs1"]` does not infinite-loop. The
+/// depth counter is enforced separately by `compute_expansion_depth_inner`.
+#[derive(Clone)]
+struct InlineResolutionContext<'a> {
+    request: Rc<RequestResolution<'a>>,
+    /// Codes gathered for the whole request; see [`ExpansionBudget`]. The rows
+    /// read count on their own, in `budget`.
+    work: Rc<RefCell<ExpansionBudget>>,
+    visited: std::collections::BTreeSet<Rc<str>>,
     /// State carried while resolving an `exclude.valueSet[]` reference.
     /// `Some((origin, chain))` once an exclude resolution has started:
     /// `origin` is the URL the caller asked to exclude (target of the
@@ -3650,46 +3664,42 @@ struct InlineResolutionContext<'a> {
     /// as a `VsInvalid` error matching the FHIR IG `big/expand-circle`
     /// `VALUESET_CIRCULAR_REFERENCE` outcome instead of swallowing it
     /// as a warning.  `None` outside any exclude path.
-    exclude_chain: Option<(String, Vec<String>)>,
+    exclude_chain: Option<(Rc<str>, Vec<Rc<str>>)>,
     /// Rows read so far and references resolved so far. Clones of the
     /// context share both.
     budget: RowBudget,
 }
 
 impl<'a> InlineResolutionContext<'a> {
-    /// A context without inline resources or version pins.
-    fn new(budget: RowBudget) -> Self {
-        Self {
-            contained: Vec::new(),
-            tx_resources: Vec::new(),
-            visited: std::collections::BTreeSet::new(),
-            force_system_versions: std::collections::HashMap::new(),
-            system_version_defaults: std::collections::HashMap::new(),
-            default_value_set_versions: std::collections::HashMap::new(),
-            exclude_chain: None,
-            budget,
-        }
-    }
-
-    /// Build a context from an inline ValueSet body and an optional tx-resource list.
-    fn from_inline(
+    /// Build a context from an inline ValueSet body, the `tx-resource` list and
+    /// the version pins of the request.
+    fn new(
         inline_vs: Option<&'a serde_json::Value>,
         tx_resources: &'a [serde_json::Value],
+        force_system_versions: &HashMap<String, String>,
+        system_version_defaults: &HashMap<String, String>,
+        default_value_set_versions: &HashMap<String, String>,
         budget: RowBudget,
     ) -> Self {
-        let contained = inline_vs
-            .and_then(|vs| vs.get("contained"))
-            .and_then(|c| c.as_array())
-            .map(|arr| arr.iter().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let tx_refs: Vec<&'a serde_json::Value> = tx_resources
-            .iter()
-            .filter(|r| r.get("resourceType").and_then(|v| v.as_str()) == Some("ValueSet"))
-            .collect();
+        let mut request = RequestResolution {
+            tx_value_sets: TxValueSets::new(tx_resources),
+            force_system_versions: force_system_versions.clone(),
+            system_version_defaults: system_version_defaults.clone(),
+            default_value_set_versions: default_value_set_versions.clone(),
+            ..Default::default()
+        };
+        if let Some(contained) = inline_vs.and_then(|vs| vs["contained"].as_array()) {
+            request.contained_count = contained.len();
+            for (id, value_set) in contained_value_sets(contained) {
+                request.contained.entry(id).or_insert(value_set);
+            }
+        }
         Self {
-            contained,
-            tx_resources: tx_refs,
-            ..Self::new(budget)
+            request: Rc::new(request),
+            work: Rc::default(),
+            visited: std::collections::BTreeSet::new(),
+            exclude_chain: None,
+            budget,
         }
     }
 
@@ -3710,14 +3720,8 @@ impl<'a> InlineResolutionContext<'a> {
     /// to the DB-backed `resolve_value_set_versioned` path.
     fn lookup_compose(&self, ref_str: &str) -> Option<String> {
         if let Some(id) = ref_str.strip_prefix('#') {
-            for r in &self.contained {
-                if r.get("id").and_then(|v| v.as_str()) == Some(id)
-                    && r.get("resourceType").and_then(|v| v.as_str()) == Some("ValueSet")
-                {
-                    return r.get("compose").map(|c| c.to_string());
-                }
-            }
-            return None;
+            let value_set = self.request.contained.get(id)?;
+            return value_set.get("compose").map(|c| c.to_string());
         }
         // Non-fragment refs may carry a `|version` pin.  Compute the
         // effective desired version: explicit pipe pin > request-level
@@ -3727,47 +3731,16 @@ impl<'a> InlineResolutionContext<'a> {
             None => (ref_str, None),
         };
         let effective_version: Option<&str> = pinned_version.as_deref().or_else(|| {
-            self.default_value_set_versions
+            self.request
+                .default_value_set_versions
                 .get(bare)
                 .map(|s| s.as_str())
         });
 
-        if let Some(want) = effective_version {
-            // Pinned: require EXACT (url, version) on the tx-resource.
-            // No fallback to URL-only — handing back the wrong version
-            // silently produces wrong expansion codes.
-            for r in &self.tx_resources {
-                if r.get("url").and_then(|v| v.as_str()) == Some(bare)
-                    && r.get("version").and_then(|v| v.as_str()) == Some(want)
-                {
-                    return r.get("compose").map(|c| c.to_string());
-                }
-            }
-            return None;
-        }
-        // No version pin: prefer the highest-versioned tx-resource for the
-        // URL.  Mirrors the DB-side behaviour of `resolve_value_set_versioned`
-        // which orders `(url, version) DESC` when no version is requested.
-        // For corpora with a single tx-resource per URL (the common case
-        // exercised by `exclude/{include,exclude}-combo` fixtures), the
-        // "highest version" is just the only candidate, so this preserves
-        // the legacy behaviour while fixing the
-        // `default-valueset-version/indirect-expand-zero` regression.
-        let mut best: Option<&serde_json::Value> = None;
-        for r in self.tx_resources.iter().copied() {
-            if r.get("url").and_then(|v| v.as_str()) != Some(bare) {
-                continue;
-            }
-            best = Some(match (best, r.get("version").and_then(|v| v.as_str())) {
-                (None, _) => r,
-                (Some(prev), Some(this_v)) => {
-                    let prev_v = prev.get("version").and_then(|v| v.as_str()).unwrap_or("");
-                    if this_v > prev_v { r } else { prev }
-                }
-                (Some(prev), None) => prev,
-            });
-        }
-        best.and_then(|r| r.get("compose").map(|c| c.to_string()))
+        self.request
+            .tx_value_sets
+            .get(bare, effective_version)
+            .and_then(|r| r.get("compose").map(|c| c.to_string()))
     }
 }
 
@@ -3814,10 +3787,14 @@ fn compute_expansion_with_versions(
     default_vs_versions: &std::collections::HashMap<String, String>,
     budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
-    let mut ctx = InlineResolutionContext::new(budget.clone());
-    ctx.force_system_versions = force.clone();
-    ctx.system_version_defaults = defaults.clone();
-    ctx.default_value_set_versions = default_vs_versions.clone();
+    let ctx = InlineResolutionContext::new(
+        None,
+        &[],
+        force,
+        defaults,
+        default_vs_versions,
+        budget.clone(),
+    );
     compute_expansion_with_ctx(backend, conn, compose_json, warnings, &ctx)
 }
 
@@ -3844,6 +3821,65 @@ fn compute_expansion_with_ctx(
     compute_expansion_depth_inner(backend, conn, compose_json, warnings, 0, ctx)
 }
 
+/// Expand the `valueSet[]` references of one include or exclude clause, reusing
+/// what `memo` holds. Each different reference gives one expansion, in order.
+///
+/// `memo` answers the repeats within one `include[]` or `exclude[]` array, and
+/// [`expand_vs_reference`] those in other arrays and at other levels. A repeat
+/// answered by `memo` counts against both budgets like one answered there, but
+/// once per clause: a repeat within the clause adds no codes.
+///
+/// `excluding` starts an exclude chain, so that a cycle met below becomes an
+/// error with the path that led to it instead of a warning.
+#[allow(clippy::too_many_arguments)]
+fn expand_clause_refs<'r>(
+    backend: &SqliteTerminologyBackend,
+    conn: &Connection,
+    clause: &'r serde_json::Value,
+    warnings: &mut Vec<String>,
+    depth: u8,
+    ctx: &InlineResolutionContext<'_>,
+    memo: &mut RefMemo<'r>,
+    excluding: bool,
+) -> Result<Vec<Arc<RefExpansion>>, HtsError> {
+    let missing = memo.missing(clause);
+    for &ref_url in &missing {
+        super::request_scope::check()?;
+        ctx.work.borrow_mut().charge_reference()?;
+        let mut ref_ctx = ctx.clone();
+        if excluding && ref_ctx.exclude_chain.is_none() {
+            // The origin is the URL the caller asked to exclude.
+            ref_ctx.exclude_chain = Some((Rc::from(ref_url), Vec::new()));
+        }
+        let mut expansion = RefExpansion::default();
+        let codes = expand_vs_reference(
+            backend,
+            conn,
+            ref_url,
+            &mut expansion.warnings,
+            depth,
+            &ref_ctx,
+        )?;
+        expansion.codes = codes;
+        memo.store(ref_url, expansion);
+    }
+    let expansions = memo.use_clause(clause, &mut ctx.work.borrow_mut(), warnings)?;
+    // The different references of the clause, in the order of `expansions`.
+    let mut seen = HashSet::new();
+    let references = clause["valueSet"].as_array().into_iter().flatten();
+    let references = references
+        .filter_map(|r| r.as_str())
+        .filter(|r| seen.insert(*r));
+    let missing: HashSet<&str> = missing.into_iter().collect();
+    for (ref_url, expansion) in references.zip(&expansions) {
+        if !missing.contains(ref_url) && ctx.budget.reuse_reference(ref_url, depth)?.is_none() {
+            // `ctx.budget` keeps no expansion that gave a warning.
+            ctx.budget.charge(expansion.codes.len())?;
+        }
+    }
+    Ok(expansions)
+}
+
 /// Resolve a single `compose.include[].valueSet[]` reference to a flat code
 /// list, consulting (in order) the inline `contained[]` array, the
 /// `tx-resource` map, and finally the local `value_sets` table.
@@ -3853,9 +3889,9 @@ fn compute_expansion_with_ctx(
 /// of recursing.
 ///
 /// A reference resolved before in the same evaluation is answered from
-/// `ctx.budget`, without reading its rows again. One that added a warning is
-/// resolved each time, so that the warning is repeated and a cycle is judged
-/// from where the reference is made.
+/// `ctx.budget`, without reading its rows again; its codes still count against
+/// `ctx.work`. One that added a warning is resolved each time, so that the
+/// warning is repeated and a cycle is judged from where the reference is made.
 fn expand_vs_reference(
     backend: &SqliteTerminologyBackend,
     conn: &Connection,
@@ -3877,8 +3913,8 @@ fn expand_vs_reference(
             // resolution started, plus the current ref_url that closed the
             // loop.  Format mirrors the FHIR IG `big/expand-circle` outcome:
             // "Cyclic reference detected when excluding <origin> via [a, b]".
-            let mut full_chain: Vec<String> = chain.clone();
-            full_chain.push(ref_url.to_owned());
+            let mut full_chain: Vec<&str> = chain.iter().map(|url| &**url).collect();
+            full_chain.push(ref_url);
             let chain_str = full_chain.join(", ");
             // Use VsInvalid as the carrier error; the operations layer
             // recognises the "Cyclic reference detected when excluding"
@@ -3897,6 +3933,7 @@ fn expand_vs_reference(
     }
 
     if let Some(known) = ctx.budget.reuse_reference(ref_url, depth)? {
+        ctx.work.borrow_mut().charge_codes(known.len())?;
         return Ok(known);
     }
     let warnings_before = warnings.len();
@@ -3924,11 +3961,12 @@ fn resolve_vs_reference(
     ctx: &InlineResolutionContext<'_>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let mut child_ctx = ctx.clone();
-    child_ctx.visited.insert(ref_url.to_owned());
+    let ref_shared: Rc<str> = Rc::from(ref_url);
+    child_ctx.visited.insert(Rc::clone(&ref_shared));
     // Extend the exclude chain (if any) so a downstream cycle detected during
     // a deeper recursion can report the full path it traversed.
     if let Some((_, chain)) = child_ctx.exclude_chain.as_mut() {
-        chain.push(ref_url.to_owned());
+        chain.push(ref_shared);
     }
 
     if let Some(compose_str) = ctx.lookup_compose(ref_url) {
@@ -3961,7 +3999,8 @@ fn resolve_vs_reference(
         None => (ref_url, None),
     };
     let effective_version: Option<String> = ref_version.clone().or_else(|| {
-        ctx.default_value_set_versions
+        ctx.request
+            .default_value_set_versions
             .get(bare_url)
             .map(|s| s.to_owned())
     });
@@ -3971,6 +4010,7 @@ fn resolve_vs_reference(
             let cached = fetch_cache(conn, &ref_vs_id)?;
             if !cached.is_empty() {
                 ctx.budget.charge(cached.len())?;
+                ctx.work.borrow_mut().charge_codes(cached.len())?;
                 return Ok(cached);
             }
             // Recurse with the child context so further refs inside the
@@ -4013,6 +4053,7 @@ fn compute_expansion_depth_inner(
         return Ok(vec![]);
     };
 
+    ctx.work.borrow_mut().charge_bytes(raw.len())?;
     let mut compose: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| HtsError::Internal(format!("Failed to parse compose_json: {e}")))?;
     ecl::check_compose_focus_budget(&compose)?;
@@ -4025,8 +4066,8 @@ fn compute_expansion_depth_inner(
     // fills in for includes that lack an explicit `version`.
     pin_system_versions(
         &mut compose,
-        &ctx.force_system_versions,
-        &ctx.system_version_defaults,
+        &ctx.request.force_system_versions,
+        &ctx.request.system_version_defaults,
     );
 
     let empty_arr = vec![];
@@ -4047,13 +4088,15 @@ fn compute_expansion_depth_inner(
     let mut included: Vec<ExpansionContains> = match union_system {
         Some(system_url) => {
             if includes.iter().all(|inc| inc["version"].is_null()) {
-                expand_multi_include_property_only(
+                let codes = expand_multi_include_property_only(
                     conn,
                     system_url,
                     includes,
                     &ctx.budget,
                     warnings,
-                )?
+                )?;
+                ctx.work.borrow_mut().charge_codes(codes.len())?;
+                codes
             } else {
                 // That query reads only one version of the system.
                 expand_includes_per_clause(backend, conn, includes, warnings, depth, ctx)?
@@ -4169,6 +4212,7 @@ fn expand_includes_per_clause(
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let mut included: Vec<ExpansionContains> = Vec::new();
     let mut system_id_cache: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut memo = RefMemo::new(includes);
 
     for inc in includes {
         let vs_refs_present = inc["valueSet"].as_array().is_some_and(|a| !a.is_empty());
@@ -4204,19 +4248,16 @@ fn expand_includes_per_clause(
             let mut first_ref_order: Vec<(String, String)> = Vec::new();
             let mut first_ref_seen: HashSet<(String, String)> = HashSet::new();
 
-            for (idx, vs_ref) in vs_refs.iter().enumerate() {
-                let ref_url = match vs_ref.as_str() {
-                    Some(u) => u,
-                    None => continue,
-                };
-                let codes = expand_vs_reference(backend, conn, ref_url, warnings, depth, ctx)?;
+            let expansions =
+                expand_clause_refs(backend, conn, inc, warnings, depth, ctx, &mut memo, false)?;
+            for (idx, expansion) in expansions.iter().enumerate() {
                 let mut set: HashSet<(String, String)> = HashSet::new();
-                for c in codes.iter() {
+                for c in expansion.codes.iter() {
                     let key = (c.system.clone(), c.code.clone());
                     display_index
                         .entry(key.clone())
                         .or_insert(c.display.clone());
-                    if idx == 0 && first_ref_seen.insert(key.clone()) {
+                    if idx == 0 && vs_refs[0].is_string() && first_ref_seen.insert(key.clone()) {
                         first_ref_order.push(key.clone());
                     }
                     set.insert(key);
@@ -4242,14 +4283,14 @@ fn expand_includes_per_clause(
                 if let Some(obj) = single_inc.as_object_mut() {
                     obj.remove("valueSet");
                 }
-                let base_codes = expand_single_include_local(
+                let base_codes = expand_local_clause(
                     backend,
                     conn,
                     &single_inc,
                     warnings,
                     &mut system_id_cache,
                     depth,
-                    &ctx.budget,
+                    ctx,
                 )?;
                 let mut bs: HashSet<(String, String)> = HashSet::new();
                 for c in &base_codes {
@@ -4290,19 +4331,43 @@ fn expand_includes_per_clause(
 
         // No `valueSet[]` reference on this include — fall through to the
         // local single-include expansion (system + concept + filter).
-        let local = expand_single_include_local(
+        let local = expand_local_clause(
             backend,
             conn,
             inc,
             warnings,
             &mut system_id_cache,
             depth,
-            &ctx.budget,
+            ctx,
         )?;
         included.extend(local);
     }
 
     Ok(included)
+}
+
+/// [`expand_single_include_local`], with its codes counted against the
+/// [`ExpansionBudget`] too.
+fn expand_local_clause(
+    backend: &SqliteTerminologyBackend,
+    conn: &Connection,
+    clause: &serde_json::Value,
+    warnings: &mut Vec<String>,
+    system_id_cache: &mut HashMap<String, (String, Option<String>)>,
+    depth: u8,
+    ctx: &InlineResolutionContext<'_>,
+) -> Result<Vec<ExpansionContains>, HtsError> {
+    let codes = expand_single_include_local(
+        backend,
+        conn,
+        clause,
+        warnings,
+        system_id_cache,
+        depth,
+        &ctx.budget,
+    )?;
+    ctx.work.borrow_mut().charge_codes(codes.len())?;
+    Ok(codes)
 }
 
 /// Expand the local (system + concept + filter) portion of a single
@@ -4548,6 +4613,7 @@ fn build_exclude_sets(
     let mut denied_versioned: HashSet<(String, String, String)> = HashSet::new();
     let mut denied_whole_system_versioned: HashSet<(String, String, String)> = HashSet::new();
     let mut system_id_cache: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut memo = RefMemo::new(excludes);
 
     for exc in excludes {
         let vs_refs_present = exc["valueSet"].as_array().is_some_and(|a| !a.is_empty());
@@ -4563,26 +4629,13 @@ fn build_exclude_sets(
                 continue;
             }
             let mut ref_sets: Vec<HashSet<(String, String)>> = Vec::new();
-            for vs_ref in exc["valueSet"].as_array().unwrap() {
-                let ref_url = match vs_ref.as_str() {
-                    Some(u) => u,
-                    None => continue,
-                };
-                // Start (or extend) the exclude_chain so cycles detected
-                // during this resolution become hard errors with the path
-                // that led to them. `origin` is the URL we're trying to
-                // exclude (the caller's `exclude.valueSet[]` value); the
-                // chain accumulates as we recurse through nested refs.
-                let mut excl_ctx = ctx.clone();
-                if excl_ctx.exclude_chain.is_none() {
-                    excl_ctx.exclude_chain = Some((ref_url.to_owned(), Vec::new()));
+            let expansions =
+                expand_clause_refs(backend, conn, exc, warnings, depth, ctx, &mut memo, true)?;
+            for resolved in &expansions {
+                let mut set = HashSet::new();
+                for c in resolved.codes.iter() {
+                    set.insert((c.system.clone(), c.code.clone()));
                 }
-                let resolved =
-                    expand_vs_reference(backend, conn, ref_url, warnings, depth, &excl_ctx)?;
-                let set = resolved
-                    .iter()
-                    .map(|c| (c.system.clone(), c.code.clone()))
-                    .collect();
                 ref_sets.push(set);
             }
             let mut intersected: HashSet<(String, String)> = match ref_sets.first() {
@@ -4600,14 +4653,14 @@ fn build_exclude_sets(
                 if let Some(obj) = single_exc.as_object_mut() {
                     obj.remove("valueSet");
                 }
-                let local = expand_single_include_local(
+                let local = expand_local_clause(
                     backend,
                     conn,
                     &single_exc,
                     warnings,
                     &mut system_id_cache,
                     depth,
-                    &ctx.budget,
+                    ctx,
                 )?;
                 let local_set: HashSet<(String, String)> =
                     local.into_iter().map(|c| (c.system, c.code)).collect();
@@ -4666,14 +4719,14 @@ fn build_exclude_sets(
         // these codes that exist in v" rather than "remove only this code at
         // this version" — collapsed to version-blind by the caller unless
         // the VS sets versionsMatch=false.
-        let local = expand_single_include_local(
+        let local = expand_local_clause(
             backend,
             conn,
             exc,
             warnings,
             &mut system_id_cache,
             depth,
-            &ctx.budget,
+            ctx,
         )?;
         for c in local {
             match &exc_version {
@@ -9410,6 +9463,16 @@ fn merge_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     result
 }
 
+/// Replace the contents of `out` with the distinct trigrams of `texts`, sorted.
+fn collect_distinct_trigrams(texts: &[&str], out: &mut Vec<[u8; 3]>) {
+    out.clear();
+    for text in texts {
+        out.extend(text.as_bytes().windows(3).map(|w| [w[0], w[1], w[2]]));
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
 /// Return candidate entry indices whose `code_lower` or `display_lower`
 /// contains all trigrams of `filter`.
 ///
@@ -9423,14 +9486,8 @@ fn trigram_candidates(idx: &HashMap<[u8; 3], Box<[u32]>>, filter: &str) -> Optio
         return None;
     }
 
-    // Collect distinct trigrams from the filter string.
-    let mut trigrams: Vec<[u8; 3]> = Vec::new();
-    for w in bytes.windows(3) {
-        let tri = [w[0], w[1], w[2]];
-        if !trigrams.contains(&tri) {
-            trigrams.push(tri);
-        }
-    }
+    let mut trigrams = Vec::with_capacity(bytes.len() - 2);
+    collect_distinct_trigrams(&[filter], &mut trigrams);
 
     // Look up each trigram.  Sort by posting-list length so the first
     // intersection starts from the smallest (cheapest) list.
@@ -9767,6 +9824,9 @@ fn ensure_concepts_fts(conn: &Connection, system_id: &str) -> Result<(), HtsErro
 ///
 /// Designation rows
 /// use negative `rowid` (`-cd.id`) to avoid colliding with concept `id` rowids.
+/// They are inserted with `cd.id` descending, so that the rowids ascend: FTS5
+/// writes its pending terms out each time a rowid is lower than the one before,
+/// which for ascending `cd.id` is once per designation.
 fn populate_concepts_search_fts_for_system(
     conn: &Connection,
     system_id: &str,
@@ -9790,7 +9850,8 @@ fn populate_concepts_search_fts_for_system(
          SELECT -cd.id, c.system_id, c.code, cd.value
          FROM concept_designations cd
          JOIN concepts c ON c.id = cd.concept_id
-         WHERE c.system_id = ?1 AND cd.value IS NOT NULL AND cd.value != ''",
+         WHERE c.system_id = ?1 AND cd.value IS NOT NULL AND cd.value != ''
+         ORDER BY cd.id DESC",
         [system_id],
     )
     .map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -10097,13 +10158,16 @@ pub(crate) fn prebuild_concepts_fts(conn: &Connection) -> usize {
         return 0;
     }
 
+    // Descending, so that the rowids ascend; see
+    // populate_concepts_search_fts_for_system.
     if let Err(e) = conn.execute(
         "INSERT INTO concepts_search_fts(rowid, system_id, code, term)
          SELECT -cd.id, c.system_id, c.code, cd.value
          FROM concept_designations cd
          JOIN concepts c ON c.id = cd.concept_id
          WHERE cd.value IS NOT NULL AND cd.value != ''
-           AND c.system_id NOT IN (SELECT system_id FROM concepts_fts_built)",
+           AND c.system_id NOT IN (SELECT system_id FROM concepts_fts_built)
+         ORDER BY cd.id DESC",
         [],
     ) {
         let _ = conn.execute_batch("ROLLBACK");
@@ -10173,19 +10237,11 @@ pub(crate) fn build_concept_index_from_entries(
     entries: Vec<ImplicitConceptEntry>,
 ) -> ImplicitConceptIndex {
     let mut trigram_idx: HashMap<[u8; 3], Vec<u32>> = HashMap::new();
-    let mut seen: Vec<[u8; 3]> = Vec::with_capacity(64);
+    let mut trigrams: Vec<[u8; 3]> = Vec::with_capacity(64);
     for (i, entry) in entries.iter().enumerate() {
-        seen.clear();
-        let idx = i as u32;
-        for text in [entry.code_lower.as_str(), entry.display_lower.as_str()] {
-            let bytes = text.as_bytes();
-            for w in bytes.windows(3) {
-                let tri = [w[0], w[1], w[2]];
-                if !seen.contains(&tri) {
-                    seen.push(tri);
-                    trigram_idx.entry(tri).or_default().push(idx);
-                }
-            }
+        collect_distinct_trigrams(&[&entry.code_lower, &entry.display_lower], &mut trigrams);
+        for &tri in &trigrams {
+            trigram_idx.entry(tri).or_default().push(i as u32);
         }
     }
     let trigram_idx: HashMap<[u8; 3], Box<[u32]>> = trigram_idx
@@ -12877,7 +12933,9 @@ mod tests {
                 { "resourceType": "ValueSet", "id": "also-none", "compose": { "include": [] } }
             ]
         });
-        let ctx = InlineResolutionContext::from_inline(Some(&vs), &[], RowBudget::new(limit));
+        let none = HashMap::new();
+        let budget = RowBudget::new(limit);
+        let ctx = InlineResolutionContext::new(Some(&vs), &[], &none, &none, &none, budget);
         compute_expansion_with_ctx(b, &conn, Some(&compose.to_string()), &mut vec![], &ctx)
             .map(|codes| codes.len())
     }
@@ -14895,6 +14953,42 @@ mod tests {
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM concepts_search_fts"), 3);
     }
 
+    /// Designations go into the search index in one write, not one per row: with
+    /// descending rowids FTS5 wrote a segment for each designation and merged
+    /// them, which was most of the time of a SNOMED CT import.
+    #[test]
+    fn designations_are_indexed_in_one_write() {
+        // The segment id is in the high bits of the ids of FTS5's data table.
+        const SEGMENTS: &str =
+            "SELECT COUNT(DISTINCT id >> 37) FROM concepts_search_fts_data WHERE id > 10";
+        let builds: [fn(&Connection); 2] = [
+            |conn| assert_eq!(prebuild_concepts_fts(conn), 1),
+            |conn| {
+                let tx = conn.unchecked_transaction().unwrap();
+                populate_concepts_search_fts_for_system(&tx, "sys1").unwrap();
+                tx.commit().unwrap();
+            },
+        ];
+        for build in builds {
+            let conn = Connection::open_in_memory().expect("in-memory db");
+            crate::backends::sqlite::schema::apply(&conn).expect("schema should apply");
+            conn.execute_batch(
+                "INSERT INTO code_systems(id, url, created_at, updated_at)
+                     VALUES ('sys1', 'http://example.org/cs', '2026-01-01', '2026-01-01');
+                 INSERT INTO concepts(id, system_id, code, display)
+                     VALUES (1, 'sys1', 'a', 'Alpha term');
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+                 INSERT INTO concept_designations(id, concept_id, value)
+                     SELECT i, 1, 'Synonym ' || i FROM n;",
+            )
+            .expect("fixture should insert");
+            build(&conn);
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM concepts_search_fts"), 41);
+            // One for the preferred terms, one for the designations.
+            assert_eq!(count(&conn, SEGMENTS), 2);
+        }
+    }
+
     /// #295: after a re-import invalidates ONE system (the four DELETEs that
     /// `write_code_system` performs), the incremental build rebuilds only that
     /// system — reflecting its new content — and leaves every other system's
@@ -15238,5 +15332,88 @@ mod tests {
         ]))
         .await;
         assert_eq!(codes, vec!["E11", "E11.6", "E11.65"]);
+    }
+
+    #[test]
+    fn distinct_trigrams_of_a_repetitive_text() {
+        let mut out = vec![*b"old"];
+        collect_distinct_trigrams(&["ababab", "bab", "xy"], &mut out);
+        assert_eq!(out, [*b"aba", *b"bab"]);
+    }
+
+    /// Pins the choice among `contained` and `tx-resource` ValueSets that
+    /// share an id or url: the first one, or the highest version.
+    #[test]
+    fn inline_resolution_keeps_first_and_highest_version() {
+        let set = |id: &str, version: Option<&str>, tag: &str| {
+            let mut vs = serde_json::json!({
+                "resourceType": "ValueSet", "id": id, "url": "urn:vs",
+                "compose": {"include": [{"system": tag}]}
+            });
+            if let Some(version) = version {
+                vs["version"] = serde_json::json!(version);
+            }
+            vs
+        };
+        let inline = serde_json::json!({"contained": [
+            {"resourceType": "CodeSystem", "id": "a"},
+            set("a", None, "first"),
+            set("a", None, "second")
+        ]});
+        let tx = [
+            set("1", None, "unversioned"),
+            set("2", Some("2"), "two"),
+            set("3", Some("2"), "two again"),
+            set("4", Some("1"), "one"),
+        ];
+        let resolve = |reference: &str, pins: &[(&str, &str)]| {
+            let pins: HashMap<String, String> = pins
+                .iter()
+                .map(|(u, v)| (u.to_string(), v.to_string()))
+                .collect();
+            let none = HashMap::new();
+            let budget = RowBudget::new(1);
+            InlineResolutionContext::new(Some(&inline), &tx, &none, &none, &pins, budget)
+                .lookup_compose(reference)
+                .map(|c| {
+                    let c: serde_json::Value = serde_json::from_str(&c).unwrap();
+                    c["include"][0]["system"].as_str().unwrap().to_string()
+                })
+        };
+        assert_eq!(resolve("#a", &[]).as_deref(), Some("first"));
+        assert_eq!(resolve("#b", &[]), None);
+        assert_eq!(resolve("urn:vs", &[]).as_deref(), Some("two"));
+        assert_eq!(resolve("urn:vs|2", &[]).as_deref(), Some("two"));
+        assert_eq!(
+            resolve("urn:vs", &[("urn:vs", "1")]).as_deref(),
+            Some("one")
+        );
+        assert_eq!(resolve("urn:vs|3", &[]), None);
+    }
+
+    /// A walk down contained ValueSets that hold only references runs no
+    /// statement, so nothing else would end it once its request is dropped
+    /// (#3983).
+    #[test]
+    fn reference_walk_stops_for_an_abandoned_request() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let conn = backend.pool().get().unwrap();
+        let inline = serde_json::json!({"contained": [
+            {"resourceType": "ValueSet", "id": "a",
+             "compose": {"include": [{"valueSet": ["#b"]}]}},
+            {"resourceType": "ValueSet", "id": "b",
+             "compose": {"include": [{"valueSet": ["#missing"]}]}}
+        ]});
+        let compose = r##"{"include":[{"valueSet":["#a"]}]}"##;
+        let none = HashMap::new();
+        let expand = || {
+            let budget = RowBudget::new(10);
+            let ctx = InlineResolutionContext::new(Some(&inline), &[], &none, &none, &none, budget);
+            compute_expansion_with_ctx(&backend, &conn, Some(compose), &mut Vec::new(), &ctx)
+        };
+        assert!(expand().is_ok());
+
+        let _abandoned = super::super::request_scope::abandoned_for_test();
+        assert!(matches!(expand(), Err(HtsError::TooCostly(_))));
     }
 }

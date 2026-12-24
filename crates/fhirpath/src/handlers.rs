@@ -86,6 +86,24 @@ fn terminology_policy(
 /// This endpoint accepts a FHIR Parameters resource and evaluates the FHIRPath
 /// expression against the provided resource, returning results in the format
 /// specified by the fhirpath-lab API.
+/// Longest expression the `validate` parameter analyses. The debug tree it
+/// asks for is built by inferring the type of every node from a copy of that
+/// node's subtree, so its cost grows with the nesting depth times the length.
+pub const MAX_VALIDATED_EXPRESSION_BYTES: usize = 64 * 1024;
+
+fn check_validated_expression_length(
+    expression: &str,
+    validate: bool,
+) -> Result<(), FhirPathError> {
+    if validate && expression.len() > MAX_VALIDATED_EXPRESSION_BYTES {
+        return Err(FhirPathError::InvalidInput(format!(
+            "expression is longer than {MAX_VALIDATED_EXPRESSION_BYTES} bytes, the most the \
+             validate parameter analyses"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn evaluate_fhirpath(
     policy: Option<axum::Extension<std::sync::Arc<TerminologyServerPolicy>>>,
     Json(params): Json<FhirPathParameters>,
@@ -103,6 +121,7 @@ pub async fn evaluate_fhirpath(
     let expression = extracted.expression.clone().ok_or_else(|| {
         FhirPathError::InvalidInput("Missing required parameter: expression".to_string())
     })?;
+    check_validated_expression_length(&expression, extracted.validate)?;
 
     // Get resource
     let resource_json = extracted.resource.clone().ok_or_else(|| {
@@ -311,6 +330,7 @@ async fn evaluate_fhirpath_with_version(
     let expression = extracted.expression.clone().ok_or_else(|| {
         FhirPathError::InvalidInput("Missing required parameter: expression".to_string())
     })?;
+    check_validated_expression_length(&expression, extracted.validate)?;
 
     // Get resource
     let resource_json = extracted.resource.clone().ok_or_else(|| {

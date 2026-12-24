@@ -25,19 +25,21 @@ use axum::{
 use helios_persistence::tenant::TenantContext;
 use serde_json::{Value, json};
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::HtsError;
 use crate::state::{AppState, CacheEpoch, ValidateCodeHandlerCache};
 use crate::traits::{CodeSystemOperations, SupplementInfo, TerminologyBackend, ValueSetOperations};
-use crate::types::{ValidateCodeRequest, ValidateCodeResponse, ValidationIssue};
+use crate::tx_resources::TxValueSets;
+use crate::types::{ExpansionContains, ValidateCodeRequest, ValidateCodeResponse, ValidationIssue};
 
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
     coding_entries_from_codeable_concept, collect_canonical_params, collect_resource_params,
-    extract_codeable_concept, extract_coding_full, extract_parameter_array,
-    find_codeable_concept_param, find_resource_param, find_str_param, parse_query_string,
-    query_params_to_fhir_params, split_versioned_canonical,
+    ensure_fan_out_within_limit, extract_codeable_concept, extract_coding_full,
+    extract_parameter_array, find_codeable_concept_param, find_resource_param, find_str_param,
+    parse_query_string, query_params_to_fhir_params, shared_param_bytes, split_versioned_canonical,
 };
 
 /// Identifies which FHIR `$validate-code` input form the operations layer is
@@ -2496,6 +2498,7 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
                 "codeableConcept parameter has no valid coding entries".into(),
             ));
         }
+        ensure_fan_out_within_limit(codings.len(), shared_param_bytes(&params))?;
         // Bad-supplement rejection still applies — we don't yet know which
         // coding's system will win, so verify each supplement is *known* (no
         // target enforcement until we know the matched coding's system).
@@ -3466,6 +3469,8 @@ async fn detect_bad_vs_import_inline<B: TerminologyBackend>(
         .get("compose")
         .and_then(|c| c.get("include"))
         .and_then(|v| v.as_array())?;
+    let tx_value_sets = TxValueSets::new(tx_resources);
+    let mut checked: HashSet<&str> = HashSet::new();
     for inc in includes {
         let imports = match inc.get("valueSet").and_then(|v| v.as_array()) {
             Some(a) => a,
@@ -3478,7 +3483,7 @@ async fn detect_bad_vs_import_inline<B: TerminologyBackend>(
             };
             // `#fragment` refs are contained-VS — they're resolved against the
             // VS's own `contained[]` array, not via search. Skip them.
-            if canonical.starts_with('#') {
+            if canonical.starts_with('#') || !checked.insert(canonical) {
                 continue;
             }
             let (bare_url, ver) = match canonical.split_once('|') {
@@ -3512,19 +3517,7 @@ async fn detect_bad_vs_import_inline<B: TerminologyBackend>(
             if in_backend {
                 continue;
             }
-            let in_tx = tx_resources.iter().any(|r| {
-                if r.get("resourceType").and_then(|v| v.as_str()) != Some("ValueSet") {
-                    return false;
-                }
-                if r.get("url").and_then(|v| v.as_str()) != Some(bare_url) {
-                    return false;
-                }
-                match lookup_ver.as_deref() {
-                    Some(want) => r.get("version").and_then(|v| v.as_str()) == Some(want),
-                    None => true,
-                }
-            });
-            if !in_tx {
+            if tx_value_sets.get(bare_url, lookup_ver.as_deref()).is_none() {
                 return Some(reported);
             }
         }
@@ -3691,6 +3684,129 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
     Ok(out)
 }
 
+/// An inline ValueSet to validate codes against. `$batch-validate-code` uses
+/// one for all its items, so the ValueSet is expanded once.
+pub(crate) struct InlineValueSet {
+    resource: Value,
+    /// Set when the ValueSet is the BCP-13 one, which is not expanded.
+    mimetypes_url: Option<String>,
+    expansion: tokio::sync::OnceCell<Result<InlineExpansion, HtsError>>,
+}
+
+/// The codes of an [`InlineValueSet`].
+struct InlineExpansion {
+    contains: Vec<ExpansionContains>,
+    /// For each code, the systems that have it and the position in `contains`
+    /// of the first entry of each, in order.
+    by_code: HashMap<String, Vec<(String, usize)>>,
+}
+
+impl InlineExpansion {
+    fn new(contains: Vec<ExpansionContains>) -> Self {
+        let mut by_code: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+        for (index, entry) in contains.iter().enumerate() {
+            let systems = by_code.entry(entry.code.clone()).or_default();
+            if !systems.iter().any(|(system, _)| *system == entry.system) {
+                systems.push((entry.system.clone(), index));
+            }
+        }
+        Self { contains, by_code }
+    }
+
+    /// The first entry with `code`, in `system` when one is given.
+    fn find(&self, system: Option<&str>, code: &str) -> Option<&ExpansionContains> {
+        self.by_code
+            .get(code)?
+            .iter()
+            .find(|(s, _)| system.is_none_or(|system| s == system))
+            .map(|&(_, index)| &self.contains[index])
+    }
+}
+
+impl InlineValueSet {
+    pub(crate) fn new(resource: Value) -> Self {
+        // Inline mimetypes ValueSet (from IG Publisher / core package): BCP-13
+        // is unbounded — validate MIME syntax instead of expanding an empty
+        // compose.
+        let mimetypes_url = crate::bcp13::mimetypes_url_from_resource(&resource).or_else(|| {
+            crate::bcp13::compose_is_bcp13_only(&resource)
+                .then(|| crate::bcp13::MIMETYPES_VS_URL.to_string())
+        });
+        Self {
+            resource,
+            mimetypes_url,
+            expansion: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// Name for messages. The inline VS is anonymous (no top-level `url`) in
+    /// the IG fixtures — surface "(unidentified)" in `not-in-vs` text per the
+    /// expected output.
+    pub(crate) fn label(&self) -> &str {
+        self.resource
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(unidentified)")
+    }
+
+    /// Expand the inline VS via the backend, the first time only. The backend
+    /// resolves `compose.include[].valueSet[]` references with the inline
+    /// `contained[]` array as the first lookup tier, so `#vs1` resolves to the
+    /// inline contained ValueSet.
+    ///
+    /// A refusal is kept: when the ValueSet is too costly, evaluating it again
+    /// would read as many rows to be refused again. A failure of the server is
+    /// not kept: the next code tries again.
+    async fn expansion<B: TerminologyBackend>(
+        &self,
+        state: &AppState<B>,
+        ctx: &TenantContext,
+    ) -> Result<&InlineExpansion, HtsError> {
+        self.expansion
+            .get_or_try_init(|| async {
+                let request = crate::types::ExpandRequest {
+                    url: None,
+                    value_set_version: None,
+                    selected_value_set_id: None,
+                    value_set: Some(self.resource.clone()),
+                    filter: None,
+                    count: None,
+                    offset: None,
+                    max_expansion_size: Some(state.max_expansion_size),
+                    persisted_expansion_limit: Some(state.max_expansion_size),
+                    date: None,
+                    hierarchical: None,
+                    hierarchical_explicit: false,
+                    tx_resources: vec![],
+                    force_system_versions: HashMap::new(),
+                    system_version_defaults: HashMap::new(),
+                    default_value_set_versions: HashMap::new(),
+                };
+                match ValueSetOperations::expand(state.backend(), ctx, request).await {
+                    Ok(response) => Ok(Ok(InlineExpansion::new(response.contains))),
+                    Err(
+                        e @ (HtsError::StorageError(_) | HtsError::Internal(_) | HtsError::Busy(_)),
+                    ) => Err(e),
+                    Err(e) => Ok(Err(e)),
+                }
+            })
+            .await?
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+/// `ValueSet/$validate-code` of `params` against `value_set`, for parameters
+/// that name neither a `url` nor a `valueSet` of their own.
+pub(crate) async fn process_vs_validate_code_against<B: TerminologyBackend>(
+    state: &AppState<B>,
+    params: &[Value],
+    value_set: &InlineValueSet,
+) -> Result<Value, HtsError> {
+    super::params::ensure_value_set_scalar_params_within_limit(params)?;
+    process_inline_vs_validate_code(state, params, value_set).await
+}
+
 /// `ValueSet/$validate-code` against an inline `valueSet` body.
 ///
 /// Drives the IG `validation/validate-contained-{good,bad}` fixtures: the
@@ -3705,10 +3821,10 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
 /// `CodeSystemOperations::validate_code`.
 async fn process_inline_vs_validate_code<B: TerminologyBackend>(
     state: &AppState<B>,
-    params: Vec<Value>,
-    vs_resource: Value,
-    shared: Option<&SharedExpansion>,
+    params: &[Value],
+    value_set: &InlineValueSet,
 ) -> Result<Value, HtsError> {
+    let vs_resource = &value_set.resource;
     let ctx = TenantContext::system();
 
     // `lenient-display-validation` (R6): downgrade a display mismatch to a
@@ -3721,16 +3837,16 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
 
     // Extract the input coding/code (priority: coding → code → codeableConcept).
     // For CodeableConcept, try each coding first-to-last (IG "first match wins").
-    let cc_value = find_codeable_concept_param(&params);
+    let cc_value = find_codeable_concept_param(params);
     let coding_attempts: Vec<(Option<String>, String, Option<String>, RequestPath)> =
-        if let Some((sys, cd, disp, _ver)) = extract_coding_full(&params, "coding") {
+        if let Some((sys, cd, disp, _ver)) = extract_coding_full(params, "coding") {
             let sys_opt = if sys.is_empty() { None } else { Some(sys) };
             vec![(sys_opt, cd, disp, RequestPath::Coding)]
-        } else if let Some(cd) = find_str_param(&params, "code") {
+        } else if let Some(cd) = find_str_param(params, "code") {
             vec![(
-                find_str_param(&params, "system"),
+                find_str_param(params, "system"),
                 cd,
-                find_str_param(&params, "display"),
+                find_str_param(params, "display"),
                 RequestPath::BareCode,
             )]
         } else if let Some(entries) = cc_value
@@ -3774,16 +3890,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
         .map(|(_, _, _, p)| *p)
         .unwrap_or(RequestPath::BareCode);
 
-    // Inline mimetypes ValueSet (from IG Publisher / core package): BCP-13 is
-    // unbounded — validate MIME syntax instead of expanding an empty compose.
-    let mimetypes_url = crate::bcp13::mimetypes_url_from_resource(&vs_resource).or_else(|| {
-        if crate::bcp13::compose_is_bcp13_only(&vs_resource) {
-            Some(crate::bcp13::MIMETYPES_VS_URL.to_string())
-        } else {
-            None
-        }
-    });
-    if let Some(ref url) = mimetypes_url {
+    if let Some(url) = &value_set.mimetypes_url {
         for (in_system, in_code, in_display, path) in &coding_attempts {
             let req = ValidateCodeRequest {
                 selected_value_set_id: None,
@@ -3817,7 +3924,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                         cc_value.as_ref(),
                         *path,
                         Some(url),
-                        find_str_param(&params, "displayLanguage").as_deref(),
+                        find_str_param(params, "displayLanguage").as_deref(),
                         in_display.as_deref(),
                         &[],
                         lenient_display_validation,
@@ -3857,7 +3964,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                     cc_value.as_ref(),
                     *path,
                     Some(url),
-                    find_str_param(&params, "displayLanguage").as_deref(),
+                    find_str_param(params, "displayLanguage").as_deref(),
                     in_display.as_deref(),
                     &[],
                     lenient_display_validation,
@@ -3868,40 +3975,8 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
         }
     }
 
-    // The inline VS is anonymous (no top-level `url`) in the IG fixtures —
-    // surface "(unidentified)" in `not-in-vs` text per the expected output.
-    let vs_label = vs_resource
-        .get("url")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "(unidentified)".to_string());
-
-    // Expand the inline VS via the backend. The SQLite backend's expand path
-    // walks `compose.include[].valueSet[]` references using the inline
-    // `contained[]` array as the first lookup tier, so `#vs1` resolves to the
-    // inline contained ValueSet.
-    let expand_req = crate::types::ExpandRequest {
-        url: None,
-        value_set_version: None,
-        selected_value_set_id: None,
-        value_set: Some(vs_resource.clone()),
-        filter: None,
-        count: None,
-        offset: None,
-        max_expansion_size: Some(state.max_expansion_size),
-        persisted_expansion_limit: Some(state.max_expansion_size),
-        date: None,
-        hierarchical: None,
-        hierarchical_explicit: false,
-        tx_resources: vec![],
-        force_system_versions: std::collections::HashMap::new(),
-        system_version_defaults: std::collections::HashMap::new(),
-        default_value_set_versions: std::collections::HashMap::new(),
-    };
-    let expansion = match shared {
-        Some(shared) => shared.get_or_expand(state, &ctx, expand_req).await?,
-        None => Arc::new(ValueSetOperations::expand(state.backend(), &ctx, expand_req).await?),
-    };
+    let vs_label = value_set.label();
+    let expansion = value_set.expansion(state, &ctx).await?;
 
     // Try each coding attempt (first-to-last for CodeableConcept) until one
     // is found in the inline VS expansion.
@@ -3911,10 +3986,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
     {
         // Membership check: match by (system, code) when system is supplied,
         // else by code alone (and infer the system from the matched entry).
-        let matched: Option<&crate::types::ExpansionContains> =
-            expansion.contains.iter().find(|c| {
-                c.code == in_code && in_system.as_deref().map(|s| c.system == s).unwrap_or(true)
-            });
+        let matched = expansion.find(in_system.as_deref(), &in_code);
 
         let resolved_system: Option<String> = matched
             .map(|c| c.system.clone())
@@ -4019,7 +4091,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 cc_value.as_ref(),
                 req_path,
                 None, // no VS canonical URL to surface
-                find_str_param(&params, "displayLanguage").as_deref(),
+                find_str_param(params, "displayLanguage").as_deref(),
                 in_display.as_deref(),
                 &[],
                 lenient_display_validation,
@@ -4154,7 +4226,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
         None,
         req_path,
         None,
-        find_str_param(&params, "displayLanguage").as_deref(),
+        find_str_param(params, "displayLanguage").as_deref(),
         in_display.as_deref(),
         &[],
         lenient_display_validation,
@@ -4179,60 +4251,13 @@ pub(crate) async fn process_vs_validate_code<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
-    process_vs_validate_code_selected(state, params, None, None).await
-}
-
-/// [`process_vs_validate_code`] for an item of a batch that is validated
-/// against the batch's own ValueSet. `params` carry it as `valueSet` and name
-/// no other value set.
-pub(crate) async fn process_vs_validate_code_shared<B: TerminologyBackend>(
-    state: &AppState<B>,
-    params: Vec<Value>,
-    shared: &SharedExpansion,
-) -> Result<Value, HtsError> {
-    process_vs_validate_code_selected(state, params, None, Some(shared)).await
-}
-
-/// The expansion of an inline ValueSet that several validations of one
-/// request use, evaluated by the first of them.
-#[derive(Default)]
-pub(crate) struct SharedExpansion {
-    /// Also set when the expansion is too costly: evaluating it again would
-    /// read as many rows to be refused again.
-    outcome: std::sync::OnceLock<Result<Arc<crate::types::ExpandResponse>, String>>,
-}
-
-impl SharedExpansion {
-    async fn get_or_expand<B: TerminologyBackend>(
-        &self,
-        state: &AppState<B>,
-        ctx: &TenantContext,
-        request: crate::types::ExpandRequest,
-    ) -> Result<Arc<crate::types::ExpandResponse>, HtsError> {
-        if let Some(outcome) = self.outcome.get() {
-            return outcome.clone().map_err(HtsError::TooCostly);
-        }
-        let outcome = ValueSetOperations::expand(state.backend(), ctx, request)
-            .await
-            .map(Arc::new);
-        match &outcome {
-            Ok(expansion) => {
-                let _ = self.outcome.set(Ok(Arc::clone(expansion)));
-            }
-            Err(HtsError::TooCostly(message)) => {
-                let _ = self.outcome.set(Err(message.clone()));
-            }
-            Err(_) => {}
-        }
-        outcome
-    }
+    process_vs_validate_code_selected(state, params, None).await
 }
 
 async fn process_vs_validate_code_selected<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
     instance: Option<&Value>,
-    shared: Option<&SharedExpansion>,
 ) -> Result<Value, HtsError> {
     super::params::ensure_value_set_scalar_params_within_limit(&params)?;
     // ── Handler-level response cache (VS path) ───────────────────────────────
@@ -4275,7 +4300,7 @@ async fn process_vs_validate_code_selected<B: TerminologyBackend>(
     let epoch = state.cache_epoch();
     // The codings of a codeableConcept are validated one by one.
     let result = crate::backends::request_rows::with_total(process_vs_validate_code_inner(
-        state, params, instance, shared,
+        state, params, instance,
     ))
     .await;
     if let (Ok(value), Some(key)) = (&result, cache_key) {
@@ -4347,7 +4372,6 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
     instance: Option<&Value>,
-    shared: Option<&SharedExpansion>,
 ) -> Result<Value, HtsError> {
     // ValueSet/$validate-code accepts either `url` (canonical URL of a stored
     // ValueSet) or `valueSet` (an inline ValueSet resource). The IG
@@ -4396,7 +4420,8 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                     return Ok(unresolved_import_response(&params, &unresolved));
                 }
             }
-            return process_inline_vs_validate_code(state, params, vs_resource, shared).await;
+            let value_set = InlineValueSet::new(vs_resource);
+            return process_inline_vs_validate_code(state, &params, &value_set).await;
         }
     }
     // ValueSet/$validate-code requires `url` (the ValueSet canonical URL) when
@@ -4477,7 +4502,8 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 {
                     return Ok(unresolved_import_response(&params, &unresolved_vs_url));
                 }
-                return process_inline_vs_validate_code(state, params, vs, None).await;
+                return process_inline_vs_validate_code(state, &params, &InlineValueSet::new(vs))
+                    .await;
             }
         }
     }
@@ -5488,6 +5514,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 m.entry((s.clone(), c.clone())).or_insert(i);
                 m
             });
+        ensure_fan_out_within_limit(codings.len(), shared_param_bytes(&params))?;
         for (system, code) in codings.clone().into_iter() {
             // Prefer the per-coding version (embedded in the CC) over the
             // top-level `version` parameter so that version-mismatch detection
@@ -6426,7 +6453,7 @@ pub async fn vs_validate_by_id_post<B: TerminologyBackend>(
     let mut params = instance_validate_params(raw_params, &instance)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code_selected(&state, params, Some(&instance), None).await?,
+        process_vs_validate_code_selected(&state, params, Some(&instance)).await?,
         format,
     ))
 }
@@ -6450,7 +6477,7 @@ pub async fn get_vs_validate_by_id<B: TerminologyBackend>(
     let mut params = instance_validate_params(params, &instance)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code_selected(&state, params, Some(&instance), None).await?,
+        process_vs_validate_code_selected(&state, params, Some(&instance)).await?,
         format,
     ))
 }
@@ -8019,5 +8046,27 @@ mod tests {
             }),
             "expected invalid/invalid-data issue: {issues:?}"
         );
+    }
+
+    #[test]
+    fn inline_expansion_finds_the_first_entry_in_order() {
+        let entry = |system: &str, code: &str, display: &str| ExpansionContains {
+            display: Some(display.into()),
+            ..ExpansionContains::for_test(system, code)
+        };
+        let expansion = InlineExpansion::new(vec![
+            entry("s2", "a", "first"),
+            entry("s1", "a", "second"),
+            entry("s1", "a", "third"),
+        ]);
+        let display = |system, code| {
+            expansion
+                .find(system, code)
+                .and_then(|c| c.display.as_deref())
+        };
+        assert_eq!(display(None, "a"), Some("first"));
+        assert_eq!(display(Some("s1"), "a"), Some("second"));
+        assert_eq!(display(Some("s3"), "a"), None);
+        assert_eq!(display(None, "b"), None);
     }
 }

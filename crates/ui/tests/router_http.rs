@@ -2097,6 +2097,14 @@ fn patient_past_the_render_budget() -> Value {
     })
 }
 
+/// Few nodes, under a key long enough that the paths of the rows add up past
+/// the path budget: every row would carry the key in its path and its label.
+fn patient_past_the_path_budget() -> Value {
+    let mut patient = serde_json::json!({ "resourceType": "Patient" });
+    patient["k".repeat(64 * 1024)] = serde_json::json!(vec![0; 200]);
+    patient
+}
+
 /// What every response for a document past the budget has in common: the
 /// notice instead of rows, and a body of bounded size. Unbounded, either
 /// document above renders tens of megabytes.
@@ -2109,6 +2117,18 @@ fn assert_too_large_for_the_form(body: &str, sent: usize) {
         "{} bytes for a {sent}-byte document",
         body.len()
     );
+}
+
+#[tokio::test]
+async fn editor_render_replaces_the_rows_of_a_document_past_its_path_budget() {
+    let doc = patient_past_the_path_budget().to_string();
+    for pane in ["", "form"] {
+        let (status, body) = post_form("/ui/editor/render", &[("doc", &doc), ("pane", pane)]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_too_large_for_the_form(&body, doc.len());
+        assert!(body.contains("id=\"editor-form\""));
+        assert!(body.contains("id=\"editor-doc\""));
+    }
 }
 
 /// The guided form does not render a document without bound: one with more
@@ -6794,6 +6814,25 @@ async fn complete(body: Value) -> (StatusCode, Value) {
     let status = response.status();
     let body: Value = serde_json::from_str(&body_text(response).await).unwrap();
     (status, body)
+}
+
+#[tokio::test]
+async fn complete_refuses_a_pointer_past_its_length_limit() {
+    let pointer = "/select/0".repeat(20_000);
+    for body in [
+        serde_json::json!({ "kind": "key", "pointer": pointer }),
+        serde_json::json!({
+            "kind": "fhirpath",
+            "pointer": pointer,
+            "document": { "resourceType": "ViewDefinition", "resource": "Patient" },
+            "expression": "",
+            "cursor": 0
+        }),
+    ] {
+        let (status, body) = complete(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "pointer exceeds 4 KiB");
+    }
 }
 
 fn item_labels<'a>(body: &'a Value, kind: &str) -> Vec<&'a str> {

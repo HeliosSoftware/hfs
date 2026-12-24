@@ -9,7 +9,7 @@
 //! backwards-compatible behaviour.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use helios_persistence::core::database_url::redact_database_url;
@@ -123,7 +123,7 @@ pub struct HtsConfig {
     /// across its include, exclude and `valueSet` clauses. Applies with or
     /// without `count`; past it the request receives HTTP 422 with issue code
     /// `too-costly`.
-    #[arg(long, env = "HTS_MAX_COMPOSE_ROWS", default_value = "2000000")]
+    #[arg(long, env = "HTS_MAX_COMPOSE_ROWS", default_value = "3000000")]
     pub max_compose_rows: usize,
 
     /// Directory of terminology distribution files to auto-import on first
@@ -268,7 +268,7 @@ pub const DEFAULT_MAX_SEARCH_PAGE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Default for `HTS_MAX_COMPOSE_ROWS`. Admits a value set of the whole of
 /// SNOMED CT, RxNorm, LOINC and ICD-10-CM, about 1.1 million concepts.
-pub const DEFAULT_MAX_COMPOSE_ROWS: usize = 2_000_000;
+pub const DEFAULT_MAX_COMPOSE_ROWS: usize = 3_000_000;
 
 impl Default for HtsConfig {
     fn default() -> Self {
@@ -580,6 +580,13 @@ pub struct ImportArgs {
     #[arg(long)]
     pub edition: Option<String>,
 
+    /// RF2 archive of the release that a SNOMED CT extension package is based
+    /// on, usually the International Edition. The two are merged and stored as
+    /// one edition. Needed for packages that hold only the extension, such as
+    /// the Spanish release. Only for a single `snomed-rf2` archive.
+    #[arg(long, value_name = "ARCHIVE")]
+    pub base: Option<PathBuf>,
+
     /// Parse and count resources without writing anything to the database
     #[arg(long)]
     pub dry_run: bool,
@@ -603,6 +610,7 @@ impl fmt::Debug for ImportArgs {
             batch_size,
             languages,
             edition,
+            base,
             dry_run,
             verbose,
         } = self;
@@ -618,6 +626,7 @@ impl fmt::Debug for ImportArgs {
             .field("batch_size", batch_size)
             .field("languages", languages)
             .field("edition", edition)
+            .field("base", base)
             .field("dry_run", dry_run)
             .field("verbose", verbose)
             .finish()
@@ -631,13 +640,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn max_compose_rows_can_be_set_and_defaults_to_two_million() {
+    fn max_compose_rows_can_be_set_and_defaults_to_three_million() {
         let parse = |args: &[&str]| HtsConfig::try_parse_from(args).map(|c| c.max_compose_rows);
         assert_eq!(
             parse(&["hts", "--max-compose-rows", "5000000"]).unwrap(),
             5_000_000
         );
-        assert_eq!(HtsConfig::default().max_compose_rows, 2_000_000);
+        assert_eq!(HtsConfig::default().max_compose_rows, 3_000_000);
         // clap's default is a literal of its own.
         if std::env::var_os("HTS_MAX_COMPOSE_ROWS").is_none() {
             assert_eq!(parse(&["hts"]).unwrap(), DEFAULT_MAX_COMPOSE_ROWS);
@@ -1032,6 +1041,7 @@ mod tests {
             batch_size: 500,
             languages: String::new(),
             edition: None,
+            base: None,
             dry_run: false,
             verbose: false,
         };
