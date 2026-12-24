@@ -317,11 +317,20 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             };
             // The description of a parent or child is that code's display,
             // so it follows `displayLanguage` as the display itself does.
+            // Not when `property` leaves both out, or the code has neither.
+            let wants_related =
+                want_all || req.properties.iter().any(|p| p == "parent" || p == "child");
             if let Some(lang) = req.display_language.as_deref()
-                && synth_props.iter().any(|p| p.description.is_some())
+                && wants_related
+                && synth_props.iter().any(crate::language::names_related_code)
             {
+                let requested = crate::language::requested_languages(Some(lang));
                 let related = fetch_related_designations(&conn, &system_id, &req.code)?;
-                crate::language::localise_related_descriptions(&mut synth_props, lang, &related);
+                crate::language::localise_related_descriptions(
+                    &mut synth_props,
+                    &requested,
+                    &related,
+                );
             }
 
             let properties = if want_all {
@@ -3486,6 +3495,63 @@ mod tests {
                 ("CHILD_B".to_string(), Some("Child B display".to_string())),
             ]
         );
+    }
+
+    /// A related code with no display of its own is still described, when
+    /// it has a designation in the language asked for; and the designations
+    /// of related codes are not read when `property` leaves both out.
+    #[tokio::test]
+    async fn lookup_display_language_describes_related_codes_without_a_display() {
+        let b = backend();
+        b.pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO code_systems
+                     (id, url, version, name, status, content, created_at, updated_at)
+                 VALUES ('cs-nd', 'http://example.org/no-display', '1.0', 'No display',
+                         'active', 'complete', '2024-01-01', '2024-01-01');
+                 INSERT INTO concepts (id, system_id, code, display, definition)
+                 VALUES (300, 'cs-nd', 'TOP', NULL, NULL),
+                        (301, 'cs-nd', 'KID', NULL, NULL);
+                 INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                 VALUES ('cs-nd', 'TOP', 'KID');
+                 INSERT INTO concept_designations (concept_id, language, use_system, use_code, value)
+                 VALUES (301, 'de', NULL, NULL, 'Kind');",
+            )
+            .unwrap();
+
+        let tenant = ctx();
+        let lookup = |language: &str, properties: &[&str]| {
+            b.lookup(
+                &tenant,
+                LookupRequest {
+                    system: "http://example.org/no-display".into(),
+                    code: "TOP".into(),
+                    display_language: Some(language.into()),
+                    properties: properties.iter().map(|p| p.to_string()).collect(),
+                    ..Default::default()
+                },
+            )
+        };
+        let child = |resp: &LookupResponse| {
+            resp.properties
+                .iter()
+                .find(|p| p.code == "child")
+                .map(|p| p.description.clone())
+        };
+
+        let german = lookup("de", &[]).await.unwrap();
+        assert_eq!(german.display, None);
+        assert_eq!(german.default_display, None);
+        assert_eq!(child(&german), Some(Some("Kind".to_string())));
+        // A list: the first language the child has a designation in.
+        let listed = lookup("fr, de;q=0.5", &["child"]).await.unwrap();
+        assert_eq!(child(&listed), Some(Some("Kind".to_string())));
+        assert_eq!(child(&lookup("fr", &[]).await.unwrap()), Some(None));
+        // `inactive` is synthesised with the related codes, which are then
+        // filtered out.
+        assert_eq!(child(&lookup("de", &["inactive"]).await.unwrap()), None);
     }
 
     #[tokio::test]

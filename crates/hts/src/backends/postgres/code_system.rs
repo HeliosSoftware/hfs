@@ -147,11 +147,16 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             fetch_synthesised_properties(&client, &system_id, &req.code, &stored_props).await?;
         // The description of a parent or child is that code's display, so it
         // follows `displayLanguage` as the display itself does.
+        // Not when `property` leaves both out, or the code has neither.
+        let wants_related =
+            want_all || req.properties.iter().any(|p| p == "parent" || p == "child");
         if let Some(lang) = req.display_language.as_deref()
-            && synth_props.iter().any(|p| p.description.is_some())
+            && wants_related
+            && synth_props.iter().any(crate::language::names_related_code)
         {
+            let requested = crate::language::requested_languages(Some(lang));
             let related = fetch_related_designations(&client, &system_id, &req.code).await?;
-            crate::language::localise_related_descriptions(&mut synth_props, lang, &related);
+            crate::language::localise_related_descriptions(&mut synth_props, &requested, &related);
         }
         let properties = if want_all {
             let mut out = stored_props;

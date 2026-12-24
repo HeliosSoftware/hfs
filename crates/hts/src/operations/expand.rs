@@ -1454,6 +1454,10 @@ impl<'a> DesignationFilters<'a> {
     fn new(tokens: impl IntoIterator<Item = &'a str>) -> Self {
         let mut filters = Self::default();
         for token in tokens {
+            // An empty value names nothing and is not a filter.
+            if token.trim().is_empty() {
+                continue;
+            }
             match token.split_once('|') {
                 Some(pair) => filters.qualified.insert(pair),
                 None => filters.bare.insert(token),
@@ -6762,6 +6766,10 @@ mod tests {
         filter_designations(&mut contains, &filters);
         assert_eq!(values(&contains[0]), ["german", "french other"]);
         assert!(DesignationFilters::new([]).is_empty());
+        // An empty value is not a filter that nothing matches.
+        assert!(DesignationFilters::new(["", " "]).is_empty());
+        let with_empty = DesignationFilters::new(["", "de"]);
+        assert_eq!(with_empty.bare, HashSet::from(["de"]));
     }
 
     fn compose_concepts<'a>(

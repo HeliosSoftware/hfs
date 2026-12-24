@@ -523,21 +523,25 @@ jobs:
 
           # (type, url, version) of what the imported packages own.
           owned = set()
+          warnings = []
           for pkg in ('utg.tgz', 'core.tgz'):
               if not os.path.exists(pkg):
                   continue
               try:
                   with tarfile.open(pkg) as tar:
-                      canonical = json.load(tar.extractfile('package/package.json')).get('canonical') or ''
+                      package = json.load(tar.extractfile('package/package.json'))
                       index = json.load(tar.extractfile('package/.index.json'))
-              except (KeyError, OSError, ValueError, tarfile.TarError) as e:
-                  print(f'WARNING: cannot read the index of {pkg}: {e}')
-                  continue
-              canonical = canonical.rstrip('/')
-              for f in index.get('files', []) or []:
-                  url = f.get('url') or ''
-                  if canonical and (url == canonical or url.startswith(canonical + '/')):
-                      owned.add((f.get('resourceType'), url, f.get('version')))
+                  canonical = (package.get('canonical') or '').rstrip('/')
+                  if not canonical:
+                      raise ValueError('package.json states no canonical')
+                  owned_here = set()
+                  for f in index.get('files') or []:
+                      url = f.get('url') or ''
+                      if url == canonical or url.startswith(canonical + '/'):
+                          owned_here.add((f.get('resourceType'), url, f.get('version')))
+                  owned |= owned_here
+              except (AttributeError, KeyError, TypeError, OSError, ValueError, tarfile.TarError) as e:
+                  warnings.append(f'Cannot tell what {pkg} owns, so no fixture is left out for it: {e!r}')
 
           entries = []
           missing = []
@@ -562,10 +566,20 @@ jobs:
               print(f'WARNING: {len(missing)} setup file(s) referenced in test-cases.json were not found:')
               for p in missing:
                   print(f'  - {p}')
-          for where, key in dropped:
-              print(f'Dropped non-FHIR key {key!r} from {where}')
-          for p in in_package:
-              print(f'Left out, an imported package owns this url and version: {p}')
+          # What this step changed, in the log and in the job summary: a
+          # fixture that upstream later makes different on purpose must not
+          # go unnoticed.
+          notes = [f'WARNING: {w}' for w in warnings]
+          notes += [f'Dropped non-FHIR key {key!r} from {where}' for where, key in dropped]
+          notes += [f'Left out, an imported package owns this url and version: {p}' for p in in_package]
+          for note in notes:
+              print(note)
+          summary = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary and notes:
+              with open(summary, 'a') as f:
+                  f.write('### IG fixtures changed before import\n\n')
+                  f.writelines(f'- {note}\n' for note in notes)
+                  f.write('\n')
           PY
           ./hts import tx-fixtures.json \
             --batch-size 500 \

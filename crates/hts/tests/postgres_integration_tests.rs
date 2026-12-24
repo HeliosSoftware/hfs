@@ -610,18 +610,21 @@ async fn lookup_display_language_applies_to_parent_and_child_descriptions() {
         .await
         .expect("Seed import should succeed");
 
-    let resp = CodeSystemOperations::lookup(
-        &backend,
-        &ctx(),
-        LookupRequest {
-            system: cs_url,
-            code: "middle".into(),
-            display_language: Some("de".into()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let tenant = ctx();
+    let lookup = |language: &str, properties: &[&str]| {
+        CodeSystemOperations::lookup(
+            &backend,
+            &tenant,
+            LookupRequest {
+                system: cs_url.clone(),
+                code: "middle".into(),
+                display_language: Some(language.into()),
+                properties: properties.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            },
+        )
+    };
+    let resp = lookup("de", &[]).await.unwrap();
 
     assert_eq!(resp.display.as_deref(), Some("Mitte"));
     assert_eq!(resp.default_display.as_deref(), Some("Middle"));
@@ -640,6 +643,32 @@ async fn lookup_display_language_applies_to_parent_and_child_descriptions() {
             // No German designation: the code system's display.
             ("child-b", Some("Child B")),
         ]
+    );
+
+    // A list of languages is tried in order, for each related code.
+    let listed = lookup("fr, es;q=0.9, de;q=0.5", &["parent", "child"])
+        .await
+        .unwrap();
+    let descriptions: Vec<(&str, Option<&str>)> = listed
+        .properties
+        .iter()
+        .map(|p| (p.value.as_str(), p.description.as_deref()))
+        .collect();
+    assert_eq!(
+        descriptions,
+        [
+            ("parent", Some("Padre")),
+            ("child-a", Some("Kind A")),
+            ("child-b", Some("Hijo B")),
+        ]
+    );
+    // Related codes are left out when `property` does not ask for them.
+    let inactive_only = lookup("de", &["inactive"]).await.unwrap();
+    assert!(
+        inactive_only
+            .properties
+            .iter()
+            .all(|p| p.code == "inactive")
     );
 }
 
