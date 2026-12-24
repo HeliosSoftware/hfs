@@ -226,7 +226,8 @@ pub struct EditorBody {
     /// `true` would hide a card that page has no other way to reveal.
     pub needs_js: bool,
     /// The document is past the guided form's budget ([`MAX_EDITOR_NODES`],
-    /// [`MAX_EDITOR_RENDER_ITEMS`]): `rows` is empty and the card says so.
+    /// [`MAX_EDITOR_PATH_BYTES`], [`MAX_EDITOR_RENDER_ITEMS`]): `rows` is empty
+    /// and the card says so.
     /// The rest of the response is as usual, so the JSON view still edits,
     /// checks and saves the document.
     pub too_large: bool,
@@ -268,7 +269,8 @@ pub struct EditorFormPane {
     /// rule this flag ultimately controls.
     pub needs_js: bool,
     /// The document is past the guided form's budget ([`MAX_EDITOR_NODES`],
-    /// [`MAX_EDITOR_RENDER_ITEMS`]): `rows` is empty and the card says so.
+    /// [`MAX_EDITOR_PATH_BYTES`], [`MAX_EDITOR_RENDER_ITEMS`]): `rows` is empty
+    /// and the card says so.
     /// The rest of the response is as usual, so the JSON view still edits,
     /// checks and saves the document.
     pub too_large: bool,
@@ -387,6 +389,11 @@ fn is_resource_id(value: &str) -> bool {
 /// and offered its add picker.
 pub const MAX_EDITOR_NODES: usize = 5_000;
 
+/// Most bytes the paths of a document's nodes may add up to for the guided
+/// form to build rows for it. Every row keeps its own path, the keys of all
+/// its ancestors included, and repeats it in its label.
+pub const MAX_EDITOR_PATH_BYTES: usize = 1024 * 1024;
+
 /// Most rows plus picker entries one guided form may hold. A row's add picker
 /// lists every element its schema allows, so a few bytes of document (an
 /// empty object in an array) render a whole picker; this bounds the HTML a
@@ -414,6 +421,33 @@ fn node_count(value: &Value, limit: usize) -> usize {
         }
     }
     count
+}
+
+/// The bytes the paths of every node in `value` add up to, each path being
+/// the keys and indexes from the root to the node. Stops counting once past
+/// `limit`.
+fn path_bytes(value: &Value, limit: usize) -> usize {
+    let mut total: usize = 0;
+    let mut stack = vec![(value, 0usize)];
+    while let Some((node, path)) = stack.pop() {
+        total = total.saturating_add(path);
+        if total > limit {
+            break;
+        }
+        match node {
+            Value::Array(items) => {
+                let index = path.saturating_add(items.len().to_string().len() + 2);
+                stack.extend(items.iter().map(|item| (item, index)));
+            }
+            Value::Object(fields) => stack.extend(
+                fields
+                    .iter()
+                    .map(|(key, field)| (field, path.saturating_add(key.len() + 1))),
+            ),
+            _ => {}
+        }
+    }
+    total
 }
 
 /// The rows of a guided form plus every option their pickers list, a
@@ -789,7 +823,8 @@ fn analyze(
     // rows are dropped before a template sees them. The document was still
     // validated above, so its issue count still gates Save.
     let mut rows = Vec::new();
-    let mut too_large = node_count(document, MAX_EDITOR_NODES) > MAX_EDITOR_NODES;
+    let mut too_large = node_count(document, MAX_EDITOR_NODES) > MAX_EDITOR_NODES
+        || path_bytes(document, MAX_EDITOR_PATH_BYTES) > MAX_EDITOR_PATH_BYTES;
     if !too_large {
         build_rows(
             &RowCtx {
