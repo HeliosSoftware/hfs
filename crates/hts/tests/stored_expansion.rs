@@ -444,6 +444,72 @@ async fn a_supplied_code_system_is_known(app: &impl App, url: &str) {
     );
 }
 
+/// One body sent to `$expand` and to `$validate-code` gets one answer: both
+/// resolve the imports of the value set with the `tx-resource`s of the
+/// request, so both find its compose usable and neither falls back to the
+/// expansion it carries.
+async fn one_body_gets_one_answer(app: &impl App, url: &str) {
+    let supplied = format!("{url}/supplied");
+    // Usable only when the request's own value set is seen: its compose
+    // imports one that is not on the server. What it carries is out of date.
+    let value_set = json!({
+        "resourceType": "ValueSet",
+        "url": url,
+        "version": "1.0.0",
+        "status": "active",
+        "compose": {"include": [{"valueSet": [supplied]}]},
+        "expansion": {
+            "timestamp": "2026-12-01T00:00:00Z",
+            "parameter": [{"name": "used-codesystem", "valueUri": format!("{CS}|1.0.0")}],
+            "contains": [{"system": CS, "version": "1.0.0", "code": "stale", "display": "Stale"}]
+        }
+    });
+    let body = |code: &str| {
+        parameters(json!([
+            {"name": "valueSet", "resource": value_set},
+            {"name": "tx-resource", "resource": stored_value_set(&supplied)},
+            {"name": "system", "valueUri": CS},
+            {"name": "code", "valueCode": code},
+        ]))
+    };
+
+    let (status, expanded) = app.post("/ValueSet/$expand", body("a")).await;
+    assert_eq!(status, StatusCode::OK, "{expanded}");
+    assert_eq!(codes(&expanded), ["a", "b", "c", "c1"], "{expanded}");
+
+    for (code, member) in [("a", true), ("c1", true), ("stale", false)] {
+        let (status, body) = app.post("/ValueSet/$validate-code", body(code)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            param(&body, "result").unwrap()["valueBoolean"],
+            member,
+            "{code}: {body}"
+        );
+    }
+
+    // Without the supplied value set the import is not found: both fall
+    // back to what the value set carries, again alike.
+    let alone = |code: &str| {
+        parameters(json!([
+            {"name": "valueSet", "resource": value_set},
+            {"name": "system", "valueUri": CS},
+            {"name": "code", "valueCode": code},
+        ]))
+    };
+    let (status, expanded) = app.post("/ValueSet/$expand", alone("a")).await;
+    assert_eq!(status, StatusCode::OK, "{expanded}");
+    assert_eq!(codes(&expanded), ["stale"], "{expanded}");
+    for (code, member) in [("a", false), ("stale", true)] {
+        let (status, body) = app.post("/ValueSet/$validate-code", alone(code)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            param(&body, "result").unwrap()["valueBoolean"],
+            member,
+            "{code}: {body}"
+        );
+    }
+}
+
 #[cfg(feature = "sqlite")]
 mod sqlite {
     use super::*;
@@ -480,6 +546,11 @@ mod sqlite {
     async fn a_code_system_supplied_with_the_request_is_not_unknown() {
         a_supplied_code_system_is_known(&TestApp::new(), "http://hts.test/stored-expansion/tx")
             .await;
+    }
+
+    #[tokio::test]
+    async fn expand_and_validate_code_resolve_imports_alike() {
+        one_body_gets_one_answer(&TestApp::new(), "http://hts.test/stored-expansion/both").await;
     }
 }
 
@@ -521,5 +592,11 @@ mod postgres {
     async fn a_code_system_supplied_with_the_request_is_not_unknown() {
         let app = TestAppPg::new_isolated().await;
         a_supplied_code_system_is_known(&app, "http://hts.test/stored-expansion/pg-tx").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expand_and_validate_code_resolve_imports_alike() {
+        let app = TestAppPg::new_isolated().await;
+        one_body_gets_one_answer(&app, "http://hts.test/stored-expansion/pg-both").await;
     }
 }

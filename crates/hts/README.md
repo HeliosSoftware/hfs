@@ -928,7 +928,11 @@ both storage backends:
   `expansion.parameter`. A parameter that is not recorded had its default.
 - **Applied to it:** `count`, `offset`, `filter` (on code, display and designations),
   `activeOnly`, `excludeNotForUI` and `excludeNested`. A page (`count` / `offset`) is a flat
-  list; `expansion.total` counts every code after the filters.
+  list of codes, and `expansion.total` counts every code after the filters: both count
+  codes, so an entry without a `code` (one that only groups the codes under it) is neither
+  counted nor part of a flat list. `HTS_MAX_EXPANSION_SIZE` applies as for any expansion:
+  a request without `count` that would return more codes is refused as `too-costly`, with
+  or without an `offset`.
 - **Has to match what it was made with:** `displayLanguage` (the recorded one, else
   `ValueSet.language`, else `en`; `en-US` matches `en`; a request that names no language is
   given the stored one), `includeDesignations`, `designation`, `property` (declared in
@@ -957,7 +961,21 @@ imported stored expansions as a flat list, with `used-valueset` for each import:
 that are in every import of one include, for all includes together. A compose that combines
 such an import with a code system, with an import that is expanded from its compose, or with
 an `exclude` is refused (`VALUESET_STORED_EXPANSION_IMPORT`). Only the imports of the value
-set itself are looked at (not imports of imports), and at most 256 of them.
+set itself are looked at (not imports of imports).
+
+What one request reads and holds for this is bounded:
+
+- Every distinct value set is resolved once for the request and shared, however often it is
+  referenced; a reference that repeats in an include, and an include that repeats another,
+  add nothing.
+- A compose that imports more than 256 different value sets is not looked into at all: it
+  is expanded from its compose as before, and neither its own stored expansion nor those of
+  its imports are used.
+- Deciding how a value set is answered spends at most 256 lookups in the store for one
+  request. A request that needs more is refused as `too-costly` (HTTP 422).
+- The stored expansions that the imports of one value set are answered from may hold
+  100,000 codes together, each import counted once. Above that the request is refused as
+  `too-costly`.
 
 A `CodeSystem` supplied as a `tx-resource` is not expanded from: a compose over a code system
 that is only supplied that way counts as one that cannot be used.

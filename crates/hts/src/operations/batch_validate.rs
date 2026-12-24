@@ -148,6 +148,9 @@ fn err_to_outcome(err: &HtsError) -> Value {
         HtsError::InvalidRequest(m) => ("error", "invalid", m.clone()),
         HtsError::NotFound(m) => ("error", "not-found", m.clone()),
         HtsError::VsInvalid(m) => ("error", "invalid", m.clone()),
+        HtsError::StoredExpansionRefused { message, .. } => {
+            ("error", "not-supported", message.clone())
+        }
         HtsError::Internal(_) | HtsError::StorageError(_) => {
             ("error", "exception", err.client_message().to_string())
         }
@@ -216,7 +219,7 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
         Some(url) => Some(crate::vcl::value_set_from_vcl_url(&url)?),
         None => principal_value_set(&params).cloned(),
     }
-    .map(InlineValueSet::new);
+    .map(|value_set| InlineValueSet::for_request(value_set, &params));
     let inherited = inherited_params(&params);
 
     let validations: Vec<&Value> = params
@@ -519,6 +522,18 @@ mod tests {
         let body = json!({"resourceType": "ValueSet"});
         let resp = post_json(app, body).await;
         assert_eq!(resp.status(), 400);
+    }
+
+    /// A refused stored expansion is a request the server does not support,
+    /// not a fault of the server.
+    #[test]
+    fn a_refused_stored_expansion_is_not_supported_in_its_slot() {
+        let outcome = err_to_outcome(&HtsError::StoredExpansionRefused {
+            message_id: "VALUESET_STORED_EXPANSION_PARTIAL",
+            message: "partial".into(),
+        });
+        assert_eq!(outcome["issue"][0]["code"], "not-supported");
+        assert_eq!(outcome["issue"][0]["details"]["text"], "partial");
     }
 
     #[test]

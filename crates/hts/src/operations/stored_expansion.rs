@@ -27,7 +27,9 @@
 //! response ([`expand`]) or the codes `$validate-code` looks in
 //! ([`Plan::codes`]). It reads the store, and never writes to it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use helios_persistence::tenant::TenantContext;
@@ -56,9 +58,20 @@ pub(crate) const MSG_IMPORT: &str = "VALUESET_STORED_EXPANSION_IMPORT";
 /// that states none.
 const DEFAULT_LANGUAGE: &str = "en";
 
-/// Imports of one compose that are looked up to see whether they are answered
-/// from a stored expansion. A compose with more is expanded as before.
+/// Distinct value sets one compose may import for its imports to be looked
+/// at here. A compose with more is left to be expanded as before, without a
+/// lookup: its stored expansion, and those of its imports, are not used.
 const MAX_IMPORTS_INSPECTED: usize = 256;
+
+/// Lookups in the store one request may spend on deciding how its value set
+/// is answered: one for each distinct value set named, however often. A
+/// request that needs more is refused as too costly.
+const MAX_STORE_LOOKUPS: usize = 256;
+
+/// Codes the stored expansions of the imports of one value set may hold
+/// together, each import counted once. Above it the request is refused as
+/// too costly. It is the default of `HTS_MAX_EXPANSION_SIZE_CEILING`.
+const MAX_IMPORTED_CODES: u64 = 100_000;
 
 const SNOMED_URL: &str = "http://snomed.info/sct";
 
@@ -141,7 +154,8 @@ enum Checks {
 /// A ValueSet that is answered from the expansion it carries.
 #[derive(Debug, Clone)]
 pub(crate) struct Stored {
-    value_set: Value,
+    /// Shared with every other reference to the same value set.
+    value_set: Arc<Value>,
 }
 
 fn primitive_as_string(param: &Value) -> Option<String> {
@@ -178,6 +192,42 @@ fn same_language(asked: &str, made: &str) -> bool {
         || asked == made
         || asked.starts_with(&format!("{made}-"))
         || made.starts_with(&format!("{asked}-"))
+}
+
+fn carries_expansion(value_set: &Value) -> bool {
+    value_set.get("expansion").is_some_and(Value::is_object)
+}
+
+/// Every entry of `entries` and of what is under them, in document order.
+fn walk<'v>(entries: &'v [Value], visit: &mut dyn FnMut(&'v Value)) {
+    for entry in entries {
+        visit(entry);
+        if let Some(children) = entry.get("contains").and_then(Value::as_array) {
+            walk(children, visit);
+        }
+    }
+}
+
+/// `(system, code)` of an entry that is a code.
+fn code_key(entry: &Value) -> Option<(&str, &str)> {
+    Some((
+        entry.get("system").and_then(Value::as_str).unwrap_or(""),
+        entry.get("code").and_then(Value::as_str)?,
+    ))
+}
+
+/// `entry` without what is under it.
+fn without_children(entry: &Value) -> Value {
+    match entry.as_object() {
+        Some(fields) => Value::Object(
+            fields
+                .iter()
+                .filter(|(name, _)| name.as_str() != "contains")
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+        ),
+        None => entry.clone(),
+    }
 }
 
 fn count_codes(entries: &[Value]) -> u64 {
@@ -224,11 +274,14 @@ fn prune(entries: Vec<Value>, keep: &dyn Fn(&Value) -> bool) -> Vec<Value> {
     out
 }
 
-/// The entries in document order, without nesting.
+/// The codes in document order, without nesting. An entry without a `code`
+/// only groups the codes under it, so a flat list does not have it.
 fn flatten(entries: Vec<Value>, out: &mut Vec<Value>) {
     for mut entry in entries {
         let children = entry.as_object_mut().and_then(|obj| obj.remove("contains"));
-        out.push(entry);
+        if entry.get("code").is_some() {
+            out.push(entry);
+        }
         if let Some(Value::Array(children)) = children {
             flatten(children, out);
         }
@@ -308,17 +361,19 @@ fn version_matches(system: &str, recorded: &str, asked: &str) -> bool {
 
 impl Stored {
     /// `value_set` as a stored expansion, when it carries one.
-    fn new(value_set: &Value) -> Option<Self> {
-        value_set
-            .get("expansion")
-            .is_some_and(Value::is_object)
-            .then(|| Self {
-                value_set: value_set.clone(),
-            })
+    fn new(value_set: &Arc<Value>) -> Option<Self> {
+        carries_expansion(value_set).then(|| Self {
+            value_set: Arc::clone(value_set),
+        })
     }
 
     fn expansion(&self) -> &Value {
         &self.value_set["expansion"]
+    }
+
+    /// Whether `other` is the same value set, resolved once and shared.
+    fn is(&self, other: &Stored) -> bool {
+        Arc::ptr_eq(&self.value_set, &other.value_set)
     }
 
     fn entries(&self) -> &[Value] {
@@ -667,71 +722,90 @@ pub(crate) async fn stored_value_set<B: TerminologyBackend>(
     version: Option<&str>,
 ) -> Result<Option<Value>, HtsError> {
     let ctx = TenantContext::system();
-    let version = match version {
-        Some(version) => Some(version.to_string()),
-        // The row the backend itself picks among the versions of `url`.
-        None => ValueSetOperations::value_set_version_for_url(backend, &ctx, url).await?,
-    };
-    let pinned = version.is_some();
     let mut hits = ValueSetOperations::search(
         backend,
         &ctx,
         ResourceSearchQuery {
             url: Some(url.to_string()),
-            version,
-            count: Some(if pinned { 1 } else { 20 }),
+            version: version.map(str::to_string),
+            count: Some(if version.is_some() { 1 } else { 20 }),
             ..Default::default()
         },
     )
     .await?;
-    if hits.is_empty() {
-        return Ok(None);
+    if hits.len() <= 1 {
+        return Ok(hits.pop());
     }
-    // No version to go by: the row without one, else the first.
-    let index = hits
-        .iter()
-        .position(|vs| vs.get("version").and_then(Value::as_str).is_none())
+    // Several versions and none asked for: the one the backend itself picks,
+    // else the one without a version, else the first.
+    let picked = ValueSetOperations::value_set_version_for_url(backend, &ctx, url).await?;
+    let version_of = |vs: &Value| {
+        vs.get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let index = picked
+        .as_ref()
+        .and_then(|picked| {
+            hits.iter()
+                .position(|vs| version_of(vs).as_ref() == Some(picked))
+        })
+        .or_else(|| hits.iter().position(|vs| version_of(vs).is_none()))
         .unwrap_or(0);
     Ok(Some(hits.swap_remove(index)))
 }
 
-/// What a request supplies beside the value set, for resolving references.
+/// What a request supplies beside the value set, for resolving references,
+/// and what it has resolved so far: every distinct value set is looked up
+/// once, and shared by all references to it.
 pub(crate) struct Scope<'a> {
     tx_value_sets: TxValueSets<'a>,
     default_value_set_versions: Vec<(String, String)>,
+    /// Value sets resolved in this request, by [`Scope::key`].
+    resolved: Mutex<HashMap<String, Option<Arc<Value>>>>,
+    /// Whether a stored value set exists, where only that was asked.
+    exists: Mutex<HashMap<String, bool>>,
+    /// Lookups in the store so far.
+    store_lookups: AtomicUsize,
 }
 
 impl<'a> Scope<'a> {
     pub(crate) fn new(params: &[Value], tx_resources: &'a [Value]) -> Self {
+        Self::with_pins(
+            collect_canonical_params(params, "default-valueset-version"),
+            tx_resources,
+        )
+    }
+
+    /// A scope from the `default-valueset-version` pins and the
+    /// `tx-resource`s of a request.
+    pub(crate) fn with_pins(
+        default_value_set_versions: Vec<(String, String)>,
+        tx_resources: &'a [Value],
+    ) -> Self {
         Self {
             tx_value_sets: TxValueSets::new(tx_resources),
-            default_value_set_versions: collect_canonical_params(
-                params,
-                "default-valueset-version",
-            ),
+            default_value_set_versions,
+            resolved: Mutex::new(HashMap::new()),
+            exists: Mutex::new(HashMap::new()),
+            store_lookups: AtomicUsize::new(0),
         }
     }
 
-    /// The value set a `compose.include[].valueSet[]` entry of `owner` names:
-    /// a contained one, one supplied with the request, or a stored one.
-    async fn import<B: TerminologyBackend>(
-        &self,
-        backend: &B,
-        owner: &Value,
-        reference: &str,
-    ) -> Result<Option<Value>, HtsError> {
-        if let Some(id) = reference.strip_prefix('#') {
-            return Ok(owner
-                .get("contained")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .find(|r| {
-                    r.get("resourceType").and_then(Value::as_str) == Some("ValueSet")
-                        && r.get("id").and_then(Value::as_str) == Some(id)
-                })
-                .cloned());
+    /// What names the value set `reference` of `owner` resolves to: equal
+    /// for two references to the same value set. A `#id` is one of `owner`
+    /// only; `owner` stays where it is for the whole request.
+    fn key(&self, owner: &Value, reference: &str) -> String {
+        if reference.starts_with('#') {
+            return format!("{owner:p}{reference}");
         }
+        let (url, version) = self.url_and_version(reference);
+        format!("{url}|{}", version.unwrap_or(""))
+    }
+
+    /// The canonical URL of a reference and the version it is resolved at:
+    /// its own, else the `default-valueset-version` pin of the request.
+    fn url_and_version<'r>(&'r self, reference: &'r str) -> (&'r str, Option<&'r str>) {
         let (url, version) = match reference.split_once('|') {
             Some((url, version)) => (url, Some(version)),
             None => (reference, None),
@@ -742,15 +816,109 @@ impl<'a> Scope<'a> {
                 .find(|(pinned, _)| pinned == url)
                 .map(|(_, version)| version.as_str())
         });
-        if let Some(supplied) = self.tx_value_sets.get(url, version) {
-            return Ok(Some(supplied.clone()));
+        (url, version)
+    }
+
+    /// Count one lookup in the store, and refuse the one over the limit.
+    fn spend_lookup(&self) -> Result<(), HtsError> {
+        if self.store_lookups.fetch_add(1, Ordering::Relaxed) >= MAX_STORE_LOOKUPS {
+            return Err(HtsError::TooCostly(format!(
+                "Deciding how the value set is answered needs more than {MAX_STORE_LOOKUPS} \
+                 value set lookups: it imports too many different value sets"
+            )));
         }
-        stored_value_set(backend, url, version).await
+        Ok(())
+    }
+
+    fn contained<'v>(owner: &'v Value, id: &str) -> Option<&'v Value> {
+        owner
+            .get("contained")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|r| {
+                r.get("resourceType").and_then(Value::as_str) == Some("ValueSet")
+                    && r.get("id").and_then(Value::as_str) == Some(id)
+            })
+    }
+
+    /// The value set a `compose.include[].valueSet[]` entry of `owner` names:
+    /// a contained one, one supplied with the request, or a stored one.
+    /// Resolved once, whatever the number of references to it.
+    async fn import<B: TerminologyBackend>(
+        &self,
+        backend: &B,
+        owner: &Value,
+        reference: &str,
+    ) -> Result<Option<Arc<Value>>, HtsError> {
+        let key = self.key(owner, reference);
+        if let Some(known) = self.resolved.lock().expect("resolved").get(&key) {
+            return Ok(known.clone());
+        }
+        let found = if let Some(id) = reference.strip_prefix('#') {
+            Self::contained(owner, id).cloned()
+        } else {
+            let (url, version) = self.url_and_version(reference);
+            match self.tx_value_sets.get(url, version) {
+                Some(supplied) => Some(supplied.clone()),
+                None => {
+                    self.spend_lookup()?;
+                    stored_value_set(backend, url, version).await?
+                }
+            }
+        };
+        let found = found.map(Arc::new);
+        self.resolved
+            .lock()
+            .expect("resolved")
+            .insert(key, found.clone());
+        Ok(found)
+    }
+
+    /// Whether the value set `reference` of `owner` names can be found.
+    /// Nothing is loaded for a stored one.
+    async fn import_exists<B: TerminologyBackend>(
+        &self,
+        backend: &B,
+        owner: &Value,
+        reference: &str,
+    ) -> Result<bool, HtsError> {
+        if let Some(id) = reference.strip_prefix('#') {
+            return Ok(Self::contained(owner, id).is_some());
+        }
+        let (url, version) = self.url_and_version(reference);
+        if self.tx_value_sets.get(url, version).is_some() {
+            return Ok(true);
+        }
+        let key = self.key(owner, reference);
+        if let Some(known) = self.resolved.lock().expect("resolved").get(&key) {
+            return Ok(known.is_some());
+        }
+        if let Some(known) = self.exists.lock().expect("exists").get(&key) {
+            return Ok(*known);
+        }
+        self.spend_lookup()?;
+        let found = ValueSetOperations::count(
+            backend,
+            &TenantContext::system(),
+            ResourceSearchQuery {
+                url: Some(url.to_string()),
+                version: version.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .await?
+            > 0;
+        self.exists.lock().expect("exists").insert(key, found);
+        Ok(found)
     }
 
     /// Whether the compose of `value_set` can be expanded: it has includes,
     /// every code system they name is on this server and every value set
     /// they import can be found.
+    ///
+    /// A compose that imports more than [`MAX_IMPORTS_INSPECTED`] different
+    /// value sets is not looked into: it counts as one that can be expanded.
     async fn compose_usable<B: TerminologyBackend>(
         &self,
         backend: &B,
@@ -760,17 +928,23 @@ impl<'a> Scope<'a> {
             Some(includes) if !includes.is_empty() => includes,
             _ => return Ok(false),
         };
+        let references = distinct_references(includes.iter());
+        if references.len() > MAX_IMPORTS_INSPECTED {
+            return Ok(true);
+        }
         let ctx = TenantContext::system();
-        for include in includes {
-            if let Some(system) = include.get("system").and_then(Value::as_str) {
-                if !CodeSystemOperations::code_system_exists(backend, &ctx, system).await? {
-                    return Ok(false);
-                }
+        let systems: HashSet<&str> = includes
+            .iter()
+            .filter_map(|include| include.get("system").and_then(Value::as_str))
+            .collect();
+        for system in systems {
+            if !CodeSystemOperations::code_system_exists(backend, &ctx, system).await? {
+                return Ok(false);
             }
-            for reference in import_references(include) {
-                if self.import(backend, value_set, reference).await?.is_none() {
-                    return Ok(false);
-                }
+        }
+        for reference in references {
+            if !self.import_exists(backend, value_set, reference).await? {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -781,16 +955,23 @@ impl<'a> Scope<'a> {
     async fn own<B: TerminologyBackend>(
         &self,
         backend: &B,
-        value_set: &Value,
+        value_set: &Arc<Value>,
     ) -> Result<Option<Stored>, HtsError> {
-        let Some(stored) = Stored::new(value_set) else {
-            return Ok(None);
-        };
-        if self.compose_usable(backend, value_set).await? {
+        if !carries_expansion(value_set) || self.compose_usable(backend, value_set).await? {
             return Ok(None);
         }
-        Ok(Some(stored))
+        Ok(Stored::new(value_set))
     }
+}
+
+/// The different `valueSet` references of `clauses`, in the order they are
+/// first named.
+fn distinct_references<'v>(clauses: impl Iterator<Item = &'v Value>) -> Vec<&'v str> {
+    let mut seen = HashSet::new();
+    clauses
+        .flat_map(import_references)
+        .filter(|reference| seen.insert(*reference))
+        .collect()
 }
 
 fn import_references(include: &Value) -> impl Iterator<Item = &str> {
@@ -816,47 +997,58 @@ impl Plan {
         value_set: &Value,
         scope: &Scope<'_>,
     ) -> Result<Option<Self>, HtsError> {
-        if let Some(stored) = scope.own(backend, value_set).await? {
-            return Ok(Some(Plan::Own(stored)));
+        if carries_expansion(value_set) && !scope.compose_usable(backend, value_set).await? {
+            // The one copy of the value set this request makes.
+            let own = Arc::new(value_set.clone());
+            return Ok(Stored::new(&own).map(Plan::Own));
         }
         // The compose can be used. It may import value sets that are
         // themselves answered from the expansion they carry.
         let compose = &value_set["compose"];
         let includes = compose["include"].as_array().map_or(&[][..], Vec::as_slice);
-        let references: usize = includes
-            .iter()
-            .chain(compose["exclude"].as_array().into_iter().flatten())
-            .map(|clause| import_references(clause).count())
-            .sum();
+        let excludes = compose["exclude"].as_array().map_or(&[][..], Vec::as_slice);
+        let references = distinct_references(includes.iter().chain(excludes)).len();
         if references == 0 || references > MAX_IMPORTS_INSPECTED {
             return Ok(None);
         }
+        // Each include as the set of stored expansions it imports. A value
+        // set named twice is one import, and an include that repeats another
+        // adds nothing.
         let mut groups: Vec<Vec<Stored>> = Vec::new();
-        let mut from_stored = 0usize;
+        let mut from_stored = false;
         let mut other_content = false;
         for include in includes {
             let mut group: Vec<Stored> = Vec::new();
             let mut all_stored = true;
-            for reference in import_references(include) {
+            for reference in distinct_references(std::iter::once(include)) {
                 let stored = match scope.import(backend, value_set, reference).await? {
                     Some(imported) => scope.own(backend, &imported).await?,
                     None => None,
                 };
                 match stored {
-                    Some(stored) => group.push(stored),
+                    Some(stored) => {
+                        if !group.iter().any(|other| other.is(&stored)) {
+                            group.push(stored);
+                        }
+                    }
                     None => all_stored = false,
                 }
             }
-            from_stored += group.len();
+            from_stored |= !group.is_empty();
             let import_only = include.get("system").is_none()
                 && !has_items(include.get("concept"))
                 && !has_items(include.get("filter"));
             if !all_stored || !import_only || group.is_empty() {
                 other_content = true;
             }
-            groups.push(group);
+            let repeats = groups.iter().any(|other| {
+                other.len() == group.len() && group.iter().all(|s| other.iter().any(|o| o.is(s)))
+            });
+            if !repeats {
+                groups.push(group);
+            }
         }
-        if from_stored == 0 {
+        if !from_stored {
             return Ok(None);
         }
         if other_content || has_items(compose.get("exclude")) {
@@ -870,19 +1062,43 @@ impl Plan {
                 ),
             ));
         }
-        Ok(Some(Plan::Imports(groups)))
+        let plan = Plan::Imports(groups);
+        let held: u64 = plan
+            .sources()
+            .into_iter()
+            .map(|s| count_codes(s.entries()))
+            .sum();
+        if held > MAX_IMPORTED_CODES {
+            return Err(HtsError::TooCostly(format!(
+                "The value sets that '{}' imports hold {held} codes in their stored expansions, \
+                 which exceeds the limit of {MAX_IMPORTED_CODES} for imports answered from \
+                 stored expansions",
+                value_set_label(value_set)
+            )));
+        }
+        Ok(Some(plan))
     }
 
-    fn sources(&self) -> impl Iterator<Item = &Stored> {
-        let (own, imports) = match self {
-            Plan::Own(stored) => (Some(stored), None),
-            Plan::Imports(groups) => (None, Some(groups.iter().flatten())),
-        };
-        own.into_iter().chain(imports.into_iter().flatten())
+    /// The stored expansions of the plan, each once.
+    fn sources(&self) -> Vec<&Stored> {
+        match self {
+            Plan::Own(stored) => vec![stored],
+            Plan::Imports(groups) => {
+                let mut out: Vec<&Stored> = Vec::new();
+                for stored in groups.iter().flatten() {
+                    if !out.iter().any(|other| other.is(stored)) {
+                        out.push(stored);
+                    }
+                }
+                out
+            }
+        }
     }
 
     fn check(&self, asked: &Asked, checks: Checks) -> Result<(), HtsError> {
-        self.sources().try_for_each(|s| s.check(asked, checks))
+        self.sources()
+            .into_iter()
+            .try_for_each(|s| s.check(asked, checks))
     }
 
     /// Refuse a `$validate-code` request the stored expansions cannot answer.
@@ -896,43 +1112,31 @@ impl Plan {
         match self {
             Plan::Own(stored) => stored.entries().to_vec(),
             Plan::Imports(groups) => {
-                let key = |entry: &Value| {
-                    (
-                        entry
-                            .get("system")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        entry
-                            .get("code")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    )
-                };
-                let mut seen = HashSet::new();
+                // Nothing is copied but the entries that are in the answer.
+                let mut seen: HashSet<(&str, &str)> = HashSet::new();
                 let mut out = Vec::new();
                 for group in groups {
-                    let mut flats: Vec<Vec<Value>> = group
+                    let Some((first, others)) = group.split_first() else {
+                        continue;
+                    };
+                    let others: Vec<HashSet<(&str, &str)>> = others
                         .iter()
                         .map(|stored| {
-                            let mut flat = Vec::new();
-                            flatten(stored.entries().to_vec(), &mut flat);
-                            flat
+                            let mut keys = HashSet::new();
+                            walk(stored.entries(), &mut |entry| {
+                                keys.extend(code_key(entry));
+                            });
+                            keys
                         })
                         .collect();
-                    if flats.is_empty() {
-                        continue;
-                    }
-                    let first = flats.remove(0);
-                    let others: Vec<HashSet<_>> = flats
-                        .iter()
-                        .map(|flat| flat.iter().map(key).collect())
-                        .collect();
-                    for entry in first {
-                        let k = key(&entry);
-                        if others.iter().all(|other| other.contains(&k)) && seen.insert(k) {
-                            out.push(entry);
+                    walk(first.entries(), &mut |entry| {
+                        let Some(key) = code_key(entry) else {
+                            return;
+                        };
+                        if others.iter().all(|other| other.contains(&key)) && seen.insert(key) {
+                            out.push(without_children(entry));
                         }
-                    }
+                    });
                 }
                 out
             }
@@ -1043,7 +1247,10 @@ impl Plan {
         }
         let total = count_codes(&entries);
         let paged = asked.count.is_some() || asked.offset.is_some();
-        if !paged && total > u64::from(expansion_limit) {
+        // Only `count` bounds what is returned (it is clamped to the limit
+        // by the caller); an `offset` alone leaves the rest of the list.
+        let returned = total.saturating_sub(u64::from(asked.offset.unwrap_or(0)));
+        if asked.count.is_none() && returned > u64::from(expansion_limit) {
             return Err(HtsError::expansion_too_costly(
                 "ValueSet expansion",
                 total,
@@ -1332,7 +1539,7 @@ mod tests {
     }
 
     fn own(vs: &Value) -> Plan {
-        Plan::Own(Stored::new(vs).expect("carries an expansion"))
+        Plan::Own(Stored::new(&Arc::new(vs.clone())).expect("carries an expansion"))
     }
 
     fn run(vs: &Value, params: Value) -> Result<Value, HtsError> {
@@ -1615,9 +1822,214 @@ mod tests {
         assert!(own(&vs).expand(&vs, &[], &paged, 3).is_ok());
     }
 
+    /// `offset` alone does not bound what is returned, so the limit holds.
+    #[test]
+    fn an_offset_without_a_count_does_not_switch_the_limit_off() {
+        let vs = value_set(expansion(used()));
+        let from = |offset| Asked::from_params(&[], None, Some(offset));
+        let err = own(&vs).expand(&vs, &[], &from(0), 3).unwrap_err();
+        assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}");
+        // Four codes: from the second on there are three, which is the limit.
+        let out = own(&vs).expand(&vs, &[], &from(1), 3).unwrap();
+        assert_eq!(out["expansion"]["contains"].as_array().unwrap().len(), 3);
+        // A count is clamped to the limit by the handler and bounds the page.
+        let both = Asked::from_params(&[], Some(3), Some(0));
+        assert!(own(&vs).expand(&vs, &[], &both, 3).is_ok());
+    }
+
+    /// `total` and a page count the same thing: codes. An entry without a
+    /// code only groups the codes under it.
+    #[test]
+    fn a_page_and_the_total_both_count_codes() {
+        let vs = value_set(json!({
+            "parameter": used(),
+            "contains": [
+                {"display": "Group", "contains": [
+                    {"system": CS, "code": "a", "display": "Alpha"},
+                    {"system": CS, "code": "b", "display": "Beta"},
+                ]},
+                {"system": CS, "code": "c", "display": "Gamma"},
+            ],
+        }));
+        let page = |count, offset| {
+            let asked = Asked::from_params(&[], Some(count), Some(offset));
+            let out = own(&vs).expand(&vs, &[], &asked, 1000).unwrap();
+            let codes: Vec<String> = out["expansion"]["contains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["code"].as_str().expect("a page holds codes").to_string())
+                .collect();
+            (out["expansion"]["total"].as_u64().unwrap(), codes)
+        };
+        assert_eq!(page(2, 0), (3, vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(page(2, 2), (3, vec!["c".to_string()]));
+        // The pages together are the total.
+        assert_eq!(page(10, 0).1.len(), 3);
+    }
+
+    const STORED: &str = "http://example.org/stored";
+
+    /// A backend that holds one value set, [`STORED`], which carries an
+    /// expansion and has no compose.
+    async fn backend() -> crate::backends::sqlite::SqliteTerminologyBackend {
+        use crate::import::BundleImportBackend as _;
+        let backend = crate::backends::sqlite::SqliteTerminologyBackend::in_memory().unwrap();
+        let mut stored = value_set(expansion(used()));
+        stored["url"] = json!(STORED);
+        stored["id"] = json!("stored");
+        let bundle = json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [{"resource": stored}],
+        });
+        backend
+            .import_bundle(&TenantContext::system(), bundle.to_string().as_bytes())
+            .await
+            .unwrap();
+        backend
+    }
+
+    fn lookups(scope: &Scope<'_>) -> usize {
+        scope.store_lookups.load(Ordering::Relaxed)
+    }
+
+    /// A value set that imports `references`, an include for each list.
+    fn importing(includes: &[Vec<String>]) -> Value {
+        json!({
+            "resourceType": "ValueSet",
+            "url": "http://example.org/outer",
+            "compose": {"include": includes.iter().map(|refs| json!({"valueSet": refs})).collect::<Vec<_>>()},
+        })
+    }
+
+    #[tokio::test]
+    async fn a_value_set_referenced_many_times_is_read_and_held_once() {
+        let backend = backend().await;
+        // 256 references in each of four includes, all to one value set.
+        let outer = importing(&vec![vec![STORED.to_string(); 256]; 4]);
+        let scope = Scope::new(&[], &[]);
+        let plan = Plan::of(&backend, &outer, &scope).await.unwrap().unwrap();
+        assert_eq!(lookups(&scope), 1, "one lookup for one value set");
+        let Plan::Imports(groups) = &plan else {
+            panic!("answered from the import");
+        };
+        assert_eq!(
+            groups.len(),
+            1,
+            "an include that repeats another adds nothing"
+        );
+        assert_eq!(groups[0].len(), 1, "a value set named twice is one import");
+        // The memo of the request and the plan: nothing else holds a copy.
+        assert_eq!(Arc::strong_count(&groups[0][0].value_set), 2);
+        assert_eq!(plan.sources().len(), 1);
+        let codes: Vec<String> = plan.codes().into_iter().map(|c| c.code).collect();
+        assert_eq!(codes, ["a", "b", "c", "c1"]);
+    }
+
+    #[tokio::test]
+    async fn a_contained_value_set_referenced_many_times_is_copied_once() {
+        let backend = backend().await;
+        let mut contained = value_set(expansion(used()));
+        contained["id"] = json!("inner");
+        let mut outer = importing(&[vec!["#inner".to_string(); 256]]);
+        outer["contained"] = json!([contained]);
+        let scope = Scope::new(&[], &[]);
+        let plan = Plan::of(&backend, &outer, &scope).await.unwrap().unwrap();
+        assert_eq!(lookups(&scope), 0);
+        let sources = plan.sources();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(Arc::strong_count(&sources[0].value_set), 2);
+    }
+
+    #[tokio::test]
+    async fn deciding_whether_a_compose_can_be_used_looks_each_import_up_once() {
+        let backend = backend().await;
+        let missing = "http://example.org/missing".to_string();
+        let mut vs = value_set(expansion(used()));
+        vs["compose"] =
+            importing(&[vec![STORED.to_string(); 300], vec![missing; 300]])["compose"].clone();
+        let scope = Scope::new(&[], &[]);
+        assert!(!scope.compose_usable(&backend, &vs).await.unwrap());
+        assert_eq!(lookups(&scope), 2, "600 references to two value sets");
+        // Asked again in the same request, nothing is looked up.
+        assert!(!scope.compose_usable(&backend, &vs).await.unwrap());
+        assert_eq!(lookups(&scope), 2);
+    }
+
+    #[tokio::test]
+    async fn a_compose_with_too_many_different_imports_is_not_looked_into() {
+        let backend = backend().await;
+        let many: Vec<String> = (0..=MAX_IMPORTS_INSPECTED)
+            .map(|n| format!("http://example.org/vs-{n}"))
+            .collect();
+        let mut vs = value_set(expansion(used()));
+        vs["compose"] = importing(std::slice::from_ref(&many))["compose"].clone();
+        let scope = Scope::new(&[], &[]);
+        // The bound holds before the first lookup: the compose is left to be
+        // expanded as before, and the expansion the value set carries is not
+        // used.
+        assert!(scope.compose_usable(&backend, &vs).await.unwrap());
+        assert!(Plan::of(&backend, &vs, &scope).await.unwrap().is_none());
+        assert_eq!(lookups(&scope), 0);
+        // Without an expansion of its own, the same.
+        let outer = importing(&[many]);
+        assert!(Plan::of(&backend, &outer, &scope).await.unwrap().is_none());
+        assert_eq!(lookups(&scope), 0);
+    }
+
+    #[tokio::test]
+    async fn a_request_has_a_budget_of_store_lookups() {
+        let backend = backend().await;
+        let owner = json!({});
+        let scope = Scope::new(&[], &[]);
+        for n in 0..MAX_STORE_LOOKUPS {
+            let url = format!("http://example.org/vs-{n}");
+            assert!(!scope.import_exists(&backend, &owner, &url).await.unwrap());
+        }
+        let err = scope
+            .import_exists(&backend, &owner, "http://example.org/one-more")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}");
+        // One already asked about costs nothing.
+        assert!(
+            !scope
+                .import_exists(&backend, &owner, "http://example.org/vs-0")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn imports_that_hold_too_many_codes_are_too_costly() {
+        let backend = backend().await;
+        let supplied: Vec<Value> = (0..2)
+            .map(|n| {
+                let codes: Vec<Value> = (0..=MAX_IMPORTED_CODES / 2)
+                    .map(|c| json!({"system": CS, "code": format!("c{n}-{c}")}))
+                    .collect();
+                let mut vs = value_set(json!({"parameter": used(), "contains": codes}));
+                vs["url"] = json!(format!("http://example.org/big-{n}"));
+                vs
+            })
+            .collect();
+        let reference = |n: usize| format!("http://example.org/big-{n}");
+        let scope = Scope::new(&[], &supplied);
+        // One of them, named many times, is under the limit: it counts once.
+        let one = importing(&[vec![reference(0); 64]]);
+        assert!(Plan::of(&backend, &one, &scope).await.unwrap().is_some());
+        let both = importing(&[vec![reference(0)], vec![reference(1)]]);
+        let err = match Plan::of(&backend, &both, &scope).await {
+            Err(err) => err,
+            Ok(_) => panic!("over the limit"),
+        };
+        assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}");
+    }
+
     #[test]
     fn imports_are_a_flat_list_of_the_codes_in_every_import_of_an_include() {
-        let first = Stored::new(&value_set(expansion(used()))).unwrap();
+        let first = Stored::new(&Arc::new(value_set(expansion(used())))).unwrap();
         let mut second = value_set(json!({
             "total": 2,
             "parameter": used(),
@@ -1627,7 +2039,7 @@ mod tests {
             ],
         }));
         second["url"] = json!("http://example.org/vs2");
-        let second = Stored::new(&second).unwrap();
+        let second = Stored::new(&Arc::new(second)).unwrap();
 
         let union = Plan::Imports(vec![vec![first.clone()], vec![second.clone()]]);
         let codes_of =

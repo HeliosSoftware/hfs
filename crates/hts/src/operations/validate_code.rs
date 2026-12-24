@@ -3692,6 +3692,11 @@ pub(crate) struct InlineValueSet {
     resource: Value,
     /// Set when the ValueSet is the BCP-13 one, which is not expanded.
     mimetypes_url: Option<String>,
+    /// The `tx-resource`s of the request, which the imports of the value set
+    /// may name. They decide whether its compose can be used.
+    tx_resources: Vec<Value>,
+    /// The `default-valueset-version` pins of the request.
+    default_value_set_versions: Vec<(String, String)>,
     expansion: tokio::sync::OnceCell<Result<InlineExpansion, HtsError>>,
 }
 
@@ -3751,7 +3756,23 @@ impl InlineValueSet {
         Self {
             resource,
             mimetypes_url,
+            tx_resources: Vec::new(),
+            default_value_set_versions: Vec::new(),
             expansion: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The value set `resource` of the request `params`: what the request
+    /// supplies beside it (`tx-resource`, `default-valueset-version`) is
+    /// what `$expand` of the same body resolves its imports with.
+    pub(crate) fn for_request(resource: Value, params: &[Value]) -> Self {
+        Self {
+            tx_resources: super::params::collect_resource_params(params, "tx-resource"),
+            default_value_set_versions: collect_canonical_params(
+                params,
+                "default-valueset-version",
+            ),
+            ..Self::new(resource)
         }
     }
 
@@ -3790,7 +3811,10 @@ impl InlineValueSet {
             .get_or_try_init(|| async {
                 // A value set whose compose cannot be used is answered from
                 // the expansion it carries, not from an empty compose.
-                let scope = super::stored_expansion::Scope::new(&[], &[]);
+                let scope = super::stored_expansion::Scope::with_pins(
+                    self.default_value_set_versions.clone(),
+                    &self.tx_resources,
+                );
                 match StoredPlan::of(state.backend(), &self.resource, &scope).await {
                     Ok(Some(plan)) => return Ok(Ok(InlineExpansion::from_stored(plan))),
                     Ok(None) => {}
@@ -4551,7 +4575,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                     return Ok(unresolved_import_response(&params, &unresolved));
                 }
             }
-            let value_set = InlineValueSet::new(vs_resource);
+            let value_set = InlineValueSet::for_request(vs_resource, &params);
             return process_inline_vs_validate_code(state, &params, &value_set).await;
         }
     }
@@ -4646,8 +4670,12 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 {
                     return Ok(unresolved_import_response(&params, &unresolved_vs_url));
                 }
-                return process_inline_vs_validate_code(state, &params, &InlineValueSet::new(vs))
-                    .await;
+                return process_inline_vs_validate_code(
+                    state,
+                    &params,
+                    &InlineValueSet::for_request(vs, &params),
+                )
+                .await;
             }
         }
     }

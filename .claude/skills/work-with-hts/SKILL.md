@@ -124,6 +124,8 @@ Known limits: `$validate-code` on a VCL set expands it fully, so large sets (e.g
 
 `ValueSet.expansion` is used only when the compose cannot be (none, a code system not loaded, an import not found); a usable compose always wins. The stored expansion then answers `$expand` and `$validate-code` with `count`/`offset`/`filter`/`activeOnly`/`excludeNotForUI`/`excludeNested` applied, and a request it was not made for (language, designations, properties, supplements, code system version, or only part of an expansion) is refused with 400 `not-supported` / `VALUESET_STORED_EXPANSION_*`. The logic is in `crates/hts/src/operations/stored_expansion.rs`, above the backends, so SQLite and PostgreSQL behave alike; the rule is spelled out in `crates/hts/README.md` ("ValueSets that carry an expansion").
 
+Bounds per request: each distinct imported value set is resolved once and shared; a compose importing more than 256 different value sets is not inspected (expanded from its compose as before); at most 256 store lookups, and at most 100,000 codes held by the imported stored expansions together, else `too-costly` (422). `HTS_MAX_EXPANSION_SIZE` applies whenever the request has no `count` (an `offset` alone does not lift it). `total` and pages both count codes; a code-less grouping entry is not counted. Logic lives in `crates/hts/src/operations/stored_expansion.rs`.
+
 ## HFS Integration
 
 Set `HFS_TERMINOLOGY_SERVER=http://localhost:8090` on HFS to enable:
