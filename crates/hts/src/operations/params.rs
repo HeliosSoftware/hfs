@@ -43,8 +43,8 @@ pub fn extract_parameter_array(body: &Value) -> Result<Vec<Value>, HtsError> {
 }
 
 /// Longest scalar an operation parameter may carry, in bytes: a parameter
-/// name, a `valueXxx` string, or any string or key inside a `valueCoding`,
-/// `valueCodeableConcept` or `part`.
+/// name, a `valueXxx` string or number (as written), or any string, number or
+/// key inside a `valueCoding`, `valueCodeableConcept` or `part`.
 pub const MAX_SCALAR_PARAM_BYTES: usize = 8 * 1024;
 
 /// Longest VCL implicit value set URL a `url` parameter may carry, in bytes.
@@ -54,8 +54,9 @@ pub const MAX_SCALAR_PARAM_BYTES: usize = 8 * 1024;
 /// times as long, plus the base URL and `?v1=`.
 pub const MAX_VCL_URL_BYTES: usize = 3 * crate::vcl::MAX_EXPRESSION_LEN + 64;
 
-/// Refuse a parameter list in which any scalar is longer than
-/// [`MAX_SCALAR_PARAM_BYTES`].
+/// Refuse a parameter list in which any scalar, numbers included, is longer
+/// than [`MAX_SCALAR_PARAM_BYTES`], or in which a `valueBoolean`,
+/// `valueInteger` or `valueDecimal` carries an array or an object.
 ///
 /// Inline resources (`valueSet`, `tx-resource`, `codeSystem`, a nested
 /// `Parameters`) are not inspected; the request body limit bounds them. A
@@ -74,7 +75,8 @@ pub fn ensure_scalar_params_within_limit(params: &[Value]) -> Result<(), HtsErro
 /// `ValueSet/$batch-validate-code`): the value of a `url` parameter that is a
 /// VCL URL may be up to [`MAX_VCL_URL_BYTES`] long, so that an expression of
 /// [`crate::vcl::MAX_EXPRESSION_LEN`] bytes still reaches the VCL parser.
-/// Every other scalar keeps the [`MAX_SCALAR_PARAM_BYTES`] limit.
+/// Every other scalar keeps the [`MAX_SCALAR_PARAM_BYTES`] limit, and the
+/// type refusal applies to every parameter, `url` included.
 ///
 /// ## Errors
 ///
@@ -91,18 +93,26 @@ fn check_scalar_params(params: &[Value], allow_vcl_url: bool) -> Result<(), HtsE
                 "The name of parameter {index} is longer than {MAX_SCALAR_PARAM_BYTES} bytes"
             )));
         }
+        let label = || match name {
+            Some(name) => format!("Parameter '{name}'"),
+            None => format!("Parameter {index}"),
+        };
+        if let Some(key) = non_primitive_typed_value(param) {
+            return Err(HtsError::InvalidRequest(format!(
+                "{} carries a {key} that is not a JSON primitive",
+                label()
+            )));
+        }
         let exceeded = match name {
             Some("url") if allow_vcl_url => vcl_url_param_exceeded_limit(param),
             _ => None,
         }
         .unwrap_or_else(|| has_oversized_scalar(param).then_some(MAX_SCALAR_PARAM_BYTES));
         if let Some(limit) = exceeded {
-            return Err(HtsError::InvalidRequest(match name {
-                Some(name) => {
-                    format!("Parameter '{name}' carries a value longer than {limit} bytes")
-                }
-                None => format!("Parameter {index} carries a value longer than {limit} bytes"),
-            }));
+            return Err(HtsError::InvalidRequest(format!(
+                "{} carries a value longer than {limit} bytes",
+                label()
+            )));
         }
     }
     Ok(())
@@ -134,13 +144,43 @@ fn vcl_url_param_exceeded_limit(param: &Value) -> Option<Option<usize>> {
 fn has_oversized_scalar(value: &Value) -> bool {
     match value {
         Value::String(s) => s.len() > MAX_SCALAR_PARAM_BYTES,
+        // `arbitrary_precision` keeps every digit of a number.
+        Value::Number(n) => n.to_string().len() > MAX_SCALAR_PARAM_BYTES,
         Value::Array(items) => items.iter().any(has_oversized_scalar),
-        Value::Object(map) => map.iter().any(|(key, child)| {
-            let exempt = key == "resource" && is_inline_resource(child);
-            key.len() > MAX_SCALAR_PARAM_BYTES || (!exempt && has_oversized_scalar(child))
-        }),
-        _ => false,
+        Value::Object(map) => inspected_members(map)
+            .any(|(key, child)| key.len() > MAX_SCALAR_PARAM_BYTES || has_oversized_scalar(child)),
+        Value::Null | Value::Bool(_) => false,
     }
+}
+
+/// Keys of the non-string FHIR primitives, which [`extract_any_string_value`]
+/// reads as text. [`check_scalar_params`] refuses an array or object under
+/// them: [`MAX_SCALAR_PARAM_BYTES`] bounds each nested string but not their
+/// total.
+const NON_STRING_PRIMITIVE_KEYS: [&str; 3] = ["valueBoolean", "valueInteger", "valueDecimal"];
+
+/// The first key of [`NON_STRING_PRIMITIVE_KEYS`] anywhere in `value` (inline
+/// resources excepted) that carries an array or an object, if any.
+fn non_primitive_typed_value(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Array(items) => items.iter().find_map(non_primitive_typed_value),
+        Value::Object(map) => inspected_members(map).find_map(|(key, child)| {
+            NON_STRING_PRIMITIVE_KEYS
+                .into_iter()
+                .find(|k| k == key && (child.is_array() || child.is_object()))
+                .or_else(|| non_primitive_typed_value(child))
+        }),
+        _ => None,
+    }
+}
+
+/// The members of `map` that the scalar checks look into: all but an inline
+/// resource.
+fn inspected_members(
+    map: &serde_json::Map<String, Value>,
+) -> impl Iterator<Item = (&String, &Value)> {
+    map.iter()
+        .filter(|(key, child)| *key != "resource" || !is_inline_resource(child))
 }
 
 fn is_inline_resource(value: &Value) -> bool {
@@ -207,8 +247,10 @@ pub fn collect_canonical_params(params: &[Value], name: &str) -> Vec<(String, St
 /// Profile bindings carry versioned canonicals (`...|4.0.1`). FHIR resolves
 /// the `|version` suffix as if the version had been passed separately
 /// (R5 §2.1.3.0.6 Canonical URLs). An explicit `version_name` wins: the pipe
-/// is still stripped, but no second version is added. The value keeps its
-/// `valueXxx` key. Empty url or version sides leave the parameters unchanged.
+/// is still stripped, but no second version is added. A `version_name` entry
+/// without a readable value is dropped, so it cannot hide the version. The
+/// url keeps its `valueXxx` key. Empty url or version sides leave the
+/// parameters unchanged.
 pub fn split_versioned_canonical(params: &mut Vec<Value>, url_name: &str, version_name: &str) {
     let Some(param) = params
         .iter_mut()
@@ -234,6 +276,10 @@ pub fn split_versioned_canonical(params: &mut Vec<Value>, url_name: &str, versio
     }
     let version = version.to_string();
     value.truncate(bare.len());
+    params.retain(|p| {
+        p.get("name").and_then(|v| v.as_str()) != Some(version_name)
+            || extract_any_string_value(p).is_some()
+    });
     if find_str_param(params, version_name).is_none() {
         params.push(json!({ "name": version_name, "valueString": version }));
     }
@@ -262,10 +308,14 @@ fn extract_any_string_value(param: &Value) -> Option<String> {
         }
     }
 
-    // For non-string primitives (boolean, integer, decimal) convert to string.
-    for key in &["valueBoolean", "valueInteger", "valueDecimal"] {
-        if let Some(v) = param.get(key) {
-            return Some(v.to_string());
+    // Non-string primitives (boolean, integer, decimal) are converted to text;
+    // one sent as a JSON string is read as that string. An array or object is
+    // never serialised: it would escape the scalar length limit.
+    for key in NON_STRING_PRIMITIVE_KEYS {
+        match param.get(key) {
+            Some(Value::String(s)) => return Some(s.clone()),
+            Some(v @ (Value::Number(_) | Value::Bool(_))) => return Some(v.to_string()),
+            _ => {}
         }
     }
 
@@ -337,8 +387,6 @@ fn assemble_coding_from_parts(parts: &[Value]) -> Option<Value> {
         }
         if let Some(s) = extract_any_string_value(part) {
             obj.insert(name.to_string(), Value::String(s));
-        } else if let Some(v) = part.get("valueBoolean") {
-            obj.insert(name.to_string(), v.clone());
         }
     }
     if obj.get("code").is_some() {
@@ -412,6 +460,46 @@ pub fn find_resource_param(params: &[Value], name: &str) -> Option<Value> {
         .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(name))?
         .get("resource")
         .cloned()
+}
+
+/// Most bytes of parameters shared by all the items of one request, counted
+/// once per item: the items are the `validation` entries of
+/// `$batch-validate-code` or the codings of a CodeableConcept.
+///
+/// Every item reads the shared parameters again, so many items with many
+/// shared parameters cost far more than the size of the request.
+pub const MAX_FAN_OUT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Refuse a request whose `items` read `shared_bytes` each past
+/// [`MAX_FAN_OUT_BYTES`]. See [`shared_param_bytes`].
+///
+/// ## Errors
+///
+/// Returns [`HtsError::TooCostly`].
+pub fn ensure_fan_out_within_limit(items: usize, shared_bytes: usize) -> Result<(), HtsError> {
+    if items.saturating_mul(shared_bytes) > MAX_FAN_OUT_BYTES {
+        return Err(HtsError::TooCostly(format!(
+            "{items} codes to validate, each with {shared_bytes} bytes of shared parameters, \
+             exceed the maximum of {MAX_FAN_OUT_BYTES} bytes; split the request"
+        )));
+    }
+    Ok(())
+}
+
+/// JSON length of the parameters every item reads again. Resources and the
+/// CodeableConcept itself are only skipped over, so they count as a name.
+pub fn shared_param_bytes(params: &[Value]) -> usize {
+    const SKIPPED: usize = 32;
+    params
+        .iter()
+        .map(|p| {
+            if p.get("resource").is_some() || p.get("valueCodeableConcept").is_some() {
+                SKIPPED
+            } else {
+                p.to_string().len()
+            }
+        })
+        .sum()
 }
 
 /// Collect every `resource`-typed parameter named `name` (handles repeated
@@ -584,6 +672,17 @@ mod tests {
     }
 
     #[test]
+    fn split_versioned_canonical_is_not_hidden_by_an_unreadable_version() {
+        let mut params = vec![
+            json!({"name": "version"}),
+            json!({"name": "url", "valueUri": "http://x|1.0"}),
+        ];
+        split_versioned_canonical(&mut params, "url", "version");
+        assert_eq!(find_str_param(&params, "url").as_deref(), Some("http://x"));
+        assert_eq!(find_str_param(&params, "version").as_deref(), Some("1.0"));
+    }
+
+    #[test]
     fn split_versioned_canonical_leaves_other_shapes_alone() {
         for url in ["http://x", "http://x|", "|1.0"] {
             let mut params = vec![json!({"name": "url", "valueUri": url})];
@@ -631,14 +730,47 @@ mod tests {
         }
     }
 
+    fn value_set_rejection(params: &[Value]) -> String {
+        match ensure_value_set_scalar_params_within_limit(params) {
+            Err(HtsError::InvalidRequest(message)) => message,
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
+
+    /// A JSON number of `len` digits; `json!` cannot build one.
+    fn number(len: usize) -> Value {
+        serde_json::from_str(&"1".repeat(len)).expect("a JSON number")
+    }
+
     #[test]
     fn scalar_limit_accepts_a_value_at_the_limit() {
         let params = vec![
             json!({"name": "url", "valueUri": "x".repeat(MAX_SCALAR_PARAM_BYTES)}),
             json!({"name": "activeOnly", "valueBoolean": true}),
             json!({"name": "count", "valueInteger": 10}),
+            json!({"name": "offset", "valueInteger": number(MAX_SCALAR_PARAM_BYTES)}),
         ];
         assert!(ensure_scalar_params_within_limit(&params).is_ok());
+    }
+
+    #[test]
+    fn scalar_limit_rejects_a_long_number_wherever_it_is() {
+        let long = number(MAX_SCALAR_PARAM_BYTES + 1);
+        for param in [
+            json!({"name": "filter", "valueInteger": long}),
+            json!({"name": "filter", "valueDecimal": long}),
+            json!({"name": "filter", "valueCoding": {"code": "a", "display": long}}),
+            json!({"name": "filter", "valueCodeableConcept": {"coding": [{"code": long}]}}),
+            json!({"name": "filter", "part": [{"name": "code", "valueInteger": long}]}),
+        ] {
+            let message = rejection(&[param]);
+            assert!(message.contains("'filter'"), "{message}");
+            assert!(message.contains("longer than"), "{message}");
+            assert!(message.len() < 200, "the value must not be echoed");
+        }
+
+        let beside_vcl = json!({"name": "url", "valueUri": vcl_url(9000), "valueInteger": long});
+        assert!(value_set_rejection(&[beside_vcl]).contains("longer than"));
     }
 
     #[test]
@@ -718,6 +850,151 @@ mod tests {
         assert!(rejection(&params).contains("'coding'"));
     }
 
+    #[test]
+    fn scalar_limit_refuses_the_issue_3995_payload() {
+        // Many strings, each under the limit, under a non-string primitive key.
+        let chunk = "x".repeat(MAX_SCALAR_PARAM_BYTES);
+        let params = vec![
+            json!({"name": "url", "valueUri": "http://example.org/vs"}),
+            json!({"name": "filter", "valueInteger": [chunk.clone(), chunk.clone(), chunk]}),
+        ];
+        let message = rejection(&params);
+        assert!(message.contains("'filter'"), "{message}");
+        assert!(message.contains("valueInteger"), "{message}");
+        assert!(message.len() < 200, "the value must not be echoed");
+        let message = value_set_rejection(&params);
+        assert!(message.contains("'filter'"), "{message}");
+    }
+
+    #[test]
+    fn scalar_limit_refuses_arrays_and_objects_under_every_non_string_primitive_key() {
+        for key in ["valueBoolean", "valueInteger", "valueDecimal"] {
+            for value in [json!(["a"]), json!([]), json!({"a": "b"}), json!({})] {
+                assert_eq!(
+                    rejection(&[json!({"name": "count", key: value})]),
+                    format!("Parameter 'count' carries a {key} that is not a JSON primitive"),
+                    "{value}"
+                );
+            }
+        }
+        let unnamed = vec![json!({"valueDecimal": [1, 2]})];
+        assert!(rejection(&unnamed).contains("Parameter 0"));
+    }
+
+    #[test]
+    fn scalar_limit_refuses_a_non_primitive_value_inside_a_part() {
+        let params = vec![json!({
+            "name": "coding",
+            "part": [
+                {"name": "system", "valueUri": "http://example.org"},
+                {"name": "code", "valueInteger": ["a", "b"]}
+            ]
+        })];
+        assert!(rejection(&params).contains("'coding'"));
+
+        let nested = vec![json!({
+            "name": "property",
+            "part": [{"name": "value", "part": [{"name": "x", "valueBoolean": {"a": 1}}]}]
+        })];
+        assert!(rejection(&nested).contains("'property'"));
+    }
+
+    #[test]
+    fn scalar_limit_refuses_a_non_primitive_value_beside_a_vcl_url() {
+        let params = vec![json!({
+            "name": "url",
+            "valueUri": vcl_url(9000),
+            "valueInteger": ["a"]
+        })];
+        assert!(value_set_rejection(&params).contains("valueInteger"));
+    }
+
+    #[test]
+    fn scalar_limit_accepts_primitives_and_bounds_strings_under_non_string_keys() {
+        let params = vec![
+            json!({"name": "count", "valueInteger": 10}),
+            json!({"name": "hierarchical", "valueBoolean": false}),
+            json!({"name": "score", "valueDecimal": 1.5}),
+            json!({"name": "offset", "valueInteger": "10"}),
+            json!({"name": "excludeNested", "valueBoolean": null}),
+        ];
+        assert!(ensure_scalar_params_within_limit(&params).is_ok());
+
+        let long = vec![json!({"name": "filter", "valueInteger": too_long()})];
+        assert!(rejection(&long).contains("longer than"));
+    }
+
+    #[test]
+    fn scalar_limit_leaves_non_primitive_values_in_inline_resources_alone() {
+        let params = vec![json!({
+            "name": "tx-resource",
+            "resource": {
+                "resourceType": "CodeSystem",
+                "extension": [{"url": "http://example.org", "valueInteger": ["a"]}]
+            }
+        })];
+        assert!(ensure_scalar_params_within_limit(&params).is_ok());
+
+        let coding = vec![json!({
+            "name": "coding",
+            "resource": {"resourceType": "Coding", "code": "a", "valueInteger": ["a"]}
+        })];
+        assert!(rejection(&coding).contains("'coding'"));
+    }
+
+    #[test]
+    fn find_str_param_reads_primitives_under_non_string_keys_as_text() {
+        let params = vec![
+            json!({"name": "count", "valueInteger": 10}),
+            json!({"name": "hierarchical", "valueBoolean": true}),
+            json!({"name": "score", "valueDecimal": 1.5}),
+        ];
+        assert_eq!(find_str_param(&params, "count").as_deref(), Some("10"));
+        assert_eq!(
+            find_str_param(&params, "hierarchical").as_deref(),
+            Some("true")
+        );
+        assert_eq!(find_str_param(&params, "score").as_deref(), Some("1.5"));
+
+        // A JSON string is read as is, without quotes.
+        for key in NON_STRING_PRIMITIVE_KEYS {
+            let params = vec![json!({"name": "filter", key: "arm"})];
+            assert_eq!(find_str_param(&params, "filter").as_deref(), Some("arm"));
+        }
+    }
+
+    #[test]
+    fn find_str_param_ignores_non_primitives_and_null_under_non_string_keys() {
+        for key in ["valueBoolean", "valueInteger", "valueDecimal"] {
+            for value in [json!(["a", "b"]), json!({"a": "b"}), Value::Null] {
+                let params = vec![json!({"name": "filter", key: value})];
+                assert_eq!(find_str_param(&params, "filter"), None, "{key} {value}");
+                assert!(
+                    collect_str_params(&params, "filter").is_empty(),
+                    "{key} {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_coding_part_reads_a_boolean_as_text_and_skips_other_shapes() {
+        let parts = vec![
+            json!({"name": "code", "valueCode": "a"}),
+            json!({"name": "display", "valueInteger": ["x"]}),
+            json!({"name": "userSelected", "valueBoolean": ["x"]}),
+        ];
+        let coding = assemble_coding_from_parts(&parts).expect("a coding with a code");
+        assert_eq!(coding, json!({"code": "a"}));
+
+        let parts = vec![
+            json!({"name": "code", "valueCode": "a"}),
+            json!({"name": "userSelected", "valueBoolean": true}),
+        ];
+        let coding = assemble_coding_from_parts(&parts).expect("a coding with a code");
+        assert_eq!(coding["userSelected"], json!("true"));
+    }
+
     fn vcl_url(len: usize) -> String {
         let prefix = format!("{}?v1=", crate::vcl::VCL_URL_PREFIX);
         format!("{prefix}{}", "a".repeat(len - prefix.len()))
@@ -731,10 +1008,7 @@ mod tests {
         assert!(rejection(&at_limit).contains("'url'"));
 
         let over = vec![json!({"name": "url", "valueUri": vcl_url(MAX_VCL_URL_BYTES + 1)})];
-        let message = match ensure_value_set_scalar_params_within_limit(&over) {
-            Err(HtsError::InvalidRequest(message)) => message,
-            other => panic!("expected InvalidRequest, got {other:?}"),
-        };
+        let message = value_set_rejection(&over);
         assert!(
             message.contains(&MAX_VCL_URL_BYTES.to_string()),
             "{message}"
@@ -1022,5 +1296,23 @@ mod tests {
         })];
         let codings = extract_codeable_concept(&params, "codeableConcept").unwrap();
         assert_eq!(codings, vec![("http://cs.org".into(), "C".into())]);
+    }
+
+    #[test]
+    fn fan_out_counts_the_shared_parameters_once_per_item() {
+        assert!(ensure_fan_out_within_limit(1024, MAX_FAN_OUT_BYTES / 1024).is_ok());
+        assert!(matches!(
+            ensure_fan_out_within_limit(1025, MAX_FAN_OUT_BYTES / 1024),
+            Err(HtsError::TooCostly(_))
+        ));
+
+        let long = "x".repeat(5000);
+        let scalar = json!({"name": "date", "valueString": long});
+        assert!(shared_param_bytes(std::slice::from_ref(&scalar)) > 5000);
+        let skipped = [
+            json!({"name": "tx-resource", "resource": {"id": long}}),
+            json!({"name": "codeableConcept", "valueCodeableConcept": {"text": long}}),
+        ];
+        assert!(shared_param_bytes(&skipped) < 100);
     }
 }

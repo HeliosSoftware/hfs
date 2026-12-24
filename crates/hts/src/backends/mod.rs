@@ -17,6 +17,9 @@ use std::sync::LazyLock;
 pub(crate) mod closure;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod expansion_budget;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod hierarchy;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -321,6 +324,20 @@ pub(crate) fn retain_strongest_rank<T>(rows: &mut Vec<T>, rank_of: impl Fn(&T) -
 /// `sqlite/code_system.rs` / `postgres/code_system.rs`.
 pub(super) fn code_system_version_is_current(ver: &str) -> bool {
     ver.eq_ignore_ascii_case("current")
+}
+
+/// Truncate a URL to at most 80 characters for `hts::probe` log labels,
+/// appending an ellipsis when it was shortened. Operates on `char` boundaries,
+/// so a URL with a multibyte character straddling byte 80 is truncated safely
+/// rather than panicking as a raw `&u[..80]` byte slice would.
+pub(crate) fn truncate_url_for_probe(u: &str) -> String {
+    let mut chars = u.chars();
+    let head: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 
 #[cfg(test)]

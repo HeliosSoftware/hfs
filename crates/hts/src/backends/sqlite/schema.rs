@@ -305,7 +305,8 @@ CREATE TABLE IF NOT EXISTS concept_closure_stale (
 -- their contents, while newly added files and updated terminology releases are
 -- still picked up. `languages` records the BCP-47 filter that was applied so a
 -- changed HTS_IMPORT_LANGUAGES re-triggers import of affected files, and
--- `snomed_edition` does the same for HTS_SNOMED_ARCHIVE_EDITIONS.
+-- `snomed_edition` does the same for HTS_SNOMED_ARCHIVE_EDITIONS and for the
+-- rules that detect the edition.
 CREATE TABLE IF NOT EXISTS bootstrap_imports (
     path          TEXT PRIMARY KEY,
     content_hash  TEXT NOT NULL,
@@ -909,9 +910,10 @@ pub fn migrate_icd9cm_reimport(conn: &rusqlite::Connection) -> rusqlite::Result<
 ///
 /// Older databases created the ledger with only `(path, content_hash,
 /// size_bytes, imported_at)`. The size+mtime skip fast-path needs `mtime_unix`,
-/// and the gates on the language filter and the given SNOMED CT edition need
-/// `languages` and `snomed_edition` stored separately from the content hash. Uses `ALTER TABLE … ADD COLUMN`, ignoring "duplicate column
-/// name" so it is safe to run on every startup.
+/// and the gates on the language filter and the SNOMED CT edition need
+/// `languages` and `snomed_edition` stored separately from the content hash.
+/// Uses `ALTER TABLE … ADD COLUMN`, ignoring "duplicate column name" so it is
+/// safe to run on every startup.
 pub fn migrate_bootstrap_imports_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     let migrations = [
         "ALTER TABLE bootstrap_imports ADD COLUMN mtime_unix INTEGER",

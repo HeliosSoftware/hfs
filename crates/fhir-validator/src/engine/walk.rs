@@ -165,7 +165,7 @@ pub(super) fn validate(
     // caller-supplied profiles (the draft-algorithm order).
     let mut set = SchemaSet::new();
     if !resource_type.is_empty() {
-        match resolver.resolve(resource_type) {
+        match resource_type_schema(resolver, resource_type) {
             Some(schema) => add_schemas_to_set(&mut ctx, &mut set, schema, resource_type),
             None => ctx.error(
                 ErrorKind::UnknownSchema,
@@ -222,9 +222,12 @@ pub(super) fn conforms_to(
         side_walk: true,
     };
     let mut set = SchemaSet::new();
-    if let Some(resource_type) = resource_type
-        && let Some(base) = side.resolver.resolve(resource_type)
-    {
+    if let Some(resource_type) = resource_type {
+        // A side walk discards its findings, so an unknown type has to fail
+        // the conformance check here rather than as a reported error.
+        let Some(base) = resource_type_schema(side.resolver, resource_type) else {
+            return false;
+        };
         add_schemas_to_set(&mut side, &mut set, base, resource_type);
     }
     add_schemas_to_set(&mut side, &mut set, schema, profile);
@@ -233,6 +236,27 @@ pub(super) fn conforms_to(
         .errors
         .iter()
         .any(|error| error.severity == Severity::Error)
+}
+
+/// Schema for a `resourceType` value, or `None` when the string is not the
+/// name of a resource type the resolver knows (#3975).
+///
+/// An IG profile may take the type's own name (`pdex-provenance` is named
+/// `Provenance`). Overlay lookup then returns the constraint, which is not a
+/// resource type. The type itself is still at its core canonical.
+fn resource_type_schema(resolver: &dyn SchemaResolver, name: &str) -> Option<Arc<FhirSchema>> {
+    if super::references::is_known_resource_type(resolver, name) {
+        return resolver.resolve(name);
+    }
+    if !super::references::is_type_name(name) {
+        return None;
+    }
+    let url = format!("http://hl7.org/fhir/StructureDefinition/{name}");
+    resolver.resolve(&url).filter(|schema| {
+        schema.kind.as_deref() == Some(crate::schema::kind::RESOURCE)
+            && schema.type_.as_deref() == Some(name)
+            && schema.derivation.as_deref() != Some("constraint")
+    })
 }
 
 /// `meta.profile` entries, in document order.
@@ -326,8 +350,18 @@ fn add_schemas_at_depth(
         }
     }
 
+    // A type's own schema names itself in `type`, so that hop adds nothing.
+    // It is skipped, not followed: an overlay profile may carry the type's
+    // name (`pdex-provenance` is named `Provenance`), and the bare name then
+    // resolves to that profile. Following it would mark the profile as seen
+    // without keeping it in the set, and an instance that claims the profile
+    // would no longer be held to it.
+    let names_itself = schema.derivation.as_deref() != Some("constraint")
+        && schema.name.is_some()
+        && schema.name == schema.type_;
     if let Some(type_ref) = schema.type_.clone()
         && !schema.is_primitive()
+        && !names_itself
         && !set.contains_key(&type_ref)
     {
         match ctx.resolver.resolve(&type_ref) {
@@ -397,7 +431,7 @@ pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value
     {
         extended = set.clone();
         match data.get("resourceType") {
-            Some(Value::String(rt)) => match ctx.resolver.resolve(rt) {
+            Some(Value::String(rt)) => match resource_type_schema(ctx.resolver, rt) {
                 Some(schema) => add_schemas_to_set(ctx, &mut extended, schema, rt),
                 None => ctx.error(ErrorKind::UnknownSchema, errors::msg_unknown_schema(rt)),
             },
@@ -1296,6 +1330,8 @@ mod tests {
 
         let primitive = json!({"kind": "primitive-type"});
         let schema: FhirSchema = serde_json::from_value(json!({
+            "kind": "resource",
+            "type": "Rec",
             "elements": {
                 "resourceType": { "type": "string" },
                 "value": { "choices": ["valueString", "valueQuantity"] },
