@@ -45,13 +45,12 @@ use tracing::{debug, instrument, warn};
 
 use crate::core::history::HistoryParams;
 use crate::core::{
-    BundleEntry, BundleEntryEffect, BundleProvider, BundleResult, CapabilityProvider,
-    ConditionalCreateResult, ConditionalDeleteResult, ConditionalStorage, ConditionalUpdateResult,
-    ExportDataProvider, ExportRequest, GroupExportProvider, IncludeProvider,
-    InstanceHistoryProvider, NdjsonBatch, PatchCandidateValidator, PatientExportProvider,
-    PurgableStorage, ResourceStorage, RevincludeProvider, SearchProvider, SearchResult, SofRunner,
-    StorageCapabilities, SystemHistoryProvider, TerminologySearchProvider, TextSearchProvider,
-    TypeHistoryProvider, VersionedStorage,
+    BundleEntry, BundleEntryEffect, BundleProvider, BundleResult, ConditionalCreateResult,
+    ConditionalDeleteResult, ConditionalStorage, ConditionalUpdateResult, ExportDataProvider,
+    ExportRequest, GroupExportProvider, IncludeProvider, InstanceHistoryProvider, NdjsonBatch,
+    PatchCandidateValidator, PatientExportProvider, PurgableStorage, ResourceStorage,
+    RevincludeProvider, SearchProvider, SearchResult, SofRunner, SystemHistoryProvider,
+    TerminologySearchProvider, TextSearchProvider, TypeHistoryProvider, VersionedStorage,
 };
 use crate::error::{BackendError, ResourceError, StorageError, StorageResult, TransactionError};
 use crate::tenant::TenantContext;
@@ -2642,57 +2641,6 @@ impl TextSearchProvider for CompositeStorage {
     }
 }
 
-/// A summary of the composite's system-level interactions.
-///
-/// The CapabilityStatement HFS serves at `GET /metadata` is **not** generated
-/// from this: `helios-rest` builds it from the per-capability methods
-/// ([`SearchProvider::supports_search`], [`SearchProvider::supports_contained_search`],
-/// [`SearchProvider::modifiers_for_param_type`],
-/// [`ConditionalStorage::supports_conditional`] and
-/// [`BundleProvider::supports_atomic_transactions`]), each of which the
-/// composite routes to the backend that serves the request. `resources` is left
-/// empty: no per-resource capabilities are populated here, and nothing reads
-/// them.
-impl CapabilityProvider for CompositeStorage {
-    fn capabilities(&self) -> StorageCapabilities {
-        use std::collections::HashSet;
-
-        // Merge capabilities from all backends
-        let resource_caps = HashMap::new();
-
-        let mut system_interactions = HashSet::new();
-        // Advertise `transaction` only when the primary can actually honour it.
-        // This was inserted unconditionally, so an `s3-elasticsearch`
-        // deployment published transaction support in its CapabilityStatement
-        // while the S3 primary had no way to roll back (#489). `batch` is
-        // unconditional — every bundle provider can do independent entries.
-        if self.supports_atomic_transactions() {
-            system_interactions.insert(crate::core::SystemInteraction::Transaction);
-        }
-        system_interactions.insert(crate::core::SystemInteraction::Batch);
-        // No `SearchSystem`: `GET [base]?params` and `POST [base]/_search` are
-        // refused with `501` by the REST layer, and `/metadata` dropped
-        // `search-system` for that reason (#1338). This summary still claimed
-        // it (#514).
-        system_interactions.insert(crate::core::SystemInteraction::HistorySystem);
-
-        StorageCapabilities {
-            backend_name: "composite".to_string(),
-            backend_version: None,
-            resources: resource_caps,
-            system_interactions,
-            supports_system_history: true,
-            supports_system_search: false,
-            supported_sorts: vec!["_lastUpdated".to_string(), "_id".to_string()],
-            supports_total: true,
-            max_page_size: Some(1000),
-            default_page_size: 20,
-        }
-    }
-
-    // resource_capabilities uses the default implementation that returns Option<ResourceCapabilities>
-}
-
 /// Returns an `UnsupportedCapability` error for export operations when the
 /// primary backend does not implement the export provider traits.
 fn export_unsupported() -> StorageError {
@@ -2904,9 +2852,7 @@ impl GroupExportProvider for CompositeStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{
-        BackendKind, BundleEntryResult, BundleResult, BundleType, CapabilityProvider,
-    };
+    use crate::core::{BackendKind, BundleEntryResult, BundleResult, BundleType};
     use crate::error::{BackendError, StorageError, StorageResult};
     use crate::tenant::{TenantContext, TenantId, TenantPermissions};
     use crate::types::{
@@ -5090,40 +5036,6 @@ mod tests {
             }
             other => panic!("unexpected error: {:?}", other),
         }
-    }
-
-    // ── CapabilityProvider ────────────────────────────────────────
-
-    #[test]
-    fn test_capabilities_backend_name() {
-        let composite = make_composite_no_secondary();
-        let caps = composite.capabilities();
-        assert_eq!(caps.backend_name, "composite");
-    }
-
-    /// The summary no longer claims system-level search: `GET [base]?params`
-    /// is refused with `501` by the REST layer, and `/metadata` dropped
-    /// `search-system` for that reason (#1338). It still claimed it until #514.
-    /// The statement HFS serves is built from the per-capability methods, not
-    /// from this, and no resource-level capabilities are populated.
-    #[test]
-    fn test_capabilities_do_not_claim_system_search() {
-        use crate::core::SystemInteraction;
-
-        let composite = make_composite_no_secondary();
-        let caps = composite.capabilities();
-        assert!(!caps.supports_system_search);
-        assert!(
-            !caps
-                .system_interactions
-                .contains(&SystemInteraction::SearchSystem)
-        );
-        assert!(!composite.supports_system_interaction(SystemInteraction::SearchSystem));
-        // What it does serve is unchanged.
-        assert!(caps.supports_system_history);
-        assert!(composite.supports_system_interaction(SystemInteraction::HistorySystem));
-        assert!(composite.supports_system_interaction(SystemInteraction::Batch));
-        assert!(caps.resources.is_empty());
     }
 
     /// `supports_search` follows the provider `search` reaches (#514): the

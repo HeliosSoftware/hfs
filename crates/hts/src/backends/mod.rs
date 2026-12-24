@@ -17,6 +17,9 @@ use std::sync::LazyLock;
 pub(crate) mod closure;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod expansion_budget;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod hierarchy;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -192,8 +195,16 @@ pub(crate) fn cache_key_fits<K: CacheKeyBytes>(key: &K) -> bool {
 ///    Provenance is the only thing that separates those rows; nothing intrinsic
 ///    to them does. `NULL` (a row imported before the column existed) coalesces
 ///    to 0, so an un-re-imported database keeps its previous behaviour.
-/// 4. **`version`** — highest version string wins, as before.
-/// 5. **`id`** — a stable, deterministic final tiebreak.
+/// 4. **SNOMED CT edition** — a release of the default edition
+///    ([`crate::snomed_edition::default_edition`], `HTS_SNOMED_DEFAULT_EDITION`)
+///    beats a release of another edition. Without this tier the version tier
+///    would compare edition URIs (`http://snomed.info/sct/{module}/version/{date}`)
+///    by module id first, so an unpinned request would land on whichever
+///    edition has the largest module id. Every other row is in the first group.
+/// 5. **`version`** — highest version string wins, as before. Within one
+///    SNOMED CT edition the URIs share their prefix, so this is the newest
+///    release date.
+/// 6. **`id`** — a stable, deterministic final tiebreak.
 ///
 /// Tier 3 sits *below* 1 and 2 deliberately: if a package that owns a canonical
 /// ships only an empty stub of it while some other package ships a populated
@@ -223,6 +234,16 @@ pub(crate) fn cs_precedence_order_by(alias: &str) -> Cow<'static, str> {
 }
 
 fn build_cs_precedence_order_by(alias: &str) -> String {
+    use crate::snomed_edition::{SNOMED_URL, default_edition, edition_uri};
+    // `default_edition()` is a validated SCTID (digits only), so splicing it
+    // into the SQL text is safe.
+    let other_edition = format!(
+        "(CASE WHEN {alias}.url = '{SNOMED_URL}' \
+              AND {alias}.version LIKE '{SNOMED_URL}/%' \
+              AND {alias}.version NOT LIKE '{default}/%' \
+              THEN 1 ELSE 0 END)",
+        default = edition_uri(default_edition()),
+    );
     format!(
         "(CASE COALESCE({alias}.content, 'complete') \
               WHEN 'complete'    THEN 0 \
@@ -235,6 +256,7 @@ fn build_cs_precedence_order_by(alias: &str) -> String {
              (SELECT 1 FROM concepts hc WHERE hc.system_id = {alias}.id) \
              THEN 0 ELSE 1 END), \
          COALESCE({alias}.authority_rank, 0), \
+         {other_edition}, \
          COALESCE({alias}.version, '') DESC, \
          {alias}.id",
     )
@@ -304,6 +326,20 @@ pub(super) fn code_system_version_is_current(ver: &str) -> bool {
     ver.eq_ignore_ascii_case("current")
 }
 
+/// Truncate a URL to at most 80 characters for `hts::probe` log labels,
+/// appending an ellipsis when it was shortened. Operates on `char` boundaries,
+/// so a URL with a multibyte character straddling byte 80 is truncated safely
+/// rather than panicking as a raw `&u[..80]` byte slice would.
+pub(crate) fn truncate_url_for_probe(u: &str) -> String {
+    let mut chars = u.chars();
+    let head: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 #[cfg(test)]
 mod precedence_tests {
     use super::*;
@@ -343,6 +379,10 @@ mod precedence_tests {
              (SELECT 1 FROM concepts hc WHERE hc.system_id = code_systems.id) \
              THEN 0 ELSE 1 END), \
          COALESCE(code_systems.authority_rank, 0), \
+         (CASE WHEN code_systems.url = 'http://snomed.info/sct' \
+              AND code_systems.version LIKE 'http://snomed.info/sct/%' \
+              AND code_systems.version NOT LIKE 'http://snomed.info/sct/900000000000207008/%' \
+              THEN 1 ELSE 0 END), \
          COALESCE(code_systems.version, '') DESC, \
          code_systems.id";
 

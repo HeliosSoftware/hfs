@@ -67,7 +67,6 @@ lru = "0.16"
 async-trait = "0.1"
 object_store = { version = "0.11", features = ["aws", "gcp", "azure"] }
 rayon = "1.8"
-parking_lot = "0.12"
 arrow = "60.0"
 parquet = "60.0"
 zip = "9"

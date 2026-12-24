@@ -4485,7 +4485,10 @@ impl MongoBackend {
         crate::search::validate_value_presence(query)?;
         // And a composite value with the wrong number of `$`-separated
         // parts, refused here as on every other backend (#1236).
-        crate::search::validate_composite_values(query)
+        crate::search::validate_composite_values(query)?;
+        // And a uri or reference `:above` value whose parents, each looked up
+        // by name, would be a list out of proportion to the request (#4000).
+        crate::search::validate_uri_above_values(query)
     }
 
     /// Search with `_sort` on one or more indexed parameters (#881, #1564):
@@ -8155,11 +8158,9 @@ impl MongoBackend {
             return Ok(reference_below_filter(value.value.trim_end_matches('/')));
         }
         if matches!(param.modifier.as_ref(), Some(SearchModifier::Above)) {
-            return Ok(doc! {
-                "value_reference": {
-                    "$in": crate::search::compute_parent_uris(&value.value)
-                }
-            });
+            let parents = crate::search::compute_parent_uris(&value.value)
+                .ok_or_else(|| crate::search::uri::above_value_too_large(&param.name))?;
+            return Ok(doc! { "value_reference": { "$in": parents } });
         }
 
         // `:[type]` (#1408): `subject:Patient=123` is `subject=Patient/123`,
@@ -8310,11 +8311,11 @@ impl MongoBackend {
             }),
             // `:above`: the value or any path-segment parent of it, as a
             // point lookup per candidate (#1002).
-            Some(SearchModifier::Above) => Ok(doc! {
-                "value_uri": {
-                    "$in": crate::search::compute_parent_uris(&value.value)
-                }
-            }),
+            Some(SearchModifier::Above) => {
+                let parents = crate::search::compute_parent_uris(&value.value)
+                    .ok_or_else(|| crate::search::uri::above_value_too_large(&param.name))?;
+                Ok(doc! { "value_uri": { "$in": parents } })
+            }
             Some(other) => Err(StorageError::Search(SearchError::UnsupportedModifier {
                 modifier: other.to_string(),
                 param_type: "uri".to_string(),
@@ -10204,6 +10205,53 @@ mod query_support_tests {
             });
             assert!(backend.validate_query_support(&query).is_ok());
         }
+    }
+
+    /// #4000: the gate refuses an `:above` value with too many parents, and so
+    /// does each filter builder behind it, rather than shorten the `$in` list.
+    #[test]
+    fn above_past_the_parent_limit_is_refused() {
+        let backend = MongoBackend::new(MongoBackendConfig::default()).unwrap();
+        let limit = crate::search::MAX_PARENT_URIS;
+        let param = |param_type, count| SearchParameter {
+            name: "url".to_string(),
+            param_type,
+            modifier: Some(SearchModifier::Above),
+            values: vec![SearchValue::eq(format!(
+                "http://example.org{}",
+                "/a".repeat(count)
+            ))],
+            ..Default::default()
+        };
+        let gate = |param| {
+            backend.validate_query_support(&SearchQuery::new("ValueSet").with_parameter(param))
+        };
+        let refused = |error: StorageError| {
+            assert!(
+                matches!(
+                    error,
+                    StorageError::Search(SearchError::QueryParseError { ref message })
+                        if message.contains("'url:above' is too large")
+                ),
+                "{error:?}"
+            );
+        };
+
+        for param_type in [SearchParamType::Uri, SearchParamType::Reference] {
+            assert!(gate(param(param_type, limit)).is_ok());
+            refused(gate(param(param_type, limit + 1)).unwrap_err());
+        }
+
+        let uri = param(SearchParamType::Uri, limit);
+        assert!(backend.build_uri_filter(&uri, &uri.values[0]).is_ok());
+        let uri = param(SearchParamType::Uri, limit + 1);
+        refused(backend.build_uri_filter(&uri, &uri.values[0]).unwrap_err());
+        let reference = param(SearchParamType::Reference, limit + 1);
+        refused(
+            backend
+                .build_reference_filter(&reference, &reference.values[0], &[])
+                .unwrap_err(),
+        );
     }
 
     #[test]

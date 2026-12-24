@@ -26,7 +26,6 @@ helios-persistence = { path = "../persistence", version = "0.2.14", default-feat
 helios-auth = { path = "../auth", version = "0.2.14" }
 
 # Serialization
-serde.workspace = true
 serde_json.workspace = true
 
 # Async runtime

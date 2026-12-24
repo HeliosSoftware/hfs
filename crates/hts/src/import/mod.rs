@@ -494,6 +494,23 @@ pub trait BundleImportBackend: Send + Sync {
         Ok(true)
     }
 
+    /// Like [`Self::code_system_has_concepts`], but for the one stored
+    /// version `version` of `url`.
+    ///
+    /// Importers that store several versions under one canonical URL (the
+    /// SNOMED CT editions, see [`crate::snomed_edition`]) use this, so a load
+    /// of a new version is recognised as fresh even when other versions of the
+    /// URL are populated. The default falls back to the URL-wide check, which
+    /// is correct but takes the slow path more often.
+    async fn code_system_version_has_concepts(
+        &self,
+        ctx: &TenantContext,
+        url: &str,
+        _version: &str,
+    ) -> Result<bool, HtsError> {
+        self.code_system_has_concepts(ctx, url).await
+    }
+
     /// Build `concept_closure` for every system that has hierarchy edges but no
     /// closure rows or a stale one, and return the number of systems rebuilt.
     ///

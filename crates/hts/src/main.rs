@@ -3,6 +3,7 @@
 use clap::Parser;
 use helios_hts::config::{Cli, Command, HtsConfig, ImportArgs, ImportFormat, detect_format};
 use helios_hts::import::{BundleImportBackend, ImportResult, ImportStats, LanguageFilter};
+use helios_hts::snomed_edition::{ArchiveEditions, is_sctid};
 use helios_persistence::core::database_url::redact_database_url;
 use helios_persistence::tenant::TenantContext;
 use tracing::info;
@@ -26,11 +27,16 @@ async fn main() -> anyhow::Result<()> {
             helios_observability::uptime::init();
             helios_observability::telemetry::init("hts", &config.log_level);
             helios_observability::metrics::init("hts");
+            // Before the backend is built: the code-system precedence ordering
+            // reads it once, on first use.
+            helios_hts::snomed_edition::set_default_edition(&config.snomed_default_edition)
+                .map_err(anyhow::Error::msg)?;
             info!(
                 port = config.port,
                 host = %config.host,
                 storage_backend = %config.storage_backend,
                 database_url = %redact_database_url(&config.database_url, &config.storage_backend),
+                snomed_default_edition = helios_hts::snomed_edition::default_edition(),
                 // Eagerly resolve the HELIOS_OBS_MODE OnceLock at boot and stamp
                 // it into the startup line. The same-session A/B benchmark (#297)
                 // greps this to assert each arm's server actually resolved to the
@@ -279,6 +285,15 @@ async fn bootstrap_sync(
 ) -> anyhow::Result<()> {
     let batch_size = config.bootstrap_batch_size;
     let languages = LanguageFilter::parse(&config.import_languages);
+    let editions = ArchiveEditions::parse(&config.snomed_archive_editions)
+        .map_err(|e| anyhow::anyhow!("HTS_SNOMED_ARCHIVE_EDITIONS: {e}"))?;
+    let missing = editions.missing_from(dir);
+    if !missing.is_empty() {
+        tracing::warn!(
+            files = ?missing,
+            "HTS_SNOMED_ARCHIVE_EDITIONS names files that the bootstrap directory does not hold"
+        );
+    }
     info!(
         bootstrap_dir = %dir.display(),
         batch_size,
@@ -293,6 +308,7 @@ async fn bootstrap_sync(
         batch_size,
         false,
         &languages,
+        &editions,
         Some(tracker),
     )
     .await
@@ -390,7 +406,74 @@ struct LedgerRecord {
     content_hash: String,
     size_bytes: i64,
     mtime_unix: Option<i64>,
+    applied: AppliedOptions,
+}
+
+/// The import options that shaped what a bootstrap file stored. They are
+/// recorded beside the content hash, so an unchanged file is imported again
+/// when one of them changes.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AppliedOptions {
+    /// `HTS_IMPORT_LANGUAGES` in canonical form. Empty = no filtering (a
+    /// format without languages, or the allow-all default).
     languages: String,
+    /// For a SNOMED CT archive, its entry in `HTS_SNOMED_ARCHIVE_EDITIONS`, or
+    /// [`detected_edition_marker`] when it has none. Empty for other formats,
+    /// and in rows of an HTS that did not record the detection.
+    snomed_edition: String,
+}
+
+/// Recorded as `AppliedOptions.snomed_edition` when the edition was detected.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn detected_edition_marker() -> String {
+    format!(
+        "detected:{}",
+        helios_hts::snomed_edition::DETECTION_REVISION
+    )
+}
+
+/// `true` when the backend holds the SNOMED CT archive under the version this
+/// build detects for it. `false`, after a warning, means that the archive is to
+/// be imported again.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+async fn stored_as_detected(
+    backend: &dyn BundleImportBackend,
+    ctx: &TenantContext,
+    archive: &std::path::Path,
+    languages: &LanguageFilter,
+) -> bool {
+    use helios_hts::import::snomed_rf2::detect_snomed_version;
+    use helios_hts::snomed_edition::SNOMED_URL;
+
+    let check = async {
+        let version = detect_snomed_version(archive, languages).await?;
+        let stored = backend
+            .code_system_version_has_concepts(ctx, SNOMED_URL, &version)
+            .await?;
+        Ok::<_, helios_hts::error::HtsError>((version, stored))
+    };
+    match check.await {
+        Ok((_, true)) => true,
+        Ok((version, false)) => {
+            tracing::warn!(
+                archive = %archive.display(),
+                %version,
+                "the version detected for this SNOMED CT archive is not stored; importing the \
+                 archive again. If an earlier HTS stored it under another version, delete that \
+                 CodeSystem"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                archive = %archive.display(),
+                error = %e,
+                "could not check the edition of a SNOMED CT archive; importing it again"
+            );
+            false
+        }
+    }
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -408,7 +491,8 @@ impl BootstrapTracker<'_> {
                         let conn = pool.get()?;
                         let r = conn
                             .query_row(
-                                "SELECT content_hash, size_bytes, mtime_unix, languages \
+                                "SELECT content_hash, size_bytes, mtime_unix, languages, \
+                                        snomed_edition \
                                  FROM bootstrap_imports WHERE path = ?1",
                                 [&key],
                                 |r| {
@@ -416,7 +500,10 @@ impl BootstrapTracker<'_> {
                                         content_hash: r.get(0)?,
                                         size_bytes: r.get(1)?,
                                         mtime_unix: r.get(2)?,
-                                        languages: r.get(3)?,
+                                        applied: AppliedOptions {
+                                            languages: r.get(3)?,
+                                            snomed_edition: r.get(4)?,
+                                        },
                                     })
                                 },
                             )
@@ -431,7 +518,8 @@ impl BootstrapTracker<'_> {
                 let client = backend.pool().get().await?;
                 let row = client
                     .query_opt(
-                        "SELECT content_hash, size_bytes, mtime_unix, languages \
+                        "SELECT content_hash, size_bytes, mtime_unix, languages, \
+                                snomed_edition \
                          FROM bootstrap_imports WHERE path = $1",
                         &[&path],
                     )
@@ -440,41 +528,52 @@ impl BootstrapTracker<'_> {
                     content_hash: r.get(0),
                     size_bytes: r.get(1),
                     mtime_unix: r.get(2),
-                    languages: r.get(3),
+                    applied: AppliedOptions {
+                        languages: r.get(3),
+                        snomed_edition: r.get(4),
+                    },
                 }))
             }
         }
     }
 
     /// Record (insert or update) the content hash, size, mtime and applied
-    /// language filter for `path`.
+    /// import options for `path`.
     async fn record(
         &self,
         path: &str,
         hash: &str,
         size: i64,
         mtime_unix: Option<i64>,
-        languages: &str,
+        applied: &AppliedOptions,
     ) -> anyhow::Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             Self::Sqlite(backend) => {
                 let pool = backend.pool().clone();
-                let (key, hash, languages) =
-                    (path.to_string(), hash.to_string(), languages.to_string());
+                let (key, hash, applied) = (path.to_string(), hash.to_string(), applied.clone());
                 tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                     let conn = pool.get()?;
                     conn.execute(
                         "INSERT INTO bootstrap_imports \
-                             (path, content_hash, size_bytes, mtime_unix, languages) \
-                         VALUES (?1, ?2, ?3, ?4, ?5) \
+                             (path, content_hash, size_bytes, mtime_unix, languages, \
+                              snomed_edition) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                          ON CONFLICT(path) DO UPDATE SET \
                              content_hash = excluded.content_hash, \
                              size_bytes   = excluded.size_bytes, \
                              mtime_unix   = excluded.mtime_unix, \
                              languages    = excluded.languages, \
+                             snomed_edition = excluded.snomed_edition, \
                              imported_at  = datetime('now')",
-                        rusqlite::params![key, hash, size, mtime_unix, languages],
+                        rusqlite::params![
+                            key,
+                            hash,
+                            size,
+                            mtime_unix,
+                            applied.languages,
+                            applied.snomed_edition
+                        ],
                     )?;
                     Ok(())
                 })
@@ -487,15 +586,24 @@ impl BootstrapTracker<'_> {
                 client
                     .execute(
                         "INSERT INTO bootstrap_imports \
-                             (path, content_hash, size_bytes, mtime_unix, languages) \
-                         VALUES ($1, $2, $3, $4, $5) \
+                             (path, content_hash, size_bytes, mtime_unix, languages, \
+                              snomed_edition) \
+                         VALUES ($1, $2, $3, $4, $5, $6) \
                          ON CONFLICT (path) DO UPDATE SET \
                              content_hash = EXCLUDED.content_hash, \
                              size_bytes   = EXCLUDED.size_bytes, \
                              mtime_unix   = EXCLUDED.mtime_unix, \
                              languages    = EXCLUDED.languages, \
+                             snomed_edition = EXCLUDED.snomed_edition, \
                              imported_at  = now()",
-                        &[&path, &hash, &size, &mtime_unix, &languages],
+                        &[
+                            &path,
+                            &hash,
+                            &size,
+                            &mtime_unix,
+                            &applied.languages,
+                            &applied.snomed_edition,
+                        ],
                     )
                     .await?;
                 Ok(())
@@ -916,7 +1024,7 @@ async fn run_import(args: ImportArgs) -> anyhow::Result<i32> {
             // Runs on a blocking thread (heavy synchronous SQLite work).
             if !args.dry_run {
                 info!(
-                    "Building concept closures + FTS index (this may take ~40–60 s for SNOMED CT)…"
+                    "Building concept closures + FTS index (this may take 1–2 minutes for SNOMED CT)…"
                 );
                 tokio::task::spawn_blocking(move || backend.finalize_after_bootstrap())
                     .await
@@ -974,7 +1082,24 @@ async fn run_import_for_path(
     let languages = LanguageFilter::parse(&args.languages);
 
     if args.path.is_dir() && !rxnorm_dir {
-        return import_directory(backend, ctx, args, &languages).await;
+        if args.base.is_some() {
+            return Err(HtsError::InvalidRequest(
+                "--base applies to a single snomed-rf2 archive, not to a directory".into(),
+            ));
+        }
+        let editions = ArchiveEditions::parse(args.edition.as_deref().unwrap_or_default())
+            .map_err(|e| {
+                HtsError::InvalidRequest(format!("--edition for a directory of archives: {e}"))
+            })?;
+        let missing = editions.missing_from(&args.path);
+        if !missing.is_empty() {
+            return Err(HtsError::InvalidRequest(format!(
+                "--edition names files that '{}' does not hold: {}",
+                args.path.display(),
+                missing.join(", ")
+            )));
+        }
+        return import_directory(backend, ctx, args, &languages, &editions).await;
     }
 
     let format = match args.format {
@@ -991,6 +1116,17 @@ async fn run_import_for_path(
         })?,
     };
 
+    if args.edition.is_some() && format != ImportFormat::SnomedRf2 {
+        return Err(HtsError::InvalidRequest(format!(
+            "--edition applies only to snomed-rf2 imports, not {format}"
+        )));
+    }
+    if args.base.is_some() && format != ImportFormat::SnomedRf2 {
+        return Err(HtsError::InvalidRequest(format!(
+            "--base applies only to snomed-rf2 imports, not {format}"
+        )));
+    }
+
     let stats = dispatch_import(
         format,
         backend,
@@ -999,6 +1135,8 @@ async fn run_import_for_path(
         args.batch_size,
         args.dry_run,
         &languages,
+        args.edition.as_deref(),
+        args.base.as_deref(),
     )
     .await?;
     Ok((stats, format.to_string()))
@@ -1013,6 +1151,7 @@ async fn import_directory(
     ctx: &TenantContext,
     args: &ImportArgs,
     languages: &LanguageFilter,
+    editions: &ArchiveEditions,
 ) -> Result<(ImportStats, String), helios_hts::error::HtsError> {
     let (stats, imported_count, skipped_count) = import_directory_files(
         backend,
@@ -1021,6 +1160,7 @@ async fn import_directory(
         args.batch_size,
         args.dry_run,
         languages,
+        editions,
         None,
     )
     .await?;
@@ -1042,7 +1182,11 @@ async fn import_directory(
 /// or id is recorded together with those resources. While it is unchanged it
 /// is skipped as long as every one of them is still held, with the resources
 /// counted in `conflicts`, and imported again once one of them is free.
+///
+/// `editions` names the SNOMED CT edition of the archives it lists; the others
+/// are detected.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[allow(clippy::too_many_arguments)]
 async fn import_directory_files(
     backend: &dyn BundleImportBackend,
     ctx: &TenantContext,
@@ -1050,6 +1194,7 @@ async fn import_directory_files(
     batch_size: usize,
     dry_run: bool,
     languages: &LanguageFilter,
+    editions: &ArchiveEditions,
     tracker: Option<&BootstrapTracker<'_>>,
 ) -> Result<(ImportStats, usize, usize), helios_hts::error::HtsError> {
     use helios_hts::error::HtsError;
@@ -1109,43 +1254,87 @@ async fn import_directory_files(
             }
         };
 
+        let edition = editions.get(fname);
+        if edition.is_some() && format != ImportFormat::SnomedRf2 {
+            tracing::warn!(
+                file = fname,
+                %format,
+                "a SNOMED CT edition is given for a file that is not a SNOMED CT archive; ignoring it"
+            );
+        }
+
         // Bootstrap-sync gating: skip files already imported with identical
         // content; otherwise remember the signature to record after a
         // successful import. A hashing or ledger-lookup error is non-fatal —
         // we log it and fall through to import the file unconditionally.
         //
         // Skip decision, cheapest-first:
-        //   1. stat the file (no read) — if size + mtime + applied language
-        //      filter all match the ledger, the file is unchanged → skip without
+        //   1. stat the file (no read) — if size + mtime + applied import
+        //      options all match the ledger, the file is unchanged → skip without
         //      ever reading it. This is what keeps restarts fast for multi-GB
         //      SNOMED/LOINC archives.
         //   2. only when the cheap stat disagrees (or the ledger predates the
         //      mtime column) fall back to a full content hash, so a file whose
         //      mtime was merely touched is still recognized as unchanged.
-        let mut pending_signature: Option<(String, i64, Option<i64>, String)> = None;
+        let mut pending_signature: Option<(String, i64, Option<i64>, AppliedOptions)> = None;
         if let Some(tracker) = tracker {
-            // The language filter applied to this file, stored separately from
-            // the content hash so the cheap fast-path can detect a changed
-            // HTS_IMPORT_LANGUAGES without re-hashing. Empty = no filtering
-            // (non-language-sensitive format, or the allow-all default).
+            // The options applied to this file, stored separately from the
+            // content hash so the cheap fast-path can detect a changed option
+            // without re-hashing.
             let lang_sensitive = matches!(format, ImportFormat::SnomedRf2 | ImportFormat::Loinc);
-            let applied_langs = if lang_sensitive && !languages.allows_all() {
-                languages.canonical_spec()
-            } else {
-                String::new()
+            let applied = AppliedOptions {
+                languages: if lang_sensitive && !languages.allows_all() {
+                    languages.canonical_spec()
+                } else {
+                    String::new()
+                },
+                snomed_edition: match edition {
+                    _ if format != ImportFormat::SnomedRf2 => String::new(),
+                    Some(edition) => edition.to_owned(),
+                    None => detected_edition_marker(),
+                },
             };
             // Directories (RxNorm RRF) return None and fall through to the
             // metadata-based compute_signature, which is already cheap for them.
             let stat = cheap_file_stat(entry);
 
             match tracker.imported_record(fname).await {
-                Ok(Some(rec)) => {
+                Ok(Some(mut rec)) => {
+                    // An archive whose edition was detected by other rules is
+                    // checked once against what this build detects.
+                    let recheck = edition.is_none()
+                        && rec.applied.snomed_edition != applied.snomed_edition
+                        && !is_sctid(&rec.applied.snomed_edition);
+                    let confirmed =
+                        recheck && stored_as_detected(backend, ctx, entry, languages).await;
+                    if confirmed {
+                        rec.applied.snomed_edition = applied.snomed_edition.clone();
+                    }
                     let fast_match = matches!((stat, rec.mtime_unix), (Some((sz, mt)), Some(rmt))
                         if sz == rec.size_bytes && mt == rmt)
-                        && rec.languages == applied_langs;
+                        && rec.applied == applied;
                     if fast_match {
                         if let Some(standing) = standing_refusals(tracker, fname).await {
                             count_standing_refusals(&mut stats, fname, standing);
+                            if confirmed
+                                && !dry_run
+                                && let Err(e) = tracker
+                                    .record(
+                                        fname,
+                                        &rec.content_hash,
+                                        rec.size_bytes,
+                                        rec.mtime_unix,
+                                        &applied,
+                                    )
+                                    .await
+                            {
+                                tracing::warn!(
+                                    file = fname,
+                                    error = %e,
+                                    "failed to record the checked SNOMED CT edition; the next \
+                                     startup checks it again"
+                                );
+                            }
                             eprintln!(
                                 "[skip] {}/{total} {fname}{suffix}: unchanged since last bootstrap (size+mtime)",
                                 idx + 1
@@ -1156,12 +1345,8 @@ async fn import_directory_files(
                         // A resource left out last time is free again: the
                         // unchanged file is imported under its recorded
                         // signature.
-                        pending_signature = Some((
-                            rec.content_hash,
-                            rec.size_bytes,
-                            rec.mtime_unix,
-                            applied_langs,
-                        ));
+                        pending_signature =
+                            Some((rec.content_hash, rec.size_bytes, rec.mtime_unix, applied));
                     } else {
                         // Stat disagreed (or legacy row without mtime): hash to
                         // see whether the contents actually changed.
@@ -1169,7 +1354,7 @@ async fn import_directory_files(
                             Ok((hash, size)) => {
                                 let mtime = stat.map(|(_, m)| m);
                                 if hash == rec.content_hash
-                                    && rec.languages == applied_langs
+                                    && rec.applied == applied
                                     && let Some(standing) = standing_refusals(tracker, fname).await
                                 {
                                     count_standing_refusals(&mut stats, fname, standing);
@@ -1178,7 +1363,7 @@ async fn import_directory_files(
                                     // boot fast-paths, then skip.
                                     if !dry_run
                                         && let Err(e) = tracker
-                                            .record(fname, &hash, size, mtime, &applied_langs)
+                                            .record(fname, &hash, size, mtime, &applied)
                                             .await
                                     {
                                         tracing::warn!(
@@ -1194,7 +1379,7 @@ async fn import_directory_files(
                                     skipped_count += 1;
                                     continue;
                                 }
-                                pending_signature = Some((hash, size, mtime, applied_langs));
+                                pending_signature = Some((hash, size, mtime, applied));
                             }
                             Err(e) => tracing::warn!(
                                 file = fname,
@@ -1207,7 +1392,7 @@ async fn import_directory_files(
                 Ok(None) => match compute_signature(entry) {
                     Ok((hash, size)) => {
                         let mtime = stat.map(|(_, m)| m);
-                        pending_signature = Some((hash, size, mtime, applied_langs));
+                        pending_signature = Some((hash, size, mtime, applied));
                     }
                     Err(e) => tracing::warn!(
                         file = fname,
@@ -1227,7 +1412,11 @@ async fn import_directory_files(
             "[import] file {}/{total} ({format}): {fname}{suffix}",
             idx + 1
         );
-        match dispatch_import(format, backend, ctx, entry, batch_size, dry_run, languages).await {
+        match dispatch_import(
+            format, backend, ctx, entry, batch_size, dry_run, languages, edition, None,
+        )
+        .await
+        {
             Ok(file_stats) => {
                 let conflicts = file_stats.conflicts;
                 let refused = file_stats.refused.clone();
@@ -1245,7 +1434,7 @@ async fn import_directory_files(
                 // The file is recorded together with the resources it left
                 // out. Without that list it stays unrecorded, so the next
                 // startup imports it again.
-                if let (Some(tracker), Some((hash, size, mtime, langs))) =
+                if let (Some(tracker), Some((hash, size, mtime, applied))) =
                     (tracker, pending_signature.as_ref())
                     && !dry_run
                     && (conflicts == 0 || !refused.is_empty())
@@ -1257,7 +1446,8 @@ async fn import_directory_files(
                             "failed to record the resources left out of a bootstrap file; \
                              file will be re-imported next startup"
                         );
-                    } else if let Err(e) = tracker.record(fname, hash, *size, *mtime, langs).await {
+                    } else if let Err(e) = tracker.record(fname, hash, *size, *mtime, applied).await
+                    {
                         tracing::warn!(
                             file = fname,
                             error = %e,
@@ -1283,6 +1473,7 @@ async fn import_directory_files(
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_import(
     format: ImportFormat,
     backend: &dyn BundleImportBackend,
@@ -1291,19 +1482,36 @@ async fn dispatch_import(
     batch_size: usize,
     dry_run: bool,
     languages: &LanguageFilter,
+    snomed_edition: Option<&str>,
+    snomed_base: Option<&std::path::Path>,
 ) -> Result<ImportStats, helios_hts::error::HtsError> {
     use helios_hts::import::{
-        dicom::import_dicom, hl7_v2_tables::import_hl7_v2_tables, icd9_cm::import_icd9_cm,
-        icd10_cm::import_icd10_cm, loinc_csv::import_loinc_csv, mesh::import_mesh,
-        nci_thesaurus::import_nci_thesaurus, ndc::import_ndc, nucc::import_nucc,
-        rxnorm_rrf::import_rxnorm_rrf, snomed_rf2::import_snomed_rf2, tgz::import_tgz,
+        dicom::import_dicom,
+        hl7_v2_tables::import_hl7_v2_tables,
+        icd9_cm::import_icd9_cm,
+        icd10_cm::import_icd10_cm,
+        loinc_csv::import_loinc_csv,
+        mesh::import_mesh,
+        nci_thesaurus::import_nci_thesaurus,
+        ndc::import_ndc,
+        nucc::import_nucc,
+        rxnorm_rrf::import_rxnorm_rrf,
+        snomed_rf2::{SnomedImportOptions, import_snomed_rf2_with_options},
+        tgz::import_tgz,
         ucum::import_ucum,
     };
 
     match format {
         ImportFormat::Hl7Npm => import_tgz(backend, ctx, path, batch_size, dry_run).await,
         ImportFormat::SnomedRf2 => {
-            import_snomed_rf2(backend, ctx, path, batch_size, dry_run, languages).await
+            let options = SnomedImportOptions {
+                edition: snomed_edition.map(str::to_owned),
+                base: snomed_base.map(std::path::Path::to_path_buf),
+            };
+            import_snomed_rf2_with_options(
+                backend, ctx, path, batch_size, dry_run, languages, &options,
+            )
+            .await
         }
         ImportFormat::Loinc => {
             import_loinc_csv(backend, ctx, path, batch_size, dry_run, languages).await
@@ -1466,6 +1674,7 @@ mod tests {
             500,
             false,
             &LanguageFilter::default(),
+            &ArchiveEditions::default(),
             Some(&tracker),
         )
         .await
@@ -1481,6 +1690,7 @@ mod tests {
             500,
             false,
             &LanguageFilter::default(),
+            &ArchiveEditions::default(),
             Some(&tracker),
         )
         .await
@@ -1497,6 +1707,7 @@ mod tests {
             500,
             false,
             &LanguageFilter::default(),
+            &ArchiveEditions::default(),
             Some(&tracker),
         )
         .await
@@ -1512,6 +1723,7 @@ mod tests {
             500,
             false,
             &LanguageFilter::default(),
+            &ArchiveEditions::default(),
             Some(&tracker),
         )
         .await
@@ -1571,6 +1783,7 @@ mod tests {
                 500,
                 false,
                 &LanguageFilter::default(),
+                &ArchiveEditions::default(),
                 Some(&tracker),
             )
             .await
@@ -1608,6 +1821,7 @@ mod tests {
             500,
             false,
             &LanguageFilter::default(),
+            &ArchiveEditions::default(),
             Some(&tracker),
         )
         .await
@@ -1627,6 +1841,7 @@ mod tests {
             500,
             false,
             &LanguageFilter::default(),
+            &ArchiveEditions::default(),
             Some(&tracker),
         )
         .await
@@ -1708,6 +1923,7 @@ mod tests {
         )
         .unwrap();
         let languages = LanguageFilter::default();
+        let editions = ArchiveEditions::default();
         let sync = || {
             import_directory_files(
                 &backend,
@@ -1716,6 +1932,7 @@ mod tests {
                 500,
                 false,
                 &languages,
+                &editions,
                 Some(&tracker),
             )
         };
@@ -1834,6 +2051,7 @@ mod tests {
         )
         .unwrap();
         let languages = LanguageFilter::default();
+        let editions = ArchiveEditions::default();
         let sync = || {
             import_directory_files(
                 &backend,
@@ -1842,6 +2060,7 @@ mod tests {
                 500,
                 false,
                 &languages,
+                &editions,
                 Some(&tracker),
             )
         };
@@ -1949,6 +2168,7 @@ mod tests {
             "COPY",
         );
         let languages = LanguageFilter::default();
+        let editions = ArchiveEditions::default();
         let sync = || {
             import_directory_files(
                 &backend,
@@ -1957,6 +2177,7 @@ mod tests {
                 500,
                 false,
                 &languages,
+                &editions,
                 Some(&tracker),
             )
         };
@@ -1973,6 +2194,172 @@ mod tests {
 
         let (_stats, imported, skipped) = sync().await.unwrap();
         assert_eq!((imported, skipped), (0, 2), "both files are recorded");
+    }
+
+    const SNOMED_CORE: &str = "900000000000207008";
+
+    /// A one-concept SNOMED CT archive of the International Edition.
+    fn write_snomed_archive(path: &std::path::Path) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (kind, row) in [
+            (
+                "Concept",
+                format!("123456001\t20250101\t1\t{SNOMED_CORE}\tx"),
+            ),
+            (
+                "Description",
+                format!("1\t20250101\t1\t{SNOMED_CORE}\t123456001\ten\t900000000000013009\tFoo\tx"),
+            ),
+            ("Relationship", String::new()),
+        ] {
+            zip.start_file(
+                format!("sct2_{kind}_Snapshot_INT_20250101.txt"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(format!("header\n{row}\n").as_bytes())
+                .unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    /// An unchanged archive whose edition an earlier HTS detected is checked
+    /// once: it is imported again only when the version detected now is not
+    /// stored (#4071).
+    #[tokio::test]
+    async fn bootstrap_sync_checks_an_edition_detected_by_an_earlier_hts() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let backend = SqliteTerminologyBackend::new(db.path().to_str().unwrap()).unwrap();
+        let ctx = TenantContext::system();
+        let tracker = BootstrapTracker::Sqlite(&backend);
+        let boot = tempfile::tempdir().unwrap();
+        write_snomed_archive(&boot.path().join("edition.zip"));
+        let core = format!("http://snomed.info/sct/{SNOMED_CORE}/version/20250101");
+        let wrong = "http://snomed.info/sct/11000274103/version/20250101";
+
+        for (step, sql, expected) in [
+            ("first import", "", (1, 0)),
+            ("same rules", "", (0, 1)),
+            (
+                "earlier rules, same edition",
+                "UPDATE bootstrap_imports SET snomed_edition = '' WHERE path = 'edition.zip'",
+                (0, 1),
+            ),
+            (
+                "earlier rules, other edition",
+                "UPDATE bootstrap_imports SET snomed_edition = 'detected:0' \
+                  WHERE path = 'edition.zip'; \
+                 UPDATE code_systems \
+                    SET version = 'http://snomed.info/sct/11000274103/version/20250101' \
+                  WHERE url = 'http://snomed.info/sct';",
+                (1, 0),
+            ),
+            ("checked", "", (0, 1)),
+        ] {
+            backend.pool().get().unwrap().execute_batch(sql).unwrap();
+            let (stats, imported, skipped) = import_directory_files(
+                &backend,
+                &ctx,
+                boot.path(),
+                500,
+                false,
+                &LanguageFilter::default(),
+                &ArchiveEditions::default(),
+                Some(&tracker),
+            )
+            .await
+            .unwrap();
+            assert!(stats.errors.is_empty(), "{step}: {:?}", stats.errors);
+            assert_eq!((imported, skipped), expected, "{step}");
+            let recorded = tracker.imported_record("edition.zip").await.unwrap();
+            assert_eq!(
+                recorded.unwrap().applied.snomed_edition,
+                detected_edition_marker(),
+                "{step}"
+            );
+        }
+
+        for version in [core.as_str(), wrong] {
+            assert!(
+                backend
+                    .code_system_version_has_concepts(&ctx, "http://snomed.info/sct", version)
+                    .await
+                    .unwrap(),
+                "{version}"
+            );
+        }
+    }
+
+    /// Giving, changing or removing the SNOMED CT edition of an unchanged
+    /// archive imports it again; otherwise the ledger skips it.
+    #[tokio::test]
+    async fn bootstrap_sync_imports_an_archive_again_when_its_edition_changes() {
+        const CORE: &str = SNOMED_CORE;
+
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let backend = SqliteTerminologyBackend::new(db.path().to_str().unwrap()).unwrap();
+        let ctx = TenantContext::system();
+        let tracker = BootstrapTracker::Sqlite(&backend);
+        let boot = tempfile::tempdir().unwrap();
+        write_bundle(boot.path(), "cs.json", "http://example.org/cs", "1.0.0");
+        write_snomed_archive(&boot.path().join("edition.zip"));
+
+        let stored = || {
+            let conn = backend.pool().get().unwrap();
+            let mut statement = conn
+                .prepare(
+                    "SELECT version FROM code_systems \
+                     WHERE url = 'http://snomed.info/sct' ORDER BY version",
+                )
+                .unwrap();
+            statement
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let version = |module: &str| format!("http://snomed.info/sct/{module}/version/20250101");
+        const DE: &str = "11000274103";
+        const ES: &str = "449081005";
+
+        for (given, expected, versions) in [
+            ("", (2, 0), vec![version(CORE)]),
+            ("", (0, 2), vec![version(CORE)]),
+            // The bundle beside the archive stays skipped.
+            (
+                "edition.zip=11000274103",
+                (1, 1),
+                vec![version(DE), version(CORE)],
+            ),
+            (
+                "edition.zip=11000274103",
+                (0, 2),
+                vec![version(DE), version(CORE)],
+            ),
+            (
+                "edition.zip=449081005",
+                (1, 1),
+                vec![version(DE), version(ES), version(CORE)],
+            ),
+            ("", (1, 1), vec![version(DE), version(ES), version(CORE)]),
+        ] {
+            let (stats, imported, skipped) = import_directory_files(
+                &backend,
+                &ctx,
+                boot.path(),
+                500,
+                false,
+                &LanguageFilter::default(),
+                &ArchiveEditions::parse(given).unwrap(),
+                Some(&tracker),
+            )
+            .await
+            .unwrap();
+            assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+            assert_eq!((imported, skipped), expected, "'{given}'");
+            assert_eq!(stored(), versions, "'{given}'");
+        }
     }
 
     /// Without a tracker (the `hts import <dir>` CLI path) every recognized file
@@ -1993,6 +2380,7 @@ mod tests {
                 500,
                 false,
                 &LanguageFilter::default(),
+                &ArchiveEditions::default(),
                 None,
             )
             .await

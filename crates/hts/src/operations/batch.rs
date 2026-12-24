@@ -90,9 +90,9 @@ fn error_to_outcome(e: &HtsError) -> Value {
 async fn dispatch_entry<B: TerminologyBackend>(
     state: &AppState<B>,
     url: &str,
-    resource: Value,
+    resource: &Value,
 ) -> Result<Value, HtsError> {
-    let params = extract_parameter_array(&resource)?;
+    let params = extract_parameter_array(resource)?;
     match url {
         "CodeSystem/$validate-code" => process_validate_code(state, params).await,
         "ValueSet/$validate-code" => process_vs_validate_code(state, params).await,
@@ -133,14 +133,13 @@ pub async fn batch_handler<B: TerminologyBackend>(
     }
 
     // ── Process entries ───────────────────────────────────────────────────────
-    let entries = body["entry"].as_array().cloned().unwrap_or_default();
+    let entries = body["entry"].as_array().map_or(&[][..], Vec::as_slice);
     let mut response_entries: Vec<Value> = Vec::with_capacity(entries.len());
 
-    for entry in &entries {
+    for entry in entries {
         let url = entry["request"]["url"].as_str().unwrap_or("");
-        let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
 
-        let response_entry = match dispatch_entry(&state, url, resource).await {
+        let response_entry = match dispatch_entry(&state, url, &entry["resource"]).await {
             Ok(resp_body) => json!({
                 "resource": resp_body,
                 "response": { "status": "200" }
