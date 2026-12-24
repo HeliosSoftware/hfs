@@ -6,12 +6,13 @@
 //! already there; [`load`] reads the refused rows into the index the
 //! operations consult.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rusqlite::Connection;
 
 use crate::error::HtsError;
-use crate::modifiers::{Refusal, RefusedIndex, RefusedResource, column_value, value_set_taint};
+use crate::modifiers::{Refusal, RefusedIndex, RefusedResource, column_value_of_text};
 
 /// (table, resource type) of the three resource tables.
 const TABLES: [(&str, &str); 3] = [
@@ -19,6 +20,9 @@ const TABLES: [(&str, &str); 3] = [
     ("value_sets", "ValueSet"),
     ("concept_maps", "ConceptMap"),
 ];
+
+/// Rows assessed per transaction, so a writer waits for one batch at most.
+const ASSESS_BATCH: usize = 500;
 
 fn storage_error(error: rusqlite::Error) -> HtsError {
     HtsError::StorageError(error.to_string())
@@ -49,56 +53,73 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), HtsError> {
     assess(conn)
 }
 
-/// Gives a verdict to every row that has a resource and none yet.
+/// Gives a verdict to every row that has a resource and none yet, in id
+/// order and [`ASSESS_BATCH`] rows per transaction.
+///
+/// A resource whose text mentions neither `"modifierExtension"` nor
+/// `"implicitRules"` is settled without being read into the process. The
+/// others are scanned as text ([`column_value_of_text`]), one at a time.
 fn assess(conn: &Connection) -> Result<(), HtsError> {
     for (table, _) in TABLES {
-        // Nearly every resource mentions neither word; settle those without
-        // parsing them.
-        conn.execute(
-            &format!(
-                "UPDATE {table} SET use_refusal = ''
-                  WHERE use_refusal IS NULL AND resource_json IS NOT NULL
-                    AND instr(resource_json, '\"modifierExtension\"') = 0
-                    AND instr(resource_json, '\"implicitRules\"') = 0"
-            ),
-            [],
-        )
-        .map_err(storage_error)?;
-
-        let ids: Vec<String> = conn
-            .prepare(&format!(
-                "SELECT id FROM {table}
-                  WHERE use_refusal IS NULL AND resource_json IS NOT NULL"
-            ))
-            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
-            .map_err(storage_error)?;
-        for id in ids {
-            let json: String = conn
-                .query_row(
-                    &format!("SELECT resource_json FROM {table} WHERE id = ?1"),
-                    [&id],
-                    |row| row.get(0),
-                )
+        let mut last_id = String::new();
+        loop {
+            let batch: Vec<(String, bool)> = conn
+                .prepare_cached(&format!(
+                    "SELECT id, instr(resource_json, '\"modifierExtension\"') > 0
+                              OR instr(resource_json, '\"implicitRules\"') > 0
+                       FROM {table}
+                      WHERE use_refusal IS NULL AND resource_json IS NOT NULL AND id > ?1
+                      ORDER BY id LIMIT {ASSESS_BATCH}"
+                ))
+                .and_then(|mut stmt| {
+                    stmt.query_map([&last_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect()
+                })
                 .map_err(storage_error)?;
-            // A row whose JSON does not parse is not usable as a resource
-            // anyway; record it as assessed.
-            let verdict = serde_json::from_str::<serde_json::Value>(&json)
-                .map(|resource| column_value(&resource))
-                .unwrap_or_default();
-            conn.execute(
-                &format!("UPDATE {table} SET use_refusal = ?1 WHERE id = ?2"),
-                rusqlite::params![verdict, id],
-            )
-            .map_err(storage_error)?;
+            let Some((id, _)) = batch.last() else {
+                break;
+            };
+            last_id = id.clone();
+
+            let transaction = conn.unchecked_transaction().map_err(storage_error)?;
+            for (id, mentions) in &batch {
+                let verdict = if *mentions {
+                    // Scanned where SQLite holds it: no copy of a resource
+                    // that can be tens of megabytes.
+                    transaction
+                        .query_row(
+                            &format!("SELECT resource_json FROM {table} WHERE id = ?1"),
+                            [id],
+                            |row| {
+                                let text = row.get_ref(0)?.as_str().map_err(|e| {
+                                    rusqlite::Error::FromSqlConversionFailure(
+                                        0,
+                                        rusqlite::types::Type::Text,
+                                        Box::new(e),
+                                    )
+                                })?;
+                                Ok(column_value_of_text(text))
+                            },
+                        )
+                        .map_err(storage_error)?
+                } else {
+                    String::new()
+                };
+                transaction
+                    .prepare_cached(&format!(
+                        "UPDATE {table} SET use_refusal = ?1 WHERE id = ?2"
+                    ))
+                    .and_then(|mut stmt| stmt.execute(rusqlite::params![verdict, id]))
+                    .map_err(storage_error)?;
+            }
+            transaction.commit().map_err(storage_error)?;
         }
     }
     Ok(())
 }
 
-/// Reads the refused resources, and the stored ValueSets that depend on them.
-///
-/// One statement when nothing is refused. Otherwise one more per refused or
-/// dependent canonical URL, to find the ValueSets whose `compose` names it.
+/// Reads the refused resources: one statement over the three partial
+/// indexes `idx_<table>_use_refusal`, which hold nothing else.
 pub(crate) fn load(conn: &Connection) -> Result<RefusedIndex, HtsError> {
     let mut index = RefusedIndex::default();
     let sql = TABLES
@@ -133,28 +154,39 @@ pub(crate) fn load(conn: &Connection) -> Result<RefusedIndex, HtsError> {
             },
         );
     }
+    Ok(index)
+}
 
-    let mut pending = index.pending_references();
-    while let Some((url, refusal)) = pending.pop() {
-        let dependents: Vec<(String, Option<String>, String)> = conn
-            .prepare_cached(
-                "SELECT url, version, compose_json FROM value_sets
-                  WHERE compose_json IS NOT NULL AND instr(compose_json, ?1) > 0",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map([&url], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                    .collect()
-            })
-            .map_err(storage_error)?;
-        for (dependent, version, compose_json) in dependents {
-            if value_set_taint(&compose_json, &url)
-                && index.add_tainted_value_set(&dependent, version, refusal.clone())
-            {
-                pending.push((dependent, refusal.clone()));
+/// What the stored ValueSets at `urls` reference, all versions of a URL
+/// together, in one statement.
+pub(crate) fn value_set_references(
+    conn: &Connection,
+    urls: &[String],
+) -> Result<HashMap<String, Vec<String>>, HtsError> {
+    let urls = serde_json::to_string(urls).map_err(|e| HtsError::Internal(e.to_string()))?;
+    let rows: Vec<(String, Option<String>, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT url, compose_json, json_extract(resource_json, '$.extension')
+               FROM value_sets
+              WHERE url IN (SELECT value FROM json_each(?1))",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([&urls], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect()
+        })
+        .map_err(storage_error)?;
+    let mut references: HashMap<String, Vec<String>> = HashMap::new();
+    for (url, compose, extension) in rows {
+        let found =
+            crate::modifiers::value_set_references(compose.as_deref(), extension.as_deref());
+        let known = references.entry(url).or_default();
+        for reference in found {
+            if !known.contains(&reference) {
+                known.push(reference);
             }
         }
     }
-    Ok(index)
+    Ok(references)
 }
 
 #[cfg(test)]
@@ -289,7 +321,35 @@ mod tests {
     }
 
     #[test]
-    fn load_follows_value_sets_that_name_a_refused_resource() {
+    fn migration_assesses_more_rows_than_one_batch() {
+        let conn = conn();
+        for n in 0..(2 * ASSESS_BATCH + 7) {
+            let flagged = n % 400 == 3;
+            let mut resource = json!({"resourceType": "ValueSet"});
+            if flagged {
+                resource["implicitRules"] = json!("http://example.org/r");
+            }
+            insert(
+                &conn,
+                "value_sets",
+                &format!("vs{n:05}"),
+                &format!("http://example.org/vs/{n}"),
+                &resource,
+            );
+        }
+        migrate(&conn).unwrap();
+        let (unassessed, refused): (i64, i64) = conn
+            .query_row(
+                "SELECT sum(use_refusal IS NULL), sum(use_refusal <> '') FROM value_sets",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((unassessed, refused), (0, 3));
+    }
+
+    #[test]
+    fn load_reads_the_refused_rows_and_references_come_from_compose_and_extension() {
         let conn = conn();
         insert(
             &conn,
@@ -299,49 +359,57 @@ mod tests {
             &json!({"resourceType": "CodeSystem", "version": "1",
                     "modifierExtension": [{"url": UNKNOWN}]}),
         );
-        insert(
-            &conn,
-            "code_systems",
-            "csx",
-            "http://example.org/cs-other",
-            &json!({"resourceType": "CodeSystem"}),
-        );
         migrate(&conn).unwrap();
-        let vs = |id: &str, compose: serde_json::Value| {
+        let vs = |id: &str, version: &str, resource: serde_json::Value| {
             conn.execute(
-                "INSERT INTO value_sets (id, url, compose_json, use_refusal, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, '', '', '')",
-                rusqlite::params![id, format!("http://example.org/vs/{id}"), compose.to_string()],
+                "INSERT INTO value_sets (id, url, version, compose_json, resource_json,
+                                         use_refusal, created_at, updated_at)
+                 VALUES (?1, 'http://example.org/vs', ?2, ?3, ?4, '', '', '')",
+                rusqlite::params![
+                    id,
+                    version,
+                    resource.get("compose").map(|c| c.to_string()),
+                    resource.to_string()
+                ],
             )
             .unwrap();
         };
         vs(
-            "direct",
-            json!({"include": [{"system": "http://example.org/cs"}]}),
+            "v1",
+            "1",
+            json!({"compose": {"include": [{"system": "http://example.org/cs"}]}}),
         );
         vs(
-            "indirect",
-            json!({"include": [{"valueSet": ["http://example.org/vs/direct|1"]}]}),
-        );
-        vs(
-            "other",
-            json!({"include": [{"system": "http://example.org/cs-other"}]}),
+            "v2",
+            "2",
+            json!({"extension": [{"url": "http://hl7.org/fhir/StructureDefinition/valueset-supplement",
+                                  "valueCanonical": "http://example.org/supplement"}],
+                   "compose": {"include": [{"valueSet": ["http://example.org/inner|1"]}]}}),
         );
 
         let index = load(&conn).unwrap();
-        let named = |url: &str| {
-            crate::modifiers::request_refusal(&[json!({"name": "url", "valueUri": url})], &index)
-                .map(|refusal| refusal.path)
-        };
-        for url in [
-            "http://example.org/cs",
-            "http://example.org/vs/direct",
-            "http://example.org/vs/indirect",
-        ] {
-            assert_eq!(named(url).as_deref(), Some("CodeSystem"), "{url}");
-        }
-        assert_eq!(named("http://example.org/vs/other"), None);
-        assert_eq!(named("http://example.org/cs-other"), None);
+        let named = crate::modifiers::request_refusal(
+            &[json!({"name": "system", "valueUri": "http://example.org/cs"})],
+            &index,
+        );
+        assert_eq!(named.map(|r| r.path).as_deref(), Some("CodeSystem"));
+
+        let urls = [
+            "http://example.org/vs".to_string(),
+            "http://example.org/absent".to_string(),
+        ];
+        let mut references = value_set_references(&conn, &urls).unwrap();
+        let mut found = references.remove("http://example.org/vs").unwrap();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "http://example.org/cs",
+                "http://example.org/inner|1",
+                "http://example.org/supplement",
+            ]
+        );
+        assert!(references.is_empty());
     }
 
     #[test]

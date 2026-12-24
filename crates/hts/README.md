@@ -586,7 +586,10 @@ A `modifierExtension` changes the meaning of the element that carries it, and
 understands no modifier extension, and one set of implicit rules:
 `https://hl7.org/fhir/implicit-rules/omitted-mandatory-interversion-code`.
 A CodeSystem, ValueSet, ConceptMap or request `Parameters` that carries
-anything else of either kind is not used by any operation.
+anything else of either kind is not used by an operation: the operation that
+names it is refused, and an operation that would have picked it on its own
+leaves it out. The cases this does not cover yet are listed at the end of
+this section.
 
 The operation is refused with **422 Unprocessable Entity** and an
 `OperationOutcome` whose issue has code `business-rule`, the path of the
@@ -606,11 +609,31 @@ What counts as use:
 - A resource in a parameter other than `tx-resource` (`valueSet`,
   `codeSystem`, …): always.
 - A `tx-resource`, or a stored resource, whose canonical URL the request
-  names: in a parameter value (`url`, `system`, a `Coding`, `useSupplement`,
-  an instance route's own resource, …) or in a resource that is itself used,
-  for example the code system and the value sets a `compose` includes. A
-  stored ValueSet whose `compose` names a refused stored resource is refused
-  too, however many value sets lie between them.
+  names: in a parameter that carries a canonical, in an instance route's own
+  resource, or in a resource that is itself used, for example the code
+  system and the value sets a `compose` includes.
+- What a stored ValueSet the request names references in turn: the systems
+  and value sets of its `compose`, and the canonicals of its root extensions,
+  such as the supplement a `valueset-supplement` extension requires. The
+  references are followed from ValueSet to ValueSet, up to 32 levels and
+  10,000 value sets per request; past that they are not followed further.
+
+A parameter carries a canonical when its value is a `valueUri`,
+`valueCanonical` or `valueUrl`, a `Coding` or `CodeableConcept` (its
+systems), or when it is one of the parameters that name a resource and
+arrives as a string, as it does in a query: `url`, `system`, `valueSet`,
+`useSupplement`, `conceptMap`, `source`, `target`, `sourceSystem`,
+`targetSystem` (and `targetsystem`), `context`, `system-version`,
+`check-system-version`, `force-system-version` and
+`default-valueset-version`. Other text is not a reference, so `filter=` or
+`display=` may equal the URL of a refused resource.
+
+A `$translate` that names no ConceptMap (`url`, or an instance route)
+searches the maps the server holds for the source and target. A refused map
+is left out of that search, in both directions, and the other maps answer as
+before: the request named no map, so there is none to refuse it for, and the
+answers of the usable maps do not depend on the one left out. Named by `url`
+or by id, the same map is refused with the 422 above.
 
 A `tx-resource` that travels with the request and is not named is ignored.
 A reference `url|version` selects that version; a reference without a version
@@ -623,12 +646,49 @@ Storing is not use. `POST`, `PUT`, `POST /import`, `hts import` and the
 bootstrap sync accept these resources, and read, version read and search
 return them unchanged, so a server can hold content it cannot interpret. Each
 write records the verdict in the `use_refusal` column of `code_systems`,
-`value_sets` and `concept_maps`. A database from before the column is assessed
-once, on the first start after the upgrade. Operations consult an in-process
-index of the refused rows that is rebuilt after a write, so an ordinary
-request runs no statement for the check; like the other in-process caches, the
-index of one server does not see a write made through another process until
-that server writes or restarts.
+`value_sets` and `concept_maps`.
+
+Cost of the check. Operations consult an in-process index of the refused
+rows. A write drops it, and the next request reads it again with one
+statement over three partial indexes that hold only the refused rows;
+requests that arrive meanwhile wait for that one read, which is not
+abandoned if the request that started it times out. While nothing in the
+store is refused, a request runs no other statement for the check. Once
+something is, a request also asks what the stored ValueSets it names
+reference: one statement per level of ValueSets, whatever the number of
+refused resources or of ValueSets that depend on them. The answers are kept
+until the next write (up to 20,000 ValueSets), so a repeated request runs
+none. Like the other in-process caches, the index of one server does not see
+a write made through another process until that server writes or restarts.
+
+First start after the upgrade. A database from before the `use_refusal`
+column gets the column and two partial indexes per table, and every stored
+resource is assessed once, 500 rows at a time. A resource whose JSON
+mentions neither `modifierExtension` nor `implicitRules` is settled inside
+the database; the others are read one at a time and scanned as text without
+building the document. Reading such a resource and writing its row back
+still takes a few times the size of its JSON for a moment (about 330 MB
+above the normal start for a 74 MB CodeSystem on SQLite), so give the first
+start that much room when the store holds very large flagged resources. The
+start takes as long as one pass over the stored
+resource JSON (seconds for a typical store, longer with full SNOMED CT or
+LOINC resources kept as JSON); later starts find nothing to do through an
+index. On PostgreSQL, start one instance of the new version first and let it
+finish before the others: adding the column and the indexes takes a short
+exclusive lock on each table, waits at most 3 seconds at a time for it (so
+requests of running servers are not queued behind it for longer), retries
+for about a minute and a half, and then fails the start with an error that
+says which table was busy. Nothing is left half done; start it again.
+
+Not covered yet:
+
+- Not every path honors the version a request selects: one refused version
+  of a canonical can take its other versions out of use (#4189).
+- A CodeSystem reached through a VCL expression or through
+  `CodeSystem.valueSet` is used even when it is refused, and `implicitRules`
+  inside a `contained` resource is not checked (#4190).
+- A server from before this check that rewrites a resource (rollback, rolling
+  upgrade) leaves the earlier verdict in place; it is not reassessed (#4191).
 
 ### CRUD & Search
 

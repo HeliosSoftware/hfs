@@ -368,7 +368,9 @@ fn query_translate_elements(
            AND (?2 IS NULL OR {lookup_sys_col} = ?2)
            AND (?3 IS NULL OR {other_sys_col} = ?3)
            AND (?4 IS NULL OR cm.url = ?4)
-           AND (?5 IS NULL OR json_extract(cm.resource_json, '$.date') <= ?5)"
+           AND (?5 IS NULL OR json_extract(cm.resource_json, '$.date') <= ?5)
+           -- A map this server must not use (crate::modifiers) is no candidate.
+           AND (cm.use_refusal IS NULL OR cm.use_refusal = '')"
     );
 
     let mut stmt = conn

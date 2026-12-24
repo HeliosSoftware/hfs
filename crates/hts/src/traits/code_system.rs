@@ -187,11 +187,12 @@ pub trait CodeSystemOperations: Send + Sync {
 
     /// The stored CodeSystems, ValueSets and ConceptMaps that operations
     /// refuse to use because they carry a modifier extension or implicit
-    /// rules this server does not understand, plus the stored ValueSets whose
-    /// `compose` names one of them. See [`crate::modifiers`].
+    /// rules this server does not understand. See [`crate::modifiers`].
     ///
     /// Asked for by every operation, so implementations keep the index in a
-    /// [`crate::modifiers::RefusedIndexCache`] and drop it in
+    /// [`crate::modifiers::RefusedIndexCache`], load it through
+    /// [`get_or_load`](crate::modifiers::RefusedIndexCache::get_or_load) with
+    /// one indexed statement, and drop it in
     /// [`invalidate_caches`](crate::traits::TerminologyCaches::invalidate_caches).
     /// There is no default: a backend that answered "none" without looking
     /// would use resources it must refuse.
@@ -199,6 +200,17 @@ pub trait CodeSystemOperations: Send + Sync {
         &self,
         ctx: &TenantContext,
     ) -> Result<std::sync::Arc<crate::modifiers::RefusedIndex>, HtsError>;
+
+    /// What the stored ValueSets at each of `urls` reference
+    /// ([`crate::modifiers::value_set_references`]), over all their versions,
+    /// in one statement. A URL that is no stored ValueSet is left out.
+    ///
+    /// Only called while the store holds a refused resource.
+    async fn value_set_references(
+        &self,
+        ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HtsError>;
 
     /// Resolve a supplement CS canonical URL to the (system_url, version)
     /// pair stored on the supplement resource itself.

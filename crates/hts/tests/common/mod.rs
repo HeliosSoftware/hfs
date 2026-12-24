@@ -316,6 +316,7 @@ pub fn build_params(entries: &[(&str, &str, &str)]) -> String {
 #[cfg(feature = "postgres")]
 pub struct TestAppPg {
     router: Router,
+    refused_index: std::sync::Arc<helios_hts::modifiers::RefusedIndexCache>,
 }
 
 #[cfg(feature = "postgres")]
@@ -388,11 +389,21 @@ impl TestAppPg {
             .await
             .expect("Failed to open PostgreSQL resource store");
 
+        let refused_index = backend.refused_index_cache();
         let state = PgAppState::new(backend).with_resource_store_pg(resource_store);
 
         let config = PgHtsConfig::default();
         let router = helios_hts::server::create_app(&config, state);
-        TestAppPg { router }
+        TestAppPg {
+            router,
+            refused_index,
+        }
+    }
+
+    /// The backend's `(index loads, reference statements)` of the
+    /// refused-resource check, see `helios_hts::modifiers`.
+    pub fn refused_index_statements(&self) -> (u64, u64) {
+        self.refused_index.statement_counts()
     }
 
     /// The router, for scenarios shared with the SQLite tests.

@@ -6,14 +6,17 @@
 //! and assesses the rows already there; [`load`] reads the refused rows into
 //! the index the operations consult. Mirrors `backends::sqlite::use_refusal`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio_postgres::Client;
+use tokio_postgres::error::SqlState;
 
 use super::error_chain;
 use super::schema::HTS_SCHEMA_LOCK;
 use crate::error::HtsError;
-use crate::modifiers::{Refusal, RefusedIndex, RefusedResource, column_value, value_set_taint};
+use crate::modifiers::{Refusal, RefusedIndex, RefusedResource, column_value_of_text};
 
 /// (table, resource type) of the three resource tables.
 const TABLES: [(&str, &str); 3] = [
@@ -21,6 +24,19 @@ const TABLES: [(&str, &str); 3] = [
     ("value_sets", "ValueSet"),
     ("concept_maps", "ConceptMap"),
 ];
+
+/// Rows assessed per statement, so a writer waits for one batch at most.
+const ASSESS_BATCH: i64 = 500;
+
+/// How long one attempt of a DDL statement waits for its table lock. While
+/// it waits, every other statement on the table queues behind it.
+const DDL_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Attempts of a DDL statement before the start fails.
+const DDL_ATTEMPTS: u32 = 20;
+
+/// Pause between two attempts, for the statements that queued to run.
+const DDL_RETRY_PAUSE: Duration = Duration::from_secs(1);
 
 fn storage_error(error: tokio_postgres::Error) -> HtsError {
     HtsError::StorageError(error_chain(&error))
@@ -44,6 +60,45 @@ pub(crate) async fn migrate(client: &Client) -> Result<(), HtsError> {
     result
 }
 
+/// Runs one DDL statement on `table` with a bounded wait for its lock.
+///
+/// Without the bound the statement would queue behind any long statement or
+/// open transaction of a running instance, and every other statement on the
+/// table would queue behind it for as long. Each attempt gives up after
+/// [`DDL_LOCK_TIMEOUT`] and lets the queue drain before the next.
+async fn run_ddl(client: &Client, table: &str, statement: &str) -> Result<(), HtsError> {
+    let batch = format!(
+        "BEGIN; SET LOCAL lock_timeout = '{}ms'; {statement}; COMMIT",
+        DDL_LOCK_TIMEOUT.as_millis()
+    );
+    for attempt in 1..=DDL_ATTEMPTS {
+        match client.batch_execute(&batch).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                if error.code() != Some(&SqlState::LOCK_NOT_AVAILABLE) {
+                    return Err(storage_error(error));
+                }
+                tracing::warn!(
+                    table,
+                    attempt,
+                    attempts = DDL_ATTEMPTS,
+                    "waiting for a lock on the table to add the use_refusal column or index; \
+                     another session is using it"
+                );
+                tokio::time::sleep(DDL_RETRY_PAUSE).await;
+            }
+        }
+    }
+    Err(HtsError::StorageError(format!(
+        "Could not lock {table} to add the use_refusal column or its index: another session \
+         held the table through {DDL_ATTEMPTS} attempts of {} s each. End the long-running \
+         statement or transaction on this database and start the server again; nothing was \
+         left half done.",
+        DDL_LOCK_TIMEOUT.as_secs()
+    )))
+}
+
 async fn migrate_locked(client: &Client) -> Result<(), HtsError> {
     for (table, _) in TABLES {
         // `ALTER TABLE … ADD COLUMN IF NOT EXISTS` and `CREATE INDEX IF NOT
@@ -61,10 +116,12 @@ async fn migrate_locked(client: &Client) -> Result<(), HtsError> {
             .map_err(storage_error)?
             .is_some();
         if !column_exists {
-            client
-                .batch_execute(&format!("ALTER TABLE {table} ADD COLUMN use_refusal TEXT"))
-                .await
-                .map_err(storage_error)?;
+            run_ddl(
+                client,
+                table,
+                &format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS use_refusal TEXT"),
+            )
+            .await?;
         }
         for (index, definition) in [
             (
@@ -82,66 +139,85 @@ async fn migrate_locked(client: &Client) -> Result<(), HtsError> {
                 .map_err(storage_error)?
                 .get::<_, bool>(0);
             if !index_exists {
-                client
-                    .batch_execute(&format!(
-                        "CREATE INDEX IF NOT EXISTS {index} ON {definition}"
-                    ))
-                    .await
-                    .map_err(storage_error)?;
+                run_ddl(
+                    client,
+                    table,
+                    &format!("CREATE INDEX IF NOT EXISTS {index} ON {definition}"),
+                )
+                .await?;
             }
         }
+        assess(client, table).await?;
+    }
+    Ok(())
+}
 
-        // Nearly every resource mentions neither word; settle those without
-        // fetching them.
-        client
-            .execute(
-                &format!(
-                    "UPDATE {table} SET use_refusal = ''
-                      WHERE use_refusal IS NULL AND resource_json IS NOT NULL
-                        AND position('\"modifierExtension\"' in resource_json::text) = 0
-                        AND position('\"implicitRules\"' in resource_json::text) = 0"
-                ),
-                &[],
-            )
+/// Gives a verdict to every row of `table` that has a resource and none yet,
+/// in id order and [`ASSESS_BATCH`] rows per statement, each statement its
+/// own transaction.
+///
+/// A resource whose text mentions neither `"modifierExtension"` nor
+/// `"implicitRules"` is settled without leaving the database. The others are
+/// fetched as text and scanned ([`column_value_of_text`]), one at a time.
+async fn assess(client: &Client, table: &str) -> Result<(), HtsError> {
+    let select = format!(
+        "SELECT id, position('\"modifierExtension\"' in resource_json::text) > 0
+                  OR position('\"implicitRules\"' in resource_json::text) > 0
+           FROM {table}
+          WHERE use_refusal IS NULL AND resource_json IS NOT NULL AND id > $1
+          ORDER BY id LIMIT {ASSESS_BATCH}"
+    );
+    let mut last_id = String::new();
+    loop {
+        let batch = client
+            .query(&select, &[&last_id])
             .await
             .map_err(storage_error)?;
+        let Some(last) = batch.last() else {
+            return Ok(());
+        };
+        last_id = last.get(0);
 
-        let ids = client
-            .query(
-                &format!(
-                    "SELECT id FROM {table}
-                      WHERE use_refusal IS NULL AND resource_json IS NOT NULL"
-                ),
-                &[],
-            )
-            .await
-            .map_err(storage_error)?;
-        for row in ids {
+        let mut clean: Vec<String> = Vec::new();
+        for row in &batch {
             let id: String = row.get(0);
-            let resource: serde_json::Value = client
+            if !row.get::<_, bool>(1) {
+                clean.push(id);
+                continue;
+            }
+            let stored = client
                 .query_one(
-                    &format!("SELECT resource_json FROM {table} WHERE id = $1"),
+                    &format!("SELECT resource_json::text FROM {table} WHERE id = $1"),
                     &[&id],
                 )
                 .await
-                .map_err(storage_error)?
-                .get(0);
+                .map_err(storage_error)?;
+            // Scanned in the row as it arrived: no copy of a resource that
+            // can be tens of megabytes.
+            let verdict = column_value_of_text(stored.get::<_, &str>(0));
+            drop(stored);
             client
                 .execute(
                     &format!("UPDATE {table} SET use_refusal = $1 WHERE id = $2"),
-                    &[&column_value(&resource), &id],
+                    &[&verdict, &id],
+                )
+                .await
+                .map_err(storage_error)?;
+        }
+        if !clean.is_empty() {
+            client
+                .execute(
+                    &format!("UPDATE {table} SET use_refusal = '' WHERE id = ANY($1)"),
+                    &[&clean],
                 )
                 .await
                 .map_err(storage_error)?;
         }
     }
-    Ok(())
 }
 
-/// Reads the refused resources, and the stored ValueSets that depend on them.
-///
-/// One statement when nothing is refused. Otherwise one more per refused or
-/// dependent canonical URL, to find the ValueSets whose `compose` names it.
+/// Reads the refused resources: one statement over the three partial
+/// indexes `idx_<table>_use_refusal`, which hold nothing else.
 pub(crate) async fn load(client: &Client) -> Result<RefusedIndex, HtsError> {
     let mut index = RefusedIndex::default();
     let sql = TABLES
@@ -169,26 +245,35 @@ pub(crate) async fn load(client: &Client) -> Result<RefusedIndex, HtsError> {
             },
         );
     }
+    Ok(index)
+}
 
-    let mut pending = index.pending_references();
-    while let Some((url, refusal)) = pending.pop() {
-        let dependents = client
-            .query(
-                "SELECT url, version, compose_json FROM value_sets
-                  WHERE compose_json IS NOT NULL AND position($1 in compose_json) > 0",
-                &[&url],
-            )
-            .await
-            .map_err(storage_error)?;
-        for row in dependents {
-            let dependent: String = row.get(0);
-            let compose_json: String = row.get(2);
-            if value_set_taint(&compose_json, &url)
-                && index.add_tainted_value_set(&dependent, row.get(1), refusal.clone())
-            {
-                pending.push((dependent, refusal.clone()));
+/// What the stored ValueSets at `urls` reference, all versions of a URL
+/// together, in one statement.
+pub(crate) async fn value_set_references(
+    client: &Client,
+    urls: &[String],
+) -> Result<HashMap<String, Vec<String>>, HtsError> {
+    let rows = client
+        .query(
+            "SELECT url, compose_json, (resource_json->'extension')::text
+               FROM value_sets WHERE url = ANY($1)",
+            &[&urls],
+        )
+        .await
+        .map_err(storage_error)?;
+    let mut references: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let compose: Option<String> = row.get(1);
+        let extension: Option<String> = row.get(2);
+        let found =
+            crate::modifiers::value_set_references(compose.as_deref(), extension.as_deref());
+        let known = references.entry(row.get(0)).or_default();
+        for reference in found {
+            if !known.contains(&reference) {
+                known.push(reference);
             }
         }
     }
-    Ok(index)
+    Ok(references)
 }

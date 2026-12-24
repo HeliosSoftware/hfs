@@ -343,7 +343,9 @@ async fn query_translate_elements(
            AND ($2::text IS NULL OR {lookup_sys_col} = $2)
            AND ($3::text IS NULL OR {other_sys_col} = $3)
            AND ($4::text IS NULL OR cm.url = $4)
-           AND ($5::text IS NULL OR (cm.resource_json->>'date') <= $5)"
+           AND ($5::text IS NULL OR (cm.resource_json->>'date') <= $5)
+           -- A map this server must not use (crate::modifiers) is no candidate.
+           AND (cm.use_refusal IS NULL OR cm.use_refusal = '')"
     );
 
     let rows = client

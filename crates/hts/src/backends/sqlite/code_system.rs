@@ -1357,22 +1357,39 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         &self,
         _ctx: &TenantContext,
     ) -> Result<Arc<crate::modifiers::RefusedIndex>, HtsError> {
-        if let Some(index) = self.refused_index.get() {
-            return Ok(index);
-        }
-        let generation = self.refused_index.generation();
         let pool = self.pool().clone();
-        let index = super::request_blocking(move || {
+        // Not `request_blocking`: the load serves every waiting request and
+        // must not be interrupted when the one that started it goes away.
+        self.refused_index
+            .get_or_load(move || async move {
+                tokio::task::spawn_blocking(move || {
+                    let conn = pool
+                        .get()
+                        .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+                    super::use_refusal::load(&conn)
+                })
+                .await
+                .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+            })
+            .await
+    }
+
+    async fn value_set_references(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<HashMap<String, Vec<String>>, HtsError> {
+        self.refused_index.count_reference_statement();
+        let pool = self.pool().clone();
+        let urls = urls.to_vec();
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
-            super::use_refusal::load(&conn)
+            super::use_refusal::value_set_references(&conn, &urls)
         })
         .await
-        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
-        let index = Arc::new(index);
-        self.refused_index.store(generation, index.clone());
-        Ok(index)
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
     }
 
     async fn supplement_target(

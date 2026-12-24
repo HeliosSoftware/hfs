@@ -449,3 +449,361 @@ pub async fn request_resources_are_refused_on_use(router: &Router, ns: &str) {
     assert_eq!(outcome["issue"][0]["code"], "business-rule", "{body}");
     assert_eq!(body["entry"][1]["response"]["status"], "200", "{body}");
 }
+
+/// The codes of the `match` concepts of a `$translate` response.
+fn matched_codes(body: &Value) -> Vec<String> {
+    matched(body, "concept")
+}
+
+/// The codes of the `part_name` codings of the matches of a `$translate`
+/// response.
+fn matched(body: &Value, part_name: &str) -> Vec<String> {
+    let mut codes: Vec<String> = body["parameter"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|parameter| parameter["name"] == "match")
+        .flat_map(|parameter| parameter["part"].as_array().into_iter().flatten())
+        .filter(|part| part["name"] == part_name)
+        .filter_map(|part| part["valueCoding"]["code"].as_str().map(str::to_string))
+        .collect();
+    codes.sort();
+    codes
+}
+
+/// A `$translate` that names no map searches the maps the server chooses;
+/// one it must not use is not among them, in either direction, and the
+/// other maps answer as before.
+pub async fn translate_without_a_url_leaves_refused_maps_out(router: &Router, ns: &str) {
+    let src = format!("{ns}/src");
+    let tgt = format!("{ns}/tgt");
+    let map = |name: &str, target: &str| {
+        json!({
+            "resourceType": "ConceptMap",
+            "url": format!("{ns}/{name}"),
+            "version": "1.0.0",
+            "status": "active",
+            "group": [{"source": src, "target": tgt,
+                       "element": [{"code": "a", "target": [{"code": target, "equivalence": "equivalent"}]}]}]
+        })
+    };
+    let mut refused = map("cm-refused", "b");
+    refused["group"][0]["element"][0]["modifierExtension"] = modifier();
+    let (status, body) = post(
+        router,
+        "/import",
+        &bundle(&[
+            code_system(&src),
+            code_system(&tgt),
+            map("cm-clean", "a1"),
+            refused,
+        ]),
+    )
+    .await;
+    assert!(status.is_success(), "import: {status} {body}");
+
+    // Forward: only the usable map answers.
+    let forward = [
+        parameters(&[("system", "valueUri", &src), ("code", "valueCode", "a")]),
+        parameters(&[
+            ("system", "valueUri", &src),
+            ("code", "valueCode", "a"),
+            ("targetSystem", "valueUri", &tgt),
+        ]),
+        json!({"resourceType": "Parameters", "parameter": [
+            {"name": "coding", "valueCoding": {"system": src, "code": "a"}}
+        ]}),
+    ];
+    for request in &forward {
+        let (status, body) = post(router, "/ConceptMap/$translate", request).await;
+        assert_eq!(status, StatusCode::OK, "{request}: {body}");
+        assert_eq!(matched_codes(&body), ["a1"], "{request}: {body}");
+    }
+    for query in [
+        format!("/ConceptMap/$translate?system={src}&code=a"),
+        format!("/ConceptMap/$translate?system={src}&code=a&targetSystem={tgt}"),
+    ] {
+        let (status, body) = call(router, "GET", &query, None).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(matched_codes(&body), ["a1"], "{query}: {body}");
+    }
+
+    // Reverse: the target only the refused map knows finds nothing; the one
+    // of the usable map is found.
+    let reverse = |code: &str| {
+        json!({"resourceType": "Parameters", "parameter": [
+            {"name": "system", "valueUri": tgt},
+            {"name": "code", "valueCode": code},
+            {"name": "reverse", "valueBoolean": true}
+        ]})
+    };
+    let (status, body) = post(router, "/ConceptMap/$translate", &reverse("b")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(matched_codes(&body), [] as [&str; 0], "{body}");
+    let query = format!("/ConceptMap/$translate?system={tgt}&code=b&reverse=true");
+    let (status, body) = call(router, "GET", &query, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(matched_codes(&body), [] as [&str; 0], "{body}");
+    let (status, body) = post(router, "/ConceptMap/$translate", &reverse("a1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(matched(&body, "source"), ["a"], "{body}");
+
+    // Named, the refused map is refused.
+    let named = parameters(&[
+        ("url", "valueUri", &format!("{ns}/cm-refused")),
+        ("system", "valueUri", &src),
+        ("code", "valueCode", "a"),
+    ]);
+    assert_refused(
+        &post(router, "/ConceptMap/$translate", &named).await,
+        "CONCEPTMAP_MODIFIER_EXTENSION_UNKNOWN",
+        "ConceptMap.group[0].element[0]",
+        UNKNOWN,
+    );
+}
+
+/// A stored ValueSet uses the supplements its `valueset-supplement`
+/// extension names, so a refused one refuses the ValueSet, and every
+/// ValueSet that includes it.
+pub async fn a_stored_value_set_with_a_refused_supplement_is_refused(router: &Router, ns: &str) {
+    let clean = format!("{ns}/clean");
+    let supplement = |name: &str| {
+        json!({
+            "resourceType": "CodeSystem",
+            "url": format!("{ns}/{name}"),
+            "version": "1.0.0",
+            "status": "active",
+            "content": "supplement",
+            "supplements": clean,
+            "concept": [{"code": "a", "designation": [{"language": "de", "value": "Ah"}]}]
+        })
+    };
+    let with_supplement = |name: &str, supplement: &str| {
+        let mut vs = value_set(&format!("{ns}/{name}"), json!({"system": clean}));
+        vs["extension"] = json!([{
+            "url": "http://hl7.org/fhir/StructureDefinition/valueset-supplement",
+            "valueCanonical": format!("{ns}/{supplement}")
+        }]);
+        vs
+    };
+    let mut refused = supplement("supplement-refused");
+    refused["modifierExtension"] = modifier();
+    let (status, body) = post(
+        router,
+        "/import",
+        &bundle(&[
+            code_system(&clean),
+            supplement("supplement-clean"),
+            refused,
+            with_supplement("vs-refused", "supplement-refused"),
+            with_supplement("vs-clean", "supplement-clean"),
+            value_set(
+                &format!("{ns}/vs-outer"),
+                json!({"valueSet": [format!("{ns}/vs-refused")]}),
+            ),
+        ]),
+    )
+    .await;
+    assert!(status.is_success(), "import: {status} {body}");
+
+    for name in ["vs-refused", "vs-outer"] {
+        let url = format!("{ns}/{name}");
+        let expand = parameters(&[("url", "valueUri", &url)]);
+        assert_refused(
+            &post(router, "/ValueSet/$expand", &expand).await,
+            "CODESYSTEM_MODIFIER_EXTENSION_UNKNOWN",
+            "CodeSystem",
+            UNKNOWN,
+        );
+        let query = format!("/ValueSet/$expand?url={url}");
+        assert_refused(
+            &call(router, "GET", &query, None).await,
+            "CODESYSTEM_MODIFIER_EXTENSION_UNKNOWN",
+            "CodeSystem",
+            UNKNOWN,
+        );
+        let validate = parameters(&[
+            ("url", "valueUri", &url),
+            ("system", "valueUri", &clean),
+            ("code", "valueCode", "a"),
+        ]);
+        assert_refused(
+            &post(router, "/ValueSet/$validate-code", &validate).await,
+            "CODESYSTEM_MODIFIER_EXTENSION_UNKNOWN",
+            "CodeSystem",
+            UNKNOWN,
+        );
+    }
+    let expand = parameters(&[("url", "valueUri", &format!("{ns}/vs-clean"))]);
+    let (status, body) = post(router, "/ValueSet/$expand", &expand).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Only a parameter that carries a canonical names a resource: text that
+/// happens to equal the URL of a refused one does not.
+pub async fn text_equal_to_a_refused_url_is_not_a_reference(router: &Router, ns: &str) {
+    let cs = format!("{ns}/cs");
+    let clean = format!("{ns}/clean");
+    let vs_clean = format!("{ns}/vs-clean");
+    let mut refused = code_system(&cs);
+    refused["implicitRules"] = json!(RULES);
+    let (status, body) = post(
+        router,
+        "/import",
+        &bundle(&[
+            refused,
+            code_system(&clean),
+            value_set(&vs_clean, json!({"system": clean})),
+        ]),
+    )
+    .await;
+    assert!(status.is_success(), "import: {status} {body}");
+
+    let expand = parameters(&[
+        ("url", "valueUri", &vs_clean),
+        ("filter", "valueString", &cs),
+    ]);
+    let (status, body) = post(router, "/ValueSet/$expand", &expand).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let query = format!("/ValueSet/$expand?url={vs_clean}&filter={cs}");
+    let (status, body) = call(router, "GET", &query, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let validate = parameters(&[
+        ("url", "valueUri", &clean),
+        ("code", "valueCode", "a"),
+        ("display", "valueString", &cs),
+    ]);
+    let (status, body) = post(router, "/CodeSystem/$validate-code", &validate).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let query = format!("/CodeSystem/$validate-code?url={clean}&code=a&display={cs}");
+    let (status, body) = call(router, "GET", &query, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The same URL where a canonical belongs is a reference, in both forms.
+    let query = format!("/CodeSystem/$validate-code?url={cs}&code=a");
+    assert_refused(
+        &call(router, "GET", &query, None).await,
+        "CODESYSTEM_IMPLICIT_RULES_UNKNOWN",
+        "CodeSystem.implicitRules",
+        RULES,
+    );
+}
+
+/// The cost of the check does not grow with what is refused in the store.
+///
+/// `counts` reads the backend's `(index loads, reference statements)`. With a
+/// few hundred refused resources, and a refused CodeSystem that hundreds of
+/// ValueSets include, the first operation after a write runs one statement
+/// to read the index and at most one per level of the ValueSets it names;
+/// requests that arrive together share the one index read.
+pub async fn the_check_costs_a_bounded_number_of_statements(
+    router: &Router,
+    ns: &str,
+    counts: &(dyn Fn() -> (u64, u64) + Sync),
+) {
+    const REFUSED: usize = 300;
+    const DEPENDENTS: usize = 300;
+    let wide = format!("{ns}/wide");
+    let clean = format!("{ns}/clean");
+    let vs_clean = format!("{ns}/vs-clean");
+
+    let mut resources = vec![
+        code_system(&clean),
+        value_set(&vs_clean, json!({"system": clean})),
+    ];
+    let mut refused_wide = code_system(&wide);
+    refused_wide["implicitRules"] = json!(RULES);
+    resources.push(refused_wide);
+    for n in 0..REFUSED {
+        resources.push(json!({
+            "resourceType": "CodeSystem", "url": format!("{ns}/refused-{n}"), "version": "1.0.0",
+            "status": "active", "content": "complete", "implicitRules": RULES,
+            "concept": [{"code": "a"}]
+        }));
+    }
+    for n in 0..DEPENDENTS {
+        resources.push(value_set(
+            &format!("{ns}/dependent-{n}"),
+            json!({"system": wide}),
+        ));
+    }
+    // dependent-0 three levels down.
+    resources.push(value_set(
+        &format!("{ns}/level-1"),
+        json!({"valueSet": [format!("{ns}/dependent-0")]}),
+    ));
+    resources.push(value_set(
+        &format!("{ns}/level-2"),
+        json!({"valueSet": [format!("{ns}/level-1")]}),
+    ));
+    let (status, body) = post(router, "/import", &bundle(&resources)).await;
+    assert!(status.is_success(), "import: {status} {body}");
+
+    let lookup = parameters(&[("system", "valueUri", &clean), ("code", "valueCode", "a")]);
+    let expand = |url: &str| parameters(&[("url", "valueUri", url)]);
+    let since = |start: (u64, u64)| {
+        let now = counts();
+        (now.0 - start.0, now.1 - start.1)
+    };
+
+    // The first operation after the write: the index, and one question
+    // about the system it names.
+    let start = counts();
+    let (status, body) = post(router, "/CodeSystem/$lookup", &lookup).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (loads, references) = since(start);
+    assert_eq!(loads, 1, "one statement reads the index");
+    assert!(references <= 1, "{references} reference statements");
+
+    // A ValueSet costs one statement per level, however many resources are
+    // refused and however many ValueSets depend on them.
+    let start = counts();
+    let (status, body) = post(router, "/ValueSet/$expand", &expand(&vs_clean)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(since(start).1 <= 2, "{:?}", since(start));
+    let start = counts();
+    let level_2 = format!("{ns}/level-2");
+    let (status, _) = post(router, "/ValueSet/$expand", &expand(&level_2)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(since(start).0, 0);
+    assert!(since(start).1 <= 3, "{:?}", since(start));
+    let start = counts();
+    for n in [1, DEPENDENTS / 2, DEPENDENTS - 1] {
+        let url = format!("{ns}/dependent-{n}");
+        let (status, _) = post(router, "/ValueSet/$expand", &expand(&url)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(since(start).0, 0);
+    assert!(since(start).1 <= 3, "{:?}", since(start));
+
+    // Asked again, nothing is read.
+    let start = counts();
+    let (status, _) = post(router, "/CodeSystem/$lookup", &lookup).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post(router, "/ValueSet/$expand", &expand(&vs_clean)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post(router, "/ValueSet/$expand", &expand(&level_2)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(since(start), (0, 0));
+
+    // A write drops the index; requests that arrive together read it once.
+    let (status, body) = post(router, "/CodeSystem", &code_system(&format!("{ns}/new"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let start = counts();
+    const TOGETHER: u64 = 16;
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..TOGETHER {
+        let router = router.clone();
+        let lookup = lookup.clone();
+        requests.spawn(async move { post(&router, "/CodeSystem/$lookup", &lookup).await.0 });
+    }
+    while let Some(status) = requests.join_next().await {
+        assert_eq!(status.unwrap(), StatusCode::OK);
+    }
+    let (loads, references) = since(start);
+    assert_eq!(
+        loads, 1,
+        "requests that arrive together share one index read"
+    );
+    assert!(references <= TOGETHER, "{references} reference statements");
+}

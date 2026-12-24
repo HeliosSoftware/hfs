@@ -1865,6 +1865,47 @@ async fn modifier_request_resources_are_refused_on_use() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_translate_without_a_url_leaves_refused_maps_out() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::translate_without_a_url_leaves_refused_maps_out(
+        app.router(),
+        "http://pg-modifiers.example/translate",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_a_stored_value_set_with_a_refused_supplement_is_refused() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::a_stored_value_set_with_a_refused_supplement_is_refused(
+        app.router(),
+        "http://pg-modifiers.example/supplement",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_text_equal_to_a_refused_url_is_not_a_reference() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::text_equal_to_a_refused_url_is_not_a_reference(
+        app.router(),
+        "http://pg-modifiers.example/text",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_the_check_costs_a_bounded_number_of_statements() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::the_check_costs_a_bounded_number_of_statements(
+        app.router(),
+        "http://pg-modifiers.example/cost",
+        &|| app.refused_index_statements(),
+    )
+    .await;
+}
+
 /// A database written before the `use_refusal` column existed is assessed
 /// when a server opens it.
 #[tokio::test(flavor = "multi_thread")]
@@ -1899,4 +1940,48 @@ async fn modifier_a_database_from_before_the_column_is_assessed_on_open() {
     ]);
     let (status, body) = reopened.post_fhir("/CodeSystem/$lookup", lookup).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A session that holds a table when the server starts does not fail the
+/// start: adding the column waits a bounded time, gives way and tries again.
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_the_column_is_added_once_a_session_holding_the_table_lets_go() {
+    let url = TestAppPg::isolated_database_url().await;
+    drop(TestAppPg::connect(&url).await);
+
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect to the isolated database");
+    tokio::spawn(connection);
+    client
+        .batch_execute("ALTER TABLE concept_maps DROP COLUMN use_refusal")
+        .await
+        .expect("drop the column");
+    // Its own batch: in one with the `ALTER TABLE`, `BEGIN` would take the
+    // drop into the transaction and leave it uncommitted.
+    client
+        .batch_execute("BEGIN; LOCK TABLE concept_maps IN ACCESS SHARE MODE")
+        .await
+        .expect("hold the table");
+    let held = std::time::Duration::from_secs(4);
+    let holder = tokio::spawn(async move {
+        tokio::time::sleep(held).await;
+        client.batch_execute("COMMIT").await.expect("let go");
+        client
+    });
+
+    let started = std::time::Instant::now();
+    let _reopened = TestAppPg::connect(&url).await;
+    assert!(started.elapsed() >= held, "{:?}", started.elapsed());
+    let client = holder.await.unwrap();
+    let indexes: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_indexes WHERE tablename = 'concept_maps'
+               AND indexname IN ('idx_concept_maps_use_refusal', 'idx_concept_maps_unassessed')",
+            &[],
+        )
+        .await
+        .expect("count the indexes")
+        .get(0);
+    assert_eq!(indexes, 2);
 }

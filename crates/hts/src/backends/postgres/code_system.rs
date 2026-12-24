@@ -1210,18 +1210,29 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         &self,
         _ctx: &TenantContext,
     ) -> Result<Arc<crate::modifiers::RefusedIndex>, HtsError> {
-        if let Some(index) = self.refused_index.get() {
-            return Ok(index);
-        }
-        let generation = self.refused_index.generation();
+        let pool = self.pool.clone();
+        self.refused_index
+            .get_or_load(move || async move {
+                let client = pool.get().await.map_err(|e| {
+                    HtsError::StorageError(format!("Pool error: {}", error_chain(&e)))
+                })?;
+                super::use_refusal::load(&client).await
+            })
+            .await
+    }
+
+    async fn value_set_references(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HtsError> {
+        self.refused_index.count_reference_statement();
         let client = self
             .pool
             .get()
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
-        let index = Arc::new(super::use_refusal::load(&client).await?);
-        self.refused_index.store(generation, index.clone());
-        Ok(index)
+        super::use_refusal::value_set_references(&client, urls).await
     }
 
     async fn supplement_target(

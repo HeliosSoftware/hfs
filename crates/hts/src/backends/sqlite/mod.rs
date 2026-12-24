@@ -243,6 +243,12 @@ fn count_resources(
 }
 
 impl SqliteTerminologyBackend {
+    /// The cache of the refused-resource index ([`crate::modifiers`]), for
+    /// reading its statement counters.
+    pub fn refused_index_cache(&self) -> Arc<crate::modifiers::RefusedIndexCache> {
+        self.refused_index.clone()
+    }
+
     /// Async wrapper around [`count_resources`] for the per-type search traits.
     pub(super) async fn count_search_matches(
         &self,

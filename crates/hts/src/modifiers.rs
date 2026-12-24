@@ -21,10 +21,16 @@
 //! - every resource a request parameter other than `tx-resource` carries
 //!   (`valueSet`, `codeSystem`, `conceptMap`, …);
 //! - a `tx-resource`, or a stored resource, whose canonical URL the request
-//!   names: in a parameter value, or anywhere in a resource already in use.
-//!   A stored ValueSet whose `compose` names a refused stored resource is
-//!   itself refused; [`value_set_taint`] is the test the backends apply when
-//!   they build the [`RefusedIndex`].
+//!   names: in a parameter that carries a canonical or a system (a uri- or
+//!   canonical-typed value, a Coding, or one of the reference parameters
+//!   such as `url` and `system`), or in a resource already in use;
+//! - what a stored ValueSet the request names references, and so on from
+//!   there: the systems and value sets its `compose` includes or excludes
+//!   and the canonical of an extension such as `valueset-supplement`.
+//!
+//! A `$translate` that names no map is the one place where the server, not
+//! the request, picks the stored resources: the backends leave refused
+//! ConceptMaps out of the candidates.
 //!
 //! The match is by canonical URL. A reference `url|version` selects that
 //! version only; a reference without a version matches every version, because
@@ -36,10 +42,19 @@
 //!
 //! The verdict for a stored resource is computed when it is written and kept
 //! in the `use_refusal` column of its table. Backends load the refused rows
-//! into a [`RefusedIndex`] once and drop it with their other caches after a
-//! write, so a request costs no statement and no JSON parse for it. A request
-//! that carries no resource against a store that holds no refused resource
-//! does nothing here beyond looking for `modifierExtension` on its parameters.
+//! into a [`RefusedIndex`] with one indexed statement, one load at a time
+//! ([`RefusedIndexCache::get_or_load`]), and drop it with their other caches
+//! after a write.
+//!
+//! - Nothing refused in the store, which is the normal case: a request runs
+//!   no statement here, and does nothing beyond looking for
+//!   `modifierExtension` on its parameters and walking the resources it
+//!   carries.
+//! - Something refused: the stored ValueSets a request names are followed
+//!   forward, one statement per round for all ValueSets of the round
+//!   ([`MAX_REFERENCE_DEPTH`] rounds at most), and the index remembers what
+//!   each one references. The cost depends on what the request names, never
+//!   on how many resources are refused or how many depend on them.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -71,9 +86,17 @@ pub const UNDERSTOOD_MODIFIER_EXTENSIONS: &[&str] = &[];
 pub const UNDERSTOOD_IMPLICIT_RULES: &[&str] =
     &["https://hl7.org/fhir/implicit-rules/omitted-mandatory-interversion-code"];
 
-/// Most stored ValueSets a [`RefusedIndex`] marks as depending on a refused
-/// resource. Past it the index stops following references.
-pub const MAX_TAINTED_VALUE_SETS: usize = 10_000;
+/// Most canonical URLs one request is followed through, from the stored
+/// ValueSets it names to what they reference. Past it references are not
+/// followed further.
+pub const MAX_FOLLOWED_VALUE_SETS: usize = 10_000;
+
+/// Most rounds of following: the depth of ValueSet-includes-ValueSet chains
+/// that is still checked.
+pub const MAX_REFERENCE_DEPTH: usize = 32;
+
+/// Most stored ValueSets a [`RefusedIndex`] remembers the references of.
+pub const MAX_REMEMBERED_VALUE_SETS: usize = 20_000;
 
 /// Why a resource cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,30 +333,216 @@ fn first_modifier_extension(
     None
 }
 
+// ── Detection in JSON text ────────────────────────────────────────────────────
+
+/// One step of a path: an object member or an array position.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Key(String),
+    Index(usize),
+}
+
+/// What a streaming pass over a resource's JSON text has found so far.
+#[derive(Default)]
+struct TextScan {
+    path: Vec<Step>,
+    /// `path` as [`find_refusal`] orders it: a member by its name, or by its
+    /// position in the text when this build of `serde_json` keeps members in
+    /// the order they were written ([`members_keep_text_order`]).
+    order: Vec<Step>,
+    resource_type: Option<String>,
+    implicit_rules: Option<String>,
+    /// The unknown modifier extension [`find_refusal`] would report: the
+    /// smallest path in its order (a parent before its children), whatever
+    /// the order of the members in the text. `(order, path, url)`.
+    first: Option<(Vec<Step>, Vec<Step>, String)>,
+}
+
+/// Whether `serde_json::Map` iterates in text order (its `preserve_order`
+/// feature, which any crate of the build can switch on) rather than by name.
+fn members_keep_text_order() -> bool {
+    static KEEPS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        serde_json::from_str::<serde_json::Map<String, Value>>(r#"{"b":0,"a":0}"#)
+            .is_ok_and(|map| map.keys().next().is_some_and(|key| key == "b"))
+    });
+    *KEEPS
+}
+
+struct TextNode<'s>(&'s mut TextScan);
+
+impl<'de> serde::de::DeserializeSeed<'de> for TextNode<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for TextNode<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut index = 0;
+        loop {
+            self.0.path.push(Step::Index(index));
+            self.0.order.push(Step::Index(index));
+            let element = seq.next_element_seed(TextNode(&mut *self.0));
+            self.0.path.pop();
+            self.0.order.pop();
+            if element?.is_none() {
+                return Ok(());
+            }
+            index += 1;
+        }
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut member = 0;
+        while let Some(key) = map.next_key::<String>()? {
+            member += 1;
+            let at_root = self.0.path.is_empty();
+            if key == "modifierExtension" {
+                // Small: a list of extensions.
+                let value: Value = map.next_value()?;
+                if let Some(url) = unknown_modifier_url(&value) {
+                    let earlier = self
+                        .0
+                        .first
+                        .as_ref()
+                        .is_some_and(|(order, ..)| *order <= self.0.order);
+                    if !earlier {
+                        self.0.first =
+                            Some((self.0.order.clone(), self.0.path.clone(), url.to_string()));
+                    }
+                }
+            } else if at_root && key == "implicitRules" {
+                let value: Value = map.next_value()?;
+                if !value.is_null() {
+                    self.0.implicit_rules = Some(value.as_str().unwrap_or_default().to_string());
+                }
+            } else if at_root && key == "resourceType" {
+                let value: Value = map.next_value()?;
+                self.0.resource_type = value.as_str().map(str::to_string);
+            } else {
+                self.0.order.push(if members_keep_text_order() {
+                    Step::Index(member)
+                } else {
+                    Step::Key(key.clone())
+                });
+                self.0.path.push(Step::Key(key));
+                let value = map.next_value_seed(TextNode(&mut *self.0));
+                self.0.path.pop();
+                self.0.order.pop();
+                value?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`find_refusal`] over a resource's JSON text, without building the value:
+/// memory stays proportional to the nesting depth, not to the resource. For
+/// assessing stored resources, which can be tens of megabytes.
+///
+/// Reports what [`find_refusal`] reports for the parsed text.
+///
+/// ## Errors
+///
+/// The parse error, when `text` is not JSON.
+pub fn find_refusal_in_text(text: &str) -> Result<Option<Refusal>, serde_json::Error> {
+    use serde::de::DeserializeSeed;
+
+    let mut scan = TextScan::default();
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    TextNode(&mut scan).deserialize(&mut deserializer)?;
+    deserializer.end()?;
+
+    let resource_type = scan.resource_type.unwrap_or_else(|| "Resource".to_string());
+    if let Some(url) = scan.implicit_rules {
+        if !UNDERSTOOD_IMPLICIT_RULES.contains(&url.as_str()) {
+            return Ok(Some(Refusal {
+                path: format!("{resource_type}.implicitRules"),
+                resource_type,
+                kind: RefusalKind::ImplicitRules,
+                url,
+            }));
+        }
+    }
+    Ok(scan.first.map(|(_, steps, url)| {
+        let mut path = resource_type.clone();
+        for step in steps {
+            match step {
+                Step::Key(key) => {
+                    path.push('.');
+                    path.push_str(&key);
+                }
+                Step::Index(index) => path.push_str(&format!("[{index}]")),
+            }
+        }
+        Refusal {
+            resource_type,
+            kind: RefusalKind::ModifierExtension,
+            url,
+            path,
+        }
+    }))
+}
+
+/// [`column_value`] for a stored resource's JSON text. Text that is not JSON
+/// is not usable as a resource anyway and is recorded as assessed.
+pub fn column_value_of_text(text: &str) -> String {
+    match find_refusal_in_text(text) {
+        Ok(Some(refusal)) => refusal.to_column(),
+        Ok(None) | Err(_) => String::new(),
+    }
+}
+
 // ── Stored resources ──────────────────────────────────────────────────────────
 
 /// One stored resource that operations refuse to use.
 #[derive(Debug, Clone)]
 pub struct RefusedResource {
-    /// Type of the stored resource: of the refused resource itself, or
-    /// `ValueSet` for a value set that depends on one.
+    /// `CodeSystem`, `ValueSet` or `ConceptMap`.
     pub resource_type: String,
     /// Business version of the stored resource.
     pub version: Option<String>,
-    /// What to answer. For a dependent ValueSet, the refusal of the resource
-    /// it depends on.
+    /// What to answer.
     pub refusal: Arc<Refusal>,
 }
 
-/// The stored resources that operations refuse to use, by canonical URL.
+/// The stored resources that operations refuse to use, by canonical URL: the
+/// rows whose `use_refusal` column holds a refusal.
 ///
-/// Built by a backend from the `use_refusal` columns ([`RefusedIndex::add`]),
-/// then extended with the stored ValueSets that depend on those resources
-/// ([`RefusedIndex::pending_references`], [`value_set_taint`]).
+/// It also remembers, for the stored ValueSets requests have named, which
+/// canonicals they reference ([`RefusedIndex::remember`]), so that following
+/// a ValueSet to a refused resource costs a statement only the first time.
+/// Both parts live and die together: a backend drops the whole index after a
+/// write.
 #[derive(Debug, Default)]
 pub struct RefusedIndex {
     by_url: HashMap<String, Vec<RefusedResource>>,
-    tainted: usize,
+    references: RwLock<HashMap<String, Arc<[String]>>>,
 }
 
 impl RefusedIndex {
@@ -356,51 +565,37 @@ impl RefusedIndex {
         true
     }
 
-    /// Records a stored ValueSet that depends on a refused resource. Returns
-    /// `false` when it is already recorded or [`MAX_TAINTED_VALUE_SETS`] is
-    /// reached, so the caller stops following it.
-    pub fn add_tainted_value_set(
-        &mut self,
-        url: &str,
-        version: Option<String>,
-        refusal: Arc<Refusal>,
-    ) -> bool {
-        if self.tainted >= MAX_TAINTED_VALUE_SETS {
-            return false;
-        }
-        let added = self.add(
-            url,
-            RefusedResource {
-                resource_type: "ValueSet".into(),
-                version,
-                refusal,
-            },
-        );
-        if added {
-            self.tainted += 1;
-        }
-        added
-    }
-
-    /// The (url, refusal) pairs a ValueSet `compose` can reach: CodeSystems
-    /// and ValueSets. The starting work list for following references.
-    pub fn pending_references(&self) -> Vec<(String, Arc<Refusal>)> {
-        let mut pending: Vec<(String, Arc<Refusal>)> = self
-            .by_url
-            .iter()
-            .filter_map(|(url, entries)| {
-                entries
-                    .iter()
-                    .find(|e| e.resource_type != "ConceptMap")
-                    .map(|e| (url.clone(), e.refusal.clone()))
-            })
-            .collect();
-        pending.sort_by(|a, b| a.0.cmp(&b.0));
-        pending
-    }
-
     fn get(&self, url: &str) -> Option<&[RefusedResource]> {
         self.by_url.get(url).map(Vec::as_slice)
+    }
+
+    /// The refused CodeSystem or ValueSet a ValueSet's `reference` selects.
+    fn refused_dependency(&self, reference: &str) -> Option<&RefusedResource> {
+        let (base, version) = split_reference(reference);
+        self.get(base)?.iter().find(|entry| {
+            entry.resource_type != "ConceptMap"
+                && (version.is_none()
+                    || entry.version.is_none()
+                    || entry.version.as_deref() == version)
+        })
+    }
+
+    /// What the stored ValueSets at `url` reference, if a request has asked
+    /// before. Empty for a URL that is no stored ValueSet.
+    pub fn remembered(&self, url: &str) -> Option<Arc<[String]>> {
+        self.references.read().ok()?.get(url).cloned()
+    }
+
+    /// Keeps what the stored ValueSets at `url` reference. The memo is
+    /// emptied when it reaches [`MAX_REMEMBERED_VALUE_SETS`]: request URLs
+    /// decide its keys.
+    pub fn remember(&self, url: String, references: Vec<String>) {
+        if let Ok(mut memo) = self.references.write() {
+            if memo.len() >= MAX_REMEMBERED_VALUE_SETS {
+                memo.clear();
+            }
+            memo.insert(url, references.into());
+        }
     }
 }
 
@@ -408,12 +603,14 @@ impl RefusedIndex {
 ///
 /// [`Self::clear`] belongs in the backend's
 /// [`invalidate_caches`](crate::traits::TerminologyCaches::invalidate_caches).
-/// A load that began before a clear does not overwrite it: [`Self::store`]
-/// takes the generation the load started from.
+/// [`Self::get_or_load`] runs one load at a time, on a task of its own.
 #[derive(Debug, Default)]
 pub struct RefusedIndexCache {
     slot: RwLock<Option<Arc<RefusedIndex>>>,
     generation: AtomicU64,
+    loading: Arc<tokio::sync::Mutex<()>>,
+    loads: AtomicU64,
+    reference_statements: AtomicU64,
 }
 
 impl RefusedIndexCache {
@@ -422,13 +619,13 @@ impl RefusedIndexCache {
         self.slot.read().ok()?.clone()
     }
 
-    /// The generation to hand to [`Self::store`]; read it before loading.
-    pub fn generation(&self) -> u64 {
+    fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// Keeps `index`, unless the cache was cleared since `generation`.
-    pub fn store(&self, generation: u64, index: Arc<RefusedIndex>) {
+    /// Keeps `index`, unless the cache was cleared since `generation`: a load
+    /// that began before a write must not outlive it.
+    fn store(&self, generation: u64, index: Arc<RefusedIndex>) {
         if let Ok(mut slot) = self.slot.write() {
             if self.generation() == generation {
                 *slot = Some(index);
@@ -443,22 +640,79 @@ impl RefusedIndexCache {
             *slot = None;
         }
     }
+
+    /// The cached index, loading it with `load` when there is none.
+    ///
+    /// Requests that arrive while a load runs wait for it instead of starting
+    /// their own. The load runs on its own task and holds the turn until it
+    /// ends, so a request that is dropped (timeout, client gone) neither
+    /// cancels it nor lets a second one start beside it.
+    ///
+    /// ## Errors
+    ///
+    /// The error of `load`, or [`HtsError::Internal`] if its task panicked.
+    pub async fn get_or_load<F, Fut>(
+        self: &Arc<Self>,
+        load: F,
+    ) -> Result<Arc<RefusedIndex>, HtsError>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<RefusedIndex, HtsError>> + Send + 'static,
+    {
+        if let Some(index) = self.get() {
+            return Ok(index);
+        }
+        let turn = self.loading.clone().lock_owned().await;
+        if let Some(index) = self.get() {
+            return Ok(index);
+        }
+        let cache = self.clone();
+        tokio::spawn(async move {
+            let _turn = turn;
+            let generation = cache.generation();
+            cache.loads.fetch_add(1, Ordering::Relaxed);
+            let index = Arc::new(load().await?);
+            cache.store(generation, index.clone());
+            Ok(index)
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Refused-resource index task error: {e}")))?
+    }
+
+    /// Counts one statement run to read what stored ValueSets reference.
+    pub fn count_reference_statement(&self) {
+        self.reference_statements.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// (index loads, reference statements) since the backend was opened.
+    /// Each load is one statement; tests bound the cost of a request by it.
+    pub fn statement_counts(&self) -> (u64, u64) {
+        (
+            self.loads.load(Ordering::Relaxed),
+            self.reference_statements.load(Ordering::Relaxed),
+        )
+    }
 }
 
-/// Whether a stored ValueSet's `compose` (as JSON text) names the canonical
-/// `url`, with or without a `|version`.
-///
-/// Backends pre-select candidates with a substring search in SQL; this is the
-/// exact test, so `…/CodeSystem/a` does not match `…/CodeSystem/ab`.
-pub fn value_set_taint(compose_json: &str, url: &str) -> bool {
-    let Ok(compose) = serde_json::from_str::<Value>(compose_json) else {
-        return false;
-    };
-    let mut found = false;
-    for_each_string(&compose, &mut |s| {
-        found = found || canonical_base(s) == url;
-    });
-    found
+/// The canonicals a stored ValueSet references, from its `compose` and its
+/// root `extension` (both as JSON text, as the backends store them):
+/// included and excluded systems and value sets, and the canonical or uri
+/// value of an extension such as `valueset-supplement`.
+pub fn value_set_references(
+    compose_json: Option<&str>,
+    extension_json: Option<&str>,
+) -> Vec<String> {
+    let mut references: Vec<String> = Vec::new();
+    for text in [compose_json, extension_json].into_iter().flatten() {
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            resource_references(&value, &mut |reference| {
+                if !references.iter().any(|known| known == reference) {
+                    references.push(reference.to_string());
+                }
+            });
+        }
+    }
+    references
 }
 
 // ── Requests ──────────────────────────────────────────────────────────────────
@@ -475,44 +729,116 @@ fn canonical_base(reference: &str) -> &str {
     }
 }
 
-fn for_each_string<'a>(root: &'a Value, visit: &mut impl FnMut(&'a str)) {
+/// [`canonical_base`] and the version the reference names, if any.
+fn split_reference(reference: &str) -> (&str, Option<&str>) {
+    let version = reference
+        .split_once('|')
+        .map(|(_, version)| version)
+        .filter(|version| !version.is_empty());
+    (canonical_base(reference), version)
+}
+
+/// Members of a resource whose value is a reference to a CodeSystem or a
+/// ValueSet: `include.system`, `include.valueSet`, `Coding.system`,
+/// `CodeSystem.supplements`, and the value of an extension.
+const REFERENCE_MEMBERS: [&str; 5] = [
+    "system",
+    "valueSet",
+    "supplements",
+    "valueCanonical",
+    "valueUri",
+];
+
+/// Parameters whose value is a canonical or a system URL even when it
+/// arrives as a string, as every query-string parameter does.
+const REFERENCE_PARAMETERS: [&str; 15] = [
+    "url",
+    "system",
+    "valueSet",
+    "useSupplement",
+    "conceptMap",
+    "source",
+    "target",
+    "sourceSystem",
+    "targetSystem",
+    "targetsystem",
+    "context",
+    "system-version",
+    "check-system-version",
+    "force-system-version",
+    "default-valueset-version",
+];
+
+/// Visits the references a resource in use makes ([`REFERENCE_MEMBERS`]).
+fn resource_references<'a>(root: &'a Value, visit: &mut impl FnMut(&'a str)) {
     let mut stack = vec![root];
     while let Some(value) = stack.pop() {
         match value {
-            Value::String(s) => visit(s),
-            Value::Array(items) => stack.extend(items),
-            Value::Object(map) => stack.extend(map.values()),
+            Value::Array(items) => stack.extend(items.iter().filter(|v| !v.is_string())),
+            Value::Object(map) => {
+                for (key, child) in map {
+                    match child {
+                        Value::String(s) if REFERENCE_MEMBERS.contains(&key.as_str()) => visit(s),
+                        Value::Array(items) if REFERENCE_MEMBERS.contains(&key.as_str()) => {
+                            items.iter().filter_map(Value::as_str).for_each(&mut *visit);
+                            stack.push(child);
+                        }
+                        Value::Array(_) | Value::Object(_) => stack.push(child),
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
 }
 
-/// How the request refers to the canonical URLs it could be refused for.
+/// Visits the references one request parameter makes: a `valueUri`,
+/// `valueCanonical` or `valueUrl`, the system of a Coding or of a
+/// CodeableConcept's codings, any string value of a parameter listed in
+/// [`REFERENCE_PARAMETERS`], and the same in its parts. A `display`, a
+/// `filter` or a code that happens to equal a canonical URL is no reference.
+/// The resource a parameter carries is not looked at.
+fn parameter_references<'a>(param: &'a Value, visit: &mut impl FnMut(&'a str)) {
+    let Some(map) = param.as_object() else {
+        return;
+    };
+    let named = map
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| REFERENCE_PARAMETERS.contains(&name));
+    for (key, value) in map {
+        match (key.as_str(), value) {
+            ("resource" | "name", _) => {}
+            ("part", Value::Array(parts)) => {
+                for part in parts {
+                    parameter_references(part, visit);
+                }
+            }
+            ("valueUri" | "valueCanonical" | "valueUrl", Value::String(s)) => visit(s),
+            ("valueCoding" | "valueCodeableConcept", _) => resource_references(value, visit),
+            (key, Value::String(s)) if named && key.starts_with("value") => visit(s),
+            _ => {}
+        }
+    }
+}
+
+/// How the request refers to canonical URLs.
 #[derive(Default)]
 struct References<'a> {
-    /// The URLs worth recording: of the `tx-resource`s and the refused
-    /// stored resources.
-    targets: HashSet<&'a str>,
-    /// For each target the request names: whether some reference has no
+    /// For each canonical the request names: whether some reference has no
     /// version, and the versions the others name.
     seen: HashMap<&'a str, (bool, Vec<&'a str>)>,
 }
 
 impl<'a> References<'a> {
     fn record(&mut self, reference: &'a str) {
-        let base = canonical_base(reference);
-        let Some(target) = self.targets.get(base) else {
-            return;
-        };
-        let entry = self.seen.entry(target).or_default();
-        match reference.split_once('|') {
-            Some((_, version)) if !version.is_empty() => entry.1.push(version),
-            _ => entry.0 = true,
+        let (base, version) = split_reference(reference);
+        let entry = self.seen.entry(base).or_default();
+        match version {
+            Some(version) => entry.1.push(version),
+            None => entry.0 = true,
         }
-    }
-
-    fn record_all(&mut self, value: &'a Value) {
-        for_each_string(value, &mut |s| self.record(s));
     }
 
     /// Whether the request names `url`, in a way that selects `version`.
@@ -527,6 +853,17 @@ impl<'a> References<'a> {
     }
 }
 
+/// What [`scan_request`] found.
+#[derive(Debug, Default)]
+pub struct RequestScan {
+    /// The first resource the request would use that cannot be used.
+    pub refusal: Option<Refusal>,
+    /// The canonical URLs the request names that may be stored ValueSets,
+    /// for [`ensure_request_usable`] to follow. Empty when nothing is refused
+    /// in the store.
+    pub named: Vec<String>,
+}
+
 /// Refuses an operation whose request would use a resource that carries an
 /// unknown modifier extension or unknown implicit rules.
 ///
@@ -539,7 +876,8 @@ impl<'a> References<'a> {
 /// [`HtsError::UnknownModifier`] for the first such resource, in this order:
 /// the parameters themselves, resources carried by parameters other than
 /// `tx-resource`, `tx-resource`s the request names, stored resources the
-/// request names. A storage error if the backend cannot load its index.
+/// request names, stored resources reached through stored ValueSets. A
+/// storage error if the backend cannot be read.
 pub async fn ensure_request_usable<B: TerminologyBackend>(
     state: &AppState<B>,
     params: &[Value],
@@ -549,14 +887,65 @@ pub async fn ensure_request_usable<B: TerminologyBackend>(
     if let Some(refusal) = parameter_list_refusal(params) {
         return Err(refusal.into());
     }
-    let stored = state
-        .backend()
-        .refused_resources(&TenantContext::system())
-        .await?;
-    match request_refusal(params, &stored) {
-        Some(refusal) => Err(refusal.into()),
-        None => Ok(()),
+    let ctx = TenantContext::system();
+    let stored = state.backend().refused_resources(&ctx).await?;
+    let scan = scan_request(params, &stored);
+    if let Some(refusal) = scan.refusal {
+        return Err(refusal.into());
     }
+    follow_stored_value_sets(state.backend(), &ctx, &stored, scan.named).await
+}
+
+/// Follows the stored ValueSets among `named` through what they reference,
+/// and refuses when a refused CodeSystem or ValueSet is reached.
+///
+/// One statement per round reads what all the ValueSets of that round
+/// reference, unless the index remembers them; rounds are bounded by
+/// [`MAX_REFERENCE_DEPTH`] and the ValueSets by [`MAX_FOLLOWED_VALUE_SETS`],
+/// past which references are not followed further.
+async fn follow_stored_value_sets<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    stored: &RefusedIndex,
+    named: Vec<String>,
+) -> Result<(), HtsError> {
+    let mut visited: HashSet<String> = named.iter().cloned().collect();
+    let mut frontier = named;
+    for _ in 0..MAX_REFERENCE_DEPTH {
+        if frontier.is_empty() {
+            break;
+        }
+        let unknown: Vec<String> = frontier
+            .iter()
+            .filter(|url| stored.remembered(url).is_none())
+            .cloned()
+            .collect();
+        if !unknown.is_empty() {
+            let mut fetched = backend.value_set_references(ctx, &unknown).await?;
+            for url in unknown {
+                let references = fetched.remove(&url).unwrap_or_default();
+                stored.remember(url, references);
+            }
+        }
+        let mut next = Vec::new();
+        for url in &frontier {
+            let Some(references) = stored.remembered(url) else {
+                continue;
+            };
+            for reference in references.iter() {
+                if let Some(entry) = stored.refused_dependency(reference) {
+                    return Err((*entry.refusal).clone().into());
+                }
+                let base = canonical_base(reference);
+                if visited.len() < MAX_FOLLOWED_VALUE_SETS && !visited.contains(base) {
+                    visited.insert(base.to_string());
+                    next.push(base.to_string());
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(())
 }
 
 /// A `modifierExtension` on one of `params`, or on one of their parts.
@@ -575,8 +964,18 @@ fn parameter_list_refusal(params: &[Value]) -> Option<Refusal> {
 }
 
 /// The first resource `params` would use that cannot be used: supplied in
-/// the request, or listed in `stored`.
+/// the request, or listed in `stored`. Does not follow stored ValueSets.
 pub fn request_refusal(params: &[Value], stored: &RefusedIndex) -> Option<Refusal> {
+    scan_request(params, stored).refusal
+}
+
+/// Checks the resources of the request and the stored resources it names
+/// directly, and lists the URLs whose stored ValueSets remain to be followed.
+pub fn scan_request(params: &[Value], stored: &RefusedIndex) -> RequestScan {
+    let refused = |refusal| RequestScan {
+        refusal: Some(refusal),
+        named: Vec::new(),
+    };
     let mut principals: Vec<&Value> = Vec::new();
     let mut tx_resources: Vec<&Value> = Vec::new();
     for param in params {
@@ -590,44 +989,31 @@ pub fn request_refusal(params: &[Value], stored: &RefusedIndex) -> Option<Refusa
         }
     }
     if principals.is_empty() && tx_resources.is_empty() && stored.is_empty() {
-        return None;
+        return RequestScan::default();
     }
 
     for resource in &principals {
         if let Some(refusal) = find_refusal(resource) {
-            return Some(refusal);
+            return refused(refusal);
         }
+    }
+    if tx_resources.is_empty() && stored.is_empty() {
+        return RequestScan::default();
+    }
+
+    // What the request names directly: its parameters, and the resources it
+    // uses for certain.
+    let mut references = References::default();
+    for param in params {
+        parameter_references(param, &mut |reference| references.record(reference));
+    }
+    for resource in &principals {
+        resource_references(resource, &mut |reference| references.record(reference));
     }
 
     fn resource_url<'r>(resource: &&'r Value) -> Option<&'r str> {
         resource.get("url").and_then(Value::as_str)
     }
-    let mut references = References::default();
-    references
-        .targets
-        .extend(tx_resources.iter().filter_map(resource_url));
-    references
-        .targets
-        .extend(stored.by_url.keys().map(String::as_str));
-    if references.targets.is_empty() {
-        return None;
-    }
-
-    // What the request names directly: parameter values, and everything in
-    // the resources it uses for certain.
-    for param in params {
-        if let Some(map) = param.as_object() {
-            for (key, value) in map {
-                if key != "resource" {
-                    references.record_all(value);
-                }
-            }
-        }
-    }
-    for resource in &principals {
-        references.record_all(resource);
-    }
-
     // Follow the references through the `tx-resource`s: one that is named is
     // used, and what a used ValueSet names is used too.
     let mut used = vec![false; tx_resources.len()];
@@ -647,16 +1033,15 @@ pub fn request_refusal(params: &[Value], stored: &RefusedIndex) -> Option<Refusa
             used[index] = true;
             progressed = true;
             if let Some(refusal) = find_refusal(resource) {
-                return Some(refusal);
+                return refused(refusal);
             }
             if resource.get("resourceType").and_then(Value::as_str) == Some("ValueSet") {
                 // Only its definition: the codes of an expansion are not
                 // references.
-                if let Some(compose) = resource.get("compose") {
-                    references.record_all(compose);
-                }
-                if let Some(extension) = resource.get("extension") {
-                    references.record_all(extension);
+                for member in ["compose", "extension"] {
+                    if let Some(value) = resource.get(member) {
+                        resource_references(value, &mut |reference| references.record(reference));
+                    }
                 }
             }
         }
@@ -666,7 +1051,7 @@ pub fn request_refusal(params: &[Value], stored: &RefusedIndex) -> Option<Refusa
     }
 
     if stored.is_empty() {
-        return None;
+        return RequestScan::default();
     }
     // A `tx-resource` ValueSet stands in for the stored one of the same URL.
     let shadowed: HashSet<&str> = tx_resources
@@ -676,13 +1061,21 @@ pub fn request_refusal(params: &[Value], stored: &RefusedIndex) -> Option<Refusa
         .collect();
     let mut named: Vec<&str> = references.seen.keys().copied().collect();
     named.sort_unstable();
-    named.into_iter().find_map(|url| {
+    let direct = named.iter().find_map(|url| {
         stored.get(url)?.iter().find_map(|entry| {
             let is_shadowed = entry.resource_type == "ValueSet" && shadowed.contains(url);
             (!is_shadowed && references.names(url, entry.version.as_deref()))
                 .then(|| (*entry.refusal).clone())
         })
-    })
+    });
+    RequestScan {
+        refusal: direct,
+        named: named
+            .into_iter()
+            .filter(|url| !shadowed.contains(url))
+            .map(str::to_string)
+            .collect(),
+    }
 }
 
 impl From<Refusal> for HtsError {
@@ -976,16 +1369,13 @@ mod tests {
     fn stored_index() -> RefusedIndex {
         let mut index = RefusedIndex::default();
         let refusal = Arc::new(find_refusal(&refused_cs("http://example.org/cs")).unwrap());
-        assert!(index.add(
-            "http://example.org/cs",
-            RefusedResource {
-                resource_type: "CodeSystem".into(),
-                version: Some("1.0.0".into()),
-                refusal: refusal.clone(),
-            },
-        ));
-        assert!(index.add_tainted_value_set("http://example.org/vs", None, refusal.clone()));
-        assert!(!index.add_tainted_value_set("http://example.org/vs", None, refusal));
+        let entry = RefusedResource {
+            resource_type: "CodeSystem".into(),
+            version: Some("1.0.0".into()),
+            refusal,
+        };
+        assert!(index.add("http://example.org/cs", entry.clone()));
+        assert!(!index.add("http://example.org/cs", entry));
         index
     }
 
@@ -998,8 +1388,6 @@ mod tests {
             ("system", "http://example.org/cs"),
             ("system", "http://example.org/cs|1.0.0"),
             ("url", "http://example.org/cs?fhir_vs"),
-            ("url", "http://example.org/vs"),
-            ("url", "http://example.org/vs|3"),
         ] {
             let refusal = request_refusal(&named(name, value), &index);
             assert_eq!(
@@ -1019,10 +1407,139 @@ mod tests {
     }
 
     #[test]
-    fn a_tx_resource_value_set_stands_in_for_the_stored_one() {
+    fn only_parameters_that_carry_a_canonical_are_references() {
+        let index = stored_index();
+        let cs = "http://example.org/cs";
+        // Query-string parameters arrive as strings.
+        let string = |name: &str| vec![json!({"name": name, "valueString": cs})];
+        for name in ["system", "url", "useSupplement", "targetsystem"] {
+            assert!(request_refusal(&string(name), &index).is_some(), "{name}");
+        }
+        for name in ["filter", "display", "code", "displayLanguage", "property"] {
+            assert_eq!(request_refusal(&string(name), &index), None, "{name}");
+        }
+        let code = vec![json!({"name": "code", "valueCode": cs})];
+        assert_eq!(request_refusal(&code, &index), None);
+        // A uri-typed value, a Coding and a part are references under any name.
+        let typed = vec![json!({"name": "x-other", "valueCanonical": cs})];
+        assert!(request_refusal(&typed, &index).is_some());
+        let concept = vec![json!({"name": "codeableConcept", "valueCodeableConcept": {
+            "text": "t", "coding": [{"system": cs, "code": "a"}]}})];
+        assert!(request_refusal(&concept, &index).is_some());
+        let part = vec![json!({"name": "validation", "part": [
+            {"name": "system", "valueUri": cs}]})];
+        assert!(request_refusal(&part, &index).is_some());
+        // The display of a Coding is not.
+        let display = vec![json!({"name": "coding", "valueCoding": {
+            "system": "http://example.org/other", "code": "a", "display": cs}})];
+        assert_eq!(request_refusal(&display, &index), None);
+    }
+
+    #[test]
+    fn a_scan_lists_what_remains_to_be_followed() {
         let index = stored_index();
         let params = vec![
-            json!({"name": "url", "valueUri": "http://example.org/vs"}),
+            json!({"name": "url", "valueUri": "http://example.org/vs|3"}),
+            json!({"name": "filter", "valueString": "http://example.org/not-a-reference"}),
+            tx(json!({
+                "resourceType": "ValueSet",
+                "url": "http://example.org/vs",
+                "compose": {"include": [{"valueSet": ["http://example.org/vs/stored"]}]}
+            })),
+        ];
+        let scan = scan_request(&params, &index);
+        assert_eq!(scan.refusal, None);
+        // The tx-resource stands in for the stored value set of its URL; what
+        // it includes is still followed.
+        assert_eq!(scan.named, ["http://example.org/vs/stored"]);
+        // Nothing to follow when the store refuses nothing.
+        assert!(
+            scan_request(&params, &RefusedIndex::default())
+                .named
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn value_set_references_are_the_systems_value_sets_and_extension_canonicals() {
+        let compose = json!({"include": [
+            {"system": "http://example.org/cs", "version": "1",
+             "concept": [{"code": "http://example.org/a-code", "display": "http://example.org/d"}]},
+            {"valueSet": ["http://example.org/vs|2", "http://example.org/vs3"]}
+        ], "exclude": [{"system": "http://example.org/cs"}]})
+        .to_string();
+        let extension = json!([
+            {"url": "http://hl7.org/fhir/StructureDefinition/valueset-supplement",
+             "valueCanonical": "http://example.org/supplement|1"}
+        ])
+        .to_string();
+        let mut references = value_set_references(Some(&compose), Some(&extension));
+        references.sort();
+        assert_eq!(
+            references,
+            [
+                "http://example.org/cs",
+                "http://example.org/supplement|1",
+                "http://example.org/vs3",
+                "http://example.org/vs|2",
+            ]
+        );
+        assert!(value_set_references(Some("not json"), None).is_empty());
+
+        let index = stored_index();
+        assert!(index.refused_dependency("http://example.org/cs").is_some());
+        assert!(
+            index
+                .refused_dependency("http://example.org/cs|1.0.0")
+                .is_some()
+        );
+        assert!(
+            index
+                .refused_dependency("http://example.org/cs|2")
+                .is_none()
+        );
+        assert!(index.refused_dependency("http://example.org/c").is_none());
+    }
+
+    #[test]
+    fn the_index_remembers_references_up_to_its_bound() {
+        let index = stored_index();
+        assert!(index.remembered("http://example.org/vs").is_none());
+        index.remember(
+            "http://example.org/vs".into(),
+            vec!["http://example.org/cs".into()],
+        );
+        assert_eq!(
+            index.remembered("http://example.org/vs").as_deref(),
+            Some(&["http://example.org/cs".to_string()][..])
+        );
+        for n in 0..MAX_REMEMBERED_VALUE_SETS {
+            index.remember(format!("http://example.org/vs/{n}"), Vec::new());
+        }
+        assert!(index.references.read().unwrap().len() <= MAX_REMEMBERED_VALUE_SETS);
+    }
+
+    #[test]
+    fn a_tx_resource_value_set_stands_in_for_the_stored_one() {
+        let mut index = RefusedIndex::default();
+        let refusal = Arc::new(Refusal {
+            resource_type: "ValueSet".into(),
+            kind: RefusalKind::ModifierExtension,
+            url: UNKNOWN.into(),
+            path: "ValueSet.compose".into(),
+        });
+        index.add(
+            "http://example.org/vs",
+            RefusedResource {
+                resource_type: "ValueSet".into(),
+                version: None,
+                refusal,
+            },
+        );
+        let url = json!({"name": "url", "valueUri": "http://example.org/vs"});
+        assert!(request_refusal(std::slice::from_ref(&url), &index).is_some());
+        let params = vec![
+            url,
             tx(json!({
                 "resourceType": "ValueSet",
                 "url": "http://example.org/vs",
@@ -1032,57 +1549,92 @@ mod tests {
         assert_eq!(request_refusal(&params, &index), None);
     }
 
-    #[test]
-    fn pending_references_leave_out_concept_maps() {
-        let mut index = stored_index();
-        let refusal = Arc::new(Refusal {
-            resource_type: "ConceptMap".into(),
-            kind: RefusalKind::ImplicitRules,
-            url: "http://example.org/rules".into(),
-            path: "ConceptMap.implicitRules".into(),
-        });
-        index.add(
-            "http://example.org/cm",
-            RefusedResource {
-                resource_type: "ConceptMap".into(),
-                version: None,
-                refusal,
-            },
-        );
-        let urls: Vec<String> = index
-            .pending_references()
-            .into_iter()
-            .map(|p| p.0)
-            .collect();
-        assert_eq!(urls, ["http://example.org/cs", "http://example.org/vs"]);
-    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_requests_share_one_load_and_a_dropped_one_does_not_cancel_it() {
+        let cache = Arc::new(RefusedIndexCache::default());
+        let (release, gate) = tokio::sync::watch::channel(false);
+        let load = |gate: tokio::sync::watch::Receiver<bool>| {
+            move || async move {
+                let mut gate = gate;
+                while !*gate.borrow_and_update() {
+                    gate.changed().await.unwrap();
+                }
+                Ok(stored_index())
+            }
+        };
 
-    #[test]
-    fn a_load_that_began_before_a_clear_is_not_kept() {
-        let cache = RefusedIndexCache::default();
+        // The request that starts the load goes away while it runs.
+        let first = tokio::spawn({
+            let (cache, load) = (cache.clone(), load(gate.clone()));
+            async move { cache.get_or_load(load).await }
+        });
+        while cache.statement_counts().0 == 0 {
+            tokio::task::yield_now().await;
+        }
+        first.abort();
+        let waiting: Vec<_> = (0..16)
+            .map(|_| {
+                let (cache, load) = (cache.clone(), load(gate.clone()));
+                tokio::spawn(async move { cache.get_or_load(load).await })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(cache.get().is_none());
+        release.send(true).unwrap();
+        for request in waiting {
+            assert!(!request.await.unwrap().unwrap().is_empty());
+        }
+        assert_eq!(cache.statement_counts().0, 1, "one load for all of them");
+
+        // A load that began before a write is not kept.
+        cache.clear();
         assert!(cache.get().is_none());
         let generation = cache.generation();
         cache.clear();
         cache.store(generation, Arc::new(stored_index()));
         assert!(cache.get().is_none());
-
-        cache.store(cache.generation(), Arc::new(stored_index()));
-        assert!(cache.get().is_some_and(|index| !index.is_empty()));
-        cache.clear();
-        assert!(cache.get().is_none());
     }
 
     #[test]
-    fn value_set_taint_matches_whole_canonicals() {
-        let compose = json!({"include": [
-            {"system": "http://example.org/cs", "version": "1"},
-            {"valueSet": ["http://example.org/vs|2"]}
-        ]})
-        .to_string();
-        assert!(value_set_taint(&compose, "http://example.org/cs"));
-        assert!(value_set_taint(&compose, "http://example.org/vs"));
-        assert!(!value_set_taint(&compose, "http://example.org/c"));
-        assert!(!value_set_taint(&compose, "http://example.org/vs|2"));
-        assert!(!value_set_taint("not json", "http://example.org/cs"));
+    fn the_text_scan_reports_what_the_value_walk_reports() {
+        let m = r#""modifierExtension":[{"url":"http://example.org/m"}]"#;
+        let texts = [
+            r#"{"resourceType":"CodeSystem","url":"u"}"#.to_string(),
+            format!(r#"{{"resourceType":"CodeSystem",{m}}}"#),
+            // Members out of name order: the walk over the parsed value
+            // reports them by name or as written, depending on the build.
+            format!(
+                r#"{{"property":[{{"code":"p",{m}}}],"concept":[{{"code":"x"}},{{"z":{{{m}}},"a":[1,{{"k":{{{m}}}}}]}}],"resourceType":"CodeSystem"}}"#
+            ),
+            format!(r#"{{"concept":[{{"concept":[{{{m}}}],{m}}}],"resourceType":"CodeSystem"}}"#),
+            format!(r#"{{{m},"implicitRules":"http://example.org/rules","resourceType":"ValueSet"}}"#),
+            format!(
+                r#"{{"implicitRules":"{}","compose":{{"include":[{{"filter":[{{{m}}}]}}]}},"resourceType":"ValueSet"}}"#,
+                UNDERSTOOD_IMPLICIT_RULES[0]
+            ),
+            r#"{"resourceType":"ConceptMap","modifierExtension":[],"group":[{"modifierExtension":null}]}"#
+                .to_string(),
+            r#"{"modifierExtension":[{"valueBoolean":true}]}"#.to_string(),
+            r#"{"resourceType":"CodeSystem","description":"\"modifierExtension\" and implicitRules","n":[1.5,-2,true,null]}"#
+                .to_string(),
+        ];
+        for text in &texts {
+            let value: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(
+                find_refusal_in_text(text).unwrap(),
+                find_refusal(&value),
+                "{text}"
+            );
+            assert_eq!(column_value_of_text(text), column_value(&value), "{text}");
+        }
+        let expected = if members_keep_text_order() {
+            "CodeSystem.property[0]"
+        } else {
+            "CodeSystem.concept[1].a[1].k"
+        };
+        let found = find_refusal_in_text(&texts[2]).unwrap().unwrap();
+        assert_eq!(found.path, expected);
+        assert!(find_refusal_in_text("{").is_err());
+        assert_eq!(column_value_of_text("{"), "");
     }
 }
