@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# queue-wait <queue dir> <max seconds> <PR>...
+#
+# Blocks until one of the PRs has finished its local phase (<N>.local-done or
+# <N>.final*.md exists in the queue dir), or until the cap. Then prints the
+# first three lines of every final report written since the run started
+# (newer than <queue dir>/run.start, which the first call creates).
+#
+# Exit: 0 a PR is done, 3 cap reached, 2 bad input.
+set -u
+[ $# -ge 3 ] || { echo "usage: queue-wait <queue dir> <max seconds> <PR>..." >&2; exit 2; }
+dir=$1; cap=$2; shift 2
+[ -d "$dir" ] || { echo "queue-wait: no such directory: $dir" >&2; exit 2; }
+case $cap in ''|*[!0-9]*) echo "queue-wait: max seconds must be a number" >&2; exit 2;; esac
+[ -e "$dir/run.start" ] || touch "$dir/run.start"
+
+start=$(date +%s); rc=3
+while :; do
+  done_=""
+  for n in "$@"; do
+    if [ -e "$dir/$n.local-done" ] || compgen -G "$dir/$n.final*.md" >/dev/null; then
+      done_="$done_ $n"
+    fi
+  done
+  if [ -n "$done_" ]; then echo "LOCAL-DONE$done_"; rc=0; break; fi
+  if [ $(( $(date +%s) - start )) -ge "$cap" ]; then echo "CAP"; break; fi
+  sleep 20
+done
+
+find "$dir" -maxdepth 1 -name '*.final*.md' -newer "$dir/run.start" | sort | while read -r f; do
+  echo "== $f"
+  head -3 "$f" | cut -c1-450
+done
+exit $rc
