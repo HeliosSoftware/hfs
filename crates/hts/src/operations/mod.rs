@@ -54,5 +54,6 @@ pub mod params;
 pub mod search;
 pub(crate) mod stored_expansion;
 pub mod subsumes;
+pub(crate) mod supplements;
 pub mod translate;
 pub mod validate_code;

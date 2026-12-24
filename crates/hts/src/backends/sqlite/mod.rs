@@ -48,6 +48,7 @@ pub(crate) type ResolvedMeta = (String, String, Option<String>);
 pub(crate) type ResolvedMetaMap = HashMap<(String, Option<String>), ResolvedMeta>;
 pub(crate) type StringOptionMap = HashMap<String, Option<String>>;
 pub(crate) type BoolMap = HashMap<String, bool>;
+pub(crate) use crate::traits::GlobalSupplements;
 pub(crate) type LookupResponseMap = HashMap<String, Arc<LookupResponse>>;
 pub(crate) type ValidateCodeResponseMap = HashMap<String, Arc<ValidateCodeResponse>>;
 
@@ -465,6 +466,11 @@ pub struct SqliteTerminologyBackend {
     /// `resource_json` only to discard everything except `is_empty()`.
     /// Invalidated alongside the other per-instance caches on `import_bundle`.
     pub(crate) cs_exists_cache: Arc<RwLock<BoolMap>>,
+    /// The stored global CodeSystem supplements
+    /// (`CodeSystemOperations::global_supplements`). `$lookup`, `$expand` and
+    /// `$validate-code` all ask for the list on every request, and it only
+    /// changes when a CodeSystem is written.
+    pub(crate) global_supplements_cache: Arc<RwLock<Option<GlobalSupplements>>>,
 }
 
 impl SqliteTerminologyBackend {
@@ -687,6 +693,7 @@ impl SqliteTerminologyBackend {
             validate_code_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_url_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
+            global_supplements_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -847,6 +854,7 @@ impl SqliteTerminologyBackend {
             validate_code_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_url_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
+            global_supplements_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -1082,6 +1090,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             validate_code_response_cache,
             cs_version_for_url_cache,
             cs_exists_cache,
+            global_supplements_cache,
         } = self;
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
@@ -1113,6 +1122,10 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_version_for_url_cache,
             cs_exists_cache,
         );
+
+        if let Ok(mut guard) = global_supplements_cache.write() {
+            *guard = None;
+        }
 
         // Process-global caches shared by every backend instance in this
         // process. CodeSystem writes and deletes already drop these on the

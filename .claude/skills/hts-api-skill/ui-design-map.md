@@ -43,7 +43,7 @@ Framework conventions (Askama layout, HxRequest, i18n) are in
 | Route | `POST /ui/hts/code-systems/{id}/lookup` (fragment) |
 | HTS calls | `POST /CodeSystem/{id}/$lookup` (default), `POST /CodeSystem/$lookup` when no id |
 | Inputs | `code`, `version`, `displayLanguage`, repeatable `property` (checkbox list plus `*`), `date`, repeatable `useSupplement` |
-| Output | `Parameters`: `name`, `version`, `display`, `definition`, repeatable `property`, repeatable `designation`, `used-supplement`, hierarchy via `property=parent` / `property=child` |
+| Output | `Parameters`: `name`, `version`, `display`, `definition`, repeatable `property`, repeatable `designation`, `used-supplement` (referenced supplements, and global ones that contributed), `warning` (when `displayLanguage` asks for a language no display exists in), hierarchy via `property=parent` / `property=child` |
 | Fragment | `partials/hts-cs-workbench-result.html` (shared across CS ops) — grouped panels for designations + properties |
 | Edge cases | `expression` param → 501 (do **not** expose in the form); no top-level `subsumedBy` — read hierarchy from `property=parent/child`; on 404 render neutral "unknown concept" state |
 
