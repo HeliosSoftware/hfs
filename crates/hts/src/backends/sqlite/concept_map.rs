@@ -6,21 +6,18 @@
 //! `url`, only the maps of the strongest authority rank among the matches
 //! answer.
 //!
-//! **`$closure`** takes a set of `CodingConcept` inputs, groups them by code
-//! system, and uses a recursive CTE over `concept_hierarchy` to find all
-//! ancestor-descendant pairs within the input set. Returns a FHIR ConceptMap
-//! (as [`ClosureConceptMap`]) representing those subsumption relationships.
+//! **`$closure`** maintains the closure tables clients keep on the server;
+//! see [`super::closure_table`].
 
 use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
-use rusqlite::{Connection, OptionalExtension};
-use std::collections::HashMap;
+use rusqlite::Connection;
 
 use crate::error::HtsError;
 use crate::traits::ConceptMapOperations;
 use crate::types::{
-    ClosureConceptMap, ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest,
-    TranslateResponse, TranslationMatch,
+    ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest, TranslateResponse,
+    TranslationMatch,
 };
 
 use super::SqliteTerminologyBackend;
@@ -57,7 +54,7 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
-            closure_sync(&conn, &req)
+            super::closure_table::closure_sync(&conn, &req)
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
@@ -402,123 +399,18 @@ fn query_translate_elements(
     crate::backends::strongest_matches(rows, map_url.is_some(), |row| row.authority_rank)
 }
 
-// ── $closure ───────────────────────────────────────────────────────────────────
-
-fn closure_sync(conn: &Connection, req: &ClosureRequest) -> Result<ClosureResponse, HtsError> {
-    use crate::backends::closure::{GroupPairs, InputCodes, TargetBudget};
-
-    // Group codes by code system URL.
-    let mut by_system: HashMap<&str, Vec<&str>> = HashMap::new();
-    for concept in &req.concept {
-        by_system
-            .entry(concept.system.as_str())
-            .or_default()
-            .push(concept.code.as_str());
-    }
-
-    let mut groups = Vec::new();
-    let mut budget = TargetBudget::default();
-
-    for (system_url, codes) in &by_system {
-        // Look up the internal code_system.id, picking the latest version when
-        // a URL has multiple stored revisions.
-        let sql = format!(
-            "SELECT id FROM code_systems WHERE url = ?1 ORDER BY {} LIMIT 1",
-            crate::backends::cs_precedence_order_by("code_systems")
-        );
-        let system_id_opt: Option<String> = conn
-            .query_row(&sql, rusqlite::params![system_url], |row| row.get(0))
-            .optional()
-            .map_err(|e| HtsError::StorageError(format!("DB error: {e}")))?;
-
-        let system_id = match system_id_opt {
-            Some(id) => id,
-            None => continue, // Unknown system; skip silently.
-        };
-
-        // One ancestor walk per distinct input code, each pair kept as two
-        // positions among the input codes.
-        let input = InputCodes::new(codes);
-        let mut pairs = GroupPairs::new(&input);
-        let mut above = Vec::new();
-        for (position, code) in input.codes().iter().enumerate() {
-            super::request_scope::check()?;
-            input_ancestors(conn, &system_id, code, &input, &mut above)?;
-            budget.charge(pairs.record(position as u32, &above))?;
-        }
-        groups.extend(pairs.into_group(system_url, &input));
-    }
-
-    Ok(ClosureResponse {
-        name: req.name.clone(),
-        version: req.version.clone(),
-        concept_map: Some(ClosureConceptMap::new(req.name.clone(), groups)),
-    })
-}
-
-/// The ancestor walk of [`input_ancestors`].
-///
-/// The join order and the index are spelled out because the planner's own
-/// choice depends on statistics a code system imported into a running server
-/// does not have: it then reads every hierarchy row of the system for each
-/// ancestor found. `CROSS JOIN` keeps the recursion row on the outside and
-/// `INDEXED BY` makes each step a lookup by child code; either alone leaves
-/// the scan.
-const INPUT_ANCESTORS_SQL: &str = "
-    WITH RECURSIVE ancestors(code) AS (
-        SELECT parent_code
-        FROM concept_hierarchy INDEXED BY idx_hierarchy_child
-        WHERE system_id = ?1 AND child_code = ?2
-        UNION
-        SELECT ch.parent_code
-        FROM ancestors a
-        CROSS JOIN concept_hierarchy ch INDEXED BY idx_hierarchy_child
-        WHERE ch.system_id = ?1 AND ch.child_code = a.code
-    )
-    SELECT code FROM ancestors
-";
-
-/// Fills `found` with the positions in `input` of the (possibly transitive)
-/// ancestors of `code` in the given code system, replacing what it held.
-///
-/// One recursive CTE walks *up* from `code`; `UNION` stops it at a cycle and
-/// yields each ancestor once.
-fn input_ancestors(
-    conn: &Connection,
-    system_id: &str,
-    code: &str,
-    input: &crate::backends::closure::InputCodes<'_>,
-    found: &mut Vec<u32>,
-) -> Result<(), HtsError> {
-    let sql = INPUT_ANCESTORS_SQL;
-    let db = |e: rusqlite::Error| HtsError::StorageError(format!("DB error: {e}"));
-    let mut stmt = conn.prepare_cached(sql).map_err(db)?;
-    let rows = stmt
-        .query_map(rusqlite::params![system_id, code], |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(db)?;
-    found.clear();
-    for row in rows {
-        let ancestor = row.map_err(db)?;
-        found.extend(input.position(&ancestor));
-    }
-    Ok(())
-}
-
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
-    use super::INPUT_ANCESTORS_SQL;
     use crate::backends::sqlite::SqliteTerminologyBackend;
     use crate::error::HtsError;
     use crate::traits::ConceptMapOperations;
-    use crate::types::{ClosureRequest, CodingConcept, TranslateRequest};
+    use crate::types::TranslateRequest;
     use helios_persistence::tenant::TenantContext;
 
     /// Seed helper: creates a code system, concepts, hierarchy, a concept map,
-    /// and concept map elements for testing both $translate and $closure.
+    /// and concept map elements for testing $translate.
     fn seed_db(backend: &SqliteTerminologyBackend) {
         let conn = backend.pool().get().unwrap();
         conn.execute_batch(
@@ -867,157 +759,6 @@ mod tests {
             translate(Some("http://example.org/cm-unknown")).await,
             ["U"]
         );
-    }
-
-    // ── $closure ───────────────────────────────────────────────────────────────
-
-    fn coding(system: &str, code: &str) -> CodingConcept {
-        CodingConcept {
-            system: system.into(),
-            code: code.into(),
-            display: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn closure_empty_concepts_returns_empty_map() {
-        let backend = SqliteTerminologyBackend::in_memory().unwrap();
-        let ctx = TenantContext::system();
-
-        let req = ClosureRequest {
-            name: "my-closure".into(),
-            concept: vec![],
-            version: None,
-        };
-
-        let resp = backend.closure(&ctx, req).await.unwrap();
-        assert_eq!(resp.name, "my-closure");
-        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
-        assert_eq!(cm["group"].as_array().unwrap().len(), 0);
-    }
-
-    /// Without planner statistics (a system imported since startup), both
-    /// steps of the ancestor walk still look hierarchy rows up by child code
-    /// rather than reading every row of the system.
-    #[test]
-    fn closure_ancestor_walk_seeks_by_child_code_without_statistics() {
-        let backend = SqliteTerminologyBackend::in_memory().unwrap();
-        seed_db(&backend);
-        let conn = backend.pool().get().unwrap();
-        let has_stats: bool = conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'sqlite_stat1')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(!has_stats, "the plan is checked without statistics");
-
-        let mut stmt = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {INPUT_ANCESTORS_SQL}"))
-            .unwrap();
-        let plan: Vec<String> = stmt
-            .query_map(rusqlite::params!["cs-src", "C"], |row| row.get(3))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let seeks = plan
-            .iter()
-            .filter(|step| {
-                step.contains("USING INDEX idx_hierarchy_child (system_id=? AND child_code=?)")
-            })
-            .count();
-        assert_eq!(seeks, 2, "{plan:#?}");
-    }
-
-    #[tokio::test]
-    async fn closure_three_level_hierarchy() {
-        let backend = SqliteTerminologyBackend::in_memory().unwrap();
-        seed_db(&backend);
-        let ctx = TenantContext::system();
-
-        // A→B→C: closure of {A, B, C} should include (A,B), (A,C), (B,C)
-        let req = ClosureRequest {
-            name: "test".into(),
-            concept: vec![
-                coding("http://example.org/src", "A"),
-                coding("http://example.org/src", "B"),
-                coding("http://example.org/src", "C"),
-            ],
-            version: None,
-        };
-
-        let resp = backend.closure(&ctx, req).await.unwrap();
-        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
-        let groups = cm["group"].as_array().unwrap();
-        assert_eq!(groups.len(), 1, "All codes are in the same system");
-
-        let elements = groups[0]["element"].as_array().unwrap();
-
-        // Collect all (ancestor_code, descendant_code) pairs from the ConceptMap.
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        for elem in elements {
-            let ancestor = elem["code"].as_str().unwrap().to_string();
-            for target in elem["target"].as_array().unwrap() {
-                pairs.push((
-                    ancestor.clone(),
-                    target["code"].as_str().unwrap().to_string(),
-                ));
-            }
-        }
-
-        // A subsumes B and C; B subsumes C.
-        assert!(pairs.contains(&("A".into(), "B".into())), "A subsumes B");
-        assert!(
-            pairs.contains(&("A".into(), "C".into())),
-            "A subsumes C (transitive)"
-        );
-        assert!(pairs.contains(&("B".into(), "C".into())), "B subsumes C");
-        // D is not in input, so no pair involving D.
-        assert!(!pairs.iter().any(|(_, d)| d == "D"));
-    }
-
-    #[tokio::test]
-    async fn closure_unrelated_codes_produce_no_pairs() {
-        let backend = SqliteTerminologyBackend::in_memory().unwrap();
-        seed_db(&backend);
-        let ctx = TenantContext::system();
-
-        // A and D have no hierarchical relationship.
-        let req = ClosureRequest {
-            name: "test".into(),
-            concept: vec![
-                coding("http://example.org/src", "A"),
-                coding("http://example.org/src", "D"),
-            ],
-            version: None,
-        };
-
-        let resp = backend.closure(&ctx, req).await.unwrap();
-        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
-        let groups = cm["group"].as_array().unwrap();
-        assert_eq!(groups.len(), 0, "No pairs for unrelated codes");
-    }
-
-    #[tokio::test]
-    async fn closure_unknown_system_skipped() {
-        let backend = SqliteTerminologyBackend::in_memory().unwrap();
-        seed_db(&backend);
-        let ctx = TenantContext::system();
-
-        let req = ClosureRequest {
-            name: "test".into(),
-            concept: vec![
-                coding("http://unknown.org/cs", "A"),
-                coding("http://unknown.org/cs", "B"),
-            ],
-            version: None,
-        };
-
-        let resp = backend.closure(&ctx, req).await.unwrap();
-        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
-        // Unknown system is silently skipped — no groups in output.
-        assert_eq!(cm["group"].as_array().unwrap().len(), 0);
     }
 
     // ── Integration: import Bundle → $translate end-to-end ────────────────────

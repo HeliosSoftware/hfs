@@ -13,6 +13,7 @@
 //! | [`Gone`] | 410 | `deleted` | `not-found` |
 //! | [`NotSupported`] | 501 | `not-supported` | `not-supported` |
 //! | [`InvalidRequest`] | 400 | `invalid` | `invalid` |
+//! | [`InvalidData`] | 400 | `invalid` | `invalid-data` |
 //! | [`VsInvalid`] | 400 | `invalid` | `vs-invalid` |
 //! | [`Internal`] | 500 | `exception` | `exception` |
 //! | [`StorageError`] | 500 | `exception` | `exception` |
@@ -28,6 +29,7 @@
 //! [`Gone`]: HtsError::Gone
 //! [`NotSupported`]: HtsError::NotSupported
 //! [`InvalidRequest`]: HtsError::InvalidRequest
+//! [`InvalidData`]: HtsError::InvalidData
 //! [`VsInvalid`]: HtsError::VsInvalid
 //! [`Internal`]: HtsError::Internal
 //! [`StorageError`]: HtsError::StorageError
@@ -77,6 +79,13 @@ pub enum HtsError {
     /// or violate FHIR operation constraints.  Maps to HTTP 400.
     #[error("Invalid request: {0}")]
     InvalidRequest(String),
+
+    /// The request is well formed but does not carry the data the operation
+    /// works on — for example a `$validate-code` with no `code`, `coding` or
+    /// `codeableConcept`.  Maps to HTTP 400 with FHIR issue code `invalid`
+    /// and a `tx-issue-type=invalid-data` coding.
+    #[error("Invalid data: {0}")]
+    InvalidData(String),
 
     /// A ValueSet definition is itself invalid — for example a compose filter
     /// that omits the required `value`, names an unknown operator, or supplies
@@ -168,6 +177,7 @@ impl HtsError {
             | HtsError::Gone(msg)
             | HtsError::NotSupported(msg)
             | HtsError::InvalidRequest(msg)
+            | HtsError::InvalidData(msg)
             | HtsError::VsInvalid(msg)
             | HtsError::Conflict(msg)
             | HtsError::PreconditionFailed(msg)
@@ -186,6 +196,7 @@ impl HtsError {
             HtsError::Gone(_) => StatusCode::GONE,
             HtsError::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
             HtsError::InvalidRequest(_)
+            | HtsError::InvalidData(_)
             | HtsError::VsInvalid(_)
             | HtsError::InvalidDisplayLanguage(_) => StatusCode::BAD_REQUEST,
             HtsError::Internal(_) | HtsError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -204,7 +215,9 @@ impl HtsError {
             HtsError::NotFound(_) => "not-found",
             HtsError::Gone(_) => "deleted",
             HtsError::NotSupported(_) => "not-supported",
-            HtsError::InvalidRequest(_) | HtsError::VsInvalid(_) => "invalid",
+            HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => {
+                "invalid"
+            }
             HtsError::Internal(_) | HtsError::StorageError(_) => "exception",
             HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => "conflict",
             HtsError::InvalidDisplayLanguage(_) | HtsError::CyclicValueSet(_) => "processing",
@@ -216,11 +229,13 @@ impl HtsError {
     /// The `tx-issue-type` coding for `issue.details`, or `None` when the IG
     /// expects `details.text` alone (`big/expand-no-limit-outcome`).
     ///
-    /// Usually the issue code itself. `VsInvalid` differs so the IG validator
-    /// can tell a ValueSet-definition error from another bad request.
+    /// Usually the issue code itself. `VsInvalid` and `InvalidData` differ so
+    /// the IG validator can tell a ValueSet-definition error, or a request that
+    /// names nothing to work on, from another bad request.
     fn tx_issue_type(&self) -> Option<&'static str> {
         match self {
             HtsError::Gone(_) => Some("not-found"),
+            HtsError::InvalidData(_) => Some("invalid-data"),
             HtsError::VsInvalid(_) | HtsError::CyclicValueSet(_) => Some("vs-invalid"),
             HtsError::InvalidDisplayLanguage(_) => Some("invalid-display"),
             HtsError::ExpansionTooCostly(_) | HtsError::TooCostly(_) => None,
@@ -239,7 +254,8 @@ impl HtsError {
     }
 
     /// The `OperationOutcome` a client gets for this error, as the body of a
-    /// response or as the resource of a `batch-response` entry.
+    /// response, as the resource of a `batch-response` entry or in the place of
+    /// the `$batch-validate-code` validation that failed.
     ///
     /// The text is [`HtsError::client_message`]; the caller logs a server
     /// fault with [`HtsError::log_server_fault`].
@@ -411,6 +427,11 @@ mod tests {
             ),
             (
                 HtsError::InvalidRequest("missing 'code'".into()),
+                StatusCode::BAD_REQUEST,
+                "invalid",
+            ),
+            (
+                HtsError::InvalidData("nothing to validate".into()),
                 StatusCode::BAD_REQUEST,
                 "invalid",
             ),

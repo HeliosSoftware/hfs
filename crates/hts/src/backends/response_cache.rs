@@ -100,6 +100,7 @@ impl CacheCost for LookupResponse {
             + self.name.len()
             + text(&self.version)
             + text(&self.display)
+            + text(&self.default_display)
             + text(&self.definition)
             + properties.sum::<usize>()
             + designations.sum::<usize>()
@@ -141,6 +142,7 @@ mod tests {
             name: "n".into(),
             version: None,
             display: None,
+            default_display: None,
             definition: None,
             properties: vec![PropertyValue {
                 code: "note".into(),

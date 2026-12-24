@@ -7,15 +7,14 @@
 
 use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::backends::response_cache::{cache_key, recall, remember};
 use crate::error::HtsError;
 use crate::traits::ConceptMapOperations;
 use crate::types::{
-    ClosureConceptMap, ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest,
-    TranslateResponse, TranslationMatch,
+    ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest, TranslateResponse,
+    TranslationMatch,
 };
 
 use super::code_system::build_synthetic_resource;
@@ -120,64 +119,12 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
         _ctx: &TenantContext,
         req: ClosureRequest,
     ) -> Result<ClosureResponse, HtsError> {
-        use crate::backends::closure::{GroupPairs, InputCodes, TargetBudget};
-
-        if req.concept.is_empty() {
-            return Ok(ClosureResponse {
-                concept_map: Some(ClosureConceptMap::new(req.name.clone(), Vec::new())),
-                name: req.name,
-                version: req.version,
-            });
-        }
-
-        let client = self
+        let mut client = self
             .pool
             .get()
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
-
-        let mut by_system: HashMap<&str, Vec<&str>> = HashMap::new();
-        for concept in &req.concept {
-            by_system
-                .entry(concept.system.as_str())
-                .or_default()
-                .push(concept.code.as_str());
-        }
-
-        let mut groups = Vec::new();
-        let mut budget = TargetBudget::default();
-
-        for (system_url, codes) in &by_system {
-            let sql = format!(
-                "SELECT id FROM code_systems WHERE url = $1 ORDER BY {} LIMIT 1",
-                crate::backends::cs_precedence_order_by("code_systems")
-            );
-            let id_rows = client
-                .query(&sql, &[system_url])
-                .await
-                .map_err(|e| HtsError::StorageError(format!("DB error: {}", error_chain(&e))))?;
-
-            let system_id: String = match id_rows.into_iter().next() {
-                Some(r) => r.get(0),
-                None => continue,
-            };
-
-            // One ancestor walk per distinct input code, each pair kept as
-            // two positions among the input codes.
-            let input = InputCodes::new(codes);
-            let mut pairs = GroupPairs::new(&input);
-            for (position, code) in input.codes().iter().enumerate() {
-                let above = input_ancestors(&client, &system_id, code, &input).await?;
-                budget.charge(pairs.record(position as u32, &above))?;
-            }
-            groups.extend(pairs.into_group(system_url, &input));
-        }
-
-        Ok(ClosureResponse {
-            name: req.name.clone(),
-            version: req.version.clone(),
-            concept_map: Some(ClosureConceptMap::new(req.name.clone(), groups)),
-        })
+        super::closure_table::closure(&mut client, &req).await
     }
 
     async fn count(
@@ -365,36 +312,4 @@ async fn query_translate_elements(
         })
         .collect();
     crate::backends::strongest_matches(rows, map_url.is_some(), |row| row.authority_rank)
-}
-
-/// The positions in `input` of the (possibly transitive) ancestors of `code`
-/// in the given code system. `UNION` yields each ancestor once.
-async fn input_ancestors(
-    client: &tokio_postgres::Client,
-    system_id: &str,
-    code: &str,
-    input: &crate::backends::closure::InputCodes<'_>,
-) -> Result<Vec<u32>, HtsError> {
-    let rows = client
-        .query(
-            "WITH RECURSIVE ancestors(code) AS (
-                SELECT parent_code
-                FROM concept_hierarchy
-                WHERE system_id = $1 AND child_code = $2
-                UNION
-                SELECT ch.parent_code
-                FROM concept_hierarchy ch
-                INNER JOIN ancestors a ON ch.child_code = a.code
-                WHERE ch.system_id = $1
-            )
-            SELECT code FROM ancestors",
-            &[&system_id, &code],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(format!("DB error: {}", error_chain(&e))))?;
-
-    Ok(rows
-        .iter()
-        .filter_map(|row| input.position(row.get::<_, &str>(0)))
-        .collect())
 }

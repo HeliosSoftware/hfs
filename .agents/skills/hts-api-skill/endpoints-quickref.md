@@ -1,6 +1,6 @@
 # HTS endpoints quick reference
 
-All 42 method/path pairs registered by the HTS binary, grouped by resource
+All 44 method/path pairs registered by the HTS binary, grouped by resource
 family. The registration itself is one function — `create_app` in
 [crates/hts/src/server.rs](../../crates/hts/src/server.rs) — and each handler's
 parameters are in `crates/hts/src/operations/`.
@@ -15,13 +15,13 @@ Legend:
   so the operation suffix is not captured as an id (visible in the order of
   the `.route(...)` calls in `create_app`)
 
-Route count: **42**
-(5 utility + 13 CodeSystem + 14 ValueSet + 10 ConceptMap; count them in
+Route count: **44**
+(6 utility + 14 CodeSystem + 14 ValueSet + 10 ConceptMap; count them in
 `create_app` if you need to confirm it after a change).
 
 ---
 
-## Utility, conformance, batch, import (5)
+## Utility, conformance, batch, import, closure (6)
 
 | Method | Path | Body | `Accept` | Purpose | Notes |
 |---|---|---|---|---|---|
@@ -30,6 +30,7 @@ Route count: **42**
 | GET | `/metrics` | – | text/plain | Prometheus text | 503 with plain-text body if recorder skipped |
 | POST | `/` | Bundle | +xml | Root batch/transaction | Accepts `batch` / `transaction`; **not atomic**; only three entry URLs supported (see below); more than 1000 entries or 8 MiB of results → whole request 422 `too-costly`; 16 at once (`HTS_BATCH_SLOTS`), else 503; `entry` not an array → 400 |
 | POST | `/import` | Raw JSON Bundle | json-only | FHIR Bundle import | Returns non-FHIR JSON summary; 200 / 202 / 207 / 400 / 500, and 422 (nothing imported) for a code system hierarchy too large to index |
+| POST | `/$closure` | Params | +xml | Closure-table maintenance (system level) | Stateful: see the ConceptMap section; `/ConceptMap/$closure` is the same handler |
 
 Root batch entry `request.url` values recognized:
 `CodeSystem/$validate-code`, `ValueSet/$validate-code`,
@@ -37,7 +38,7 @@ Root batch entry `request.url` values recognized:
 
 ---
 
-## CodeSystem (13)
+## CodeSystem (14)
 
 ### Operations
 
@@ -47,6 +48,7 @@ Root batch entry `request.url` values recognized:
 | POST | `/CodeSystem/$lookup` | Params | Structured lookup (property=*, supplements, dates) |
 | GET | `/CodeSystem/$validate-code` | – | Scalar `url`/`system` + `code` validation |
 | POST | `/CodeSystem/$validate-code` | Params | Coding / CodeableConcept validation |
+| POST | `/CodeSystem/$batch-validate-code` | Params | Bulk validation — shared `url` and other parameters + repeated `validation`, each answered as `$validate-code` answers it (more than 1000, or 8 MiB of results → 422 `too-costly`); honors `Accept-Language` |
 | GET | `/CodeSystem/$subsumes` | – | `system` + `codeA` + `codeB` |
 | POST | `/CodeSystem/$subsumes` | Params | Structured `codingA` / `codingB` |
 | GET | `/CodeSystem/{id}/$lookup` | – | Instance lookup (id overrides `system`) |
@@ -66,6 +68,8 @@ Read/update return XML when `_format=xml` or an XML `Accept` is sent
 (`application/fhir+xml; charset=utf-8`); search and delete are JSON-only.
 
 Notable: no CodeSystem instance-level `$validate-code` route.
+`POST /CodeSystem/$batch-validate-code` is not advertised in
+CapabilityStatement, like the ValueSet form.
 
 ---
 
@@ -79,7 +83,7 @@ Notable: no CodeSystem instance-level `$validate-code` route.
 | POST | `/ValueSet/$expand` | Params | Expand + inline `valueSet` and full param matrix |
 | GET | `/ValueSet/$validate-code` | – | Membership validation |
 | POST | `/ValueSet/$validate-code` | Params | Coding / CodeableConcept / inline ValueSet |
-| POST | `/ValueSet/$batch-validate-code` | Params | Bulk validation — principal `tx-resource` + repeated `validation` (more than 1000, or 8 MiB of results → 422 `too-costly`); honors `Accept-Language` |
+| POST | `/ValueSet/$batch-validate-code` | Params | Bulk validation — principal `tx-resource` + repeated `validation` (more than 1000, or 8 MiB of results → 422 `too-costly`); honors `Accept-Language`; an entry that cannot be validated is answered with the OperationOutcome of `$validate-code` |
 | GET | `/ValueSet/{id}/$expand` | – | Instance expansion |
 | POST | `/ValueSet/{id}/$expand` | Params | Instance expansion |
 | GET | `/ValueSet/{id}/$validate-code` | – | Instance validation |
@@ -112,7 +116,7 @@ CapabilityStatement.
 |---|---|---|---|
 | GET | `/ConceptMap/$translate` | – | Scalar `code` / `system` / `targetCode` translation |
 | POST | `/ConceptMap/$translate` | Params | Coding / CodeableConcept translation, forward + reverse |
-| POST | `/ConceptMap/$closure` | Params | Stateless closure edges over supplied Codings |
+| POST | `/ConceptMap/$closure` | Params | Same handler and tables as `POST /$closure` |
 | GET | `/ConceptMap/{id}/$translate` | – | Instance translation |
 | POST | `/ConceptMap/{id}/$translate` | Params | Instance translation |
 
@@ -129,8 +133,13 @@ CRUD:
 Read/update return XML when `_format=xml` or an XML `Accept` is sent
 (`application/fhir+xml; charset=utf-8`); search and delete are JSON-only.
 
-Notable: `$closure` has no GET variant and is **stateless** — prior requests
-are not persisted or merged (see [SKILL.md §10](SKILL.md#10-gaps-and-known-drift-call-out-in-review)).
+Notable: `$closure` has no GET variant and is **stateful**: it maintains a
+named closure table stored by HTS. Only `name` (or `reset=true`) initialises
+the table at version 0; `concept` adds Codings and returns the new entries;
+`version` resynchronises; `dispose=true` deletes it. The answer is a bare
+`ConceptMap` (not `Parameters`) whose `version` is the table's; adding to a
+table that was not initialised is `404`. It needs the bearer token when
+`HTS_API_TOKEN` is set.
 
 ---
 

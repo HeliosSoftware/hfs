@@ -250,6 +250,7 @@ async fn start_mock() -> (String, MockState) {
         // route is what tests actually exercise now — keep the instance
         // route above as a fallback that mirrors the pre-§8.2 path.
         .route("/ConceptMap/$translate", post(mock_translate_handler))
+        .route("/ConceptMap/$closure", post(mock_translate_handler))
         .fallback(mock_fallback)
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1404,4 +1405,77 @@ async fn translate_reverse_result_footnotes_the_suppressed_origin_map() {
         html.contains("In reverse mode HTS omits originMap"),
         "reverse-mode matches must carry the suppressed-originMap footnote; got:\n{html}",
     );
+}
+
+// ── `$closure` client ────────────────────────────────────────────────────
+
+/// HTS keeps the closure table between calls and answers `404` when concepts
+/// are added to one that was not initialised, so the client sends `reset`
+/// with them: one call starts the table over and returns the edges among the
+/// codings it carries. HTS answers with the ConceptMap itself.
+#[tokio::test]
+async fn closure_client_resets_the_table_and_reads_a_bare_concept_map() {
+    let (base, state) = start_mock().await;
+    state
+        .set_canned(CannedResponse {
+            status: StatusCode::OK,
+            body: json!({
+                "resourceType": "ConceptMap",
+                "version": "1",
+                "name": "wb",
+                "status": "active",
+                "group": [{
+                    "source": "http://example.org/cs",
+                    "target": "http://example.org/cs",
+                    "element": [{
+                        "code": "child",
+                        "target": [{"code": "parent", "equivalence": "subsumes"}]
+                    }]
+                }]
+            }),
+        })
+        .await;
+    let client = helios_hts_ui::UpstreamClient::new_with_timeouts(
+        base.as_str(),
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+    )
+    .expect("test upstream base URL parses");
+
+    let coding = |code: &str| helios_hts_ui::ClosureConcept {
+        system: "http://example.org/cs".to_owned(),
+        code: code.to_owned(),
+    };
+    let result = client
+        .cm_closure(&helios_hts_ui::ClosureParams {
+            name: "wb".to_owned(),
+            concepts: vec![coding("child"), coding("parent")],
+        })
+        .await
+        .expect("closure call succeeds");
+
+    let captured = state.snapshot().await;
+    let closure = captured
+        .iter()
+        .find(|c| c.path.contains("/$closure"))
+        .expect("mock must have observed the closure POST");
+    let body: Value = serde_json::from_str(&closure.body).expect("closure body is JSON");
+    let parameters = body["parameter"].as_array().expect("Parameters.parameter");
+    assert_eq!(parameters[0], json!({"name": "name", "valueString": "wb"}));
+    assert!(
+        parameters.contains(&json!({"name": "reset", "valueBoolean": true})),
+        "the request must reset the table: {body}"
+    );
+    assert_eq!(
+        parameters.iter().filter(|p| p["name"] == "concept").count(),
+        2,
+        "{body}"
+    );
+
+    assert_eq!(result.map_version, "1");
+    assert!(!result.is_empty_graph);
+    assert_eq!(result.edges.len(), 1);
+    assert_eq!(result.edges[0].source_code, "child");
+    assert_eq!(result.edges[0].target_code, "parent");
+    assert_eq!(result.edges[0].relation, "subsumes");
 }

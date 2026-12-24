@@ -761,14 +761,16 @@ macro_rules! scenarios {
 
                 let mut batch = vec![shared; 40];
                 batch.resize(1040, json!({"name": "validation"}));
-                let (status, body) = app
-                    .post_fhir(
-                        "/ValueSet/$batch-validate-code",
-                        json!({"resourceType": "Parameters", "parameter": batch}).to_string(),
-                    )
-                    .await;
-                assert!(body.to_string().contains("1000 codes to validate"), "{body}");
-                assert_too_costly((status, body));
+                for form in ["ValueSet", "CodeSystem"] {
+                    let (status, body) = app
+                        .post_fhir(
+                            &format!("/{form}/$batch-validate-code"),
+                            json!({"resourceType": "Parameters", "parameter": batch}).to_string(),
+                        )
+                        .await;
+                    assert!(body.to_string().contains("1000 codes to validate"), "{body}");
+                    assert_too_costly((status, body));
+                }
             }
 
             /// A CodeableConcept is refused for its codings times the shared

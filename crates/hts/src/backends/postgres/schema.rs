@@ -253,6 +253,59 @@ CREATE TABLE IF NOT EXISTS concept_closure_refused (
     row_limit BIGINT NOT NULL
 );
 
+-- ── $closure tables ───────────────────────────────────────────────────────────
+-- The closure tables clients keep on the server with `$closure`: the concepts
+-- a client has sent, each with the ancestors it had when it was added, and
+-- the entries (narrower code, broader code) between them, each stamped with
+-- the table version that added it. A table that is initialised again gets a
+-- new id (an identity column never reuses one), so its rows are never taken for
+-- those of the table it replaced. Mirrored in backends/sqlite/schema.rs.
+CREATE TABLE IF NOT EXISTS closure_tables (
+    id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name           TEXT    NOT NULL UNIQUE,
+    version        BIGINT  NOT NULL DEFAULT 0,
+    concept_count  BIGINT  NOT NULL DEFAULT 0,
+    ancestor_count BIGINT  NOT NULL DEFAULT 0,
+    entry_count    BIGINT  NOT NULL DEFAULT 0,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- The `tx-resource` code systems a table was initialised with.
+CREATE TABLE IF NOT EXISTS closure_table_resources (
+    table_id      BIGINT  NOT NULL,
+    seq           BIGINT  NOT NULL,
+    resource_json TEXT    NOT NULL,
+    PRIMARY KEY (table_id, seq)
+);
+CREATE TABLE IF NOT EXISTS closure_table_concepts (
+    table_id   BIGINT  NOT NULL,
+    system_url TEXT    NOT NULL,
+    code       TEXT    NOT NULL,
+    version    BIGINT  NOT NULL,
+    PRIMARY KEY (table_id, system_url, code)
+);
+CREATE INDEX IF NOT EXISTS idx_closure_table_concepts_version
+    ON closure_table_concepts(table_id, version);
+CREATE TABLE IF NOT EXISTS closure_table_ancestors (
+    table_id   BIGINT  NOT NULL,
+    system_url TEXT    NOT NULL,
+    code       TEXT    NOT NULL,
+    ancestor   TEXT    NOT NULL,
+    PRIMARY KEY (table_id, system_url, code, ancestor)
+);
+-- Reverse lookup: the concepts of a table that have a given ancestor.
+CREATE INDEX IF NOT EXISTS idx_closure_table_ancestors_ancestor
+    ON closure_table_ancestors(table_id, system_url, ancestor);
+CREATE TABLE IF NOT EXISTS closure_table_entries (
+    table_id    BIGINT  NOT NULL,
+    system_url  TEXT    NOT NULL,
+    source_code TEXT    NOT NULL,
+    target_code TEXT    NOT NULL,
+    version     BIGINT  NOT NULL,
+    PRIMARY KEY (table_id, system_url, source_code, target_code)
+);
+CREATE INDEX IF NOT EXISTS idx_closure_table_entries_version
+    ON closure_table_entries(table_id, version);
+
 -- ── Bootstrap import ledger ───────────────────────────────────────────────────
 -- Records which files in HTS_BOOTSTRAP_DIR have already been imported, keyed on
 -- file name with the SHA-256 of the file's contents. On every startup the

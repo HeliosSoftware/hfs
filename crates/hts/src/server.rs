@@ -24,7 +24,7 @@
 //! handler from capturing requests that end with an operation suffix.
 
 use crate::operations::batch::batch_handler;
-use crate::operations::batch_validate::vs_batch_validate_handler;
+use crate::operations::batch_validate::{cs_batch_validate_handler, vs_batch_validate_handler};
 use axum::extract::DefaultBodyLimit;
 use axum::{
     Router,
@@ -209,6 +209,10 @@ where
             get(get_validate_code_handler::<B>).post(validate_code_handler::<B>),
         )
         .route(
+            "/CodeSystem/$batch-validate-code",
+            post(cs_batch_validate_handler::<B>),
+        )
+        .route(
             "/CodeSystem/$subsumes",
             get(get_subsumes_handler::<B>).post(subsumes_handler::<B>),
         )
@@ -232,6 +236,9 @@ where
             "/ConceptMap/$translate",
             get(get_translate_handler::<B>).post(translate_handler::<B>),
         )
+        // `$closure` is a system-level operation ([base]/$closure); the
+        // narrative of the specification posts it to ConceptMap as well.
+        .route("/$closure", post(closure_handler::<B>))
         .route("/ConceptMap/$closure", post(closure_handler::<B>))
         // ── Resource CRUD + Search ────────────────────────────────────────────────
         // GET /CodeSystem searches; POST /CodeSystem creates.

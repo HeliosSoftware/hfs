@@ -3523,10 +3523,13 @@ pub const HTS_UI_BATCH_FANOUT_CONCURRENCY: usize = 8;
 
 /// Input to `POST /ConceptMap/$closure` (design doc §7.6 Closure op).
 ///
-/// HTS's `$closure` accepts a `name` (required) plus repeatable `concept`
-/// Coding entries. The empty-concept case (just a `name`) is a legal
-/// initial-state seed — HTS returns an empty ConceptMap that the UI
-/// renders as a neutral state, not an error (§7.6.1 F6/F7 decision).
+/// HTS's `$closure` maintains a closure table it keeps under `name`
+/// (required). [`UpstreamClient::cm_closure`] sends the repeatable
+/// `concept` Coding entries with `reset`, so each call starts the table
+/// over and answers with the edges among exactly these codings. The
+/// empty-concept case (just a `name`) is a legal initial-state seed — HTS
+/// returns an empty ConceptMap that the UI renders as a neutral state,
+/// not an error (§7.6.1 F6/F7 decision).
 #[derive(Clone, Debug, Default)]
 pub struct ClosureParams {
     pub name: String,
@@ -3675,12 +3678,17 @@ pub struct VsValidateResult {
 impl UpstreamClient {
     /// `POST /ConceptMap/$closure` (design doc §7.6, ui-design-map §9).
     ///
+    /// HTS keeps the closure table between calls and refuses to add to one
+    /// that was not initialised, so the request carries `reset`: the table
+    /// is started over and the codings are added to it in one call.
+    ///
     /// The empty-`concept` case is a legal seed — HTS returns an empty
     /// ConceptMap with no groups, which the workbench renders neutrally
     /// (`is_empty_graph = true`) rather than as an error.
     pub async fn cm_closure(&self, params: &ClosureParams) -> Result<ClosureResult, UpstreamError> {
         let mut parameters: Vec<Value> = Vec::new();
         parameters.push(json!({"name": "name", "valueString": params.name}));
+        parameters.push(json!({"name": "reset", "valueBoolean": true}));
         for concept in &params.concepts {
             let system = concept.system.trim();
             let code = concept.code.trim();
@@ -3706,9 +3714,8 @@ impl UpstreamClient {
         let url = format!("{}/ConceptMap/$closure", self.base_url);
         let (raw, parsed) = self.post_parameters("cm-closure", &url, &body).await?;
 
-        // HTS wraps the ConceptMap in the classical `return.resource`
-        // slot; some builds return the map at the top level, so we
-        // accept both shapes.
+        // HTS returns the ConceptMap itself; builds before #4121 wrapped
+        // it in a `return.resource` slot, so we accept both shapes.
         let resource = iter_parameters(&parsed)
             .find(|(name, _)| *name == "return")
             .and_then(|(_, value_obj)| value_obj.get("resource").cloned())
