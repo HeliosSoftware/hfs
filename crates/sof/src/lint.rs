@@ -87,7 +87,7 @@
 //! ```
 
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
@@ -994,19 +994,19 @@ pub fn lint_view_definition(doc: &Value) -> Vec<Diagnostic> {
         // real a collision. `check_duplicate_columns` grows this same set
         // with every name it suggests, so two duplicates in one pass never
         // suggest each other's name either.
-        let mut used_names: HashSet<String> = HashSet::new();
+        let mut used_names = FixNames::default();
         for select in selects {
-            collect_column_names(select, &mut used_names);
+            collect_column_names(select, &mut used_names.used);
         }
 
-        let mut column_scope = Vec::new();
+        let mut column_scope = RowScope::default();
         for (i, select) in selects.iter().enumerate() {
             let pointer = format!("/select/{i}");
             check_select_shape(select, &pointer, &mut diagnostics);
-            column_scope = check_duplicate_columns(
+            check_duplicate_columns(
                 select,
                 &pointer,
-                column_scope,
+                &mut column_scope,
                 &mut used_names,
                 &mut diagnostics,
             );
@@ -1036,9 +1036,10 @@ pub fn lint_view_definition(doc: &Value) -> Vec<Diagnostic> {
     // same container) keep their original relative order — deterministic
     // since every pass above walks the document in a fixed, repeatable
     // order.
+    let mut ordinals = KeyOrdinals::default();
     diagnostics.sort_by_cached_key(|d| {
         (
-            document_position(doc, &d.pointer),
+            document_position(doc, &d.pointer, &mut ordinals),
             d.span.map(|span| span.start).unwrap_or(0),
         )
     });
@@ -1433,6 +1434,12 @@ fn is_singular_plural_variant(a: &str, b: &str) -> bool {
     a.strip_suffix('s') == Some(b) || b.strip_suffix('s') == Some(a)
 }
 
+/// The largest edit distance at which [`suggest_key`] still suggests a field.
+/// Two strings whose lengths differ by more than this are further apart than
+/// it, so no distance is computed for them: the fields are ASCII, and a key
+/// that is not has more bytes per character, never fewer.
+const MAX_SUGGESTION_DISTANCE: usize = 2;
+
 /// The best `unknown-key` typo suggestion for `key` among `fields`, or
 /// `None` if nothing qualifies: a Damerau-Levenshtein distance of at most 2
 /// (case-insensitive) or a singular/plural match
@@ -1450,11 +1457,12 @@ fn suggest_key<'a>(
         .iter()
         .enumerate()
         .filter(|(_, f)| !existing.contains_key(f.key))
+        .filter(|(_, f)| f.key.len().abs_diff(key_lower.len()) <= MAX_SUGGESTION_DISTANCE)
         .filter_map(|(index, f)| {
             let candidate_lower = f.key.to_ascii_lowercase();
             let distance = damerau_levenshtein_distance(&key_lower, &candidate_lower);
-            let qualifies =
-                distance <= 2 || is_singular_plural_variant(&key_lower, &candidate_lower);
+            let qualifies = distance <= MAX_SUGGESTION_DISTANCE
+                || is_singular_plural_variant(&key_lower, &candidate_lower);
             qualifies.then_some((distance, index, f.key))
         })
         .min_by_key(|&(distance, index, _)| (distance, index))
@@ -1698,6 +1706,48 @@ fn collect_column_names(select: &Value, out: &mut HashSet<String>) {
     }
 }
 
+/// The names a `duplicate-column-name` fix must not suggest, and where the
+/// search for a free suffix resumes for each repeated name.
+#[derive(Default)]
+struct FixNames {
+    used: HashSet<String>,
+    next_suffix: HashMap<String, usize>,
+}
+
+/// The column names of one output row, in the order the walk met them.
+#[derive(Default)]
+struct RowScope {
+    names: Vec<String>,
+    count: HashMap<String, usize>,
+}
+
+impl RowScope {
+    fn holds(&self, name: &str) -> bool {
+        self.count.contains_key(name)
+    }
+
+    fn push(&mut self, name: &str) {
+        self.names.push(name.to_string());
+        *self.count.entry(name.to_string()).or_insert(0) += 1;
+    }
+
+    fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Takes off every name pushed after the scope was `len` names long.
+    fn truncate(&mut self, len: usize) {
+        for name in self.names.drain(len..) {
+            if let Some(count) = self.count.get_mut(&name) {
+                *count -= 1;
+                if *count == 0 {
+                    self.count.remove(&name);
+                }
+            }
+        }
+    }
+}
+
 /// The `duplicate-column-name` diagnostic for one repeated column `name` at
 /// `name_pointer`. The one fix offered renames the duplicate to `name_2` —
 /// or `name_3`, `name_4`, ... — whichever suffix is the first not already in
@@ -1708,18 +1758,15 @@ fn collect_column_names(select: &Value, out: &mut HashSet<String>) {
 /// suggested this pass. The chosen suffix is inserted back into
 /// `used_names` before returning, so the next duplicate in the same pass
 /// never suggests it either.
-fn duplicate_column_name(
-    name_pointer: &str,
-    name: &str,
-    used_names: &mut HashSet<String>,
-) -> Diagnostic {
-    let mut suffix = 2;
-    let mut candidate = format!("{name}_{suffix}");
-    while used_names.contains(&candidate) {
-        suffix += 1;
-        candidate = format!("{name}_{suffix}");
-    }
-    used_names.insert(candidate.clone());
+fn duplicate_column_name(name_pointer: &str, name: &str, used_names: &mut FixNames) -> Diagnostic {
+    let suffix = used_names.next_suffix.entry(name.to_string()).or_insert(2);
+    let candidate = loop {
+        let candidate = format!("{name}_{suffix}");
+        *suffix += 1;
+        if used_names.used.insert(candidate.clone()) {
+            break candidate;
+        }
+    };
     let mut args = BTreeMap::new();
     args.insert("name".to_string(), name.to_string());
     Diagnostic {
@@ -1745,23 +1792,23 @@ fn duplicate_column_name(
 /// nothing in the document — it plays no part in *detecting* a duplicate,
 /// only in naming its fix.
 ///
-/// Returns `scope` extended with every name this select and its non-
+/// Leaves `scope` extended with every name this select and its non-
 /// `unionAll` descendants added, so a caller iterating sibling selects (the
 /// document root's own `select[]` array, or a `select`'s own nested
 /// `select[]`) can thread duplicate detection across all of them in
-/// document order. `unionAll` branches are checked as their own scope
-/// (seeded with the caller's `scope`, since they share the containing row)
-/// but their columns are never threaded back out — each branch is its own
-/// set, and branches never see each other's names.
+/// document order. `unionAll` branches are checked on top of the caller's
+/// `scope`, since they share the containing row, and what a branch added is
+/// taken off again before the next one — each branch is its own set, and
+/// branches never see each other's names.
 fn check_duplicate_columns(
     select: &Value,
     pointer: &str,
-    mut scope: Vec<(String, String)>,
-    used_names: &mut HashSet<String>,
+    scope: &mut RowScope,
+    used_names: &mut FixNames,
     out: &mut Vec<Diagnostic>,
-) -> Vec<(String, String)> {
+) {
     let Some(obj) = select.as_object() else {
-        return scope;
+        return;
     };
 
     if let Some(columns) = obj.get("column").and_then(Value::as_array) {
@@ -1770,16 +1817,16 @@ fn check_duplicate_columns(
                 continue;
             };
             let name_pointer = format!("{pointer}/column/{i}/name");
-            if scope.iter().any(|(seen, _)| seen == name) {
+            if scope.holds(name) {
                 out.push(duplicate_column_name(&name_pointer, name, used_names));
             }
-            scope.push((name.to_string(), name_pointer));
+            scope.push(name);
         }
     }
 
     if let Some(nested) = obj.get("select").and_then(Value::as_array) {
         for (i, child) in nested.iter().enumerate() {
-            scope = check_duplicate_columns(
+            check_duplicate_columns(
                 child,
                 &format!("{pointer}/select/{i}"),
                 scope,
@@ -1791,17 +1838,17 @@ fn check_duplicate_columns(
 
     if let Some(branches) = obj.get("unionAll").and_then(Value::as_array) {
         for (i, branch) in branches.iter().enumerate() {
+            let outside = scope.len();
             check_duplicate_columns(
                 branch,
                 &format!("{pointer}/unionAll/{i}"),
-                scope.clone(),
+                scope,
                 used_names,
                 out,
             );
+            scope.truncate(outside);
         }
     }
-
-    scope
 }
 
 // ---------------------------------------------------------------------------
@@ -1972,6 +2019,36 @@ fn unescape_pointer_segment(segment: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Objects with more keys than this get an index of their keys in
+/// [`KeyOrdinals`]; smaller ones are scanned.
+const INDEXED_OBJECT_KEYS: usize = 16;
+
+/// Where each key of an object sits among that object's keys, kept for the
+/// objects [`document_position`] has looked a key up in, so that locating
+/// many diagnostics on one large object reads its keys once.
+#[derive(Default)]
+struct KeyOrdinals<'a> {
+    by_object: HashMap<*const serde_json::Map<String, Value>, HashMap<&'a str, usize>>,
+}
+
+impl<'a> KeyOrdinals<'a> {
+    fn of(&mut self, map: &'a serde_json::Map<String, Value>, key: &str) -> Option<usize> {
+        if map.len() <= INDEXED_OBJECT_KEYS {
+            return map.keys().position(|k| k == key);
+        }
+        self.by_object
+            .entry(std::ptr::from_ref(map))
+            .or_insert_with(|| {
+                map.keys()
+                    .enumerate()
+                    .map(|(index, k)| (k.as_str(), index))
+                    .collect()
+            })
+            .get(key)
+            .copied()
+    }
+}
+
 /// Computes a comparable "document position" for `pointer`, without this
 /// module ever tracking byte offsets itself: at each object level, a
 /// segment's ordinal is its index among ALL of that object's own keys (not
@@ -1996,13 +2073,17 @@ fn unescape_pointer_segment(segment: &str) -> std::borrow::Cow<'_, str> {
 /// never panic regardless) stops at the first segment that does not
 /// resolve, returning whatever prefix of the position was found — still a
 /// valid, monotonic position, just less precise.
-fn document_position(root: &Value, pointer: &str) -> Vec<usize> {
+fn document_position<'a>(
+    root: &'a Value,
+    pointer: &str,
+    ordinals: &mut KeyOrdinals<'a>,
+) -> Vec<usize> {
     let mut position = Vec::new();
     let mut node = root;
     for raw_segment in pointer.split('/').skip(1) {
         let segment = unescape_pointer_segment(raw_segment);
         match node {
-            Value::Object(map) => match map.keys().position(|k| k == segment.as_ref()) {
+            Value::Object(map) => match ordinals.of(map, segment.as_ref()) {
                 Some(index) => {
                     position.push(index);
                     node = map.get(segment.as_ref()).expect("just located by key");
