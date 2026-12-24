@@ -10,6 +10,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 use crate::backends::expansion_budget::{
     ExpansionBudget, RefExpansion, RefMemo, contained_value_sets,
 };
+use crate::backends::expansion_restriction::{
+    DroppedCodes, ExpansionRestriction, count_kept, dedupe_expansion, retain_kept, splice_dropped,
+};
 use crate::backends::hierarchy::ConceptKey;
 use crate::ecl;
 use crate::error::HtsError;
@@ -206,6 +209,14 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // check the same way SQLite does so a paginating client gets its page.
         let cap_enforced = req.count.is_none();
 
+        // `activeOnly` / `excludeNotForUI`: the codes are left out of the
+        // expansion before it is counted or paged. Every path below that
+        // returns a page either serves a list the restriction was already
+        // applied to (the restricted form of a cached expansion, kept under
+        // its own key) or is skipped, so the request reaches the common tail
+        // of this function, which restricts, then counts, then pages.
+        let restriction = ExpansionRestriction::of(&req);
+
         // ── Pool-free warm-hit fast path ─────────────────────────────────
         // Check the in-memory inline_compose_cache before acquiring a pool
         // connection. The bench's warm path (90%+ of requests once caches
@@ -252,6 +263,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             None
         };
         if let Some(k) = warm_cache_key {
+            // A restricted request is served from the restricted form only;
+            // until that exists it goes on to build it from the database.
+            let k = restriction.variant_hash(k);
             if let Some(arc) = cache_get_initialized(&self.inline_compose_cache, k) {
                 return Ok(serve_from_cached(&arc, &req));
             }
@@ -268,6 +282,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         {
             if let Some(count) = req.count.filter(|&c| c > 0) {
                 if req.filter.is_none()
+                    && !restriction.any()
                     && req.hierarchical != Some(true)
                     && req.force_system_versions.is_empty()
                     && req.system_version_defaults.is_empty()
@@ -367,6 +382,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 //     a page).
                 if matches!(pattern, FhirVsPattern::IsA(_))
                     && req.count.filter(|&c| c > 0).is_some()
+                    && !restriction.any()
                     && req.filter.is_none()
                     && req.hierarchical != Some(true)
                     && req.force_system_versions.is_empty()
@@ -495,7 +511,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Ok::<_, HtsError>(std::sync::Arc::new(codes))
                         })
                         .await?;
-                    return Ok(serve_from_cached(arc, &req));
+                    return self
+                        .serve_cached_expansion(&client, cache_key, arc, &req, restriction)
+                        .await;
                 }
                 // Cache at capacity OR cache_eligible=false (hierarchical):
                 // unprotected compute, no caching.
@@ -542,7 +560,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         // matches SQLite's call site, and skips when version pins
                         // would change the result (those fall through to the
                         // existing OnceCell + compute_expansion path below).
-                        if let Some(count) = req.count.filter(|&c| c > 0) {
+                        if let Some(count) = req.count.filter(|&c| c > 0 && !restriction.any()) {
                             if req.force_system_versions.is_empty()
                                 && req.system_version_defaults.is_empty()
                                 && req.default_value_set_versions.is_empty()
@@ -646,7 +664,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                     Ok::<_, HtsError>(std::sync::Arc::new(codes))
                                 })
                                 .await?;
-                            return Ok(serve_from_cached(arc, &req));
+                            return self
+                                .serve_cached_expansion(&client, cache_key, arc, &req, restriction)
+                                .await;
                         }
 
                         // Non-cacheable branch (multi_version / has_vs_pin /
@@ -750,7 +770,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 // compose body is purely extensional and the caller is
                 // paginating. Skipped when tx_resources are present (those
                 // can reference resources that change the semantics).
-                if let Some(count) = req.count.filter(|&c| c > 0) {
+                if let Some(count) = req.count.filter(|&c| c > 0 && !restriction.any()) {
                     if req.force_system_versions.is_empty()
                         && req.system_version_defaults.is_empty()
                         && req.default_value_set_versions.is_empty()
@@ -800,6 +820,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 //     `hierarchical != Some(true)`;
                 //   * the include's `system` resolves to a known CodeSystem.
                 if req.count.filter(|&c| c > 0).is_some()
+                    && !restriction.any()
                     && req.filter.is_none()
                     && req.hierarchical != Some(true)
                     && req.force_system_versions.is_empty()
@@ -942,7 +963,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Ok::<_, HtsError>(std::sync::Arc::new(codes))
                         })
                         .await?;
-                    return Ok(serve_from_cached(arc, &req));
+                    return self
+                        .serve_cached_expansion(&client, cache_key, arc, &req, restriction)
+                        .await;
                 }
                 // Non-cacheable branch (hierarchical / tx_resources) or
                 // cache at capacity: unprotected compute, no caching.
@@ -1001,7 +1024,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             }
         };
 
-        let filtered: Vec<ExpansionContains> = if let Some(filter) = req.filter.as_deref() {
+        let mut filtered: Vec<ExpansionContains> = if let Some(filter) = req.filter.as_deref() {
             let lower = filter.to_lowercase();
             all_codes
                 .into_iter()
@@ -1022,6 +1045,18 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // hierarchy re-imposed even when hierarchical/excludeNested=false
         // requested it. The IG `parameters/parameters-expand-enum-*`
         // fixtures rely on this. Mirrors sqlite/value_set.rs:1144.
+        //
+        // The restriction is applied here, to the whole list, before the
+        // total is taken and the page is cut: `total` is the size of the
+        // expansion the caller asked for, and `offset` / `count` walk it. A
+        // tree is built from every code and spliced afterwards, so that the
+        // children of a removed node move up instead of vanishing with it;
+        // its total is the number of codes that stay.
+        let dropped = if restriction.any() {
+            dropped_codes(&client, &filtered, restriction).await?
+        } else {
+            DroppedCodes::new()
+        };
         if req.hierarchical == Some(true) && !compose_is_enumerated {
             // A tree ignores count and offset and returns every code, so the
             // cap applies even when count was sent (`cap_enforced` is false
@@ -1032,9 +1067,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 req.max_expansion_size,
                 /*implicit=*/ false,
             )?;
-            let total = filtered.len() as u32;
+            let total = count_kept(&filtered, &dropped);
             let tree =
                 build_hierarchical_expansion(&client, filtered, req.max_expansion_size).await?;
+            let tree = splice_dropped(tree, &dropped);
             return Ok(ExpandResponse {
                 total: Some(total),
                 offset: None,
@@ -1043,6 +1079,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             });
         }
 
+        retain_kept(&mut filtered, &dropped);
         let total = filtered.len() as u32;
         let offset = req.offset.unwrap_or(0) as usize;
         let count = req.count.map(|c| c as usize).unwrap_or(usize::MAX);
@@ -2482,7 +2519,6 @@ async fn compute_expansion_inner_body(
         let mut candidates: Vec<ExpansionContains> =
             if let Some(explicit_codes) = inc["concept"].as_array() {
                 let mut out = Vec::with_capacity(explicit_codes.len());
-                let mut seen_codes: HashSet<String> = HashSet::new();
                 for entry in explicit_codes {
                     let code = match entry["code"].as_str() {
                         Some(c) => c.to_owned(),
@@ -2508,7 +2544,6 @@ async fn compute_expansion_inner_body(
                     };
                     let display: Option<String> = row.get(0);
 
-                    seen_codes.insert(code.clone());
                     out.push(ExpansionContains {
                         system: system_url.to_owned(),
                         version: cs_version.clone(),
@@ -2522,56 +2557,10 @@ async fn compute_expansion_inner_body(
                         contains: vec![],
                     });
                 }
-                // IG `parameters/parameters-expand-enum-*` semantics: when an
-                // explicitly-enumerated concept is abstract (notSelectable=true),
-                // its immediate children appear alongside it in the expansion
-                // — the IG fixture lists the children flat at the top level.
-                // Skip when depth > 0: a contained-VS / nested ref (Cluster C)
-                // expansion is supposed to return EXACTLY the enumerated codes
-                // so that intersections with sibling refs are well-defined.
-                // The IG `simple/simple-expand-contained` fixture pins this:
-                // its #vs1 enumerates code2 and the expected expansion is
-                // exactly {code2} (not the auto-expanded {code2, code2a, code2b}).
-                // Mirrors sqlite/value_set.rs:3502-3543 (`if depth == 0`).
-                let mut abstract_codes_in_set: Vec<String> = Vec::new();
-                if depth == 0 {
-                    for c in &out {
-                        if is_concept_abstract(client, &c.system, &c.code).await {
-                            abstract_codes_in_set.push(c.code.clone());
-                        }
-                    }
-                }
-                for parent_code in abstract_codes_in_set {
-                    let child_rows = client
-                        .query(
-                            "SELECT c.code, c.display
-                               FROM concept_hierarchy h
-                               JOIN concepts c
-                                 ON c.system_id = h.system_id AND c.code = h.child_code
-                              WHERE h.system_id = $1 AND h.parent_code = $2",
-                            &[&system_id, &parent_code],
-                        )
-                        .await
-                        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-                    for row in child_rows {
-                        let child_code: String = row.get(0);
-                        let child_display: Option<String> = row.get(1);
-                        if seen_codes.insert(child_code.clone()) {
-                            out.push(ExpansionContains {
-                                system: system_url.to_owned(),
-                                version: cs_version.clone(),
-                                code: child_code,
-                                display: child_display,
-                                is_abstract: None,
-                                inactive: None,
-                                designations: vec![],
-                                properties: vec![],
-                                extensions: vec![],
-                                contains: vec![],
-                            });
-                        }
-                    }
-                }
+                // The expansion of an enumerated include is the listed
+                // codes that exist, nothing more: an abstract code does not
+                // bring its children with it (they are in the value set only
+                // if they are listed too).
                 out
             } else {
                 // ORDER BY id preserves CodeSystem-defined insertion order
@@ -2859,6 +2848,11 @@ async fn compute_expansion_inner_body(
             true
         });
     }
+
+    // An expansion is a set: a code that two includes both bring in is in it
+    // once. Done here, where every include has been expanded, so each caller
+    // (and each cache filled from the result) counts and pages the same list.
+    dedupe_expansion(&mut included);
 
     Ok(included)
 }
@@ -5762,6 +5756,12 @@ async fn compose_page_fast_pg(
         }
     }
 
+    // A code listed by two includes is in the expansion once.
+    {
+        let mut seen: HashSet<(String, String)> = HashSet::with_capacity(all_triples.len());
+        all_triples.retain(|(sys, code, _)| seen.insert((sys.clone(), code.clone())));
+    }
+
     // Apply exclusions (pure code-based, no DB).
     if let Some(excl) = compose["exclude"].as_array() {
         if !excl.is_empty() {
@@ -5930,6 +5930,81 @@ fn cache_cell(
     let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
     g.insert(key, std::sync::Arc::clone(&cell));
     Some(cell)
+}
+
+/// `(system, code)` of the codes of a flat list that `restriction` leaves out:
+/// one flags statement per code system, whatever the number of codes.
+async fn dropped_codes(
+    client: &tokio_postgres::Client,
+    codes: &[ExpansionContains],
+    restriction: ExpansionRestriction,
+) -> Result<DroppedCodes, HtsError> {
+    let mut by_system: HashMap<&str, Vec<String>> = HashMap::new();
+    for c in codes {
+        by_system
+            .entry(c.system.as_str())
+            .or_default()
+            .push(c.code.clone());
+    }
+    let mut dropped = DroppedCodes::new();
+    for (system, system_codes) in by_system {
+        crate::backends::request_scope::check()?;
+        let flags =
+            super::code_system::expansion_flags_for_codes(client, system, &system_codes).await?;
+        for (code, f) in flags {
+            if restriction.drops(f) {
+                dropped.insert((system.to_owned(), code));
+            }
+        }
+    }
+    Ok(dropped)
+}
+
+/// The cached expansion `codes` without what `restriction` leaves out.
+async fn restricted_expansion(
+    client: &tokio_postgres::Client,
+    codes: &[ExpansionContains],
+    restriction: ExpansionRestriction,
+) -> Result<Vec<ExpansionContains>, HtsError> {
+    let dropped = dropped_codes(client, codes, restriction).await?;
+    let mut kept = codes.to_vec();
+    retain_kept(&mut kept, &dropped);
+    Ok(kept)
+}
+
+impl PostgresTerminologyBackend {
+    /// Answer `req` from the cached expansion `codes`, kept under `key`.
+    ///
+    /// An unrestricted request is a slice of `codes`. A restricted one
+    /// (`activeOnly`, `excludeNotForUI`) is a slice of the restricted form of
+    /// the same expansion, which is built once from `codes` and kept under
+    /// its own key, so that its total and every page of it come from one
+    /// list and later requests need no database round trip.
+    async fn serve_cached_expansion(
+        &self,
+        client: &tokio_postgres::Client,
+        key: u64,
+        codes: &Arc<Vec<ExpansionContains>>,
+        req: &ExpandRequest,
+        restriction: ExpansionRestriction,
+    ) -> Result<ExpandResponse, HtsError> {
+        if !restriction.any() {
+            return Ok(serve_from_cached(codes, req));
+        }
+        if let Some(cell) = cache_cell(&self.inline_compose_cache, restriction.variant_hash(key)) {
+            let kept = cell
+                .get_or_try_init(|| async {
+                    restricted_expansion(client, codes, restriction)
+                        .await
+                        .map(Arc::new)
+                })
+                .await?;
+            return Ok(serve_from_cached(kept, req));
+        }
+        // The cache is full: restrict for this request alone.
+        let kept = restricted_expansion(client, codes, restriction).await?;
+        Ok(serve_from_cached(&kept, req))
+    }
 }
 
 /// Apply request-level filter (substring on code|display) + offset + count to

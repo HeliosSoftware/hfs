@@ -207,7 +207,10 @@ Details, per handler, in `crates/hts/src/operations/`:
 - `$lookup` GET `useSupplement` — string-coerced ineffective
 - `$expand` `includeDefinition` — advertised in TerminologyCapabilities but
   not read by the handler
-- `$expand` `excludeNotForUI`, `excludePostCoordinated`, `contextDirection` —
+- `$expand` `excludeNotForUI` — implemented (abstract codes are left out
+  before `total` and paging, like `activeOnly`) but not advertised in
+  TerminologyCapabilities
+- `$expand` `excludePostCoordinated`, `contextDirection` —
   not advertised and not implemented
 - `$translate` dependency, `ConceptMap.version`, lowercase `targetsystem` —
   not accepted

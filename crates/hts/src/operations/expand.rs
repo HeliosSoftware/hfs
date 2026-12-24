@@ -333,6 +333,16 @@ fn first_in_level(level: &[ExpansionContains]) -> Vec<bool> {
         .collect()
 }
 
+/// `true` when the value set says `compose.inactive: false` (FHIR R5): its
+/// expansion holds no inactive codes, whatever the request asks.
+fn compose_excludes_inactive(value_set: Option<&Value>) -> bool {
+    value_set
+        .and_then(|vs| vs.get("compose"))
+        .and_then(|c| c.get("inactive"))
+        .and_then(|i| i.as_bool())
+        == Some(false)
+}
+
 /// Resolve `is_abstract` / `inactive` flags on each expansion entry via a
 /// per-system batched lookup. Backends construct ExpansionContains entries
 /// with both flags as `None`; this fills them so $expand responses surface
@@ -454,6 +464,25 @@ fn set_designations(
             c.designations = ds.clone();
         }
         set_designations(&mut c.contains, map);
+    }
+}
+
+/// Give each designation that states no language the language of its code
+/// system. FHIR: "in the absence of a language, the resource language
+/// applies" (`CodeSystem.concept.designation.language`), so the expansion,
+/// which no longer carries the code system, says it on the designation.
+/// A designation of a code system without a language stays as it is.
+fn default_designation_language(
+    contains: &mut [ExpansionContains],
+    cs_lang_by_url: &HashMap<String, Option<String>>,
+) {
+    for c in contains.iter_mut() {
+        if let Some(Some(language)) = cs_lang_by_url.get(&c.system) {
+            for d in c.designations.iter_mut().filter(|d| d.language.is_none()) {
+                d.language = Some(language.clone());
+            }
+        }
+        default_designation_language(&mut c.contains, cs_lang_by_url);
     }
 }
 
@@ -2489,6 +2518,24 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // Cloned for downstream `used-valueset` echo logic which needs to apply
     // the same default-version pins to refs lacking a `|version` suffix.
     let default_value_set_versions_for_echo = default_value_set_versions.clone();
+    // ── activeOnly / excludeNotForUI / compose.inactive=false ───────────────
+    // These leave codes out of the expansion itself, so the backend applies
+    // them before it counts and pages: `expansion.total` is the size of the
+    // expansion that was asked for and `count` / `offset` walk that list.
+    // Inactive codes go when the request passes `activeOnly=true` or the
+    // value set says `compose.inactive: false` (FHIR R5); abstract
+    // (`notSelectable`) codes go with `excludeNotForUI=true`.
+    let active_only_request = find_str_param(&params, "activeOnly").as_deref() == Some("true");
+    let exclude_not_for_ui = find_str_param(&params, "excludeNotForUI").as_deref() == Some("true");
+    // The value set is in hand for an inline body, a `tx-resource` and an
+    // instance-level call. One the backend resolves by URL is read after the
+    // expansion (below), and the expansion redone if it turns out to say
+    // `inactive: false`.
+    let known_value_set = value_set
+        .as_ref()
+        .or_else(|| instance.map(|selected| &selected.resource));
+    let active_only = active_only_request || compose_excludes_inactive(known_value_set);
+    let value_set_known = known_value_set.is_some();
     let req = ExpandRequest {
         url,
         value_set_version: effective_vs_version,
@@ -2497,6 +2544,8 @@ async fn process_expand_inner<B: TerminologyBackend>(
         filter: filter.clone(),
         count,
         offset,
+        active_only,
+        exclude_not_for_ui,
         max_expansion_size: Some(expansion_limit),
         persisted_expansion_limit: Some(state.max_expansion_size),
         date: find_str_param(&params, "date"),
@@ -2520,6 +2569,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
     let probe_has_inline = req.value_set.is_some();
     let probe_has_filter = req.filter.is_some();
     let probe_count = req.count;
+    let unrestricted_retry = (!value_set_known && !active_only).then(|| req.clone());
     let mut resp = match ValueSetOperations::expand(state.backend(), &ctx, req).await {
         Ok(r) => {
             let backend_ms = probe_t_backend.elapsed().as_micros() as f64 / 1000.0;
@@ -2691,6 +2741,17 @@ async fn process_expand_inner<B: TerminologyBackend>(
     } else {
         value_set_for_response.clone()
     };
+
+    // A stored value set that says `compose.inactive: false`, found only now:
+    // expand it again without its inactive codes, so the total and the page
+    // are those of the expansion it defines.
+    if let Some(mut retry) = unrestricted_retry {
+        if compose_excludes_inactive(source_vs.as_ref()) {
+            retry.active_only = true;
+            resp = ValueSetOperations::expand(state.backend(), &ctx, retry).await?;
+            populate_concept_flags(state.backend(), &ctx, &mut resp.contains).await;
+        }
+    }
 
     // Pull additional supplements pinned by the source VS via the
     // `valueset-supplement` extension (per HL7 IG `extensions/extensions-all`,
@@ -2887,6 +2948,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
         .unwrap_or(false);
     if include_designations {
         populate_designations(state.backend(), &ctx, &mut resp.contains).await;
+        default_designation_language(&mut resp.contains, &cs_lang_by_url);
         // After base designations are loaded, append any supplement-derived
         // entries so contains[].designation contains BOTH the base and
         // supplement values for each concept (matched by code).
@@ -3055,58 +3117,6 @@ async fn process_expand_inner<B: TerminologyBackend>(
             )
             .await;
             used_global_supplements.extend(sources);
-        }
-    }
-
-    // ── activeOnly / compose.inactive=false filter ──────────────────────────
-    // The IG fixtures drop inactive concepts when EITHER:
-    //   - the request passes `activeOnly=true`, OR
-    //   - the source VS has `compose.inactive: false` (FHIR R5)
-    // Post-filter using the freshly-populated inactive flag and adjust
-    // `total` to match.
-    let active_only_request = params
-        .iter()
-        .find(|p| p.get("name").and_then(|v| v.as_str()) == Some("activeOnly"))
-        .and_then(|p| p.get("valueBoolean").and_then(|v| v.as_bool()))
-        .unwrap_or(false);
-    let compose_inactive_false = source_vs
-        .as_ref()
-        .and_then(|vs| vs.get("compose"))
-        .and_then(|c| c.get("inactive"))
-        .and_then(|i| i.as_bool())
-        == Some(false);
-    if active_only_request || compose_inactive_false {
-        // Walk the tree splicing out inactive nodes and promoting their
-        // active descendants up to the parent's level. Mirrors the IG
-        // `parameters/parameters-expand-all-active` semantics: when an
-        // inactive code has active children, those children stay in the
-        // response as roots rather than being dropped with their parent.
-        // Returns the new top-level list and the count of inactive nodes
-        // that were spliced out (used to keep `total` aligned).
-        fn splice_inactive(
-            input: Vec<crate::types::ExpansionContains>,
-        ) -> (Vec<crate::types::ExpansionContains>, u32) {
-            let mut removed: u32 = 0;
-            let mut out: Vec<crate::types::ExpansionContains> = Vec::new();
-            for mut entry in input {
-                let (children, child_removed) =
-                    splice_inactive(std::mem::take(&mut entry.contains));
-                removed += child_removed;
-                if entry.inactive == Some(true) {
-                    removed += 1;
-                    out.extend(children);
-                } else {
-                    entry.contains = children;
-                    out.push(entry);
-                }
-            }
-            (out, removed)
-        }
-
-        let (filtered, removed) = splice_inactive(std::mem::take(&mut resp.contains));
-        resp.contains = filtered;
-        if let Some(t) = resp.total.as_mut() {
-            *t = t.saturating_sub(removed);
         }
     }
 

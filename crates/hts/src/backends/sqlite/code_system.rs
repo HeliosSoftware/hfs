@@ -1094,84 +1094,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
-
-            let placeholders = (2..=codes.len() + 1)
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            // Per FHIR concept-properties IG, the standard `notSelectable`
-            // and `inactive` properties' local CodeSystem.property.code can
-            // be ANY local name (e.g. `not-selectable` with a hyphen in the
-            // tx-ecosystem `notSelectable/` fixtures). Resolve via uri →
-            // local-code mapping when available; always fall back to the
-            // canonical names so a CS that never declares property[] still
-            // reports correctly.
-            let abstract_codes = abstract_property_codes(&backend, &conn, &system_url);
-            let inactive_codes = inactive_property_codes(&backend, &conn, &system_url);
-            let abstract_in = abstract_codes
-                .iter()
-                .map(|c| format!("'{}'", c.replace('\'', "''")))
-                .collect::<Vec<_>>()
-                .join(",");
-            let inactive_in = inactive_codes
-                .iter()
-                .map(|c| format!("'{}'", c.replace('\'', "''")))
-                .collect::<Vec<_>>()
-                .join(",");
-            // The legacy `status` property convention treats `retired` /
-            // `inactive` as inactive. `deprecated` is intentionally excluded:
-            // per the FHIR concept-properties IG, deprecated codes are
-            // discouraged but still active (the tho `expand-vs-act-class`
-            // fixtures and `deprecated/` group rely on this distinction —
-            // deprecated codes survive `activeOnly=true` and do NOT carry
-            // `inactive: true` in the expansion).
-            let sql = format!(
-                "SELECT c.code, cp.property, cp.value
-                 FROM concept_properties cp
-                 JOIN concepts c ON c.id = cp.concept_id
-                 JOIN code_systems s ON s.id = c.system_id
-                 WHERE s.url = ?1
-                   AND c.code IN ({placeholders})
-                   AND (
-                       (cp.property IN ({abstract_in}) AND cp.value = 'true')
-                    OR (cp.property IN ({inactive_in}) AND cp.value = 'true')
-                    OR (cp.property = 'status'
-                        AND cp.value IN ('retired', 'inactive'))
-                   )"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-            let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(codes.len() + 1);
-            params.push(&system_url);
-            for c in &codes {
-                params.push(c as &dyn rusqlite::ToSql);
-            }
-
-            let mut out: std::collections::HashMap<String, ConceptExpansionFlags> =
-                std::collections::HashMap::new();
-            let rows = stmt
-                .query_map(params.as_slice(), |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-            for r in rows {
-                let (code, property, _value) =
-                    r.map_err(|e| HtsError::StorageError(e.to_string()))?;
-                let flags = out.entry(code).or_default();
-                if property == "status" || inactive_codes.iter().any(|c| c == &property) {
-                    flags.inactive = true;
-                } else if abstract_codes.iter().any(|c| c == &property) {
-                    flags.is_abstract = true;
-                }
-            }
-            Ok(out)
+            expansion_flags_for_codes(&backend, &conn, &system_url, &codes)
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
@@ -1850,6 +1773,88 @@ fn walk_concepts(
 }
 
 // ── Private DB helpers ─────────────────────────────────────────────────────────
+
+/// The `abstract` / `inactive` flags of `codes` in the code system `system_url`.
+/// Codes with neither flag are absent from the map.
+///
+/// The codes are passed as one JSON array and joined through `json_each`, so
+/// the statement has two parameters however many codes there are: a whole
+/// expansion can be looked up at once (an `IN (?, ?, …)` list stops at
+/// SQLite's bound-parameter limit).
+pub(super) fn expansion_flags_for_codes(
+    backend: &SqliteTerminologyBackend,
+    conn: &rusqlite::Connection,
+    system_url: &str,
+    codes: &[String],
+) -> Result<std::collections::HashMap<String, ConceptExpansionFlags>, HtsError> {
+    let mut out: std::collections::HashMap<String, ConceptExpansionFlags> =
+        std::collections::HashMap::new();
+    if codes.is_empty() {
+        return Ok(out);
+    }
+    // Per FHIR concept-properties IG, the standard `notSelectable`
+    // and `inactive` properties' local CodeSystem.property.code can
+    // be ANY local name (e.g. `not-selectable` with a hyphen in the
+    // tx-ecosystem `notSelectable/` fixtures). Resolve via uri →
+    // local-code mapping when available; always fall back to the
+    // canonical names so a CS that never declares property[] still
+    // reports correctly.
+    let abstract_codes = abstract_property_codes(backend, conn, system_url);
+    let inactive_codes = inactive_property_codes(backend, conn, system_url);
+    let quoted = |names: &[String]| {
+        names
+            .iter()
+            .map(|c| format!("'{}'", c.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let abstract_in = quoted(&abstract_codes);
+    let inactive_in = quoted(&inactive_codes);
+    // The legacy `status` property convention treats `retired` /
+    // `inactive` as inactive. `deprecated` is intentionally excluded:
+    // per the FHIR concept-properties IG, deprecated codes are
+    // discouraged but still active (the tho `expand-vs-act-class`
+    // fixtures and `deprecated/` group rely on this distinction —
+    // deprecated codes survive `activeOnly=true` and do NOT carry
+    // `inactive: true` in the expansion).
+    //
+    // CROSS JOIN fixes the join order: the code systems of the URL, then one
+    // index probe per requested code, then that concept's properties.
+    let sql = format!(
+        "SELECT c.code, cp.property
+         FROM code_systems s
+         CROSS JOIN json_each(?2) je
+         CROSS JOIN concepts c ON c.system_id = s.id AND c.code = je.value
+         CROSS JOIN concept_properties cp ON cp.concept_id = c.id
+         WHERE s.url = ?1
+           AND (
+               (cp.property IN ({abstract_in}) AND cp.value = 'true')
+            OR (cp.property IN ({inactive_in}) AND cp.value = 'true')
+            OR (cp.property = 'status'
+                AND cp.value IN ('retired', 'inactive'))
+           )"
+    );
+    let codes_json = serde_json::to_string(codes)
+        .map_err(|e| HtsError::Internal(format!("Failed to encode codes: {e}")))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params![system_url, codes_json], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    for r in rows {
+        let (code, property) = r.map_err(|e| HtsError::StorageError(e.to_string()))?;
+        let flags = out.entry(code).or_default();
+        if property == "status" || inactive_codes.iter().any(|c| c == &property) {
+            flags.inactive = true;
+        } else if abstract_codes.iter().any(|c| c == &property) {
+            flags.is_abstract = true;
+        }
+    }
+    Ok(out)
+}
 
 /// Return `true` if `ancestor_code` is a (possibly indirect) ancestor of
 /// `descendant_code` within the given code system.

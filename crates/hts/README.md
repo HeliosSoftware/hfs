@@ -991,6 +991,28 @@ curl -G http://localhost:8090/ValueSet/\$expand \
 - Malformed VCL returns 400 with an `OperationOutcome` naming the 1-based position.
 - Limits: 64 KiB expression (measured after percent-decoding; the `url` value itself may be up to three times that), 32 nesting levels; `$validate-code` over very large sets returns 422 `too-costly`.
 
+#### What an expansion counts
+
+`expansion.total` is the number of codes in the expansion that was asked
+for, and `count` / `offset` page through that same list:
+
+- A code that two includes both bring in is listed, and counted, once.
+- An include that lists codes (`compose.include.concept`) contributes those
+  codes and no others: an abstract code does not bring its children with it.
+- `activeOnly=true` (or a value set with `compose.inactive: false`) leaves
+  the inactive codes out, and `excludeNotForUI=true` leaves the abstract
+  (`notSelectable`) codes out. They are left out before the expansion is
+  counted and paged, so `total` does not count them, a page is never shorter
+  than `count` because of them, and `count=0` returns the same total as the
+  full expansion. In a nested expansion the children of a code that was
+  left out stay, at the level where it stood.
+- A designation that states no language is returned with the language of its
+  code system (`CodeSystem.language`), when the code system has one.
+
+The first restricted request for a value set reads the flags of all its
+codes once; the restricted list is then kept in memory next to the
+unrestricted one, so later pages cost the same as unrestricted pages.
+
 ### Check Concept Hierarchy
 
 ```bash

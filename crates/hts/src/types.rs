@@ -404,6 +404,17 @@ pub struct ExpandRequest {
     pub count: Option<u32>,
     /// Zero-based offset for pagination.
     pub offset: Option<u32>,
+    /// Leave inactive codes out of the expansion (`activeOnly=true`, or a
+    /// compose with `inactive = false`). The codes are left out of the
+    /// expansion itself, so `total` does not count them and `count` / `offset`
+    /// page through what remains.
+    #[serde(default)]
+    pub active_only: bool,
+    /// Leave abstract (`notSelectable`) codes out of the expansion
+    /// (`excludeNotForUI=true`), with the same effect on `total` and paging
+    /// as [`Self::active_only`].
+    #[serde(default)]
+    pub exclude_not_for_ui: bool,
     /// Server-side ceiling: if the full (unfiltered) expansion exceeds this
     /// value the backend returns `HtsError::TooCostly`. `None` means no limit.
     #[serde(skip)]
