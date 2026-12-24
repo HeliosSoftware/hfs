@@ -1485,7 +1485,7 @@ mod tests {
     #[test]
     fn collection_append_preserves_a_repeating_choice_and_checks_its_declarer() {
         let schema = serde_json::json!({
-            "name": "CollectionTest", "kind": "resource",
+            "name": "CollectionTest", "type": "CollectionTest", "kind": "resource",
             "elements": {
                 "value": {"choices": ["valueString", "valueCode"]},
                 "valueString": {"type": "string", "array": true, "choiceOf": "value"},
@@ -1556,7 +1556,7 @@ mod tests {
     #[test]
     fn collection_append_keeps_slice_offers_caps_seeds_and_item_metadata() {
         let registry = collection_registry(serde_json::json!({
-            "name": "CollectionTest", "kind": "resource",
+            "name": "CollectionTest", "type": "CollectionTest", "kind": "resource",
             "elements": {"identifier": {
                 "array": true, "type": "Identifier", "mustSupport": true,
                 "slicing": {"slices": {
@@ -1616,7 +1616,7 @@ mod tests {
     #[test]
     fn collection_diagnostics_stay_on_the_array_or_its_exact_item() {
         let registry = collection_registry(serde_json::json!({
-            "name": "CollectionTest", "kind": "resource",
+            "name": "CollectionTest", "type": "CollectionTest", "kind": "resource",
             "elements": {"codes": {
                 "array": true, "type": "code", "min": 2,
                 "short": "Codes in the collection",
