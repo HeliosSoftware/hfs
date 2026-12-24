@@ -20,6 +20,7 @@
 //! | [`PreconditionFailed`] | 412 | `conflict` | `conflict` |
 //! | [`TooCostly`] | 422 | `too-costly` | `too-costly` |
 //! | [`Busy`] | 503 | `throttled` | `throttled` |
+//! | [`StoredExpansionRefused`] | 400 | `not-supported` | `vs-invalid` |
 //!
 //! [`NotFound`]: HtsError::NotFound
 //! [`Gone`]: HtsError::Gone
@@ -32,6 +33,7 @@
 //! [`PreconditionFailed`]: HtsError::PreconditionFailed
 //! [`TooCostly`]: HtsError::TooCostly
 //! [`Busy`]: HtsError::Busy
+//! [`StoredExpansionRefused`]: HtsError::StoredExpansionRefused
 
 use axum::{
     Json,
@@ -111,6 +113,21 @@ pub enum HtsError {
     /// `Retry-After` header and FHIR issue code `throttled`.
     #[error("Server busy: {0}")]
     Busy(String),
+
+    /// A ValueSet can only be answered from the expansion stored in it
+    /// (`ValueSet.expansion`), and that expansion was not made the way this
+    /// request asks: another display language, a property or designation it
+    /// does not have, another code system version, or only part of an
+    /// expansion. Maps to HTTP 400 with FHIR issue code `not-supported`, a
+    /// `tx-issue-type=vs-invalid` coding and `message_id` as the
+    /// `operationoutcome-message-id` extension.
+    #[error("{message}")]
+    StoredExpansionRefused {
+        /// One of the `VALUESET_STORED_EXPANSION_*` message ids.
+        message_id: &'static str,
+        /// The text of the issue.
+        message: String,
+    },
 }
 
 /// The text a response carries in place of the message of an
@@ -144,6 +161,7 @@ impl HtsError {
             | HtsError::PreconditionFailed(msg)
             | HtsError::TooCostly(msg)
             | HtsError::Busy(msg) => msg,
+            HtsError::StoredExpansionRefused { message, .. } => message,
         }
     }
 
@@ -212,6 +230,32 @@ impl IntoResponse for HtsError {
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response();
         }
 
+        if let HtsError::StoredExpansionRefused {
+            message_id,
+            ref message,
+        } = self
+        {
+            let body = json!({
+                "resourceType": "OperationOutcome",
+                "issue": [{
+                    "extension": [{
+                        "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                        "valueString": message_id,
+                    }],
+                    "severity": "error",
+                    "code": "not-supported",
+                    "details": {
+                        "coding": [{
+                            "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                            "code": "vs-invalid",
+                        }],
+                        "text": message,
+                    },
+                }]
+            });
+            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
+
         self.log_server_fault();
         let diagnostics = self.client_message();
         let retry_after = matches!(self, HtsError::Busy(_));
@@ -239,7 +283,9 @@ impl IntoResponse for HtsError {
             HtsError::PreconditionFailed(_) => {
                 (StatusCode::PRECONDITION_FAILED, "conflict", "conflict")
             }
-            HtsError::TooCostly(_) => unreachable!("handled above"),
+            HtsError::TooCostly(_) | HtsError::StoredExpansionRefused { .. } => {
+                unreachable!("handled above")
+            }
             HtsError::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "throttled", "throttled"),
         };
 

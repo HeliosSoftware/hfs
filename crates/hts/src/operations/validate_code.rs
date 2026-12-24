@@ -32,6 +32,8 @@ use crate::error::HtsError;
 use crate::state::{AppState, CacheEpoch, ValidateCodeHandlerCache};
 use crate::traits::{CodeSystemOperations, SupplementInfo, TerminologyBackend, ValueSetOperations};
 use crate::tx_resources::TxValueSets;
+
+use super::stored_expansion::Plan as StoredPlan;
 use crate::types::{ExpansionContains, ValidateCodeRequest, ValidateCodeResponse, ValidationIssue};
 
 use super::format::{fhir_respond, negotiate_format};
@@ -3699,9 +3701,19 @@ struct InlineExpansion {
     /// For each code, the systems that have it and the position in `contains`
     /// of the first entry of each, in order.
     by_code: HashMap<String, Vec<(String, usize)>>,
+    /// Set when the codes are those of stored expansions (`ValueSet.expansion`)
+    /// and not of the compose; see [`super::stored_expansion`].
+    stored: Option<StoredPlan>,
 }
 
 impl InlineExpansion {
+    /// The codes of the stored expansions `plan` answers from.
+    fn from_stored(plan: StoredPlan) -> Self {
+        let mut expansion = Self::new(plan.codes());
+        expansion.stored = Some(plan);
+        expansion
+    }
+
     fn new(contains: Vec<ExpansionContains>) -> Self {
         let mut by_code: HashMap<String, Vec<(String, usize)>> = HashMap::new();
         for (index, entry) in contains.iter().enumerate() {
@@ -3710,7 +3722,11 @@ impl InlineExpansion {
                 systems.push((entry.system.clone(), index));
             }
         }
-        Self { contains, by_code }
+        Self {
+            contains,
+            by_code,
+            stored: None,
+        }
     }
 
     /// The first entry with `code`, in `system` when one is given.
@@ -3739,6 +3755,16 @@ impl InlineValueSet {
         }
     }
 
+    /// A value set that `plan` answers from stored expansions.
+    fn answered_from_stored(resource: Value, plan: StoredPlan) -> Self {
+        let value_set = Self::new(resource);
+        value_set
+            .expansion
+            .set(Ok(InlineExpansion::from_stored(plan)))
+            .unwrap_or_else(|_| unreachable!("the cell was just created"));
+        value_set
+    }
+
     /// Name for messages. The inline VS is anonymous (no top-level `url`) in
     /// the IG fixtures — surface "(unidentified)" in `not-in-vs` text per the
     /// expected output.
@@ -3762,6 +3788,17 @@ impl InlineValueSet {
     ) -> Result<&InlineExpansion, HtsError> {
         self.expansion
             .get_or_try_init(|| async {
+                // A value set whose compose cannot be used is answered from
+                // the expansion it carries, not from an empty compose.
+                let scope = super::stored_expansion::Scope::new(&[], &[]);
+                match StoredPlan::of(state.backend(), &self.resource, &scope).await {
+                    Ok(Some(plan)) => return Ok(Ok(InlineExpansion::from_stored(plan))),
+                    Ok(None) => {}
+                    Err(
+                        e @ (HtsError::StorageError(_) | HtsError::Internal(_) | HtsError::Busy(_)),
+                    ) => return Err(e),
+                    Err(e) => return Ok(Err(e)),
+                }
                 let request = crate::types::ExpandRequest {
                     url: None,
                     value_set_version: None,
@@ -3973,8 +4010,21 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
         }
     }
 
-    let vs_label = value_set.label();
     let expansion = value_set.expansion(state, &ctx).await?;
+    // Codes of a stored expansion: it has to be one made the way this request
+    // asks, as far as that decides membership.
+    let answered_from_stored = expansion.stored.is_some();
+    if let Some(plan) = &expansion.stored {
+        plan.check_validation(params)?;
+    }
+    let stored_label =
+        answered_from_stored.then(|| super::stored_expansion::value_set_label(&value_set.resource));
+    let vs_label = stored_label.as_deref().unwrap_or_else(|| value_set.label());
+    let tx_resources = if answered_from_stored {
+        collect_resource_params(params, "tx-resource")
+    } else {
+        Vec::new()
+    };
 
     // Try each coding attempt (first-to-last for CodeableConcept) until one
     // is found in the inline VS expansion.
@@ -4013,13 +4063,28 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 lenient_display_validation: None,
                 default_value_set_versions: std::collections::HashMap::new(),
             };
-            let mut cs_resp = CodeSystemOperations::validate_code(state.backend(), &ctx, cs_req)
-                .await
-                .unwrap_or_else(|_| ValidateCodeResponse {
-                    result: true,
-                    display: concept.display.clone(),
-                    ..Default::default()
-                });
+            // A stored expansion can hold codes of a code system this server
+            // does not have: the code is in the value set all the same, and
+            // there is no code system to check its display against.
+            let code_system_known = !answered_from_stored
+                || CodeSystemOperations::code_system_exists(state.backend(), &ctx, &concept.system)
+                    .await
+                    .unwrap_or(false);
+            let from_entry = || ValidateCodeResponse {
+                result: true,
+                display: concept.display.clone(),
+                ..Default::default()
+            };
+            let mut cs_resp = if code_system_known {
+                CodeSystemOperations::validate_code(state.backend(), &ctx, cs_req)
+                    .await
+                    .unwrap_or_else(|_| from_entry())
+            } else {
+                from_entry()
+            };
+            if answered_from_stored && cs_resp.cs_version.is_none() {
+                cs_resp.cs_version = concept.version.clone();
+            }
             // Prefer the expansion-supplied display (already language-resolved
             // by the backend) when the CS lookup didn't return one.
             if cs_resp.display.is_none() {
@@ -4045,7 +4110,8 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             .await
             .ok()
             .unwrap_or_default();
-            let is_inactive = flags_map.get(&in_code).map(|f| f.inactive).unwrap_or(false);
+            let is_inactive = flags_map.get(&in_code).map(|f| f.inactive).unwrap_or(false)
+                || (answered_from_stored && concept.inactive == Some(true));
             if is_inactive {
                 cs_resp.inactive = Some(true);
                 // Generic INACTIVE_CONCEPT_FOUND warning. Mirrors the SQLite
@@ -4080,6 +4146,46 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             // surface as issues, not as a hard membership failure.
             let has_error = cs_resp.issues.iter().any(|i| i.severity == "error");
             cs_resp.result = !has_error;
+            if answered_from_stored {
+                // `activeOnly` is applied to a stored expansion: an inactive
+                // code of it is not in the value set then.
+                apply_active_only_inactive(
+                    find_str_param(params, "activeOnly").is_some_and(|v| v == "true"),
+                    &mut cs_resp,
+                    &in_code,
+                    &concept.system,
+                    value_set.label(),
+                    value_set.resource.get("version").and_then(|v| v.as_str()),
+                );
+            }
+            // A code system this server does not have, but the request
+            // supplies: it is not an unknown one.
+            let supplied = (!code_system_known)
+                .then(|| {
+                    super::stored_expansion::supplied_code_system(
+                        &tx_resources,
+                        &concept.system,
+                        concept.version.as_deref(),
+                    )
+                })
+                .flatten();
+            if let Some(code_system) = supplied {
+                if let Some(display) =
+                    super::stored_expansion::supplied_display(code_system, &in_code)
+                {
+                    cs_resp.display = Some(display);
+                }
+                let version = cs_resp.cs_version.clone();
+                return Ok(build_validate_response(
+                    cs_resp,
+                    Some(&in_code),
+                    resolved_system.as_deref(),
+                    version.as_deref(),
+                    cc_value.as_ref(),
+                    None,
+                    req_path,
+                ));
+            }
             let value = build_validate_response_async(
                 state.backend(),
                 &ctx,
@@ -4200,6 +4306,37 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                     issues.push(iss);
                 }
             }
+        }
+    }
+
+    // The code is not in a stored expansion, and its code system is one the
+    // request supplies: the code system is not unknown, so the answer is only
+    // that the code is not in the value set.
+    if let (true, Some(system)) = (answered_from_stored, resolved_system.as_deref()) {
+        let known = CodeSystemOperations::code_system_exists(state.backend(), &ctx, system)
+            .await
+            .unwrap_or(false);
+        let supplied = (!known)
+            .then(|| super::stored_expansion::supplied_code_system(&tx_resources, system, None))
+            .flatten();
+        if let Some(code_system) = supplied {
+            let version = code_system.get("version").and_then(|v| v.as_str());
+            let resp = ValidateCodeResponse {
+                result: false,
+                display: super::stored_expansion::supplied_display(code_system, &in_code),
+                system: resolved_system.clone(),
+                issues,
+                ..Default::default()
+            };
+            return Ok(build_validate_response(
+                resp,
+                Some(&in_code),
+                Some(system),
+                version,
+                None,
+                None,
+                req_path,
+            ));
         }
     }
 
@@ -4425,6 +4562,19 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
     })?;
 
     let ctx = TenantContext::system();
+
+    // A value set whose compose cannot be used is answered from the expansion
+    // it carries (and so is one that imports such a value set): its codes are
+    // those of the stored expansion, validated like an inline value set's.
+    if !is_implicit_fhir_vs_url(&url) {
+        let answered =
+            super::stored_expansion::for_validation(state.backend(), &params, &url, instance)
+                .await?;
+        if let Some((resource, plan)) = answered {
+            let value_set = InlineValueSet::answered_from_stored(resource, plan);
+            return process_inline_vs_validate_code(state, &params, &value_set).await;
+        }
+    }
 
     // tx-resource fallback for URL-based requests: when the backend has NO
     // stored ValueSet for this URL but the caller supplied one as a
