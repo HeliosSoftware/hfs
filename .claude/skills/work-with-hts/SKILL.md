@@ -120,6 +120,8 @@ Spec: <https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html> (CI build 0.1.0, sti
 
 Known limits: `$validate-code` on a VCL set expands it fully, so large sets (e.g. `(sct)<<404684003`) return 422 `too-costly` at the default `HTS_MAX_EXPANSION_SIZE` (3500); that inline path ignores `tx-resource`, version pins and `activeOnly`; an unloaded system gives 404 rather than `result=false`; include cycles give warning+empty on SQLite but `VsInvalid` on PostgreSQL. VCL is not advertised in `/metadata` (the IG `capterms.json` fixture expects exactly 12 `expansion.parameter` entries) and has no HTS UI entry yet.
 
+`$expand` counting: `expansion.total` and `count`/`offset` pages come from one list. `activeOnly=true` (also on GET, where it used to be ignored), `compose.inactive: false` and `excludeNotForUI=true` leave codes out before counting and paging; a code two includes bring in is listed once (once per version when the compose names several versions of a code system); an enumerated include does not add the children of an abstract code; a designation without a language is returned with `CodeSystem.language`. See "What an expansion counts" in `crates/hts/README.md`.
+
 ## HFS Integration
 
 Set `HFS_TERMINOLOGY_SERVER=http://localhost:8090` on HFS to enable:

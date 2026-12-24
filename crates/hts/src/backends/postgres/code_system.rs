@@ -80,6 +80,65 @@ fn lookup_cache_key(req: &LookupRequest) -> Option<String> {
     ))
 }
 
+/// The `abstract` / `inactive` flags of `codes` in the code system `system_url`.
+/// Codes with neither flag are absent from the map. One statement, whatever
+/// the number of codes.
+pub(super) async fn expansion_flags_for_codes(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    codes: &[String],
+) -> Result<std::collections::HashMap<String, ConceptExpansionFlags>, HtsError> {
+    if codes.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    // Per FHIR concept-properties IG, the standard `notSelectable` and
+    // `inactive` properties' local CodeSystem.property.code can be ANY
+    // local name (e.g. `not-selectable` with a hyphen in the
+    // tx-ecosystem `notSelectable/` fixtures). Resolve via property[].uri
+    // → local-code mapping when available; always fall back to the
+    // canonical name so a CS that never declares property[] still
+    // reports correctly. Mirrors sqlite/code_system.rs:980-1012.
+    let abstract_codes = cs_property_local_codes(client, system_url, "notSelectable").await;
+    let inactive_codes = cs_property_local_codes(client, system_url, "inactive").await;
+
+    let rows = client
+        .query(
+            "SELECT c.code, cp.property, cp.value
+             FROM concept_properties cp
+             JOIN concepts c ON c.id = cp.concept_id
+             JOIN code_systems s ON s.id = c.system_id
+             WHERE s.url = $1
+               AND c.code = ANY($2)
+               AND (
+                   (cp.property = ANY($3) AND cp.value = 'true')
+                OR (cp.property = ANY($4) AND cp.value = 'true')
+                OR (cp.property = 'status'
+                    AND cp.value IN ('retired', 'inactive'))
+               )",
+            &[&system_url, &codes, &abstract_codes, &inactive_codes],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+
+    let mut out: std::collections::HashMap<String, ConceptExpansionFlags> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let code: String = row.get(0);
+        let property: String = row.get(1);
+        // `deprecated` is intentionally excluded: per the FHIR
+        // concept-properties IG, deprecated codes are discouraged but
+        // still active (act-class expansion fixtures rely on this —
+        // deprecated codes survive `activeOnly=true` filtering).
+        let flags = out.entry(code).or_default();
+        if property == "status" || inactive_codes.iter().any(|c| c == &property) {
+            flags.inactive = true;
+        } else if abstract_codes.iter().any(|c| c == &property) {
+            flags.is_abstract = true;
+        }
+    }
+    Ok(out)
+}
+
 #[async_trait]
 impl CodeSystemOperations for PostgresTerminologyBackend {
     async fn lookup(
@@ -998,53 +1057,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .get()
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
-
-        // Per FHIR concept-properties IG, the standard `notSelectable` and
-        // `inactive` properties' local CodeSystem.property.code can be ANY
-        // local name (e.g. `not-selectable` with a hyphen in the
-        // tx-ecosystem `notSelectable/` fixtures). Resolve via property[].uri
-        // → local-code mapping when available; always fall back to the
-        // canonical name so a CS that never declares property[] still
-        // reports correctly. Mirrors sqlite/code_system.rs:980-1012.
-        let abstract_codes = cs_property_local_codes(&client, system_url, "notSelectable").await;
-        let inactive_codes = cs_property_local_codes(&client, system_url, "inactive").await;
-
-        let rows = client
-            .query(
-                "SELECT c.code, cp.property, cp.value
-                 FROM concept_properties cp
-                 JOIN concepts c ON c.id = cp.concept_id
-                 JOIN code_systems s ON s.id = c.system_id
-                 WHERE s.url = $1
-                   AND c.code = ANY($2)
-                   AND (
-                       (cp.property = ANY($3) AND cp.value = 'true')
-                    OR (cp.property = ANY($4) AND cp.value = 'true')
-                    OR (cp.property = 'status'
-                        AND cp.value IN ('retired', 'inactive'))
-                   )",
-                &[&system_url, &codes, &abstract_codes, &inactive_codes],
-            )
-            .await
-            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-        let mut out: std::collections::HashMap<String, ConceptExpansionFlags> =
-            std::collections::HashMap::new();
-        for row in rows {
-            let code: String = row.get(0);
-            let property: String = row.get(1);
-            // `deprecated` is intentionally excluded: per the FHIR
-            // concept-properties IG, deprecated codes are discouraged but
-            // still active (act-class expansion fixtures rely on this —
-            // deprecated codes survive `activeOnly=true` filtering).
-            let flags = out.entry(code).or_default();
-            if property == "status" || inactive_codes.iter().any(|c| c == &property) {
-                flags.inactive = true;
-            } else if abstract_codes.iter().any(|c| c == &property) {
-                flags.is_abstract = true;
-            }
-        }
-        Ok(out)
+        expansion_flags_for_codes(&client, system_url, codes).await
     }
 
     async fn count(

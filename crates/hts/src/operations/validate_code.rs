@@ -3960,6 +3960,8 @@ impl InlineValueSet {
                     filter: None,
                     count: None,
                     offset: None,
+                    active_only: false,
+                    exclude_not_for_ui: false,
                     max_expansion_size: Some(state.max_expansion_size),
                     persisted_expansion_limit: Some(state.max_expansion_size),
                     date: None,
