@@ -117,6 +117,16 @@ impl CompositeRow {
 /// already returns nothing. A partial row can therefore never be the reason a
 /// search does or does not match. (The SQLite backend agrees from the other
 /// direction — its grouped `HAVING` requires every queried component present.)
+///
+/// ## Groups past the row limit are dropped
+///
+/// A group becomes the cross product of its axes, so its rows are the product
+/// of the number of values on each: an instance with thousands of codings on
+/// two token components would be millions of rows from a small resource. One
+/// resource gets at most [`MAX_COMPOSITE_ROWS`] composite rows. A group whose
+/// product would take the total past that contributes none and is logged; its
+/// components are still indexed one by one, so only the composite parameter
+/// misses that instance.
 pub(crate) fn fold_composites(
     values: Vec<ExtractedValue>,
 ) -> (Vec<ExtractedValue>, Vec<CompositeRow>) {
@@ -177,6 +187,22 @@ pub(crate) fn fold_composites(
             continue;
         }
 
+        let crossed = slots
+            .iter()
+            .try_fold(1usize, |product, (_, members)| {
+                product.checked_mul(members.len())
+            })
+            .filter(|product| rows.len().saturating_add(*product) <= MAX_COMPOSITE_ROWS);
+        if crossed.is_none() {
+            tracing::warn!(
+                param = %param_name,
+                group,
+                limit = MAX_COMPOSITE_ROWS,
+                "composite group dropped: its combinations pass the composite row limit of one resource"
+            );
+            continue;
+        }
+
         // Cross the axes: start with one empty row and multiply by each axis.
         let mut partial = vec![CompositeRow {
             param_name: param_name.clone(),
@@ -200,6 +226,9 @@ pub(crate) fn fold_composites(
 
     (plain, rows)
 }
+
+/// Most composite rows [`fold_composites`] makes for one resource.
+pub(crate) const MAX_COMPOSITE_ROWS: usize = 65_536;
 
 /// Whether a token value carries neither a code nor a system, and so can be
 /// no composite axis.
@@ -668,5 +697,53 @@ mod tests {
             },
         );
         assert_eq!(row.value_reference.as_deref(), Some("Patient/1"));
+    }
+
+    fn concept_group(group: u32, codes: usize, values: usize) -> Vec<ExtractedValue> {
+        let mut members = Vec::new();
+        for n in 0..codes {
+            members.push(component(
+                "code-value-concept",
+                SearchParamType::Token,
+                token(&format!("c{n}")),
+                group,
+                1,
+            ));
+        }
+        for n in 0..values {
+            members.push(component(
+                "code-value-concept",
+                SearchParamType::Token,
+                token(&format!("v{n}")),
+                group,
+                2,
+            ));
+        }
+        members
+    }
+
+    #[test]
+    fn a_group_within_the_row_limit_is_crossed() {
+        let (_, rows) = fold_composites(concept_group(0, 256, 256));
+        assert_eq!(rows.len(), MAX_COMPOSITE_ROWS);
+    }
+
+    #[test]
+    fn a_group_past_the_row_limit_is_dropped() {
+        let (plain, rows) = fold_composites(concept_group(0, 2_500, 2_500));
+        assert!(plain.is_empty());
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn the_row_limit_is_for_all_the_groups_of_a_resource() {
+        let mut values = concept_group(0, 200, 200);
+        values.extend(concept_group(1, 200, 200));
+        values.extend(concept_group(2, 3, 2));
+        let (_, rows) = fold_composites(values);
+        let per_group = |group: i32| rows.iter().filter(|r| r.composite_group == group).count();
+        assert_eq!(per_group(0), 40_000);
+        assert_eq!(per_group(1), 0);
+        assert_eq!(per_group(2), 6);
     }
 }
