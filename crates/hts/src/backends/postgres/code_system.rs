@@ -117,9 +117,27 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
 
         let requested = RequestedProperties::new(&req.properties);
         let mut properties = fetch_properties(&client, concept_id).await?;
-        let synthesised =
+        let mut synthesised =
             fetch_synthesised_properties(&client, &system_id, &req.code, &properties, &requested)
                 .await?;
+        // The description of a parent or child is that code's display, so it
+        // follows `displayLanguage` as the display itself does. Only the ones
+        // asked for are here, so the rest costs nothing.
+        if let Some(lang) = req.display_language.as_deref()
+            && synthesised.iter().any(crate::language::names_related_code)
+        {
+            let languages = crate::language::requested_languages(Some(lang));
+            let related = fetch_related_designations(&client, &system_id, &req.code).await?;
+            for property in &mut synthesised {
+                if let Some(rows) = related.get(&property.value) {
+                    crate::language::localise_related_descriptions(
+                        std::slice::from_mut(property),
+                        &languages,
+                        rows,
+                    );
+                }
+            }
+        }
         properties.retain(|p| requested.wants(&p.code));
         properties.extend(synthesised);
 
@@ -1822,6 +1840,54 @@ async fn fetch_synthesised_properties(
     }
 
     Ok(out)
+}
+
+/// `(code, language, value)` rows of the parents and children of a concept, by
+/// code.
+type RelatedDesignations = std::collections::HashMap<String, Vec<(String, Option<String>, String)>>;
+
+/// The language-tagged designations of the parents and children of `code`, as
+/// `(code, language, value)` in stored order. Of the children, only the ones a
+/// `$lookup` lists; see `RequestedProperties::bound_children`.
+async fn fetch_related_designations(
+    client: &tokio_postgres::Client,
+    system_id: &str,
+    code: &str,
+) -> Result<RelatedDesignations, HtsError> {
+    let rows = client
+        .query(
+            "SELECT c.code, d.language, d.value
+             FROM concepts c
+             JOIN concept_designations d ON d.concept_id = c.id
+             WHERE c.system_id = $1
+               AND d.language IS NOT NULL
+               AND c.code IN (
+                   SELECT parent_code FROM concept_hierarchy
+                   WHERE system_id = $1 AND child_code = $2
+                   UNION
+                   SELECT child_code FROM (
+                       SELECT child_code FROM concept_hierarchy
+                       WHERE system_id = $1 AND parent_code = $2
+                       ORDER BY child_code
+                       LIMIT $3) AS listed)
+             ORDER BY d.id",
+            &[
+                &system_id,
+                &code,
+                &(crate::backends::MAX_LOOKUP_CHILDREN as i64),
+            ],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    let mut by_code = RelatedDesignations::new();
+    for row in rows {
+        let code: String = row.get(0);
+        by_code
+            .entry(code.clone())
+            .or_default()
+            .push((code, row.get(1), row.get(2)));
+    }
+    Ok(by_code)
 }
 
 /// Fetch all designations for a concept.

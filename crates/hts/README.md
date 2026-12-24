@@ -1242,6 +1242,17 @@ request for `de-DE` (what a browser typically sends) finds designations
 tagged `de`, and a request for `fr` accepts `fr-CA`; when an exact `es-ES`
 designation exists it is preferred over `es`/`es-MX`.
 
+In a `$lookup` answer the language applies to `display` and to the
+`description` of each `parent` and `child` property, which is the display of
+the code it names. The code system's own display stays in the answer as a
+designation in the code system's language.
+
+The `designation` parameter of `$expand` limits the designations returned
+and is a token. `urn:ietf:bcp:47|es` and the bare `es` both select the
+designations in that language, which is matched as written here (`de` does
+not select `de-CH`). `<system>|<code>` selects a designation `use`, and a
+bare code also selects that use code in any system.
+
 To import only a subset of the available languages (cutting designation
 volume and import time), pass `--languages` (or set `HTS_IMPORT_LANGUAGES`
 for the server bootstrap), e.g. `--languages de,fr-FR`. Selection follows the

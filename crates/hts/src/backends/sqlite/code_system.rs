@@ -267,13 +267,31 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             // Callers (and the tx-ecosystem IG fixtures) expect these to
             // appear alongside the stored properties when property=* or any
             // explicit filter names them, and only then are they read.
-            let synthesised = fetch_synthesised_properties(
+            let mut synthesised = fetch_synthesised_properties(
                 &conn,
                 &system_id,
                 &req.code,
                 &properties,
                 &requested,
             )?;
+            // The description of a parent or child is that code's display, so it
+            // follows `displayLanguage` as the display itself does. Only the ones
+            // asked for are here, so the rest costs nothing.
+            if let Some(lang) = req.display_language.as_deref()
+                && synthesised.iter().any(crate::language::names_related_code)
+            {
+                let languages = crate::language::requested_languages(Some(lang));
+                let related = fetch_related_designations(&conn, &system_id, &req.code)?;
+                for property in &mut synthesised {
+                    if let Some(rows) = related.get(&property.value) {
+                        crate::language::localise_related_descriptions(
+                            std::slice::from_mut(property),
+                            &languages,
+                            rows,
+                        );
+                    }
+                }
+            }
             properties.retain(|p| requested.wants(&p.code));
             properties.extend(synthesised);
 
@@ -2239,6 +2257,51 @@ fn fetch_synthesised_properties(
     Ok(out)
 }
 
+/// `(code, language, value)` rows of the parents and children of a concept, by
+/// code.
+type RelatedDesignations = std::collections::HashMap<String, Vec<(String, Option<String>, String)>>;
+
+/// The language-tagged designations of the parents and children of `code`, as
+/// `(code, language, value)` in stored order. Of the children, only the ones a
+/// `$lookup` lists; see `RequestedProperties::bound_children`.
+fn fetch_related_designations(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    code: &str,
+) -> Result<RelatedDesignations, HtsError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT c.code, d.language, d.value
+             FROM concepts c
+             JOIN concept_designations d ON d.concept_id = c.id
+             WHERE c.system_id = ?1
+               AND d.language IS NOT NULL
+               AND c.code IN (
+                   SELECT parent_code FROM concept_hierarchy
+                   WHERE system_id = ?1 AND child_code = ?2
+                   UNION
+                   SELECT child_code FROM (
+                       SELECT child_code FROM concept_hierarchy
+                       WHERE system_id = ?1 AND parent_code = ?2
+                       ORDER BY child_code
+                       LIMIT ?3) AS listed)
+             ORDER BY d.id",
+        )
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![system_id, code, crate::backends::MAX_LOOKUP_CHILDREN],
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let mut by_code = RelatedDesignations::new();
+    for row in rows {
+        let row = row.map_err(|e| HtsError::StorageError(e.to_string()))?;
+        by_code.entry(row.0.clone()).or_default().push(row);
+    }
+    Ok(by_code)
+}
+
 /// Fetch all designations for a concept.
 fn fetch_designations(
     conn: &rusqlite::Connection,
@@ -3404,6 +3467,126 @@ mod tests {
         assert_eq!(children[0].value, "CHILD_A");
         assert_eq!(children[0].description.as_deref(), Some("Child A display"));
         assert_eq!(children[1].value, "CHILD_B");
+    }
+
+    #[tokio::test]
+    async fn lookup_display_language_applies_to_parent_and_child_descriptions() {
+        let b = backend();
+        seed_synth(&b);
+        b.pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO concept_designations (concept_id, language, use_system, use_code, value)
+                 VALUES (200, 'es', NULL, NULL, 'Padre'),
+                        (200, 'de', NULL, NULL, 'Eltern'),
+                        (201, 'de', NULL, NULL, 'Mitte'),
+                        (202, 'de-CH', NULL, NULL, 'Kind A'),
+                        (203, 'es', NULL, NULL, 'Hijo B');",
+            )
+            .unwrap();
+
+        let tenant = ctx();
+        let lookup = |language: Option<&str>| {
+            b.lookup(
+                &tenant,
+                LookupRequest {
+                    system: "http://example.org/syn".into(),
+                    code: "MIDDLE".into(),
+                    display_language: language.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+        };
+        let descriptions = |resp: &LookupResponse| -> Vec<(String, Option<String>)> {
+            resp.properties
+                .iter()
+                .filter(|p| p.code == "parent" || p.code == "child")
+                .map(|p| (p.value.clone(), p.description.clone()))
+                .collect()
+        };
+
+        let german = lookup(Some("de")).await.unwrap();
+        assert_eq!(german.display.as_deref(), Some("Mitte"));
+        assert_eq!(german.default_display.as_deref(), Some("Middle display"));
+        assert_eq!(
+            descriptions(&german),
+            [
+                ("PARENT".to_string(), Some("Eltern".to_string())),
+                // A stored dialect of the language asked for.
+                ("CHILD_A".to_string(), Some("Kind A".to_string())),
+                // No German designation: the code system's display.
+                ("CHILD_B".to_string(), Some("Child B display".to_string())),
+            ]
+        );
+
+        let plain = lookup(None).await.unwrap();
+        assert_eq!(plain.display, plain.default_display);
+        assert_eq!(
+            descriptions(&plain),
+            [
+                ("PARENT".to_string(), Some("Parent display".to_string())),
+                ("CHILD_A".to_string(), Some("Child A display".to_string())),
+                ("CHILD_B".to_string(), Some("Child B display".to_string())),
+            ]
+        );
+    }
+
+    /// A related code with no display of its own is still described, when
+    /// it has a designation in the language asked for; and the designations
+    /// of related codes are not read when `property` leaves both out.
+    #[tokio::test]
+    async fn lookup_display_language_describes_related_codes_without_a_display() {
+        let b = backend();
+        b.pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO code_systems
+                     (id, url, version, name, status, content, created_at, updated_at)
+                 VALUES ('cs-nd', 'http://example.org/no-display', '1.0', 'No display',
+                         'active', 'complete', '2024-01-01', '2024-01-01');
+                 INSERT INTO concepts (id, system_id, code, display, definition)
+                 VALUES (300, 'cs-nd', 'TOP', NULL, NULL),
+                        (301, 'cs-nd', 'KID', NULL, NULL);
+                 INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                 VALUES ('cs-nd', 'TOP', 'KID');
+                 INSERT INTO concept_designations (concept_id, language, use_system, use_code, value)
+                 VALUES (301, 'de', NULL, NULL, 'Kind');",
+            )
+            .unwrap();
+
+        let tenant = ctx();
+        let lookup = |language: &str, properties: &[&str]| {
+            b.lookup(
+                &tenant,
+                LookupRequest {
+                    system: "http://example.org/no-display".into(),
+                    code: "TOP".into(),
+                    display_language: Some(language.into()),
+                    properties: properties.iter().map(|p| p.to_string()).collect(),
+                    ..Default::default()
+                },
+            )
+        };
+        let child = |resp: &LookupResponse| {
+            resp.properties
+                .iter()
+                .find(|p| p.code == "child")
+                .map(|p| p.description.clone())
+        };
+
+        let german = lookup("de", &[]).await.unwrap();
+        assert_eq!(german.display, None);
+        assert_eq!(german.default_display, None);
+        assert_eq!(child(&german), Some(Some("Kind".to_string())));
+        // A list: the first language the child has a designation in.
+        let listed = lookup("fr, de;q=0.5", &["child"]).await.unwrap();
+        assert_eq!(child(&listed), Some(Some("Kind".to_string())));
+        assert_eq!(child(&lookup("fr", &[]).await.unwrap()), Some(None));
+        // `inactive` is synthesised with the related codes, which are then
+        // filtered out.
+        assert_eq!(child(&lookup("de", &["inactive"]).await.unwrap()), None);
     }
 
     #[tokio::test]
