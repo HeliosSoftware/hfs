@@ -800,7 +800,7 @@ impl EvaluationContext {
             unresolved_identifier_policy: self.unresolved_identifier_policy,
             current_aggregate_total: self.current_aggregate_total.clone(),
             current_index: self.current_index, // Inherit current index from parent
-            trace_outputs: Arc::new(Mutex::new(Vec::new())), // New trace outputs for child
+            trace_outputs: Arc::clone(&self.trace_outputs), // Share trace outputs with child
             // The parent link exists for `lookup_variable`, which walks only
             // `variables` up the chain — so it carries the variable chain and
             // not a second deep copy of `this`. A child is created for every
@@ -815,6 +815,16 @@ impl EvaluationContext {
             root_record: self.root_record.clone(),
             resolution_full_urls: Arc::clone(&self.resolution_full_urls),
             local_base_url: self.local_base_url.clone(),
+        }
+    }
+
+    /// A copy of this context for a step of the same evaluation: what `trace()`
+    /// records in it reaches this context too. `Clone` gives the copy a list of
+    /// its own instead, for a caller that evaluates separately on each copy.
+    pub(crate) fn clone_for_evaluation(&self) -> EvaluationContext {
+        EvaluationContext {
+            trace_outputs: Arc::clone(&self.trace_outputs),
+            ..self.clone()
         }
     }
 
@@ -1251,12 +1261,15 @@ fn evaluate_unbudgeted(
                 // If no current_item and we have resources, pass the resource as current_item
                 if current_item.is_none() && !context.resources.is_empty() {
                     let resource = context.root_resource_value();
-                    let (result, _updated_context) =
-                        evaluate_with_context(expr, context.clone(), Some(resource.as_ref()))?;
+                    let (result, _updated_context) = evaluate_with_context(
+                        expr,
+                        context.clone_for_evaluation(),
+                        Some(resource.as_ref()),
+                    )?;
                     return Ok(result);
                 } else {
                     let (result, _updated_context) =
-                        evaluate_with_context(expr, context.clone(), current_item)?;
+                        evaluate_with_context(expr, context.clone_for_evaluation(), current_item)?;
                     return Ok(result);
                 }
             }
@@ -3431,8 +3444,11 @@ fn evaluate_where_with_context(
         child_context.current_index = Some(index);
 
         // Evaluate criteria with child context
-        let (criteria_result, _updated_child) =
-            evaluate_with_context(criteria_expr, child_context.clone(), Some(item))?;
+        let (criteria_result, _updated_child) = evaluate_with_context(
+            criteria_expr,
+            child_context.clone_for_evaluation(),
+            Some(item),
+        )?;
         crate::work_budget::release_to(held);
         // Note: For now we don't merge contexts from each iteration
         // This is a limitation but matches the current where() behavior
@@ -3588,8 +3604,11 @@ fn evaluate_select_with_context(
     } else {
         for item in items_to_project {
             // Evaluate projection with child context
-            let (projection_result, _updated_child) =
-                evaluate_with_context(projection_expr, child_context.clone(), Some(&item))?;
+            let (projection_result, _updated_child) = evaluate_with_context(
+                projection_expr,
+                child_context.clone_for_evaluation(),
+                Some(&item),
+            )?;
             // Note: For now we don't merge contexts from each iteration
             // This is a limitation but matches the current select() behavior
             if let EvaluationResult::Collection {
