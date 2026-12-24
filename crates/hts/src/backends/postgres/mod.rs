@@ -5,6 +5,7 @@
 
 pub mod schema;
 
+mod closure_table;
 mod code_system;
 mod concept_map;
 pub(crate) mod resource_identity;
@@ -314,6 +315,10 @@ pub struct PostgresTerminologyBackend {
     /// `$translate` response memo — CM01/CM02 hot paths repeat the same
     /// (system, code, target) tuples across pool entries.
     pub(super) translate_response_cache: TranslateResponseCache,
+    /// The stored global CodeSystem supplements
+    /// (`CodeSystemOperations::global_supplements`), asked for on every
+    /// `$lookup`, `$expand` and `$validate-code`.
+    pub(super) global_supplements_cache: Arc<RwLock<Option<crate::traits::GlobalSupplements>>>,
 }
 
 impl PostgresTerminologyBackend {
@@ -376,6 +381,7 @@ impl PostgresTerminologyBackend {
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
             subsumes_response_cache: Arc::new(RwLock::new(HashMap::new())),
             translate_response_cache: Arc::new(RwLock::new(HashMap::new())),
+            global_supplements_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -630,7 +636,12 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             cs_resolved_meta_cache,
             subsumes_response_cache,
             translate_response_cache,
+            global_supplements_cache,
         } = self;
+
+        if let Ok(mut guard) = global_supplements_cache.write() {
+            *guard = None;
+        }
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
         // cache is already unusable, and failing a write because some unrelated

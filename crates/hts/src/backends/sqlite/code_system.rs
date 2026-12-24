@@ -368,6 +368,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             // BCP-47-aware (RFC 4647 Lookup): an exact tag wins, then a
             // stored dialect of the requested tag (`de` → `de-CH`), then
             // truncations of the requested tag (`de-DE` → `de`).
+            let default_display = display.clone();
             let display = if let Some(lang) = req.display_language.as_deref() {
                 crate::language::best_lang_match_index(
                     lang,
@@ -397,6 +398,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 name: cs_name,
                 version: cs_version,
                 display,
+                default_display,
                 definition,
                 properties,
                 designations,
@@ -564,6 +566,11 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                             req.code, system
                         ),
                     };
+                    // The message id says whether the text names a version.
+                    let unknown_code_id = match cs_version_str {
+                        Some(_) => "Unknown_Code_in_Version",
+                        None => "Unknown_Code_in",
+                    };
                     return Ok(ValidateCodeResponse {
                         result: false,
                         message: Some(text.clone()),
@@ -578,7 +585,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                             text,
                             expression: Some("Coding.code".into()),
                             location: None,
-                            message_id: Some("Unknown_Code_in_Version".into()),
+                            message_id: Some(unknown_code_id.into()),
                         }],
                         caused_by_unknown_system: None,
                         concept_status: None,
@@ -1389,21 +1396,85 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             if content != "supplement" {
                 return Ok(None);
             }
-            let target_url = match target {
-                Some(t) => t,
-                None => return Ok(None),
+            let Some(target) = target else {
+                return Ok(None);
             };
-            let supplement_canonical = match version {
-                Some(v) => format!("{supplement_url}|{v}"),
-                None => supplement_url.clone(),
-            };
-            Ok(Some(SupplementInfo {
-                target_url,
-                supplement_canonical,
-            }))
+            Ok(Some(SupplementInfo::from_canonical(
+                &target,
+                &supplement_url,
+                version.as_deref(),
+            )))
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
+    async fn global_supplements(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<crate::traits::GlobalSupplements, HtsError> {
+        if let Ok(read) = self.global_supplements_cache.read() {
+            if let Some(cached) = read.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+        let pool = self.pool().clone();
+        let found = super::request_blocking(move || -> Result<Vec<SupplementInfo>, HtsError> {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            // `content = 'supplement'` is tested first, so `resource_json` is
+            // only parsed for the supplements. Rows of one URL come in the
+            // server's order of preference, and only the first is kept.
+            let sql = format!(
+                "SELECT url, version, json_extract(resource_json, '$.supplements') \
+                 FROM code_systems \
+                 WHERE content = 'supplement' \
+                   AND EXISTS ( \
+                       SELECT 1 FROM json_each(code_systems.resource_json, '$.extension') e \
+                       WHERE json_extract(e.value, '$.url') = ?1 \
+                         AND json_extract(e.value, '$.valueBoolean') = 1) \
+                 ORDER BY url, {}",
+                crate::backends::cs_precedence_order_by("code_systems")
+            );
+            let mut stmt = conn
+                .prepare_cached(&sql)
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![crate::traits::SUPPLEMENT_GLOBAL_EXTENSION_URL],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            let mut out: Vec<SupplementInfo> = Vec::new();
+            for r in rows {
+                let (url, version, target) =
+                    r.map_err(|e| HtsError::StorageError(e.to_string()))?;
+                let Some(target) = target else { continue };
+                if out.last().is_some_and(|prev| prev.supplement_url() == url) {
+                    continue;
+                }
+                out.push(SupplementInfo::from_canonical(
+                    &target,
+                    &url,
+                    version.as_deref(),
+                ));
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
+        let found = std::sync::Arc::new(found);
+        if let Ok(mut w) = self.global_supplements_cache.write() {
+            *w = Some(found.clone());
+        }
+        Ok(found)
     }
 
     async fn supplement_designations(
@@ -1485,6 +1556,74 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     value,
                     source: Some(source),
                 });
+            }
+            drop(stmt);
+
+            // A display the supplement gives a concept is a designation too:
+            // a display of the code in the language of the supplement
+            // (`CodeSystem.language`, which a supplement may leave out). It
+            // goes before the supplement's designations for the code.
+            let sql = format!(
+                "SELECT c.code, c.display, s.id, s.url, s.version
+                 FROM concepts c
+                 JOIN code_systems s ON s.id = c.system_id
+                 WHERE s.url IN ({url_ph})
+                   AND s.content = 'supplement'
+                   AND c.code IN ({code_ph})
+                   AND c.display IS NOT NULL AND c.display <> ''",
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            let rows = stmt
+                .query_map(params.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            // The language is read from `resource_json` once per supplement,
+            // and only for supplements that do give one of the codes a display.
+            let mut languages: std::collections::HashMap<String, Option<String>> =
+                std::collections::HashMap::new();
+            for r in rows {
+                let (code, display, supp_id, supp_url, supp_ver) =
+                    r.map_err(|e| HtsError::StorageError(e.to_string()))?;
+                let language = match languages.get(&supp_id) {
+                    Some(l) => l.clone(),
+                    None => {
+                        let l: Option<String> = conn
+                            .query_row(
+                                "SELECT json_extract(resource_json, '$.language') \
+                                 FROM code_systems WHERE id = ?1",
+                                rusqlite::params![supp_id],
+                                |row| row.get::<_, Option<String>>(0),
+                            )
+                            .optional()
+                            .map_err(|e| HtsError::StorageError(e.to_string()))?
+                            .flatten();
+                        languages.insert(supp_id, l.clone());
+                        l
+                    }
+                };
+                let source = match supp_ver {
+                    Some(v) => format!("{supp_url}|{v}"),
+                    None => supp_url,
+                };
+                out.entry(code).or_default().insert(
+                    0,
+                    ConceptDesignation {
+                        language,
+                        use_system: None,
+                        use_code: None,
+                        value: display,
+                        source: Some(source),
+                    },
+                );
             }
             Ok(out)
         })
