@@ -1036,6 +1036,11 @@ for, and `count` / `offset` page through that same list:
   left out stay, at the level where it stood.
 - A designation that states no language is returned with the language of its
   code system (`CodeSystem.language`), when the code system has one.
+- `activeOnly` and `excludeNotForUI` are read from a GET query string as well
+  as from a POST `Parameters` body (`activeOnly=true` on a GET used to be
+  ignored).
+- A value set that names more than one version of a code system lists a code
+  once per version, paged or not.
 
 The first restricted request for a value set reads the flags of all its
 codes once; the restricted list is then kept in memory next to the

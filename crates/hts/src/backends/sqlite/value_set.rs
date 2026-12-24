@@ -356,8 +356,17 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         // memory — no pool connection acquired, no thread switch.  This
         // eliminates spawn_blocking / r2d2 pool contention for hot EX06-style
         // repeated inline-compose queries.
+        //
+        // Neither this index nor the `implicit_expansion_cache` table behind it
+        // records a code system version (the table's key is
+        // `(url, system_url, code)`), so a compose that names more than one
+        // version of a code system is never kept in or read from either: it
+        // would come back with one row per code and no version.
         if let Some(ref vs) = req.value_set {
-            if req.filter.is_none() && req.hierarchical != Some(true) {
+            if req.filter.is_none()
+                && req.hierarchical != Some(true)
+                && !compose_value_has_multi_version_pins(&vs["compose"])
+            {
                 let compose_cache_key = {
                     let compose = &vs["compose"];
                     let base = format!(
@@ -647,15 +656,20 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     let cache_key =
                         format!("inline-compose:{}", compose_cache_hash(compose_str.as_bytes()));
 
-                    let exists_in_cache: bool = conn
-                        .query_row(
-                            "SELECT EXISTS(\
+                    // The cache has no version column: a compose with two
+                    // versions of a code system is neither read from it nor
+                    // written to it (see the hot path above).
+                    let versionless_cache_ok = !compose_value_has_multi_version_pins(compose);
+                    let exists_in_cache: bool = versionless_cache_ok
+                        && conn
+                            .query_row(
+                                "SELECT EXISTS(\
                                  SELECT 1 FROM implicit_expansion_cache \
                                  WHERE url = ?1 LIMIT 1)",
-                            [&cache_key],
-                            |r| r.get(0),
-                        )
-                        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+                                [&cache_key],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
                     // When the cache is warm and we have a bounded request with no text
                     // filter, serve the page directly via SQL rather than loading every
@@ -812,7 +826,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         // resources — otherwise the cache key (compose hash)
                         // would not encode those supplemental resources and a
                         // later request without them could hit the wrong row.
-                        let safe_to_cache = warnings.is_empty()
+                        let safe_to_cache = versionless_cache_ok
+                            && warnings.is_empty()
                             && inline_ctx.request.contained_count == 0
                             && inline_ctx.request.tx_value_sets.count == 0;
                         if safe_to_cache && restriction.any() {
@@ -5847,6 +5862,14 @@ fn compose_page_fast(
         None => return Ok(None),
     };
 
+    // The page built here carries no code system version, so it cannot tell
+    // two versions of one code apart. A compose that names more than one
+    // version of a code system takes the general path, which keeps a code of
+    // each version, so that a paged request lists what an unpaged one does.
+    if compose_has_multi_version_pins(compose_json) {
+        return Ok(None);
+    }
+
     let includes = match compose["include"].as_array() {
         Some(a) if !a.is_empty() => a,
         _ => return Ok(None),
@@ -5883,7 +5906,8 @@ fn compose_page_fast(
         }
     }
 
-    // A code listed by two includes is in the expansion once.
+    // A code listed by two includes is in the expansion once. (One version
+    // per code system here: see the check above.)
     {
         let mut seen: HashSet<(String, String)> = HashSet::with_capacity(all_triples.len());
         all_triples.retain(|(sys, code, _)| seen.insert((sys.clone(), code.clone())));
@@ -7017,10 +7041,14 @@ fn compose_has_multi_version_pins(compose_json: Option<&str>) -> bool {
         Some(s) => s,
         None => return false,
     };
-    let compose: serde_json::Value = match serde_json::from_str(cj) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
+    match serde_json::from_str::<serde_json::Value>(cj) {
+        Ok(compose) => compose_value_has_multi_version_pins(&compose),
+        Err(_) => false,
+    }
+}
+
+/// [`compose_has_multi_version_pins`] for a parsed compose.
+fn compose_value_has_multi_version_pins(compose: &serde_json::Value) -> bool {
     let mut by_system: std::collections::HashMap<String, std::collections::HashSet<String>> =
         std::collections::HashMap::new();
     for key in ["include", "exclude"] {

@@ -52,6 +52,30 @@ fn bundle(base: &str) -> String {
         }})
     };
     let is_a_c = json!([{"property": "concept", "op": "is-a", "value": "c"}]);
+    // Two versions of a second code system: `x` and the abstract `z` in both,
+    // `y` only in the second.
+    let versioned = format!("{base}/versioned");
+    let versioned_cs = |version: &str, codes: &[&str]| {
+        let mut concepts: Vec<Value> = codes
+            .iter()
+            .map(|code| json!({"code": code, "display": format!("{code} of {version}")}))
+            .collect();
+        concepts.push(json!({"code": "z", "display": "Abstract",
+            "property": [{"code": "notSelectable", "valueBoolean": true}]}));
+        json!({"resource": {
+            "resourceType": "CodeSystem",
+            "id": format!("{}-versioned-{version}", base.rsplit('/').next().unwrap_or("cs")),
+            "url": versioned,
+            "version": version,
+            "name": "VersionedCS",
+            "status": "active",
+            "caseSensitive": true,
+            "content": "complete",
+            "property": [{"code": "notSelectable",
+                "uri": "http://hl7.org/fhir/concept-properties#notSelectable", "type": "boolean"}],
+            "concept": concepts,
+        }})
+    };
     json!({
         "resourceType": "Bundle",
         "type": "collection",
@@ -101,6 +125,14 @@ fn bundle(base: &str) -> String {
                 "include": [{"system": cs}],
                 "exclude": [{"system": cs, "concept": [{"code": "c1"}]}]})),
             value_set("active-compose", json!({"inactive": false, "include": [{"system": cs}]})),
+            versioned_cs("1", &["x"]),
+            versioned_cs("2", &["x", "y"]),
+            value_set("two-versions", json!({"include": [
+                {"system": versioned, "version": "1", "concept": [{"code": "x"}]},
+                {"system": versioned, "version": "2", "concept": [{"code": "x"}, {"code": "y"}]}]})),
+            value_set("with-and-without-version", json!({"include": [
+                {"system": versioned, "concept": [{"code": "x"}]},
+                {"system": versioned, "version": "1", "concept": [{"code": "x"}]}]})),
         ]
     })
     .to_string()
@@ -120,8 +152,14 @@ struct Ask<'a> {
 }
 
 async fn expand(app: &impl App, base: &str, ask: Ask<'_>) -> Value {
+    let source = json!({"name": "url", "valueUri": format!("{base}/vs-{}", ask.id)});
+    expand_source(app, source, ask).await
+}
+
+/// `$expand` of the value set `source` names: a `url` or a `valueSet` parameter.
+async fn expand_source(app: &impl App, source: Value, ask: Ask<'_>) -> Value {
     let mut params = vec![
-        json!({"name": "url", "valueUri": format!("{base}/vs-{}", ask.id)}),
+        source,
         json!({"name": "excludeNested", "valueBoolean": !ask.nested}),
     ];
     if ask.active_only {
@@ -380,7 +418,126 @@ async fn a_designation_without_a_language_has_the_code_system_language(app: &imp
     );
 }
 
+/// The top-level entries of an expansion as `(code, version)`, sorted.
+fn versioned_codes(answer: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = answer["expansion"]["contains"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            (
+                c["code"].as_str().unwrap_or_default().to_string(),
+                c["version"].as_str().unwrap_or("<none>").to_string(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter()
+        .map(|(code, version)| (code.to_string(), version.to_string()))
+        .collect()
+}
+
+/// A code of two versions of a code system is two entries, and a page of the
+/// expansion lists what the whole expansion lists.
+async fn a_page_keeps_each_version_of_a_code(app: &impl App, base: &str) {
+    for _round in 0..2 {
+        let whole = expand(
+            app,
+            base,
+            Ask {
+                id: "two-versions",
+                ..Ask::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            versioned_codes(&whole),
+            pairs(&[("x", "1"), ("x", "2"), ("y", "2")])
+        );
+        assert_eq!(total(&whole), Some(3));
+
+        for id in ["two-versions", "with-and-without-version"] {
+            let ask = Ask {
+                id,
+                ..Ask::default()
+            };
+            let whole = expand(app, base, ask).await;
+            let page = expand(
+                app,
+                base,
+                Ask {
+                    count: Some(5),
+                    ..ask
+                },
+            )
+            .await;
+            assert_eq!(codes(&page), codes(&whole), "page of {id}");
+            assert_eq!(total(&page), total(&whole), "total of the page of {id}");
+            assert_eq!(total(&whole), Some(codes(&whole).len() as u64), "{id}");
+        }
+    }
+}
+
+/// An inline value set over two versions of a code system keeps both, with
+/// their versions, when a restricted request follows a plain one.
+async fn a_restricted_inline_expansion_keeps_each_version(app: &impl App, base: &str) {
+    let versioned = format!("{base}/versioned");
+    let source = || {
+        json!({"name": "valueSet", "resource": {
+            "resourceType": "ValueSet",
+            "status": "active",
+            "compose": {"include": [
+                {"system": versioned, "version": "1"},
+                {"system": versioned, "version": "2"}]},
+        }})
+    };
+    let everything = pairs(&[("x", "1"), ("x", "2"), ("y", "2"), ("z", "1"), ("z", "2")]);
+    let selectable = pairs(&[("x", "1"), ("x", "2"), ("y", "2")]);
+    for round in 0..2 {
+        let plain = expand_source(app, source(), Ask::default()).await;
+        assert_eq!(versioned_codes(&plain), everything, "plain, round {round}");
+        assert_eq!(total(&plain), Some(5), "plain, round {round}");
+
+        let restricted = Ask {
+            exclude_not_for_ui: true,
+            ..Ask::default()
+        };
+        let answer = expand_source(app, source(), restricted).await;
+        assert_eq!(
+            versioned_codes(&answer),
+            selectable,
+            "restricted, round {round}"
+        );
+        assert_eq!(total(&answer), Some(3), "restricted, round {round}");
+
+        let page = expand_source(
+            app,
+            source(),
+            Ask {
+                count: Some(2),
+                offset: Some(1),
+                ..restricted
+            },
+        )
+        .await;
+        assert_eq!(versioned_codes(&page).len(), 2, "page, round {round}");
+        assert!(
+            versioned_codes(&page)
+                .iter()
+                .all(|c| selectable.contains(c)),
+            "page, round {round}: {page}"
+        );
+        assert_eq!(total(&page), Some(3), "page, round {round}");
+    }
+}
+
 async fn check_all(app: &impl App, base: &str) {
+    a_page_keeps_each_version_of_a_code(app, base).await;
+    a_restricted_inline_expansion_keeps_each_version(app, base).await;
     totals_and_pages_agree(app, base).await;
     a_tree_keeps_the_children_of_a_code_left_out(app, base).await;
     a_designation_without_a_language_has_the_code_system_language(app, base).await;

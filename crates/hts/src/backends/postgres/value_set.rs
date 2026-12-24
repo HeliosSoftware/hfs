@@ -5707,6 +5707,14 @@ async fn compose_page_fast_pg(
         None => return Ok(None),
     };
 
+    // The page built here carries no code system version, so it cannot tell
+    // two versions of one code apart. A compose that names more than one
+    // version of a code system takes the general path, which keeps a code of
+    // each version, so that a paged request lists what an unpaged one does.
+    if compose_has_multi_version_pins(compose_json) {
+        return Ok(None);
+    }
+
     let includes = match compose["include"].as_array() {
         Some(a) if !a.is_empty() => a,
         _ => return Ok(None),
@@ -5756,7 +5764,8 @@ async fn compose_page_fast_pg(
         }
     }
 
-    // A code listed by two includes is in the expansion once.
+    // A code listed by two includes is in the expansion once. (One version
+    // per code system here: see the check above.)
     {
         let mut seen: HashSet<(String, String)> = HashSet::with_capacity(all_triples.len());
         all_triples.retain(|(sys, code, _)| seen.insert((sys.clone(), code.clone())));
