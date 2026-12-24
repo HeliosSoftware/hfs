@@ -393,6 +393,29 @@ mod tests {
         });
     }
 
+    /// A request handler leaves a parse well under the 1.5 MiB that the `dom-3`
+    /// invariant needs in an unoptimized build: the validator's first parse of
+    /// it overflowed the 2 MiB thread of a `$meta-add` and aborted the process.
+    #[test]
+    fn an_inline_parse_does_not_need_the_callers_stack() {
+        const DOM_3: &str = "contained.where((('#'+id in (%resource.descendants().reference \
+            | %resource.descendants().as(canonical) | %resource.descendants().as(uri) \
+            | %resource.descendants().as(url))) or descendants().where(reference = '#').exists() \
+            or descendants().where(as(canonical) = '#').exists() \
+            or descendants().where(as(canonical) = '#').exists()).not())\
+            .trace('unmatched', id).empty()";
+        on_stack(256 * 1024, || {
+            let nested = (0..=crate::INLINE_PARSE_DEPTH)
+                .map(|depth| format!("{}a.b = 1{}", "(".repeat(depth), ")".repeat(depth)));
+            for expression in nested.chain([DOM_3.to_string()]) {
+                assert!(scan_depths(&expression).0 <= crate::INLINE_PARSE_DEPTH);
+                parse_expression(&expression).expect("valid FHIRPath");
+                parse_expression_diagnostics(&expression).expect("valid FHIRPath");
+                parse_expression_spanned(&expression).expect("valid FHIRPath");
+            }
+        });
+    }
+
     #[test]
     fn a_long_chain_inside_an_index_or_an_argument_parses_in_constant_stack() {
         const CHAIN: usize = 50_000;
