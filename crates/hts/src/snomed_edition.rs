@@ -37,10 +37,12 @@ static DEFAULT_EDITION: OnceLock<String> = OnceLock::new();
 /// Modules that identify a published edition other than the International one.
 ///
 /// The ids are the default modules in the `codesystem.config.*` entries of
-/// SNOMED International's Snowstorm server. The list only settles cases the
-/// module dependencies leave open (see [`candidate_editions`]); an edition
-/// that is missing here is still detected. Raise [`DETECTION_REVISION`] when
-/// the list changes.
+/// SNOMED International's Snowstorm server, plus the module of the Spanish
+/// release package. The list settles cases the module dependencies leave open
+/// (see [`candidate_editions`]), and names the modules whose short-format id
+/// looks like one of the International Edition. Any other edition that is
+/// missing here is still detected. Raise [`DETECTION_REVISION`] when the list
+/// changes.
 const PUBLISHED_EDITIONS: &[&str] = &[
     "11000221109",        // Argentina
     "11000234105",        // Austria
@@ -55,6 +57,7 @@ const PUBLISHED_EDITIONS: &[&str] = &[
     "554471000005108",    // Denmark
     "11000181102",        // Estonia
     "449081005",          // Spanish Edition (SNOMED International)
+    "450829007",          // Spanish extension package (SNOMED International)
     "900000001000122104", // Spain, national
     "11000229106",        // Finland
     "11000315107",        // France
@@ -78,7 +81,7 @@ const PUBLISHED_EDITIONS: &[&str] = &[
 /// next startup check whether unchanged archives are stored under the edition
 /// the new rules detect. Raise it with every change that can give an archive
 /// another edition.
-pub const DETECTION_REVISION: u32 = 1;
+pub const DETECTION_REVISION: u32 = 2;
 
 /// A SNOMED CT edition, and optionally one release of it, parsed from a
 /// version URI.
@@ -123,10 +126,21 @@ pub(crate) fn is_published_edition(module: &str) -> bool {
 }
 
 /// `true` when the module belongs to an extension, not to the International
-/// Edition. The Spanish Edition's module has a short-format id, so the
-/// namespace alone does not tell.
+/// Edition. The Spanish modules have short-format ids, so the namespace alone
+/// does not tell.
 pub(crate) fn is_extension_module(module: &str) -> bool {
     has_extension_namespace(module) || is_published_edition(module)
+}
+
+/// The edition that an extension forms together with its base release: the
+/// one of the extension's module. The Spanish package differs: its content is
+/// in module 450829007, a child of the module 449081005 under which SNOMED
+/// International documents the Spanish Edition.
+pub(crate) fn edition_with_base(extension: &str) -> &str {
+    match extension {
+        "450829007" => "449081005",
+        module => module,
+    }
 }
 
 /// The content of a Module Dependency reference set: each module of a
@@ -531,6 +545,30 @@ mod tests {
         assert!(!is_extension_module(INTERNATIONAL_EDITION));
         assert_eq!(namespace("731000124108"), Some("1000124"));
         assert_eq!(namespace("449081005"), None);
+    }
+
+    /// Ties the list of published editions to the detection revision (#4086):
+    /// the bootstrap ledger checks imported archives again only when the
+    /// revision changes.
+    #[test]
+    fn a_changed_edition_list_raises_the_detection_revision() {
+        use sha2::{Digest, Sha256};
+
+        // DETECTION_REVISION, and the SHA-256 of the sorted list it stands for.
+        const PINNED: (u32, &str) = (
+            2,
+            "e9407e93f5ae300970bb30b66e67041086c05cfe2f9e945e834643bddf048c17",
+        );
+
+        let sorted: BTreeSet<&str> = PUBLISHED_EDITIONS.iter().copied().collect();
+        let list = sorted.into_iter().collect::<Vec<_>>().join(",");
+        let digest = format!("{:x}", Sha256::digest(list));
+        assert_eq!(
+            (DETECTION_REVISION, digest.as_str()),
+            PINNED,
+            "PUBLISHED_EDITIONS or DETECTION_REVISION changed. When the list changed, raise \
+             DETECTION_REVISION too, then pin both new values here"
+        );
     }
 
     #[test]
