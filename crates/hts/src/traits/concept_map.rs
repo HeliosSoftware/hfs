@@ -1,7 +1,7 @@
 //! Trait definition for FHIR ConceptMap operations.
 //!
 //! Backends implement [`ConceptMapOperations`] to provide concept translation
-//! (`$translate`) and transitive closure computation (`$closure`).
+//! (`$translate`) and closure table maintenance (`$closure`).
 #![allow(dead_code)]
 
 use async_trait::async_trait;
@@ -43,11 +43,17 @@ pub trait ConceptMapOperations: Send + Sync {
         req: TranslateRequest,
     ) -> Result<TranslateResponse, HtsError>;
 
-    /// Compute the transitive closure for a set of concepts.
+    /// Answer one call on a named closure table the backend stores:
+    /// initialise it, add concepts to it, resynchronise from a version, or
+    /// dispose of it (see [`ClosureRequest`]).
     ///
-    /// Returns a ConceptMap, which serializes as the FHIR resource,
-    /// representing the set of relationships discovered through hierarchy
-    /// traversal.
+    /// Returns a ConceptMap, which serializes as the FHIR resource, holding
+    /// the entries the call returns, each a narrower code with a code that
+    /// subsumes it, and the table's version after the call.
+    ///
+    /// Returns [`HtsError::NotFound`] for an add or a resync on a table that
+    /// was not initialised, [`HtsError::InvalidRequest`] for parameters that
+    /// do not go together, and [`HtsError::TooCostly`] past a size limit.
     async fn closure(
         &self,
         ctx: &TenantContext,

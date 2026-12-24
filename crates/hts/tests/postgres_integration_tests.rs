@@ -2058,99 +2058,80 @@ async fn translate_code_only_no_system() {
     assert!(!resp.matches.is_empty());
 }
 
-#[tokio::test]
-async fn closure_empty_input_returns_empty_map() {
-    let backend = fresh_backend().await;
-
-    let resp = ConceptMapOperations::closure(
-        &backend,
-        &ctx(),
-        ClosureRequest {
-            name: "empty-closure".into(),
-            concept: vec![],
-            version: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    let groups = resp
-        .concept_map
-        .as_ref()
-        .map(|cm| cm.group.len())
-        .unwrap_or(0);
-    assert_eq!(groups, 0, "Empty input should produce no groups");
+/// The entries of a `$closure` answer as (version, [(narrower, [broader…])…]).
+fn closure_entries(
+    resp: &helios_hts::types::ClosureResponse,
+    system: &str,
+) -> (u64, Vec<(String, Vec<String>)>) {
+    use helios_hts::types::CLOSURE_RELATION;
+    let map = serde_json::to_value(&resp.concept_map).unwrap();
+    assert_eq!(map["version"], resp.version.to_string());
+    let groups = map["group"].as_array().cloned().unwrap_or_default();
+    assert!(groups.len() <= 1, "{map}");
+    let elements = groups
+        .first()
+        .map(|group| {
+            assert_eq!(group["source"], system);
+            assert_eq!(group["target"], system);
+            group["element"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|element| {
+                    let targets = element["target"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|target| {
+                            assert_eq!(target[CLOSURE_RELATION.0], CLOSURE_RELATION.1);
+                            target["code"].as_str().unwrap().to_string()
+                        })
+                        .collect();
+                    (element["code"].as_str().unwrap().to_string(), targets)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (resp.version, elements)
 }
 
-#[tokio::test]
-async fn closure_unrelated_codes_produce_no_pairs() {
-    let backend = fresh_backend().await;
-    let (base, uid) = test_ctx!("cl-unrelated");
+/// `$closure` entries as written in a test: (narrower, [broader…]).
+type ClosurePairs<'a> = &'a [(&'a str, &'a [&'a str])];
 
+fn closure_pairs(pairs: ClosurePairs<'_>) -> Vec<(String, Vec<String>)> {
+    pairs
+        .iter()
+        .map(|(code, targets)| {
+            (
+                code.to_string(),
+                targets.iter().map(|t| t.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+fn closure_adding(name: &str, system: &str, codes: &[&str]) -> ClosureRequest {
+    ClosureRequest {
+        name: name.into(),
+        concept: codes
+            .iter()
+            .map(|code| CodingConcept {
+                system: system.into(),
+                code: (*code).into(),
+                display: None,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Imports the code system `{base}cs`: A > B > C, and D on its own.
+async fn seed_closure_hierarchy(backend: &PostgresTerminologyBackend, base: &str, uid: &str) {
     let bundle = serde_json::json!({
         "resourceType": "Bundle", "type": "collection",
         "entry": [{"resource": {
             "resourceType": "CodeSystem", "id": format!("cs-{uid}"),
-            "url": format!("{base}cs"), "name": "CLCS",
-            "status": "active", "content": "complete",
-            "concept": [
-                {"code": "A", "display": "A"},
-                {"code": "B", "display": "B"}
-            ]
-        }}]
-    });
-    backend
-        .import_bundle(&ctx(), &serde_json::to_vec(&bundle).unwrap())
-        .await
-        .unwrap();
-
-    let resp = ConceptMapOperations::closure(
-        &backend,
-        &ctx(),
-        ClosureRequest {
-            name: "unrelated-closure".into(),
-            concept: vec![
-                CodingConcept {
-                    system: format!("{base}cs"),
-                    code: "A".into(),
-                    display: None,
-                },
-                CodingConcept {
-                    system: format!("{base}cs"),
-                    code: "B".into(),
-                    display: None,
-                },
-            ],
-            version: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    let groups = resp
-        .concept_map
-        .as_ref()
-        .map(|cm| cm.group.len())
-        .unwrap_or(0);
-    assert_eq!(
-        groups, 0,
-        "Unrelated codes should produce no hierarchy pairs"
-    );
-}
-
-/// A -> B -> C plus an unrelated D: every ancestor lists its descendants among
-/// the input codes, in input order, and a code sent twice is paired once.
-#[tokio::test]
-async fn closure_three_level_hierarchy_pairs_each_code_once() {
-    let backend = fresh_backend().await;
-    let (base, uid) = test_ctx!("cl-hier");
-    let system = format!("{base}cs");
-
-    let bundle = serde_json::json!({
-        "resourceType": "Bundle", "type": "collection",
-        "entry": [{"resource": {
-            "resourceType": "CodeSystem", "id": format!("cs-{uid}"),
-            "url": system, "name": "CLHier",
+            "url": format!("{base}cs"), "name": "CLHier",
             "status": "active", "content": "complete",
             "hierarchyMeaning": "is-a",
             "concept": [
@@ -2167,74 +2148,203 @@ async fn closure_three_level_hierarchy_pairs_each_code_once() {
         .import_bundle(&ctx(), &serde_json::to_vec(&bundle).unwrap())
         .await
         .unwrap();
-
-    let coding = |code: &str| CodingConcept {
-        system: system.clone(),
-        code: code.into(),
-        display: None,
-    };
-    let resp = ConceptMapOperations::closure(
-        &backend,
-        &ctx(),
-        ClosureRequest {
-            name: "hierarchy-closure".into(),
-            // C first and twice; "nope" is not in the system.
-            concept: ["C", "A", "D", "B", "C", "nope"].map(coding).into(),
-            version: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    let concept_map = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
-    assert_eq!(
-        concept_map["group"],
-        serde_json::json!([{
-            "source": system,
-            "target": system,
-            "element": [
-                {"code": "A", "target": [
-                    {"code": "C", "equivalence": "subsumes"},
-                    {"code": "B", "equivalence": "subsumes"}
-                ]},
-                {"code": "B", "target": [
-                    {"code": "C", "equivalence": "subsumes"}
-                ]}
-            ]
-        }])
-    );
 }
 
 #[tokio::test]
-async fn closure_unknown_system_skipped() {
+async fn closure_initialisation_returns_an_empty_map_at_version_0() {
     let backend = fresh_backend().await;
+    let (_base, uid) = test_ctx!("cl-init");
 
+    let resp = ConceptMapOperations::closure(&backend, &ctx(), closure_adding(&uid, "", &[]))
+        .await
+        .unwrap();
+
+    assert_eq!(resp.version, 0);
+    assert!(resp.concept_map.group.is_empty());
+    assert!(
+        serde_json::to_value(&resp.concept_map)
+            .unwrap()
+            .get("group")
+            .is_none(),
+        "an empty group array is not valid FHIR"
+    );
+}
+
+/// A table that was not initialised, or has been disposed of, is not found.
+#[tokio::test]
+async fn closure_on_a_table_that_was_not_initialised_is_not_found() {
+    let backend = fresh_backend().await;
+    let (base, uid) = test_ctx!("cl-unknown");
+    let system = format!("{base}cs");
+
+    let resync = ClosureRequest {
+        name: uid.clone(),
+        version: Some("0".into()),
+        ..Default::default()
+    };
+    for req in [closure_adding(&uid, &system, &["A"]), resync] {
+        let err = ConceptMapOperations::closure(&backend, &ctx(), req)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HtsError::NotFound(_)), "{err:?}");
+    }
+}
+
+/// A -> B -> C plus an unrelated D, built one concept at a time: each answer
+/// holds the entries that concept made, with the narrower code as the source;
+/// the version moves only when a concept is new; a resync replays what came
+/// after a version; and a table that is disposed of is gone.
+#[tokio::test]
+async fn closure_table_is_built_resynchronised_and_disposed_of() {
+    let backend = fresh_backend().await;
+    let (base, uid) = test_ctx!("cl-hier");
+    let system = format!("{base}cs");
+    seed_closure_hierarchy(&backend, &base, &uid).await;
+    let call = |req: ClosureRequest| {
+        let backend = &backend;
+        let system = &system;
+        async move {
+            ConceptMapOperations::closure(backend, &ctx(), req)
+                .await
+                .map(|resp| closure_entries(&resp, system))
+        }
+    };
+
+    assert_eq!(
+        call(closure_adding(&uid, &system, &[])).await.unwrap(),
+        (0, vec![])
+    );
+    let steps: [(&[&str], u64, ClosurePairs<'_>); 6] = [
+        (&["B"], 1, &[]),
+        (&["C"], 2, &[("C", &["B"])]),
+        (&["A"], 3, &[("B", &["A"]), ("C", &["A"])]),
+        // D relates to nothing, and "nope" is not in the code system.
+        (&["D", "nope"], 4, &[]),
+        (&["C", "A"], 4, &[]),
+        (&["C", "D", "C"], 4, &[]),
+    ];
+    for (codes, version, expected) in steps {
+        assert_eq!(
+            call(closure_adding(&uid, &system, codes)).await.unwrap(),
+            (version, closure_pairs(expected)),
+            "{codes:?}"
+        );
+    }
+
+    let resync = |version: &str| ClosureRequest {
+        name: uid.clone(),
+        version: Some(version.into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        call(resync("2")).await.unwrap(),
+        (4, closure_pairs(&[("B", &["A"]), ("C", &["A"])]))
+    );
+    assert_eq!(
+        call(resync("0")).await.unwrap(),
+        (4, closure_pairs(&[("B", &["A"]), ("C", &["A", "B"])]))
+    );
+    assert_eq!(call(resync("4")).await.unwrap(), (4, vec![]));
+    let err = call(resync("5")).await.unwrap_err();
+    assert!(matches!(err, HtsError::InvalidRequest(_)), "{err:?}");
+
+    // `reset` starts the table over with the concepts sent with it.
+    let reset = ClosureRequest {
+        reset: true,
+        ..closure_adding(&uid, &system, &["C", "A"])
+    };
+    assert_eq!(
+        call(reset).await.unwrap(),
+        (1, closure_pairs(&[("C", &["A"])]))
+    );
+    assert_eq!(
+        call(resync("0")).await.unwrap(),
+        (1, closure_pairs(&[("C", &["A"])]))
+    );
+
+    let dispose = ClosureRequest {
+        name: uid.clone(),
+        dispose: true,
+        ..Default::default()
+    };
+    assert_eq!(call(dispose.clone()).await.unwrap(), (0, vec![]));
+    assert_eq!(call(dispose).await.unwrap(), (0, vec![]));
+    let err = call(closure_adding(&uid, &system, &["B"]))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HtsError::NotFound(_)), "{err:?}");
+}
+
+/// A code system sent when the table is initialised is kept with it and
+/// answers for its URL on later calls, in place of the stored hierarchy.
+#[tokio::test]
+async fn closure_keeps_the_code_system_sent_at_initialisation() {
+    let backend = fresh_backend().await;
+    let (base, uid) = test_ctx!("cl-kept");
+    let system = format!("{base}cs");
+    seed_closure_hierarchy(&backend, &base, &uid).await;
+
+    let init = ClosureRequest {
+        name: uid.clone(),
+        tx_resources: vec![serde_json::json!({
+            "resourceType": "CodeSystem",
+            "url": system,
+            "content": "complete",
+            "concept": [{"code": "D", "concept": [{"code": "A"}]}]
+        })],
+        ..Default::default()
+    };
+    ConceptMapOperations::closure(&backend, &ctx(), init)
+        .await
+        .unwrap();
+    // Stored: B is below A, D is alone. Kept with the table: A is below D.
     let resp = ConceptMapOperations::closure(
         &backend,
         &ctx(),
-        ClosureRequest {
-            name: "unknown-sys-closure".into(),
-            concept: vec![CodingConcept {
-                system: "http://no.such.system/cs".into(),
-                code: "X".into(),
-                display: None,
-            }],
-            version: None,
-        },
+        closure_adding(&uid, &system, &["A", "B", "D"]),
     )
     .await
     .unwrap();
-
-    // Should not error; groups will be empty.
-    let groups = resp
-        .concept_map
-        .as_ref()
-        .map(|cm| cm.group.len())
-        .unwrap_or(0);
     assert_eq!(
-        groups, 0,
-        "Unknown system should produce no pairs and no error"
+        closure_entries(&resp, &system),
+        (1, closure_pairs(&[("A", &["D"])]))
     );
+
+    // A table without it reads the stored hierarchy.
+    let plain = format!("{uid}-plain");
+    ConceptMapOperations::closure(&backend, &ctx(), closure_adding(&plain, "", &[]))
+        .await
+        .unwrap();
+    let resp = ConceptMapOperations::closure(
+        &backend,
+        &ctx(),
+        closure_adding(&plain, &system, &["A", "B", "D"]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        closure_entries(&resp, &system),
+        (1, closure_pairs(&[("B", &["A"])]))
+    );
+}
+
+/// Codes of a code system the server does not have are kept in the table and
+/// relate to nothing.
+#[tokio::test]
+async fn closure_concepts_of_an_unknown_system_relate_to_nothing() {
+    let backend = fresh_backend().await;
+    let (_base, uid) = test_ctx!("cl-nosys");
+    let system = "http://no.such.system/cs";
+
+    ConceptMapOperations::closure(&backend, &ctx(), closure_adding(&uid, "", &[]))
+        .await
+        .unwrap();
+    let resp =
+        ConceptMapOperations::closure(&backend, &ctx(), closure_adding(&uid, system, &["X", "Y"]))
+            .await
+            .unwrap();
+
+    assert_eq!(closure_entries(&resp, system), (1, vec![]));
 }
 
 #[tokio::test]

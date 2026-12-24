@@ -15,6 +15,7 @@
 
 pub mod schema;
 
+mod closure_table;
 mod code_system;
 pub(crate) mod concept_index_cache;
 mod concept_map;
