@@ -135,7 +135,7 @@ For UI defaults, send `Accept: application/fhir+json` and parse JSON only.
 Explicit `displayLanguage` beats `Accept-Language`. BCP-47 matching runs
 exact → separator-insensitive → primary language. No global English fallback.
 Handlers that honor language: `$lookup`, `$expand`, both `$validate-code`
-variants. `$subsumes`, `$translate`, `$closure`, and `$batch-validate-code`
+variants, `$batch-validate-code`. `$subsumes`, `$translate`, and `$closure`
 do **not** uniformly read the header — set `displayLanguage` explicitly there.
 
 ### 4.4 Compression, body limits, timeouts
@@ -148,7 +148,20 @@ can inject a request-scoped ceiling via the `X-TOO-COSTLY-THRESHOLD` header;
 the server clamps it to `HTS_MAX_EXPANSION_SIZE_CEILING` (default 100,000,
 never below `HTS_MAX_EXPANSION_SIZE`). `count` skips the check for flat pages
 (a `count` above the limit is lowered to it) but not for `hierarchical=true`,
-which returns the whole tree.
+which returns the whole tree. A root batch (`POST /`) Bundle with more than
+1000 entries is refused as a whole with 422 `too-costly` (fixed limit), not
+with per-entry outcomes; `$batch-validate-code` does the same past 1000
+`validation` parameters. Also 422 `too-costly`, all fixed: a root batch or
+`$batch-validate-code` whose answer entries pass 8 MiB, an expansion over 64 MiB, more than 100 `coding`
+in a CodeableConcept, 32 `useSupplement`, 256 `property`, 1000 `include` +
+`exclude` entries (64 `valueSet[]` references each) in an inline ValueSet,
+1000 `$translate` matches, and 10,000 children in a `$lookup` that names
+`child` (without a `property` list the first 10,000 are returned). A code
+system whose hierarchy was too large to index (over 200,000,000
+ancestor-descendant pairs) gives the same 422, with its name in the text, for
+`$subsumes` and hierarchy filters that need the index. At most 16
+root batches and `$batch-validate-code` requests run at once (`HTS_BATCH_SLOTS`); the next ones
+wait 5 s and then get 503 `throttled` with `Retry-After: 5`.
 
 ### 4.5 Error model — always parse OperationOutcome
 
@@ -162,7 +175,11 @@ which returns the whole tree.
 | `VsInvalid` | 400 | `invalid` |
 | `Conflict` | 409 | `conflict` |
 | `PreconditionFailed` | 412 | `conflict` |
-| `TooCostly` | 422 | `too-costly` |
+| `InvalidDisplayLanguage` | 400 | `processing` |
+| `CyclicValueSet` | 422 | `processing` |
+| `ExpansionTooCostly` (message id `VALUESET_TOO_COSTLY`) | 422 | `too-costly` |
+| `TooCostly` (request limits: batch, `$closure`, `$translate`, repeated parameters, inline compose, hierarchy too large to index) | 422 | `too-costly` |
+| `Busy` | 503 | `throttled` |
 | `Internal` | 500 | `exception` |
 | `StorageError` | 500 | `exception` |
 
@@ -171,12 +188,10 @@ package imported) is a 409 `Conflict` whose diagnostics say to publish a new
 package version; an editor should show it as "read-only package content", not
 as a transient failure. `DELETE` of package content is allowed.
 
-Cyclic ValueSet reference → 422 (grouped with `TooCostly`); invalid display
-language, ValueSet-version checks, and unknown CodeSystem-version issues →
-400 (grouped with `InvalidRequest`).
-
-Special IG-compatible variants exist for invalid display language, ValueSet
-version checks, unknown CodeSystem versions, and cyclic ValueSet references.
+The same variant gives the same status and OperationOutcome on a direct
+endpoint, on its `/{id}/` form and in a root batch entry. ValueSet-version
+checks and unknown CodeSystem-version issues of the type-level `$expand` are
+400 with their own IG-compatible outcome shape.
 Pre-handler infrastructure failures (malformed JSON, 408, 413, 415) may
 **not** use the standard OperationOutcome shape — the UI must gracefully
 render both.
@@ -407,9 +422,8 @@ Before requesting review on any `/ui/hts/*` change:
       JSON) handled with a generic banner
 - [ ] `result=false` on `$validate-code` / `$translate` rendered as a neutral
       "no match" state, not an error
-- [ ] `displayLanguage` explicitly sent for `$subsumes`, `$translate`,
-      `$closure`, and `$batch-validate-code` (they do **not** read
-      `Accept-Language` uniformly)
+- [ ] `displayLanguage` explicitly sent for `$subsumes`, `$translate` and
+      `$closure` (they do **not** read `Accept-Language` uniformly)
 - [ ] Tenant + locale propagated to HTS via header or explicit param
 - [ ] Every server-side HTS call is made only for a kind
       `terminology_access::current()` grants the caller (§6.2)

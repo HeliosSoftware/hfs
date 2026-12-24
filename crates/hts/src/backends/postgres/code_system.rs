@@ -6,6 +6,8 @@ use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 use std::sync::Arc;
 
+use crate::backends::RequestedProperties;
+use crate::backends::response_cache::{cache_key, lookup_cache_key, recall, remember};
 use crate::error::HtsError;
 use crate::traits::{
     CodeSystemOperations, ConceptDesignation, ConceptExpansionFlags, SupplementInfo,
@@ -20,10 +22,7 @@ use super::value_set::{
     cs_content_for_url, cs_is_case_insensitive, cs_property_local_codes, cs_version_for_msg,
     detect_cs_version_mismatch, is_concept_abstract, is_concept_inactive,
 };
-use super::{
-    PG_LOOKUP_RESPONSE_CACHE_MAX, PG_SUBSUMES_RESPONSE_CACHE_MAX, PostgresTerminologyBackend,
-    ResolvedMetaCache, error_chain,
-};
+use super::{PostgresTerminologyBackend, ResolvedMetaCache, error_chain};
 
 /// Cache wrapper around [`resolve_code_system`]. The free function is
 /// preserved for tests and ad-hoc callers; impl blocks on
@@ -59,27 +58,6 @@ async fn resolve_code_system_cached(
     }
 }
 
-/// Build the `$lookup` response cache key. `None` signals "skip caching"
-/// (currently when `useSupplement` is set, since merged responses depend on
-/// per-request supplement resolution).
-fn lookup_cache_key(req: &LookupRequest) -> Option<String> {
-    if !req.use_supplements.is_empty() {
-        return None;
-    }
-    let mut props = req.properties.clone();
-    props.sort();
-    Some(format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        req.selected_code_system_id.as_deref().unwrap_or(""),
-        req.system,
-        req.code,
-        req.version.as_deref().unwrap_or(""),
-        req.display_language.as_deref().unwrap_or(""),
-        req.date.as_deref().unwrap_or(""),
-        props.join(","),
-    ))
-}
-
 #[async_trait]
 impl CodeSystemOperations for PostgresTerminologyBackend {
     async fn lookup(
@@ -98,12 +76,10 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // lang)` tuple is replayed across 50 VUs for a 30s run; the warm-hit
         // path skips the connection acquire and 4 DB roundtrips entirely.
         let cache_key = lookup_cache_key(&req);
-        if let Some(ref k) = cache_key {
-            if let Ok(read) = self.lookup_response_cache.read() {
-                if let Some(arc) = read.get(k) {
-                    return Ok((**arc).clone());
-                }
-            }
+        if let Some(ref k) = cache_key
+            && let Some(answer) = recall(&self.lookup_response_cache, k)
+        {
+            return Ok((*answer).clone());
         }
 
         let client = self
@@ -139,41 +115,31 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         let (concept_id, display, definition) =
             find_concept(&client, &system_id, &req.code).await?;
 
-        let stored_props = fetch_properties(&client, concept_id).await?;
-        // Per FHIR spec, property="*" is the wildcard meaning "include
-        // every property the concept has".
-        let want_all = req.properties.is_empty() || req.properties.iter().any(|p| p == "*");
-        let mut synth_props =
-            fetch_synthesised_properties(&client, &system_id, &req.code, &stored_props).await?;
+        let requested = RequestedProperties::new(&req.properties);
+        let mut properties = fetch_properties(&client, concept_id).await?;
+        let mut synthesised =
+            fetch_synthesised_properties(&client, &system_id, &req.code, &properties, &requested)
+                .await?;
         // The description of a parent or child is that code's display, so it
-        // follows `displayLanguage` as the display itself does.
-        // Not when `property` leaves both out, or the code has neither.
-        let wants_related =
-            want_all || req.properties.iter().any(|p| p == "parent" || p == "child");
+        // follows `displayLanguage` as the display itself does. Only the ones
+        // asked for are here, so the rest costs nothing.
         if let Some(lang) = req.display_language.as_deref()
-            && wants_related
-            && synth_props.iter().any(crate::language::names_related_code)
+            && synthesised.iter().any(crate::language::names_related_code)
         {
-            let requested = crate::language::requested_languages(Some(lang));
+            let languages = crate::language::requested_languages(Some(lang));
             let related = fetch_related_designations(&client, &system_id, &req.code).await?;
-            crate::language::localise_related_descriptions(&mut synth_props, &requested, &related);
+            for property in &mut synthesised {
+                if let Some(rows) = related.get(&property.value) {
+                    crate::language::localise_related_descriptions(
+                        std::slice::from_mut(property),
+                        &languages,
+                        rows,
+                    );
+                }
+            }
         }
-        let properties = if want_all {
-            let mut out = stored_props;
-            out.extend(synth_props);
-            out
-        } else {
-            let mut out: Vec<PropertyValue> = stored_props
-                .into_iter()
-                .filter(|p| req.properties.contains(&p.code))
-                .collect();
-            out.extend(
-                synth_props
-                    .into_iter()
-                    .filter(|p| req.properties.contains(&p.code)),
-            );
-            out
-        };
+        properties.retain(|p| requested.wants(&p.code));
+        properties.extend(synthesised);
 
         let mut all_designations = fetch_designations(&client, concept_id).await?;
 
@@ -247,13 +213,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         };
         // Populate the response cache so the warm path can return it directly.
         if let Some(k) = cache_key {
-            if let Ok(mut w) = self.lookup_response_cache.write() {
-                if crate::backends::cache_key_fits(&k)
-                    && (w.len() < PG_LOOKUP_RESPONSE_CACHE_MAX || w.contains_key(&k))
-                {
-                    w.insert(k, Arc::new(response.clone()));
-                }
-            }
+            remember(&self.lookup_response_cache, k, Arc::new(response.clone()));
         }
         Ok(response)
     }
@@ -713,17 +673,9 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // SS01 hot-path memo. Both ancestor-check directions are folded into
         // the cached outcome; the key includes version so different versions
         // of the same system don't collide.
-        let cache_key = format!(
-            "{}|{}|{}|{}",
-            req.system,
-            req.version.as_deref().unwrap_or(""),
-            req.code_a,
-            req.code_b,
-        );
-        if let Ok(read) = self.subsumes_response_cache.read() {
-            if let Some(arc) = read.get(&cache_key) {
-                return Ok((**arc).clone());
-            }
+        let cache_key = cache_key(&(&req.system, &req.version, &req.code_a, &req.code_b));
+        if let Some(answer) = recall(&self.subsumes_response_cache, &cache_key) {
+            return Ok((*answer).clone());
         }
 
         let client = self
@@ -755,13 +707,11 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         };
 
         let response = SubsumesResponse { outcome };
-        if let Ok(mut w) = self.subsumes_response_cache.write() {
-            if crate::backends::cache_key_fits(&cache_key)
-                && (w.len() < PG_SUBSUMES_RESPONSE_CACHE_MAX || w.contains_key(&cache_key))
-            {
-                w.insert(cache_key, Arc::new(response.clone()));
-            }
-        }
+        remember(
+            &self.subsumes_response_cache,
+            cache_key,
+            Arc::new(response.clone()),
+        );
         Ok(response)
     }
 
@@ -1790,6 +1740,7 @@ async fn fetch_synthesised_properties(
     system_id: &str,
     code: &str,
     stored: &[PropertyValue],
+    requested: &RequestedProperties<'_>,
 ) -> Result<Vec<PropertyValue>, HtsError> {
     let mut out = Vec::new();
 
@@ -1802,18 +1753,22 @@ async fn fetch_synthesised_properties(
         .filter(|p| p.code == "parent")
         .map(|p| p.value.as_str())
         .collect();
-    let parent_rows = client
-        .query(
-            "SELECT h.parent_code, c.display
+    let parent_rows = if !requested.wants("parent") {
+        Vec::new()
+    } else {
+        client
+            .query(
+                "SELECT h.parent_code, c.display
              FROM concept_hierarchy h
              LEFT JOIN concepts c
                     ON c.system_id = h.system_id AND c.code = h.parent_code
              WHERE h.system_id = $1 AND h.child_code = $2
              ORDER BY h.parent_code",
-            &[&system_id, &code],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+                &[&system_id, &code],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+    };
     for row in parent_rows {
         let parent_code: String = row.get(0);
         if stored_parent_codes.contains(parent_code.as_str()) {
@@ -1827,30 +1782,40 @@ async fn fetch_synthesised_properties(
         });
     }
 
-    // Children.
-    let child_rows = client
-        .query(
-            "SELECT h.child_code, c.display
-             FROM concept_hierarchy h
-             LEFT JOIN concepts c
-                    ON c.system_id = h.system_id AND c.code = h.child_code
-             WHERE h.system_id = $1 AND h.parent_code = $2
-             ORDER BY h.child_code",
-            &[&system_id, &code],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-    for row in child_rows {
-        out.push(PropertyValue {
-            code: "child".into(),
-            value_type: "code".into(),
-            value: row.get(0),
-            description: row.get(1),
-        });
+    // Children, the first ones by code; see
+    // `RequestedProperties::bound_children`.
+    if requested.wants("child") {
+        let mut children: Vec<PropertyValue> = client
+            .query(
+                "SELECT h.child_code, c.display
+                 FROM concept_hierarchy h
+                 LEFT JOIN concepts c
+                        ON c.system_id = h.system_id AND c.code = h.child_code
+                 WHERE h.system_id = $1 AND h.parent_code = $2
+                 ORDER BY h.child_code
+                 LIMIT $3",
+                &[
+                    &system_id,
+                    &code,
+                    &(crate::backends::MAX_LOOKUP_CHILDREN as i64 + 1),
+                ],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+            .into_iter()
+            .map(|row| PropertyValue {
+                code: "child".into(),
+                value_type: "code".into(),
+                value: row.get(0),
+                description: row.get(1),
+            })
+            .collect();
+        requested.bound_children(&mut children)?;
+        out.extend(children);
     }
 
     // Inactive flag (only when not already stored explicitly).
-    if !stored.iter().any(|p| p.code == "inactive") {
+    if requested.wants("inactive") && !stored.iter().any(|p| p.code == "inactive") {
         let row = client
             .query_one(
                 "SELECT EXISTS (
@@ -1877,13 +1842,18 @@ async fn fetch_synthesised_properties(
     Ok(out)
 }
 
+/// `(code, language, value)` rows of the parents and children of a concept, by
+/// code.
+type RelatedDesignations = std::collections::HashMap<String, Vec<(String, Option<String>, String)>>;
+
 /// The language-tagged designations of the parents and children of `code`, as
-/// `(code, language, value)` in stored order.
+/// `(code, language, value)` in stored order. Of the children, only the ones a
+/// `$lookup` lists; see `RequestedProperties::bound_children`.
 async fn fetch_related_designations(
     client: &tokio_postgres::Client,
     system_id: &str,
     code: &str,
-) -> Result<Vec<(String, Option<String>, String)>, HtsError> {
+) -> Result<RelatedDesignations, HtsError> {
     let rows = client
         .query(
             "SELECT c.code, d.language, d.value
@@ -1895,17 +1865,29 @@ async fn fetch_related_designations(
                    SELECT parent_code FROM concept_hierarchy
                    WHERE system_id = $1 AND child_code = $2
                    UNION
-                   SELECT child_code FROM concept_hierarchy
-                   WHERE system_id = $1 AND parent_code = $2)
+                   SELECT child_code FROM (
+                       SELECT child_code FROM concept_hierarchy
+                       WHERE system_id = $1 AND parent_code = $2
+                       ORDER BY child_code
+                       LIMIT $3) AS listed)
              ORDER BY d.id",
-            &[&system_id, &code],
+            &[
+                &system_id,
+                &code,
+                &(crate::backends::MAX_LOOKUP_CHILDREN as i64),
+            ],
         )
         .await
         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.get(0), row.get(1), row.get(2)))
-        .collect())
+    let mut by_code = RelatedDesignations::new();
+    for row in rows {
+        let code: String = row.get(0);
+        by_code
+            .entry(code.clone())
+            .or_default()
+            .push((code, row.get(1), row.get(2)));
+    }
+    Ok(by_code)
 }
 
 /// Fetch all designations for a concept.

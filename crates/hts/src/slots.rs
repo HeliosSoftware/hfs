@@ -1,0 +1,93 @@
+//! Bounded concurrency for requests that hold a lot while they run.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::error::{BUSY_RETRY_AFTER_SECS, HtsError};
+
+/// How long a request waits for a slot before it is refused, unless the pool
+/// is built with another wait.
+pub(crate) const SLOT_WAIT: Duration = Duration::from_secs(BUSY_RETRY_AFTER_SECS);
+
+/// A pool of slots for one kind of request: as many as there are slots run at
+/// once, and the others wait a bounded time before they are refused. Clones
+/// share the pool.
+#[derive(Clone)]
+pub(crate) struct RequestSlots {
+    semaphore: Arc<Semaphore>,
+    wait: Duration,
+    busy: &'static str,
+}
+
+impl RequestSlots {
+    /// `slots` requests at once, each other one waiting up to `wait`. `busy`
+    /// is the message a refused request is answered with.
+    pub(crate) fn new(slots: usize, wait: Duration, busy: &'static str) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(slots)),
+            wait,
+            busy,
+        }
+    }
+
+    /// The same kind of slots with another number of them and another wait.
+    pub(crate) fn resized(&self, slots: usize, wait: Duration) -> Self {
+        Self::new(slots, wait, self.busy)
+    }
+
+    /// A slot if one is free right now.
+    #[cfg(any(feature = "postgres", test))]
+    pub(crate) fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.semaphore).try_acquire_owned().ok()
+    }
+
+    /// Waits for a slot, and refuses with [`HtsError::Busy`] when none frees
+    /// up in time. Call it without a pooled connection in hand, so that
+    /// waiting requests do not occupy the pool.
+    pub(crate) async fn acquire(&self) -> Result<OwnedSemaphorePermit, HtsError> {
+        let permit = Arc::clone(&self.semaphore).acquire_owned();
+        match tokio::time::timeout(self.wait, permit).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(HtsError::Busy(self.busy.into())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_is_refused_when_no_slot_frees_up_in_time() {
+        let slots = RequestSlots::new(2, SLOT_WAIT, "all taken");
+        let first = slots.acquire().await.expect("first slot");
+        let _second = slots.acquire().await.expect("second slot");
+        assert!(slots.try_acquire().is_none());
+
+        let started = tokio::time::Instant::now();
+        let refused = slots.acquire().await;
+        assert!(matches!(refused, Err(HtsError::Busy(message)) if message == "all taken"));
+        assert!(started.elapsed() >= SLOT_WAIT);
+
+        drop(first);
+        assert!(slots.try_acquire().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_request_takes_the_slot_another_one_releases() {
+        let slots = RequestSlots::new(1, SLOT_WAIT, "all taken");
+        let held = slots.acquire().await.expect("the only slot");
+
+        let waiter = {
+            let slots = slots.clone();
+            tokio::spawn(async move { slots.acquire().await.map(drop) })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(held);
+
+        assert!(waiter.await.expect("waiter task").is_ok());
+        assert!(slots.try_acquire().is_some());
+    }
+}

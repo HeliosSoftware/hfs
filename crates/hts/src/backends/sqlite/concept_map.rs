@@ -331,7 +331,8 @@ struct TranslateRow {
 /// callers can say "what code in source-CS maps to this target-CS code?").
 ///
 /// Without `map_url`, only the rows of the strongest-ranked matching maps are
-/// returned (see [`crate::backends::retain_strongest_rank`]).
+/// returned, and too many are refused (see
+/// [`crate::backends::strongest_matches`]).
 fn query_translate_elements(
     conn: &Connection,
     code: &str,
@@ -365,14 +366,16 @@ fn query_translate_elements(
            AND (?2 IS NULL OR {lookup_sys_col} = ?2)
            AND (?3 IS NULL OR {other_sys_col} = ?3)
            AND (?4 IS NULL OR cm.url = ?4)
-           AND (?5 IS NULL OR json_extract(cm.resource_json, '$.date') <= ?5)"
+           AND (?5 IS NULL OR json_extract(cm.resource_json, '$.date') <= ?5)
+         LIMIT {row_limit}",
+        row_limit = crate::backends::MAX_TRANSLATE_ROWS + 1,
     );
 
     let mut stmt = conn
         .prepare_cached(&sql)
         .map_err(|e| HtsError::StorageError(format!("Prepare error: {e}")))?;
 
-    let mut rows = stmt
+    let rows = stmt
         .query_map(
             rusqlite::params![code, system, other_side_sys, map_url, date],
             |row| {
@@ -393,10 +396,7 @@ fn query_translate_elements(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| HtsError::StorageError(format!("Row error: {e}")))?;
 
-    if map_url.is_none() {
-        crate::backends::retain_strongest_rank(&mut rows, |row| row.authority_rank);
-    }
-    Ok(rows)
+    crate::backends::strongest_matches(rows, map_url.is_some(), |row| row.authority_rank)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
@@ -404,6 +404,7 @@ fn query_translate_elements(
 #[cfg(test)]
 mod tests {
     use crate::backends::sqlite::SqliteTerminologyBackend;
+    use crate::error::HtsError;
     use crate::traits::ConceptMapOperations;
     use crate::types::TranslateRequest;
     use helios_persistence::tenant::TenantContext;
@@ -460,6 +461,47 @@ mod tests {
     }
 
     // ── $translate ─────────────────────────────────────────────────────────────
+
+    /// A code mapped to more targets than an answer may hold is refused, and
+    /// one mapped to exactly as many is answered in full.
+    #[tokio::test]
+    async fn translate_refuses_more_matches_than_the_limit() {
+        use crate::backends::MAX_TRANSLATE_MATCHES;
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        seed_db(&backend);
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= ?1)
+                 INSERT INTO concept_map_elements
+                     (map_id, source_system, source_code, target_system, target_code, equivalence)
+                 SELECT 'cm1', 'http://example.org/src', 'FULL', 'http://example.org/tgt',
+                        'T' || i, 'equivalent' FROM n WHERE i <= ?1
+                 UNION ALL
+                 SELECT 'cm1', 'http://example.org/src', 'OVER', 'http://example.org/tgt',
+                        'T' || i, 'equivalent' FROM n",
+                [MAX_TRANSLATE_MATCHES],
+            )
+            .unwrap();
+        for url in [None, Some("http://example.org/cm".to_string())] {
+            let translate = |code: &str| {
+                let req = TranslateRequest {
+                    system: Some("http://example.org/src".into()),
+                    code: code.into(),
+                    url: url.clone(),
+                    ..Default::default()
+                };
+                let backend = &backend;
+                async move { backend.translate(&TenantContext::system(), req).await }
+            };
+            let full = translate("FULL").await.unwrap();
+            assert_eq!(full.matches.len(), MAX_TRANSLATE_MATCHES);
+            let over = translate("OVER").await;
+            assert!(matches!(over, Err(HtsError::TooCostly(_))), "{over:?}");
+        }
+    }
 
     #[tokio::test]
     async fn translate_direct_mapping_returns_result() {

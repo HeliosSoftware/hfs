@@ -22,6 +22,10 @@
 //!   for example because the entry names no coding/code/codeableConcept. One
 //!   entry that fails does not fail the batch.
 //!
+//! Both forms refuse a request with too many entries or too large an answer
+//! ([`MAX_BATCH_VALIDATIONS`], `MAX_BATCH_RESPONSE_BYTES`) as a whole, and run
+//! in the batch slots they share with `POST /`.
+//!
 //! Implementation strategy: this module does NOT reimplement validation. It
 //! merges the shared parameters into each entry and delegates to
 //! `process_vs_validate_code` or `process_validate_code` (the code paths of
@@ -31,7 +35,6 @@
 //! not need to be persistently stored.
 
 use axum::{
-    Json,
     extract::{RawQuery, State},
     http::{HeaderMap, header},
     response::Response,
@@ -42,6 +45,8 @@ use crate::error::HtsError;
 use crate::state::AppState;
 use crate::traits::TerminologyBackend;
 
+use super::batch::{BatchBody, ResponseEntries};
+use super::expand::inject_accept_language;
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
     coding_entries_from_codeable_concept, ensure_fan_out_within_limit,
@@ -50,8 +55,8 @@ use super::params::{
     shared_param_bytes,
 };
 use super::validate_code::{
-    InlineValueSet, cs_validate_code_failure, process_validate_code, process_vs_validate_code,
-    process_vs_validate_code_against, vs_validate_code_failure,
+    InlineValueSet, process_validate_code, process_vs_validate_code,
+    process_vs_validate_code_against,
 };
 
 /// Parameters of a `ValueSet/$batch-validate-code` request that are forwarded
@@ -88,6 +93,15 @@ const CS_BATCH_INHERITED_KEYS: &[&str] = &[
     "check-system-version",
     "date",
 ];
+
+/// Most `validation` parameters one `$batch-validate-code` request may carry,
+/// in either form.
+///
+/// Every one produces an output entry.
+/// [`MAX_BATCH_RESPONSE_BYTES`](super::batch::MAX_BATCH_RESPONSE_BYTES) bounds
+/// what they add up to, and [`BATCH_SLOTS`](super::batch::BATCH_SLOTS) how many
+/// batches run at once.
+pub const MAX_BATCH_VALIDATIONS: usize = 1000;
 
 /// Pick the principal `tx-resource` ValueSet to validate against.
 ///
@@ -143,11 +157,22 @@ fn inherited_params(batch_params: &[Value], keys: &[&str]) -> Vec<Value> {
 }
 
 /// The `validation` entries of a batch request, in the order given.
-fn validation_entries(params: &[Value]) -> Vec<&Value> {
-    params
+///
+/// More than [`MAX_BATCH_VALIDATIONS`] are refused with
+/// [`HtsError::TooCostly`], before any of them runs.
+fn validation_entries(params: &[Value]) -> Result<Vec<&Value>, HtsError> {
+    let validations: Vec<&Value> = params
         .iter()
         .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("validation"))
-        .collect()
+        .collect();
+    if validations.len() > MAX_BATCH_VALIDATIONS {
+        return Err(HtsError::TooCostly(format!(
+            "$batch-validate-code accepts at most {MAX_BATCH_VALIDATIONS} validation parameters \
+             per request, got {}",
+            validations.len()
+        )));
+    }
+    Ok(validations)
 }
 
 /// The parameters of one `validation` entry. An entry with no Parameters
@@ -160,13 +185,26 @@ fn entry_params(validation: &Value) -> &[Value] {
         .map_or(&[][..], Vec::as_slice)
 }
 
+/// What `$validate-code` answers for a request that fails with `err`, to put in
+/// the place of the entry that failed.
+fn err_to_outcome(err: &HtsError) -> Value {
+    err.log_server_fault();
+    err.to_outcome()
+}
+
+/// Adds the answer of one entry. Refuses the whole batch when its answer
+/// passes [`MAX_BATCH_RESPONSE_BYTES`](super::batch::MAX_BATCH_RESPONSE_BYTES).
+fn push_answer(
+    answers: &mut ResponseEntries,
+    answer: Result<Value, HtsError>,
+) -> Result<(), HtsError> {
+    let resource = answer.unwrap_or_else(|err| err_to_outcome(&err));
+    answers.push(json!({ "name": "validation", "resource": resource }))
+}
+
 /// The response: one `validation` per answered entry.
-fn batch_response(answers: Vec<Value>) -> Value {
-    let parameter: Vec<Value> = answers
-        .into_iter()
-        .map(|resource| json!({ "name": "validation", "resource": resource }))
-        .collect();
-    json!({ "resourceType": "Parameters", "parameter": parameter })
+fn batch_response(answers: ResponseEntries) -> Value {
+    json!({ "resourceType": "Parameters", "parameter": answers.into_vec() })
 }
 
 /// Validate the code of one `validation` entry of the `ValueSet` form.
@@ -199,6 +237,7 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
     ensure_value_set_scalar_params_within_limit(&params)?;
+    let validations = validation_entries(&params)?;
     // A batch-level VCL `url` is translated once into the principal ValueSet
     // that every item validates against.
     let principal = match find_str_param(&params, "url").filter(|u| crate::vcl::is_vcl_url(u)) {
@@ -208,7 +247,6 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
     .map(InlineValueSet::new);
     let inherited = inherited_params(&params, VS_BATCH_INHERITED_KEYS);
 
-    let validations = validation_entries(&params);
     // Each entry reads the inherited parameters, and its messages may name the
     // principal ValueSet.
     let label_bytes = principal.as_ref().map_or(0, |vs| vs.label().len());
@@ -217,17 +255,14 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
         shared_param_bytes(&inherited) + label_bytes,
     )?;
 
-    let mut answers: Vec<Value> = Vec::with_capacity(validations.len());
+    let mut answers = ResponseEntries::with_capacity(validations.len());
     for v in validations {
+        // As in `POST /`: lets the request timeout end the loop.
+        tokio::task::yield_now().await;
         // An entry that cannot be validated is answered with what
         // `ValueSet/$validate-code` answers for it.
-        let answer = validate_entry(state, entry_params(v), &inherited, principal.as_ref())
-            .await
-            .unwrap_or_else(|err| {
-                err.log_server_fault();
-                vs_validate_code_failure(&err).1
-            });
-        answers.push(answer);
+        let answer = validate_entry(state, entry_params(v), &inherited, principal.as_ref()).await;
+        push_answer(&mut answers, answer)?;
     }
     Ok(batch_response(answers))
 }
@@ -284,13 +319,15 @@ pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
     ensure_scalar_params_within_limit(&params)?;
+    let validations = validation_entries(&params)?;
     let inherited = inherited_params(&params, CS_BATCH_INHERITED_KEYS);
-    let validations = validation_entries(&params);
     ensure_fan_out_within_limit(validations.len(), shared_param_bytes(&inherited))?;
     let shared_url = find_str_param(&params, "url");
 
-    let mut answers: Vec<Value> = Vec::with_capacity(validations.len());
+    let mut answers = ResponseEntries::with_capacity(validations.len());
     for v in validations {
+        // As in `POST /`: lets the request timeout end the loop.
+        tokio::task::yield_now().await;
         let v_params = entry_params(v);
         let names_code_system = names_own_code_system(v_params, shared_url.as_deref());
         let shared = inherited.iter().filter(|p| {
@@ -300,27 +337,25 @@ pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
         // The entry's own parameters come first: the first of a name is the
         // one `$validate-code` reads.
         let entry: Vec<Value> = v_params.iter().chain(shared).cloned().collect();
-        let answer = process_validate_code(state, entry)
-            .await
-            .unwrap_or_else(|err| {
-                err.log_server_fault();
-                cs_validate_code_failure(&err).1
-            });
-        answers.push(answer);
+        push_answer(&mut answers, process_validate_code(state, entry).await)?;
     }
     Ok(batch_response(answers))
 }
 
 /// `POST /ValueSet/$batch-validate-code`
+///
+/// `Accept-Language` acts as a batch-level `displayLanguage`: one in the batch
+/// or in a `validation` parameter takes precedence.
 pub async fn vs_batch_validate_handler<B: TerminologyBackend>(
     State(state): State<AppState<B>>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    BatchBody { body, slot: _slot }: BatchBody,
 ) -> Result<Response, HtsError> {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
-    let params = extract_parameter_array(&body)?;
+    let mut params = extract_parameter_array(&body)?;
+    inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
         process_vs_batch_validate(&state, params).await?,
         format,
@@ -328,15 +363,19 @@ pub async fn vs_batch_validate_handler<B: TerminologyBackend>(
 }
 
 /// `POST /CodeSystem/$batch-validate-code`
+///
+/// `Accept-Language` acts as a batch-level `displayLanguage`: one in the batch
+/// or in a `validation` parameter takes precedence.
 pub async fn cs_batch_validate_handler<B: TerminologyBackend>(
     State(state): State<AppState<B>>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    BatchBody { body, slot: _slot }: BatchBody,
 ) -> Result<Response, HtsError> {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
-    let params = extract_parameter_array(&body)?;
+    let mut params = extract_parameter_array(&body)?;
+    inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
         process_cs_batch_validate(&state, params).await?,
         format,
@@ -347,10 +386,14 @@ pub async fn cs_batch_validate_handler<B: TerminologyBackend>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
-    use axum::{Router, body::Body, http::Request, routing::post};
+    use axum::{Router, body::Body, extract::DefaultBodyLimit, http::Request, routing::post};
     use tower::ServiceExt;
 
+    use super::super::batch::MAX_BATCH_RESPONSE_BYTES;
+    use super::super::format::json_bytes;
     use crate::backends::sqlite::SqliteTerminologyBackend;
     use crate::operations::validate_code::{validate_code_handler, vs_validate_code_handler};
     use crate::state::AppState;
@@ -359,26 +402,43 @@ mod tests {
     fn server_faults_do_not_put_their_message_in_a_validation_slot() {
         use crate::error::SERVER_FAULT_MESSAGE;
 
-        for failure in [vs_validate_code_failure, cs_validate_code_failure] {
-            for error in [
-                HtsError::Internal("JSON serialization failed: key must be a string".into()),
-                HtsError::StorageError("Pool error: unable to open database file hts.db".into()),
-            ] {
-                let outcome = failure(&error).1;
-                assert_eq!(outcome["issue"][0]["code"], "exception");
-                assert_eq!(outcome["issue"][0]["details"]["text"], SERVER_FAULT_MESSAGE);
-                let text = outcome.to_string();
-                assert!(!text.contains("Pool error"));
-                assert!(!text.contains("hts.db"));
-                assert!(!text.contains("serialization"));
-            }
+        for error in [
+            HtsError::Internal("JSON serialization failed: key must be a string".into()),
+            HtsError::StorageError("Pool error: unable to open database file hts.db".into()),
+        ] {
+            let outcome = err_to_outcome(&error);
+            assert_eq!(outcome["issue"][0]["code"], "exception");
+            assert_eq!(outcome["issue"][0]["details"]["text"], SERVER_FAULT_MESSAGE);
+            let text = outcome.to_string();
+            assert!(!text.contains("Pool error"));
+            assert!(!text.contains("hts.db"));
+            assert!(!text.contains("serialization"));
+        }
+    }
 
-            let outcome = failure(&HtsError::NotSupported("post-coordination".into())).1;
-            assert_eq!(outcome["issue"][0]["details"]["text"], "post-coordination");
+    #[test]
+    fn a_validation_slot_keeps_the_code_and_message_of_the_error() {
+        for (error, code) in [
+            (HtsError::NotSupported("why".into()), "not-supported"),
+            (HtsError::ExpansionTooCostly("why".into()), "too-costly"),
+            (HtsError::TooCostly("why".into()), "too-costly"),
+            (HtsError::Busy("why".into()), "throttled"),
+            (HtsError::Gone("why".into()), "deleted"),
+            (HtsError::Conflict("why".into()), "conflict"),
+            (HtsError::CyclicValueSet("why".into()), "processing"),
+            (HtsError::VsInvalid("why".into()), "invalid"),
+        ] {
+            let outcome = err_to_outcome(&error);
+            assert_eq!(outcome["issue"][0]["code"], code);
+            assert_eq!(outcome["issue"][0]["details"]["text"], "why");
         }
     }
 
     fn make_app() -> Router {
+        app_of(make_state())
+    }
+
+    fn make_state() -> AppState<SqliteTerminologyBackend> {
         let backend = SqliteTerminologyBackend::in_memory().unwrap();
         {
             let conn = backend.pool().get().unwrap();
@@ -402,7 +462,10 @@ mod tests {
             )
             .unwrap();
         }
-        let state = AppState::new(backend);
+        AppState::new(backend)
+    }
+
+    fn app_of(state: AppState<SqliteTerminologyBackend>) -> Router {
         Router::new()
             .route(
                 "/ValueSet/$batch-validate-code",
@@ -908,9 +971,20 @@ mod tests {
         assert_eq!(refused["issue"][0]["code"], "invalid");
         assert_eq!(result(&answer, 1), true, "{answer}");
 
+        // More entries than one request may carry.
+        let too_many = cs_batch(
+            json!([]),
+            vec![json!({"name": "validation"}); MAX_BATCH_VALIDATIONS + 1],
+        );
+        let response = post_to(make_app(), "/CodeSystem/$batch-validate-code", too_many).await;
+        assert_eq!(response.status(), 422);
+        let refused = body_json(response).await;
+        assert_eq!(refused["issue"][0]["code"], "too-costly", "{refused}");
+        assert!(refused.to_string().contains("got 1001"), "{refused}");
+
         // Entries times the shared parameters, as for the ValueSet form.
         let shared = json!({"name": "date", "valueDateTime": "2".repeat(8000)});
-        let entries = MAX_FAN_OUT_BYTES / 8000 + 1;
+        let copies = MAX_FAN_OUT_BYTES / (8000 * MAX_BATCH_VALIDATIONS) + 1;
         let within = cs_batch(json!([shared]), vec![json!({"name": "validation"}); 2]);
         assert_eq!(
             post_to(make_app(), "/CodeSystem/$batch-validate-code", within)
@@ -919,12 +993,187 @@ mod tests {
             200
         );
         let past = cs_batch(
-            json!([shared]),
-            vec![json!({"name": "validation"}); entries],
+            Value::Array(vec![shared; copies]),
+            vec![json!({"name": "validation"}); MAX_BATCH_VALIDATIONS],
         );
         let response = post_to(make_app(), "/CodeSystem/$batch-validate-code", past).await;
         assert_eq!(response.status(), 422);
-        assert_eq!(body_json(response).await["issue"][0]["code"], "too-costly");
+        let refused = body_json(response).await;
+        assert_eq!(refused["issue"][0]["code"], "too-costly");
+        assert!(
+            refused.to_string().contains("1000 codes to validate"),
+            "{refused}"
+        );
+    }
+
+    fn validations_without_a_code(n: usize) -> Value {
+        json!({
+            "resourceType": "Parameters",
+            "parameter": vec![json!({"name": "validation"}); n]
+        })
+    }
+
+    #[tokio::test]
+    async fn validations_at_the_cap_are_served() {
+        let body = validations_without_a_code(MAX_BATCH_VALIDATIONS);
+        let resp = post_json(make_app(), body).await;
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        assert_eq!(
+            body["parameter"].as_array().unwrap().len(),
+            MAX_BATCH_VALIDATIONS
+        );
+    }
+
+    #[tokio::test]
+    async fn validations_past_the_cap_are_too_costly() {
+        let body = validations_without_a_code(MAX_BATCH_VALIDATIONS + 1);
+        let resp = post_json(make_app(), body).await;
+        assert_eq!(resp.status(), 422);
+        let body = body_json(resp).await;
+        assert_eq!(body["issue"][0]["code"], "too-costly", "{body}");
+        let text = body["issue"][0]["details"]["text"].as_str().unwrap();
+        assert!(text.contains("at most 1000 validation"), "{text}");
+        assert!(text.contains("got 1001"), "{text}");
+        assert!(!body.to_string().contains("VALUESET_TOO_COSTLY"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn validations_whose_answer_passes_the_byte_limit_are_too_costly() {
+        // The server's own body limit is above axum's default.
+        let app = make_app().layer(DefaultBodyLimit::disable());
+        // The answer repeats the unknown code.
+        let code = "Z".repeat(crate::operations::params::MAX_SCALAR_PARAM_BYTES);
+        let resp = post_json(app.clone(), batch_request_with_codes(&[&code])).await;
+        assert_eq!(resp.status(), 200);
+        let entry_bytes = json_bytes(&body_json(resp).await["parameter"][0]);
+
+        let fits = MAX_BATCH_RESPONSE_BYTES / entry_bytes;
+        assert!(
+            fits < MAX_BATCH_VALIDATIONS,
+            "{entry_bytes} bytes per entry"
+        );
+        for (n, status) in [(fits, 200), (fits + 1, 422)] {
+            let body = batch_request_with_codes(&vec![code.as_str(); n]);
+            let resp = post_json(app.clone(), body).await;
+            assert_eq!(resp.status(), status, "{n} validations");
+            if status == 422 {
+                let body = body_json(resp).await;
+                assert_eq!(body["resourceType"], "OperationOutcome", "{body}");
+                assert_eq!(body["issue"][0]["code"], "too-costly", "{body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn validations_honour_accept_language() {
+        let state = make_state();
+        state
+            .backend()
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO concept_designations (concept_id, language, value)
+                 VALUES (1, 'de', 'Anzeige 1'), (1, 'fr', 'Affichage 1');",
+            )
+            .unwrap();
+        let post = async |uri: &str, body: &Value| {
+            let request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/fhir+json")
+                .header("accept-language", "de")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app_of(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            body_json(resp).await
+        };
+        const BATCH: &str = "/ValueSet/$batch-validate-code";
+        let french = json!({"name": "displayLanguage", "valueCode": "fr"});
+        let add = |params: &mut Value, param: &Value| {
+            params["parameter"]
+                .as_array_mut()
+                .unwrap()
+                .push(param.clone());
+        };
+        let display = |answer: &Value| {
+            find_named(validation_resource(answer, 0), "display").unwrap()["valueString"].clone()
+        };
+
+        // The header alone: the same answer as the direct operation.
+        let batch = batch_request_with_codes(&["code1"]);
+        let mut single = batch["parameter"][2]["resource"].clone();
+        let value_set = &batch["parameter"][0]["resource"];
+        add(
+            &mut single,
+            &json!({"name": "valueSet", "resource": value_set}),
+        );
+        let direct = post("/ValueSet/$validate-code", &single).await;
+        let answer = post(BATCH, &batch).await;
+        assert_eq!(display(&answer), "Anzeige 1", "{answer}");
+        assert_eq!(validation_resource(&answer, 0), &direct);
+
+        // A `displayLanguage` of the batch, or of the validation, wins.
+        let mut of_batch = batch.clone();
+        add(&mut of_batch, &french);
+        assert_eq!(display(&post(BATCH, &of_batch).await), "Affichage 1");
+        let mut of_validation = batch.clone();
+        add(&mut of_validation["parameter"][2]["resource"], &french);
+        assert_eq!(display(&post(BATCH, &of_validation).await), "Affichage 1");
+    }
+
+    #[tokio::test]
+    async fn validations_share_the_batch_slots() {
+        let state = make_state().with_batch_slots(1, Duration::from_millis(20));
+        let held = state.batch_slots().acquire().await.unwrap();
+        for uri in [
+            "/ValueSet/$batch-validate-code",
+            "/CodeSystem/$batch-validate-code",
+        ] {
+            let resp = post_to(app_of(state.clone()), uri, validations_without_a_code(1)).await;
+            assert_eq!(resp.status(), 503);
+            assert_eq!(body_json(resp).await["issue"][0]["code"], "throttled");
+        }
+
+        drop(held);
+        let resp = post_json(app_of(state), validations_without_a_code(1)).await;
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_ends_validations_that_never_wait() {
+        let answer = post_json(
+            make_app(),
+            validations_without_a_code(MAX_BATCH_VALIDATIONS),
+        );
+        assert!(tokio::time::timeout(Duration::ZERO, answer).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_display_language_does_not_leak_a_marker() {
+        // Without a principal ValueSet the item names its own `url`.
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "displayLanguage", "valueCode": "de-"},
+                {"name": "validation", "resource": {
+                    "resourceType": "Parameters",
+                    "parameter": [
+                        {"name": "url", "valueUri": "http://example.org/vs"},
+                        {"name": "coding", "valueCoding": {
+                            "system": "http://hl7.org/fhir/test/CodeSystem/simple",
+                            "code": "code1"
+                        }}
+                    ]
+                }}
+            ]
+        });
+        let body = body_json(post_json(make_app(), body).await).await;
+        let issue = &validation_resource(&body, 0)["issue"][0];
+        assert_eq!(issue["code"], "processing", "{body}");
+        assert_eq!(issue["details"]["text"], "Invalid displayLanguage: 'de-'");
     }
 
     #[tokio::test]

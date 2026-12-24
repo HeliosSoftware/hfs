@@ -15,71 +15,133 @@
 //! Unsupported operations return a `400` entry-level OperationOutcome without
 //! failing the overall batch.
 //!
+//! # Limits
+//!
+//! A Bundle may carry at most [`MAX_BATCH_ENTRIES`] entries.  A larger Bundle
+//! is refused as a whole with `422` / `too-costly` before any entry runs, so
+//! one request cannot ask for an unbounded number of entries.  The entries of
+//! the answer may hold [`MAX_BATCH_RESPONSE_BYTES`] between them; past that the
+//! whole Bundle is refused the same way and the remaining entries do not run.
+//!
+//! At most [`BATCH_SLOTS`] batches run at once, `$batch-validate-code`
+//! included; another one waits for a slot, before its body is parsed, and is
+//! then refused with `503` / `throttled` (see [`BatchBody`]).  The loop yields
+//! to the runtime once per entry, so the request timeout can end it.
+//!
 //! # FHIR specification
 //! <https://hl7.org/fhir/http.html#transaction>
 
 use axum::{
     Json,
-    extract::{RawQuery, State},
+    body::{Body, Bytes},
+    extract::{FromRequest, RawQuery, Request, State, rejection::JsonRejection},
     http::{HeaderMap, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::error::HtsError;
 use crate::state::AppState;
 use crate::traits::TerminologyBackend;
 
-use super::format::{fhir_respond, negotiate_format};
+use super::expand::inject_accept_language;
+use super::format::{fhir_respond, json_bytes, negotiate_format};
 use super::params::extract_parameter_array;
 use super::translate::process_translate;
 use super::validate_code::{process_validate_code, process_vs_validate_code};
 
-// ── Error helpers ──────────────────────────────────────────────────────────────
+/// Most `entry` elements one `POST /` batch or transaction Bundle may carry.
+///
+/// Every entry produces a response entry, even one that fails before any
+/// backend call.  [`MAX_BATCH_RESPONSE_BYTES`] bounds what they add up to.
+pub const MAX_BATCH_ENTRIES: usize = 1000;
 
-/// HTTP status code (as a numeric string) for a given `HtsError`.
-fn error_status(e: &HtsError) -> &'static str {
-    match e {
-        HtsError::NotFound(_) => "404",
-        HtsError::Gone(_) => "410",
-        HtsError::NotSupported(_) => "501",
-        HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => "400",
-        HtsError::Internal(_) | HtsError::StorageError(_) => "500",
-        HtsError::Conflict(_) => "409",
-        HtsError::PreconditionFailed(_) => "412",
-        HtsError::TooCostly(_) => "422",
-        HtsError::Busy(_) => "503",
+/// Most bytes the entries of one batch answer (`POST /` or
+/// `$batch-validate-code`) may take, as compact JSON.
+///
+/// A `$validate-code` result is about 1 KiB, so a full batch of
+/// [`MAX_BATCH_ENTRIES`] stays far below it.
+pub const MAX_BATCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// How many batches (`POST /` and `$batch-validate-code` together) may run at
+/// once, unless `HTS_BATCH_SLOTS` says otherwise.
+///
+/// One batch runs up to a thousand operations and holds all their results, so
+/// the slots bound what the batches being answered hold between them: 128 MiB
+/// of results at most. With 4 slots, 16 clients that send batches of 500
+/// ValueSet validations had a third or more of them refused.
+pub const BATCH_SLOTS: usize = 16;
+
+/// The JSON body of a batch request, `POST /` or `$batch-validate-code`, and
+/// the batch slot it was parsed in.
+///
+/// The slot is taken once the body has arrived, so that a slow upload does not
+/// keep it from other batches, and before the body is parsed, which takes
+/// several times its size in memory. Keep `slot` until the batch is answered.
+pub struct BatchBody {
+    pub(crate) body: Value,
+    pub(crate) slot: OwnedSemaphorePermit,
+}
+
+impl<B: TerminologyBackend> FromRequest<AppState<B>> for BatchBody {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &AppState<B>) -> Result<Self, Response> {
+        let (parts, body) = request.into_parts();
+        // `Json` checks the content type first: asked without the body, it
+        // refuses a wrong one before the upload and the wait for a slot.
+        let headers_only = Request::from_parts(parts.clone(), Body::empty());
+        if let Err(wrong @ JsonRejection::MissingJsonContentType(_)) =
+            Json::<Value>::from_request(headers_only, state).await
+        {
+            return Err(wrong.into_response());
+        }
+        let bytes = Bytes::from_request(Request::from_parts(parts, body), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let slot = state
+            .batch_slots()
+            .acquire()
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let Json(body) = Json::from_bytes(&bytes).map_err(IntoResponse::into_response)?;
+        Ok(Self { body, slot })
     }
 }
 
-/// Build a FHIR OperationOutcome JSON value from an `HtsError`.
-///
-/// `diagnostics` is [`HtsError::client_message`], so a server fault carries
-/// the fixed sentence and its own message goes to the log.
-fn error_to_outcome(e: &HtsError) -> Value {
-    e.log_server_fault();
-    let diagnostics = e.client_message();
-    let code = match e {
-        HtsError::NotFound(_) => "not-found",
-        HtsError::Gone(_) => "deleted",
-        HtsError::NotSupported(_) => "not-supported",
-        // VsInvalid maps to FHIR issue code `invalid` (same as InvalidRequest)
-        // but carries a distinct `tx-issue-type=vs-invalid` coding in the
-        // top-level error response (see `HtsError::into_response`). Inside a
-        // batch entry the fine-grained tx-issue-type is not surfaced; the
-        // entry-level `invalid` code is sufficient for batch reporting.
-        HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => {
-            "invalid"
+/// The entries of a batch answer, holding at most
+/// [`MAX_BATCH_RESPONSE_BYTES`] between them.
+pub(crate) struct ResponseEntries {
+    entries: Vec<Value>,
+    bytes: usize,
+}
+
+impl ResponseEntries {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+            bytes: 0,
         }
-        HtsError::Internal(_) | HtsError::StorageError(_) => "exception",
-        HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => "conflict",
-        HtsError::TooCostly(_) => "too-costly",
-        HtsError::Busy(_) => "throttled",
-    };
-    json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{"severity": "error", "code": code, "diagnostics": diagnostics}]
-    })
+    }
+
+    /// Adds `entry`, or refuses the whole batch with [`HtsError::TooCostly`]
+    /// when the entries would pass the limit.
+    pub(crate) fn push(&mut self, entry: Value) -> Result<(), HtsError> {
+        self.bytes = self.bytes.saturating_add(json_bytes(&entry));
+        if self.bytes > MAX_BATCH_RESPONSE_BYTES {
+            return Err(HtsError::TooCostly(format!(
+                "The batch answers with more than {MAX_BATCH_RESPONSE_BYTES} bytes; \
+                 split it into several smaller batches"
+            )));
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<Value> {
+        self.entries
+    }
 }
 
 // ── Entry dispatch ─────────────────────────────────────────────────────────────
@@ -88,22 +150,40 @@ fn error_to_outcome(e: &HtsError) -> Value {
 ///
 /// Returns `Ok(response_body)` on success or `Err(HtsError)` on failure.
 /// Both outcomes are captured as entry-level results in the batch response —
-/// neither aborts the remaining entries.
+/// neither aborts the remaining entries.  The `Accept-Language` of the batch
+/// request applies to the operations whose own endpoint honours it.
 async fn dispatch_entry<B: TerminologyBackend>(
     state: &AppState<B>,
+    headers: &HeaderMap,
     url: &str,
     resource: &Value,
 ) -> Result<Value, HtsError> {
-    let params = extract_parameter_array(resource)?;
+    let mut params = extract_parameter_array(resource)?;
     match url {
-        "CodeSystem/$validate-code" => process_validate_code(state, params).await,
-        "ValueSet/$validate-code" => process_vs_validate_code(state, params).await,
+        "CodeSystem/$validate-code" => {
+            inject_accept_language(headers, &mut params);
+            process_validate_code(state, params).await
+        }
+        "ValueSet/$validate-code" => {
+            inject_accept_language(headers, &mut params);
+            process_vs_validate_code(state, params).await
+        }
         "ConceptMap/$translate" => process_translate(state, params).await,
         other => Err(HtsError::InvalidRequest(format!(
             "Unsupported batch operation: {other}. \
              Supported: CodeSystem/$validate-code, ValueSet/$validate-code, ConceptMap/$translate"
         ))),
     }
+}
+
+/// The `batch-response` entry of a failed request entry: the status and the
+/// OperationOutcome the operation's own endpoint would answer with.
+fn error_entry(e: &HtsError) -> Value {
+    e.log_server_fault();
+    json!({
+        "resource": e.to_outcome(),
+        "response": { "status": e.status().as_str() }
+    })
 }
 
 // ── Handler ────────────────────────────────────────────────────────────────────
@@ -113,11 +193,15 @@ async fn dispatch_entry<B: TerminologyBackend>(
 /// Each `entry` is dispatched independently.  Errors in individual entries do
 /// **not** abort processing of subsequent entries — they are recorded as
 /// `response.status: "4xx"` entries in the `batch-response` Bundle.
+///
+/// A Bundle with more than [`MAX_BATCH_ENTRIES`] entries is refused with
+/// [`HtsError::TooCostly`] before any entry is dispatched, and one whose
+/// answer passes [`MAX_BATCH_RESPONSE_BYTES`] when it does.
 pub async fn batch_handler<B: TerminologyBackend>(
     State(state): State<AppState<B>>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    BatchBody { body, slot: _slot }: BatchBody,
 ) -> Result<Response, HtsError> {
     // ── Validate the outer Bundle ─────────────────────────────────────────────
     let rt = body["resourceType"].as_str().unwrap_or("");
@@ -135,23 +219,38 @@ pub async fn batch_handler<B: TerminologyBackend>(
     }
 
     // ── Process entries ───────────────────────────────────────────────────────
-    let entries = body["entry"].as_array().map_or(&[][..], Vec::as_slice);
-    let mut response_entries: Vec<Value> = Vec::with_capacity(entries.len());
+    let entries: &[Value] = match body.get("entry") {
+        None => &[],
+        Some(Value::Array(entries)) => entries,
+        Some(_) => {
+            return Err(HtsError::InvalidRequest(
+                "Bundle.entry must be an array".into(),
+            ));
+        }
+    };
+    if entries.len() > MAX_BATCH_ENTRIES {
+        return Err(HtsError::TooCostly(format!(
+            "Batch accepts at most {MAX_BATCH_ENTRIES} entries per request, got {}",
+            entries.len()
+        )));
+    }
+    let mut response_entries = ResponseEntries::with_capacity(entries.len());
 
     for entry in entries {
+        // An entry may be answered without ever waiting; without this the
+        // request timeout could not end the loop.
+        tokio::task::yield_now().await;
         let url = entry["request"]["url"].as_str().unwrap_or("");
+        let resource = entry.get("resource").unwrap_or(&Value::Null);
 
-        let response_entry = match dispatch_entry(&state, url, &entry["resource"]).await {
+        let response_entry = match dispatch_entry(&state, &headers, url, resource).await {
             Ok(resp_body) => json!({
                 "resource": resp_body,
                 "response": { "status": "200" }
             }),
-            Err(e) => json!({
-                "resource": error_to_outcome(&e),
-                "response": { "status": error_status(&e) }
-            }),
+            Err(e) => error_entry(&e),
         };
-        response_entries.push(response_entry);
+        response_entries.push(response_entry)?;
     }
 
     // ── Build batch-response Bundle ───────────────────────────────────────────
@@ -161,7 +260,7 @@ pub async fn batch_handler<B: TerminologyBackend>(
         json!({
             "resourceType": "Bundle",
             "type": "batch-response",
-            "entry": response_entries
+            "entry": response_entries.into_vec()
         }),
         format,
     ))
@@ -171,10 +270,17 @@ pub async fn batch_handler<B: TerminologyBackend>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
-    use axum::{Router, body::Body, http::Request, routing::post};
+    use axum::{Router, extract::DefaultBodyLimit, routing::post};
     use tower::ServiceExt;
 
+    use super::super::batch_validate::vs_batch_validate_handler;
+    use super::super::validate_code::{
+        get_vs_validate_by_id, validate_code_handler, vs_validate_by_id_post,
+        vs_validate_code_handler,
+    };
     use crate::backends::sqlite::SqliteTerminologyBackend;
     use crate::state::AppState;
 
@@ -197,8 +303,9 @@ mod tests {
                 "exception",
             ),
         ] {
-            assert_eq!(error_status(&error), status);
-            let outcome = error_to_outcome(&error);
+            let entry = error_entry(&error);
+            assert_eq!(entry["response"]["status"], status);
+            let outcome = &entry["resource"];
             assert_eq!(outcome["resourceType"], "OperationOutcome");
             assert_eq!(outcome["issue"][0]["severity"], "error");
             assert_eq!(outcome["issue"][0]["code"], code);
@@ -212,7 +319,7 @@ mod tests {
             HtsError::Internal("JSON serialization failed: key must be a string".into()),
             HtsError::StorageError("Pool error: unable to open database file hts.db".into()),
         ] {
-            let outcome = error_to_outcome(&error);
+            let outcome = error_entry(&error)["resource"].take();
             assert_eq!(outcome["issue"][0]["code"], "exception");
             assert_eq!(
                 outcome["issue"][0]["diagnostics"],
@@ -224,12 +331,36 @@ mod tests {
             assert!(!text.contains("serialization"));
         }
 
-        let outcome = error_to_outcome(&HtsError::InvalidRequest("missing 'code'".into()));
+        let outcome =
+            error_entry(&HtsError::InvalidRequest("missing 'code'".into()))["resource"].take();
         assert_eq!(outcome["issue"][0]["code"], "invalid");
         assert_eq!(outcome["issue"][0]["diagnostics"], "missing 'code'");
     }
 
     fn make_app() -> Router {
+        app_of(make_state())
+    }
+
+    fn app_of(state: AppState<SqliteTerminologyBackend>) -> Router {
+        Router::new()
+            .route("/", post(batch_handler::<SqliteTerminologyBackend>))
+            .route(
+                "/CodeSystem/$validate-code",
+                post(validate_code_handler::<SqliteTerminologyBackend>),
+            )
+            .route(
+                "/ValueSet/$validate-code",
+                post(vs_validate_code_handler::<SqliteTerminologyBackend>),
+            )
+            .route(
+                "/ValueSet/{id}/$validate-code",
+                post(vs_validate_by_id_post::<SqliteTerminologyBackend>)
+                    .get(get_vs_validate_by_id::<SqliteTerminologyBackend>),
+            )
+            .with_state(state)
+    }
+
+    fn make_state() -> AppState<SqliteTerminologyBackend> {
         let backend = SqliteTerminologyBackend::in_memory().unwrap();
         {
             let conn = backend.pool().get().unwrap();
@@ -249,6 +380,13 @@ mod tests {
                          '{\"include\":[{\"system\":\"http://example.org/cs\",\"concept\":[{\"code\":\"A\"}]}]}',
                          '2024-01-01', '2024-01-01');
 
+                 INSERT INTO value_sets
+                     (id, url, name, status, compose_json, resource_json, created_at, updated_at)
+                 VALUES ('vs-loop', 'http://example.org/vs-loop', 'LoopVS', 'active',
+                         '{\"include\":[{\"system\":\"http://example.org/cs\"}],\"exclude\":[{\"valueSet\":[\"http://example.org/vs-loop\"]}]}',
+                         '{\"resourceType\":\"ValueSet\",\"id\":\"vs-loop\",\"url\":\"http://example.org/vs-loop\",\"status\":\"active\",\"compose\":{\"include\":[{\"system\":\"http://example.org/cs\"}],\"exclude\":[{\"valueSet\":[\"http://example.org/vs-loop\"]}]}}',
+                         '2024-01-01', '2024-01-01');
+
                  INSERT INTO concept_maps
                      (id, url, name, status, source_uri, target_uri, created_at, resource_json)
                  VALUES ('cm1', 'http://example.org/cm', 'TestCM', 'active',
@@ -262,17 +400,18 @@ mod tests {
             )
             .unwrap();
         }
-        let state = AppState::new(backend);
-        Router::new()
-            .route("/", post(batch_handler::<SqliteTerminologyBackend>))
-            .with_state(state)
+        AppState::new(backend)
     }
 
     async fn post_json(app: Router, body: Value) -> axum::response::Response {
+        post_to(app, "/", body).await
+    }
+
+    async fn post_to(app: Router, uri: &str, body: Value) -> axum::response::Response {
         app.oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/")
+                .uri(uri)
                 .header("content-type", "application/fhir+json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -458,6 +597,172 @@ mod tests {
         assert_eq!(json["type"], "batch-response");
     }
 
+    // ── Response size, slots, timeout, language ───────────────────────────────
+
+    /// A `$validate-code` whose answer repeats a code of `len` bytes.
+    fn echo_entry(len: usize) -> Value {
+        json!({
+            "resource": {
+                "resourceType": "Parameters",
+                "parameter": [
+                    {"name": "url", "valueUri": "http://example.org/cs"},
+                    {"name": "code", "valueCode": "Z".repeat(len)}
+                ]
+            },
+            "request": {"method": "POST", "url": "CodeSystem/$validate-code"}
+        })
+    }
+
+    #[tokio::test]
+    async fn a_batch_whose_answer_passes_the_byte_limit_is_too_costly() {
+        let entry = echo_entry(crate::operations::params::MAX_SCALAR_PARAM_BYTES);
+        // The server's own body limit is above axum's default.
+        let app = make_app().layer(DefaultBodyLimit::disable());
+        let one = json!({"resourceType": "Bundle", "type": "batch", "entry": [entry.clone()]});
+        let resp = post_json(app.clone(), one).await;
+        assert_eq!(resp.status(), 200);
+        let entry_bytes = json_bytes(&body_json(resp).await["entry"][0]);
+
+        let fits = MAX_BATCH_RESPONSE_BYTES / entry_bytes;
+        assert!(fits < MAX_BATCH_ENTRIES, "{entry_bytes} bytes per entry");
+        for (n, status) in [(fits, 200), (fits + 1, 422)] {
+            let body =
+                json!({"resourceType": "Bundle", "type": "batch", "entry": vec![entry.clone(); n]});
+            let resp = post_json(app.clone(), body).await;
+            assert_eq!(resp.status(), status, "{n} entries");
+            if status == 422 {
+                let json = body_json(resp).await;
+                assert_eq!(json["resourceType"], "OperationOutcome", "{json}");
+                assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+                assert!(!json.to_string().contains("VALUESET_TOO_COSTLY"), "{json}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_refused_while_every_slot_is_taken() {
+        let state = make_state().with_batch_slots(1, Duration::from_millis(20));
+        let held = state.batch_slots().acquire().await.unwrap();
+
+        let resp = post_json(app_of(state.clone()), valid_bundle(1)).await;
+        assert_eq!(resp.status(), 503);
+        assert!(resp.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(body_json(resp).await["issue"][0]["code"], "throttled");
+
+        drop(held);
+        let resp = post_json(app_of(state), valid_bundle(1)).await;
+        assert_eq!(resp.status(), 200);
+    }
+
+    /// The slot covers what is expensive, parsing and answering, not the
+    /// upload or a request that its headers already refuse.
+    #[tokio::test]
+    async fn a_batch_takes_its_slot_between_the_upload_and_the_parsing() {
+        const ROUTES: [&str; 2] = ["/", "/ValueSet/$batch-validate-code"];
+        const JSON: &str = "application/fhir+json";
+        let state = make_state().with_batch_slots(1, Duration::from_millis(20));
+        let app = app_of(state.clone())
+            .merge(
+                Router::new()
+                    .route(
+                        ROUTES[1],
+                        post(vs_batch_validate_handler::<SqliteTerminologyBackend>),
+                    )
+                    .with_state(state.clone()),
+            )
+            .layer(DefaultBodyLimit::max(100));
+        let send = |uri: &str, content_type: &str, body: Body| {
+            let request = Request::post(uri)
+                .header(header::CONTENT_TYPE, content_type)
+                .body(body)
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        let status = async |uri: &str, content_type: &str, body: &str| {
+            let resp = send(uri, content_type, body.to_owned().into()).await;
+            let resp = resp.unwrap();
+            let retry = resp.headers().contains_key(header::RETRY_AFTER);
+            assert_eq!(retry, resp.status() == 503);
+            resp.status().as_u16()
+        };
+        for uri in ROUTES {
+            // One upload that never ends.
+            let started = std::sync::Arc::new(tokio::sync::Notify::new());
+            let reading = started.clone();
+            let stalled = Body::from_stream(futures::stream::once(async move {
+                reading.notify_one();
+                std::future::pending::<Result<&str, std::io::Error>>().await
+            }));
+            let upload = tokio::spawn(send(uri, JSON, stalled));
+            started.notified().await;
+            assert_eq!(status(uri, JSON, "{}").await, 400, "answered meanwhile");
+            assert!(!upload.is_finished());
+
+            let held = state.batch_slots().acquire().await.unwrap();
+            assert_eq!(status(uri, JSON, "{}").await, 503);
+            assert_eq!(status(uri, JSON, "{").await, 503, "not parsed yet");
+            assert_eq!(status(uri, "application/xml", "<a/>").await, 415);
+            assert_eq!(status(uri, JSON, &" ".repeat(101)).await, 413);
+            drop(held);
+            assert_eq!(status(uri, JSON, "{").await, 400);
+            assert!(state.batch_slots().try_acquire().is_some(), "given back");
+            upload.abort();
+        }
+    }
+
+    /// Entries that fail before any backend call never wait, so without a
+    /// yield the whole loop runs inside one poll and no timer can end it.
+    #[tokio::test]
+    async fn a_timeout_ends_a_batch_of_entries_that_never_wait() {
+        let answer = post_json(make_app(), bundle_of("batch", MAX_BATCH_ENTRIES));
+        assert!(tokio::time::timeout(Duration::ZERO, answer).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn batch_entries_honour_accept_language() {
+        let state = make_state();
+        state
+            .backend()
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO concept_designations (concept_id, language, value)
+                 VALUES (1, 'de', 'Alfa');",
+            )
+            .unwrap();
+        for (operation, url) in [
+            ("CodeSystem/$validate-code", "http://example.org/cs"),
+            ("ValueSet/$validate-code", "http://example.org/vs"),
+        ] {
+            let resource = json!({"resourceType": "Parameters", "parameter": [
+                {"name": "url", "valueUri": url},
+                {"name": "system", "valueUri": "http://example.org/cs"},
+                {"name": "code", "valueCode": "A"}
+            ]});
+            let bundle = json!({"resourceType": "Bundle", "type": "batch", "entry": [{
+                "resource": resource.clone(),
+                "request": {"method": "POST", "url": operation}
+            }]});
+            let mut answers = Vec::new();
+            for (uri, body) in [(format!("/{operation}"), resource), ("/".into(), bundle)] {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/fhir+json")
+                    .header("accept-language", "de")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = app_of(state.clone()).oneshot(request).await.unwrap();
+                assert_eq!(resp.status(), 200);
+                answers.push(body_json(resp).await);
+            }
+            let direct = &answers[0];
+            assert!(direct.to_string().contains("Alfa"), "{direct}");
+            assert_eq!(&answers[1]["entry"][0]["resource"], direct, "{operation}");
+        }
+    }
+
     // ── Validation errors ──────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -476,6 +781,239 @@ mod tests {
 
         let resp = post_json(app, body).await;
         assert_eq!(resp.status(), 400);
+    }
+
+    // ── Entry-count cap ────────────────────────────────────────────────────────
+
+    /// A Bundle of `n` cheap entries; each fails on its own with a 400.
+    fn bundle_of(bundle_type: &str, n: usize) -> Value {
+        json!({
+            "resourceType": "Bundle",
+            "type": bundle_type,
+            "entry": vec![json!({}); n]
+        })
+    }
+
+    #[tokio::test]
+    async fn batch_at_the_entry_cap_is_served() {
+        let resp = post_json(make_app(), bundle_of("batch", MAX_BATCH_ENTRIES)).await;
+        assert_eq!(resp.status(), 200);
+
+        let json = body_json(resp).await;
+        assert_eq!(json["type"], "batch-response");
+        let entries = json["entry"].as_array().unwrap();
+        assert_eq!(entries.len(), MAX_BATCH_ENTRIES);
+        assert_eq!(entries[0]["response"]["status"], "400");
+    }
+
+    #[tokio::test]
+    async fn batch_past_the_entry_cap_is_too_costly() {
+        for bundle_type in ["batch", "transaction"] {
+            let body = bundle_of(bundle_type, MAX_BATCH_ENTRIES + 1);
+            let resp = post_json(make_app(), body).await;
+            assert_eq!(resp.status(), 422, "{bundle_type}");
+
+            let json = body_json(resp).await;
+            assert_eq!(json["resourceType"], "OperationOutcome", "{json}");
+            assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+            let diagnostics = json["issue"][0]["diagnostics"].as_str().unwrap();
+            assert!(
+                diagnostics.contains(&format!("at most {MAX_BATCH_ENTRIES} entries")),
+                "{diagnostics}"
+            );
+            assert!(
+                diagnostics.contains(&format!("got {}", MAX_BATCH_ENTRIES + 1)),
+                "{diagnostics}"
+            );
+        }
+    }
+
+    /// A Bundle of `n` `$validate-code` entries that all succeed.
+    fn valid_bundle(n: usize) -> Value {
+        json!({
+            "resourceType": "Bundle",
+            "type": "batch",
+            "entry": vec![
+                json!({
+                    "resource": {
+                        "resourceType": "Parameters",
+                        "parameter": [
+                            {"name": "url", "valueUri": "http://example.org/cs"},
+                            {"name": "code", "valueCode": "A"}
+                        ]
+                    },
+                    "request": {"method": "POST", "url": "CodeSystem/$validate-code"}
+                });
+                n
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn a_full_batch_of_valid_entries_succeeds() {
+        let resp = post_json(make_app(), valid_bundle(MAX_BATCH_ENTRIES)).await;
+        assert_eq!(resp.status(), 200);
+
+        let json = body_json(resp).await;
+        let entries = json["entry"].as_array().unwrap();
+        assert_eq!(entries.len(), MAX_BATCH_ENTRIES);
+        for entry in entries {
+            assert_eq!(entry["response"]["status"], "200", "{entry}");
+            let result = entry["resource"]["parameter"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == "result")
+                .unwrap();
+            assert_eq!(result["valueBoolean"], true, "{entry}");
+        }
+    }
+
+    /// A successful `$validate-code` leaves its response in the handler cache,
+    /// so an empty cache shows that none of the refused entries ran.
+    #[tokio::test]
+    async fn no_entry_runs_when_the_batch_is_past_the_cap() {
+        let state = make_state();
+        let cached = || state.cs_validate_code_handler_cache.read().unwrap().len();
+
+        let resp = post_json(app_of(state.clone()), valid_bundle(MAX_BATCH_ENTRIES + 1)).await;
+        assert_eq!(resp.status(), 422);
+        assert_eq!(cached(), 0, "an entry ran");
+
+        let resp = post_json(app_of(state.clone()), valid_bundle(1)).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(cached(), 1, "an entry that runs is visible in the cache");
+    }
+
+    #[tokio::test]
+    async fn the_entry_cap_does_not_claim_a_value_set_expansion() {
+        let resp = post_json(make_app(), bundle_of("batch", MAX_BATCH_ENTRIES + 1)).await;
+        let json = body_json(resp).await;
+        assert!(!json.to_string().contains("VALUESET_TOO_COSTLY"), "{json}");
+    }
+
+    #[tokio::test]
+    async fn an_entry_element_that_is_not_an_array_is_a_400() {
+        for entry in [json!({"request": {}}), json!("x"), json!(1), Value::Null] {
+            let body = json!({"resourceType": "Bundle", "type": "batch", "entry": entry});
+            let resp = post_json(make_app(), body).await;
+            assert_eq!(resp.status(), 400, "{entry}");
+            let json = body_json(resp).await;
+            assert_eq!(json["issue"][0]["code"], "invalid", "{json}");
+        }
+    }
+
+    // ── Same answer as the direct endpoints ───────────────────────────────────
+
+    /// Posts `parameter` to `operation` directly and as a batch entry, checks
+    /// that both give the same status and body, and returns them.
+    async fn direct_and_batch(operation: &str, parameter: Value) -> (u16, Value) {
+        let resource = json!({"resourceType": "Parameters", "parameter": parameter});
+        let direct = post_to(make_app(), &format!("/{operation}"), resource.clone()).await;
+        let status = direct.status();
+        let direct = body_json(direct).await;
+
+        let batch = post_json(
+            make_app(),
+            json!({
+                "resourceType": "Bundle",
+                "type": "batch",
+                "entry": [{
+                    "resource": resource,
+                    "request": {"method": "POST", "url": operation}
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(batch.status(), 200);
+        let entry = body_json(batch).await["entry"][0].take();
+        assert_eq!(entry["response"]["status"], status.as_str(), "{entry}");
+        assert_eq!(entry["resource"], direct);
+        (status.as_u16(), direct)
+    }
+
+    #[tokio::test]
+    async fn a_malformed_display_language_is_answered_the_same_everywhere() {
+        for (operation, url) in [
+            ("CodeSystem/$validate-code", "http://example.org/cs"),
+            ("ValueSet/$validate-code", "http://example.org/vs"),
+        ] {
+            let (status, outcome) = direct_and_batch(
+                operation,
+                json!([
+                    {"name": "url", "valueUri": url},
+                    {"name": "code", "valueCode": "A"},
+                    {"name": "system", "valueUri": "http://example.org/cs"},
+                    {"name": "displayLanguage", "valueCode": "de-"}
+                ]),
+            )
+            .await;
+            assert_eq!(status, 400, "{outcome}");
+            let issue = &outcome["issue"][0];
+            assert_eq!(issue["code"], "processing", "{outcome}");
+            assert_eq!(issue["details"]["text"], "Invalid displayLanguage: 'de-'");
+            assert!(!outcome.to_string().contains("__"), "{outcome}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cyclic_value_set_is_answered_the_same_everywhere() {
+        let code = json!([
+            {"name": "code", "valueCode": "A"},
+            {"name": "system", "valueUri": "http://example.org/cs"}
+        ]);
+        let mut with_url = code.clone();
+        with_url
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "url", "valueUri": "http://example.org/vs-loop"}));
+        let (status, direct) = direct_and_batch("ValueSet/$validate-code", with_url).await;
+        assert_eq!(status, 422, "{direct}");
+        assert_eq!(direct["issue"][0]["code"], "processing", "{direct}");
+        assert_eq!(
+            direct["issue"][0]["extension"][0]["valueString"], "VALUESET_CIRCULAR_REFERENCE",
+            "{direct}"
+        );
+
+        let by_id = post_to(
+            make_app(),
+            "/ValueSet/vs-loop/$validate-code",
+            json!({"resourceType": "Parameters", "parameter": code}),
+        )
+        .await;
+        assert_eq!(by_id.status(), 422);
+        assert_eq!(body_json(by_id).await, direct);
+    }
+
+    #[tokio::test]
+    async fn the_instance_endpoints_render_a_malformed_display_language() {
+        let post = post_to(
+            make_app(),
+            "/ValueSet/vs-loop/$validate-code",
+            json!({"resourceType": "Parameters", "parameter": [
+                {"name": "code", "valueCode": "A"},
+                {"name": "displayLanguage", "valueCode": "de-"}
+            ]}),
+        )
+        .await;
+        let get = make_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/ValueSet/vs-loop/$validate-code?code=A&displayLanguage=de-")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        for response in [post, get] {
+            assert_eq!(response.status(), 400);
+            let json = body_json(response).await;
+            assert_eq!(json["issue"][0]["code"], "processing", "{json}");
+            assert_eq!(
+                json["issue"][0]["details"]["text"], "Invalid displayLanguage: 'de-'",
+                "{json}"
+            );
+        }
     }
 
     // ── transaction type also accepted ────────────────────────────────────────

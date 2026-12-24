@@ -4104,19 +4104,18 @@ impl UpstreamClient {
             });
         }
 
-        // 5xx (and anything else outside the handled 200/207/400/413
-        // matrix) surfaces through the standard error path so the
+        // 5xx surfaces through the standard error path so the
         // degraded banner catches it.
         if status_u16 >= 500 {
             let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
             return Err(status_to_error("import", &url, status_u16, &parsed));
         }
 
-        // 400, and 401 from an HTS whose `HTS_API_TOKEN` the request
-        // lacked — body is an OperationOutcome per HTS's error mapping.
+        // Any other 4xx — 400, 401 from an HTS whose `HTS_API_TOKEN` the
+        // request lacked, 422 for a hierarchy too large to index — body is an OperationOutcome per HTS's error mapping.
         // Parse loosely so a body that isn't quite an OO still surfaces
         // a rejection state (never a 5xx-shaped panic).
-        if status_u16 == 400 || status_u16 == 401 {
+        if status_u16 >= 400 {
             let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
             let outcome = if parsed
                 .get("resourceType")

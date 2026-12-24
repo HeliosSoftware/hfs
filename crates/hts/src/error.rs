@@ -19,7 +19,10 @@
 //! | [`StorageError`] | 500 | `exception` | `exception` |
 //! | [`Conflict`] | 409 | `conflict` | `conflict` |
 //! | [`PreconditionFailed`] | 412 | `conflict` | `conflict` |
-//! | [`TooCostly`] | 422 | `too-costly` | `too-costly` |
+//! | [`InvalidDisplayLanguage`] | 400 | `processing` | `invalid-display` |
+//! | [`CyclicValueSet`] | 422 | `processing` | `vs-invalid` |
+//! | [`ExpansionTooCostly`] | 422 | `too-costly` | (none) |
+//! | [`TooCostly`] | 422 | `too-costly` | (none) |
 //! | [`Busy`] | 503 | `throttled` | `throttled` |
 //!
 //! [`NotFound`]: HtsError::NotFound
@@ -32,6 +35,9 @@
 //! [`StorageError`]: HtsError::StorageError
 //! [`Conflict`]: HtsError::Conflict
 //! [`PreconditionFailed`]: HtsError::PreconditionFailed
+//! [`InvalidDisplayLanguage`]: HtsError::InvalidDisplayLanguage
+//! [`CyclicValueSet`]: HtsError::CyclicValueSet
+//! [`ExpansionTooCostly`]: HtsError::ExpansionTooCostly
 //! [`TooCostly`]: HtsError::TooCostly
 //! [`Busy`]: HtsError::Busy
 
@@ -40,7 +46,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header::RETRY_AFTER},
     response::{IntoResponse, Response},
 };
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 /// All errors that the HTS service can produce.
@@ -109,10 +115,33 @@ pub enum HtsError {
     #[error("Precondition failed: {0}")]
     PreconditionFailed(String),
 
-    /// The requested expansion would exceed the server's configured size limit
-    /// (`HTS_MAX_EXPANSION_SIZE`).  Maps to HTTP 422 with FHIR issue code
-    /// `too-costly`, per the FHIR `$expand` specification.
+    /// The request's `displayLanguage` is not a well-formed BCP-47 tag. The
+    /// message is the full text for the client; build it with
+    /// [`HtsError::invalid_display_language`]. Maps to HTTP 400 with FHIR
+    /// issue code `processing`, as the IG `display/validation-wrong-de-en-bad`
+    /// fixture expects.
+    #[error("{0}")]
+    InvalidDisplayLanguage(String),
+
+    /// A ValueSet refers to itself through its imports, in a way the server
+    /// refuses to expand.  Maps to HTTP 422 with FHIR issue code `processing`,
+    /// as the IG `big/expand-circle` and `big/big-circle-validate` fixtures
+    /// expect.
+    #[error("Invalid ValueSet: {0}")]
+    CyclicValueSet(String),
+
+    /// Evaluating a ValueSet would exceed a server limit: the expansion holds
+    /// more codes than `HTS_MAX_EXPANSION_SIZE`, its tree is too deep, or a
+    /// compose filter asks for too much work.  Maps to HTTP 422 with FHIR
+    /// issue code `too-costly`, per the FHIR `$expand` specification, and
+    /// carries the `VALUESET_TOO_COSTLY` message id.
     #[error("Expansion too costly: {0}")]
+    ExpansionTooCostly(String),
+
+    /// The request exceeds a server limit that is not about a ValueSet
+    /// expansion, such as the number of entries in a batch.  Maps to HTTP 422
+    /// with FHIR issue code `too-costly`.
+    #[error("Request too costly: {0}")]
     TooCostly(String),
 
     /// The server is already running as much of this kind of work as it
@@ -152,9 +181,126 @@ impl HtsError {
             | HtsError::VsInvalid(msg)
             | HtsError::Conflict(msg)
             | HtsError::PreconditionFailed(msg)
+            | HtsError::InvalidDisplayLanguage(msg)
+            | HtsError::CyclicValueSet(msg)
+            | HtsError::ExpansionTooCostly(msg)
             | HtsError::TooCostly(msg)
             | HtsError::Busy(msg) => msg,
         }
+    }
+
+    /// The HTTP status this error is answered with.
+    pub fn status(&self) -> StatusCode {
+        match self {
+            HtsError::NotFound(_) => StatusCode::NOT_FOUND,
+            HtsError::Gone(_) => StatusCode::GONE,
+            HtsError::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
+            HtsError::InvalidRequest(_)
+            | HtsError::InvalidData(_)
+            | HtsError::VsInvalid(_)
+            | HtsError::InvalidDisplayLanguage(_) => StatusCode::BAD_REQUEST,
+            HtsError::Internal(_) | HtsError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            HtsError::Conflict(_) => StatusCode::CONFLICT,
+            HtsError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
+            HtsError::CyclicValueSet(_)
+            | HtsError::ExpansionTooCostly(_)
+            | HtsError::TooCostly(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            HtsError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    /// The FHIR `OperationOutcome.issue.code` of this error.
+    pub fn issue_code(&self) -> &'static str {
+        match self {
+            HtsError::NotFound(_) => "not-found",
+            HtsError::Gone(_) => "deleted",
+            HtsError::NotSupported(_) => "not-supported",
+            HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => {
+                "invalid"
+            }
+            HtsError::Internal(_) | HtsError::StorageError(_) => "exception",
+            HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => "conflict",
+            HtsError::InvalidDisplayLanguage(_) | HtsError::CyclicValueSet(_) => "processing",
+            HtsError::ExpansionTooCostly(_) | HtsError::TooCostly(_) => "too-costly",
+            HtsError::Busy(_) => "throttled",
+        }
+    }
+
+    /// The `tx-issue-type` coding for `issue.details`, or `None` when the IG
+    /// expects `details.text` alone (`big/expand-no-limit-outcome`).
+    ///
+    /// Usually the issue code itself. `VsInvalid` and `InvalidData` differ so
+    /// the IG validator can tell a ValueSet-definition error, or a request that
+    /// names nothing to work on, from another bad request.
+    fn tx_issue_type(&self) -> Option<&'static str> {
+        match self {
+            HtsError::Gone(_) => Some("not-found"),
+            HtsError::InvalidData(_) => Some("invalid-data"),
+            HtsError::VsInvalid(_) | HtsError::CyclicValueSet(_) => Some("vs-invalid"),
+            HtsError::InvalidDisplayLanguage(_) => Some("invalid-display"),
+            HtsError::ExpansionTooCostly(_) | HtsError::TooCostly(_) => None,
+            _ => Some(self.issue_code()),
+        }
+    }
+
+    /// The `operationoutcome-message-id` the IG fixtures give this error.
+    fn message_id(&self) -> Option<&'static str> {
+        match self {
+            HtsError::InvalidDisplayLanguage(_) => Some("INVALID_DISPLAY_NAME"),
+            HtsError::CyclicValueSet(_) => Some("VALUESET_CIRCULAR_REFERENCE"),
+            HtsError::ExpansionTooCostly(_) => Some("VALUESET_TOO_COSTLY"),
+            _ => None,
+        }
+    }
+
+    /// The `OperationOutcome` a client gets for this error, as the body of a
+    /// response, as the resource of a `batch-response` entry or in the place of
+    /// the `$batch-validate-code` validation that failed.
+    ///
+    /// The text is [`HtsError::client_message`]; the caller logs a server
+    /// fault with [`HtsError::log_server_fault`].
+    pub fn to_outcome(&self) -> Value {
+        let text = self.client_message();
+        let mut issue = Map::new();
+        if let Some(id) = self.message_id() {
+            issue.insert(
+                "extension".into(),
+                json!([{
+                    "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                    "valueString": id,
+                }]),
+            );
+        }
+        issue.insert("severity".into(), json!("error"));
+        issue.insert("code".into(), json!(self.issue_code()));
+        // The HL7 IG validator's TxTesterScrubbers strips issues that have
+        // `diagnostics` but no `details`, so `details` is always present.
+        let mut details = Map::new();
+        if let Some(code) = self.tx_issue_type() {
+            details.insert(
+                "coding".into(),
+                json!([{
+                    "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                    "code": code,
+                }]),
+            );
+        }
+        details.insert("text".into(), json!(text));
+        issue.insert("details".into(), Value::Object(details));
+        // The IG fixture for a malformed displayLanguage has no `diagnostics`.
+        if !matches!(self, HtsError::InvalidDisplayLanguage(_)) {
+            issue.insert("diagnostics".into(), json!(text));
+        }
+        json!({
+            "resourceType": "OperationOutcome",
+            "issue": [issue],
+        })
+    }
+
+    /// The error for a `displayLanguage` that is not a well-formed language
+    /// tag, or list of tags.
+    pub fn invalid_display_language(lang: &str) -> Self {
+        HtsError::InvalidDisplayLanguage(format!("Invalid displayLanguage: '{lang}'"))
     }
 
     /// Writes the withheld message of a server fault to the log at `error`.
@@ -175,7 +321,7 @@ impl HtsError {
     /// `X-TOO-COSTLY-THRESHOLD` header, which can raise it no further than
     /// `HTS_MAX_EXPANSION_SIZE_CEILING`, so the message names both settings.
     pub fn expansion_too_costly(subject: &str, total: impl std::fmt::Display, limit: u32) -> Self {
-        HtsError::TooCostly(format!(
+        HtsError::ExpansionTooCostly(format!(
             "{subject} contains {total} codes which exceeds the server limit of {limit} \
              (HTS_MAX_EXPANSION_SIZE; the X-TOO-COSTLY-THRESHOLD header can move it \
              for one request, up to HTS_MAX_EXPANSION_SIZE_CEILING)"
@@ -183,110 +329,12 @@ impl HtsError {
     }
 }
 
-impl HtsError {
-    /// The HTTP status this error is answered with.
-    pub fn status_code(&self) -> StatusCode {
-        match self {
-            HtsError::NotFound(_) => StatusCode::NOT_FOUND,
-            HtsError::Gone(_) => StatusCode::GONE,
-            HtsError::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
-            HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => {
-                StatusCode::BAD_REQUEST
-            }
-            HtsError::Internal(_) | HtsError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            HtsError::Conflict(_) => StatusCode::CONFLICT,
-            HtsError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
-            HtsError::TooCostly(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            HtsError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
-        }
-    }
-
-    /// The FHIR `OperationOutcome` this error is answered with: the body of
-    /// the HTTP response, and what an operation that answers several requests
-    /// in one response (`$batch-validate-code`) puts in the place of the one
-    /// that failed.
-    ///
-    /// The single issue carries [`HtsError::client_message`] in `details.text`
-    /// and `diagnostics`. Nothing is logged here.
-    pub fn operation_outcome(&self) -> serde_json::Value {
-        if let HtsError::TooCostly(msg) = self {
-            // The IG `big/expand-no-limit-outcome` fixture expects:
-            //   - `extension` with `operationoutcome-message-id` =
-            //     `VALUESET_TOO_COSTLY` (optional for tx.fhir.org)
-            //   - `details.text` only (no `details.coding`)
-            //   - `diagnostics` carrying the same message (optional in fixture)
-            // Other servers (e.g. tx.fhir.org) don't emit the message-id
-            // extension, but the IG marks it `$optional$ : "!tx.fhir.org"` so
-            // including it is fine for everyone else.
-            return json!({
-                "resourceType": "OperationOutcome",
-                "issue": [{
-                    "extension": [{
-                        "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
-                        "valueString": "VALUESET_TOO_COSTLY",
-                    }],
-                    "severity": "error",
-                    "code": "too-costly",
-                    "details": {
-                        "text": msg,
-                    },
-                    "diagnostics": msg,
-                }]
-            });
-        }
-
-        let diagnostics = self.client_message();
-
-        // (FHIR-issue-code, tx-issue-type)
-        // The FHIR issue `code` and the `tx-issue-type` coding are usually
-        // identical, but VsInvalid and InvalidData split them: FHIR code
-        // stays `invalid` (preserving the HTTP-level meaning) while
-        // tx-issue-type says what is invalid, so the IG validator can route
-        // the failure to the right diagnostic.
-        let (code, tx_issue_type) = match self {
-            HtsError::NotFound(_) => ("not-found", "not-found"),
-            HtsError::Gone(_) => ("deleted", "not-found"),
-            HtsError::NotSupported(_) => ("not-supported", "not-supported"),
-            HtsError::InvalidRequest(_) => ("invalid", "invalid"),
-            HtsError::InvalidData(_) => ("invalid", "invalid-data"),
-            HtsError::VsInvalid(_) => ("invalid", "vs-invalid"),
-            HtsError::Internal(_) | HtsError::StorageError(_) => ("exception", "exception"),
-            HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => ("conflict", "conflict"),
-            HtsError::TooCostly(_) => unreachable!("handled above"),
-            HtsError::Busy(_) => ("throttled", "throttled"),
-        };
-
-        // The HL7 IG validator's TxTesterScrubbers strips OperationOutcome.issue
-        // entries that have `diagnostics` but no `details` — every such issue
-        // disappears from comparison. The IG fixtures additionally expect a
-        // tx-issue-type coding inside details.
-        json!({
-            "resourceType": "OperationOutcome",
-            "issue": [{
-                "severity": "error",
-                "code": code,
-                "details": {
-                    "coding": [{
-                        "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
-                        "code": tx_issue_type,
-                    }],
-                    "text": diagnostics,
-                },
-                "diagnostics": diagnostics,
-            }]
-        })
-    }
-}
-
-/// Converts an [`HtsError`] into an Axum HTTP response.
-///
-/// The response body is [`HtsError::operation_outcome`] and the status is
-/// [`HtsError::status_code`]. A server fault is logged here, and
-/// [`HtsError::Busy`] is answered with a `Retry-After` header.
+/// Converts an [`HtsError`] into an Axum HTTP response: [`HtsError::status`]
+/// with [`HtsError::to_outcome`] as the body. A server fault is logged here.
 impl IntoResponse for HtsError {
     fn into_response(self) -> Response {
         self.log_server_fault();
-        let mut response = (self.status_code(), Json(self.operation_outcome())).into_response();
+        let mut response = (self.status(), Json(self.to_outcome())).into_response();
         if matches!(self, HtsError::Busy(_)) {
             response
                 .headers_mut()
@@ -299,7 +347,6 @@ impl IntoResponse for HtsError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
 
     #[tokio::test]
     async fn busy_is_a_503_with_retry_after_and_a_throttled_outcome() {
@@ -384,6 +431,11 @@ mod tests {
                 "invalid",
             ),
             (
+                HtsError::InvalidData("nothing to validate".into()),
+                StatusCode::BAD_REQUEST,
+                "invalid",
+            ),
+            (
                 HtsError::VsInvalid("filter has no value".into()),
                 StatusCode::BAD_REQUEST,
                 "invalid",
@@ -399,7 +451,17 @@ mod tests {
                 "conflict",
             ),
             (
-                HtsError::TooCostly("too many codes".into()),
+                HtsError::CyclicValueSet("Cyclic reference detected".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "processing",
+            ),
+            (
+                HtsError::ExpansionTooCostly("too many codes".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "too-costly",
+            ),
+            (
+                HtsError::TooCostly("too many entries".into()),
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "too-costly",
             ),
@@ -430,6 +492,52 @@ mod tests {
         assert_eq!(
             HtsError::InvalidRequest("missing 'code'".into()).client_message(),
             "missing 'code'"
+        );
+    }
+
+    /// `VALUESET_TOO_COSTLY` names an expansion problem, so a limit on the
+    /// request itself does not carry it.
+    #[tokio::test]
+    async fn only_an_expansion_carries_the_valueset_too_costly_message_id() {
+        for error in [
+            HtsError::expansion_too_costly("ValueSet expansion", 10, 5),
+            HtsError::ExpansionTooCostly("too deep".into()),
+        ] {
+            let (_, body) = outcome(error).await;
+            assert_eq!(
+                body["issue"][0]["extension"][0]["valueString"], "VALUESET_TOO_COSTLY",
+                "{body}"
+            );
+            assert!(body["issue"][0]["details"].get("coding").is_none());
+        }
+
+        let (_, body) = outcome(HtsError::TooCostly("too many entries".into())).await;
+        assert_eq!(body["issue"][0]["code"], "too-costly");
+        assert!(body["issue"][0].get("extension").is_none(), "{body}");
+        assert!(body["issue"][0]["details"].get("coding").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_display_language_has_the_ig_outcome_shape() {
+        let (status, body) = outcome(HtsError::invalid_display_language("de-")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["issue"][0],
+            json!({
+                "extension": [{
+                    "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                    "valueString": "INVALID_DISPLAY_NAME"
+                }],
+                "severity": "error",
+                "code": "processing",
+                "details": {
+                    "coding": [{
+                        "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                        "code": "invalid-display"
+                    }],
+                    "text": "Invalid displayLanguage: 'de-'"
+                }
+            })
         );
     }
 }

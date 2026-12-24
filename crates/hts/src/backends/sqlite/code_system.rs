@@ -15,6 +15,8 @@ use rusqlite::OptionalExtension;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::backends::RequestedProperties;
+use crate::backends::response_cache::{lookup_cache_key, recall, remember};
 use crate::error::HtsError;
 use crate::traits::{
     CodeSystemOperations, ConceptDesignation, ConceptExpansionFlags, SupplementInfo,
@@ -26,8 +28,8 @@ use crate::types::{
 };
 
 use super::{
-    BoolMap, LookupResponseMap, PropCodesMap, ResolvedMetaMap, SqliteTerminologyBackend,
-    StringOptionMap, ValidateCodeResponseMap,
+    BoolMap, PropCodesMap, ResolvedMetaMap, SqliteTerminologyBackend, StringOptionMap,
+    ValidateCodeResponseMap,
 };
 
 // ─── Process-wide CodeSystem URL → language cache ──────────────────────────
@@ -128,15 +130,8 @@ pub(crate) fn invalidate_cs_language_cache() {
     }
 }
 
-// ─── Per-instance $lookup response cache ────────────────────────────────────
-//
-// See [`SqliteTerminologyBackend::lookup_response_cache`] for shape/eviction
-// policy. Only the bound is global; the data lives on the backend instance.
-const LOOKUP_RESPONSE_CACHE_MAX: usize = 4096;
-
-pub(super) fn lookup_response_cache_max() -> usize {
-    LOOKUP_RESPONSE_CACHE_MAX
-}
+/// Entry bound of [`SqliteTerminologyBackend::lookup_response_cache`].
+pub(super) const LOOKUP_RESPONSE_CACHE_MAX: usize = 4096;
 
 /// Entry bound for the caches keyed by a CodeSystem or ValueSet URL the
 /// caller names (version, existence, language, content, property codes). A
@@ -186,10 +181,6 @@ impl SqliteTerminologyBackend {
         &self.cs_resolved_meta_cache
     }
 
-    pub(super) fn lookup_response_cache(&self) -> &Arc<RwLock<LookupResponseMap>> {
-        &self.lookup_response_cache
-    }
-
     pub(super) fn validate_code_response_cache(&self) -> &Arc<RwLock<ValidateCodeResponseMap>> {
         &self.validate_code_response_cache
     }
@@ -229,35 +220,15 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         // four SQLite round-trips entirely. Bounded to LOOKUP_RESPONSE_CACHE_MAX
         // entries; cleared on bundle import. The key folds in every input that
         // affects output so distinct callers do not alias.
-        let cache_key: Option<String> = if req.use_supplements.is_empty() {
-            // useSupplements changes result; when present, skip the cache to
-            // avoid the extra normalisation work of folding it into the key.
-            let mut props = req.properties.clone();
-            props.sort();
-            Some(format!(
-                "{}|{}|{}|{}|{}|{}|{}",
-                req.selected_code_system_id.as_deref().unwrap_or(""),
-                req.system,
-                req.code,
-                req.version.as_deref().unwrap_or(""),
-                req.display_language.as_deref().unwrap_or(""),
-                req.date.as_deref().unwrap_or(""),
-                props.join(","),
-            ))
-        } else {
-            None
-        };
-        if let Some(ref k) = cache_key {
-            if let Ok(read) = self.lookup_response_cache().read() {
-                if let Some(arc) = read.get(k) {
-                    return Ok((**arc).clone());
-                }
-            }
+        let cache_key = lookup_cache_key(&req);
+        if let Some(ref k) = cache_key
+            && let Some(answer) = recall(&self.lookup_response_cache, k)
+        {
+            return Ok((*answer).clone());
         }
 
         let pool = self.pool().clone();
-        let cache_key_owned = cache_key.clone();
-        let lookup_cache = self.lookup_response_cache().clone();
+        let lookup_cache = self.lookup_response_cache.clone();
         let resolved_cache = self.cs_resolved_meta_cache().clone();
 
         super::request_blocking(move || {
@@ -289,66 +260,40 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
 
             let (concept_id, display, definition) = find_concept(&conn, &system_id, &req.code)?;
 
-            let stored_props = fetch_properties(&conn, concept_id)?;
-            // Per FHIR spec, property="*" is the wildcard meaning "include
-            // every property the concept has". Treat any "*" entry as
-            // equivalent to omitting the filter.
-            let want_all = req.properties.is_empty() || req.properties.iter().any(|p| p == "*");
-
+            let requested = RequestedProperties::new(&req.properties);
+            let mut properties = fetch_properties(&conn, concept_id)?;
             // Synthesised properties (parent/child/inactive) are derived from
             // the hierarchy and status tables rather than concept_properties.
-            // Most callers (and the tx-ecosystem IG fixtures) expect these to
+            // Callers (and the tx-ecosystem IG fixtures) expect these to
             // appear alongside the stored properties when property=* or any
-            // explicit filter names them.
-            //
-            // Skip the work entirely when the caller passed a `property=` list
-            // that names none of the synthesised codes — common on the LK01-04
-            // hot path which doesn't request properties at all (so `want_all`
-            // is set), but cheap to short-circuit when explicit filters miss.
-            let needs_synth = want_all
-                || req
-                    .properties
-                    .iter()
-                    .any(|p| p == "parent" || p == "child" || p == "inactive");
-            let mut synth_props = if needs_synth {
-                fetch_synthesised_properties(&conn, &system_id, &req.code, &stored_props)?
-            } else {
-                Vec::new()
-            };
-            // The description of a parent or child is that code's display,
-            // so it follows `displayLanguage` as the display itself does.
-            // Not when `property` leaves both out, or the code has neither.
-            let wants_related =
-                want_all || req.properties.iter().any(|p| p == "parent" || p == "child");
+            // explicit filter names them, and only then are they read.
+            let mut synthesised = fetch_synthesised_properties(
+                &conn,
+                &system_id,
+                &req.code,
+                &properties,
+                &requested,
+            )?;
+            // The description of a parent or child is that code's display, so it
+            // follows `displayLanguage` as the display itself does. Only the ones
+            // asked for are here, so the rest costs nothing.
             if let Some(lang) = req.display_language.as_deref()
-                && wants_related
-                && synth_props.iter().any(crate::language::names_related_code)
+                && synthesised.iter().any(crate::language::names_related_code)
             {
-                let requested = crate::language::requested_languages(Some(lang));
+                let languages = crate::language::requested_languages(Some(lang));
                 let related = fetch_related_designations(&conn, &system_id, &req.code)?;
-                crate::language::localise_related_descriptions(
-                    &mut synth_props,
-                    &requested,
-                    &related,
-                );
+                for property in &mut synthesised {
+                    if let Some(rows) = related.get(&property.value) {
+                        crate::language::localise_related_descriptions(
+                            std::slice::from_mut(property),
+                            &languages,
+                            rows,
+                        );
+                    }
+                }
             }
-
-            let properties = if want_all {
-                let mut out = stored_props;
-                out.extend(synth_props);
-                out
-            } else {
-                let mut out: Vec<PropertyValue> = stored_props
-                    .into_iter()
-                    .filter(|p| req.properties.contains(&p.code))
-                    .collect();
-                out.extend(
-                    synth_props
-                        .into_iter()
-                        .filter(|p| req.properties.contains(&p.code)),
-                );
-                out
-            };
+            properties.retain(|p| requested.wants(&p.code));
+            properties.extend(synthesised);
 
             let mut all_designations = fetch_designations(&conn, concept_id)?;
 
@@ -426,11 +371,8 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             // cached `Arc<LookupResponse>` is then cloned on every subsequent
             // hit; callers receive an owned `LookupResponse` so the trait
             // contract stays untouched.
-            if let Some(k) = cache_key_owned {
-                let arc = std::sync::Arc::new(response.clone());
-                if let Ok(mut w) = lookup_cache.write() {
-                    super::bounded_cache_insert(&mut *w, k, arc, lookup_response_cache_max());
-                }
+            if let Some(k) = cache_key {
+                remember(&lookup_cache, k, Arc::new(response.clone()));
             }
             Ok(response)
         })
@@ -692,6 +634,14 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 None,
             )?;
 
+            // One read transaction for all the lookups: the closure read is the
+            // one the refusal check was about, also while an import commits,
+            // and the shared read lock is taken once instead of per statement,
+            // which pays for the check (#3994).
+            let conn = conn
+                .unchecked_transaction()
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+
             // Both codes must exist in this system.
             find_concept(&conn, &system_id, &req.code_a)?;
             find_concept(&conn, &system_id, &req.code_b)?;
@@ -702,6 +652,8 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     outcome: SubsumptionOutcome::Equivalent,
                 });
             }
+
+            super::schema::ensure_closure_usable(&conn, &system_id)?;
 
             // Does A subsume B?  (A is an ancestor of B)
             if check_ancestor(&conn, &system_id, &req.code_a, &req.code_b)? {
@@ -2174,7 +2126,15 @@ fn fetch_synthesised_properties(
     system_id: &str,
     code: &str,
     stored: &[PropertyValue],
+    requested: &RequestedProperties<'_>,
 ) -> Result<Vec<PropertyValue>, HtsError> {
+    let parents = requested.wants("parent");
+    let children = requested.wants("child");
+    let inactive = requested.wants("inactive") && !stored.iter().any(|p| p.code == "inactive");
+    if !(parents || children || inactive) {
+        return Ok(Vec::new());
+    }
+
     // Folded into a single round-trip via UNION ALL so the caller pays for
     // ONE prepared statement instead of three (plus the spawn_blocking we
     // already amortise for the whole `lookup`). Each branch tags its rows
@@ -2183,17 +2143,17 @@ fn fetch_synthesised_properties(
     //
     // Branches:
     //   'parent'   — every (parent_code, display) edge above `code`
-    //   'child'    — every (child_code, display) edge below `code`
+    //   'child'    — the first (child_code, display) edges below `code`, by
+    //                code; see `RequestedProperties::bound_children`
     //   'inactive' — single row with value '1' when the status property is in
-    //                the FHIR inactive set, '0' otherwise. Always returned;
-    //                the Rust filter below skips it when the concept already
-    //                carries an explicit `inactive` property.
+    //                the FHIR inactive set, '0' otherwise. Not read when the
+    //                concept already carries an explicit `inactive` property.
+    // A branch nobody asked for is switched off by its flag parameter.
     let stored_parent_codes: std::collections::HashSet<&str> = stored
         .iter()
         .filter(|p| p.code == "parent")
         .map(|p| p.value.as_str())
         .collect();
-    let has_explicit_inactive = stored.iter().any(|p| p.code == "inactive");
 
     // Encode kind as an integer sort key (1=parent, 2=child, 3=inactive) so a
     // single outer ORDER BY produces parent → child → inactive without needing
@@ -2206,13 +2166,17 @@ fn fetch_synthesised_properties(
         FROM concept_hierarchy h
         LEFT JOIN concepts c
                ON c.system_id = h.system_id AND c.code = h.parent_code
-        WHERE h.system_id = ?1 AND h.child_code = ?2
+        WHERE ?3 AND h.system_id = ?1 AND h.child_code = ?2
         UNION ALL
-        SELECT 2 AS kind_ord, 'child' AS kind, h.child_code AS code, c.display AS display, NULL AS bool_val
-        FROM concept_hierarchy h
-        LEFT JOIN concepts c
-               ON c.system_id = h.system_id AND c.code = h.child_code
-        WHERE h.system_id = ?1 AND h.parent_code = ?2
+        SELECT * FROM (
+            SELECT 2 AS kind_ord, 'child' AS kind, h.child_code AS code, c.display AS display, NULL AS bool_val
+            FROM concept_hierarchy h
+            LEFT JOIN concepts c
+                   ON c.system_id = h.system_id AND c.code = h.child_code
+            WHERE ?4 AND h.system_id = ?1 AND h.parent_code = ?2
+            ORDER BY h.child_code
+            LIMIT ?6
+        )
         UNION ALL
         SELECT 3 AS kind_ord, 'inactive' AS kind, NULL AS code, NULL AS display,
                CASE WHEN EXISTS (
@@ -2223,13 +2187,16 @@ fn fetch_synthesised_properties(
                      AND cp.property = 'status'
                      AND cp.value IN ('retired', 'deprecated', 'withdrawn', 'inactive')
                ) THEN 1 ELSE 0 END AS bool_val
+        WHERE ?5
         ORDER BY kind_ord, code";
 
+    let child_limit = crate::backends::MAX_LOOKUP_CHILDREN + 1;
+    let params = rusqlite::params![system_id, code, parents, children, inactive, child_limit];
     let mut stmt = conn
         .prepare_cached(COMBINED_SQL)
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
     let rows = stmt
-        .query_map(rusqlite::params![system_id, code], |row| {
+        .query_map(params, |row| {
             // Column 0 is `kind_ord` (sort key); skip it. Columns 1..4 are
             // (kind, code, display, bool_val).
             Ok((
@@ -2242,6 +2209,8 @@ fn fetch_synthesised_properties(
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
     let mut out: Vec<PropertyValue> = Vec::new();
+    let mut child_props: Vec<PropertyValue> = Vec::new();
+    let mut status = None;
     for r in rows {
         let (kind, value_code, display, bool_val) =
             r.map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -2261,7 +2230,7 @@ fn fetch_synthesised_properties(
             }
             "child" => {
                 if let Some(child_code) = value_code {
-                    out.push(PropertyValue {
+                    child_props.push(PropertyValue {
                         code: "child".into(),
                         value_type: "code".into(),
                         value: child_code,
@@ -2270,11 +2239,8 @@ fn fetch_synthesised_properties(
                 }
             }
             "inactive" => {
-                if has_explicit_inactive {
-                    continue;
-                }
                 let inactive = bool_val.unwrap_or(0) != 0;
-                out.push(PropertyValue {
+                status = Some(PropertyValue {
                     code: "inactive".into(),
                     value_type: "boolean".into(),
                     value: inactive.to_string(),
@@ -2285,16 +2251,24 @@ fn fetch_synthesised_properties(
         }
     }
 
+    requested.bound_children(&mut child_props)?;
+    out.extend(child_props);
+    out.extend(status);
     Ok(out)
 }
 
+/// `(code, language, value)` rows of the parents and children of a concept, by
+/// code.
+type RelatedDesignations = std::collections::HashMap<String, Vec<(String, Option<String>, String)>>;
+
 /// The language-tagged designations of the parents and children of `code`, as
-/// `(code, language, value)` in stored order.
+/// `(code, language, value)` in stored order. Of the children, only the ones a
+/// `$lookup` lists; see `RequestedProperties::bound_children`.
 fn fetch_related_designations(
     conn: &rusqlite::Connection,
     system_id: &str,
     code: &str,
-) -> Result<Vec<(String, Option<String>, String)>, HtsError> {
+) -> Result<RelatedDesignations, HtsError> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT c.code, d.language, d.value
@@ -2306,17 +2280,26 @@ fn fetch_related_designations(
                    SELECT parent_code FROM concept_hierarchy
                    WHERE system_id = ?1 AND child_code = ?2
                    UNION
-                   SELECT child_code FROM concept_hierarchy
-                   WHERE system_id = ?1 AND parent_code = ?2)
+                   SELECT child_code FROM (
+                       SELECT child_code FROM concept_hierarchy
+                       WHERE system_id = ?1 AND parent_code = ?2
+                       ORDER BY child_code
+                       LIMIT ?3) AS listed)
              ORDER BY d.id",
         )
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
-    stmt.query_map(rusqlite::params![system_id, code], |row| {
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-    })
-    .map_err(|e| HtsError::StorageError(e.to_string()))?
-    .map(|r| r.map_err(|e| HtsError::StorageError(e.to_string())))
-    .collect()
+    let rows = stmt
+        .query_map(
+            rusqlite::params![system_id, code, crate::backends::MAX_LOOKUP_CHILDREN],
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let mut by_code = RelatedDesignations::new();
+    for row in rows {
+        let row = row.map_err(|e| HtsError::StorageError(e.to_string()))?;
+        by_code.entry(row.0.clone()).or_default().push(row);
+    }
+    Ok(by_code)
 }
 
 /// Fetch all designations for a concept.
@@ -2476,6 +2459,58 @@ mod tests {
     }
 
     // ── $lookup ────────────────────────────────────────────────────────────────
+
+    /// `$lookup` lists the first children of a concept with too many of them,
+    /// unless the request names `child`, and reads none for other properties.
+    #[tokio::test]
+    async fn lookup_reads_children_only_when_asked_and_only_so_many() {
+        use crate::backends::MAX_LOOKUP_CHILDREN;
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO code_systems (id, url, status, content, created_at, updated_at)
+                 VALUES ('wide', 'http://x/wide', 'active', 'complete', '', '');
+                 INSERT INTO concepts (system_id, code)
+                 VALUES ('wide', 'top'), ('wide', 'full'), ('wide', 'over');
+                 WITH RECURSIVE n(i) AS
+                     (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {MAX_LOOKUP_CHILDREN})
+                 INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                 SELECT 'wide', 'over', 'c' || i FROM n
+                 UNION ALL SELECT 'wide', 'full', 'c' || i FROM n WHERE i > 0
+                 UNION ALL SELECT 'wide', 'top', 'over';"
+            ))
+            .unwrap();
+        let lookup = async |code: &str, properties: &[&str]| {
+            let req = LookupRequest {
+                system: "http://x/wide".into(),
+                code: code.into(),
+                properties: properties.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            };
+            backend.lookup(&TenantContext::system(), req).await
+        };
+        let children = |answer: &LookupResponse| {
+            let children = answer.properties.iter().filter(|p| p.code == "child");
+            children.count()
+        };
+
+        let named = lookup("full", &["child"]).await.unwrap();
+        assert_eq!(children(&named), MAX_LOOKUP_CHILDREN);
+        let named = lookup("over", &["child"]).await;
+        assert!(matches!(named, Err(HtsError::TooCostly(_))), "{named:?}");
+        let every = lookup("over", &[]).await.unwrap();
+        assert_eq!(children(&every), MAX_LOOKUP_CHILDREN);
+        let first_and_last = (&every.properties[0], every.properties.last().unwrap());
+        assert_eq!(first_and_last.0.code, "parent");
+        assert_eq!(first_and_last.1.code, "inactive");
+
+        let parents = lookup("over", &["parent"]).await.unwrap();
+        let codes: Vec<_> = parents.properties.iter().map(|p| p.code.as_str()).collect();
+        assert_eq!(codes, ["parent"]);
+    }
 
     #[tokio::test]
     async fn lookup_returns_display_and_properties() {

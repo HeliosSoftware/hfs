@@ -117,7 +117,9 @@ pub fn expression_from_url(url: &str) -> Result<String, HtsError> {
 ///
 /// Errors: [`HtsError::VsInvalid`] (400) for a malformed or incomplete
 /// expression, with the 1-based column in the decoded expression;
-/// [`HtsError::NotSupported`] (501) for constructs HTS cannot evaluate.
+/// [`HtsError::NotSupported`] (501) for constructs HTS cannot evaluate;
+/// [`HtsError::TooCostly`] (422) for a compose above the limits of an inline
+/// ValueSet.
 pub fn value_set_from_vcl_url(url: &str) -> Result<Value, HtsError> {
     let expression = expression_from_url(url)?;
     let expr = parse(&expression).map_err(|e| {
@@ -126,7 +128,9 @@ pub fn value_set_from_vcl_url(url: &str) -> Result<Value, HtsError> {
             e.pos, e.message
         ))
     })?;
-    to_value_set(&expr, url)
+    let value_set = to_value_set(&expr, url)?;
+    crate::operations::params::ensure_compose_within_limits(&value_set)?;
+    Ok(value_set)
 }
 
 /// Rewrites a `Parameters.parameter` list whose `url` is a VCL URL: every
@@ -163,6 +167,24 @@ mod tests {
         assert!(!is_vcl_url("http://fhir.org/VCL"));
         assert!(!is_vcl_url("http://fhir.org/VCLx?v1=A"));
         assert!(!is_vcl_url("http://hl7.org/fhir/ValueSet/x"));
+    }
+
+    #[test]
+    fn a_translated_compose_keeps_the_inline_limits() {
+        let max = crate::operations::params::MAX_COMPOSE_ENTRIES;
+        let url = |n: usize| {
+            let groups: Vec<String> = (0..n).map(|i| format!("(http://s{i})a=b")).collect();
+            format!("http://fhir.org/VCL?v1={}", groups.join(";"))
+        };
+        let at_limit = value_set_from_vcl_url(&url(max)).unwrap();
+        assert_eq!(
+            at_limit["compose"]["include"].as_array().unwrap().len(),
+            max
+        );
+        assert!(matches!(
+            value_set_from_vcl_url(&url(max + 1)),
+            Err(HtsError::TooCostly(_))
+        ));
     }
 
     #[test]

@@ -28,8 +28,8 @@ Route count: **44**
 | GET | `/health` | – | json-only | Process health | Always 200; does **not** check database |
 | GET | `/metadata` | – | +xml | CapabilityStatement | `mode=terminology` → TerminologyCapabilities; other values fall back to CapabilityStatement |
 | GET | `/metrics` | – | text/plain | Prometheus text | 503 with plain-text body if recorder skipped |
-| POST | `/` | Bundle | +xml | Root batch/transaction | Accepts `batch` / `transaction`; **not atomic**; only three entry URLs supported (see below) |
-| POST | `/import` | Raw JSON Bundle | json-only | FHIR Bundle import | Returns non-FHIR JSON summary; 200 / 207 / 400 / 500 |
+| POST | `/` | Bundle | +xml | Root batch/transaction | Accepts `batch` / `transaction`; **not atomic**; only three entry URLs supported (see below); more than 1000 entries or 8 MiB of results → whole request 422 `too-costly`; 16 at once (`HTS_BATCH_SLOTS`), else 503; `entry` not an array → 400 |
+| POST | `/import` | Raw JSON Bundle | json-only | FHIR Bundle import | Returns non-FHIR JSON summary; 200 / 202 / 207 / 400 / 500, and 422 (nothing imported) for a code system hierarchy too large to index |
 | POST | `/$closure` | Params | +xml | Closure-table maintenance (system level) | Stateful: see the ConceptMap section; `/ConceptMap/$closure` is the same handler |
 
 Root batch entry `request.url` values recognized:
@@ -48,7 +48,7 @@ Root batch entry `request.url` values recognized:
 | POST | `/CodeSystem/$lookup` | Params | Structured lookup (property=*, supplements, dates) |
 | GET | `/CodeSystem/$validate-code` | – | Scalar `url`/`system` + `code` validation |
 | POST | `/CodeSystem/$validate-code` | Params | Coding / CodeableConcept validation |
-| POST | `/CodeSystem/$batch-validate-code` | Params | Bulk validation — shared `url` and other parameters + repeated `validation`, each answered as `$validate-code` answers it |
+| POST | `/CodeSystem/$batch-validate-code` | Params | Bulk validation — shared `url` and other parameters + repeated `validation`, each answered as `$validate-code` answers it (more than 1000, or 8 MiB of results → 422 `too-costly`); honors `Accept-Language` |
 | GET | `/CodeSystem/$subsumes` | – | `system` + `codeA` + `codeB` |
 | POST | `/CodeSystem/$subsumes` | Params | Structured `codingA` / `codingB` |
 | GET | `/CodeSystem/{id}/$lookup` | – | Instance lookup (id overrides `system`) |
@@ -83,7 +83,7 @@ CapabilityStatement, like the ValueSet form.
 | POST | `/ValueSet/$expand` | Params | Expand + inline `valueSet` and full param matrix |
 | GET | `/ValueSet/$validate-code` | – | Membership validation |
 | POST | `/ValueSet/$validate-code` | Params | Coding / CodeableConcept / inline ValueSet |
-| POST | `/ValueSet/$batch-validate-code` | Params | Bulk validation — principal `tx-resource` + repeated `validation`; an entry that cannot be validated is answered with the OperationOutcome of `$validate-code` |
+| POST | `/ValueSet/$batch-validate-code` | Params | Bulk validation — principal `tx-resource` + repeated `validation` (more than 1000, or 8 MiB of results → 422 `too-costly`); honors `Accept-Language`; an entry that cannot be validated is answered with the OperationOutcome of `$validate-code` |
 | GET | `/ValueSet/{id}/$expand` | – | Instance expansion |
 | POST | `/ValueSet/{id}/$expand` | Params | Instance expansion |
 | GET | `/ValueSet/{id}/$validate-code` | – | Instance validation |
@@ -166,16 +166,17 @@ Standard `HtsError` → HTTP mapping applies to most 4xx/5xx responses.
 | 201 | Create returned resource + `Location` + ETag |
 | 204 | Delete success. Also: HFS-side `/ui/editor/expand` degrade path (no terminology server, upstream failure, or a caller who may not search `ValueSet`) |
 | 207 | `/import` only: 200 = clean, 207 = partial success (non-fatal errors in `errors[]`; an entry for a server fault names the resource and carries a fixed sentence, the detail is in the HTS log), 400 = bad JSON / non-Bundle root, 500 = backend failure |
-| 400 | `InvalidRequest`, `VsInvalid` |
+| 400 | `InvalidRequest`, `VsInvalid`, `InvalidDisplayLanguage` |
 | 401 | `HTS_API_TOKEN` is set and a write (create/update/delete, `/import`, `/ui/hts/import`) lacks `Authorization: Bearer <token>`; `WWW-Authenticate: Bearer`, OperationOutcome code `login` |
 | 404 | `NotFound` — unknown resource/concept/supplement |
 | 408 | Request timeout (30s middleware) |
 | 412 | `PreconditionFailed` — `If-Match` mismatch |
 | 413 | Body over `HTS_MAX_BODY_SIZE` (post-decompression) |
 | 415 | Unsupported request encoding or media type |
-| 422 | `TooCostly` (expansion), cyclic reference |
+| 422 | `ExpansionTooCostly`, `TooCostly` (batch / `$batch-validate-code` / `$closure` / `$translate` / `$lookup` children / repeated parameter / inline compose limits), `CyclicValueSet` |
 | 500 | `Internal` / `StorageError` |
 | 501 | `NotSupported` (e.g. `$lookup` with `expression`) |
+| 503 | `Busy` — `$closure`, batch or PostgreSQL expansion slots all taken for 5 s; `Retry-After: 5`, OperationOutcome code `throttled` |
 
 ---
 

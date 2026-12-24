@@ -19,7 +19,7 @@
 use axum::{
     Json,
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, header},
     response::Response,
 };
 use helios_persistence::tenant::TenantContext;
@@ -2355,14 +2355,10 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
     // Reject malformed BCP-47 `displayLanguage` early — IG
     // `display/validation-wrong-de-en-bad` and the language2 group expect a
     // 4xx OperationOutcome with `code=processing` and the
-    // INVALID_DISPLAY_NAME message-id.  We use a sentinel-prefixed
-    // `VsInvalid` error so the handler can render the correct shape.
+    // INVALID_DISPLAY_NAME message-id.
     if let Some(ref lang) = display_language {
         if !is_well_formed_display_language(lang) {
-            return Err(HtsError::VsInvalid(format!(
-                "{}{lang}",
-                INVALID_DISPLAY_LANGUAGE_PREFIX
-            )));
+            return Err(HtsError::invalid_display_language(lang));
         }
     }
     // ── Path 1: bare `code` parameter (requires CodeSystem URL as `url` or IG
@@ -2799,13 +2795,10 @@ pub async fn validate_code_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = extract_parameter_array(&body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => match invalid_display_language_response(&e) {
-            Some(resp) => Ok(resp),
-            None => Err(e),
-        },
-    }
+    Ok(fhir_respond(
+        process_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 /// GET /CodeSystem/$validate-code?url=...&code=...
@@ -2819,13 +2812,10 @@ pub async fn get_validate_code_handler<B: TerminologyBackend>(
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let mut params = query_params_to_fhir_params(pairs);
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => match invalid_display_language_response(&e) {
-            Some(resp) => Ok(resp),
-            None => Err(e),
-        },
-    }
+    Ok(fhir_respond(
+        process_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 // ── ValueSet/$validate-code ────────────────────────────────────────────────────
@@ -3975,7 +3965,7 @@ impl InlineValueSet {
                     Err(
                         e @ (HtsError::StorageError(_) | HtsError::Internal(_) | HtsError::Busy(_)),
                     ) => Err(e),
-                    Err(e) => Ok(Err(e)),
+                    Err(e) => Ok(Err(super::expand::without_unknown_version_marker(e))),
                 }
             })
             .await?
@@ -4697,10 +4687,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
     // `display/validation-wrong-de-en-bad` expects 4xx + INVALID_DISPLAY_NAME.
     if let Some(ref lang) = display_language {
         if !is_well_formed_display_language(lang) {
-            return Err(HtsError::VsInvalid(format!(
-                "{}{lang}",
-                INVALID_DISPLAY_LANGUAGE_PREFIX
-            )));
+            return Err(HtsError::invalid_display_language(lang));
         }
     }
     // VS-implied displayLanguage: the IG `validation/simple-coding-bad-language-vs`
@@ -6435,13 +6422,6 @@ const NO_CODE_FOR_CODE_SYSTEM: &str =
 const NO_CODE_FOR_VALUE_SET: &str = "Unable to find code to validate \
      (looked for coding | codeableConcept | code+system | code+inferSystem in parameters)";
 
-/// Sentinel marker prepended to a [`HtsError::VsInvalid`] when a
-/// validate-code request fails because `displayLanguage` is not a
-/// well-formed BCP-47 language tag. Picked up by
-/// [`invalid_display_language_response`] to format the IG-spec
-/// OperationOutcome shape (`code=processing`, `INVALID_DISPLAY_NAME`).
-const INVALID_DISPLAY_LANGUAGE_PREFIX: &str = "__INVALID_DISPLAY_LANGUAGE__:";
-
 /// Returns `true` when `lang` is a syntactically plausible BCP-47 tag, OR a
 /// comma-separated list of such tags (e.g. `de,it,zh` or `en, en-AU`).
 ///
@@ -6477,97 +6457,6 @@ fn is_well_formed_display_language(lang: &str) -> bool {
     is_single_tag_well_formed(lang)
 }
 
-/// If `err` carries the `__INVALID_DISPLAY_LANGUAGE__` sentinel, format the
-/// 4xx OperationOutcome the IG `display/validation-wrong-de-en-bad` and
-/// language2 fixtures expect.  Returns `None` when `err` is unrelated.
-fn invalid_display_language_response(err: &HtsError) -> Option<Response> {
-    use axum::response::IntoResponse;
-    invalid_display_language_outcome(err).map(|(status, body)| (status, Json(body)).into_response())
-}
-
-/// The status and body of [`invalid_display_language_response`].
-fn invalid_display_language_outcome(err: &HtsError) -> Option<(StatusCode, Value)> {
-    let HtsError::VsInvalid(msg) = err else {
-        return None;
-    };
-    let lang = msg.strip_prefix(INVALID_DISPLAY_LANGUAGE_PREFIX)?;
-    let body = json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "extension": [{
-                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
-                "valueString": "INVALID_DISPLAY_NAME"
-            }],
-            "severity": "error",
-            "code": "processing",
-            "details": {
-                "coding": [{
-                    "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
-                    "code": "invalid-display"
-                }],
-                "text": format!("Invalid displayLanguage: '{lang}'"),
-            }
-        }]
-    });
-    Some((StatusCode::BAD_REQUEST, body))
-}
-
-/// The OperationOutcome `CodeSystem/$validate-code` answers when it fails
-/// with `err`, and the status it answers it with.
-pub(crate) fn cs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
-    invalid_display_language_outcome(err)
-        .unwrap_or_else(|| (err.status_code(), err.operation_outcome()))
-}
-
-/// The OperationOutcome `ValueSet/$validate-code` answers when it fails with
-/// `err`, and the status it answers it with.
-pub(crate) fn vs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
-    invalid_display_language_outcome(err)
-        .or_else(|| vs_cyclic_validate_outcome(err))
-        .unwrap_or_else(|| (err.status_code(), err.operation_outcome()))
-}
-
-/// Build a `code: "processing"` cycle-detection OperationOutcome for
-/// validate-code paths so they match the IG `big/big-circle-validate` shape
-/// (the same fixture used by `$expand`'s cyclic_reference_response, but
-/// reachable via VS-validate-code as well).  Returns `None` when `err` is
-/// not a cycle so the caller falls through to the generic [`HtsError`]
-/// [`IntoResponse`] path.
-fn vs_cyclic_validate_response(err: &HtsError) -> Option<Response> {
-    use axum::response::IntoResponse;
-    vs_cyclic_validate_outcome(err).map(|(status, body)| (status, Json(body)).into_response())
-}
-
-/// The status and body of [`vs_cyclic_validate_response`].
-fn vs_cyclic_validate_outcome(err: &HtsError) -> Option<(StatusCode, Value)> {
-    let HtsError::VsInvalid(msg) = err else {
-        return None;
-    };
-    if !msg.starts_with("Cyclic reference detected when excluding ") {
-        return None;
-    }
-    let body = json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "extension": [{
-                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
-                "valueString": "VALUESET_CIRCULAR_REFERENCE"
-            }],
-            "severity": "error",
-            "code": "processing",
-            "details": {
-                "coding": [{
-                    "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
-                    "code": "vs-invalid"
-                }],
-                "text": msg
-            },
-            "diagnostics": msg
-        }]
-    });
-    Some((StatusCode::UNPROCESSABLE_ENTITY, body))
-}
-
 /// POST /ValueSet/$validate-code
 pub async fn vs_validate_code_handler<B: TerminologyBackend>(
     State(state): State<AppState<B>>,
@@ -6579,18 +6468,10 @@ pub async fn vs_validate_code_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = extract_parameter_array(&body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_vs_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => {
-            if let Some(resp) = invalid_display_language_response(&e) {
-                return Ok(resp);
-            }
-            match vs_cyclic_validate_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
-        }
-    }
+    Ok(fhir_respond(
+        process_vs_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 /// GET /ValueSet/$validate-code?url=...&code=...
@@ -6604,18 +6485,10 @@ pub async fn get_vs_validate_code_handler<B: TerminologyBackend>(
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let mut params = query_params_to_fhir_params(pairs);
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_vs_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => {
-            if let Some(resp) = invalid_display_language_response(&e) {
-                return Ok(resp);
-            }
-            match vs_cyclic_validate_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
-        }
-    }
+    Ok(fhir_respond(
+        process_vs_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 // ── Instance-level: /ValueSet/{id}/$validate-code ─────────────────────────────

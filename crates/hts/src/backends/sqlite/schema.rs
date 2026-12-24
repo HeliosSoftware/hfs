@@ -13,7 +13,10 @@
 //! `concept_maps`, and their child tables (properties, designations, group
 //! elements) — plus `concept_closure` used by `$closure`.
 
-use std::collections::{HashMap, VecDeque};
+use crate::backends::concept_closure::{
+    ClosureRebuild, Hierarchy, MAX_CLOSURE_ROWS, Walk, refused_closure,
+};
+use crate::error::HtsError;
 
 /// SQL DDL for the HTS SQLite schema.
 ///
@@ -294,6 +297,13 @@ CREATE INDEX IF NOT EXISTS idx_closure_descendant
 CREATE TABLE IF NOT EXISTS concept_closure_stale (
     system_id TEXT PRIMARY KEY
 );
+-- Systems whose closure was not built because of its size. Reads that need it
+-- are refused instead of answering from an absent or outdated closure. It is
+-- not measured again under `row_limit` or less until the system is written.
+CREATE TABLE IF NOT EXISTS concept_closure_refused (
+    system_id TEXT PRIMARY KEY,
+    row_limit INTEGER NOT NULL
+);
 
 -- ── $closure tables ───────────────────────────────────────────────────────────
 -- The closure tables clients keep on the server with `$closure`: the concepts
@@ -400,118 +410,229 @@ pub fn apply(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 /// Uses a Rust-based BFS instead of a recursive SQL CTE.  The CTE approach
 /// requires SQLite to maintain an in-memory deduplication set that grows to
 /// O(closure_size) rows — for SNOMED CT (~20M pairs) this takes 15–20 minutes.
-/// The BFS processes each concept once using an integer generation counter for
-/// O(1) visited-reset, completing the same work in ~30–60 seconds.
+/// The BFS (see [`Walk`]) completes the same work in ~30–60 seconds.
+///
+/// A hierarchy whose closure would take more than [`MAX_CLOSURE_ROWS`] rows is
+/// refused with [`HtsError::TooCostly`], before anything is written.
 ///
 /// All BFS inserts are issued inside a single `BEGIN IMMEDIATE` transaction so
 /// that the ~20 M rows for SNOMED CT pay at most one WAL fsync instead of one
 /// per row.  Without this, autocommit INSERTs on EBS-backed CI storage
 /// (~1 500 IOPS) would take ~7 hours for SNOMED.
-pub fn build_concept_closure(conn: &rusqlite::Connection, system_id: &str) -> rusqlite::Result<()> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    build_concept_closure_in_transaction(&tx, system_id)?;
-    tx.commit()
+pub fn build_concept_closure(conn: &rusqlite::Connection, system_id: &str) -> Result<(), HtsError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(db)?;
+    write_concept_closure(&tx, system_id, MAX_CLOSURE_ROWS)?;
+    tx.commit().map_err(db)
+}
+
+fn db(error: rusqlite::Error) -> HtsError {
+    HtsError::StorageError(error.to_string())
 }
 
 /// Build closure within the caller's transaction, including uncommitted concepts.
 pub(crate) fn build_concept_closure_in_transaction(
     conn: &rusqlite::Connection,
     system_id: &str,
+) -> Result<(), HtsError> {
+    write_concept_closure(conn, system_id, MAX_CLOSURE_ROWS)
+}
+
+fn write_concept_closure(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    max_rows: usize,
+) -> Result<(), HtsError> {
+    let concepts = concept_codes(conn, system_id).map_err(db)?;
+    let mut hierarchy = Hierarchy::new(&concepts);
+    load_hierarchy(conn, system_id, &mut hierarchy).map_err(db)?;
+    hierarchy.ensure_closure_within(max_rows)?;
+    store_concept_closure(conn, system_id, &concepts, &hierarchy).map_err(db)
+}
+
+/// Refuses `system_id` with [`HtsError::TooCostly`] when its closure would
+/// take more than `max_rows` rows. Builds nothing.
+pub(crate) fn ensure_closure_within(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    max_rows: usize,
+) -> Result<(), HtsError> {
+    let concepts = concept_codes(conn, system_id).map_err(db)?;
+    let mut hierarchy = Hierarchy::new(&concepts);
+    load_hierarchy(conn, system_id, &mut hierarchy).map_err(db)?;
+    hierarchy.ensure_closure_within(max_rows)
+}
+
+fn concept_codes(conn: &rusqlite::Connection, system_id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached("SELECT code FROM concepts WHERE system_id = ?1")?;
+    stmt.query_map(rusqlite::params![system_id], |r| r.get(0))?
+        .collect()
+}
+
+fn load_hierarchy(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    hierarchy: &mut Hierarchy<'_>,
 ) -> rusqlite::Result<()> {
-    // Read concepts and hierarchy from the same transaction snapshot.
-    let concepts: Vec<String> = {
-        let mut stmt = conn.prepare_cached("SELECT code FROM concepts WHERE system_id = ?1")?;
-        stmt.query_map(rusqlite::params![system_id], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<_>>()?
-    };
-
-    if concepts.is_empty() {
-        conn.execute(
-            "DELETE FROM concept_closure WHERE system_id = ?1",
-            rusqlite::params![system_id],
-        )?;
-        conn.execute(
-            "DELETE FROM concept_closure_stale WHERE system_id = ?1",
-            rusqlite::params![system_id],
-        )?;
-        return Ok(());
+    let mut stmt = conn.prepare_cached(
+        "SELECT parent_code, child_code FROM concept_hierarchy WHERE system_id = ?1",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![system_id])?;
+    while let Some(row) = rows.next()? {
+        hierarchy.add_edge(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
     }
+    Ok(())
+}
 
-    // Map code string → index so we work with usize everywhere (no string clones
-    // inside the hot BFS loop).
-    let code_to_idx: HashMap<&str, usize> = concepts
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.as_str(), i))
-        .collect();
-
-    // Build per-node children lists (index-based).
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); concepts.len()];
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT parent_code, child_code FROM concept_hierarchy WHERE system_id = ?1",
-        )?;
-        let mut rows = stmt.query(rusqlite::params![system_id])?;
-        while let Some(row) = rows.next()? {
-            let parent: String = row.get(0)?;
-            let child: String = row.get(1)?;
-            if let (Some(&pi), Some(&ci)) = (
-                code_to_idx.get(parent.as_str()),
-                code_to_idx.get(child.as_str()),
-            ) {
-                children[pi].push(ci);
-            }
-        }
-    }
-
-    // The caller owns the transaction covering all BFS inserts.
+/// Replaces the stored closure of `system_id`. The caller owns the
+/// transaction covering all inserts.
+fn store_concept_closure(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    concepts: &[String],
+    hierarchy: &Hierarchy<'_>,
+) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM concept_closure WHERE system_id = ?1",
         rusqlite::params![system_id],
     )?;
-
-    // BFS from every concept to enumerate all its descendants (including self).
-    // A u32 generation counter replaces a boolean visited array: the generation
-    // for BFS from concept at index anc_idx is anc_idx+1, which is always
-    // distinct from all previous and future BFS generations.
-    let mut visit_gen: Vec<u32> = vec![0; concepts.len()];
-    let mut queue: VecDeque<usize> = VecDeque::new();
-
     let mut insert_stmt = conn.prepare_cached(
         "INSERT INTO concept_closure (system_id, ancestor_code, descendant_code)
          VALUES (?1, ?2, ?3)",
     )?;
-
-    for anc_idx in 0..concepts.len() {
-        let g = (anc_idx as u32) + 1;
-
-        queue.clear();
-        queue.push_back(anc_idx);
-
-        while let Some(idx) = queue.pop_front() {
-            if visit_gen[idx] == g {
-                continue;
-            }
-            visit_gen[idx] = g;
-
+    let mut walk = Walk::new(hierarchy);
+    for (position, ancestor) in concepts.iter().enumerate() {
+        for &descendant in walk.descendants(position) {
             insert_stmt.execute(rusqlite::params![
                 system_id,
-                &concepts[anc_idx],
-                &concepts[idx],
+                ancestor,
+                &concepts[descendant]
             ])?;
-
-            for &ci in &children[idx] {
-                if visit_gen[ci] != g {
-                    queue.push_back(ci);
-                }
-            }
         }
     }
     conn.execute(
         "DELETE FROM concept_closure_stale WHERE system_id = ?1",
         rusqlite::params![system_id],
     )?;
-    Ok(())
+    clear_refused_closure(conn, system_id)
+}
+
+/// Names the code system whose refused closure is `?1`, if it is refused.
+///
+/// The name comes from a subquery and not from a join because of what SQLite
+/// does with its `ANALYZE` samples (`SQLITE_ENABLE_STAT4`): when the planner
+/// looks a parameter up in them, every new binding recompiles the statement,
+/// so `prepare_cached` saves nothing. It is even worse than preparing it each
+/// time, because statements prepared to be kept are compiled without the
+/// lookaside memory of the connection and every allocation takes the global
+/// allocator lock (#3994). A lookup of one table by its whole key, as both
+/// parts are here, is planned without the samples.
+const REFUSED_CLOSURE_SQL: &str = "SELECT (SELECT cs.url || COALESCE('|' || cs.version, '')
+             FROM   code_systems cs
+             WHERE  cs.id = r.system_id)
+     FROM   concept_closure_refused r
+     WHERE  r.system_id = ?1";
+
+/// Refuses a read that needs the closure of `system_id` when that closure was
+/// not built because of its size. Every query on `concept_closure` that
+/// answers a request comes after this check, one primary-key lookup. It reads
+/// the table each time, because another process (`hts import`) can write it.
+///
+/// # Errors
+///
+/// [`HtsError::TooCostly`] naming the code system.
+pub(crate) fn ensure_closure_usable(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+) -> Result<(), HtsError> {
+    use rusqlite::OptionalExtension as _;
+
+    let refused: Option<Option<String>> = conn
+        .prepare_cached(REFUSED_CLOSURE_SQL)
+        .and_then(|mut stmt| stmt.query_row([system_id], |r| r.get(0)).optional())
+        .map_err(db)?;
+    refused
+        .flatten()
+        .map_or(Ok(()), |canonical| Err(refused_closure(&canonical)))
+}
+
+/// Forgets that the closure of `system_id` was refused.
+pub(crate) fn clear_refused_closure(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM concept_closure_refused WHERE system_id = ?1",
+        [system_id],
+    )
+    .map(drop)
+}
+
+/// Records that the closure of `system_id` takes more than `max_rows` rows, in
+/// the transaction that measured it, so that a write in between stays marked
+/// as stale. The first time, the stored expansions go too: any of them may have been answered from the
+/// closure the system had, or as if it had no hierarchy.
+fn mark_closure_refused(
+    tx: &rusqlite::Connection,
+    system_id: &str,
+    max_rows: usize,
+) -> Result<(), HtsError> {
+    let row_limit = row_limit(max_rows);
+    let known = tx
+        .execute(
+            "UPDATE concept_closure_refused SET row_limit = ?2 WHERE system_id = ?1",
+            rusqlite::params![system_id, row_limit],
+        )
+        .map_err(db)?;
+    if known == 0 {
+        tx.execute(
+            "INSERT INTO concept_closure_refused (system_id, row_limit) VALUES (?1, ?2)",
+            rusqlite::params![system_id, row_limit],
+        )
+        .map_err(db)?;
+        let url: String = tx
+            .query_row(
+                "SELECT url FROM code_systems WHERE id = ?1",
+                [system_id],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        crate::import::fhir_bundle::invalidate_expansion_cache_for_system(tx, &url)?;
+        // An expansion that excludes by hierarchy may hold no concept of the
+        // system, so it cannot be told from the others.
+        tx.execute("DELETE FROM value_set_expansions", [])
+            .map_err(db)?;
+    }
+    tx.execute(
+        "DELETE FROM concept_closure_stale WHERE system_id = ?1",
+        [system_id],
+    )
+    .map(drop)
+    .map_err(db)
+}
+
+/// `max_rows` as stored in `concept_closure_refused.row_limit`.
+fn row_limit(max_rows: usize) -> i64 {
+    i64::try_from(max_rows).unwrap_or(i64::MAX)
+}
+
+/// [`build_concept_closure`] with another limit, that also records a refusal.
+fn build_or_refuse_closure(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    max_rows: usize,
+) -> Result<(), HtsError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(db)?;
+    let built = write_concept_closure(&tx, system_id, max_rows);
+    match &built {
+        // Refused before anything was written.
+        Err(HtsError::TooCostly(_)) => mark_closure_refused(&tx, system_id, max_rows)?,
+        Err(_) => return built,
+        Ok(()) => {}
+    }
+    tx.commit().map_err(db)?;
+    built
 }
 
 /// Populate `concept_closure` for all code systems that have hierarchy edges
@@ -526,13 +647,25 @@ pub(crate) fn build_concept_closure_in_transaction(
 /// chunked `POST /import?finalize=true` — see
 /// [`BundleImportBackend::rebuild_missing_closures`](crate::import::BundleImportBackend::rebuild_missing_closures).
 ///
-/// Returns the number of systems rebuilt, so callers can log whether any work
-/// happened rather than guessing.
-pub fn migrate_concept_closure(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
-    // Find every system that has hierarchy edges but no closure rows at all.
-    let systems_needing_closure: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT h.system_id
+/// A system refused for the size of its closure, now or before (then it is not
+/// measured again), is logged, reported in the result and marked, so that [`ensure_closure_usable`] refuses the reads that
+/// need it: it cannot keep the server from starting, and the callers that
+/// finish an import turn it into an error.
+pub fn migrate_concept_closure(conn: &rusqlite::Connection) -> Result<ClosureRebuild, HtsError> {
+    migrate_concept_closure_within(conn, MAX_CLOSURE_ROWS)
+}
+
+pub(crate) fn migrate_concept_closure_within(
+    conn: &rusqlite::Connection,
+    max_rows: usize,
+) -> Result<ClosureRebuild, HtsError> {
+    // Find every system that has hierarchy edges but no closure rows at all,
+    // and whether it is known to be refused under this limit.
+    let systems_needing_closure: Vec<(String, bool)> = {
+        let mut stmt = conn
+            .prepare(
+                "WITH needing AS (
+             SELECT h.system_id
              FROM   concept_hierarchy h
              WHERE  NOT EXISTS (
                         SELECT 1 FROM concept_closure c
@@ -540,14 +673,49 @@ pub fn migrate_concept_closure(conn: &rusqlite::Connection) -> rusqlite::Result<
                         LIMIT  1
                     )
              UNION
-             SELECT system_id FROM concept_closure_stale",
-        )?;
-        stmt.query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?
+             SELECT system_id FROM concept_closure_stale
+             UNION
+             SELECT system_id FROM concept_closure_refused)
+             SELECT system_id,
+                    EXISTS (SELECT 1 FROM concept_closure_refused r
+                            WHERE  r.system_id = needing.system_id AND r.row_limit >= ?1)
+                    AND NOT EXISTS (SELECT 1 FROM concept_closure_stale s
+                                    WHERE  s.system_id = needing.system_id)
+             FROM   needing",
+            )
+            .map_err(db)?;
+        stmt.query_map([row_limit(max_rows)], |r| Ok((r.get(0)?, r.get(1)?)))
+            .and_then(Iterator::collect)
+            .map_err(db)?
     };
+    let mut outcome = ClosureRebuild::default();
 
-    for sid in &systems_needing_closure {
-        build_concept_closure(conn, sid)?;
+    for (sid, still_refused) in &systems_needing_closure {
+        let built = if *still_refused {
+            ensure_closure_usable(conn, sid)
+        } else {
+            build_or_refuse_closure(conn, sid, max_rows)
+        };
+        match built {
+            Err(HtsError::TooCostly(reason)) => {
+                let canonical: String = conn
+                    .query_row(
+                        "SELECT url || COALESCE('|' || version, '') FROM code_systems WHERE id = ?1",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .map_err(db)?;
+                tracing::error!(
+                    code_system = %canonical, reason,
+                    "Skipping the concept closure; requests that need this code system's \
+                     hierarchy index are refused"
+                );
+                outcome.refused.push(canonical);
+                continue;
+            }
+            result => result?,
+        }
+        outcome.rebuilt += 1;
         // Expansions answered from the stale closure were persisted; drop
         // them so the rebuilt closure is what the next `$expand` reads.
         let url: Option<String> = conn
@@ -564,7 +732,7 @@ pub fn migrate_concept_closure(conn: &rusqlite::Connection) -> rusqlite::Result<
         }
     }
 
-    Ok(systems_needing_closure.len())
+    Ok(outcome)
 }
 
 /// Add search-related columns to the existing tables.
@@ -1101,6 +1269,82 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         apply(&conn).expect("first application should succeed");
         apply(&conn).expect("second application should also succeed (idempotent)");
+    }
+
+    /// A startup neither loads nor walks a hierarchy it has refused before,
+    /// until the system is written again or the limit is higher.
+    #[test]
+    fn a_refused_closure_is_not_measured_again() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO code_systems
+                 (id, url, version, name, status, content, created_at, updated_at)
+             VALUES ('s', 'http://x/cs', '1', 'n', 'active', 'complete', '2024', '2024');
+             INSERT INTO concepts (system_id, code) VALUES ('s', 'a'), ('s', 'b'), ('s', 'c');
+             INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+             VALUES ('s', 'a', 'b'), ('s', 'b', 'c');",
+        )
+        .unwrap();
+        let rebuild = |limit| {
+            let outcome = migrate_concept_closure_within(&conn, limit).unwrap();
+            (outcome.rebuilt, outcome.refused)
+        };
+        let refused = (0, vec!["http://x/cs|1".to_owned()]);
+
+        assert_eq!(rebuild(5), refused);
+        assert_eq!(rebuild(4), refused);
+        assert_eq!(rebuild(6).0, 1, "a higher limit measures it");
+        let stale = "INSERT INTO concept_closure_stale (system_id) VALUES ('s')";
+        conn.execute_batch(stale).unwrap();
+        assert_eq!(rebuild(5), refused);
+
+        // Small enough now, which only a walk could tell.
+        conn.execute_batch("DELETE FROM concept_hierarchy WHERE child_code = 'c'")
+            .unwrap();
+        assert_eq!(rebuild(5), refused);
+        conn.execute_batch(stale).unwrap();
+        assert_eq!(rebuild(5).0, 1);
+        assert_eq!(rebuild(5), (0, vec![]));
+    }
+
+    /// The refusal check runs on hot paths, so its cached statement must not
+    /// be compiled again for every request, also with `ANALYZE` samples.
+    #[test]
+    fn the_refusal_check_keeps_its_compiled_statement() {
+        use rusqlite::StatementStatus::RePrepare;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50)
+             INSERT INTO code_systems (id, url, version, status, content, created_at, updated_at)
+             SELECT 's' || i, 'http://x/' || i, '1', 'active', 'complete', '', '' FROM n;
+             INSERT INTO concept_closure_refused (system_id, row_limit)
+             SELECT id, 5 FROM code_systems WHERE id > 's25';
+             ANALYZE;",
+        )
+        .unwrap();
+        let compiled_again = || {
+            let stmt = conn.prepare_cached(REFUSED_CLOSURE_SQL).unwrap();
+            stmt.get_status(RePrepare)
+        };
+
+        // The first run may still pick up the new statistics.
+        ensure_closure_usable(&conn, "s1").unwrap();
+        let before = compiled_again();
+        for i in 1..=50 {
+            let system_id = format!("s{i}");
+            match ensure_closure_usable(&conn, &system_id) {
+                Ok(()) => assert!(system_id.as_str() <= "s25", "{system_id}"),
+                Err(HtsError::TooCostly(reason)) => {
+                    assert!(system_id.as_str() > "s25", "{system_id}");
+                    assert!(reason.contains(&format!("'http://x/{i}|1'")), "{reason}");
+                }
+                Err(other) => panic!("{system_id}: {other}"),
+            }
+        }
+        assert_eq!(compiled_again(), before);
     }
 
     #[test]
@@ -1673,6 +1917,47 @@ mod tests {
                 .any(|p| p.ends_with("hl7.terminology-7.1.0.tgz"))
         );
         assert!(paths.iter().any(|p| p.ends_with("ucum-essence-v2.2.xml")));
+    }
+
+    /// A hierarchy whose closure is over the limit is refused before a row is
+    /// written, and does not stop the startup migration.
+    #[test]
+    fn a_closure_over_the_row_limit_is_not_built() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO code_systems (id, url, status, content, created_at, updated_at)
+             VALUES ('chain', 'http://x/chain', 'active', 'complete', '', ''),
+                    ('pair', 'http://x/pair', 'active', 'complete', '', '');
+             INSERT INTO concepts (system_id, code)
+             VALUES ('chain', 'a'), ('chain', 'b'), ('chain', 'c'),
+                    ('pair', 'a'), ('pair', 'b');
+             INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+             VALUES ('chain', 'a', 'b'), ('chain', 'b', 'c'), ('pair', 'a', 'b');",
+        )
+        .unwrap();
+        let rows = |system: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM concept_closure WHERE system_id = ?1",
+                [system],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        let refused = write_concept_closure(&conn, "chain", 5);
+        assert!(
+            matches!(refused, Err(HtsError::TooCostly(_))),
+            "{refused:?}"
+        );
+        let migrated = migrate_concept_closure_within(&conn, 5).unwrap();
+        assert_eq!(migrated.rebuilt, 1);
+        assert_eq!(migrated.refused, ["http://x/chain"]);
+        assert_eq!((rows("chain"), rows("pair")), (0, 3));
+
+        let migrated = migrate_concept_closure_within(&conn, 6).unwrap();
+        assert_eq!((migrated.rebuilt, migrated.refused.len()), (1, 0));
+        assert_eq!(rows("chain"), 6);
     }
 
     #[test]

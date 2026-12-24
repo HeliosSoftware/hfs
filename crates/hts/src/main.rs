@@ -103,9 +103,12 @@ async fn run_server(config: HtsConfig) -> anyhow::Result<()> {
     // Rebuild closures invalidated by bootstrap re-import and materialize the
     // FTS index on the final data, matching the post-import steps the CLI
     // `hts import` path performs. Runs before the server accepts requests.
-    backend
-        .finalize_after_bootstrap()
-        .map_err(|e| anyhow::anyhow!("post-bootstrap finalization failed: {e}"))?;
+    if let Some(refused) = refused_closures(backend.finalize_after_bootstrap())
+        .map_err(|e| anyhow::anyhow!("post-bootstrap finalization failed: {e}"))?
+        .1
+    {
+        tracing::error!("{refused}");
+    }
 
     let resource_store = SqliteBackend::open(&config.database_url)
         .map_err(|e| anyhow::anyhow!("Failed to open resource store: {e}"))?;
@@ -160,7 +163,9 @@ async fn run_server(config: HtsConfig) -> anyhow::Result<()> {
 async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
     use helios_persistence::backends::postgres::PostgresBackend;
 
-    let backend = PostgresTerminologyBackend::new(&config.database_url).await?;
+    let backend = PostgresTerminologyBackend::new(&config.database_url)
+        .await?
+        .with_expansion_cache_bytes(config.expansion_cache_bytes);
 
     // The server is not listening yet, so no request waits on the bootstrap
     // import or its closure rebuild: run them without the statement timeout.
@@ -173,10 +178,11 @@ async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
     // bootstrapped server can come up with chunked SNOMED/LOINC closure data
     // wiped during import and never rebuilt. Idempotent — only systems missing
     // closure rows are recomputed.
-    let rebuilt = backend
-        .rebuild_missing_closures()
-        .await
+    let (rebuilt, refused) = refused_closures(backend.rebuild_missing_closures().await)
         .map_err(|e| anyhow::anyhow!("post-bootstrap closure rebuild failed: {e}"))?;
+    if let Some(refused) = refused {
+        tracing::error!("{refused}");
+    }
     if rebuilt > 0 {
         info!(
             systems = rebuilt,
@@ -365,6 +371,20 @@ async fn bootstrap_sync(
         ),
     }
     Ok(())
+}
+
+/// Splits off the message about code systems that were left without a closure
+/// for its size. The other systems are ready, so it neither stops the server
+/// from starting nor discards an import; the caller has to report it.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn refused_closures<T: Default>(
+    result: Result<T, helios_hts::error::HtsError>,
+) -> Result<(T, Option<String>), helios_hts::error::HtsError> {
+    match result {
+        Ok(done) => Ok((done, None)),
+        Err(helios_hts::error::HtsError::TooCostly(refused)) => Ok((T::default(), Some(refused))),
+        Err(e) => Err(e),
+    }
 }
 
 /// Parse `HTS_BOOTSTRAP_DIR`: empty string → no bootstrap, non-existent path
@@ -978,7 +998,7 @@ async fn run_import(args: ImportArgs) -> anyhow::Result<i32> {
             let backend = PostgresTerminologyBackend::new(&args.database_url).await?;
             // No request waits on a CLI import: no statement timeout.
             let _maintenance = backend.begin_maintenance();
-            let result = run_import_for_path(&backend, &ctx, &args, rxnorm_dir).await?;
+            let mut result = run_import_for_path(&backend, &ctx, &args, rxnorm_dir).await?;
 
             // Pre-build concept closures now so server startup only needs to
             // observe them present (idempotent migration sees no work). Without
@@ -986,10 +1006,10 @@ async fn run_import(args: ImportArgs) -> anyhow::Result<i32> {
             // closure build, blowing past the 60 s health-check timeout.
             if !args.dry_run {
                 info!("Building concept closures (this may take ~30–60 s for SNOMED CT)…");
-                let rebuilt = backend
-                    .rebuild_missing_closures()
-                    .await
+                let (rebuilt, refused) = refused_closures(backend.rebuild_missing_closures().await)
                     .map_err(|e| anyhow::anyhow!("failed to build concept closures: {e}"))?;
+                // Printed with the summary, and exit code 2.
+                result.0.errors.extend(refused);
                 info!(systems = rebuilt, "Concept closures ready");
             }
 
@@ -1011,7 +1031,7 @@ async fn run_import(args: ImportArgs) -> anyhow::Result<i32> {
                 args.database_url.clone()
             };
             let backend = SqliteTerminologyBackend::new(&database_url)?;
-            let result = run_import_for_path(&backend, &ctx, &args, rxnorm_dir).await?;
+            let mut result = run_import_for_path(&backend, &ctx, &args, rxnorm_dir).await?;
 
             // Finalize the database now — build concept closures AND the
             // concepts FTS index — so the on-disk DB ships fully serve-ready.
@@ -1026,10 +1046,14 @@ async fn run_import(args: ImportArgs) -> anyhow::Result<i32> {
                 info!(
                     "Building concept closures + FTS index (this may take 1–2 minutes for SNOMED CT)…"
                 );
-                tokio::task::spawn_blocking(move || backend.finalize_after_bootstrap())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("task join error: {e}"))?
+                let finalized =
+                    tokio::task::spawn_blocking(move || backend.finalize_after_bootstrap())
+                        .await
+                        .map_err(|e| anyhow::anyhow!("task join error: {e}"))?;
+                let ((), refused) = refused_closures(finalized)
                     .map_err(|e| anyhow::anyhow!("failed to finalize terminology database: {e}"))?;
+                // Printed with the summary, and exit code 2.
+                result.0.errors.extend(refused);
                 info!("Concept closures + FTS index ready");
             }
 
@@ -1599,6 +1623,18 @@ fn print_import_summary(result: &helios_hts::import::ImportResult, dry_run: bool
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_refused_closure_lets_the_startup_go_on() {
+        use helios_hts::error::HtsError;
+
+        assert_eq!(refused_closures(Ok(3)).unwrap(), (3, None));
+        assert_eq!(
+            refused_closures::<usize>(Err(HtsError::TooCostly("large".into()))).unwrap(),
+            (0, Some("large".into()))
+        );
+        assert!(refused_closures::<usize>(Err(HtsError::StorageError("down".into()))).is_err());
+    }
 
     /// Write a minimal FHIR Bundle wrapping a single CodeSystem to `dir/name`.
     fn write_bundle(dir: &std::path::Path, name: &str, cs_url: &str, version: &str) {

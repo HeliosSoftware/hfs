@@ -795,6 +795,11 @@ async fn expand_exceeds_limit_returns_422_too_costly() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let issue_code = body["issue"][0]["code"].as_str().unwrap_or("");
     assert_eq!(issue_code, "too-costly");
+    // The IG `big/expand-no-limit-outcome` fixture compares this id.
+    assert_eq!(
+        body["issue"][0]["extension"][0]["valueString"], "VALUESET_TOO_COSTLY",
+        "{body}"
+    );
 }
 
 /// An app whose configured limit is `limit` and whose header ceiling is
@@ -1513,4 +1518,31 @@ async fn validate_code_against_a_code_system_value_set_link() {
             .and_then(|p| p["valueBoolean"].as_bool());
         assert_eq!(result, Some(expected), "{code}: {body}");
     }
+}
+
+/// `$validate-code` against an inline ValueSet that pins a version nobody
+/// loaded names the versions there are, without the marker the backends put in
+/// front of that text for `$expand`.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn validate_code_of_an_unknown_pinned_version_shows_no_internal_marker() {
+    let app = TestApp::new();
+    app.import_bundle_ok(bundles::ecl_bundle()).await;
+    let body = serde_json::json!({"resourceType": "Parameters", "parameter": [
+        {"name": "valueSet", "resource": {
+            "resourceType": "ValueSet",
+            "url": "http://hts.test/vs/pinned",
+            "status": "active",
+            "compose": {"include": [{"system": "http://hts.test/anatomy", "version": "9.9"}]}
+        }},
+        {"name": "system", "valueUri": "http://hts.test/anatomy"},
+        {"name": "code", "valueCode": "arm"}
+    ]});
+    let (status, answer) = app
+        .post_fhir("/ValueSet/$validate-code", body.to_string())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    let answer = answer.to_string();
+    assert!(answer.contains("Valid versions: 1.0"), "{answer}");
+    assert!(!answer.contains("__"), "{answer}");
 }

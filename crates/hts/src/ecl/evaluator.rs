@@ -70,7 +70,7 @@ impl ReadBudget {
                 self.left.set(left);
                 Ok(())
             }
-            None => Err(HtsError::TooCostly(format!(
+            None => Err(HtsError::ExpansionTooCostly(format!(
                 "the ECL expression reads more than the maximum of {} concepts over all its \
                  terms",
                 self.limit
@@ -87,7 +87,7 @@ impl ReadBudget {
 ///
 /// # Errors
 ///
-/// `HtsError::TooCostly` when the terms read more than
+/// `HtsError::ExpansionTooCostly` when the terms read more than
 /// [`MAX_ECL_CONCEPTS_READ`] concepts in total.
 pub fn evaluate(
     conn: &Connection,
@@ -825,7 +825,12 @@ mod tests {
             ("(* OR *) AND (* OR *)", 27),
         ] {
             let err = eval_within(ecl, budget).unwrap_err();
-            assert!(matches!(err, HtsError::TooCostly(_)), "{ecl}: {err}");
+            assert!(
+                matches!(err, HtsError::ExpansionTooCostly(_)),
+                "{ecl}: {err}"
+            );
+            let outcome = serde_json::to_string(&err.to_outcome()).unwrap();
+            assert!(outcome.contains("VALUESET_TOO_COSTLY"), "{ecl}: {outcome}");
             assert!(
                 err.to_string()
                     .contains(&format!("more than the maximum of {budget} concepts")),
