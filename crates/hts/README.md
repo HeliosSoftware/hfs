@@ -29,7 +29,7 @@ All six standard [FHIR Terminology Service](http://hl7.org/fhir/terminology-serv
 | `$subsumes` | [CodeSystem/$subsumes](https://hl7.org/fhir/codesystem-operation-subsumes.html) | Test concept hierarchy (subsumes / subsumed-by / equivalent / not-subsumed) via recursive CTE - no runtime graph traversal |
 | `$expand` | [ValueSet/$expand](https://hl7.org/fhir/valueset-operation-expand.html) | Expand a ValueSet with lazy evaluation and materialized cache (computed once, cached across requests) |
 | `$translate` | [ConceptMap/$translate](https://hl7.org/fhir/conceptmap-operation-translate.html) | Translate a code using a ConceptMap |
-| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Compute transitive closure over a concept hierarchy and ConceptMap mappings; at most 1000 `concept` parameters per request and at most 50,000 `target` entries in the answer (more of either is 422 `too-costly`); at most 8 answers are built at once (see [`$closure` limits](#closure-limits)) |
+| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Maintain a client's [closure table](https://hl7.org/fhir/terminology-service.html#closure), kept by the server under a name: initialise it, add concepts one call at a time and get back the subsumption entries each one makes, resynchronise from a version, dispose of it. At most 1000 `concept` parameters per request and at most 50,000 `target` entries in an answer (more of either is 422 `too-costly`); at most 8 answers are built at once (see [`$closure`](#closure-limits)) |
 
 - [CRUD and search](https://hl7.org/fhir/http.html) for CodeSystem, ValueSet, and ConceptMap resources
 - [Batch](https://hl7.org/fhir/http.html#transaction) endpoint supporting `$validate-code` and `$translate` in a single request
@@ -209,7 +209,8 @@ cargo build --release -p helios-hts --features R4,R4B,R5,R6,sqlite
 
 Unless `HTS_API_TOKEN` is set, HTS authenticates no caller. Any peer that can
 reach the listener can read all of its content and change it: CodeSystem,
-ValueSet and ConceptMap writes, `POST /import` and the `/ui/hts/import` page.
+ValueSet and ConceptMap writes, `POST /import`, the `/ui/hts/import` page, and
+the closure tables of `$closure`.
 An HFS that uses the server (`HFS_TERMINOLOGY_SERVER`) trusts its answers for
 validation, `:in` searches and FHIRPath `memberOf()` / `subsumes()`, so changing
 them changes results for every tenant of that HFS.
@@ -230,6 +231,8 @@ request that changes content needs `Authorization: Bearer <token>`:
 - `PUT`, `DELETE` and `PATCH` on any path (resource update and delete);
 - `POST /CodeSystem`, `POST /ValueSet`, `POST /ConceptMap` (resource create);
 - `POST /import`;
+- `POST /$closure` and `POST /ConceptMap/$closure`: a closure table is kept by
+  the server, and the call can empty or delete it;
 - `POST /ui/hts/import`, the web UI's import. The UI passes the caller's
   `Authorization` header on to `POST /import`. A browser does not add the
   header to a form post, so the UI import works only through a proxy or client
@@ -239,8 +242,7 @@ Without it, or with a wrong one, the answer is `401` with
 `WWW-Authenticate: Bearer` and an OperationOutcome (issue code `login`).
 Everything else stays open, the read operations sent by `POST` included:
 `$lookup`, `$validate-code`, `$subsumes`, `$expand`, `$translate`,
-`$batch-validate-code`, `$closure` (HTS computes the closure on each call and
-stores nothing) and the `POST /` batch (which runs only read operations). Unset
+`$batch-validate-code` and the `POST /` batch (which runs only read operations). Unset
 or empty, every route is open as before. The token is compared in constant time
 and never logged; `hts run --help` does not print its value.
 
@@ -428,7 +430,7 @@ Options:
 |----------|---------|-------------|
 | `HTS_SERVER_PORT` | 8090 | Server port |
 | `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind. Any other address than loopback is logged as a warning at startup when `HTS_API_TOKEN` is not set: see [Network placement](#network-placement) |
-| `HTS_API_TOKEN` | (none) | Shared bearer token. When set, resource create, update and delete, `POST /import` and `POST /ui/hts/import` need `Authorization: Bearer <token>` and answer `401` without it; reads and read operations stay open. Unset or empty leaves every route open. See [API token](#api-token) |
+| `HTS_API_TOKEN` | (none) | Shared bearer token. When set, resource create, update and delete, `POST /import`, `$closure` and `POST /ui/hts/import` need `Authorization: Bearer <token>` and answer `401` without it; reads and read operations stay open. Unset or empty leaves every route open. See [API token](#api-token) |
 | `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. A request with more than one `Host` header is refused with `400`, whatever this is set to. Empty: checked only when `HTS_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included), and then only `localhost` and loopback addresses are allowed; any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HTS, list the public name here. |
 | `HTS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HTS_DATABASE_URL` | ./data/hts.db | SQLite database file path |
@@ -460,9 +462,35 @@ These operations also refuse with `400` a `valueInteger`, `valueBoolean` or
 `valueDecimal` that carries an array or an object. A JSON string there is read
 as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 
-<a id="closure-limits"></a>A `ConceptMap/$closure` request may carry at most 1000 `concept` parameters, and its answer may hold at most 50,000 `target` entries over all code systems; more of either is refused with `422` and an OperationOutcome with code `too-costly`. The answer is kept as positions among the input codes and written once into the response buffer, rather than built as a JSON tree first.
+<a id="closure-limits"></a>**`$closure`** is served at `POST /$closure` (where the specification defines it) and at `POST /ConceptMap/$closure`. Both work on the same closure tables, which are stored in the database and so outlive a restart and are shared by every server on one PostgreSQL database. A request is a `Parameters` resource with the table's `name` (1 to 64 characters, no whitespace) and:
 
-At most 8 answers are built at once, on either backend. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. A request refused for its size or for a malformed body does not take a slot. These limits are fixed.
+| Also sent | The call |
+|-----------|----------|
+| nothing | Initialises the table at version `0`, emptying one of that name. `tx-resource` CodeSystems sent with it are kept with the table: their hierarchy answers for their URL on every later call, in place of what the server stores for it |
+| `reset` = `true` | The same, and `concept`s sent with it are then added to the emptied table |
+| `concept` (one or more `valueCoding`, with `system` and `code`) | Adds the concepts. The answer holds the entries they make with the concepts already in the table. If at least one concept was new the table's version moves on by one; a concept that is already there changes nothing |
+| `version` | Resynchronises: every entry added after that version |
+| `dispose` = `true` | Deletes the table |
+
+The answer is a `ConceptMap`, returned as the resource itself and not wrapped in `Parameters`. Its `version` is the table's version after the call. Each entry is an `element` (the narrower code) with a `target` (a code that subsumes it), marked `equivalence` = `subsumes` in R4/R4B builds and `relationship` = `source-is-narrower-than-target` in R5/R6 builds; elements and targets are in code order, and `group` is left out when there are no entries. A code the code system does not have is kept in the table and relates to nothing.
+
+Adding to or resynchronising a table that was not initialised (or has been disposed of) is `404`; parameters that do not go together (`concept` with `version`, `dispose` with anything, `tx-resource` after initialisation, a `concept` without `system` and `code`, a `version` past the table's) are `400`. An entry reflects the hierarchy at the time its concepts were added: HTS does not ask a client to initialise a table again after an import changes a code system.
+
+```bash
+# Initialise, add two concepts, read everything back
+curl -s -X POST 'http://localhost:8090/$closure' -H 'Content-Type: application/fhir+json' \
+  -d '{"resourceType":"Parameters","parameter":[{"name":"name","valueString":"my-table"}]}'
+curl -s -X POST 'http://localhost:8090/$closure' -H 'Content-Type: application/fhir+json' \
+  -d '{"resourceType":"Parameters","parameter":[{"name":"name","valueString":"my-table"},
+       {"name":"concept","valueCoding":{"system":"http://snomed.info/sct","code":"22298006"}},
+       {"name":"concept","valueCoding":{"system":"http://snomed.info/sct","code":"128599005"}}]}'
+curl -s -X POST 'http://localhost:8090/$closure' -H 'Content-Type: application/fhir+json' \
+  -d '{"resourceType":"Parameters","parameter":[{"name":"name","valueString":"my-table"},{"name":"version","valueString":"0"}]}'
+```
+
+Limits, all fixed: a request may carry at most 1000 `concept` parameters, whose concepts may have at most 250,000 ancestors between them, and an answer may hold at most 50,000 `target` entries over all code systems; a table may hold at most 10,000 concepts and 250,000 entries, and HTS keeps at most 1,000,000 ancestors for the concepts of one table (each concept is stored with the ancestors it had when it was added); the `tx-resource` code systems kept with a table may take at most 5 MiB; and the server keeps at most 1000 tables. Past any of these the request is refused with `422` and an OperationOutcome with code `too-costly`, and changes nothing. Tables are not expired: a client that is done with one disposes of it. The answer is kept as positions among its codes and written once into the response buffer, rather than built as a JSON tree first.
+
+At most 8 answers are built at once, on either backend. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. A request refused for a malformed body does not take a slot.
 
 <a id="request-work-limits"></a>A small request can ask for far more work than its size suggests. Three more fixed limits bound that; past any of them the request is refused with `422` and an OperationOutcome with code `too-costly`:
 
@@ -578,7 +606,7 @@ The PostgreSQL pool holds 32 connections. A ValueSet expansion that no cache ans
 | $validate-code (ValueSet, instance) | GET/POST | `/ValueSet/{id}/$validate-code` |
 | $translate (type) | GET/POST | `/ConceptMap/$translate` |
 | $translate (instance) | GET/POST | `/ConceptMap/{id}/$translate` |
-| $closure | POST | `/ConceptMap/$closure` |
+| $closure | POST | `/$closure`, `/ConceptMap/$closure` |
 
 ### CRUD & Search
 
@@ -1190,6 +1218,17 @@ any regional sibling such as `es-AR`/`es-MX`, all equal-preference)**. So a
 request for `de-DE` (what a browser typically sends) finds designations
 tagged `de`, and a request for `fr` accepts `fr-CA`; when an exact `es-ES`
 designation exists it is preferred over `es`/`es-MX`.
+
+In a `$lookup` answer the language applies to `display` and to the
+`description` of each `parent` and `child` property, which is the display of
+the code it names. The code system's own display stays in the answer as a
+designation in the code system's language.
+
+The `designation` parameter of `$expand` limits the designations returned
+and is a token. `urn:ietf:bcp:47|es` and the bare `es` both select the
+designations in that language, which is matched as written here (`de` does
+not select `de-CH`). `<system>|<code>` selects a designation `use`, and a
+bare code also selects that use code in any system.
 
 To import only a subset of the available languages (cutting designation
 volume and import time), pass `--languages` (or set `HTS_IMPORT_LANGUAGES`

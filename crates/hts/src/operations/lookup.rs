@@ -36,6 +36,7 @@ use super::supplements::{
     applicable_global_supplements, canonical_url, supplement_not_found, supplement_wrong_version,
 };
 use crate::error::HtsError;
+use crate::language::requested_languages;
 use crate::state::{AppState, CacheEpoch, LookupHandlerCache, NotFoundCache};
 use crate::traits::{SupplementInfo, TerminologyBackend};
 use crate::types::{DesignationValue, LookupRequest, ResourceIdentity};
@@ -338,10 +339,9 @@ async fn process_lookup_inner<B: TerminologyBackend>(
     };
     // The display that is in the code system's language is the concept's
     // own, not a designation that `displayLanguage` made the display.
-    let own_display = resp
-        .default_display
-        .clone()
-        .or_else(|| resp.display.clone());
+    // Both backends always set it, so there is no falling back to
+    // `resp.display`, which may be a translation.
+    let own_display = resp.default_display.clone();
     if let (Some(lang), Some(disp)) = (cs_language.as_deref(), own_display) {
         let already = resp
             .designations
@@ -640,56 +640,6 @@ pub async fn get_lookup_handler<B: TerminologyBackend>(
         without_header_language_warning(value, language_from_header),
         format,
     ))
-}
-
-/// The languages a `displayLanguage` value asks for.
-///
-/// The value is a language tag or, like `Accept-Language`, a comma-separated
-/// list of them, each with an optional weight (`de-CH, de;q=0.8, *;q=0.1`).
-#[derive(Debug, Default, PartialEq, Eq)]
-struct RequestedLanguages {
-    /// The tags, in the order given. A tag with `q=0` is not acceptable and
-    /// is left out.
-    tags: Vec<String>,
-    /// True when the list has the wildcard `*` (not with `q=0`): any
-    /// language is acceptable.
-    wildcard: bool,
-}
-
-impl RequestedLanguages {
-    /// True when `stored` is one of the languages asked for, under the
-    /// BCP-47 matching of [`crate::language`].
-    fn matches(&self, stored: &str) -> bool {
-        self.tags
-            .iter()
-            .any(|tag| crate::language::lang_matches(tag, stored))
-    }
-}
-
-fn requested_languages(display_language: Option<&str>) -> RequestedLanguages {
-    let mut out = RequestedLanguages::default();
-    for entry in display_language.unwrap_or_default().split(',') {
-        let mut parts = entry.split(';').map(str::trim);
-        let tag = parts.next().unwrap_or_default();
-        if tag.is_empty() {
-            continue;
-        }
-        let refused = parts.any(|param| {
-            param
-                .strip_prefix("q=")
-                .and_then(|q| q.trim().parse::<f32>().ok())
-                .is_some_and(|q| q <= 0.0)
-        });
-        if refused {
-            continue;
-        }
-        if tag == "*" {
-            out.wildcard = true;
-        } else {
-            out.tags.push(tag.to_string());
-        }
-    }
-    out
 }
 
 /// Apply the `Accept-Language` header as `displayLanguage` when the request
@@ -1062,6 +1012,132 @@ mod tests {
         let params = json["parameter"].as_array().unwrap();
         let display_param = params.iter().find(|p| p["name"] == "display").unwrap();
         assert_eq!(display_param["valueString"], "Alpha Bêta Charlie");
+    }
+
+    /// The code system's own display is a designation in the code system's
+    /// language. `displayLanguage` changes `display`, not that designation.
+    #[tokio::test]
+    async fn lookup_display_language_keeps_the_code_system_display_as_a_designation() {
+        // A url of its own: the code system language is cached per url for
+        // the whole process.
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO code_systems
+                     (id, url, version, name, status, content, resource_json,
+                      created_at, updated_at)
+                 VALUES ('own', 'http://example.org/cs-own-display', '1.0', 'Own',
+                         'active', 'complete', '{\"language\":\"en\"}',
+                         '2024-01-01', '2024-01-01');
+                 INSERT INTO concepts (id, system_id, code, display)
+                 VALUES (1, 'own', 'ABC', 'Alpha Beta Charlie');
+                 INSERT INTO concept_designations (concept_id, language, use_system, use_code, value)
+                 VALUES (1, 'fr', NULL, NULL, 'Alpha Bêta Charlie');",
+            )
+            .unwrap();
+        let state = AppState::new(backend);
+        let app = Router::new()
+            .route(
+                "/CodeSystem/$lookup",
+                post(lookup_handler::<SqliteTerminologyBackend>),
+            )
+            .with_state(state);
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "system", "valueUri": "http://example.org/cs-own-display"},
+                {"name": "code", "valueCode": "ABC"},
+                {"name": "displayLanguage", "valueCode": "fr"}
+            ]
+        });
+        let json = body_json(post_json(app, "/CodeSystem/$lookup", body).await).await;
+        let params = json["parameter"].as_array().unwrap();
+        let display = params.iter().find(|p| p["name"] == "display").unwrap();
+        assert_eq!(display["valueString"], "Alpha Bêta Charlie");
+
+        let part = |p: &Value, name: &str| -> Option<String> {
+            p["part"]
+                .as_array()?
+                .iter()
+                .find(|x| x["name"] == name)
+                .and_then(|x| {
+                    x["valueCode"]
+                        .as_str()
+                        .or(x["valueString"].as_str())
+                        .map(str::to_string)
+                })
+        };
+        let designations: Vec<(Option<String>, Option<String>)> = params
+            .iter()
+            .filter(|p| p["name"] == "designation")
+            .map(|p| (part(p, "language"), part(p, "value")))
+            .collect();
+        assert_eq!(
+            designations,
+            [
+                (
+                    Some("fr".to_string()),
+                    Some("Alpha Bêta Charlie".to_string())
+                ),
+                (
+                    Some("en".to_string()),
+                    Some("Alpha Beta Charlie".to_string())
+                ),
+            ]
+        );
+    }
+
+    /// A code with no display of its own has no designation in the code
+    /// system's language: its translation is not labelled as that.
+    #[tokio::test]
+    async fn lookup_does_not_label_a_translation_as_the_code_system_language() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO code_systems
+                     (id, url, version, name, status, content, resource_json,
+                      created_at, updated_at)
+                 VALUES ('nod', 'http://example.org/cs-no-own-display', '1.0', 'NoOwn',
+                         'active', 'complete', '{\"language\":\"en\"}',
+                         '2024-01-01', '2024-01-01');
+                 INSERT INTO concepts (id, system_id, code, display)
+                 VALUES (1, 'nod', 'ABC', NULL);
+                 INSERT INTO concept_designations (concept_id, language, use_system, use_code, value)
+                 VALUES (1, 'de', NULL, NULL, 'Alpha auf Deutsch');",
+            )
+            .unwrap();
+        let app = Router::new()
+            .route(
+                "/CodeSystem/$lookup",
+                post(lookup_handler::<SqliteTerminologyBackend>),
+            )
+            .with_state(AppState::new(backend));
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "system", "valueUri": "http://example.org/cs-no-own-display"},
+                {"name": "code", "valueCode": "ABC"},
+                {"name": "displayLanguage", "valueCode": "de"}
+            ]
+        });
+        let json = body_json(post_json(app, "/CodeSystem/$lookup", body).await).await;
+        let params = json["parameter"].as_array().unwrap();
+        let display = params.iter().find(|p| p["name"] == "display").unwrap();
+        assert_eq!(display["valueString"], "Alpha auf Deutsch");
+        let languages: Vec<&str> = params
+            .iter()
+            .filter(|p| p["name"] == "designation")
+            .flat_map(|p| p["part"].as_array().unwrap())
+            .filter(|part| part["name"] == "language")
+            .filter_map(|part| part["valueCode"].as_str())
+            .collect();
+        assert_eq!(languages, ["de"]);
     }
 
     /// A realistic browser header carries a region-qualified primary tag
@@ -1505,30 +1581,6 @@ mod tests {
             used["valueCanonical"],
             "http://hl7.org/fhir/test/CodeSystem/supplement|0.1.1",
         );
-    }
-
-    #[test]
-    fn requested_languages_reads_a_list_with_weights_and_a_wildcard() {
-        let one = requested_languages(Some("de"));
-        assert_eq!(one.tags, ["de"]);
-        assert!(!one.wildcard);
-        assert!(one.matches("de-CH"));
-        assert!(!one.matches("en"));
-
-        let list = requested_languages(Some("es, en;q=0.8"));
-        assert_eq!(list.tags, ["es", "en"]);
-        assert!(!list.wildcard);
-        assert!(list.matches("en"));
-
-        let wildcard = requested_languages(Some("*"));
-        assert!(wildcard.tags.is_empty());
-        assert!(wildcard.wildcard);
-
-        let refused = requested_languages(Some("de, en;q=0, *; q=0"));
-        assert_eq!(refused.tags, ["de"]);
-        assert!(!refused.wildcard);
-
-        assert_eq!(requested_languages(None), RequestedLanguages::default());
     }
 
     async fn lookup_warnings(display_language: &str) -> Vec<Value> {

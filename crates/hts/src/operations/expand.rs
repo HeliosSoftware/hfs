@@ -1469,22 +1469,54 @@ fn swap_display_language(
     }
 }
 
-/// Keep the designations that match one of `filters`, `(system, code)` pairs.
-/// `urn:ietf:bcp:47` names a language; any other system names a use.
-fn filter_designations(contains: &mut [ExpansionContains], filters: &HashSet<(&str, &str)>) {
-    const LANGUAGE: &str = "urn:ietf:bcp:47";
+/// The `designation` parameters of a request, each a token.
+#[derive(Default)]
+struct DesignationFilters<'a> {
+    /// `system|code` tokens. `urn:ietf:bcp:47` names a language; any other
+    /// system names a use.
+    qualified: HashSet<(&'a str, &'a str)>,
+    /// Tokens with no `|`: a language, or a use code of any system.
+    bare: HashSet<&'a str>,
+}
+
+impl<'a> DesignationFilters<'a> {
+    fn new(tokens: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut filters = Self::default();
+        for token in tokens {
+            // An empty value names nothing and is not a filter.
+            if token.trim().is_empty() {
+                continue;
+            }
+            match token.split_once('|') {
+                Some(pair) => filters.qualified.insert(pair),
+                None => filters.bare.insert(token),
+            };
+        }
+        filters
+    }
+
+    fn is_empty(&self) -> bool {
+        self.qualified.is_empty() && self.bare.is_empty()
+    }
+
+    /// A language matches as written: `de` does not select `de-CH`.
+    fn matches(&self, d: &crate::types::ExpansionContainsDesignation) -> bool {
+        const LANGUAGE: &str = "urn:ietf:bcp:47";
+        d.language.as_deref().is_some_and(|language| {
+            self.bare.contains(language) || self.qualified.contains(&(LANGUAGE, language))
+        }) || d.use_code.as_deref().is_some_and(|code| {
+            self.bare.contains(code)
+                || d.use_system.as_deref().is_some_and(|system| {
+                    system != LANGUAGE && self.qualified.contains(&(system, code))
+                })
+        })
+    }
+}
+
+/// Keep the designations that match one of `filters`.
+fn filter_designations(contains: &mut [ExpansionContains], filters: &DesignationFilters) {
     for c in contains.iter_mut() {
-        c.designations.retain(|d| {
-            d.language
-                .as_deref()
-                .is_some_and(|language| filters.contains(&(LANGUAGE, language)))
-                || d.use_system
-                    .as_deref()
-                    .zip(d.use_code.as_deref())
-                    .is_some_and(|(system, code)| {
-                        system != LANGUAGE && filters.contains(&(system, code))
-                    })
-        });
+        c.designations.retain(|d| filters.matches(d));
         filter_designations(&mut c.contains, filters);
     }
 }
@@ -2964,22 +2996,23 @@ async fn process_expand_inner<B: TerminologyBackend>(
         }
 
         // Apply the `designation` filter parameters when supplied. Each
-        // entry uses the FHIR token shape `<system>|<code>`. The
-        // `urn:ietf:bcp:47|<lang>` family pins a language; otherwise
-        // `<use-system>|<use-code>` pins designation.use. The IG fixtures
+        // entry is a FHIR token. The `urn:ietf:bcp:47|<lang>` family pins a
+        // language; otherwise `<use-system>|<use-code>` pins
+        // designation.use; a code with no system is a language or the use
+        // code of any system. The IG fixtures
         // (language/expand-echo-en-designation) expect codes whose
         // matching designations don't exist to ship with no designation
         // array at all.
-        let designation_filters: HashSet<(&str, &str)> = params
-            .iter()
-            .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("designation"))
-            .filter_map(|p| {
-                p.get("valueString")
-                    .or_else(|| p.get("valueCode"))
-                    .and_then(|v| v.as_str())
-            })
-            .filter_map(|s| s.split_once('|'))
-            .collect();
+        let designation_filters = DesignationFilters::new(
+            params
+                .iter()
+                .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("designation"))
+                .filter_map(|p| {
+                    p.get("valueString")
+                        .or_else(|| p.get("valueCode"))
+                        .and_then(|v| v.as_str())
+                }),
+        );
         if !designation_filters.is_empty() {
             filter_designations(&mut resp.contains, &designation_filters);
         }
@@ -6702,7 +6735,7 @@ mod tests {
         child.designations = parent.designations.clone();
         parent.contains = vec![child];
 
-        let filters = HashSet::from([("urn:ietf:bcp:47", "de"), ("u", "synonym"), ("de", "x")]);
+        let filters = DesignationFilters::new(["urn:ietf:bcp:47|de", "u|synonym", "de|x"]);
         let mut contains = [parent];
         filter_designations(&mut contains, &filters);
         assert_eq!(values(&contains[0]), ["german", "french synonym"]);
@@ -6710,6 +6743,43 @@ mod tests {
             values(&contains[0].contains[0]),
             ["german", "french synonym"]
         );
+    }
+
+    #[test]
+    fn designation_filter_without_a_system_is_a_language_or_any_use_code() {
+        let mut concept = ExpansionContains::for_test("s", "a");
+        concept.designations = vec![
+            designation(Some("de"), None, "german"),
+            designation(Some("de-CH"), None, "swiss german"),
+            designation(Some("fr"), Some(("u", "synonym")), "french synonym"),
+            designation(Some("fr"), Some(("v", "synonym")), "french synonym of v"),
+            designation(Some("fr"), Some(("u", "other")), "french other"),
+            designation(None, None, "bare"),
+        ];
+
+        // The language is matched as written: `de-CH` is not `de`.
+        let mut contains = [concept.clone()];
+        filter_designations(&mut contains, &DesignationFilters::new(["de-CH", "es"]));
+        assert_eq!(values(&contains[0]), ["swiss german"]);
+
+        let mut contains = [concept.clone()];
+        filter_designations(&mut contains, &DesignationFilters::new(["de", "synonym"]));
+        assert_eq!(
+            values(&contains[0]),
+            ["german", "french synonym", "french synonym of v"]
+        );
+
+        // The same language with and without its system, in one request.
+        let mut contains = [concept];
+        let filters = DesignationFilters::new(["de", "urn:ietf:bcp:47|de", "u|other"]);
+        assert!(!filters.is_empty());
+        filter_designations(&mut contains, &filters);
+        assert_eq!(values(&contains[0]), ["german", "french other"]);
+        assert!(DesignationFilters::new([]).is_empty());
+        // An empty value is not a filter that nothing matches.
+        assert!(DesignationFilters::new(["", " "]).is_empty());
+        let with_empty = DesignationFilters::new(["", "de"]);
+        assert_eq!(with_empty.bare, HashSet::from(["de"]));
     }
 
     fn compose_concepts<'a>(

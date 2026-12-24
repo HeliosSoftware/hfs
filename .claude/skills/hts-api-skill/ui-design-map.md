@@ -161,11 +161,11 @@ Framework conventions (Askama layout, HxRequest, i18n) are in
 | | |
 |---|---|
 | Route | `POST /ui/hts/concept-maps/closure` |
-| HTS calls | `POST /ConceptMap/$closure` |
-| Inputs | Closure `name`, repeatable Coding rows (`system` + `code`) |
-| Output | `Parameters` → `return.resource` = `ConceptMap` with `equivalence=subsumes` relationships |
+| HTS calls | `POST /ConceptMap/$closure` (the same handler as `POST /$closure`) |
+| Inputs | Closure `name`, repeatable Coding rows (`system` + `code`); `reset`, `version` (resync), `dispose` |
+| Output | A bare `ConceptMap` with `version` (the table's); each `element` is the narrower code and its `target`s the codes that subsume it, `equivalence=subsumes` (R4/R4B) or `relationship=source-is-narrower-than-target` (R5/R6); no `group` when there are no entries |
 | Fragment | `partials/hts-closure-graph.html` — simple edge list; optional SVG DAG |
-| Edge cases | Implementation is **stateless** — the UI must clearly label this "not a durable closure session"; the `version` parameter is accepted but never surfaced in the response — do not depend on it; initial name-only request returns an empty ConceptMap by design |
+| Edge cases | The table is **kept by HTS** under its name until it is disposed of: a name-only request (re-)initialises and empties it, and adding to a table that was not initialised is `404`. A stateless "edges over these Codings" view is one request with `reset=true` and the Codings, followed by `dispose=true`. Needs the bearer token when `HTS_API_TOKEN` is set |
 
 ## 10. Root batch workbench — `/ui/hts/batch` (v2 — **deferred**)
 
