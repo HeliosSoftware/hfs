@@ -192,6 +192,30 @@ impl PatchCandidateValidator for RestPatchValidator<'_> {
     }
 }
 
+/// Reads the body of `POST [base]` in the format its `Content-Type` names.
+///
+/// XML goes through the same bounded read as a single resource. Any other type,
+/// or none, is read as JSON.
+fn parse_bundle_body(content_type: &str, body: &[u8]) -> RestResult<Value> {
+    if !content_type.contains("xml") {
+        return Ok(serde_json::from_slice(body)?);
+    }
+    #[cfg(feature = "xml")]
+    {
+        let xml = std::str::from_utf8(body).map_err(|e| RestError::BadRequest {
+            message: format!("Invalid XML: {e}"),
+        })?;
+        crate::responses::format::xml_to_value(xml)
+            .map_err(|message| RestError::BadRequest { message })
+    }
+    #[cfg(not(feature = "xml"))]
+    {
+        Err(RestError::UnsupportedMediaType {
+            content_type: content_type.to_string(),
+        })
+    }
+}
+
 /// Handler for batch/transaction processing.
 ///
 /// Processes a Bundle of type "batch" or "transaction".
@@ -203,7 +227,7 @@ impl PatchCandidateValidator for RestPatchValidator<'_> {
 /// # Request Body
 ///
 /// A Bundle resource with type "batch" or "transaction" containing entries
-/// with request information.
+/// with request information, as JSON or, when the `xml` feature is on, as XML.
 ///
 /// # Response
 ///
@@ -241,7 +265,14 @@ where
     // single-resource endpoint would stamp it (#350).
     let fhir_version = version.storage_version_or(state.config().default_fhir_version);
 
-    // Parse the body as JSON
+    // Owned, because reading the body consumes the request.
+    let content_type = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+
     let body = read_body_within_limit(request, state.config().max_body_size).await?;
     let body_len = body.len();
     let _large_bundle_permit = match state.large_bundle_gate() {
@@ -253,7 +284,7 @@ where
         ),
         _ => None,
     };
-    let bundle: Value = serde_json::from_slice(&body)?;
+    let bundle = parse_bundle_body(&content_type, &body)?;
     drop(body);
     // Validate it's a Bundle
     let resource_type = bundle

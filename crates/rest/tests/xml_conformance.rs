@@ -1265,3 +1265,162 @@ mod narrative {
         }
     }
 }
+
+// =============================================================================
+// Batch and Transaction Tests
+// =============================================================================
+
+mod bundle {
+    use super::*;
+
+    /// A Bundle of `bundle_type` that creates one Patient per `families` and
+    /// updates `Patient/put-1`.
+    fn bundle_xml(bundle_type: &str, families: &[&str]) -> String {
+        let creates: String = families
+            .iter()
+            .map(|family| {
+                format!(
+                    r#"<entry>
+    <resource><Patient><name><family value="{family}"/></name></Patient></resource>
+    <request><method value="POST"/><url value="Patient"/></request>
+  </entry>"#
+                )
+            })
+            .collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Bundle xmlns="http://hl7.org/fhir">
+  <type value="{bundle_type}"/>
+  {creates}
+  <entry>
+    <resource><Patient><id value="put-1"/><active value="true"/></Patient></resource>
+    <request><method value="PUT"/><url value="Patient/put-1"/></request>
+  </entry>
+</Bundle>"#
+        )
+    }
+
+    async fn post_bundle(
+        server: &TestServer,
+        content_type: &'static str,
+        body: impl Into<Bytes>,
+    ) -> axum_test::TestResponse {
+        server
+            .post("/")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(CONTENT_TYPE, HeaderValue::from_static(content_type))
+            .bytes(body.into())
+            .await
+    }
+
+    async fn assert_processed(bundle_type: &str, content_type: &'static str) {
+        let (server, backend) = create_test_server().await;
+
+        let response = post_bundle(
+            &server,
+            content_type,
+            bundle_xml(bundle_type, &["One", "Two"]),
+        )
+        .await;
+
+        assert_eq!(
+            response.status_code(),
+            StatusCode::OK,
+            "{}",
+            response.text()
+        );
+        let answer: Value = response.json();
+        assert_eq!(answer["type"], format!("{bundle_type}-response"));
+        let entries = answer["entry"].as_array().expect("entries");
+        assert_eq!(entries.len(), 3, "{answer}");
+        for entry in entries {
+            let status = entry["response"]["status"].as_str().unwrap_or_default();
+            assert!(status.starts_with("201"), "{answer}");
+        }
+
+        // What was stored is what the XML said, with JSON types.
+        let tenant = test_tenant();
+        for (entry, family) in entries.iter().zip(["One", "Two"]) {
+            let location = entry["response"]["location"].as_str().expect("location");
+            let id = location
+                .split("Patient/")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .expect("id in location");
+            let stored = backend
+                .read(&tenant, "Patient", id)
+                .await
+                .expect("read")
+                .expect("created patient");
+            assert_eq!(stored.content()["resourceType"], "Patient");
+            assert_eq!(stored.content()["name"][0]["family"], family);
+        }
+        let updated = backend
+            .read(&tenant, "Patient", "put-1")
+            .await
+            .expect("read")
+            .expect("updated patient");
+        assert_eq!(updated.content()["active"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn test_xml_batch_is_processed() {
+        assert_processed("batch", "application/fhir+xml").await;
+    }
+
+    #[tokio::test]
+    async fn test_xml_transaction_is_processed() {
+        assert_processed("transaction", "application/fhir+xml; charset=utf-8").await;
+    }
+
+    #[tokio::test]
+    async fn test_unreadable_xml_bundle_is_400_and_not_called_json() {
+        let (server, _backend) = create_test_server().await;
+
+        for body in [
+            &b"<Bundle xmlns=\"http://hl7.org/fhir\"><type value="[..],
+            &b"<Bundle xmlns=\"http://hl7.org/fhir\"><type value=\"\xff\"/></Bundle>"[..],
+        ] {
+            let response =
+                post_bundle(&server, "application/fhir+xml", Bytes::from_static(body)).await;
+            let text = response.text();
+            assert_eq!(response.status_code(), StatusCode::BAD_REQUEST, "{text}");
+            assert!(text.contains("OperationOutcome"), "{text}");
+            assert!(text.contains("XML"), "{text}");
+            assert!(!text.contains("Invalid JSON"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_xml_that_is_not_a_bundle_is_refused() {
+        let (server, _backend) = create_test_server().await;
+
+        let response = post_bundle(&server, "application/fhir+xml", patient_xml("Single")).await;
+
+        response.assert_status(StatusCode::BAD_REQUEST);
+        assert!(
+            response.text().contains("Expected Bundle, got Patient"),
+            "{}",
+            response.text()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_bundle_is_still_read_as_json() {
+        let (server, _backend) = create_test_server().await;
+
+        let response = post_bundle(
+            &server,
+            "application/fhir+json",
+            json!({"resourceType": "Bundle", "type": "batch", "entry": []}).to_string(),
+        )
+        .await;
+
+        assert_eq!(
+            response.status_code(),
+            StatusCode::OK,
+            "{}",
+            response.text()
+        );
+    }
+}
