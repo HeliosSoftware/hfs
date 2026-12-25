@@ -456,10 +456,11 @@ impl ValidationService {
     ///
     /// The order follows the mode. Under `enforce` the client asked for
     /// strict checking, so the body is validated as sent and an empty element
-    /// the validator flags (`ele-1`) is still a `422`; what passes is cleaned
-    /// afterwards, so the stored copy carries none of the empty members the
-    /// validator does not flag (`[]`, `null`). Under `off` and `log` the body
-    /// is cleaned first, so `log` reports what is actually stored.
+    /// the validator flags (an empty object, array or string) is a `422`;
+    /// what passes is cleaned afterwards, so the stored copy carries none of
+    /// the empty members the validator does not flag (`null`). Under `off`
+    /// and `log` the body is cleaned first, so `log` reports what is actually
+    /// stored.
     ///
     /// `Ok(())` = proceed with the write, `resource` cleaned; `Err` = reject.
     pub async fn prepare_write(
@@ -1108,7 +1109,9 @@ pub fn to_outcome_issue(error: &ValidationError) -> Issue {
         | ErrorKind::SliceUnmatched
         | ErrorKind::SliceOrder
         | ErrorKind::Choice
-        | ErrorKind::ChoiceExcluded => IssueType::Structure,
+        | ErrorKind::ChoiceExcluded
+        | ErrorKind::EmptyObject
+        | ErrorKind::EmptyArray => IssueType::Structure,
     };
     let severity = match error.severity {
         Severity::Error => IssueSeverity::Error,

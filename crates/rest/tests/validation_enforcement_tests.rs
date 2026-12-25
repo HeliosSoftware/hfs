@@ -464,7 +464,7 @@ async fn off_and_log_store_the_body_without_empty_elements() {
 }
 
 /// #2554: `enforce` validates the body as sent, so an empty element the
-/// validator flags (`ele-1` on `name[0]`, or an empty string) is still a 422,
+/// validator flags (an empty object, or an empty string) is still a 422,
 /// and nothing is stored.
 #[tokio::test]
 async fn enforce_mode_validates_the_body_before_dropping_empty_elements() {
@@ -482,8 +482,32 @@ async fn enforce_mode_validates_the_body_before_dropping_empty_elements() {
         .assert_status_not_found();
 }
 
+/// #3973: `enforce` rejects an empty array and names it in the outcome.
+#[tokio::test]
+async fn enforce_mode_rejects_an_empty_array() {
+    let server = create_test_server("enforce").await;
+    let response = server
+        .post("/Patient")
+        .json(&json!({
+            "resourceType": "Patient",
+            "active": true,
+            "telecom": []
+        }))
+        .await;
+    assert_eq!(response.status_code(), 422, "{}", response.text());
+    let outcome: Value = response.json();
+    assert!(
+        outcome["issue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "structure" && i["expression"][0] == "Patient.telecom"),
+        "{outcome}"
+    );
+}
+
 /// #2554: what passes `enforce` is still cleaned before it is stored: the
-/// validator does not flag an empty array or a `null` member.
+/// validator does not flag a `null` member.
 #[tokio::test]
 async fn enforce_mode_stores_a_passing_body_without_empty_elements() {
     let server = create_test_server("enforce").await;
@@ -493,7 +517,6 @@ async fn enforce_mode_stores_a_passing_body_without_empty_elements() {
         .json(&json!({
             "resourceType": "Patient",
             "active": true,
-            "telecom": [],
             "gender": null
         }))
         .await;

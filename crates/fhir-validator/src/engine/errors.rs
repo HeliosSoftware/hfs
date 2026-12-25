@@ -73,6 +73,12 @@ pub enum ErrorKind {
     /// A reference names a resource type its element does not allow
     /// (`refers`, #3612).
     ReferenceTarget,
+    /// A JSON object has no properties. FHIR JSON objects are never empty
+    /// (#3973). The FHIR Schema reference validator has no matching kind.
+    EmptyObject,
+    /// A JSON array has no items. FHIR JSON arrays are never empty (#3973).
+    /// The FHIR Schema reference validator has no matching kind.
+    EmptyArray,
 }
 
 /// Issue severity. Internal only — deliberately not serialized, so the
@@ -385,6 +391,16 @@ pub(crate) fn msg_reference_target(target: &str, allowed: &[String]) -> String {
     )
 }
 
+/// [helios] FHIR JSON: objects are never empty.
+pub(crate) fn msg_empty_object() -> String {
+    "object must have some content".to_string()
+}
+
+/// [helios] FHIR JSON: arrays are never empty.
+pub(crate) fn msg_empty_array() -> String {
+    "array must not be empty".to_string()
+}
+
 /// [helios] a profile reference could not be resolved.
 pub(crate) fn msg_unknown_profile(reference: &str) -> String {
     format!("could not resolve profile '{reference}'")
@@ -548,6 +564,8 @@ mod tests {
             (ErrorKind::FhirpathConstraint, "fhirpath-constraint"),
             (ErrorKind::TerminologyBinding, "terminology-binding"),
             (ErrorKind::ReferenceTarget, "reference-target"),
+            (ErrorKind::EmptyObject, "empty-object"),
+            (ErrorKind::EmptyArray, "empty-array"),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), json!(s));
         }

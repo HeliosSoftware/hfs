@@ -35,6 +35,8 @@
 //! - The choice-group *declarer* schema joins a branch element's set under
 //!   the key `{layer}.{group}` (the reference validator uses `{layer}.{key}`,
 //!   which silently overwrites the branch schema and loses its constraints).
+//! - Empty JSON objects and arrays are structural errors (#3973). FHIR JSON
+//!   forbids both; the FHIR Schema reference validator does not check them.
 
 use super::errors::{self, ErrorKind, Severity, ValidationError};
 use super::path::PathTracker;
@@ -418,8 +420,29 @@ pub(crate) fn resolve_element_reference(
     Some(current)
 }
 
+/// Report `value` when it is an empty object or array, which FHIR JSON
+/// forbids (#3973). `true` means the caller stops there: any other finding
+/// on an empty container, `ele-1` included, only restates that it is empty.
+fn report_if_empty(ctx: &mut WalkCtx<'_>, value: &Value) -> bool {
+    match value {
+        Value::Object(members) if members.is_empty() => {
+            ctx.error(ErrorKind::EmptyObject, errors::msg_empty_object());
+            true
+        }
+        Value::Array(items) if items.is_empty() => {
+            ctx.error(ErrorKind::EmptyArray, errors::msg_empty_array());
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Validate one data node against a cooperative schema set.
 pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value) {
+    if report_if_empty(ctx, data) {
+        return;
+    }
+
     // Dynamic `Resource` resolution: an element typed `Resource` takes its
     // concrete schema from the nested `resourceType` at validation time
     // (Bundle.entry.resource, contained, Parameters.parameter.resource).
@@ -606,8 +629,8 @@ fn choice_branch_satisfies(
 ///
 /// A complex element keeps extensions inside its object, so a `_key` next to
 /// one does not count: it is an unknown property, reported by
-/// [`handle_sidecar`]. An empty array, or an array of only `null`s, carries
-/// no element.
+/// [`handle_sidecar`]. A sidecar without content carries no element (see
+/// [`is_sidecar_element`]).
 fn primitive_sidecar_present(
     ctx: &WalkCtx<'_>,
     set: &SchemaSet,
@@ -623,12 +646,31 @@ fn primitive_sidecar_present(
     element_is_primitive(ctx, set, key)
 }
 
-/// A sidecar array counts one element per non-null item. Anything else that
-/// is not JSON `null` is the singular Element object.
+/// Whether a sidecar carries an element: a singular one is a single item, an
+/// array carries one when any of its items does.
 fn sidecar_has_element(side: &Value) -> bool {
     match side {
-        Value::Array(items) => items.iter().any(|item| !item.is_null()),
-        other => !other.is_null(),
+        Value::Array(items) => items.iter().any(is_sidecar_element),
+        other => is_sidecar_element(other),
+    }
+}
+
+/// Whether one sidecar item is an element: an object with content. `{}` and
+/// `{"extension": []}` say nothing about the primitive, so they neither
+/// satisfy `required` nor count toward `min`/`max` (#3973).
+fn is_sidecar_element(item: &Value) -> bool {
+    item.is_object() && has_content(item)
+}
+
+/// Whether anything is left of `value` once empty objects, arrays, strings
+/// and `null`s are removed.
+fn has_content(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => items.iter().any(has_content),
+        Value::Object(members) => members.values().any(has_content),
+        Value::Bool(_) | Value::Number(_) => true,
     }
 }
 
@@ -658,19 +700,22 @@ fn element_is_primitive(ctx: &WalkCtx<'_>, set: &SchemaSet, key: &str) -> bool {
 /// Element count of a primitive array.
 ///
 /// Value-only arrays keep `values.len()`, including JSON `null` placeholders.
-/// Sidecar-only arrays count non-null items. When both arrays are present, a
-/// position counts when it has a non-null value or a non-null sidecar item:
-/// `max(len(values), len(sidecar))` minus positions that are null in both.
+/// Sidecar-only arrays count the items that are elements (see
+/// [`is_sidecar_element`]). When both arrays are present, a position counts
+/// when it has a non-null value or a sidecar item that is an element.
 fn primitive_array_count(values: Option<&[Value]>, sidecar: Option<&[Value]>) -> usize {
     match (values, sidecar) {
         (Some(values), None) => values.len(),
-        (None, Some(sidecar)) => sidecar.iter().filter(|item| !item.is_null()).count(),
+        (None, Some(sidecar)) => sidecar
+            .iter()
+            .filter(|item| is_sidecar_element(item))
+            .count(),
         (Some(values), Some(sidecar)) => {
             let n = values.len().max(sidecar.len());
             (0..n)
                 .filter(|&i| {
                     values.get(i).is_some_and(|item| !item.is_null())
-                        || sidecar.get(i).is_some_and(|item| !item.is_null())
+                        || sidecar.get(i).is_some_and(is_sidecar_element)
                 })
                 .count()
         }
@@ -741,6 +786,10 @@ fn eval_element(
         return;
     }
 
+    if report_if_empty(ctx, value) {
+        return;
+    }
+
     // Array-ness is cooperative: an element is an array if ANY layer says so.
     let expect_array = elset.schemas().any(|s| s.array == Some(true));
     match (expect_array, value.is_array()) {
@@ -760,16 +809,20 @@ fn eval_element(
         }
 
         // Whole-collection keywords, per schema: min then max.
-        // A primitive array's extra `_key` positions are elements too, so
-        // the count is taken from both arrays when the sidecar is present.
-        let count = if elset.schemas().any(|s| s.is_primitive()) {
-            primitive_array_count(
-                Some(items),
-                parent
-                    .get(&format!("_{key}"))
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice),
-            )
+        // A primitive array's `id`/`extension` live in the parallel `_key`
+        // array. Its extra positions are elements too, so the count is taken
+        // from both arrays; slice matchers that read them need it (#3974).
+        let is_primitive = elset.schemas().any(|s| s.is_primitive());
+        let sidecar = if is_primitive {
+            parent
+                .get(&format!("_{key}"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+        } else {
+            None
+        };
+        let count = if is_primitive {
+            primitive_array_count(Some(items), sidecar)
         } else {
             items.len()
         };
@@ -778,16 +831,6 @@ fn eval_element(
         // Slicing (mark/sweep). Items validated cooperatively with their
         // matched slice schemas are consumed — the plain per-item pass below
         // skips them so base-set errors are not emitted twice.
-        // A primitive array's `id`/`extension` live in the parallel `_key`
-        // array; slice matchers that read them need it (#3974).
-        let sidecar = if elset.schemas().any(|s| s.is_primitive()) {
-            parent
-                .get(&format!("_{key}"))
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-        } else {
-            None
-        };
         let consumed = super::slicing::validate_slices(ctx, &elset, items, sidecar);
 
         for (index, item) in items.iter().enumerate() {
@@ -934,6 +977,10 @@ fn handle_sidecar(
     // Stray sidecar, or sidecar on a non-primitive element: unknown.
     if base_elset.is_empty() || !base_elset.schemas().any(|s| s.is_primitive()) {
         ctx.error(ErrorKind::UnknownElement, errors::msg_unknown_element(key));
+        return;
+    }
+
+    if report_if_empty(ctx, value) {
         return;
     }
 
@@ -1256,6 +1303,36 @@ mod tests {
             primitive_array_count(None, sidecar_only.as_array().map(Vec::as_slice)),
             2
         );
+    }
+
+    /// #3973: `required` and `min`/`max` share one rule for what a sidecar
+    /// item is.
+    #[test]
+    fn sidecar_items_without_content_are_not_elements() {
+        for empty in [
+            json!(null),
+            json!("x"),
+            json!({}),
+            json!({"id": ""}),
+            json!({"extension": []}),
+            json!({"extension": [{}]}),
+        ] {
+            assert!(!sidecar_has_element(&empty), "{empty}");
+            assert!(!sidecar_has_element(&json!([null, empty])), "{empty}");
+            let sidecar = [empty.clone(), json!({"id": "g2"})];
+            assert_eq!(primitive_array_count(None, Some(&sidecar)), 1, "{empty}");
+            assert_eq!(
+                primitive_array_count(Some(&[json!(null)]), Some(&sidecar)),
+                1,
+                "{empty}"
+            );
+        }
+        for element in [
+            json!({"id": "s1"}),
+            json!({"extension": [{"url": "http://example.org/x", "valueBoolean": false}]}),
+        ] {
+            assert!(sidecar_has_element(&element), "{element}");
+        }
     }
 
     /// #615: a known extension outside its declared element context draws a
