@@ -109,6 +109,7 @@ HFS skills:
 - `$review-pr` - Review a pull request in new worktrees: test with and without the change, assess security and performance impact, file follow-up issues not already recorded, and give a clear merge verdict.
 - `$babysit-pr` - Monitor a pull request through CI and review: wait without polling, diagnose failed checks against the HFS workflows, separate flakes from real failures, report when it is ready to merge.
 - `$land-pr` - Review a pull request and, only if the verdict is MERGE, see it through CI and merge it: `$review-pr` then `$babysit-pr` in one command.
+- `$land-pr-queue` - Land several pull requests in one go ("land all open PRs", "up to #1234"): one `$land-pr` run per PR, each in its own thread and worktrees, three local reviews at a time, with a ledger and a closing summary. Never batches PRs onto one branch.
 - `$work-with-book` - Writing and editing pages of the mdBook documentation site under `book/`: format conventions, page template, link check, local build, and tag-only publishing.
 - `$bulk-data-export` - FHIR Bulk Data Access `$export` jobs, manifests, output storage, and behavior notes.
 - `$bulk-data-submit` - FHIR Bulk Data Submit `$bulk-submit` ingestion, status, OAuth, JWE, and worker settings.
