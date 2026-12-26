@@ -827,6 +827,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         // would not encode those supplemental resources and a
                         // later request without them could hit the wrong row.
                         let safe_to_cache = versionless_cache_ok
+                            && !holds_a_code_in_two_versions(&codes)
                             && warnings.is_empty()
                             && inline_ctx.request.contained_count == 0
                             && inline_ctx.request.tx_value_sets.count == 0;
@@ -1067,6 +1068,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 && req.system_version_defaults.is_empty()
                                 && req.default_value_set_versions.is_empty()
                                 && !multi_version
+                                && !holds_a_code_in_two_versions(&codes)
                             {
                                 populate_cache(&conn, &vs_id, &codes)?;
                             }
@@ -1584,7 +1586,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 }
                                 Err(e) => return Err(e),
                             };
-                            if !has_vs_pin && !multi_version {
+                            if !has_vs_pin
+                                && !multi_version
+                                && !holds_a_code_in_two_versions(&codes)
+                            {
                                 populate_cache(&conn, &vs_id, &codes)?;
                             }
                             codes
@@ -3612,6 +3617,10 @@ fn expand_includes_per_clause(
             // `male` as the first code from `administrative-gender`.
             let mut ref_sets: Vec<HashSet<(String, String)>> = Vec::new();
             let mut display_index: HashMap<(String, String), Option<String>> = HashMap::new();
+            // The code system version an imported code came from. Without it
+            // two imports that pin different versions of one code system
+            // would list a code they both have once, with no version.
+            let mut version_index: HashMap<(String, String), Option<String>> = HashMap::new();
             let mut first_ref_order: Vec<(String, String)> = Vec::new();
             let mut first_ref_seen: HashSet<(String, String)> = HashSet::new();
 
@@ -3624,6 +3633,9 @@ fn expand_includes_per_clause(
                     display_index
                         .entry(key.clone())
                         .or_insert(c.display.clone());
+                    version_index
+                        .entry(key.clone())
+                        .or_insert_with(|| c.version.clone());
                     if idx == 0 && vs_refs[0].is_string() && first_ref_seen.insert(key.clone()) {
                         first_ref_order.push(key.clone());
                     }
@@ -3658,6 +3670,9 @@ fn expand_includes_per_clause(
                     display_index
                         .entry((c.system.clone(), c.code.clone()))
                         .or_insert(c.display.clone());
+                    version_index
+                        .entry((c.system.clone(), c.code.clone()))
+                        .or_insert_with(|| c.version.clone());
                 }
                 intersected.intersection(&bs).cloned().collect()
             } else {
@@ -3672,9 +3687,10 @@ fn expand_includes_per_clause(
                 }
                 let (system, code) = key.clone();
                 let display = display_index.get(key).cloned().unwrap_or(None);
+                let version = version_index.get(key).cloned().unwrap_or(None);
                 included.push(ExpansionContains {
                     system,
-                    version: None,
+                    version,
                     code,
                     display,
                     is_abstract: None,
@@ -7045,6 +7061,20 @@ fn compose_has_multi_version_pins(compose_json: Option<&str>) -> bool {
         Ok(compose) => compose_value_has_multi_version_pins(&compose),
         Err(_) => false,
     }
+}
+
+/// Whether `codes` lists one code of a code system more than once, which it
+/// only does when the entries differ in code system version.
+///
+/// [`compose_has_multi_version_pins`] sees the versions a compose names
+/// itself; the versions can also come from the value sets it imports, and
+/// then only the result shows them. The caches keyed on `(system, code)`
+/// cannot hold such a result, so it is not written to them.
+fn holds_a_code_in_two_versions(codes: &[ExpansionContains]) -> bool {
+    let mut seen: HashSet<(&str, &str)> = HashSet::with_capacity(codes.len());
+    codes
+        .iter()
+        .any(|c| !seen.insert((c.system.as_str(), c.code.as_str())))
 }
 
 /// [`compose_has_multi_version_pins`] for a parsed compose.

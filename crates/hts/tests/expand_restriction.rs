@@ -133,6 +133,36 @@ fn bundle(base: &str) -> String {
             value_set("with-and-without-version", json!({"include": [
                 {"system": versioned, "concept": [{"code": "x"}]},
                 {"system": versioned, "version": "1", "concept": [{"code": "x"}]}]})),
+            value_set("pins-1", json!({"include": [{"system": versioned, "version": "1"}]})),
+            value_set("pins-2", json!({"include": [{"system": versioned, "version": "2"}]})),
+            value_set("imports-two-versions", json!({"include": [
+                {"valueSet": [format!("{base}/vs-pins-1")]},
+                {"valueSet": [format!("{base}/vs-pins-2")]}]})),
+            // Its code system is not on the server, so it is answered from the
+            // expansion it carries, which lists `a` twice.
+            {"resource": {
+                "resourceType": "ValueSet",
+                "id": format!("{}-stored", base.rsplit('/').next().unwrap_or("vs")),
+                "url": format!("{base}/vs-stored"),
+                "version": "1.0.0",
+                "name": "StoredVS",
+                "status": "active",
+                "compose": {"include": [{"system": format!("{base}/not-loaded")}]},
+                "expansion": {
+                    "timestamp": "2026-12-01T00:00:00Z",
+                    "total": 6,
+                    "contains": [
+                        {"system": format!("{base}/not-loaded"), "code": "a", "display": "Alpha"},
+                        {"system": format!("{base}/not-loaded"), "code": "a", "display": "Alpha"},
+                        {"system": format!("{base}/not-loaded"), "code": "b", "display": "Beta",
+                         "inactive": true},
+                        {"system": format!("{base}/not-loaded"), "code": "c", "display": "Gamma",
+                         "abstract": true, "contains": [
+                            {"system": format!("{base}/not-loaded"), "code": "c1"},
+                            {"system": format!("{base}/not-loaded"), "code": "c2"}]},
+                    ],
+                },
+            }},
         ]
     })
     .to_string()
@@ -535,28 +565,182 @@ async fn a_restricted_inline_expansion_keeps_each_version(app: &impl App, base: 
     }
 }
 
-async fn check_all(app: &impl App, base: &str) {
-    a_page_keeps_each_version_of_a_code(app, base).await;
-    a_restricted_inline_expansion_keeps_each_version(app, base).await;
-    totals_and_pages_agree(app, base).await;
-    a_tree_keeps_the_children_of_a_code_left_out(app, base).await;
-    a_designation_without_a_language_has_the_code_system_language(app, base).await;
+/// Two imported value sets that pin different versions of one code system:
+/// each entry has the version of the import it came from, on every request.
+async fn imports_keep_the_version_of_each_import(app: &impl App, base: &str) {
+    let everything = pairs(&[("x", "1"), ("x", "2"), ("y", "2"), ("z", "1"), ("z", "2")]);
+    let selectable = pairs(&[("x", "1"), ("x", "2"), ("y", "2")]);
+    let inline = json!({"name": "valueSet", "resource": {
+        "resourceType": "ValueSet",
+        "status": "active",
+        "compose": {"include": [
+            {"valueSet": [format!("{base}/vs-pins-1")]},
+            {"valueSet": [format!("{base}/vs-pins-2")]}]},
+    }});
+    let stored = json!({"name": "url", "valueUri": format!("{base}/vs-imports-two-versions")});
+    for (name, source) in [("stored", stored), ("inline", inline)] {
+        for round in 0..2 {
+            let whole = expand_source(app, source.clone(), Ask::default()).await;
+            assert_eq!(versioned_codes(&whole), everything, "{name}, round {round}");
+            assert_eq!(total(&whole), Some(5), "{name}, round {round}");
+
+            let page = expand_source(
+                app,
+                source.clone(),
+                Ask {
+                    count: Some(10),
+                    ..Ask::default()
+                },
+            )
+            .await;
+            assert_eq!(
+                versioned_codes(&page),
+                everything,
+                "{name} page, round {round}"
+            );
+            assert_eq!(total(&page), Some(5), "{name} page, round {round}");
+
+            let restricted = expand_source(
+                app,
+                source.clone(),
+                Ask {
+                    exclude_not_for_ui: true,
+                    ..Ask::default()
+                },
+            )
+            .await;
+            assert_eq!(
+                versioned_codes(&restricted),
+                selectable,
+                "{name} restricted, round {round}"
+            );
+            assert_eq!(
+                total(&restricted),
+                Some(3),
+                "{name} restricted, round {round}"
+            );
+        }
+    }
 }
 
-#[cfg(feature = "sqlite")]
-#[tokio::test]
-async fn sqlite_restricted_expansions_are_counted_and_paged_as_one_list() {
-    let base = "http://example.org/expand-restriction/sqlite";
-    let app = common::TestApp::new();
-    app.import_bundle_ok(&bundle(base)).await;
-    check_all(&app, base).await;
+/// A value set answered from the expansion it carries: the request's
+/// restrictions, `count` and `offset` act on that expansion, the total is
+/// what they leave, and the stored entries are not de-duplicated.
+async fn a_stored_expansion_is_restricted_and_paged_as_stored(app: &impl App, base: &str) {
+    let ask = Ask {
+        id: "stored",
+        ..Ask::default()
+    };
+    // As stored: both `a` entries, and the hierarchy under `c`.
+    let whole = expand(
+        app,
+        base,
+        Ask {
+            nested: true,
+            ..ask
+        },
+    )
+    .await;
+    assert_eq!(codes(&whole), ["a", "a", "b", "c", "c1", "c2"]);
+    assert_eq!(total(&whole), Some(6));
+    assert_eq!(
+        whole["expansion"]["contains"].as_array().map(Vec::len),
+        Some(4),
+        "{whole}"
+    );
+
+    for (restricted, expected) in [
+        (
+            Ask {
+                active_only: true,
+                ..ask
+            },
+            vec!["a", "a", "c", "c1", "c2"],
+        ),
+        (
+            Ask {
+                exclude_not_for_ui: true,
+                ..ask
+            },
+            vec!["a", "a", "b", "c1", "c2"],
+        ),
+        (
+            Ask {
+                active_only: true,
+                exclude_not_for_ui: true,
+                ..ask
+            },
+            vec!["a", "a", "c1", "c2"],
+        ),
+    ] {
+        let answer = expand(app, base, restricted).await;
+        assert_eq!(codes(&answer), expected, "{answer}");
+        assert_eq!(total(&answer), Some(expected.len() as u64), "{answer}");
+
+        // The pages of the restricted list add up to it, under its total.
+        let mut paged: Vec<String> = Vec::new();
+        for offset in (0..expected.len() as u32).step_by(2) {
+            let page = expand(
+                app,
+                base,
+                Ask {
+                    count: Some(2),
+                    offset: Some(offset),
+                    ..restricted
+                },
+            )
+            .await;
+            assert_eq!(total(&page), Some(expected.len() as u64), "{page}");
+            paged.extend(
+                page["expansion"]["contains"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| c["code"].as_str().unwrap_or_default().to_string()),
+            );
+        }
+        paged.sort();
+        assert_eq!(paged, expected);
+    }
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn postgres_restricted_expansions_are_counted_and_paged_as_one_list() {
-    let base = "http://example.org/expand-restriction/postgres";
-    let app = common::TestAppPg::new_isolated().await;
-    app.import_bundle_ok(&bundle(base)).await;
-    check_all(&app, base).await;
+/// Each case as a test of its own, on SQLite and on PostgreSQL.
+macro_rules! cases {
+    ($($case:ident),+ $(,)?) => {
+        #[cfg(feature = "sqlite")]
+        mod sqlite {
+            $(
+                #[tokio::test]
+                async fn $case() {
+                    let base = concat!("http://example.org/expand-restriction/sqlite/", stringify!($case));
+                    let app = super::common::TestApp::new();
+                    app.import_bundle_ok(&super::bundle(base)).await;
+                    super::$case(&app, base).await;
+                }
+            )+
+        }
+
+        #[cfg(feature = "postgres")]
+        mod postgres {
+            $(
+                #[tokio::test]
+                async fn $case() {
+                    let base = concat!("http://example.org/expand-restriction/postgres/", stringify!($case));
+                    let app = super::common::TestAppPg::new_isolated().await;
+                    app.import_bundle_ok(&super::bundle(base)).await;
+                    super::$case(&app, base).await;
+                }
+            )+
+        }
+    };
 }
+
+cases!(
+    a_page_keeps_each_version_of_a_code,
+    a_restricted_inline_expansion_keeps_each_version,
+    imports_keep_the_version_of_each_import,
+    a_stored_expansion_is_restricted_and_paged_as_stored,
+    totals_and_pages_agree,
+    a_tree_keeps_the_children_of_a_code_left_out,
+    a_designation_without_a_language_has_the_code_system_language,
+);
