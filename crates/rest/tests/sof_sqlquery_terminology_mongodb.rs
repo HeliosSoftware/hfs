@@ -13,6 +13,9 @@ mod container_cleanup;
 #[path = "common/sof_terminology_e2e.rs"]
 mod sof_terminology_e2e;
 
+#[path = "common/sof_graph_labels_e2e.rs"]
+mod sof_graph_labels_e2e;
+
 #[path = "common/sof_peek_library.rs"]
 mod sof_peek_library;
 
@@ -34,6 +37,9 @@ struct SharedMongo {
     /// not own, so there is nothing to tear down.
     _container: Option<testcontainers::ContainerAsync<Mongo>>,
 }
+
+/// The MongoDB release every scenario must run against, and the image tag.
+const MONGO_VERSION: &str = "9.0.8";
 
 static SHARED_MONGO: OnceCell<Option<SharedMongo>> = OnceCell::const_new();
 
@@ -79,7 +85,7 @@ async fn shared_mongo() -> Option<&'static SharedMongo> {
             let run_id = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
             let container = container_cleanup::with_cleanup_label(
                 Mongo::default()
-                    .with_tag("9.0.8")
+                    .with_tag(MONGO_VERSION)
                     .with_env_var("MONGO_TCMALLOC_PER_CPU_CACHE_SIZE_BYTES", "10485760")
                     .with_label("github.run_id", &run_id)
                     .with_cmd([
@@ -134,10 +140,7 @@ async fn shared_mongo() -> Option<&'static SharedMongo> {
 }
 
 async fn mongodb(terminology: Option<String>) -> Option<Harness> {
-    let Some(mongo) = shared_mongo().await else {
-        eprintln!("Skipping: MongoDB requires Docker or HFS_TEST_MONGODB_URL");
-        return None;
-    };
+    let mongo = shared_mongo().await?;
     let backend = MongoBackend::new(MongoBackendConfig {
         connection_string: mongo.connection_string.clone(),
         // MongoDB caps database names at 64 bytes.
@@ -150,14 +153,28 @@ async fn mongodb(terminology: Option<String>) -> Option<Harness> {
         .initialize()
         .await
         .expect("failed to initialize MongoDB schema");
+    // Asked of the server the scenario uses, so it also holds for
+    // `HFS_TEST_MONGODB_URL`.
+    let build_info = backend
+        .get_database()
+        .await
+        .expect("MongoDB database")
+        .run_command([("buildInfo".to_string(), 1.into())].into_iter().collect())
+        .await
+        .expect("buildInfo");
+    let version = build_info.get_str("version").expect("mongod version");
+    eprintln!("mongod {version}");
+    assert_eq!(version, MONGO_VERSION, "the mongod under test");
     Some(sof_terminology_e2e::harness(Arc::new(backend), terminology))
 }
 
 sof_terminology_e2e_suite!(mongodb);
 
+sof_graph_labels_e2e_suite!(mongodb);
+
 #[tokio::test]
 async fn mongodb_inline_library_prefix_peek() {
-    let Some(harness) = mongodb(None).await else {
+    let Some(harness) = sof_terminology_e2e::harness_or_skip(mongodb(None).await) else {
         return;
     };
     sof_peek_library::seed_patients_and_observations(harness.storage.as_ref(), &harness.tenant, 8)

@@ -37,6 +37,10 @@
 //! `evaluate`, such as `descendants()`, checks it while building with
 //! [`reserve`].
 //!
+//! A value the evaluation keeps aside from its results, such as what
+//! `trace()` records, is counted with [`store`] from then until the top-level
+//! call ends.
+//!
 //! The input resources and the variables of the context are not counted.
 //!
 //! # Deadline
@@ -76,6 +80,8 @@ thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     static USED: Cell<u64> = const { Cell::new(0) };
     static HELD: Cell<u64> = const { Cell::new(0) };
+    /// Estimated bytes of the values counted with [`store`].
+    static STORED: Cell<u64> = const { Cell::new(0) };
     /// See [`with_evaluation_deadline`].
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The step count at which the clock is read next.
@@ -203,6 +209,37 @@ fn heap_bytes(value: &EvaluationResult) -> u64 {
     }
 }
 
+/// Most objects and collections, one inside the other, a value built by an
+/// instance selector may have. The same depth a JSON request body may have.
+pub const MAX_VALUE_NESTING: usize = 128;
+
+fn nests_deeper_than(value: &EvaluationResult, levels: usize) -> bool {
+    match value {
+        EvaluationResult::Collection { items, .. } => {
+            levels == 0 || items.iter().any(|item| nests_deeper_than(item, levels - 1))
+        }
+        EvaluationResult::Object { map, .. } => {
+            levels == 0
+                || map
+                    .values()
+                    .any(|field| nests_deeper_than(field, levels - 1))
+        }
+        _ => false,
+    }
+}
+
+/// Refuses `value` when it is nested deeper than [`MAX_VALUE_NESTING`].
+pub(crate) fn check_nesting(value: &EvaluationResult) -> Result<(), EvaluationError> {
+    if nests_deeper_than(value, MAX_VALUE_NESTING) {
+        Err(EvaluationError::InvalidOperation(format!(
+            "FHIRPath evaluation stopped: it would build a value nested more than \
+             {MAX_VALUE_NESTING} levels deep"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 /// Estimated bytes `value` takes in memory. It follows the layout of
 /// [`EvaluationResult`] and ignores the allocator's own overhead, so the
 /// process uses somewhat more than this.
@@ -229,7 +266,7 @@ pub(crate) fn hold_result(held: u64, result: &EvaluationResult) -> Result<(), Ev
     };
     let total = held.saturating_add(estimated_bytes(result));
     HELD.with(|bytes| bytes.set(total));
-    if total > limit {
+    if total.saturating_add(stored_bytes()) > limit {
         Err(byte_limit_error(limit))
     } else {
         Ok(())
@@ -250,7 +287,31 @@ pub(crate) fn reserve(
     *building = items.iter().fold(*building, |sum, item| {
         sum.saturating_add(estimated_bytes(item))
     });
-    if held_bytes().saturating_add(*building) > limit {
+    if held_bytes()
+        .saturating_add(stored_bytes())
+        .saturating_add(*building)
+        > limit
+    {
+        Err(byte_limit_error(limit))
+    } else {
+        Ok(())
+    }
+}
+
+fn stored_bytes() -> u64 {
+    STORED.with(Cell::get)
+}
+
+/// Counts `value` as kept aside from the results until the top-level call
+/// ends, and refuses it when the evaluation would then hold more than the
+/// limit. Called before the value is kept.
+pub(crate) fn store(value: &EvaluationResult) -> Result<(), EvaluationError> {
+    let Some(limit) = max_bytes() else {
+        return Ok(());
+    };
+    let stored = stored_bytes().saturating_add(estimated_bytes(value));
+    STORED.with(|bytes| bytes.set(stored));
+    if held_bytes().saturating_add(stored) > limit {
         Err(byte_limit_error(limit))
     } else {
         Ok(())
@@ -344,12 +405,33 @@ pub(crate) fn enter() -> Result<Step, EvaluationError> {
     if depth == 0 {
         USED.with(|used| used.set(0));
         HELD.with(|held| held.set(0));
+        STORED.with(|stored| stored.set(0));
         CLOCK_DUE.with(|due| due.set(0));
         EXPIRED.with(|expired| expired.set(false));
     }
     charge(1)?;
     DEPTH.with(|running| running.set(depth + 1));
     Ok(Step(()))
+}
+
+/// Makes every evaluation run on this thread share one budget until dropped.
+pub(crate) struct SharedBudget(#[allow(dead_code)] Step);
+
+/// Starts one budget for all the evaluations the caller runs on this thread
+/// while it keeps the returned value, as if they were the nested calls of one
+/// evaluation: their steps add up, and so do the bytes of the results they
+/// return. For a caller that evaluates an expression once per item of a
+/// collection and keeps every result.
+pub(crate) fn share_budget() -> Result<SharedBudget, EvaluationError> {
+    enter().map(SharedBudget)
+}
+
+/// Whether the evaluations on this thread have passed the step limit, the
+/// byte limit or their deadline, so that every further one would be refused.
+pub(crate) fn budget_spent() -> bool {
+    EXPIRED.with(Cell::get)
+        || max_steps().is_some_and(|limit| USED.with(Cell::get) > limit)
+        || max_bytes().is_some_and(|limit| held_bytes().saturating_add(stored_bytes()) > limit)
 }
 
 /// Charges `steps` to the evaluation running on this thread.
@@ -459,6 +541,95 @@ mod tests {
 
     fn assert_byte_refusal(error: &str) {
         assert!(error.contains("FHIRPATH_MAX_EVALUATION_BYTES"), "{error}");
+    }
+
+    /// `trace()` keeps a copy of what it traces. The copies count although the
+    /// expression's own results stay small (#3992).
+    #[test]
+    fn traced_values_count_against_the_byte_limit() {
+        let traced = format!("{HUNDRED}.where(%node.trace('t').exists()).count()");
+        let untraced = format!("{HUNDRED}.where(%node.exists()).count()");
+        with_byte_limit(Some(copies_bytes() / 2), || {
+            assert_byte_refusal(&run_with_node(&traced).unwrap_err());
+            assert!(run_with_node(&untraced).is_ok());
+        });
+        with_byte_limit(Some(copies_bytes() * 2), || {
+            assert!(run_with_node(&traced).is_ok());
+        });
+    }
+
+    /// What one evaluation traced is not counted against the next one.
+    #[test]
+    fn traced_values_are_counted_per_evaluation() {
+        let traced = format!("{HUNDRED}.where(%node.trace('t').exists()).count()");
+        with_byte_limit(Some(copies_bytes() * 3 / 2), || {
+            for _ in 0..3 {
+                assert!(run_with_node(&traced).is_ok());
+            }
+        });
+    }
+
+    /// A document whose one section refers `references` times to one
+    /// Condition carrying about 10 kB of note.
+    #[cfg(feature = "R4")]
+    fn document_context(references: usize) -> EvaluationContext {
+        let entries = vec![serde_json::json!({ "reference": "Condition/c1" }); references];
+        let bundle: helios_fhir::r4::Resource = serde_json::from_value(serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "document",
+            "entry": [
+                {
+                    "fullUrl": "http://example.org/fhir/Composition/comp",
+                    "resource": {
+                        "resourceType": "Composition",
+                        "id": "comp",
+                        "status": "final",
+                        "type": { "text": "summary" },
+                        "date": "2026-11-01",
+                        "author": [{ "display": "x" }],
+                        "title": "t",
+                        "section": [{
+                            "code": { "coding": [{ "system": "http://loinc.org", "code": "11450-4" }] },
+                            "entry": entries
+                        }]
+                    }
+                },
+                {
+                    "fullUrl": "http://example.org/fhir/Condition/c1",
+                    "resource": {
+                        "resourceType": "Condition",
+                        "id": "c1",
+                        "code": { "coding": [{ "system": "http://snomed.info/sct", "code": "1" }] },
+                        "subject": { "display": "p" },
+                        "note": [{ "text": "x".repeat(10_000) }]
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        EvaluationContext::new(vec![helios_fhir::FhirResource::R4(Box::new(bundle))])
+    }
+
+    /// `entry()` copies a resource once per reference that matches. The copies
+    /// are refused while they are gathered, and references that do not match
+    /// cost nothing (#3989).
+    #[cfg(feature = "R4")]
+    #[test]
+    fn entry_copies_count_against_the_byte_limit() {
+        const SECTION: &str = "Bundle.section('http://loinc.org', '11450-4')";
+        let matching = format!("{SECTION}.entry('http://snomed.info/sct', '1').count()");
+        let other = format!("{SECTION}.entry('http://snomed.info/sct', '2').count()");
+        let run = |expression: &str, references: usize| {
+            evaluate_expression(expression, &document_context(references))
+                .map(|result| format!("{result:?}"))
+        };
+        let few = run(&matching, 2).unwrap();
+        assert!(few.contains("Integer(2"), "{few}");
+        with_byte_limit(Some(1_000_000), || {
+            assert!(run(&matching, 20).is_ok());
+            assert_byte_refusal(&run(&matching, 500).unwrap_err());
+            assert!(run(&other, 500).is_ok());
+        });
     }
 
     #[test]
@@ -702,6 +873,114 @@ mod tests {
         });
         let single = single.expect("evaluates");
         assert!(single.contains("99"), "{single}");
+    }
+
+    /// The server's request for `expression` evaluated once per item of
+    /// `context`, on a Patient with 50 given names.
+    #[cfg(feature = "R4")]
+    fn context_request(context: &str, expression: &str) -> (u16, String) {
+        let given: Vec<String> = (0..50).map(|n| format!("g{n}")).collect();
+        let params: crate::models::FhirPathParameters = serde_json::from_value(serde_json::json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                { "name": "expression", "valueString": expression },
+                { "name": "context", "valueString": context },
+                { "name": "resource", "resource": {
+                    "resourceType": "Patient", "name": [{ "given": given }]
+                } }
+            ]
+        }))
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let response = crate::handlers::evaluate_fhirpath(None, axum::Json(params))
+                .await
+                .map_err(|error| format!("{error:?}"))
+                .unwrap();
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        })
+    }
+
+    /// The server evaluates the expression once per context item. The items
+    /// share one step budget (#3981): what fits for a few of them is refused
+    /// for all fifty, with the limit's error instead of an empty answer.
+    #[cfg(feature = "R4")]
+    #[test]
+    fn context_items_share_one_step_budget() {
+        let expression = format!("{HUNDRED}.count()");
+        with_limit(Some(20_000), || {
+            let (status, body) = context_request("name.given.take(3)", &expression);
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body.matches("name.given.take(3)[").count(), 3, "{body}");
+
+            let (status, body) = context_request("name.given", &expression);
+            assert_eq!(status, 422, "{body}");
+            assert!(body.contains("FHIRPATH_MAX_EVALUATION_STEPS"), "{body}");
+        });
+    }
+
+    /// The results kept for the context items share one byte budget.
+    #[cfg(feature = "R4")]
+    #[test]
+    fn context_results_share_one_byte_budget() {
+        let expression = format!("{HUNDRED}.select('{}')", "x".repeat(50));
+        with_byte_limit(Some(200_000), || {
+            let (status, body) = context_request("name.given.take(2)", &expression);
+            assert_eq!(status, 200, "{body}");
+            let (status, body) = context_request("name.given", &expression);
+            assert_eq!(status, 422, "{body}");
+            assert_byte_refusal(&body);
+        });
+    }
+
+    /// What `trace()` keeps for the context items counts against the same
+    /// byte budget as their results (#3992): a request that traces more than
+    /// the limit over all its items is refused, not answered in part.
+    #[cfg(feature = "R4")]
+    #[test]
+    fn context_traced_values_share_one_byte_budget() {
+        let expression = format!("{HUNDRED}.select('{}').trace('t').count()", "x".repeat(50));
+        with_byte_limit(Some(200_000), || {
+            let (status, body) = context_request("name.given.take(2)", &expression);
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body.matches("name.given.take(2)[").count(), 2, "{body}");
+            let (status, body) = context_request("name.given", &expression);
+            assert_eq!(status, 422, "{body}");
+            assert_byte_refusal(&body);
+        });
+    }
+
+    /// `intersect()`, `exclude()` and `union()` compare every item of one
+    /// collection with the items of the other. Each comparison is a step
+    /// (#3982): two disjoint 99-item collections are about 9,800 of them.
+    #[test]
+    fn set_operation_comparisons_are_charged() {
+        let other = format!("{HUNDRED}.select($this + 1000)");
+        with_limit(Some(6_000), || {
+            let combined = run(&format!("{HUNDRED}.combine({other}).count()")).expect("evaluates");
+            assert!(combined.contains("198"), "{combined}");
+            for operation in ["intersect", "exclude", "union"] {
+                let error =
+                    run(&format!("{HUNDRED}.{operation}({other}).count()")).expect_err("refused");
+                assert!(
+                    error.contains("FHIRPATH_MAX_EVALUATION_STEPS"),
+                    "{operation}: {error}"
+                );
+            }
+        });
+        with_limit(Some(60_000), || {
+            let excluded = run(&format!("{HUNDRED}.exclude({other}).count()")).expect("evaluates");
+            assert!(excluded.contains("99"), "{excluded}");
+            let intersected =
+                run(&format!("{HUNDRED}.intersect({HUNDRED}).count()")).expect("evaluates");
+            assert!(intersected.contains("99"), "{intersected}");
+        });
     }
 
     /// About 99 * 99 * 99 inner iterations: seconds of work.

@@ -185,19 +185,38 @@ pub trait CodeSystemOperations: Send + Sync {
         codes: &[String],
     ) -> Result<std::collections::HashMap<String, ConceptExpansionFlags>, HtsError>;
 
-    /// Resolve a supplement CS canonical URL to the (system_url, version)
-    /// pair stored on the supplement resource itself.
+    /// Resolve a supplement CodeSystem URL to what it supplements.
     ///
-    /// Returns `Ok(Some((url, Some(version))))` when the supplement is stored
-    /// and is a `content=supplement` CodeSystem, `Ok(None)` when no such
-    /// supplement exists. The default implementation returns `Ok(None)` so
-    /// backends without supplement support degrade silently.
+    /// Returns `Ok(Some(info))` when a `content=supplement` CodeSystem with
+    /// that URL is stored: `info` has the URL and, when its
+    /// `CodeSystem.supplements` canonical carries one, the version of the
+    /// code system it supplements, and the supplement's own canonical.
+    /// Returns `Ok(None)` when no such supplement exists. The default
+    /// implementation returns `Ok(None)` so backends without supplement
+    /// support degrade silently.
     async fn supplement_target(
         &self,
         _ctx: &TenantContext,
         _supplement_url: &str,
     ) -> Result<Option<SupplementInfo>, HtsError> {
         Ok(None)
+    }
+
+    /// Every stored CodeSystem supplement that is marked global: a
+    /// `content=supplement` CodeSystem that carries the
+    /// `codesystem-supplement-global` extension with the value `true`.
+    ///
+    /// A global supplement is used with the code system it supplements
+    /// whether or not the request or the value set refers to it. The list is
+    /// for all code systems; callers pick the entries that apply with
+    /// [`SupplementInfo::applies_to`]. When more than one version of a
+    /// supplement is stored, only the one the server prefers is returned.
+    /// The default implementation returns an empty list.
+    async fn global_supplements(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<GlobalSupplements, HtsError> {
+        Ok(GlobalSupplements::default())
     }
 
     /// Batch-fetch designations contributed by named CodeSystem supplements.
@@ -269,16 +288,84 @@ pub trait CodeSystemOperations: Send + Sync {
 /// Resolved supplement metadata returned by
 /// [`CodeSystemOperations::supplement_target`].
 ///
-/// `target_url` is the URL of the base CodeSystem the supplement modifies
-/// (read from the supplement's `CodeSystem.supplements` field).
+/// `CodeSystem.supplements` is a canonical, so it may carry a version
+/// (`http://example.org/cs|1.0.0`). `target_url` is its URL part: the URL of
+/// the base CodeSystem the supplement modifies. `target_version` is its
+/// version part, when it has one: the supplement then only applies to that
+/// version of the base CodeSystem.
 /// `supplement_canonical` is the supplement's own canonical, ready to drop
 /// into a `used-supplement` parameter (`"url|version"` when version is
 /// available).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupplementInfo {
     pub target_url: String,
+    pub target_version: Option<String>,
     pub supplement_canonical: String,
 }
+
+impl SupplementInfo {
+    /// Build the info from the raw `CodeSystem.supplements` canonical of a
+    /// supplement and the supplement's own URL and version.
+    pub fn from_canonical(
+        supplements: &str,
+        supplement_url: &str,
+        supplement_version: Option<&str>,
+    ) -> Self {
+        let (target_url, target_version) = match supplements.split_once('|') {
+            Some((url, version)) if !version.is_empty() => (url, Some(version.to_string())),
+            Some((url, _)) => (url, None),
+            None => (supplements, None),
+        };
+        Self {
+            target_url: target_url.to_string(),
+            target_version,
+            supplement_canonical: match supplement_version {
+                Some(v) => format!("{supplement_url}|{v}"),
+                None => supplement_url.to_string(),
+            },
+        }
+    }
+
+    /// The supplement's own URL, without its version.
+    pub fn supplement_url(&self) -> &str {
+        self.supplement_canonical
+            .split('|')
+            .next()
+            .unwrap_or(&self.supplement_canonical)
+    }
+
+    /// True when the supplement supplements the code system `system`.
+    pub fn targets(&self, system: &str) -> bool {
+        self.target_url == system
+    }
+
+    /// True when the supplement applies to version `version_in_use` of the
+    /// code system it supplements.
+    ///
+    /// A supplement whose `supplements` canonical has no version applies to
+    /// every version. One that names a version applies to that version only.
+    /// When the version in use is not known (the code system has none) the
+    /// supplement is taken to apply, because nothing contradicts it.
+    pub fn applies_to_version(&self, version_in_use: Option<&str>) -> bool {
+        match (self.target_version.as_deref(), version_in_use) {
+            (Some(pinned), Some(used)) => pinned == used,
+            _ => true,
+        }
+    }
+
+    /// [`Self::targets`] and [`Self::applies_to_version`] together.
+    pub fn applies_to(&self, system: &str, version_in_use: Option<&str>) -> bool {
+        self.targets(system) && self.applies_to_version(version_in_use)
+    }
+}
+
+/// The stored global supplements, as [`CodeSystemOperations::global_supplements`]
+/// returns them. Shared, because backends cache the list.
+pub type GlobalSupplements = std::sync::Arc<Vec<SupplementInfo>>;
+
+/// URL of the extension that marks a CodeSystem supplement as global.
+pub const SUPPLEMENT_GLOBAL_EXTENSION_URL: &str =
+    "http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global";
 
 /// Per-concept flags surfaced in `expansion.contains[]`.
 ///

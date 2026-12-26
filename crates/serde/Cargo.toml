@@ -17,7 +17,7 @@ R4 = ["helios-fhir/R4"]
 R4B = ["helios-fhir/R4B"]
 R5 = ["helios-fhir/R5"]
 R6 = ["helios-fhir/R6"]
-xml = ["dep:quick-xml", "dep:stacker", "helios-fhir/xml"]
+xml = ["dep:quick-xml", "helios-fhir/xml"]
 
 [dependencies]
 serde = { workspace = true }
@@ -26,7 +26,6 @@ helios-fhir = { path = "../fhir", version = "0.2.14", default-features = false }
 helios-serde-support = { path = "../serde-support", version = "0.2.14" }
 quick-xml = { version = "0.41", features = ["serialize"], optional = true }
 rust_decimal = { version = "1.0", features = ["serde-with-arbitrary-precision"] }
-stacker = { version = "0.1", optional = true }
 
 [package.metadata.docs.rs]
 features = ["R4", "xml"]

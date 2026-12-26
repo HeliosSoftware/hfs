@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use axum::http::{HeaderName, HeaderValue, StatusCode};
-use axum_test::TestServer;
+use axum_test::{TestRequest, TestResponse, TestServer};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures::future::BoxFuture;
@@ -37,9 +37,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const X_TENANT_ID: HeaderName = HeaderName::from_static("x-tenant-id");
 const CONTENT_TYPE: HeaderName = HeaderName::from_static("content-type");
 const LIB_TYPE_SYSTEM: &str = "https://sql-on-fhir.org/ig/CodeSystem/LibraryTypesCodes";
-const VD_URL: &str = "http://example.org/ViewDefinition/patients";
-const VS_URL: &str = "http://example.org/ValueSet/cardio";
-const CM_URL: &str = "http://example.org/ConceptMap/to-icd";
+pub const VD_URL: &str = "http://example.org/ViewDefinition/patients";
+pub const VS_URL: &str = "http://example.org/ValueSet/cardio";
+pub const CM_URL: &str = "http://example.org/ConceptMap/to-icd";
 
 type ServerConfigurer = Box<dyn FnOnce(&mut ServerConfig)>;
 type ServerFactory = Box<dyn Fn(ServerConfigurer) -> TestServer + Send + Sync>;
@@ -136,59 +136,51 @@ impl Harness {
         (self.make_server)(Box::new(configure))
     }
     fn tenant(&self) -> TenantContext {
-        TenantContext::new(
-            TenantId::new(&self.tenant),
-            TenantPermissions::full_access(),
-        )
+        tenant_context(&self.tenant)
     }
 
-    fn with_headers(&self, request: axum_test::TestRequest) -> axum_test::TestRequest {
-        request
-            .add_header(X_TENANT_ID, HeaderValue::from_str(&self.tenant).unwrap())
-            .add_header(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/fhir+json"),
-            )
+    fn with_headers(&self, request: TestRequest) -> TestRequest {
+        with_tenant(request, &self.tenant)
     }
 
     /// Three patients and the ViewDefinition the queries select from.
     pub async fn seed(&self) {
+        self.seed_patients(&self.tenant).await;
+        self.store(&self.tenant, view_definition("patients", VD_URL))
+            .await;
+    }
+
+    pub async fn seed_patients(&self, tenant: &str) {
         for (id, family) in [("p1", "Smith"), ("p2", "Jones"), ("p3", "Brown")] {
-            self.storage
-                .create(
-                    &self.tenant(),
-                    "Patient",
-                    json!({"resourceType": "Patient", "id": id, "name": [{"family": family}]}),
-                    FhirVersion::R4,
-                )
-                .await
-                .expect("seed patient");
+            let patient =
+                json!({"resourceType": "Patient", "id": id, "name": [{"family": family}]});
+            self.store(tenant, patient).await;
         }
+    }
+
+    /// Stores `resource`, under its own id, past the REST layer.
+    pub async fn store(&self, tenant: &str, resource: Value) {
+        let kind = resource["resourceType"].as_str().unwrap().to_string();
+        let id = resource["id"].as_str().unwrap().to_string();
         self.storage
             .create_or_update(
-                &self.tenant(),
-                "ViewDefinition",
-                "patients",
-                json!({
-                    "resourceType": "ViewDefinition",
-                    "id": "patients",
-                    "url": VD_URL,
-                    "status": "active",
-                    "resource": "Patient",
-                    "select": [{"column": [
-                        {"path": "id", "name": "patient_id", "type": "string"},
-                        {"path": "name.family", "name": "family", "type": "string"}
-                    ]}]
-                }),
+                &tenant_context(tenant),
+                &kind,
+                &id,
+                resource,
                 FhirVersion::R4,
             )
             .await
-            .expect("seed view definition");
+            .expect("store resource");
     }
 
-    async fn put_library(&self, lib: &Value) -> axum_test::TestResponse {
+    async fn put_library(&self, lib: &Value) -> TestResponse {
+        self.put_library_in(&self.tenant, lib).await
+    }
+
+    pub async fn put_library_in(&self, tenant: &str, lib: &Value) -> TestResponse {
         let id = lib["id"].as_str().expect("library id");
-        self.with_headers(self.server.put(&format!("/Library/{id}")))
+        with_tenant(self.server.put(&format!("/Library/{id}")), tenant)
             .json(lib)
             .await
     }
@@ -241,10 +233,90 @@ impl Harness {
     }
 }
 
+fn tenant_context(tenant: &str) -> TenantContext {
+    TenantContext::new(TenantId::new(tenant), TenantPermissions::full_access())
+}
+
+pub fn with_tenant(request: TestRequest, tenant: &str) -> TestRequest {
+    request
+        .add_header(X_TENANT_ID, HeaderValue::from_str(tenant).unwrap())
+        .add_header(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/fhir+json"),
+        )
+}
+
+/// The patients as (`patient_id`, `family`).
+pub fn view_definition(id: &str, url: &str) -> Value {
+    json!({
+        "resourceType": "ViewDefinition",
+        "id": id,
+        "url": url,
+        "status": "active",
+        "resource": "Patient",
+        "select": [{"column": [
+            {"path": "id", "name": "patient_id", "type": "string"},
+            {"path": "name.family", "name": "family", "type": "string"}
+        ]}]
+    })
+}
+
+/// Polls an export to its end and returns the fetch of its result.
+pub async fn finish_export(
+    server: &TestServer,
+    tenant: &str,
+    kick_off: &TestResponse,
+) -> TestResponse {
+    let header = |response: &TestResponse, name: HeaderName| {
+        response.header(name).to_str().expect("a URL").to_string()
+    };
+    let status_url = header(kick_off, axum::http::header::CONTENT_LOCATION);
+    for _ in 0..600 {
+        let poll = with_tenant(server.get(&status_url), tenant).await;
+        match poll.status_code() {
+            StatusCode::ACCEPTED => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            StatusCode::SEE_OTHER => {
+                let result_url = header(&poll, axum::http::header::LOCATION);
+                return with_tenant(server.get(&result_url), tenant).await;
+            }
+            other => panic!("unexpected poll status {other}: {}", poll.text()),
+        }
+    }
+    panic!("the export did not finish: {status_url}");
+}
+
+/// The rows of every NDJSON file an export's `manifest` lists.
+pub async fn export_rows(server: &TestServer, tenant: &str, manifest: &Value) -> Vec<Value> {
+    let mut rows = Vec::new();
+    let locations = manifest["parameter"]
+        .as_array()
+        .expect("manifest parameters")
+        .iter()
+        .filter(|p| p["name"] == "output")
+        .flat_map(|p| p["part"].as_array().expect("output parts"))
+        .filter(|p| p["name"] == "location")
+        .map(|p| p["valueUri"].as_str().expect("location"));
+    for location in locations {
+        let path = location.strip_prefix("http://localhost").unwrap();
+        let download = with_tenant(server.get(path), tenant).await;
+        download.assert_status(StatusCode::OK);
+        rows.extend(
+            download
+                .text()
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()),
+        );
+    }
+    rows
+}
+
 /// A terminology server stub: `VS_URL` expands (nested, with an abstract
 /// parent) to the patient ids `p1` and `p3`; `CM_URL` maps `p1` and marks
 /// `p2` as having no map.
-async fn terminology_server() -> MockServer {
+pub async fn terminology_server() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/ValueSet/$expand"))
@@ -302,14 +374,25 @@ async fn terminology_server() -> MockServer {
 }
 
 fn sql_lib(id: &str, url: Option<&str>, sql: &str, depends_on: &[(&str, &str)]) -> Value {
+    library(id, url, "sql-query", sql, depends_on)
+}
+
+/// A SQLQuery (`sql-query`) or SQLView (`sql-view`) Library.
+pub fn library(
+    id: &str,
+    url: Option<&str>,
+    kind: &str,
+    sql: &str,
+    depends_on: &[(&str, impl AsRef<str>)],
+) -> Value {
     let mut lib = json!({
         "resourceType": "Library",
         "id": id,
         "status": "active",
-        "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+        "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": kind}]},
         "content": [{"contentType": "application/sql", "data": B64.encode(sql)}],
         "relatedArtifact": depends_on.iter().map(|(label, target)| json!({
-            "type": "depends-on", "label": label, "resource": target
+            "type": "depends-on", "label": label, "resource": target.as_ref()
         })).collect::<Vec<_>>(),
     });
     if let Some(url) = url {
@@ -321,9 +404,23 @@ fn sql_lib(id: &str, url: Option<&str>, sql: &str, depends_on: &[(&str, &str)]) 
 const SEMI_JOIN: &str = "SELECT p.patient_id FROM pts p WHERE EXISTS \
      (SELECT 1 FROM cardio c WHERE c.code = p.patient_id) ORDER BY p.patient_id";
 
+/// `harness`, or `None` to skip because the backend is unavailable. A skipped
+/// scenario passes, so in CI, where every backend must run, `None` is a
+/// failure instead.
+pub fn harness_or_skip(harness: Option<Harness>) -> Option<Harness> {
+    if harness.is_none() {
+        assert!(
+            std::env::var_os("CI").is_none() && std::env::var_os("GITHUB_RUN_ID").is_none(),
+            "the backend is unavailable; the scenario would pass without running"
+        );
+        eprintln!("Skipping: the backend is unavailable");
+    }
+    harness
+}
+
 /// Builds and seeds a harness, or `None` to skip.
-async fn start(factory: Factory, terminology: Option<&MockServer>) -> Option<Harness> {
-    let h = factory(terminology.map(MockServer::uri)).await?;
+pub async fn start(factory: Factory, terminology: Option<&MockServer>) -> Option<Harness> {
+    let h = harness_or_skip(factory(terminology.map(MockServer::uri)).await)?;
     h.seed().await;
     Some(h)
 }
@@ -589,60 +686,10 @@ pub async fn sql_export_reads_the_persisted_value_set_table(factory: Factory) {
         .json(&body)
         .await;
     submit.assert_status(StatusCode::ACCEPTED);
-    let status_url = submit
-        .headers()
-        .get("content-location")
-        .and_then(|v| v.to_str().ok())
-        .expect("content-location")
-        .to_string();
-
-    let mut manifest = None;
-    for _ in 0..200 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let poll = h.with_headers(h.server.get(&status_url)).await;
-        match poll.status_code() {
-            StatusCode::ACCEPTED => continue,
-            StatusCode::SEE_OTHER => {
-                let result_url = poll
-                    .headers()
-                    .get(axum::http::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .expect("location")
-                    .to_string();
-                manifest = Some(
-                    h.with_headers(h.server.get(&result_url))
-                        .await
-                        .json::<Value>(),
-                );
-                break;
-            }
-            other => panic!("unexpected poll status {other}: {}", poll.text()),
-        }
-    }
-    let manifest = manifest.expect("export finished");
-    let file_url = manifest["parameter"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "output")
-        .and_then(|o| o["part"].as_array())
-        .and_then(|parts| parts.iter().find(|p| p["name"] == "location"))
-        .and_then(|p| p["valueUri"].as_str())
-        .expect("output location")
-        .to_string();
-    let download = h
-        .with_headers(
-            h.server
-                .get(file_url.strip_prefix("http://localhost").unwrap()),
-        )
-        .await;
-    download.assert_status(StatusCode::OK);
-    let ids: Vec<Value> = download
-        .text()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str::<Value>(l).unwrap()["patient_id"].clone())
-        .collect();
+    let result = finish_export(&h.server, &h.tenant, &submit).await;
+    result.assert_status(StatusCode::OK);
+    let rows = export_rows(&h.server, &h.tenant, &result.json()).await;
+    let ids: Vec<Value> = rows.iter().map(|row| row["patient_id"].clone()).collect();
     assert_eq!(ids, vec![json!("p1"), json!("p3")]);
 }
 

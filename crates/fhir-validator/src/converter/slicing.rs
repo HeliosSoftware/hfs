@@ -243,14 +243,38 @@ fn warn_if_unmatchable(
              slice kept without min"
         ),
         None => format!(
-            "slice '{name}': discriminator(s) {:?} not translatable to a match; \
+            "slice '{name}': discriminator(s) [{}] not translatable to a match; \
              slice kept without match or min",
-            discriminators
-                .iter()
-                .map(|d| format!("{}@{}", d.type_, d.path))
-                .collect::<Vec<_>>()
+            discriminator_summary(discriminators)
         ),
     });
+}
+
+/// The discriminators as `"type@path", ...`, cut once it is past
+/// [`MAX_MESSAGE_CHARS`](super::MAX_MESSAGE_CHARS) characters: the warning it
+/// goes into is cut to that length, and is written once per slice.
+fn discriminator_summary(discriminators: &[EdDiscriminator]) -> String {
+    let limit = super::MAX_MESSAGE_CHARS;
+    let mut summary = String::new();
+    let mut chars = 0;
+    for discriminator in discriminators {
+        if chars > limit {
+            break;
+        }
+        let separator = if summary.is_empty() { "\"" } else { ", \"" };
+        for c in separator
+            .chars()
+            .chain(discriminator.type_.chars())
+            .chain(std::iter::once('@'))
+            .chain(discriminator.path.chars())
+            .chain(std::iter::once('"'))
+            .take(limit + 1 - chars.min(limit))
+        {
+            summary.push(c);
+            chars += 1;
+        }
+    }
+    summary
 }
 
 /// Add a finalized slice to the slicing being built.
@@ -1032,4 +1056,38 @@ fn insert_nested(
     }
     current.insert((*last).to_string(), value);
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discriminator(type_: &str, path: &str) -> EdDiscriminator {
+        EdDiscriminator {
+            type_: type_.to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    #[test]
+    fn discriminator_summary_lists_type_and_path() {
+        let summary = discriminator_summary(&[
+            discriminator("value", "system"),
+            discriminator("exists", "use"),
+        ]);
+        assert_eq!(summary, r#""value@system", "exists@use""#);
+    }
+
+    #[test]
+    fn discriminator_summary_is_cut_whatever_the_discriminators_hold() {
+        let limit = crate::converter::MAX_MESSAGE_CHARS;
+        let long_path = discriminator_summary(&[discriminator("value", &"é(".repeat(500_000))]);
+        assert_eq!(long_path.chars().count(), limit + 1);
+        assert!(long_path.starts_with("\"value@é("), "{long_path}");
+
+        let many: Vec<EdDiscriminator> = (0..100_000)
+            .map(|n| discriminator("value", &format!("p{n}")))
+            .collect();
+        assert_eq!(discriminator_summary(&many).chars().count(), limit + 1);
+    }
 }

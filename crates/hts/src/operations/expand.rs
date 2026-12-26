@@ -48,6 +48,7 @@ use helios_persistence::tenant::TenantContext;
 use indexmap::IndexSet;
 use serde_json::{Value, json};
 
+use super::supplements::{applicable_global_supplements, supplement_wrong_version};
 use crate::error::HtsError;
 use crate::state::{AppState, CacheEpoch, ExpandCacheKey, ExpandHandlerCache, NotFoundCache};
 use crate::traits::{SupplementInfo, TerminologyBackend, ValueSetOperations};
@@ -784,23 +785,26 @@ const HL7_TERM_MAINT_INFRA_SYSTEM: &str = "http://terminology.hl7.org/CodeSystem
 /// matched to base concepts by code only. The backend tags each returned
 /// row with `source = "url|version"` so callers can emit the FHIR
 /// `designation.source` part on `$lookup`; for `$expand.contains[]` the
-/// source is informational only.
+/// sources are returned, so that the caller knows which supplements
+/// contributed a designation.
 fn apply_supplement_designations<'a, B: TerminologyBackend>(
     backend: &'a B,
     ctx: &'a TenantContext,
     contains: &'a mut [ExpansionContains],
     supplement_urls: &'a [String],
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = BTreeSet<String>> + Send + 'a>> {
     Box::pin(async move {
         use crate::types::ExpansionContainsDesignation;
+        let mut sources: BTreeSet<String> = BTreeSet::new();
         if supplement_urls.is_empty() {
-            return;
+            return sources;
         }
         let codes = distinct_codes(contains);
         let map = backend
             .supplement_designations(ctx, supplement_urls, &codes)
             .await
             .unwrap_or_default();
+        sources.extend(map.values().flatten().filter_map(|d| d.source.clone()));
         // Build a flat code → designations map keyed only by code (supplements
         // are typically scoped to a single base CS, so collisions on code
         // across systems are unusual and acceptable here).
@@ -819,6 +823,7 @@ fn apply_supplement_designations<'a, B: TerminologyBackend>(
             by_code.insert(code, entries);
         }
         append_supplement_designations(contains, &by_code);
+        sources
     })
 }
 
@@ -1196,6 +1201,25 @@ fn merge_concept_extension_data(
     }
 }
 
+/// How many codes one supplement designation query asks for.
+const SUPPLEMENT_QUERY_CODES: usize = 500;
+
+/// The versions of each code system the entries of an expansion carry.
+fn collect_versions_in_use(
+    contains: &[ExpansionContains],
+    out: &mut HashMap<String, Vec<Option<String>>>,
+) {
+    for c in contains {
+        if let Some(version) = c.version.as_ref() {
+            let versions = out.entry(c.system.clone()).or_default();
+            if !versions.iter().any(|v| v.as_ref() == Some(version)) {
+                versions.push(Some(version.clone()));
+            }
+        }
+        collect_versions_in_use(&c.contains, out);
+    }
+}
+
 /// Replace each contains[] entry's `display` with a designation matching the
 /// requested displayLanguage. Mirrors the `lookup()` language-aware behavior
 /// and walks nested `contains[]` recursively.
@@ -1216,9 +1240,14 @@ fn apply_display_language<'a, B: TerminologyBackend>(
     contains: &'a mut [ExpansionContains],
     spec: &'a DisplayLangSpec,
     cs_lang_by_url: &'a std::collections::HashMap<String, Option<String>>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    supplements_by_system: &'a std::collections::HashMap<String, Vec<String>>,
+    keep_replaced_display: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = BTreeSet<String>> + Send + 'a>> {
     Box::pin(async move {
         let language = spec.preferred.as_str();
+        // The supplements (`url|version`) one of whose designations became a
+        // display.
+        let mut sources: BTreeSet<String> = BTreeSet::new();
 
         // Bucket codes per system for a single batched designation lookup.
         let by_system = codes_by_system(contains);
@@ -1243,7 +1272,50 @@ fn apply_display_language<'a, B: TerminologyBackend>(
             }
         }
 
-        swap_display_language(contains, spec, cs_lang_by_url, &match_map);
+        // A code the code system has no designation for in the language gets
+        // its display from a supplement in use that has one. Not when the
+        // code system is in that language itself: its displays stay.
+        for (system, codes) in &by_system {
+            let Some(supplement_urls) = supplements_by_system.get(*system) else {
+                continue;
+            };
+            if cs_lang_by_url.get(*system).cloned().flatten().as_deref() == Some(language) {
+                continue;
+            }
+            let wanted: Vec<String> = codes
+                .iter()
+                .filter(|code| !match_map.contains_key(&((*system).to_string(), (*code).clone())))
+                .cloned()
+                .collect();
+            for chunk in wanted.chunks(SUPPLEMENT_QUERY_CODES) {
+                let Ok(ds) = backend
+                    .supplement_designations(ctx, supplement_urls, chunk)
+                    .await
+                else {
+                    continue;
+                };
+                for (code, list) in ds {
+                    let chosen = crate::language::best_lang_match_index(
+                        language,
+                        list.iter().map(|d| d.language.as_deref()),
+                    )
+                    .and_then(|idx| list.into_iter().nth(idx));
+                    if let Some(d) = chosen {
+                        sources.extend(d.source);
+                        match_map.insert(((*system).to_string(), code), (d.language, d.value));
+                    }
+                }
+            }
+        }
+
+        swap_display_language(
+            contains,
+            spec,
+            cs_lang_by_url,
+            &match_map,
+            keep_replaced_display,
+        );
+        sources
     })
 }
 
@@ -1252,6 +1324,7 @@ fn swap_display_language(
     spec: &DisplayLangSpec,
     cs_lang_by_url: &std::collections::HashMap<String, Option<String>>,
     match_map: &std::collections::HashMap<(String, String), (Option<String>, String)>,
+    keep_replaced_display: bool,
 ) {
     use crate::types::ExpansionContainsDesignation;
     let language = spec.preferred.as_str();
@@ -1269,7 +1342,13 @@ fn swap_display_language(
         let cs_lang_already_matches = cs_lang.as_deref() == Some(language);
         if cs_lang_already_matches {
             // Skip the swap entirely; designations are preserved as-is.
-            swap_display_language(&mut c.contains, spec, cs_lang_by_url, match_map);
+            swap_display_language(
+                &mut c.contains,
+                spec,
+                cs_lang_by_url,
+                match_map,
+                keep_replaced_display,
+            );
             continue;
         }
         let matched = if first {
@@ -1298,7 +1377,7 @@ fn swap_display_language(
                     .designations
                     .iter()
                     .any(|d| d.language == cs_lang && d.value == orig);
-                if !already {
+                if !already && keep_replaced_display {
                     // Insert at the FRONT: the rotated entry represents the
                     // CodeSystem's primary `display`, which the IG
                     // `language/expand-xform-*` fixtures list ahead of any
@@ -1351,26 +1430,64 @@ fn swap_display_language(
             c.display = None;
         }
 
-        swap_display_language(&mut c.contains, spec, cs_lang_by_url, match_map);
+        swap_display_language(
+            &mut c.contains,
+            spec,
+            cs_lang_by_url,
+            match_map,
+            keep_replaced_display,
+        );
     }
 }
 
-/// Keep the designations that match one of `filters`, `(system, code)` pairs.
-/// `urn:ietf:bcp:47` names a language; any other system names a use.
-fn filter_designations(contains: &mut [ExpansionContains], filters: &HashSet<(&str, &str)>) {
-    const LANGUAGE: &str = "urn:ietf:bcp:47";
+/// The `designation` parameters of a request, each a token.
+#[derive(Default)]
+struct DesignationFilters<'a> {
+    /// `system|code` tokens. `urn:ietf:bcp:47` names a language; any other
+    /// system names a use.
+    qualified: HashSet<(&'a str, &'a str)>,
+    /// Tokens with no `|`: a language, or a use code of any system.
+    bare: HashSet<&'a str>,
+}
+
+impl<'a> DesignationFilters<'a> {
+    fn new(tokens: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut filters = Self::default();
+        for token in tokens {
+            // An empty value names nothing and is not a filter.
+            if token.trim().is_empty() {
+                continue;
+            }
+            match token.split_once('|') {
+                Some(pair) => filters.qualified.insert(pair),
+                None => filters.bare.insert(token),
+            };
+        }
+        filters
+    }
+
+    fn is_empty(&self) -> bool {
+        self.qualified.is_empty() && self.bare.is_empty()
+    }
+
+    /// A language matches as written: `de` does not select `de-CH`.
+    fn matches(&self, d: &crate::types::ExpansionContainsDesignation) -> bool {
+        const LANGUAGE: &str = "urn:ietf:bcp:47";
+        d.language.as_deref().is_some_and(|language| {
+            self.bare.contains(language) || self.qualified.contains(&(LANGUAGE, language))
+        }) || d.use_code.as_deref().is_some_and(|code| {
+            self.bare.contains(code)
+                || d.use_system.as_deref().is_some_and(|system| {
+                    system != LANGUAGE && self.qualified.contains(&(system, code))
+                })
+        })
+    }
+}
+
+/// Keep the designations that match one of `filters`.
+fn filter_designations(contains: &mut [ExpansionContains], filters: &DesignationFilters) {
     for c in contains.iter_mut() {
-        c.designations.retain(|d| {
-            d.language
-                .as_deref()
-                .is_some_and(|language| filters.contains(&(LANGUAGE, language)))
-                || d.use_system
-                    .as_deref()
-                    .zip(d.use_code.as_deref())
-                    .is_some_and(|(system, code)| {
-                        system != LANGUAGE && filters.contains(&(system, code))
-                    })
-        });
+        c.designations.retain(|d| filters.matches(d));
         filter_designations(&mut c.contains, filters);
     }
 }
@@ -2154,6 +2271,11 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 .map(str::to_string)
         })
         .collect();
+    // A supplement that is not found fails the request, but only once it is
+    // known that the value set is expanded here: one answered from the
+    // expansion it carries is checked against the supplements that expansion
+    // was made with (see `stored_expansion`).
+    let mut missing_supplement: Option<HtsError> = None;
     if !supplement_inputs.is_empty() {
         let ctx = TenantContext::system();
         for raw in &supplement_inputs {
@@ -2161,9 +2283,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
             match state.backend().supplement_target(&ctx, bare).await? {
                 Some(info) => applied_supplements.push(info),
                 None => {
-                    return Err(HtsError::NotFound(format!(
-                        "Required supplement not found: {bare}"
-                    )));
+                    missing_supplement.get_or_insert_with(|| {
+                        HtsError::NotFound(format!("Required supplement not found: {bare}"))
+                    });
                 }
             }
         }
@@ -2329,6 +2451,40 @@ async fn process_expand_inner<B: TerminologyBackend>(
         if let Some(message) = cached {
             return Err(HtsError::NotFound(message));
         }
+    }
+
+    // ── Stored expansions ────────────────────────────────────────────────────
+    // A value set whose compose cannot be used is answered from the
+    // expansion it carries, and so is one that imports such a value set; see
+    // `stored_expansion`. Everything else is expanded below, as before.
+    {
+        let pinned_default = url
+            .as_deref()
+            .and_then(|u| collect_version_pins(&params, "default-valueset-version").remove(u));
+        let stored = super::stored_expansion::expand(
+            state.backend(),
+            super::stored_expansion::ExpandInput {
+                params: &params,
+                value_set: value_set
+                    .as_ref()
+                    .or_else(|| instance.map(|selected| &selected.resource)),
+                url: url.as_deref(),
+                version: want_version_for_shortcut
+                    .as_deref()
+                    .or(pinned_default.as_deref()),
+                tx_resources: &tx_resources,
+                count,
+                offset,
+                expansion_limit,
+            },
+        )
+        .await?;
+        if let Some(bytes) = stored {
+            return Ok(bytes);
+        }
+    }
+    if let Some(missing) = missing_supplement {
+        return Err(missing);
     }
 
     // Preserve the URL before it moves into ExpandRequest so we can record it
@@ -2655,10 +2811,143 @@ async fn process_expand_inner<B: TerminologyBackend>(
             }
         }
     }
-    // Rebuild bare_supplement_urls including any VS-extension additions.
+    // ── Per-system CodeSystem metadata lookup (one search per distinct URL) ──
+    // The CS resource is consulted by THREE downstream blocks:
+    //   - apply_display_language (for CS.language → preferredForLanguage)
+    //   - the used-codesystem emission (for CS.version)
+    //   - the warning-<status> emission (for extension/status/experimental)
+    //
+    // Centralising the lookup here avoids duplicating the search and keeps
+    // the call count to one per system on the cache-miss path.
+    let mut cs_by_url: HashMap<String, Option<Value>> = HashMap::new();
+    {
+        // Collect systems from expansion items first.
+        let mut systems: BTreeSet<&str> = resp.contains.iter().map(|c| c.system.as_str()).collect();
+        // Also add systems from compose.include[] so that empty expansions
+        // (e.g. count=0 or filter matched nothing) still populate cs_by_url,
+        // enabling used-codesystem to carry the |version suffix.
+        if let Some(vs) = source_vs.as_ref() {
+            if let Some(includes) = vs
+                .get("compose")
+                .and_then(|c| c.get("include"))
+                .and_then(|i| i.as_array())
+            {
+                systems.extend(
+                    includes
+                        .iter()
+                        .filter_map(|inc| inc.get("system")?.as_str()),
+                );
+            }
+        }
+        // Fan out per-system CS searches concurrently so total latency is
+        // O(1) round-trip instead of O(N). For VSAC's typical 5+ systems
+        // this collapses ~50ms of serialised waits into ~10ms.
+        let cs_searches = systems.iter().map(|system_url| {
+            let url = system_url.to_string();
+            let backend = state.backend();
+            let ctx = &ctx;
+            async move {
+                let cs = crate::traits::CodeSystemOperations::search(
+                    backend,
+                    ctx,
+                    crate::types::ResourceSearchQuery {
+                        url: Some(url.clone()),
+                        count: Some(1),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .ok()
+                .and_then(|mut v| v.pop());
+                (url, cs)
+            }
+        });
+        for (url, cs) in futures::future::join_all(cs_searches).await {
+            cs_by_url.insert(url, cs);
+        }
+    }
+    let cs_lang_by_url: HashMap<String, Option<String>> = cs_by_url
+        .iter()
+        .map(|(url, cs)| {
+            let lang = cs
+                .as_ref()
+                .and_then(|c| c.get("language"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            (url.clone(), lang)
+        })
+        .collect();
+
+    // ── Supplements in use ───────────────────────────────────────────────────
+    // The version of each code system in the expansion: the one the entries
+    // carry, or else the version of the code system the server prefers.
+    let mut versions_in_use: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    collect_versions_in_use(&resp.contains, &mut versions_in_use);
+    for (url, cs) in &cs_by_url {
+        let versions = versions_in_use.entry(url.clone()).or_default();
+        if versions.is_empty() {
+            versions.push(
+                cs.as_ref()
+                    .and_then(|c| c.get("version"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            );
+        }
+    }
+    // A supplement the request or the value set requires has to apply to the
+    // version of the code system that is used: one that names another
+    // version fails the expansion.
+    for info in &applied_supplements {
+        if let Some(versions) = versions_in_use.get(&info.target_url) {
+            if !versions
+                .iter()
+                .any(|v| info.applies_to_version(v.as_deref()))
+            {
+                return Err(supplement_wrong_version(
+                    info,
+                    &info.target_url,
+                    versions.first().and_then(|v| v.as_deref()),
+                ));
+            }
+        }
+    }
+    // Global supplements are used with the code system they supplement
+    // whether or not anything refers to them.
+    let mut global_supplements: Vec<SupplementInfo> = Vec::new();
+    for (url, versions) in &versions_in_use {
+        for version in versions {
+            let have: Vec<SupplementInfo> = applied_supplements
+                .iter()
+                .chain(&global_supplements)
+                .cloned()
+                .collect();
+            global_supplements.extend(
+                applicable_global_supplements(
+                    state.backend(),
+                    &ctx,
+                    url,
+                    version.as_deref(),
+                    &have,
+                )
+                .await?,
+            );
+        }
+    }
+    global_supplements.sort_by(|a, b| a.supplement_canonical.cmp(&b.supplement_canonical));
+    // The global supplements that contribute to the expansion. Only those
+    // are reported as `used-supplement`; a referenced one always is.
+    let mut used_global_supplements: BTreeSet<String> = BTreeSet::new();
+
+    // Rebuild bare_supplement_urls including any VS-extension additions and
+    // the global supplements.
     let bare_supplement_urls: Vec<String> = supplement_inputs
         .iter()
         .map(|s| s.split('|').next().unwrap_or(s).to_string())
+        .chain(
+            global_supplements
+                .iter()
+                .map(|s| s.supplement_url().to_string()),
+        )
         .collect();
 
     // ── Populate designations (only if explicitly requested) ─────────────────
@@ -2673,32 +2962,34 @@ async fn process_expand_inner<B: TerminologyBackend>(
         // entries so contains[].designation contains BOTH the base and
         // supplement values for each concept (matched by code).
         if !bare_supplement_urls.is_empty() {
-            apply_supplement_designations(
+            let sources = apply_supplement_designations(
                 state.backend(),
                 &ctx,
                 &mut resp.contains,
                 &bare_supplement_urls,
             )
             .await;
+            used_global_supplements.extend(sources);
         }
 
         // Apply the `designation` filter parameters when supplied. Each
-        // entry uses the FHIR token shape `<system>|<code>`. The
-        // `urn:ietf:bcp:47|<lang>` family pins a language; otherwise
-        // `<use-system>|<use-code>` pins designation.use. The IG fixtures
+        // entry is a FHIR token. The `urn:ietf:bcp:47|<lang>` family pins a
+        // language; otherwise `<use-system>|<use-code>` pins
+        // designation.use; a code with no system is a language or the use
+        // code of any system. The IG fixtures
         // (language/expand-echo-en-designation) expect codes whose
         // matching designations don't exist to ship with no designation
         // array at all.
-        let designation_filters: HashSet<(&str, &str)> = params
-            .iter()
-            .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("designation"))
-            .filter_map(|p| {
-                p.get("valueString")
-                    .or_else(|| p.get("valueCode"))
-                    .and_then(|v| v.as_str())
-            })
-            .filter_map(|s| s.split_once('|'))
-            .collect();
+        let designation_filters = DesignationFilters::new(
+            params
+                .iter()
+                .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("designation"))
+                .filter_map(|p| {
+                    p.get("valueString")
+                        .or_else(|| p.get("valueCode"))
+                        .and_then(|v| v.as_str())
+                }),
+        );
         if !designation_filters.is_empty() {
             filter_designations(&mut resp.contains, &designation_filters);
         }
@@ -2802,73 +3093,6 @@ async fn process_expand_inner<B: TerminologyBackend>(
         }
     }
 
-    // ── Per-system CodeSystem metadata lookup (one search per distinct URL) ──
-    // The CS resource is consulted by THREE downstream blocks:
-    //   - apply_display_language (for CS.language → preferredForLanguage)
-    //   - the used-codesystem emission (for CS.version)
-    //   - the warning-<status> emission (for extension/status/experimental)
-    //
-    // Centralising the lookup here avoids duplicating the search and keeps
-    // the call count to one per system on the cache-miss path.
-    let mut cs_by_url: HashMap<String, Option<Value>> = HashMap::new();
-    {
-        // Collect systems from expansion items first.
-        let mut systems: BTreeSet<&str> = resp.contains.iter().map(|c| c.system.as_str()).collect();
-        // Also add systems from compose.include[] so that empty expansions
-        // (e.g. count=0 or filter matched nothing) still populate cs_by_url,
-        // enabling used-codesystem to carry the |version suffix.
-        if let Some(vs) = source_vs.as_ref() {
-            if let Some(includes) = vs
-                .get("compose")
-                .and_then(|c| c.get("include"))
-                .and_then(|i| i.as_array())
-            {
-                systems.extend(
-                    includes
-                        .iter()
-                        .filter_map(|inc| inc.get("system")?.as_str()),
-                );
-            }
-        }
-        // Fan out per-system CS searches concurrently so total latency is
-        // O(1) round-trip instead of O(N). For VSAC's typical 5+ systems
-        // this collapses ~50ms of serialised waits into ~10ms.
-        let cs_searches = systems.iter().map(|system_url| {
-            let url = system_url.to_string();
-            let backend = state.backend();
-            let ctx = &ctx;
-            async move {
-                let cs = crate::traits::CodeSystemOperations::search(
-                    backend,
-                    ctx,
-                    crate::types::ResourceSearchQuery {
-                        url: Some(url.clone()),
-                        count: Some(1),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .ok()
-                .and_then(|mut v| v.pop());
-                (url, cs)
-            }
-        });
-        for (url, cs) in futures::future::join_all(cs_searches).await {
-            cs_by_url.insert(url, cs);
-        }
-    }
-    let cs_lang_by_url: HashMap<String, Option<String>> = cs_by_url
-        .iter()
-        .map(|(url, cs)| {
-            let lang = cs
-                .as_ref()
-                .and_then(|c| c.get("language"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            (url.clone(), lang)
-        })
-        .collect();
-
     // ── displayLanguage: swap display from matching designation ──────────────
     let display_language = params
         .iter()
@@ -2881,14 +3105,28 @@ async fn process_expand_inner<B: TerminologyBackend>(
         });
     if let Some(raw) = display_language.as_deref() {
         if let Some(spec) = parse_display_language(raw) {
-            apply_display_language(
+            // The supplements whose designations can be the display, by
+            // the code system they supplement.
+            let mut supplements_by_system: HashMap<String, Vec<String>> = HashMap::new();
+            for info in applied_supplements.iter().chain(&global_supplements) {
+                supplements_by_system
+                    .entry(info.target_url.clone())
+                    .or_default()
+                    .push(info.supplement_url().to_string());
+            }
+            let sources = apply_display_language(
                 state.backend(),
                 &ctx,
                 &mut resp.contains,
                 &spec,
                 &cs_lang_by_url,
+                &supplements_by_system,
+                // The swap keeps the display it replaced as a designation
+                // only for a caller who asked for designations.
+                include_designations,
             )
             .await;
+            used_global_supplements.extend(sources);
         }
     }
 
@@ -3972,7 +4210,11 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // (matches `parameters-expand-supplement-good` and the
     // `extensions/expand-echo-all` fixtures). Value is the supplement's
     // canonical (`url|version` when stored).
-    for info in &applied_supplements {
+    for info in applied_supplements.iter().chain(
+        global_supplements
+            .iter()
+            .filter(|g| used_global_supplements.contains(&g.supplement_canonical)),
+    ) {
         emitted_params.push(json!({
             "name": "used-supplement",
             "valueUri": info.supplement_canonical,
@@ -4296,7 +4538,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
 ///
 /// Existing extensions on the target object are preserved; the new entries
 /// are appended.
-fn downconvert_property_to_r4_extension(response: &mut Value) {
+pub(super) fn downconvert_property_to_r4_extension(response: &mut Value) {
     /// Find the `value[x]` field inside a serialized property entry and
     /// mirror it under the extension's `value` slot. Returns the inner
     /// extension object `{ "url": "value", "value<Type>": <v> }` when a
@@ -4512,7 +4754,7 @@ const VERSION_CHECK_ERR_PREFIX: &str = "__VALUESET_VERSION_CHECK__:";
 /// Returns true if `version` satisfies the wildcard `pattern`. Local copy of
 /// the helper in `backends/sqlite/value_set.rs` so $expand can verify the
 /// `check-system-version` pattern without crossing crate boundaries.
-fn expand_version_satisfies_wildcard(version: &str, pattern: &str) -> bool {
+pub(super) fn expand_version_satisfies_wildcard(version: &str, pattern: &str) -> bool {
     if pattern == "x" {
         return true;
     }
@@ -6522,7 +6764,7 @@ mod tests {
         child.designations = parent.designations.clone();
         parent.contains = vec![child];
 
-        let filters = HashSet::from([("urn:ietf:bcp:47", "de"), ("u", "synonym"), ("de", "x")]);
+        let filters = DesignationFilters::new(["urn:ietf:bcp:47|de", "u|synonym", "de|x"]);
         let mut contains = [parent];
         filter_designations(&mut contains, &filters);
         assert_eq!(values(&contains[0]), ["german", "french synonym"]);
@@ -6530,6 +6772,43 @@ mod tests {
             values(&contains[0].contains[0]),
             ["german", "french synonym"]
         );
+    }
+
+    #[test]
+    fn designation_filter_without_a_system_is_a_language_or_any_use_code() {
+        let mut concept = ExpansionContains::for_test("s", "a");
+        concept.designations = vec![
+            designation(Some("de"), None, "german"),
+            designation(Some("de-CH"), None, "swiss german"),
+            designation(Some("fr"), Some(("u", "synonym")), "french synonym"),
+            designation(Some("fr"), Some(("v", "synonym")), "french synonym of v"),
+            designation(Some("fr"), Some(("u", "other")), "french other"),
+            designation(None, None, "bare"),
+        ];
+
+        // The language is matched as written: `de-CH` is not `de`.
+        let mut contains = [concept.clone()];
+        filter_designations(&mut contains, &DesignationFilters::new(["de-CH", "es"]));
+        assert_eq!(values(&contains[0]), ["swiss german"]);
+
+        let mut contains = [concept.clone()];
+        filter_designations(&mut contains, &DesignationFilters::new(["de", "synonym"]));
+        assert_eq!(
+            values(&contains[0]),
+            ["german", "french synonym", "french synonym of v"]
+        );
+
+        // The same language with and without its system, in one request.
+        let mut contains = [concept];
+        let filters = DesignationFilters::new(["de", "urn:ietf:bcp:47|de", "u|other"]);
+        assert!(!filters.is_empty());
+        filter_designations(&mut contains, &filters);
+        assert_eq!(values(&contains[0]), ["german", "french other"]);
+        assert!(DesignationFilters::new([]).is_empty());
+        // An empty value is not a filter that nothing matches.
+        assert!(DesignationFilters::new(["", " "]).is_empty());
+        let with_empty = DesignationFilters::new(["", "de"]);
+        assert_eq!(with_empty.bare, HashSet::from(["de"]));
     }
 
     fn compose_concepts<'a>(

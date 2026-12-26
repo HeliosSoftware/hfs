@@ -8,13 +8,15 @@
 //!
 //! That puts caller-written SQL in the same statement as the tables that hold
 //! every tenant's resources, so this module is the boundary that keeps it
-//! from reaching them. [`prepare_native_sql`] parses the SQL and accepts it
-//! only when all of the following hold:
+//! from reaching them. [`prepare_native_sql_with_options`] (and its
+//! no-options form [`prepare_native_sql`]) parses the SQL and accepts it only
+//! when all of the following hold:
 //!
 //! - it is exactly one statement and every statement nested in it is a query;
-//! - every relation it reads is a single-part name that is either a declared
-//!   label or a CTE the SQL defines itself, and no CTE is read from a place
-//!   where the database would resolve the name to a stored table instead;
+//! - every relation it reads is a single-part name that is either a label the
+//!   caller lets it read or a CTE the SQL defines itself, and no CTE is read
+//!   from a place where the database would resolve the name to a stored table
+//!   instead;
 //! - it has no `SELECT ... INTO`, no `TABLE name`, no locking clause, and no
 //!   `FROM` item other than a table, a subquery, a join, `UNNEST` or an
 //!   allow-listed table function;
@@ -147,7 +149,9 @@ fn rejected(message: impl Into<String>) -> SqlQueryError {
     SqlQueryError::Unsupported(message.into())
 }
 
-/// Optional planner-hint rewrites applied by [`prepare_native_sql_with_options`].
+/// Options of [`prepare_native_sql_with_options`]: PostgreSQL planner-hint
+/// rewrites, and the declared labels that make a refusal more precise. None of
+/// them changes which SQL is accepted.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeSqlOptions<'a> {
     /// When `true` on PostgreSQL, mark non-recursive top-level CTEs that
@@ -172,6 +176,95 @@ pub struct NativeSqlOptions<'a> {
     ///
     /// Callers must leave this `None` for peek, sliced, and `$sql-export` runs.
     pub eager_agg_schemas: Option<&'a HashMap<String, TableSchema>>,
+    /// Lookup keys ([`NativeDialect::relation_key`]) of every label declared in
+    /// the request's dependency graph, for the SQL of a dependency SQL View,
+    /// which may read only some of them (the `relations` argument). Naming one
+    /// of the others is refused with a message that says this SQL View cannot
+    /// read it, instead of calling it undeclared. Only the message depends on
+    /// this: a label is readable only when it is in `relations`.
+    ///
+    /// `None` for a subject's SQL, which may read every label.
+    pub declared_labels: Option<&'a HashSet<String>>,
+}
+
+/// The refusal of `name`, a label declared in the request's dependency graph
+/// that the SQL View naming it cannot read.
+fn unreadable_label_message(name: &ObjectName) -> String {
+    format!(
+        "table '{name}' is a label declared in this request's dependency graph, but this SQL \
+         View cannot read it: it is the SQL View's own label, or the label of an artifact that \
+         is not one of its dependencies; to read another artifact, list it in this SQL View's \
+         own relatedArtifact (depends-on)"
+    )
+}
+
+/// The refusal of a SQL View whose `sql` reads `label`, a declared label it
+/// cannot read, for the embedded SQLite engine, which runs the SQL without
+/// [`prepare_native_sql_with_options`] and only finds the table missing. Names
+/// are compared as SQLite does: quoted or not, folding only ASCII letters.
+///
+/// `None` when no `FROM` item of `sql` is `label` by unqualified name, or when
+/// it is a CTE there: the name is then missing for another reason, such as a
+/// qualifier that names nothing (`SELECT label.* FROM other`).
+pub fn unreadable_label_refusal(sql: &str, label: &str) -> Option<SqlQueryError> {
+    struct Finder<'a> {
+        label: &'a str,
+        /// For each enclosing query, whether it defines a CTE named `label`.
+        shadowed: Vec<bool>,
+        /// Set between a table function's `FROM` item and its name, which the
+        /// visitor reports as a relation right after.
+        table_function: bool,
+    }
+
+    impl Finder<'_> {
+        fn is_label(&self, ident: &Ident) -> bool {
+            ident.value.eq_ignore_ascii_case(self.label)
+        }
+    }
+
+    impl Visitor for Finder<'_> {
+        type Break = SqlQueryError;
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+            let ctes = query.with.iter().flat_map(|with| &with.cte_tables);
+            let shadowed = ctes.into_iter().any(|cte| self.is_label(&cte.alias.name));
+            self.shadowed.push(shadowed);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+            self.shadowed.pop();
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+            self.table_function = matches!(factor, TableFactor::Table { args: Some(_), .. });
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<Self::Break> {
+            if std::mem::take(&mut self.table_function) || self.shadowed.contains(&true) {
+                return ControlFlow::Continue(());
+            }
+            match name.0.as_slice() {
+                [ident] if self.is_label(ident) => {
+                    ControlFlow::Break(rejected(unreadable_label_message(name)))
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    let statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
+    let mut finder = Finder {
+        label,
+        shadowed: Vec::new(),
+        table_function: false,
+    };
+    match statements.visit(&mut finder) {
+        ControlFlow::Break(refusal) => Some(refusal),
+        ControlFlow::Continue(()) => None,
+    }
 }
 
 /// Returns `true` only when `sql` is a single plain `SELECT` over one unjoined
@@ -232,7 +325,7 @@ pub fn prepare_native_sql(
     )
 }
 
-/// Like [`prepare_native_sql`], with optional PostgreSQL planner-hint rewrites.
+/// Like [`prepare_native_sql`], with [`NativeSqlOptions`].
 pub fn prepare_native_sql_with_options(
     sql: &str,
     dialect: NativeDialect,
@@ -258,6 +351,7 @@ pub fn prepare_native_sql_with_options(
     let mut checker = Checker {
         dialect,
         relations,
+        declared: options.declared_labels,
         frames: Vec::new(),
         table_function: false,
     };
@@ -414,6 +508,8 @@ fn query_has_join(query: &Query) -> bool {
 struct Checker<'a> {
     dialect: NativeDialect,
     relations: &'a HashSet<String>,
+    /// See [`NativeSqlOptions::declared_labels`].
+    declared: Option<&'a HashSet<String>>,
     /// CTE names in scope, one frame per enclosing query.
     frames: Vec<Vec<String>>,
     /// Set between a table function's `FROM` item and its name, which the
@@ -447,6 +543,9 @@ impl Checker<'_> {
         let key = self.dialect.relation_key(ident);
         if self.relations.contains(&key) || self.in_scope(&key) {
             return Ok(());
+        }
+        if self.declared.is_some_and(|labels| labels.contains(&key)) {
+            return Err(rejected(unreadable_label_message(name)));
         }
         Err(rejected(format!(
             "table '{name}' is not a label this Library declares in relatedArtifact \
@@ -1198,6 +1297,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A dependency SQL View that names a declared label it may not read (its
+    /// own, or a later artifact's) is told so, not told the label is
+    /// undeclared; an undeclared table keeps the undeclared message.
+    #[test]
+    fn a_declared_label_this_sql_may_not_read_is_refused_as_such() {
+        // As the composer passes them: every declared label, readable or not.
+        let declared = labels(&["obs", "me", "later"]);
+        let view = |sql: &str, dialect: NativeDialect| {
+            prepare_native_sql_with_options(
+                sql,
+                dialect,
+                &labels(&["obs"]),
+                &[],
+                1,
+                NativeSqlOptions {
+                    declared_labels: Some(&declared),
+                    ..NativeSqlOptions::default()
+                },
+            )
+        };
+        for dialect in BOTH {
+            for (sql, table) in [
+                ("SELECT * FROM me", "me"),
+                ("SELECT * FROM obs JOIN later l ON true", "later"),
+                (
+                    "SELECT * FROM obs WHERE id IN (SELECT id FROM later)",
+                    "later",
+                ),
+            ] {
+                let error = view(sql, dialect).expect_err(sql);
+                let expected = format!(
+                    "table '{table}' is a label declared in this request's dependency graph, but \
+                     this SQL View cannot read it: it is the SQL View's own label, or the label \
+                     of an artifact that is not one of its dependencies; to read another \
+                     artifact, list it in this SQL View's own relatedArtifact (depends-on)"
+                );
+                assert!(
+                    matches!(&error, SqlQueryError::Unsupported(m) if *m == expected),
+                    "{sql}: {error:?}"
+                );
+            }
+            let error = view("SELECT * FROM resources", dialect).expect_err("undeclared");
+            assert!(
+                matches!(
+                    &error,
+                    SqlQueryError::Unsupported(m)
+                        if m == "table 'resources' is not a label this Library declares in \
+                                 relatedArtifact (depends-on), nor a CTE of this query"
+                ),
+                "{error:?}"
+            );
+            // A CTE in scope with the label's name is still the CTE.
+            view("WITH me AS (SELECT * FROM obs) SELECT * FROM me", dialect).unwrap();
+            view("SELECT * FROM obs", dialect).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_label_out_of_reach_is_found_only_where_the_sql_reads_it() {
+        let find = |sql: &str| unreadable_label_refusal(sql, "later");
+        for (sql, table) in [
+            ("SELECT * FROM later", "later"),
+            ("SELECT * FROM \"LATER\"", "\"LATER\""),
+            // After SQL that only the embedded engine runs.
+            ("SELECT * FROM main.enc e JOIN later l ON true", "later"),
+            ("SELECT * FROM json_each('[]') j, Later", "Later"),
+            // The CTE is of the subquery, not of the JOIN.
+            (
+                "SELECT * FROM (WITH later AS (SELECT 1) SELECT * FROM later) x JOIN later",
+                "later",
+            ),
+        ] {
+            let error = find(sql).expect(sql);
+            assert!(
+                matches!(&error, SqlQueryError::Unsupported(m)
+                    if m.starts_with(&format!("table '{table}' is a label declared"))),
+                "{sql}: {error:?}"
+            );
+        }
+        for sql in [
+            "SELECT later.* FROM enc",
+            "SELECT later.id FROM enc AS later",
+            "SELECT * FROM main.later",
+            "SELECT * FROM later(1)",
+            "WITH later AS (SELECT 1 AS id) SELECT * FROM (SELECT * FROM later) x",
+            "not SQL",
+        ] {
+            assert!(find(sql).is_none(), "{sql}");
+        }
+    }
+
+    /// SQLite folds only ASCII letters, so `Ä` and `ä` are two tables: the
+    /// `ä` that this SQL is missing is the qualifier, not the table it reads.
+    #[test]
+    fn a_label_out_of_reach_is_folded_in_ascii_only_like_sqlite() {
+        let find = |sql: &str| unreadable_label_refusal(sql, "äB");
+        assert!(find("SELECT \"äb\".* FROM \"ÄB\"").is_none());
+        // Nor does a CTE `Ä` hide the table `ä`.
+        assert!(find("WITH \"ÄB\" AS (SELECT 1) SELECT * FROM \"äb\"").is_some());
     }
 
     #[test]

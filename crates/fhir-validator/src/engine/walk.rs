@@ -655,6 +655,29 @@ fn element_is_primitive(ctx: &WalkCtx<'_>, set: &SchemaSet, key: &str) -> bool {
     })
 }
 
+/// Element count of a primitive array.
+///
+/// Value-only arrays keep `values.len()`, including JSON `null` placeholders.
+/// Sidecar-only arrays count non-null items. When both arrays are present, a
+/// position counts when it has a non-null value or a non-null sidecar item:
+/// `max(len(values), len(sidecar))` minus positions that are null in both.
+fn primitive_array_count(values: Option<&[Value]>, sidecar: Option<&[Value]>) -> usize {
+    match (values, sidecar) {
+        (Some(values), None) => values.len(),
+        (None, Some(sidecar)) => sidecar.iter().filter(|item| !item.is_null()).count(),
+        (Some(values), Some(sidecar)) => {
+            let n = values.len().max(sidecar.len());
+            (0..n)
+                .filter(|&i| {
+                    values.get(i).is_some_and(|item| !item.is_null())
+                        || sidecar.get(i).is_some_and(|item| !item.is_null())
+                })
+                .count()
+        }
+        (None, None) => 0,
+    }
+}
+
 /// Report `min`/`max` violations for a collection of `count` items against
 /// every schema of the element's set.
 fn check_cardinality<'a>(
@@ -737,7 +760,20 @@ fn eval_element(
         }
 
         // Whole-collection keywords, per schema: min then max.
-        check_cardinality(ctx, elset.schemas(), items.len());
+        // A primitive array's extra `_key` positions are elements too, so
+        // the count is taken from both arrays when the sidecar is present.
+        let count = if elset.schemas().any(|s| s.is_primitive()) {
+            primitive_array_count(
+                Some(items),
+                parent
+                    .get(&format!("_{key}"))
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice),
+            )
+        } else {
+            items.len()
+        };
+        check_cardinality(ctx, elset.schemas(), count);
 
         // Slicing (mark/sweep). Items validated cooperatively with their
         // matched slice schemas are consumed — the plain per-item pass below
@@ -877,8 +913,10 @@ fn check_extension_context(ctx: &mut WalkCtx<'_>, items: &[Value]) {
 /// together with every layer's [`FhirSchema::element_part`] for `foo`.
 ///
 /// `has_value` says whether `foo` itself is in the data. When it is not, the
-/// sidecar is the whole element and an array's `min`/`max` count its non-null
-/// items, since the value array's own cardinality check never runs.
+/// sidecar is the whole element and an array's `min`/`max` use
+/// [`primitive_array_count`], since the value array's own cardinality check
+/// never runs. When the value is present, [`eval_element`] already counted
+/// both arrays.
 fn handle_sidecar(
     ctx: &mut WalkCtx<'_>,
     set: &SchemaSet,
@@ -910,7 +948,7 @@ fn handle_sidecar(
     // A count of zero is left to `validate_required`. The error path names
     // the base element, as it does for a present value.
     if !has_value && let Value::Array(items) = value {
-        let count = items.iter().filter(|item| !item.is_null()).count();
+        let count = primitive_array_count(None, Some(items));
         if count > 0 {
             ctx.path.pop();
             ctx.path.push_key(base_key);
@@ -1184,6 +1222,41 @@ pub(crate) fn is_slice_match(data: &Value, pattern: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn primitive_array_count_uses_both_arrays_when_present() {
+        let values = json!(["a", "b", "c"]);
+        let sidecar = json!([null, null, null, {"id": "g4"}]);
+        assert_eq!(
+            primitive_array_count(
+                values.as_array().map(Vec::as_slice),
+                sidecar.as_array().map(Vec::as_slice)
+            ),
+            4
+        );
+
+        let short = json!(["a"]);
+        let filled = json!([null, {"id": "g2"}]);
+        assert_eq!(
+            primitive_array_count(
+                short.as_array().map(Vec::as_slice),
+                filled.as_array().map(Vec::as_slice)
+            ),
+            2
+        );
+
+        let value_only = json!(["a", null]);
+        assert_eq!(
+            primitive_array_count(value_only.as_array().map(Vec::as_slice), None),
+            2
+        );
+
+        let sidecar_only = json!([{"id": "g1"}, null, {"id": "g3"}]);
+        assert_eq!(
+            primitive_array_count(None, sidecar_only.as_array().map(Vec::as_slice)),
+            2
+        );
+    }
 
     /// #615: a known extension outside its declared element context draws a
     /// warning; in context, or unknown, it stays silent.

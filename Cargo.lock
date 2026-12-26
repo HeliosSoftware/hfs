@@ -3776,7 +3776,6 @@ dependencies = [
  "rust_decimal_macros",
  "serde",
  "serde_json",
- "stacker",
  "zip",
 ]
 
@@ -3787,6 +3786,7 @@ dependencies = [
  "erased-serde",
  "serde",
  "serde_json",
+ "stacker",
 ]
 
 [[package]]

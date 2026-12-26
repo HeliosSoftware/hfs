@@ -21,7 +21,8 @@ mod value_set;
 
 pub use caches::TerminologyCaches;
 pub use code_system::{
-    CodeSystemOperations, ConceptDesignation, ConceptExpansionFlags, SupplementInfo,
+    CodeSystemOperations, ConceptDesignation, ConceptExpansionFlags, GlobalSupplements,
+    SUPPLEMENT_GLOBAL_EXTENSION_URL, SupplementInfo,
 };
 pub use concept_map::ConceptMapOperations;
 pub use metadata::TerminologyMetadata;

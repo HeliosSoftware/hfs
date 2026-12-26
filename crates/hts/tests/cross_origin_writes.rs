@@ -110,3 +110,38 @@ async fn same_origin_listed_and_non_browser_imports_go_through() {
         StatusCode::OK
     );
 }
+
+/// `$closure` maintains a closure table the server keeps, so it is a write on
+/// both its routes: the system-level one and the ConceptMap one.
+#[tokio::test]
+async fn a_cross_site_closure_is_refused_on_both_routes() {
+    const INIT: &str =
+        r#"{"resourceType":"Parameters","parameter":[{"name":"name","valueString":"xo"}]}"#;
+    let router = app(HtsConfig::default());
+    for uri in ["/$closure", "/ConceptMap/$closure"] {
+        let closure = |site: Option<&str>| {
+            let mut request = Request::post(uri).header("content-type", "application/json");
+            if let Some(site) = site {
+                request = request.header("sec-fetch-site", site);
+            }
+            router
+                .clone()
+                .oneshot(request.body(Body::from(INIT)).unwrap())
+        };
+        assert_eq!(
+            closure(Some("cross-site")).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "{uri}"
+        );
+        assert_eq!(
+            closure(Some("same-origin")).await.unwrap().status(),
+            StatusCode::OK,
+            "{uri}"
+        );
+        assert_eq!(
+            closure(None).await.unwrap().status(),
+            StatusCode::OK,
+            "{uri}"
+        );
+    }
+}
