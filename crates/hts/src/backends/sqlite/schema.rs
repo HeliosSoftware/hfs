@@ -52,7 +52,12 @@ CREATE TABLE IF NOT EXISTS code_systems (
     -- database behaves exactly as it did before. Had this defaulted to 0 the
     -- upsert below could not distinguish 'asserted authoritative' from 'never
     -- asserted', and a re-imported copy could not demote itself.
-    authority_rank INTEGER
+    authority_rank INTEGER,
+    -- Whether operations may use the resource: NULL = not assessed yet, '' =
+    -- usable, otherwise the reason it is refused (an unknown modifier
+    -- extension or unknown implicit rules). See `crate::modifiers` and
+    -- `super::use_refusal`.
+    use_refusal    TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_code_systems_url_version
     ON code_systems(url, COALESCE(version, ''));
@@ -136,7 +141,9 @@ CREATE TABLE IF NOT EXISTS value_sets (
     updated_at    TEXT NOT NULL,
     resource_json TEXT,
     -- See code_systems.authority_rank.
-    authority_rank INTEGER
+    authority_rank INTEGER,
+    -- See code_systems.use_refusal.
+    use_refusal    TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_value_sets_url_version
     ON value_sets(url, COALESCE(version, ''));
@@ -195,7 +202,9 @@ CREATE TABLE IF NOT EXISTS concept_maps (
     status      TEXT NOT NULL DEFAULT 'active',
     created_at  TEXT NOT NULL,
     -- See code_systems.authority_rank.
-    authority_rank INTEGER
+    authority_rank INTEGER,
+    -- See code_systems.use_refusal.
+    use_refusal    TEXT
 );
 
 -- ── Concept Map Elements ───────────────────────────────────────────────────────

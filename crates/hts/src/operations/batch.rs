@@ -43,11 +43,14 @@ fn error_status(e: &HtsError) -> &'static str {
         HtsError::NotFound(_) => "404",
         HtsError::Gone(_) => "410",
         HtsError::NotSupported(_) => "501",
-        HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => "400",
+        HtsError::InvalidRequest(_)
+        | HtsError::InvalidData(_)
+        | HtsError::VsInvalid(_)
+        | HtsError::StoredExpansionRefused { .. } => "400",
         HtsError::Internal(_) | HtsError::StorageError(_) => "500",
         HtsError::Conflict(_) => "409",
         HtsError::PreconditionFailed(_) => "412",
-        HtsError::TooCostly(_) => "422",
+        HtsError::TooCostly(_) | HtsError::UnknownModifier(..) => "422",
         HtsError::Busy(_) => "503",
     }
 }
@@ -58,11 +61,14 @@ fn error_status(e: &HtsError) -> &'static str {
 /// the fixed sentence and its own message goes to the log.
 fn error_to_outcome(e: &HtsError) -> Value {
     e.log_server_fault();
+    if let HtsError::UnknownModifier(refusal, message) = e {
+        return crate::error::unknown_modifier_outcome(refusal, message);
+    }
     let diagnostics = e.client_message();
     let code = match e {
         HtsError::NotFound(_) => "not-found",
         HtsError::Gone(_) => "deleted",
-        HtsError::NotSupported(_) => "not-supported",
+        HtsError::NotSupported(_) | HtsError::StoredExpansionRefused { .. } => "not-supported",
         // VsInvalid maps to FHIR issue code `invalid` (same as InvalidRequest)
         // but carries a distinct `tx-issue-type=vs-invalid` coding in the
         // top-level error response (see `HtsError::into_response`). Inside a
@@ -75,6 +81,7 @@ fn error_to_outcome(e: &HtsError) -> Value {
         HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => "conflict",
         HtsError::TooCostly(_) => "too-costly",
         HtsError::Busy(_) => "throttled",
+        HtsError::UnknownModifier(..) => "business-rule",
     };
     json!({
         "resourceType": "OperationOutcome",

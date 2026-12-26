@@ -2031,6 +2031,7 @@ async fn process_expand_target<B: TerminologyBackend>(
     instance: Option<&InstanceValueSet>,
 ) -> Result<Bytes, HtsError> {
     super::params::ensure_value_set_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(state, &params).await?;
     // A VCL implicit-ValueSet `url` becomes an inline `valueSet` before any
     // cache key is computed, so the keys hash the translated body and the
     // `url|version` split / negative cache never see the VCL expression.
@@ -2300,6 +2301,11 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 .map(str::to_string)
         })
         .collect();
+    // A supplement that is not found fails the request, but only once it is
+    // known that the value set is expanded here: one answered from the
+    // expansion it carries is checked against the supplements that expansion
+    // was made with (see `stored_expansion`).
+    let mut missing_supplement: Option<HtsError> = None;
     if !supplement_inputs.is_empty() {
         let ctx = TenantContext::system();
         for raw in &supplement_inputs {
@@ -2307,9 +2313,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
             match state.backend().supplement_target(&ctx, bare).await? {
                 Some(info) => applied_supplements.push(info),
                 None => {
-                    return Err(HtsError::NotFound(format!(
-                        "Required supplement not found: {bare}"
-                    )));
+                    missing_supplement.get_or_insert_with(|| {
+                        HtsError::NotFound(format!("Required supplement not found: {bare}"))
+                    });
                 }
             }
         }
@@ -2475,6 +2481,40 @@ async fn process_expand_inner<B: TerminologyBackend>(
         if let Some(message) = cached {
             return Err(HtsError::NotFound(message));
         }
+    }
+
+    // ── Stored expansions ────────────────────────────────────────────────────
+    // A value set whose compose cannot be used is answered from the
+    // expansion it carries, and so is one that imports such a value set; see
+    // `stored_expansion`. Everything else is expanded below, as before.
+    {
+        let pinned_default = url
+            .as_deref()
+            .and_then(|u| collect_version_pins(&params, "default-valueset-version").remove(u));
+        let stored = super::stored_expansion::expand(
+            state.backend(),
+            super::stored_expansion::ExpandInput {
+                params: &params,
+                value_set: value_set
+                    .as_ref()
+                    .or_else(|| instance.map(|selected| &selected.resource)),
+                url: url.as_deref(),
+                version: want_version_for_shortcut
+                    .as_deref()
+                    .or(pinned_default.as_deref()),
+                tx_resources: &tx_resources,
+                count,
+                offset,
+                expansion_limit,
+            },
+        )
+        .await?;
+        if let Some(bytes) = stored {
+            return Ok(bytes);
+        }
+    }
+    if let Some(missing) = missing_supplement {
+        return Err(missing);
     }
 
     // Preserve the URL before it moves into ExpandRequest so we can record it
@@ -4509,7 +4549,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
 ///
 /// Existing extensions on the target object are preserved; the new entries
 /// are appended.
-fn downconvert_property_to_r4_extension(response: &mut Value) {
+pub(super) fn downconvert_property_to_r4_extension(response: &mut Value) {
     /// Find the `value[x]` field inside a serialized property entry and
     /// mirror it under the extension's `value` slot. Returns the inner
     /// extension object `{ "url": "value", "value<Type>": <v> }` when a
@@ -4725,7 +4765,7 @@ const VERSION_CHECK_ERR_PREFIX: &str = "__VALUESET_VERSION_CHECK__:";
 /// Returns true if `version` satisfies the wildcard `pattern`. Local copy of
 /// the helper in `backends/sqlite/value_set.rs` so $expand can verify the
 /// `check-system-version` pattern without crossing crate boundaries.
-fn expand_version_satisfies_wildcard(version: &str, pattern: &str) -> bool {
+pub(super) fn expand_version_satisfies_wildcard(version: &str, pattern: &str) -> bool {
     if pattern == "x" {
         return true;
     }
@@ -4962,9 +5002,7 @@ pub async fn expand_by_id_post<B: TerminologyBackend>(
         .resource_by_id("ValueSet", &id)?
         .ok_or_else(|| HtsError::NotFound(format!("ValueSet/{id}")))?;
 
-    let raw_params = body
-        .and_then(|Json(v)| extract_parameter_array(&v).ok())
-        .unwrap_or_default();
+    let raw_params = super::params::optional_parameter_array(body.as_ref().map(|Json(v)| v))?;
     let mut params = instance_expand_params(raw_params, &resource)?;
     let instance = InstanceValueSet { id, resource };
     inject_accept_language(&headers, &mut params);

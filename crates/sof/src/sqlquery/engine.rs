@@ -407,15 +407,17 @@ pub const MAX_SQL_LIKE_PATTERN_BYTES: i32 = 1024;
 /// SQLite's "too many terms in compound SELECT" error.
 pub const MAX_SQL_COMPOUND_SELECT_TERMS: i32 = 128;
 
-/// Most bytes of values the rows read from one SQL Query statement may hold
-/// (#3768). [`MAX_SQL_VALUE_BYTES`] bounds one value; this bounds their sum
-/// over every row and column of the result, which is buffered whole in
-/// [`QueryResult`]. Text counts its bytes, a BLOB the bytes of its base64
-/// form, a number 8 bytes, NULL nothing.
+/// Most bytes the rows read from one SQL Query statement may hold (#3768).
+/// [`MAX_SQL_VALUE_BYTES`] bounds one value; this bounds what every row and
+/// column of the result takes once buffered whole in [`QueryResult`]. Every
+/// cell counts the [`BUFFERED_CELL_BYTES`] it occupies there, a NULL and a
+/// number included; text adds its bytes and a BLOB the bytes of its base64
+/// form.
 ///
 /// It is twice [`MAX_SQL_VALUE_BYTES`], so one value at that cap still fits,
 /// and about 2,700 bytes a row at the default `HFS_SOF_SQLQUERY_MAX_ROWS`
-/// (100,000). A value is counted before it is copied out of SQLite, so a
+/// (100,000), which is 37 cells of NULLs or numbers: about 3.7 million
+/// cells in all. A value is counted before it is copied out of SQLite, so a
 /// result past the budget fails with [`SqlQueryError::ResultTooLarge`]
 /// without the value that passed it being read.
 ///
@@ -852,16 +854,22 @@ pub fn read_query_result(
     read_query_result_within(stmt, max_rows, MAX_SQL_RESULT_BYTES)
 }
 
+/// Bytes one cell of a buffered result occupies whatever it holds, a NULL
+/// included: its slot in the row. 72 in this workspace, where `serde_json`
+/// has `preserve_order` (a `Value` holds an `IndexMap` inline); the book and
+/// the `helios-rest` README state that figure, and a test pins it.
+const BUFFERED_CELL_BYTES: usize = std::mem::size_of::<Option<Value>>();
+
 /// What one value of a result adds to the byte count that
 /// [`MAX_SQL_RESULT_BYTES`] bounds: the size it has once buffered.
 fn buffered_bytes(value: rusqlite::types::ValueRef<'_>) -> usize {
     use rusqlite::types::ValueRef;
-    match value {
-        ValueRef::Null => 0,
-        ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+    let owned = match value {
+        ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 0,
         ValueRef::Text(text) => text.len(),
         ValueRef::Blob(blob) => blob.len().div_ceil(3).saturating_mul(4),
-    }
+    };
+    BUFFERED_CELL_BYTES.saturating_add(owned)
 }
 
 /// [`read_query_result`] with the byte budget of the result as an argument.
@@ -1120,8 +1128,8 @@ mod tests {
         assert_eq!(result.rows.len(), 12);
     }
 
-    /// The budget counts text by its bytes, a BLOB by its base64 form, a
-    /// number as 8 bytes and NULL as nothing, over every row and column.
+    /// The budget counts the slot of every cell, plus the bytes of text and
+    /// the base64 form of a BLOB, over every row and column.
     #[test]
     fn the_byte_budget_counts_what_the_result_buffers() {
         let conn = Connection::open_in_memory().unwrap();
@@ -1129,13 +1137,14 @@ mod tests {
             let mut stmt = conn.prepare(sql).unwrap();
             read_query_result_within(&mut stmt, 1000, max_bytes).map(|result| result.rows.len())
         };
+        const CELL: usize = BUFFERED_CELL_BYTES;
         for (sql, bytes) in [
-            (rows_of(10, "'abcde' AS v"), 50),
-            (rows_of(10, "x AS n, 1.5 AS r, NULL AS z"), 160),
-            ("SELECT zeroblob(4) AS b".to_string(), 8),
+            (rows_of(10, "'abcde' AS v"), 10 * (CELL + 5)),
+            (rows_of(10, "x AS n, 1.5 AS r, NULL AS z"), 30 * CELL),
+            ("SELECT zeroblob(4) AS b".to_string(), CELL + 8),
             (
                 "SELECT 'abc' AS a, 'de' AS b, zeroblob(3) AS c".to_string(),
-                9,
+                3 * CELL + 9,
             ),
         ] {
             assert!(read(&sql, bytes).is_ok(), "{sql} fits {bytes} bytes");
@@ -1146,7 +1155,51 @@ mod tests {
                 "{sql}: {err}"
             );
         }
-        assert_eq!(read(&rows_of(10, "'abcde' AS v"), 50).unwrap(), 10);
+        assert_eq!(
+            read(&rows_of(10, "'abcde' AS v"), 10 * (CELL + 5)).unwrap(),
+            10
+        );
+    }
+
+    /// #3913: a wide result of NULLs holds a slot per cell, so it ends at the
+    /// result budget like any other instead of counting as nothing.
+    #[test]
+    fn a_wide_result_of_nulls_past_the_byte_budget_fails_the_statement() {
+        let nulls = (0..500)
+            .map(|n| format!("NULL AS c{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cells_in_budget = MAX_SQL_RESULT_BYTES / BUFFERED_CELL_BYTES;
+        let mut engine = InMemorySqlEngine::open().unwrap();
+
+        let fits = engine
+            .execute_select(&rows_of(1_000, &nulls), &[], 100_000)
+            .unwrap();
+        assert_eq!(fits.rows.len(), 1_000);
+
+        let rows = cells_in_budget / 500 + 1;
+        let err = match engine.execute_select(&rows_of(rows, &nulls), &[], 100_000) {
+            Ok(result) => panic!("expected a refusal, got {} rows", result.rows.len()),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err,
+                SqlQueryError::ResultTooLarge {
+                    max_bytes: MAX_SQL_RESULT_BYTES
+                }
+            ),
+            "{err}"
+        );
+    }
+
+    /// The book and the `helios-rest` README say a cell counts 72 bytes and
+    /// that 37 columns of NULLs or numbers fit at the default row limit. If
+    /// a `serde_json` feature changes the size of a `Value`, correct both.
+    #[test]
+    fn the_documented_cell_size_is_the_one_counted() {
+        assert_eq!(BUFFERED_CELL_BYTES, 72);
+        assert_eq!(MAX_SQL_RESULT_BYTES / BUFFERED_CELL_BYTES / 100_000, 37);
     }
 
     /// Rows past `max_rows` are not read, so they do not count.
@@ -1154,7 +1207,7 @@ mod tests {
     fn rows_past_the_row_limit_do_not_count_toward_the_byte_budget() {
         let conn = Connection::open_in_memory().unwrap();
         let mut stmt = conn.prepare(&rows_of(10, "'abcde' AS v")).unwrap();
-        let result = read_query_result_within(&mut stmt, 2, 10).unwrap();
+        let result = read_query_result_within(&mut stmt, 2, 2 * (BUFFERED_CELL_BYTES + 5)).unwrap();
         assert_eq!(result.rows.len(), 2);
     }
 
