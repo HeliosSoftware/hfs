@@ -163,8 +163,15 @@ which returns the whole tree.
 | `Conflict` | 409 | `conflict` |
 | `PreconditionFailed` | 412 | `conflict` |
 | `TooCostly` | 422 | `too-costly` |
+| `UnknownModifier` | 422 | `business-rule` |
 | `Internal` | 500 | `exception` |
 | `StorageError` | 500 | `exception` |
+
+`UnknownModifier` means an operation would use a resource (stored, or sent in
+the request) that carries a `modifierExtension` or `implicitRules` HTS does not
+understand. `issue.expression` names the element and `details.text` the URL;
+CRUD read and search still return such a resource. See "Modifier extensions
+and implicit rules" in `crates/hts/README.md`.
 
 A `PUT` on package content (a CodeSystem, ValueSet or ConceptMap an owning
 package imported) is a 409 `Conflict` whose diagnostics say to publish a new

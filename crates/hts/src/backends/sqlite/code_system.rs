@@ -1377,6 +1377,45 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
     // the base CS being modified. We deliberately do NOT add a column to the
     // schema for the supplement target — the value lives in `resource_json`
     // and is read on demand. This keeps the schema migration-free.
+    async fn refused_resources(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<Arc<crate::modifiers::RefusedIndex>, HtsError> {
+        let pool = self.pool().clone();
+        // Not `request_blocking`: the load serves every waiting request and
+        // must not be interrupted when the one that started it goes away.
+        self.refused_index
+            .get_or_load(move || async move {
+                tokio::task::spawn_blocking(move || {
+                    let conn = pool
+                        .get()
+                        .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+                    super::use_refusal::load(&conn)
+                })
+                .await
+                .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+            })
+            .await
+    }
+
+    async fn value_set_references(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<HashMap<String, Vec<String>>, HtsError> {
+        self.refused_index.count_reference_statement();
+        let pool = self.pool().clone();
+        let urls = urls.to_vec();
+        super::request_blocking(move || {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            super::use_refusal::value_set_references(&conn, &urls)
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
     async fn supplement_target(
         &self,
         _ctx: &TenantContext,
@@ -1442,11 +1481,14 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
             // `content = 'supplement'` is tested first, so `resource_json` is
             // only parsed for the supplements. Rows of one URL come in the
-            // server's order of preference, and only the first is kept.
+            // server's order of preference, and only the first is kept. A
+            // supplement the server must not use (`crate::modifiers`) is not
+            // applied on the server's own initiative.
             let sql = format!(
                 "SELECT url, version, json_extract(resource_json, '$.supplements') \
                  FROM code_systems \
                  WHERE content = 'supplement' \
+                   AND (use_refusal IS NULL OR use_refusal = '') \
                    AND EXISTS ( \
                        SELECT 1 FROM json_each(code_systems.resource_json, '$.extension') e \
                        WHERE json_extract(e.value, '$.url') = ?1 \
