@@ -108,6 +108,87 @@ mod sof_input_correctness_postgres_tests {
         (server, backend, tenant_id)
     }
 
+    /// On PostgreSQL a mixed-case label is also defined folded, so `Enc` and
+    /// `enc` are both the table `enc`: fine for one artifact, refused for two.
+    #[tokio::test]
+    async fn labels_differing_only_in_case_run_for_one_artifact_and_are_refused_for_two() {
+        let patient = json!({"resourceType": "Patient", "id": "p1"});
+        let (server, _backend, tenant_id) = server_with(&[patient]).await;
+        let view = |url: &str| {
+            json!({
+                "resourceType": "ViewDefinition", "url": url, "status": "active",
+                "resource": "Patient",
+                "select": [{"column": [{"path": "id", "name": "id", "type": "id"}]}]
+            })
+        };
+        let library = |code: &str, url: &str, sql: &str, deps: &[(&str, &str)]| {
+            json!({
+                "resourceType": "Library", "url": url, "status": "active",
+                "type": {"coding": [{
+                    "system": "https://sql-on-fhir.org/ig/CodeSystem/LibraryTypesCodes",
+                    "code": code
+                }]},
+                "content": [{"contentType": "application/sql", "data": B64.encode(sql)}],
+                "relatedArtifact": deps.iter().map(|(label, target)| json!({
+                    "type": "depends-on", "label": label, "resource": target
+                })).collect::<Vec<_>>()
+            })
+        };
+        let (a, b) = ("http://example.org/case-a", "http://example.org/case-b");
+        let mid_url = "http://example.org/case-mid";
+        let mid = library("sql-view", mid_url, "SELECT * FROM enc", &[("enc", a)]);
+        let upper_url = "http://example.org/case-upper";
+        let upper = library(
+            "sql-view",
+            upper_url,
+            "SELECT * FROM \"ENC\"",
+            &[("ENC", a)],
+        );
+        for (deps, sql, status) in [
+            (
+                [("Enc", a), ("mid", mid_url)],
+                "SELECT e.id FROM \"Enc\" e JOIN enc f ON f.id = e.id JOIN mid ON mid.id = e.id",
+                StatusCode::OK,
+            ),
+            // Two spellings with upper case: each is found as written, quoted.
+            (
+                [("Enc", a), ("up", upper_url)],
+                "SELECT e.id FROM \"Enc\" e JOIN \"ENC\" f ON f.id = e.id JOIN enc g ON g.id = e.id JOIN up ON up.id = e.id",
+                StatusCode::OK,
+            ),
+            (
+                [("Enc", a), ("enc", b)],
+                "SELECT id FROM enc",
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let subject = library("sql-query", "http://example.org/case-q", sql, &deps);
+            let response = server
+                .post("/$sql-run")
+                .add_header(X_TENANT_ID, HeaderValue::from_str(&tenant_id).unwrap())
+                .add_header(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/fhir+json"),
+                )
+                .json(&json!({"resourceType": "Parameters", "parameter": [
+                    {"name": "_format", "valueCode": "json"},
+                    {"name": "subjectResource", "resource": subject},
+                    {"name": "context", "resource": view(a)},
+                    {"name": "context", "resource": view(b)},
+                    {"name": "context", "resource": mid.clone()},
+                    {"name": "context", "resource": upper.clone()}
+                ]}))
+                .await;
+            let text = response.text();
+            assert_eq!(response.status_code(), status, "{deps:?}: {text}");
+            if status == StatusCode::OK {
+                assert_eq!(response.json::<Value>(), json!([{"id": "p1"}]));
+            } else {
+                assert!(text.contains("compared without case"), "{text}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn union_dependencies_return_the_full_view_contents() {
         let resources = [

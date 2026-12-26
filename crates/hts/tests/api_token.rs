@@ -35,6 +35,19 @@ fn import(authorization: Option<&str>) -> Request<Body> {
     request.body(Body::from(BUNDLE)).unwrap()
 }
 
+/// A `$closure` request that initialises closure table `c`.
+fn closure(uri: &str, authorization: Option<&str>) -> Request<Body> {
+    let mut request = Request::post(uri).header(header::CONTENT_TYPE, "application/fhir+json");
+    if let Some(value) = authorization {
+        request = request.header(header::AUTHORIZATION, value);
+    }
+    request
+        .body(Body::from(
+            r#"{"resourceType":"Parameters","parameter":[{"name":"name","valueString":"c"}]}"#,
+        ))
+        .unwrap()
+}
+
 fn get(uri: &str) -> Request<Body> {
     Request::get(uri).body(Body::empty()).unwrap()
 }
@@ -52,6 +65,9 @@ async fn without_a_token_writes_stay_open() {
             .body(Body::empty())
             .unwrap();
         assert_ne!(status(&router, delete).await, StatusCode::UNAUTHORIZED);
+        for uri in ["/$closure", "/ConceptMap/$closure"] {
+            assert_eq!(status(&router, closure(uri, None)).await, StatusCode::OK);
+        }
     }
 }
 
@@ -103,6 +119,10 @@ async fn a_write_without_the_token_is_refused_with_a_bearer_challenge() {
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from("bundle="))
             .unwrap(),
+        // `$closure` maintains a table the server keeps, on both its routes.
+        closure("/$closure", None),
+        closure("/ConceptMap/$closure", None),
+        closure("/ConceptMap/$closure", Some("Bearer wrong-token")),
     ] {
         let target = format!("{} {}", request.method(), request.uri());
         assert_eq!(
@@ -123,6 +143,14 @@ async fn a_write_with_the_token_goes_through() {
         .body(Body::empty())
         .unwrap();
     assert_ne!(status(&router, delete).await, StatusCode::UNAUTHORIZED);
+
+    for uri in ["/$closure", "/ConceptMap/$closure"] {
+        assert_eq!(
+            status(&router, closure(uri, Some(&bearer))).await,
+            StatusCode::OK,
+            "{uri}"
+        );
+    }
 
     // The UI import passes the gate; an empty bundle is answered by the
     // page itself without a call to HTS.
@@ -154,12 +182,10 @@ async fn reads_and_read_operations_stay_open_with_a_token() {
     }
 
     let parameters = r#"{"resourceType":"Parameters","parameter":[{"name":"url","valueUri":"http://hts.test/none"}]}"#;
-    let closure =
-        r#"{"resourceType":"Parameters","parameter":[{"name":"name","valueString":"c"}]}"#;
     let batch = r#"{"resourceType":"Bundle","type":"batch","entry":[]}"#;
     for (uri, body) in [
         ("/ValueSet/$expand", parameters),
-        ("/ConceptMap/$closure", closure),
+        ("/ConceptMap/$translate", parameters),
         ("/", batch),
     ] {
         let request = Request::post(uri)
@@ -171,5 +197,19 @@ async fn reads_and_read_operations_stay_open_with_a_token() {
             StatusCode::UNAUTHORIZED,
             "POST {uri}"
         );
+    }
+
+    // Both forms of `$batch-validate-code` are routed, and are read
+    // operations: an empty batch is answered without the token.
+    let empty = r#"{"resourceType":"Parameters","parameter":[]}"#;
+    for uri in [
+        "/ValueSet/$batch-validate-code",
+        "/CodeSystem/$batch-validate-code",
+    ] {
+        let request = Request::post(uri)
+            .header(header::CONTENT_TYPE, "application/fhir+json")
+            .body(Body::from(empty))
+            .unwrap();
+        assert_eq!(status(&router, request).await, StatusCode::OK, "POST {uri}");
     }
 }

@@ -159,6 +159,57 @@ mod sof_sqlquery_graph_tests {
     }
 
     // =========================================================================
+    // Labels that differ only in case are one SQL table name
+    // =========================================================================
+
+    #[tokio::test]
+    async fn labels_differing_only_in_case_run_for_one_artifact_and_are_refused_for_two() {
+        let (server, backend) = create_test_server().await;
+        seed_patient(&backend, "p1", "Smith").await;
+        let leaf_url = seed_view_definition(&backend, "leaf", "http://example.org/leaf").await;
+
+        let mid_url = "http://example.org/mid";
+        let mid = sql_lib(
+            "mid",
+            Some(mid_url),
+            "sql-view",
+            "SELECT * FROM enc",
+            &[("enc", &leaf_url)],
+            vec![],
+        );
+        seed_library(&backend, "mid", mid).await;
+        let subject = sql_lib(
+            "q",
+            None,
+            "sql-query",
+            "SELECT Enc.family FROM Enc JOIN mid ON mid.patient_id = Enc.patient_id",
+            &[("Enc", &leaf_url), ("mid", mid_url)],
+            vec![],
+        );
+        let response = post_sql_run(&server, &run_body_inline(subject, "json")).await;
+        assert_eq!(
+            response.status_code(),
+            StatusCode::OK,
+            "{}",
+            response.text()
+        );
+        assert_eq!(response.json::<Value>(), json!([{"family": "Smith"}]));
+
+        let subject = sql_lib(
+            "q",
+            None,
+            "sql-query",
+            "SELECT * FROM Enc",
+            &[("Enc", &leaf_url), ("enc", mid_url)],
+            vec![],
+        );
+        let response = post_sql_run(&server, &run_body_inline(subject, "json")).await;
+        let text = response.text();
+        assert_eq!(response.status_code(), StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("compared without case"), "{text}");
+    }
+
+    // =========================================================================
     // Chain of 3 levels: SQLQuery -> SQLView -> SQLView -> ViewDefinition
     // =========================================================================
 

@@ -165,7 +165,7 @@ pub(super) fn validate(
     // caller-supplied profiles (the draft-algorithm order).
     let mut set = SchemaSet::new();
     if !resource_type.is_empty() {
-        match resolver.resolve(resource_type) {
+        match resource_type_schema(resolver, resource_type) {
             Some(schema) => add_schemas_to_set(&mut ctx, &mut set, schema, resource_type),
             None => ctx.error(
                 ErrorKind::UnknownSchema,
@@ -222,9 +222,12 @@ pub(super) fn conforms_to(
         side_walk: true,
     };
     let mut set = SchemaSet::new();
-    if let Some(resource_type) = resource_type
-        && let Some(base) = side.resolver.resolve(resource_type)
-    {
+    if let Some(resource_type) = resource_type {
+        // A side walk discards its findings, so an unknown type has to fail
+        // the conformance check here rather than as a reported error.
+        let Some(base) = resource_type_schema(side.resolver, resource_type) else {
+            return false;
+        };
         add_schemas_to_set(&mut side, &mut set, base, resource_type);
     }
     add_schemas_to_set(&mut side, &mut set, schema, profile);
@@ -233,6 +236,27 @@ pub(super) fn conforms_to(
         .errors
         .iter()
         .any(|error| error.severity == Severity::Error)
+}
+
+/// Schema for a `resourceType` value, or `None` when the string is not the
+/// name of a resource type the resolver knows (#3975).
+///
+/// An IG profile may take the type's own name (`pdex-provenance` is named
+/// `Provenance`). Overlay lookup then returns the constraint, which is not a
+/// resource type. The type itself is still at its core canonical.
+fn resource_type_schema(resolver: &dyn SchemaResolver, name: &str) -> Option<Arc<FhirSchema>> {
+    if super::references::is_known_resource_type(resolver, name) {
+        return resolver.resolve(name);
+    }
+    if !super::references::is_type_name(name) {
+        return None;
+    }
+    let url = format!("http://hl7.org/fhir/StructureDefinition/{name}");
+    resolver.resolve(&url).filter(|schema| {
+        schema.kind.as_deref() == Some(crate::schema::kind::RESOURCE)
+            && schema.type_.as_deref() == Some(name)
+            && schema.derivation.as_deref() != Some("constraint")
+    })
 }
 
 /// `meta.profile` entries, in document order.
@@ -326,8 +350,18 @@ fn add_schemas_at_depth(
         }
     }
 
+    // A type's own schema names itself in `type`, so that hop adds nothing.
+    // It is skipped, not followed: an overlay profile may carry the type's
+    // name (`pdex-provenance` is named `Provenance`), and the bare name then
+    // resolves to that profile. Following it would mark the profile as seen
+    // without keeping it in the set, and an instance that claims the profile
+    // would no longer be held to it.
+    let names_itself = schema.derivation.as_deref() != Some("constraint")
+        && schema.name.is_some()
+        && schema.name == schema.type_;
     if let Some(type_ref) = schema.type_.clone()
         && !schema.is_primitive()
+        && !names_itself
         && !set.contains_key(&type_ref)
     {
         match ctx.resolver.resolve(&type_ref) {
@@ -397,7 +431,7 @@ pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value
     {
         extended = set.clone();
         match data.get("resourceType") {
-            Some(Value::String(rt)) => match ctx.resolver.resolve(rt) {
+            Some(Value::String(rt)) => match resource_type_schema(ctx.resolver, rt) {
                 Some(schema) => add_schemas_to_set(ctx, &mut extended, schema, rt),
                 None => ctx.error(ErrorKind::UnknownSchema, errors::msg_unknown_schema(rt)),
             },
@@ -621,6 +655,29 @@ fn element_is_primitive(ctx: &WalkCtx<'_>, set: &SchemaSet, key: &str) -> bool {
     })
 }
 
+/// Element count of a primitive array.
+///
+/// Value-only arrays keep `values.len()`, including JSON `null` placeholders.
+/// Sidecar-only arrays count non-null items. When both arrays are present, a
+/// position counts when it has a non-null value or a non-null sidecar item:
+/// `max(len(values), len(sidecar))` minus positions that are null in both.
+fn primitive_array_count(values: Option<&[Value]>, sidecar: Option<&[Value]>) -> usize {
+    match (values, sidecar) {
+        (Some(values), None) => values.len(),
+        (None, Some(sidecar)) => sidecar.iter().filter(|item| !item.is_null()).count(),
+        (Some(values), Some(sidecar)) => {
+            let n = values.len().max(sidecar.len());
+            (0..n)
+                .filter(|&i| {
+                    values.get(i).is_some_and(|item| !item.is_null())
+                        || sidecar.get(i).is_some_and(|item| !item.is_null())
+                })
+                .count()
+        }
+        (None, None) => 0,
+    }
+}
+
 /// Report `min`/`max` violations for a collection of `count` items against
 /// every schema of the element's set.
 fn check_cardinality<'a>(
@@ -703,7 +760,20 @@ fn eval_element(
         }
 
         // Whole-collection keywords, per schema: min then max.
-        check_cardinality(ctx, elset.schemas(), items.len());
+        // A primitive array's extra `_key` positions are elements too, so
+        // the count is taken from both arrays when the sidecar is present.
+        let count = if elset.schemas().any(|s| s.is_primitive()) {
+            primitive_array_count(
+                Some(items),
+                parent
+                    .get(&format!("_{key}"))
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice),
+            )
+        } else {
+            items.len()
+        };
+        check_cardinality(ctx, elset.schemas(), count);
 
         // Slicing (mark/sweep). Items validated cooperatively with their
         // matched slice schemas are consumed — the plain per-item pass below
@@ -843,8 +913,10 @@ fn check_extension_context(ctx: &mut WalkCtx<'_>, items: &[Value]) {
 /// together with every layer's [`FhirSchema::element_part`] for `foo`.
 ///
 /// `has_value` says whether `foo` itself is in the data. When it is not, the
-/// sidecar is the whole element and an array's `min`/`max` count its non-null
-/// items, since the value array's own cardinality check never runs.
+/// sidecar is the whole element and an array's `min`/`max` use
+/// [`primitive_array_count`], since the value array's own cardinality check
+/// never runs. When the value is present, [`eval_element`] already counted
+/// both arrays.
 fn handle_sidecar(
     ctx: &mut WalkCtx<'_>,
     set: &SchemaSet,
@@ -876,7 +948,7 @@ fn handle_sidecar(
     // A count of zero is left to `validate_required`. The error path names
     // the base element, as it does for a present value.
     if !has_value && let Value::Array(items) = value {
-        let count = items.iter().filter(|item| !item.is_null()).count();
+        let count = primitive_array_count(None, Some(items));
         if count > 0 {
             ctx.path.pop();
             ctx.path.push_key(base_key);
@@ -1151,6 +1223,41 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn primitive_array_count_uses_both_arrays_when_present() {
+        let values = json!(["a", "b", "c"]);
+        let sidecar = json!([null, null, null, {"id": "g4"}]);
+        assert_eq!(
+            primitive_array_count(
+                values.as_array().map(Vec::as_slice),
+                sidecar.as_array().map(Vec::as_slice)
+            ),
+            4
+        );
+
+        let short = json!(["a"]);
+        let filled = json!([null, {"id": "g2"}]);
+        assert_eq!(
+            primitive_array_count(
+                short.as_array().map(Vec::as_slice),
+                filled.as_array().map(Vec::as_slice)
+            ),
+            2
+        );
+
+        let value_only = json!(["a", null]);
+        assert_eq!(
+            primitive_array_count(value_only.as_array().map(Vec::as_slice), None),
+            2
+        );
+
+        let sidecar_only = json!([{"id": "g1"}, null, {"id": "g3"}]);
+        assert_eq!(
+            primitive_array_count(None, sidecar_only.as_array().map(Vec::as_slice)),
+            2
+        );
+    }
+
     /// #615: a known extension outside its declared element context draws a
     /// warning; in context, or unknown, it stays silent.
     #[test]
@@ -1296,6 +1403,8 @@ mod tests {
 
         let primitive = json!({"kind": "primitive-type"});
         let schema: FhirSchema = serde_json::from_value(json!({
+            "kind": "resource",
+            "type": "Rec",
             "elements": {
                 "resourceType": { "type": "string" },
                 "value": { "choices": ["valueString", "valueQuantity"] },

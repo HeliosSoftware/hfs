@@ -35,6 +35,21 @@ use helios_fhirpath_support::EvaluationResult;
 /// [].intersect([1, 2, 3]) = []
 /// [1, 2, 3].intersect([]) = []
 /// ```
+/// Whether `items` holds an item equal ('=') to `item`. Each comparison made
+/// is one step of the evaluation's work budget, which also reads its deadline.
+fn holds_equal(
+    items: &[EvaluationResult],
+    item: &EvaluationResult,
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    let compared = items
+        .iter()
+        .position(|other| equal_helper(other, item, context));
+    let steps = compared.map_or(items.len(), |found| found + 1);
+    crate::work_budget::charge(u64::try_from(steps).unwrap_or(u64::MAX))?;
+    Ok(compared.is_some())
+}
+
 pub fn intersect_function(
     invocation_base: &EvaluationResult,
     other_collection: &EvaluationResult,
@@ -60,16 +75,10 @@ pub fn intersect_function(
 
     for left_item in &left_items {
         // Check if the left_item exists in the right_items (using equality '=')
-        let exists_in_right = right_items
-            .iter()
-            .any(|right_item| equal_helper(left_item, right_item, context));
+        let exists_in_right = holds_equal(&right_items, left_item, context)?;
 
         // The result has no duplicates, also by '='.
-        if exists_in_right
-            && !intersection_items
-                .iter()
-                .any(|added| equal_helper(added, left_item, context))
-        {
+        if exists_in_right && !holds_equal(&intersection_items, left_item, context)? {
             intersection_items.push(left_item.clone());
         }
     }
@@ -132,9 +141,7 @@ pub fn exclude_function(
     let mut result_items = Vec::new();
     for left_item in &left_items {
         // Check if the left_item exists in the right_items (using equality '=')
-        let exists_in_right = right_items
-            .iter()
-            .any(|right_item| equal_helper(left_item, right_item, context));
+        let exists_in_right = holds_equal(&right_items, left_item, context)?;
 
         // Keep the item if it does NOT exist in the right collection
         if !exists_in_right {
@@ -206,10 +213,7 @@ pub fn union_function(
 
     // Add items from both collections, skipping any equal ('=') to one already added
     for item in left_items.into_iter().chain(right_items) {
-        if !union_items
-            .iter()
-            .any(|existing| equal_helper(existing, &item, context))
-        {
+        if !holds_equal(&union_items, &item, context)? {
             refuse_oversized_collection("union", union_items.len().saturating_add(1))?;
             union_items.push(item);
         }

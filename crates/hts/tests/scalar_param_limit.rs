@@ -131,6 +131,11 @@ async fn each_operation_refuses_an_over_long_scalar_in_a_post_body() {
             json!([{"name": "name", "valueString": too_long()}]),
         ),
         (
+            "/$closure",
+            "name",
+            json!([{"name": "name", "valueString": too_long()}]),
+        ),
+        (
             "/ConceptMap/$closure",
             "concept",
             json!([

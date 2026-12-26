@@ -590,6 +590,7 @@ fn prepare_decorrelated(
             materialize_expensive_join_ctes: true,
             decorrelate_select_subqueries: true,
             eager_agg_schemas: Some(leaf_schemas),
+            declared_labels: None,
         },
     )
 }

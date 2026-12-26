@@ -51,10 +51,27 @@ pub fn run_fixture_file(sub: &str, name: &str) {
     let file: FixtureFile =
         serde_json::from_str(&raw).unwrap_or_else(|e| panic!("cannot parse fixture {name}: {e}"));
 
+    // FHIR Schema fixtures omit `kind` and `type` on resource schemas. The
+    // engine accepts a `resourceType` only when those fields name a resource
+    // type (#3975), so fill them in for every type name the cases carry,
+    // including nested `contained` and Bundle entries.
+    let mut root_types = std::collections::HashSet::new();
+    for case in &file.tests {
+        collect_resource_types(&case.data, &mut root_types);
+    }
+
     let mut registry = SchemaRegistry::new();
     for (key, def) in &file.schemas {
-        let schema: FhirSchema = serde_json::from_value(def.clone())
+        let mut schema: FhirSchema = serde_json::from_value(def.clone())
             .unwrap_or_else(|e| panic!("fixture {name}: schema '{key}' failed to parse: {e}"));
+        if root_types.contains(key.as_str()) {
+            if schema.kind.is_none() {
+                schema.kind = Some("resource".to_string());
+            }
+            if schema.type_.is_none() {
+                schema.type_ = Some(key.clone());
+            }
+        }
         registry.insert_named(key.clone(), schema);
     }
     let validator = Validator::new(Arc::new(registry));
@@ -92,4 +109,23 @@ pub fn run_fixture_file(sub: &str, name: &str) {
         ran,
         failures.join("\n")
     );
+}
+
+fn collect_resource_types(value: &Value, out: &mut std::collections::HashSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(resource_type)) = map.get("resourceType") {
+                out.insert(resource_type.clone());
+            }
+            for child in map.values() {
+                collect_resource_types(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_resource_types(item, out);
+            }
+        }
+        _ => {}
+    }
 }

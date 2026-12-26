@@ -364,4 +364,53 @@ mod sof_export_graph_tests {
             }
         }
     }
+
+    /// Labels that differ only in case are one SQL table name, so two
+    /// artifacts under them are refused at kick-off, before a job exists.
+    #[tokio::test]
+    async fn labels_differing_only_in_case_for_two_artifacts_are_refused_at_kick_off() {
+        let (server, backend) = create_test_server_with_export().await;
+        seed_patients(&backend).await;
+        let a = seed_view_definition(&backend, "case-a", "http://example.org/case-a").await;
+        let b = seed_view_definition(&backend, "case-b", "http://example.org/case-b").await;
+
+        for (second, status) in [
+            (&b, StatusCode::BAD_REQUEST),
+            // One artifact under both spellings is one table.
+            (&a, StatusCode::ACCEPTED),
+        ] {
+            let subject = sql_lib(
+                "case-q",
+                None,
+                "sql-query",
+                "SELECT patient_id FROM enc",
+                &[("Enc", &a), ("enc", second)],
+            );
+            let response = server
+                .post("/$sql-export")
+                .add_header(PREFER, "respond-async")
+                .add_header(X_TENANT_ID, "test-tenant")
+                .json(&json!({
+                    "resourceType": "Parameters",
+                    "parameter": [{"name": "subject", "part": [
+                        {"name": "name", "valueString": "case"},
+                        {"name": "subjectResource", "resource": subject}
+                    ]}]
+                }))
+                .await;
+            let text = response.text();
+            assert_eq!(response.status_code(), status, "{text}");
+            let location = response.headers().get("content-location");
+            if status == StatusCode::ACCEPTED {
+                let location = location.unwrap().to_str().unwrap();
+                poll_to_manifest(&server, location, "test-tenant").await;
+            } else {
+                assert!(location.is_none(), "no job may be started");
+                assert!(
+                    text.contains("labels 'Enc' and 'enc' are used for two different dependencies"),
+                    "{text}"
+                );
+            }
+        }
+    }
 }

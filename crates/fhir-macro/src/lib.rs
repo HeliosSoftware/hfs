@@ -340,10 +340,12 @@ pub fn fhir_serde_derive(input: TokenStream) -> TokenStream {
                     where
                         S: serde::Serializer,
                     {
-                        ::helios_serde_support::erased_serde::serialize(
-                            __fhir_erase_ser(&__FhirSerShim(self)),
-                            serializer,
-                        )
+                        ::helios_serde_support::with_stack_for_nesting(|| {
+                            ::helios_serde_support::erased_serde::serialize(
+                                __fhir_erase_ser(&__FhirSerShim(self)),
+                                serializer,
+                            )
+                        })
                     }
                 }
             };
@@ -355,9 +357,11 @@ pub fn fhir_serde_derive(input: TokenStream) -> TokenStream {
                 where
                     S: serde::Serializer,
                 {
-                    #[allow(unused_variables)]
-                    let __value = self;
-                    #serialize_impl
+                    ::helios_serde_support::with_stack_for_nesting(|| {
+                        #[allow(unused_variables)]
+                        let __value = self;
+                        #serialize_impl
+                    })
                 }
             }
         }
@@ -377,7 +381,9 @@ pub fn fhir_serde_derive(input: TokenStream) -> TokenStream {
             where
                 D: serde::Deserializer<'de>,
             {
-                #deserialize_impl
+                ::helios_serde_support::with_stack_for_nesting(move || {
+                    #deserialize_impl
+                })
             }
         }
 

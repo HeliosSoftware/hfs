@@ -473,14 +473,16 @@ fn entry(
         };
         let mut found = Vec::new();
         for r in entries {
-            if matches(&r)? {
+            if matches(r)? {
                 found.push(r);
             }
         }
         if bounds.within(found.len()) {
             refuse_oversized_collection("entry", result.len().saturating_add(found.len()))?;
-            crate::work_budget::reserve(&mut result_bytes, &found)?;
-            result.extend(found);
+            for found_entry in &found {
+                crate::work_budget::reserve(&mut result_bytes, std::slice::from_ref(*found_entry))?;
+            }
+            result.extend(found.into_iter().cloned());
         }
     }
     Ok(result)
@@ -543,7 +545,7 @@ impl<'d> Resolver<'d> {
 
     /// A section's entries, resolved; `None` when the item cannot be a section
     /// (a resource or a primitive). References that do not resolve are left out.
-    fn section_entries(&mut self, section: &EvaluationResult) -> Option<Vec<EvaluationResult>> {
+    fn section_entries(&mut self, section: &EvaluationResult) -> Option<Vec<&'d EvaluationResult>> {
         let EvaluationResult::Object { map, .. } = section else {
             return None;
         };
@@ -566,7 +568,7 @@ impl<'d> Resolver<'d> {
                 self.in_bundle(&reference, composition, full_url.as_deref())
             };
             if let Some(r) = resolved {
-                result.push(r.clone());
+                result.push(r);
             }
         }
         Some(result)

@@ -383,8 +383,8 @@ fn spanned_expression_to_debug_tree_inner(
     context: &TypeContext,
 ) -> Value {
     // Get the inferred type using the unspanned expression
-    let unspanned = expr.to_expression();
-    let return_type = infer_expression_type(&unspanned, context).map(|t| t.to_display_string());
+    let return_type =
+        infer_expression_type(&expr.to_expression(), context).map(|t| t.to_display_string());
 
     let mut node = match &expr.kind {
         SpannedExprKind::Term(term) => spanned_term_to_debug_tree(term, expr, context),

@@ -20,7 +20,7 @@
 //! registry.insert_named(
 //!     "Patient",
 //!     serde_json::from_str::<FhirSchema>(
-//!         r#"{ "elements": { "resourceType": {"type": "string"}, "status": {"type": "string"} } }"#,
+//!         r#"{ "kind": "resource", "type": "Patient", "elements": { "resourceType": {"type": "string"}, "status": {"type": "string"} } }"#,
 //!     )
 //!     .unwrap(),
 //! );
