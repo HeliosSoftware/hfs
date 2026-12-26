@@ -330,6 +330,7 @@ pub use work_budget::{
 /// Why [`evaluate_expression_typed`] failed. Its `Display` text is exactly the `String`
 /// [`evaluate_expression`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExpressionError {
     /// The expression did not parse; the message [`parse_expression`] returned.
     Parse(String),

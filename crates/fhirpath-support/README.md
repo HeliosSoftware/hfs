@@ -49,9 +49,11 @@ pub enum EvaluationResult {
 ```
 
 #### `EvaluationError`
-Comprehensive error handling for FHIRPath evaluation failures:
+Comprehensive error handling for FHIRPath evaluation failures. The enum is
+`#[non_exhaustive]`, so a `match` on it in another crate needs a `_ =>` arm:
 
 ```rust
+#[non_exhaustive]
 pub enum EvaluationError {
     TypeError(String),                  // Type mismatch errors
     InvalidArgument(String),            // Function argument errors
