@@ -1927,6 +1927,16 @@ async fn modifier_names_in_the_request_do_not_weaken_the_check() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn modifier_a_stored_expansion_does_not_stand_in_for_a_refused_resource() {
+    let app = TestAppPg::new_isolated().await;
+    common::modifier_scenarios::a_stored_expansion_does_not_stand_in_for_a_refused_resource(
+        app.router(),
+        "http://pg-modifiers.example/stored-expansion",
+    )
+    .await;
+}
+
 /// A database written before the `use_refusal` column existed is assessed
 /// when a server opens it.
 #[tokio::test(flavor = "multi_thread")]

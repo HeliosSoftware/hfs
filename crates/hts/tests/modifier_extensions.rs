@@ -136,6 +136,16 @@ async fn names_in_the_request_do_not_weaken_the_check() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_expansion_does_not_stand_in_for_a_refused_resource() {
+    let app = App::new();
+    modifier_scenarios::a_stored_expansion_does_not_stand_in_for_a_refused_resource(
+        &app.router,
+        "http://example.org/k",
+    )
+    .await;
+}
+
 /// A database written before the `use_refusal` column existed is assessed
 /// when it is opened.
 #[tokio::test(flavor = "multi_thread")]

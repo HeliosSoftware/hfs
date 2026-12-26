@@ -1037,3 +1037,179 @@ pub async fn names_in_the_request_do_not_weaken_the_check(
     }
     flood.await.unwrap();
 }
+
+/// A ValueSet answered from the expansion stored in it (`ValueSet.expansion`,
+/// used when its compose cannot be) is still a ValueSet in use: refused when
+/// it carries an unknown modifier extension, anywhere, and when its compose
+/// names a refused resource, however the answer would have been produced.
+pub async fn a_stored_expansion_does_not_stand_in_for_a_refused_resource(
+    router: &Router,
+    ns: &str,
+) {
+    // Not stored: what makes the server answer from the stored expansion.
+    let absent = format!("{ns}/absent");
+    let refused_cs = format!("{ns}/cs");
+    let with_expansion = |name: &str, include: Value| {
+        let mut vs = value_set(&format!("{ns}/{name}"), json!({}));
+        vs["compose"]["include"] = include;
+        vs["expansion"] = json!({
+            "identifier": "urn:uuid:4f2a8c1e-9b3d-4e6f-a1c2-7d8e9f0a1b2c",
+            "timestamp": "2026-12-01T00:00:00Z",
+            "total": 1,
+            "parameter": [{"name": "used-codesystem", "valueUri": format!("{absent}|1.0.0")}],
+            "contains": [{"system": absent, "version": "1.0.0", "code": "a", "display": "Alpha"}]
+        });
+        vs
+    };
+    let mut cs = code_system(&refused_cs);
+    cs["implicitRules"] = json!(RULES);
+    let mut flagged = with_expansion("flagged", json!([{"system": absent}]));
+    flagged["modifierExtension"] = modifier();
+    let mut flagged_inside = with_expansion("flagged-inside", json!([{"system": absent}]));
+    flagged_inside["expansion"]["contains"][0]["modifierExtension"] = modifier();
+    let mut no_compose = with_expansion("no-compose", json!([]));
+    no_compose.as_object_mut().unwrap().remove("compose");
+    no_compose["modifierExtension"] = modifier();
+    let (status, body) = post(
+        router,
+        "/import",
+        &bundle(&[
+            cs,
+            with_expansion("plain", json!([{"system": absent}])),
+            flagged,
+            flagged_inside,
+            no_compose,
+            // The compose cannot be expanded (one system is absent), and it
+            // names the refused code system.
+            with_expansion(
+                "on-refused",
+                json!([{"system": absent}, {"system": refused_cs}]),
+            ),
+            // Imports of ValueSets that are answered from their expansions.
+            value_set(
+                &format!("{ns}/imports-plain"),
+                json!({"valueSet": [format!("{ns}/plain")]}),
+            ),
+            value_set(
+                &format!("{ns}/imports-flagged"),
+                json!({"valueSet": [format!("{ns}/flagged")]}),
+            ),
+            value_set(
+                &format!("{ns}/imports-on-refused"),
+                json!({"valueSet": [format!("{ns}/on-refused")]}),
+            ),
+        ]),
+    )
+    .await;
+    assert!(status.is_success(), "import: {status} {body}");
+
+    let expand = |name: &str| parameters(&[("url", "valueUri", &format!("{ns}/{name}"))]);
+    let validate = |name: &str| {
+        parameters(&[
+            ("url", "valueUri", &format!("{ns}/{name}")),
+            ("system", "valueUri", &absent),
+            ("code", "valueCode", "a"),
+        ])
+    };
+
+    // The stored expansion answers where nothing is refused.
+    for name in ["plain", "imports-plain"] {
+        let (status, body) = post(router, "/ValueSet/$expand", &expand(name)).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert_eq!(
+            body["expansion"]["contains"][0]["code"], "a",
+            "{name}: {body}"
+        );
+        let (status, body) = post(router, "/ValueSet/$validate-code", &validate(name)).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+    }
+
+    let vs_id = "VALUESET_MODIFIER_EXTENSION_UNKNOWN";
+    for (name, message_id, path, url) in [
+        ("flagged", vs_id, "ValueSet", UNKNOWN),
+        (
+            "flagged-inside",
+            vs_id,
+            "ValueSet.expansion.contains[0]",
+            UNKNOWN,
+        ),
+        ("no-compose", vs_id, "ValueSet", UNKNOWN),
+        ("imports-flagged", vs_id, "ValueSet", UNKNOWN),
+        (
+            "on-refused",
+            "CODESYSTEM_IMPLICIT_RULES_UNKNOWN",
+            "CodeSystem.implicitRules",
+            RULES,
+        ),
+        (
+            "imports-on-refused",
+            "CODESYSTEM_IMPLICIT_RULES_UNKNOWN",
+            "CodeSystem.implicitRules",
+            RULES,
+        ),
+    ] {
+        assert_refused(
+            &post(router, "/ValueSet/$expand", &expand(name)).await,
+            message_id,
+            path,
+            url,
+        );
+        let query = format!("/ValueSet/$expand?url={ns}/{name}");
+        assert_refused(
+            &call(router, "GET", &query, None).await,
+            message_id,
+            path,
+            url,
+        );
+        assert_refused(
+            &post(router, "/ValueSet/$validate-code", &validate(name)).await,
+            message_id,
+            path,
+            url,
+        );
+        let batch = json!({"resourceType": "Parameters", "parameter": [
+            {"name": "url", "valueUri": format!("{ns}/{name}")},
+            {"name": "validation", "resource": parameters(&[
+                ("system", "valueUri", &absent), ("code", "valueCode", "a")])}
+        ]});
+        let (status, body) = post(router, "/ValueSet/$batch-validate-code", &batch).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {body}");
+        assert_eq!(body["issue"][0]["code"], "business-rule", "{name}: {body}");
+    }
+
+    // By id, and sent with the request.
+    let (_, found) = call(router, "GET", &format!("/ValueSet?url={ns}/flagged"), None).await;
+    let id = found["entry"][0]["resource"]["id"]
+        .as_str()
+        .expect("stored id");
+    let by_id = json!({"resourceType": "Parameters", "parameter": []});
+    assert_refused(
+        &post(router, &format!("/ValueSet/{id}/$expand"), &by_id).await,
+        vs_id,
+        "ValueSet",
+        UNKNOWN,
+    );
+    let mut inline = with_expansion("inline", json!([{"system": absent}]));
+    inline["expansion"]["modifierExtension"] = modifier();
+    let sent = json!({"resourceType": "Parameters", "parameter": [
+        {"name": "valueSet", "resource": inline}
+    ]});
+    assert_refused(
+        &post(router, "/ValueSet/$expand", &sent).await,
+        vs_id,
+        "ValueSet.expansion",
+        UNKNOWN,
+    );
+    let mut supplied = with_expansion("supplied", json!([{"system": absent}]));
+    supplied["modifierExtension"] = modifier();
+    let named = with(
+        expand("supplied"),
+        json!({"name": "tx-resource", "resource": supplied}),
+    );
+    assert_refused(
+        &post(router, "/ValueSet/$expand", &named).await,
+        vs_id,
+        "ValueSet",
+        UNKNOWN,
+    );
+}
