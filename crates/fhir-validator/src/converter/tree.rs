@@ -8,6 +8,7 @@
 //! branch element per type.
 
 use super::{Ed, EdConstraint, EdDiscriminator};
+use crate::resolver::strip_canonical_version as strip_version;
 use crate::schema::{Binding, Constraint, FhirSchema};
 use indexmap::IndexMap;
 use std::sync::Arc;
@@ -868,14 +869,6 @@ fn push_unique(list: &mut Option<Vec<String>>, value: &str) {
     let list = list.get_or_insert_with(Vec::new);
     if !list.iter().any(|v| v == value) {
         list.push(value.to_string());
-    }
-}
-
-/// Drop a FHIR `|version` suffix (`url|4.0.1` → `url`).
-fn strip_version(reference: &str) -> &str {
-    match reference.split_once('|') {
-        Some((url, _)) => url,
-        None => reference,
     }
 }
 
