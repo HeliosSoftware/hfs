@@ -3786,6 +3786,7 @@ dependencies = [
  "erased-serde",
  "serde",
  "serde_json",
+ "stacker",
 ]
 
 [[package]]

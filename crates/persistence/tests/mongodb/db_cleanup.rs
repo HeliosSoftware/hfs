@@ -1486,7 +1486,7 @@ fn average_ms(op_latencies: Option<&Document>, kind: &str) -> Option<f64> {
     let section = sub(op_latencies, kind);
     let latency = num(section, &["latency"])?;
     let ops = num(section, &["ops"])?;
-    (ops > 0.0).then(|| latency / ops / 1000.0)
+    (ops > 0.0).then_some(latency / ops / 1000.0)
 }
 
 /// One `[hfs-2311-report]` line on stderr. Like [`log`], it bypasses libtest's

@@ -310,11 +310,28 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     .properties
                     .iter()
                     .any(|p| p == "parent" || p == "child" || p == "inactive");
-            let synth_props = if needs_synth {
+            let mut synth_props = if needs_synth {
                 fetch_synthesised_properties(&conn, &system_id, &req.code, &stored_props)?
             } else {
                 Vec::new()
             };
+            // The description of a parent or child is that code's display,
+            // so it follows `displayLanguage` as the display itself does.
+            // Not when `property` leaves both out, or the code has neither.
+            let wants_related =
+                want_all || req.properties.iter().any(|p| p == "parent" || p == "child");
+            if let Some(lang) = req.display_language.as_deref()
+                && wants_related
+                && synth_props.iter().any(crate::language::names_related_code)
+            {
+                let requested = crate::language::requested_languages(Some(lang));
+                let related = fetch_related_designations(&conn, &system_id, &req.code)?;
+                crate::language::localise_related_descriptions(
+                    &mut synth_props,
+                    &requested,
+                    &related,
+                );
+            }
 
             let properties = if want_all {
                 let mut out = stored_props;
@@ -368,6 +385,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             // BCP-47-aware (RFC 4647 Lookup): an exact tag wins, then a
             // stored dialect of the requested tag (`de` → `de-CH`), then
             // truncations of the requested tag (`de-DE` → `de`).
+            let default_display = display.clone();
             let display = if let Some(lang) = req.display_language.as_deref() {
                 crate::language::best_lang_match_index(
                     lang,
@@ -397,6 +415,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 name: cs_name,
                 version: cs_version,
                 display,
+                default_display,
                 definition,
                 properties,
                 designations,
@@ -564,6 +583,11 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                             req.code, system
                         ),
                     };
+                    // The message id says whether the text names a version.
+                    let unknown_code_id = match cs_version_str {
+                        Some(_) => "Unknown_Code_in_Version",
+                        None => "Unknown_Code_in",
+                    };
                     return Ok(ValidateCodeResponse {
                         result: false,
                         message: Some(text.clone()),
@@ -578,7 +602,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                             text,
                             expression: Some("Coding.code".into()),
                             location: None,
-                            message_id: Some("Unknown_Code_in_Version".into()),
+                            message_id: Some(unknown_code_id.into()),
                         }],
                         caused_by_unknown_system: None,
                         concept_status: None,
@@ -1389,21 +1413,85 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             if content != "supplement" {
                 return Ok(None);
             }
-            let target_url = match target {
-                Some(t) => t,
-                None => return Ok(None),
+            let Some(target) = target else {
+                return Ok(None);
             };
-            let supplement_canonical = match version {
-                Some(v) => format!("{supplement_url}|{v}"),
-                None => supplement_url.clone(),
-            };
-            Ok(Some(SupplementInfo {
-                target_url,
-                supplement_canonical,
-            }))
+            Ok(Some(SupplementInfo::from_canonical(
+                &target,
+                &supplement_url,
+                version.as_deref(),
+            )))
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
+    async fn global_supplements(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<crate::traits::GlobalSupplements, HtsError> {
+        if let Ok(read) = self.global_supplements_cache.read() {
+            if let Some(cached) = read.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+        let pool = self.pool().clone();
+        let found = super::request_blocking(move || -> Result<Vec<SupplementInfo>, HtsError> {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            // `content = 'supplement'` is tested first, so `resource_json` is
+            // only parsed for the supplements. Rows of one URL come in the
+            // server's order of preference, and only the first is kept.
+            let sql = format!(
+                "SELECT url, version, json_extract(resource_json, '$.supplements') \
+                 FROM code_systems \
+                 WHERE content = 'supplement' \
+                   AND EXISTS ( \
+                       SELECT 1 FROM json_each(code_systems.resource_json, '$.extension') e \
+                       WHERE json_extract(e.value, '$.url') = ?1 \
+                         AND json_extract(e.value, '$.valueBoolean') = 1) \
+                 ORDER BY url, {}",
+                crate::backends::cs_precedence_order_by("code_systems")
+            );
+            let mut stmt = conn
+                .prepare_cached(&sql)
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![crate::traits::SUPPLEMENT_GLOBAL_EXTENSION_URL],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            let mut out: Vec<SupplementInfo> = Vec::new();
+            for r in rows {
+                let (url, version, target) =
+                    r.map_err(|e| HtsError::StorageError(e.to_string()))?;
+                let Some(target) = target else { continue };
+                if out.last().is_some_and(|prev| prev.supplement_url() == url) {
+                    continue;
+                }
+                out.push(SupplementInfo::from_canonical(
+                    &target,
+                    &url,
+                    version.as_deref(),
+                ));
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
+        let found = std::sync::Arc::new(found);
+        if let Ok(mut w) = self.global_supplements_cache.write() {
+            *w = Some(found.clone());
+        }
+        Ok(found)
     }
 
     async fn supplement_designations(
@@ -1485,6 +1573,74 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     value,
                     source: Some(source),
                 });
+            }
+            drop(stmt);
+
+            // A display the supplement gives a concept is a designation too:
+            // a display of the code in the language of the supplement
+            // (`CodeSystem.language`, which a supplement may leave out). It
+            // goes before the supplement's designations for the code.
+            let sql = format!(
+                "SELECT c.code, c.display, s.id, s.url, s.version
+                 FROM concepts c
+                 JOIN code_systems s ON s.id = c.system_id
+                 WHERE s.url IN ({url_ph})
+                   AND s.content = 'supplement'
+                   AND c.code IN ({code_ph})
+                   AND c.display IS NOT NULL AND c.display <> ''",
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            let rows = stmt
+                .query_map(params.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            // The language is read from `resource_json` once per supplement,
+            // and only for supplements that do give one of the codes a display.
+            let mut languages: std::collections::HashMap<String, Option<String>> =
+                std::collections::HashMap::new();
+            for r in rows {
+                let (code, display, supp_id, supp_url, supp_ver) =
+                    r.map_err(|e| HtsError::StorageError(e.to_string()))?;
+                let language = match languages.get(&supp_id) {
+                    Some(l) => l.clone(),
+                    None => {
+                        let l: Option<String> = conn
+                            .query_row(
+                                "SELECT json_extract(resource_json, '$.language') \
+                                 FROM code_systems WHERE id = ?1",
+                                rusqlite::params![supp_id],
+                                |row| row.get::<_, Option<String>>(0),
+                            )
+                            .optional()
+                            .map_err(|e| HtsError::StorageError(e.to_string()))?
+                            .flatten();
+                        languages.insert(supp_id, l.clone());
+                        l
+                    }
+                };
+                let source = match supp_ver {
+                    Some(v) => format!("{supp_url}|{v}"),
+                    None => supp_url,
+                };
+                out.entry(code).or_default().insert(
+                    0,
+                    ConceptDesignation {
+                        language,
+                        use_system: None,
+                        use_code: None,
+                        value: display,
+                        source: Some(source),
+                    },
+                );
             }
             Ok(out)
         })
@@ -2130,6 +2286,37 @@ fn fetch_synthesised_properties(
     }
 
     Ok(out)
+}
+
+/// The language-tagged designations of the parents and children of `code`, as
+/// `(code, language, value)` in stored order.
+fn fetch_related_designations(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    code: &str,
+) -> Result<Vec<(String, Option<String>, String)>, HtsError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT c.code, d.language, d.value
+             FROM concepts c
+             JOIN concept_designations d ON d.concept_id = c.id
+             WHERE c.system_id = ?1
+               AND d.language IS NOT NULL
+               AND c.code IN (
+                   SELECT parent_code FROM concept_hierarchy
+                   WHERE system_id = ?1 AND child_code = ?2
+                   UNION
+                   SELECT child_code FROM concept_hierarchy
+                   WHERE system_id = ?1 AND parent_code = ?2)
+             ORDER BY d.id",
+        )
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    stmt.query_map(rusqlite::params![system_id, code], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .map_err(|e| HtsError::StorageError(e.to_string()))?
+    .map(|r| r.map_err(|e| HtsError::StorageError(e.to_string())))
+    .collect()
 }
 
 /// Fetch all designations for a concept.
@@ -3245,6 +3432,126 @@ mod tests {
         assert_eq!(children[0].value, "CHILD_A");
         assert_eq!(children[0].description.as_deref(), Some("Child A display"));
         assert_eq!(children[1].value, "CHILD_B");
+    }
+
+    #[tokio::test]
+    async fn lookup_display_language_applies_to_parent_and_child_descriptions() {
+        let b = backend();
+        seed_synth(&b);
+        b.pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO concept_designations (concept_id, language, use_system, use_code, value)
+                 VALUES (200, 'es', NULL, NULL, 'Padre'),
+                        (200, 'de', NULL, NULL, 'Eltern'),
+                        (201, 'de', NULL, NULL, 'Mitte'),
+                        (202, 'de-CH', NULL, NULL, 'Kind A'),
+                        (203, 'es', NULL, NULL, 'Hijo B');",
+            )
+            .unwrap();
+
+        let tenant = ctx();
+        let lookup = |language: Option<&str>| {
+            b.lookup(
+                &tenant,
+                LookupRequest {
+                    system: "http://example.org/syn".into(),
+                    code: "MIDDLE".into(),
+                    display_language: language.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+        };
+        let descriptions = |resp: &LookupResponse| -> Vec<(String, Option<String>)> {
+            resp.properties
+                .iter()
+                .filter(|p| p.code == "parent" || p.code == "child")
+                .map(|p| (p.value.clone(), p.description.clone()))
+                .collect()
+        };
+
+        let german = lookup(Some("de")).await.unwrap();
+        assert_eq!(german.display.as_deref(), Some("Mitte"));
+        assert_eq!(german.default_display.as_deref(), Some("Middle display"));
+        assert_eq!(
+            descriptions(&german),
+            [
+                ("PARENT".to_string(), Some("Eltern".to_string())),
+                // A stored dialect of the language asked for.
+                ("CHILD_A".to_string(), Some("Kind A".to_string())),
+                // No German designation: the code system's display.
+                ("CHILD_B".to_string(), Some("Child B display".to_string())),
+            ]
+        );
+
+        let plain = lookup(None).await.unwrap();
+        assert_eq!(plain.display, plain.default_display);
+        assert_eq!(
+            descriptions(&plain),
+            [
+                ("PARENT".to_string(), Some("Parent display".to_string())),
+                ("CHILD_A".to_string(), Some("Child A display".to_string())),
+                ("CHILD_B".to_string(), Some("Child B display".to_string())),
+            ]
+        );
+    }
+
+    /// A related code with no display of its own is still described, when
+    /// it has a designation in the language asked for; and the designations
+    /// of related codes are not read when `property` leaves both out.
+    #[tokio::test]
+    async fn lookup_display_language_describes_related_codes_without_a_display() {
+        let b = backend();
+        b.pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO code_systems
+                     (id, url, version, name, status, content, created_at, updated_at)
+                 VALUES ('cs-nd', 'http://example.org/no-display', '1.0', 'No display',
+                         'active', 'complete', '2024-01-01', '2024-01-01');
+                 INSERT INTO concepts (id, system_id, code, display, definition)
+                 VALUES (300, 'cs-nd', 'TOP', NULL, NULL),
+                        (301, 'cs-nd', 'KID', NULL, NULL);
+                 INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                 VALUES ('cs-nd', 'TOP', 'KID');
+                 INSERT INTO concept_designations (concept_id, language, use_system, use_code, value)
+                 VALUES (301, 'de', NULL, NULL, 'Kind');",
+            )
+            .unwrap();
+
+        let tenant = ctx();
+        let lookup = |language: &str, properties: &[&str]| {
+            b.lookup(
+                &tenant,
+                LookupRequest {
+                    system: "http://example.org/no-display".into(),
+                    code: "TOP".into(),
+                    display_language: Some(language.into()),
+                    properties: properties.iter().map(|p| p.to_string()).collect(),
+                    ..Default::default()
+                },
+            )
+        };
+        let child = |resp: &LookupResponse| {
+            resp.properties
+                .iter()
+                .find(|p| p.code == "child")
+                .map(|p| p.description.clone())
+        };
+
+        let german = lookup("de", &[]).await.unwrap();
+        assert_eq!(german.display, None);
+        assert_eq!(german.default_display, None);
+        assert_eq!(child(&german), Some(Some("Kind".to_string())));
+        // A list: the first language the child has a designation in.
+        let listed = lookup("fr, de;q=0.5", &["child"]).await.unwrap();
+        assert_eq!(child(&listed), Some(Some("Kind".to_string())));
+        assert_eq!(child(&lookup("fr", &[]).await.unwrap()), Some(None));
+        // `inactive` is synthesised with the related codes, which are then
+        // filtered out.
+        assert_eq!(child(&lookup("de", &["inactive"]).await.unwrap()), None);
     }
 
     #[tokio::test]

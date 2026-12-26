@@ -14,6 +14,9 @@ mod container_cleanup;
 #[path = "common/sof_terminology_e2e.rs"]
 mod sof_terminology_e2e;
 
+#[path = "common/sof_graph_labels_e2e.rs"]
+mod sof_graph_labels_e2e;
+
 use std::sync::Arc;
 
 use helios_persistence::backends::postgres::{PostgresBackend, PostgresConfig};
@@ -94,3 +97,5 @@ async fn postgres(terminology: Option<String>) -> Option<Harness> {
 }
 
 sof_terminology_e2e_suite!(postgres);
+
+sof_graph_labels_e2e_suite!(postgres);

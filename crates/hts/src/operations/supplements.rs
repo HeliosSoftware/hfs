@@ -1,0 +1,149 @@
+//! Helpers shared by `$lookup`, `$expand` and `$validate-code` for deciding
+//! which CodeSystem supplements are in use.
+//!
+//! A supplement is in use for a code system when
+//!
+//! * the request (`useSupplement`) or the value set (`valueset-supplement`
+//!   extension) refers to it, or
+//! * it is marked global (`codesystem-supplement-global` = `true`),
+//!
+//! and its `CodeSystem.supplements` canonical names that code system. When
+//! the canonical carries a version, the supplement only applies to that
+//! version of the code system.
+
+use crate::error::HtsError;
+use crate::traits::{SupplementInfo, TerminologyBackend};
+use helios_persistence::tenant::TenantContext;
+
+/// The URL part of a canonical (`url|version` → `url`).
+pub(crate) fn canonical_url(canonical: &str) -> &str {
+    canonical.split('|').next().unwrap_or(canonical)
+}
+
+/// The error for a supplement that the request or the value set requires and
+/// that cannot be used. The text names the supplement, as the IG expects.
+pub(crate) fn supplement_not_found(supplement_url: &str) -> HtsError {
+    HtsError::NotFound(format!("Required supplement not found: {supplement_url}"))
+}
+
+/// The error for a required supplement that is stored but is for another
+/// version of the code system than the one in use.
+pub(crate) fn supplement_wrong_version(
+    info: &SupplementInfo,
+    system: &str,
+    version_in_use: Option<&str>,
+) -> HtsError {
+    HtsError::NotFound(format!(
+        "Required supplement not found: {} supplements version {} of {}, not version {}",
+        info.supplement_url(),
+        info.target_version.as_deref().unwrap_or("?"),
+        system,
+        version_in_use.unwrap_or("?"),
+    ))
+}
+
+/// The stored global supplements that apply to version `version_in_use` of
+/// `system` and are not already in `have`.
+pub(crate) async fn applicable_global_supplements<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    system: &str,
+    version_in_use: Option<&str>,
+    have: &[SupplementInfo],
+) -> Result<Vec<SupplementInfo>, HtsError> {
+    let all = backend.global_supplements(ctx).await?;
+    Ok(all
+        .iter()
+        .filter(|info| info.applies_to(system, version_in_use))
+        .filter(|info| {
+            !have
+                .iter()
+                .any(|h| h.supplement_url() == info.supplement_url())
+        })
+        .cloned()
+        .collect())
+}
+
+/// The supplements in use for version `version_in_use` of `system`: the
+/// `referenced` ones (from the request or the value set) that supplement that
+/// code system and apply to that version, then the global ones.
+///
+/// A failure to read the global supplements is not reported: the referenced
+/// supplements are returned on their own.
+pub(crate) async fn supplements_in_use<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    referenced: &[SupplementInfo],
+    system: &str,
+    version_in_use: Option<&str>,
+) -> Vec<SupplementInfo> {
+    let mut out: Vec<SupplementInfo> = referenced
+        .iter()
+        .filter(|info| info.applies_to(system, version_in_use))
+        .cloned()
+        .collect();
+    if let Ok(global) =
+        applicable_global_supplements(backend, ctx, system, version_in_use, &out).await
+    {
+        out.extend(global);
+    }
+    out
+}
+
+/// Fails when one of the `referenced` supplements supplements `system` but
+/// names another version of it than the one in use: a supplement that is
+/// required and does not apply is an error, not something to leave out.
+pub(crate) fn check_supplement_versions(
+    referenced: &[SupplementInfo],
+    system: &str,
+    version_in_use: Option<&str>,
+) -> Result<(), HtsError> {
+    match referenced
+        .iter()
+        .find(|info| info.targets(system) && !info.applies_to_version(version_in_use))
+    {
+        Some(info) => Err(supplement_wrong_version(info, system, version_in_use)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_url_drops_the_version() {
+        assert_eq!(canonical_url("http://x/cs|1.0"), "http://x/cs");
+        assert_eq!(canonical_url("http://x/cs"), "http://x/cs");
+    }
+
+    #[test]
+    fn supplements_canonical_is_split_into_url_and_version() {
+        let pinned =
+            SupplementInfo::from_canonical("http://x/cs|1.0.0", "http://x/supp", Some("2"));
+        assert_eq!(pinned.target_url, "http://x/cs");
+        assert_eq!(pinned.target_version.as_deref(), Some("1.0.0"));
+        assert_eq!(pinned.supplement_canonical, "http://x/supp|2");
+        assert_eq!(pinned.supplement_url(), "http://x/supp");
+
+        let unpinned = SupplementInfo::from_canonical("http://x/cs", "http://x/supp", None);
+        assert_eq!(unpinned.target_url, "http://x/cs");
+        assert_eq!(unpinned.target_version, None);
+        assert_eq!(unpinned.supplement_canonical, "http://x/supp");
+    }
+
+    #[test]
+    fn a_pinned_supplement_applies_to_its_version_only() {
+        let pinned = SupplementInfo::from_canonical("http://x/cs|1.0.0", "http://x/supp", None);
+        assert!(pinned.applies_to("http://x/cs", Some("1.0.0")));
+        assert!(!pinned.applies_to("http://x/cs", Some("0.9.0")));
+        assert!(!pinned.applies_to("http://x/other", Some("1.0.0")));
+        // Nothing contradicts the pin when the code system has no version.
+        assert!(pinned.applies_to("http://x/cs", None));
+
+        let unpinned = SupplementInfo::from_canonical("http://x/cs", "http://x/supp", None);
+        assert!(unpinned.applies_to("http://x/cs", Some("1.0.0")));
+        assert!(unpinned.applies_to("http://x/cs", Some("0.9.0")));
+        assert!(!unpinned.applies_to("http://x/other", None));
+    }
+}

@@ -26,10 +26,12 @@
 //! `AND` / `OR` / `MINUS` are evaluated by collecting both sides into
 //! `HashSet<String>` (code-keyed) and performing set operations in Rust.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension};
 
+use crate::backends::expansion_budget::MAX_EXPANSION_WORK;
 use crate::error::HtsError;
 
 use super::parser::{ConceptOperator, EclExpr, FocusConcept};
@@ -41,17 +43,68 @@ pub struct ResolvedConcept {
     pub display: Option<String>,
 }
 
+/// Most concepts the terms of one expression may read in total. Every term
+/// reads its whole result into memory before the operators combine them, so
+/// this is what bounds the memory of one evaluation. The same number bounds
+/// the codes one compose gathers.
+pub const MAX_ECL_CONCEPTS_READ: usize = MAX_EXPANSION_WORK;
+
+/// The concepts the terms of one expression may still read.
+struct ReadBudget {
+    limit: usize,
+    left: Cell<usize>,
+}
+
+impl ReadBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            left: Cell::new(limit),
+        }
+    }
+
+    /// Counts one concept read by a term.
+    fn charge(&self) -> Result<(), HtsError> {
+        match self.left.get().checked_sub(1) {
+            Some(left) => {
+                self.left.set(left);
+                Ok(())
+            }
+            None => Err(HtsError::TooCostly(format!(
+                "the ECL expression reads more than the maximum of {} concepts over all its \
+                 terms",
+                self.limit
+            ))),
+        }
+    }
+}
+
 /// Evaluate an [`EclExpr`] against the given code system and return the
 /// matching concepts ordered by code.
 ///
 /// `system_id` is the opaque `code_systems.id` value (UUID string) for the
 /// target code system (typically SNOMED CT).
+///
+/// # Errors
+///
+/// `HtsError::TooCostly` when the terms read more than
+/// [`MAX_ECL_CONCEPTS_READ`] concepts in total.
 pub fn evaluate(
     conn: &Connection,
     system_id: &str,
     expr: &EclExpr,
 ) -> Result<Vec<ResolvedConcept>, HtsError> {
-    let map = eval_to_map(conn, system_id, expr)?;
+    evaluate_within(conn, system_id, expr, MAX_ECL_CONCEPTS_READ)
+}
+
+fn evaluate_within(
+    conn: &Connection,
+    system_id: &str,
+    expr: &EclExpr,
+    max_concepts_read: usize,
+) -> Result<Vec<ResolvedConcept>, HtsError> {
+    let budget = ReadBudget::new(max_concepts_read);
+    let map = eval_to_map(conn, system_id, expr, &budget)?;
     let mut result: Vec<ResolvedConcept> = map.into_values().collect();
     result.sort_by(|a, b| a.code.cmp(&b.code));
     Ok(result)
@@ -64,13 +117,14 @@ fn eval_to_map(
     conn: &Connection,
     system_id: &str,
     expr: &EclExpr,
+    budget: &ReadBudget,
 ) -> Result<HashMap<String, ResolvedConcept>, HtsError> {
     match expr {
-        EclExpr::Focus { op, concept } => eval_focus(conn, system_id, op.as_ref(), concept),
+        EclExpr::Focus { op, concept } => eval_focus(conn, system_id, op.as_ref(), concept, budget),
 
         EclExpr::And(left, right) => {
-            let l = eval_to_map(conn, system_id, left)?;
-            let r = eval_to_map(conn, system_id, right)?;
+            let l = eval_to_map(conn, system_id, left, budget)?;
+            let r = eval_to_map(conn, system_id, right, budget)?;
             // Intersection: keep codes present in both sides.
             let result = l
                 .into_iter()
@@ -80,8 +134,8 @@ fn eval_to_map(
         }
 
         EclExpr::Or(left, right) => {
-            let mut l = eval_to_map(conn, system_id, left)?;
-            let r = eval_to_map(conn, system_id, right)?;
+            let mut l = eval_to_map(conn, system_id, left, budget)?;
+            let r = eval_to_map(conn, system_id, right, budget)?;
             // Union: right side fills gaps (left takes precedence for display).
             for (code, concept) in r {
                 l.entry(code).or_insert(concept);
@@ -90,9 +144,10 @@ fn eval_to_map(
         }
 
         EclExpr::Minus(left, right) => {
-            let l = eval_to_map(conn, system_id, left)?;
-            let r_keys: HashSet<String> =
-                eval_to_map(conn, system_id, right)?.into_keys().collect();
+            let l = eval_to_map(conn, system_id, left, budget)?;
+            let r_keys: HashSet<String> = eval_to_map(conn, system_id, right, budget)?
+                .into_keys()
+                .collect();
             // Difference: remove codes present in the right side.
             let result = l
                 .into_iter()
@@ -109,32 +164,33 @@ fn eval_focus(
     system_id: &str,
     op: Option<&ConceptOperator>,
     concept: &FocusConcept,
+    budget: &ReadBudget,
 ) -> Result<HashMap<String, ResolvedConcept>, HtsError> {
     match (op, concept) {
         // Wildcard — return all concepts in the system.
-        (_, FocusConcept::Wildcard) => fetch_all(conn, system_id),
+        (_, FocusConcept::Wildcard) => fetch_all(conn, system_id, budget),
 
         // No operator — exact concept lookup.
-        (None, FocusConcept::Id(id)) => fetch_exact(conn, system_id, id),
+        (None, FocusConcept::Id(id)) => fetch_exact(conn, system_id, id, budget),
 
         // < id — strict descendants.
         (Some(ConceptOperator::DescendantOf), FocusConcept::Id(id)) => {
-            fetch_descendants(conn, system_id, id, false)
+            fetch_descendants(conn, system_id, id, false, budget)
         }
 
         // << id — self + descendants.
         (Some(ConceptOperator::DescendantOrSelf), FocusConcept::Id(id)) => {
-            fetch_descendants(conn, system_id, id, true)
+            fetch_descendants(conn, system_id, id, true, budget)
         }
 
         // > id — strict ancestors.
         (Some(ConceptOperator::AncestorOf), FocusConcept::Id(id)) => {
-            fetch_ancestors(conn, system_id, id, false)
+            fetch_ancestors(conn, system_id, id, false, budget)
         }
 
         // >> id — self + ancestors.
         (Some(ConceptOperator::AncestorOrSelf), FocusConcept::Id(id)) => {
-            fetch_ancestors(conn, system_id, id, true)
+            fetch_ancestors(conn, system_id, id, true, budget)
         }
     }
 }
@@ -146,6 +202,7 @@ fn fetch_exact(
     conn: &Connection,
     system_id: &str,
     code: &str,
+    budget: &ReadBudget,
 ) -> Result<HashMap<String, ResolvedConcept>, HtsError> {
     let result: Option<Option<String>> = conn
         .query_row(
@@ -158,6 +215,7 @@ fn fetch_exact(
 
     let mut map = HashMap::new();
     if let Some(display) = result {
+        budget.charge()?;
         map.insert(
             code.to_string(),
             ResolvedConcept {
@@ -173,6 +231,7 @@ fn fetch_exact(
 fn fetch_all(
     conn: &Connection,
     system_id: &str,
+    budget: &ReadBudget,
 ) -> Result<HashMap<String, ResolvedConcept>, HtsError> {
     let mut stmt = conn
         .prepare("SELECT code, display FROM concepts WHERE system_id = ?1")
@@ -185,11 +244,9 @@ fn fetch_all(
                 display: row.get(1)?,
             })
         })
-        .map_err(|e| HtsError::StorageError(e.to_string()))?
-        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
-    Ok(rows.into_iter().map(|c| (c.code.clone(), c)).collect())
+    read_within(rows, budget)
 }
 
 /// The strict descendants of `?2` in system `?1`, with their displays.
@@ -247,8 +304,9 @@ fn fetch_descendants(
     system_id: &str,
     root_code: &str,
     include_self: bool,
+    budget: &ReadBudget,
 ) -> Result<HashMap<String, ResolvedConcept>, HtsError> {
-    let mut map = collect_query(conn, DESCENDANTS_SQL, system_id, root_code)?;
+    let mut map = collect_query(conn, DESCENDANTS_SQL, system_id, root_code, budget)?;
 
     if include_self {
         // Also add the root concept itself.
@@ -262,6 +320,7 @@ fn fetch_descendants(
             .map_err(|e: rusqlite::Error| HtsError::StorageError(e.to_string()))?;
 
         if let Some(display) = self_row {
+            budget.charge()?;
             map.entry(root_code.to_string()).or_insert(ResolvedConcept {
                 code: root_code.to_string(),
                 display,
@@ -281,8 +340,9 @@ fn fetch_ancestors(
     system_id: &str,
     start_code: &str,
     include_self: bool,
+    budget: &ReadBudget,
 ) -> Result<HashMap<String, ResolvedConcept>, HtsError> {
-    let mut map = collect_query(conn, ANCESTORS_SQL, system_id, start_code)?;
+    let mut map = collect_query(conn, ANCESTORS_SQL, system_id, start_code, budget)?;
 
     if include_self {
         let self_row: Option<Option<String>> = conn
@@ -295,6 +355,7 @@ fn fetch_ancestors(
             .map_err(|e: rusqlite::Error| HtsError::StorageError(e.to_string()))?;
 
         if let Some(display) = self_row {
+            budget.charge()?;
             map.entry(start_code.to_string())
                 .or_insert(ResolvedConcept {
                     code: start_code.to_string(),
@@ -313,6 +374,7 @@ fn collect_query(
     sql: &str,
     system_id: &str,
     code: &str,
+    budget: &ReadBudget,
 ) -> Result<HashMap<String, ResolvedConcept>, HtsError> {
     let mut stmt = conn
         .prepare(sql)
@@ -325,11 +387,24 @@ fn collect_query(
                 display: row.get(1)?,
             })
         })
-        .map_err(|e| HtsError::StorageError(e.to_string()))?
-        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
-    Ok(rows.into_iter().map(|c| (c.code.clone(), c)).collect())
+    read_within(rows, budget)
+}
+
+/// Collects the concepts of one term, counting each against `budget` as it
+/// is read.
+fn read_within(
+    rows: impl Iterator<Item = rusqlite::Result<ResolvedConcept>>,
+    budget: &ReadBudget,
+) -> Result<HashMap<String, ResolvedConcept>, HtsError> {
+    let mut map = HashMap::new();
+    for row in rows {
+        let concept = row.map_err(|e| HtsError::StorageError(e.to_string()))?;
+        budget.charge()?;
+        map.insert(concept.code.clone(), concept);
+    }
+    Ok(map)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -721,5 +796,41 @@ mod tests {
         let results = evaluate(&conn, &sys_id, &expr).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].display.as_deref(), Some("Diabetes"));
+    }
+
+    // ── Read budget ───────────────────────────────────────────────────────────
+
+    fn eval_within(ecl: &str, max_concepts_read: usize) -> Result<usize, HtsError> {
+        let (backend, sys_id) = setup_db();
+        let conn = backend.pool().get().unwrap();
+        let expr = parser::parse(ecl).unwrap();
+        evaluate_within(&conn, &sys_id, &expr, max_concepts_read).map(|found| found.len())
+    }
+
+    #[test]
+    fn terms_within_the_read_budget_are_evaluated() {
+        assert_eq!(eval_within("*", 7).unwrap(), 7);
+        assert_eq!(eval_within("<< 100", 6).unwrap(), 6);
+        assert_eq!(eval_within("* MINUS << 100", 13).unwrap(), 1);
+    }
+
+    #[test]
+    fn terms_reading_past_the_budget_are_refused() {
+        for (ecl, budget) in [
+            ("*", 6),
+            ("<< 100", 5),
+            (">> 105", 3),
+            ("* OR *", 13),
+            ("* MINUS << 100", 12),
+            ("(* OR *) AND (* OR *)", 27),
+        ] {
+            let err = eval_within(ecl, budget).unwrap_err();
+            assert!(matches!(err, HtsError::TooCostly(_)), "{ecl}: {err}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("more than the maximum of {budget} concepts")),
+                "{ecl}: {err}"
+            );
+        }
     }
 }

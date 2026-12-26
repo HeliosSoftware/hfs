@@ -703,8 +703,8 @@ pub trait SofRunner: Send + Sync {
     /// is read, not after it has been materialized.
     ///
     /// All caller-written SQL goes through
-    /// [`helios_sof::sqlquery::prepare_native_sql`] first; see that module for
-    /// what it may contain.
+    /// [`helios_sof::sqlquery::prepare_native_sql_with_options`] first; see
+    /// that module for what it may contain.
     ///
     /// Only called when [`native_sql_dialect`](Self::native_sql_dialect) is
     /// `Some`; the default answers with an internal error.

@@ -8,6 +8,7 @@
 
 use helios_fhir::FhirVersion;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 /// Summary mode for resource subsetting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,8 +159,9 @@ pub fn apply_elements(resource: &Value, elements: &[&str]) -> Value {
     let mut all_elements: Vec<&str> = ALWAYS_INCLUDED.to_vec();
 
     // Add requested elements
+    let mut seen: HashSet<&str> = all_elements.iter().copied().collect();
     for elem in elements {
-        if !all_elements.contains(elem) {
+        if seen.insert(elem) {
             all_elements.push(elem);
         }
     }
@@ -177,12 +179,14 @@ fn filter_resource(resource: &Value, elements: &[&str]) -> Value {
     // not in the order the store happened to return the keys: a jsonb column
     // hands them back sorted by length, which is no order a reader expects.
     let mut order: Vec<&str> = Vec::new();
+    let mut ordered: HashSet<&str> = HashSet::new();
     if obj.contains_key("resourceType") {
         order.push("resourceType");
+        ordered.insert("resourceType");
     }
     for element in elements {
         let top = element.split('.').next().unwrap_or(element);
-        if !order.contains(&top) {
+        if obj.contains_key(top) && ordered.insert(top) {
             order.push(top);
         }
     }
@@ -553,5 +557,34 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, ["resourceType", "id", "gender", "name", "birthDate"]);
+    }
+
+    #[test]
+    fn a_long_elements_list_keeps_what_the_resource_has() {
+        let resource = serde_json::json!({
+            "resourceType": "Patient",
+            "id": "p1",
+            "active": true,
+            "gender": "female",
+            "name": [{ "family": "Chalmers", "given": ["Peter"] }]
+        });
+        let names: Vec<String> = (0..50_000).map(|n| format!("e{n}")).collect();
+        let mut elements: Vec<&str> = names.iter().map(String::as_str).collect();
+        elements.extend(["gender", "name.family", "gender", "id"]);
+        elements.extend(names.iter().map(String::as_str));
+
+        let subset = apply_elements(&resource, &elements);
+
+        assert_eq!(
+            subset,
+            serde_json::json!({
+                "resourceType": "Patient",
+                "id": "p1",
+                "gender": "female",
+                "name": [{ "family": "Chalmers", "given": ["Peter"] }]
+            })
+        );
+        let keys: Vec<&String> = subset.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["resourceType", "id", "gender", "name"]);
     }
 }

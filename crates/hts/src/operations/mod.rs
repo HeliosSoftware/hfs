@@ -9,7 +9,7 @@
 //! | Module | Endpoint(s) |
 //! |--------|-------------|
 //! | [`batch`] | `POST /` — FHIR batch/transaction |
-//! | [`closure`] | `POST /ConceptMap/$closure` |
+//! | [`closure`] | `POST /$closure`, `POST /ConceptMap/$closure` |
 //! | [`crud`] | `GET/POST/PUT/DELETE /CodeSystem`, `/ValueSet`, `/ConceptMap` |
 //! | [`expand`] | `GET/POST /ValueSet/$expand` |
 //! | [`format`] | Content-type negotiation and JSON→XML serialization (shared) |
@@ -52,6 +52,8 @@ pub mod lookup;
 pub mod metadata;
 pub mod params;
 pub mod search;
+pub(crate) mod stored_expansion;
 pub mod subsumes;
+pub(crate) mod supplements;
 pub mod translate;
 pub mod validate_code;

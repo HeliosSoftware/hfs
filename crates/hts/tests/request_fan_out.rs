@@ -415,14 +415,15 @@ macro_rules! scenarios {
 
                 let mut batch = vec![shared];
                 batch.resize(40_000, json!({"name": "validation"}));
-                assert_too_costly(
-                    app.post_fhir(
-                        "/ValueSet/$batch-validate-code",
-                        json!({"resourceType": "Parameters", "parameter": batch}).to_string(),
-                    )
-                    .await,
-                );
-
+                for form in ["ValueSet", "CodeSystem"] {
+                    assert_too_costly(
+                        app.post_fhir(
+                            &format!("/{form}/$batch-validate-code"),
+                            json!({"resourceType": "Parameters", "parameter": batch}).to_string(),
+                        )
+                        .await,
+                    );
+                }
             }
 
             /// A CodeableConcept is refused for its codings times the shared
