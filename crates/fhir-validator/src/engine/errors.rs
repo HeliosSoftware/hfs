@@ -249,6 +249,26 @@ pub(crate) fn msg_slice_open_at_end() -> String {
     "unmatched item must be at the end of the array (openAtEnd slicing)".to_string()
 }
 
+/// [helios] A `closed` or `openAtEnd` violation the engine cannot confirm:
+/// the item may belong to a slice it has no way to match (#3724). Reported
+/// as a warning, at the item's path.
+pub(crate) fn msg_slice_unmatched_unjudged(rule: &str, matchless: &[&str]) -> String {
+    let slices = matchless
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if matchless.len() == 1 {
+        "slice"
+    } else {
+        "slices"
+    };
+    format!(
+        "item does not match any slice the validator can evaluate ({rule} slicing); \
+         {noun} {slices} cannot be matched"
+    )
+}
+
 /// [helios] `ordered: true` violation, at the out-of-order item's path.
 pub(crate) fn msg_slice_order(slice: &str) -> String {
     format!("slice '{slice}' is out of order (ordered slicing)")
@@ -473,6 +493,16 @@ mod tests {
         assert_eq!(
             msg_slice_open_at_end(),
             "unmatched item must be at the end of the array (openAtEnd slicing)"
+        );
+        assert_eq!(
+            msg_slice_unmatched_unjudged("closed", &["range"]),
+            "item does not match any slice the validator can evaluate (closed slicing); \
+             slice 'range' cannot be matched"
+        );
+        assert_eq!(
+            msg_slice_unmatched_unjudged("openAtEnd", &["a", "b"]),
+            "item does not match any slice the validator can evaluate (openAtEnd slicing); \
+             slices 'a', 'b' cannot be matched"
         );
         assert_eq!(
             msg_slice_order("home"),
