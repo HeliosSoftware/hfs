@@ -1216,9 +1216,11 @@ limits keep their defaults; the values and the reasons are documented on
 not affected.
 
 The rows read from one such statement (the query's own, and each SQL View the
-embedded engine runs) may hold at most 256 MiB of values in total
-(`MAX_SQL_RESULT_BYTES`, not configurable). Text counts its bytes, a BLOB the
-bytes of its base64 form, a number 8 bytes. A result past it is a `422` that
+embedded engine runs) may hold at most 256 MiB in total
+(`MAX_SQL_RESULT_BYTES`, not configurable). Every cell counts 72 bytes, a NULL
+and a number included; text adds its bytes and a BLOB the bytes of its base64
+form. A result of NULLs or numbers so ends at about 3.7 million cells, 37
+columns at the default 100,000 rows. A result past it is a `422` that
 names the limit (`result exceeds the limit of 268435456 bytes of values for one
 SQL statement`); unlike the row limit it does not cut the result. This bounds
 what the server buffers of a result. It does not bound what SQLite holds while
