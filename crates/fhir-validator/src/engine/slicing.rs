@@ -36,9 +36,12 @@
 //! a Reference against the instance (`contained`, Bundle `entry.resource`)
 //! plus any prefetched `resolution_resources`. The engine does not hit storage.
 //! A slice with no `match` matches nothing unless the slice schema itself
-//! carries `pattern`/`fixed`.
+//! carries `pattern`/`fixed`. While a slicing has such a slice, an item no
+//! slice matched may belong to it, so the `closed` and `openAtEnd` rules
+//! report the item as a warning rather than an error, and `@default` does
+//! not absorb it (#3724).
 
-use super::errors::{self, ErrorKind};
+use super::errors::{self, ErrorKind, Severity};
 use super::walk::{
     SchemaSet, WalkCtx, add_schemas_to_set, conforms_to, is_slice_match, validate_node,
 };
@@ -64,6 +67,45 @@ struct LayerMark {
     /// Items left out of a slice only because it was undecided. The
     /// `closed` and `openAtEnd` rules do not report them.
     undecided_items: Vec<bool>,
+    /// Slices the engine can never put an item in (see [`can_never_match`]).
+    /// While there is one, an item no slice matched may belong to it: the
+    /// `closed` and `openAtEnd` rules report such an item as a warning,
+    /// and `@default` does not absorb it (#3724).
+    matchless: Vec<String>,
+}
+
+/// A slice the engine can never put an item in: no matcher, and no
+/// `pattern`/`fixed` on its schema to fall back on (a constraining slice
+/// gets no such fallback). The converter leaves a slice like this when it
+/// cannot translate the discriminator. A reslice is not one: its items also
+/// belong to its parent.
+fn can_never_match(name: &str, slice: &Slice) -> bool {
+    if name == DEFAULT_SLICE || slice.match_.is_some() || slice.reslice.is_some() {
+        return false;
+    }
+    slice.slice_is_constraining == Some(true)
+        || slice
+            .schema
+            .as_ref()
+            .is_none_or(|schema| schema.pattern.is_none() && schema.fixed.is_none())
+}
+
+/// Report an item a `closed` or `openAtEnd` rule leaves outside every slice:
+/// an error, or a warning when a slice nothing can match may hold it.
+fn report_unmatched(ctx: &mut WalkCtx<'_>, index: usize, rule: &str, mark: &LayerMark) {
+    ctx.path.push_index(index);
+    if mark.matchless.is_empty() {
+        let message = match rule {
+            "closed" => errors::msg_slice_closed_unmatched(),
+            _ => errors::msg_slice_open_at_end(),
+        };
+        ctx.error(ErrorKind::SliceUnmatched, message);
+    } else {
+        let matchless: Vec<&str> = mark.matchless.iter().map(String::as_str).collect();
+        let message = errors::msg_slice_unmatched_unjudged(rule, &matchless);
+        ctx.error_with_severity(ErrorKind::SliceUnmatched, message, Severity::Warning);
+    }
+    ctx.path.pop();
 }
 
 /// Run the slicing pass over an array element. Returns the indices of items
@@ -110,16 +152,28 @@ pub(super) fn validate_slices(
                 }
             }
         }
+        let matchless: Vec<String> = slicing
+            .slices
+            .iter()
+            .filter(|(name, slice)| can_never_match(name, slice))
+            .map(|(name, _)| name.clone())
+            .collect();
         // `@default` (closed slicing only) absorbs items no other slice
-        // matched; count them so its own min/max can apply.
+        // matched; count them so its own min/max can apply. With a slice
+        // nothing can match, an unmatched item may be that slice's, so the
+        // count is unknown and `@default`'s `min` is not enforced.
         if slicing.slices.contains_key(DEFAULT_SLICE) && slicing.rules.as_deref() == Some("closed")
         {
-            let absorbed = item_matches
-                .iter()
-                .zip(&undecided_items)
-                .filter(|(m, undecided)| m.is_empty() && !**undecided)
-                .count() as u64;
-            *counters.get_mut(DEFAULT_SLICE).expect("counter exists") = absorbed;
+            if matchless.is_empty() {
+                let absorbed = item_matches
+                    .iter()
+                    .zip(&undecided_items)
+                    .filter(|(m, undecided)| m.is_empty() && !**undecided)
+                    .count() as u64;
+                *counters.get_mut(DEFAULT_SLICE).expect("counter exists") = absorbed;
+            } else {
+                undecided_slices.insert(DEFAULT_SLICE.to_string());
+            }
         }
         marks.push(LayerMark {
             slicing,
@@ -127,6 +181,7 @@ pub(super) fn validate_slices(
             item_matches,
             undecided_slices,
             undecided_items,
+            matchless,
         });
     }
 
@@ -165,10 +220,13 @@ pub(super) fn validate_slices(
                     continue;
                 }
                 match default_slice {
+                    // An item that may belong to a slice nothing can match is
+                    // not known to be `@default`'s, so its schema is not
+                    // applied; the item is reported instead.
                     Some(Slice {
                         schema: Some(schema),
                         ..
-                    }) => {
+                    }) if mark.matchless.is_empty() => {
                         let mut extended = elset.clone();
                         add_schemas_to_set(ctx, &mut extended, Arc::clone(schema), DEFAULT_SLICE);
                         ctx.path.push_index(index);
@@ -176,18 +234,11 @@ pub(super) fn validate_slices(
                         ctx.path.pop();
                         consumed.insert(index);
                     }
-                    Some(_) => {
+                    Some(_) if mark.matchless.is_empty() => {
                         // @default without a schema: absorbed, nothing extra
                         // to check; the plain pass still validates the item.
                     }
-                    None => {
-                        ctx.path.push_index(index);
-                        ctx.error(
-                            ErrorKind::SliceUnmatched,
-                            errors::msg_slice_closed_unmatched(),
-                        );
-                        ctx.path.pop();
-                    }
+                    _ => report_unmatched(ctx, index, rules, mark),
                 }
             }
         } else if rules == "openAtEnd"
@@ -195,9 +246,7 @@ pub(super) fn validate_slices(
         {
             for (index, matches) in mark.item_matches.iter().enumerate().take(last_matched) {
                 if matches.is_empty() && !mark.undecided_items[index] {
-                    ctx.path.push_index(index);
-                    ctx.error(ErrorKind::SliceUnmatched, errors::msg_slice_open_at_end());
-                    ctx.path.pop();
+                    report_unmatched(ctx, index, rules, mark);
                 }
             }
         }
