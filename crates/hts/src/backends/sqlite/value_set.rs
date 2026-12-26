@@ -2752,7 +2752,10 @@ fn expand_inline_filtered(
         // implementation in `apply_compose_filters_to_candidates`: property=,
         // hierarchy ops (is-a / descendent-of / generalizes / child-of), or
         // regex.  ECL `constraint` filters use `ecl::filter_candidates` instead
-        // of full expansion when the FTS-first path is taken.
+        // of full expansion when the FTS-first path is taken.  A filter on a
+        // built-in property (`status = active`) is not batchable: it selects
+        // from the whole code system, so narrowing to the best-ranked text
+        // candidates first would drop most of what it selects.
         let compose_filters: &[serde_json::Value] = inc["filter"]
             .as_array()
             .map(|a| a.as_slice())
@@ -2761,7 +2764,9 @@ fn expand_inline_filtered(
             && compose_filters.iter().all(|f| {
                 let op = f["op"].as_str().unwrap_or("");
                 let prop = f["property"].as_str().unwrap_or("");
-                (op == "=" && prop != "constraint")
+                (op == "="
+                    && prop != "constraint"
+                    && !known_properties::filter_needs_declarations(prop))
                     || ((prop == "concept" || prop == "code")
                         && matches!(op, "is-a" | "descendent-of" | "generalizes" | "child-of"))
                     || op == "regex"
@@ -4658,19 +4663,34 @@ fn known_property_sql(
     (sql, params)
 }
 
+/// Whether `system_id` has at most
+/// [`known_properties::SMALL_SYSTEM_CONCEPTS`] concepts: reads no more index
+/// entries than that.
+fn is_small_system(conn: &Connection, system_id: &str) -> bool {
+    let sql = format!(
+        "SELECT 1 FROM concepts WHERE system_id = ?1 LIMIT 1 OFFSET {}",
+        known_properties::SMALL_SYSTEM_CONCEPTS
+    );
+    conn.prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.exists([system_id]))
+        .map(|larger| !larger)
+        .unwrap_or(false)
+}
+
 /// The concepts of `system_id` that `predicate` selects, in one statement.
-/// A filter that selects few concepts (`status = retired`,
+/// In a large system a filter that selects few concepts (`status = retired`,
 /// `notSelectable = true`) is driven from the `(property, value, concept_id)`
 /// index, like [`query_property_eq`]; only one that selects most of the
-/// system (`inactive = false`) visits every concept of it.
+/// system (`inactive = false`) visits every concept of it. A small system is
+/// filtered concept by concept.
 fn query_known_property(
     conn: &Connection,
     system_url: &str,
     system_id: &str,
     predicate: &PropertyPredicate,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
-    let (condition, params) =
-        known_property_sql(predicate, Probe::Sets, vec![system_id.to_string()]);
+    let probe = predicate.whole_system_probe(|| is_small_system(conn, system_id));
+    let (condition, params) = known_property_sql(predicate, probe, vec![system_id.to_string()]);
     let sql = format!(
         "SELECT c.code, c.display FROM concepts c \
          WHERE c.system_id = ?1 AND {condition} ORDER BY c.code"

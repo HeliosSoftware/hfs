@@ -968,13 +968,14 @@ async fn inactive_other_codings<B: TerminologyBackend>(
     inactive
 }
 
-/// Whether a stored `CodeSystem.concept` entry is deprecated by its
-/// properties: `deprecated` is `true`, or `status` is `deprecated`, under the
-/// codes `declared` (the `CodeSystem.property` array) gives those properties.
-fn concept_is_deprecated(entry: &Value, declared: Option<&Value>) -> bool {
-    let Some(properties) = entry.get("property").and_then(Value::as_array) else {
-        return false;
-    };
+/// What the built-in properties say about a stored `CodeSystem.concept`
+/// entry, under the codes `declared` (the `CodeSystem.property` array) gives
+/// those properties. The same reading as `$expand` and the filters use.
+fn concept_known_values(
+    entry: &Value,
+    declared: Option<&Value>,
+) -> Option<crate::backends::known_properties::KnownValues> {
+    let properties = entry.get("property").and_then(Value::as_array)?;
     let pairs: Vec<(&str, String)> = properties
         .iter()
         .filter_map(|p| {
@@ -991,9 +992,10 @@ fn concept_is_deprecated(entry: &Value, declared: Option<&Value>) -> bool {
             Some((code, value))
         })
         .collect();
-    crate::backends::known_properties::KnownPropertyCodes::from_declarations(declared)
-        .values(pairs.iter().map(|(code, value)| (*code, value.as_str())))
-        .deprecated
+    Some(
+        crate::backends::known_properties::KnownPropertyCodes::from_declarations(declared)
+            .values(pairs.iter().map(|(code, value)| (*code, value.as_str()))),
+    )
 }
 
 /// Inspect the concept's stored `extension[]` and `designation[].extension[]`
@@ -1087,14 +1089,17 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
     // (a2) The `deprecated` built-in property: a `deprecated` flag, or a
     // `status` of `deprecated`, stated under whatever code the code system
     // gives those properties. A deprecated code stays valid (it is not
-    // inactive), so this is a warning plus the `status` parameter whatever
-    // the outcome of the validation.
+    // inactive), so this is a warning whatever the outcome of the
+    // validation. The `status` parameter says `deprecated` when that is the
+    // concept's status as `$expand` reports it: not for a concept that states
+    // another status, nor for one that the `inactive` flag makes inactive.
     let already_deprecated = resp
         .issues
         .iter()
         .any(|i| i.message_id.as_deref() == Some("DEPRECATED_CONCEPT_FOUND"));
-    if !already_deprecated && concept_is_deprecated(entry, declared_properties) {
-        if resp.concept_status.is_none() {
+    let known = concept_known_values(entry, declared_properties);
+    if let Some(known) = known.filter(|known| known.deprecated && !already_deprecated) {
+        if resp.concept_status.is_none() && known.status.iter().any(|s| s == "deprecated") {
             resp.concept_status = Some("deprecated".to_string());
         }
         resp.issues.push(ValidationIssue {

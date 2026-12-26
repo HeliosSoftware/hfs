@@ -65,14 +65,30 @@ impl KnownProperty {
     }
 }
 
+/// The namespace of the standard concept properties.
+const STANDARD_PROPERTIES: &str = "http://hl7.org/fhir/concept-properties#";
+
+/// The uri FHIR itself gives the `inactive` property of SNOMED CT
+/// (<https://hl7.org/fhir/snomedct.html#props>): the same property, under
+/// the name of the RF2 column it is derived from.
+const SNOMED_INACTIVE: &str = "http://snomed.info/field/Concept.active";
+
+/// Whether a `CodeSystem.property.uri` names the standard property
+/// `canonical`. The whole uri decides: `…/some-other-properties#status` is a
+/// property of that namespace, not the standard `status`.
+fn names_standard_property(uri: &str, canonical: &str) -> bool {
+    uri.strip_prefix(STANDARD_PROPERTIES) == Some(canonical)
+        || (canonical == "inactive" && uri == SNOMED_INACTIVE)
+}
+
 /// The local codes under which a code system holds the standard property
 /// `canonical`, given its `CodeSystem.property` array.
 ///
-/// A declaration whose `uri` ends in `#<canonical>` names the property,
-/// whatever its `code`. The standard code itself counts too, unless the code
-/// system declares that code with a uri of another property.
+/// A declaration whose `uri` is `http://hl7.org/fhir/concept-properties#<canonical>`
+/// names the property, whatever its `code`. The standard code itself counts
+/// too, unless the code system declares that code with a uri of another
+/// property.
 pub(crate) fn local_property_codes(declared: Option<&Value>, canonical: &str) -> Vec<String> {
-    let suffix = format!("#{canonical}");
     let mut codes: Vec<String> = Vec::new();
     let mut standard_code_is_another_property = false;
     for entry in declared.and_then(Value::as_array).into_iter().flatten() {
@@ -80,7 +96,7 @@ pub(crate) fn local_property_codes(declared: Option<&Value>, canonical: &str) ->
             continue;
         };
         let uri = entry.get("uri").and_then(Value::as_str).unwrap_or("");
-        if uri.ends_with(&suffix) || uri == canonical {
+        if names_standard_property(uri, canonical) {
             if code != canonical && !codes.iter().any(|c| c == code) {
                 codes.push(code.to_string());
             }
@@ -265,11 +281,18 @@ pub(crate) fn filter_needs_declarations(property: &str) -> bool {
     KnownProperty::from_name(property).is_some()
 }
 
+/// The most values an `in` / `not-in` filter on a built-in property takes.
+/// Each is one bound parameter of the statement, a few times over, and the
+/// databases take 32,766 (SQLite) and 65,535 (PostgreSQL) parameters.
+pub(crate) const MAX_FILTER_VALUES: usize = 5_000;
+
+/// The distinct values of a comma-separated filter value, in order.
 fn comma_separated(value: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
     value
         .split(',')
         .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .filter(|v| !v.is_empty() && seen.insert(*v))
         .map(str::to_string)
         .collect()
 }
@@ -298,8 +321,21 @@ impl PropertyPredicate {
                     Test::NotIn(values)
                 }
             }
-            "in" => Test::In(comma_separated(value)),
-            "not-in" => Test::NotIn(comma_separated(value)),
+            "in" | "not-in" => {
+                let values = comma_separated(value);
+                if values.len() > MAX_FILTER_VALUES {
+                    return Err(HtsError::VsInvalid(format!(
+                        "The filter with property = {property}, op = {op} lists {} values; \
+                         at most {MAX_FILTER_VALUES} are supported",
+                        values.len()
+                    )));
+                }
+                if op == "in" {
+                    Test::In(values)
+                } else {
+                    Test::NotIn(values)
+                }
+            }
             "exists" => match value {
                 "true" => Test::Exists(true),
                 "false" => Test::Exists(false),
@@ -408,6 +444,17 @@ impl PropertyPredicate {
         }
     }
 
+    /// The [`Probe`] for a statement that selects from a whole code system.
+    /// `small` says whether the system has at most [`SMALL_SYSTEM_CONCEPTS`]
+    /// concepts; it is asked only when the answer changes the statement.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    pub(crate) fn whole_system_probe(&self, small: impl FnOnce() -> bool) -> Probe {
+        match self.selection() {
+            Selection::With(_) if small() => Probe::PerConcept,
+            _ => Probe::Sets,
+        }
+    }
+
     /// The predicate in terms of `concept_properties` rows.
     #[cfg(any(feature = "sqlite", feature = "postgres"))]
     fn selection(&self) -> Selection {
@@ -507,16 +554,22 @@ impl PropertyPredicate {
 pub(crate) enum Probe {
     /// `id IN (SELECT concept_id …)`: the concepts that have the property
     /// are read once from the `(property, value, concept_id)` index. For a
-    /// statement over a whole code system, where a selective filter then
+    /// statement over a large code system, where a selective filter then
     /// drives the statement from that index instead of visiting every
-    /// concept of the system.
+    /// concept of the system. That index has no code system in it, so the
+    /// rows of every code system with the property are read.
     Sets,
     /// `EXISTS (… WHERE concept_id = id …)`: one lookup per concept in the
-    /// `(concept_id, property, value)` index. For a statement that has
-    /// already narrowed the concepts to a few candidates.
-    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    /// `(concept_id, property, value)` index. For a statement over a few
+    /// concepts: candidates another filter selected, or a small code system,
+    /// which then does not pay for the rows of a large one beside it.
     PerConcept,
 }
+
+/// A code system with at most this many concepts is filtered concept by
+/// concept ([`Probe::PerConcept`]).
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const SMALL_SYSTEM_CONCEPTS: usize = 2_000;
 
 /// The concepts a predicate selects.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -641,6 +694,69 @@ mod tests {
             PropertyPredicate::new(&codes, "notSelectable", "=", "true").unwrap(),
             None
         );
+    }
+
+    /// Another namespace's `#status` / `#deprecated` (as the HL7 work group
+    /// code systems of THO declare) is that namespace's property.
+    #[test]
+    fn a_uri_that_only_ends_like_the_standard_one_is_another_property() {
+        let declared = json!([
+            {"code": "entityStatus",
+             "uri": "http://terminology.hl7.org/CodeSystem/hl7-organizational-entity-concept-properties#status"},
+            {"code": "jiraDeprecated",
+             "uri": "http://terminology.hl7.org/CodeSystem/hl7-jira-spec-work-group-concept-properties#deprecated"},
+            {"code": "grouper", "uri": "http://example.org/properties#notSelectable"},
+            {"code": "gone", "uri": "inactive"}
+        ]);
+        let codes = KnownPropertyCodes::from_declarations(Some(&declared));
+        assert_eq!(codes.codes(KnownProperty::Status), ["status"]);
+        assert_eq!(codes.codes(KnownProperty::Deprecated), ["deprecated"]);
+        assert_eq!(codes.codes(KnownProperty::NotSelectable), ["notSelectable"]);
+        assert_eq!(codes.codes(KnownProperty::Inactive), ["inactive"]);
+        // So a concept whose `entityStatus` is `inactive` is not inactive.
+        let values = codes.values([("entityStatus", "inactive"), ("jiraDeprecated", "true")]);
+        assert!(!values.inactive && !values.deprecated && values.status.is_empty());
+    }
+
+    /// FHIR's own declaration of the SNOMED CT `inactive` property.
+    #[test]
+    fn the_snomed_inactive_property_is_the_standard_one() {
+        let declared = json!([
+            {"code": "inactive", "uri": "http://snomed.info/field/Concept.active"}
+        ]);
+        let codes = KnownPropertyCodes::from_declarations(Some(&declared));
+        assert_eq!(codes.codes(KnownProperty::Inactive), ["inactive"]);
+        assert!(codes.values([("inactive", "true")]).inactive);
+        // The uri means `inactive` only.
+        let declared = json!([
+            {"code": "status", "uri": "http://snomed.info/field/Concept.active"}
+        ]);
+        let codes = KnownPropertyCodes::from_declarations(Some(&declared));
+        assert!(codes.codes(KnownProperty::Status).is_empty());
+    }
+
+    #[test]
+    fn a_list_filter_takes_a_bounded_number_of_values() {
+        let list = |n: usize| {
+            (0..n)
+                .map(|i| format!("v{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for op in ["in", "not-in"] {
+            assert!(
+                PropertyPredicate::new(&codes(), "status", op, &list(MAX_FILTER_VALUES))
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(matches!(
+                PropertyPredicate::new(&codes(), "status", op, &list(MAX_FILTER_VALUES + 1)),
+                Err(HtsError::VsInvalid(_))
+            ));
+            // The same value again is not another value.
+            let repeated = format!("{},{}", list(MAX_FILTER_VALUES), list(MAX_FILTER_VALUES));
+            assert!(PropertyPredicate::new(&codes(), "status", op, &repeated).is_ok());
+        }
     }
 
     /// The concepts of the tx-ecosystem `known-properties` code system.

@@ -3299,16 +3299,36 @@ async fn known_filter_predicate_pg(
 }
 
 /// The concepts of `system_id` that `predicate` selects, in one statement.
-/// Like [`pg_filter_property_eq`], it reads the concepts that have a property
-/// from `idx_props_property_value` instead of probing every concept of the
-/// system.
+/// In a large system it reads the concepts that have a property from
+/// `idx_props_property_value`, like [`pg_filter_property_eq`], instead of
+/// probing every concept of the system; a small system is filtered concept
+/// by concept, so that it does not read the property rows of every other
+/// code system.
 async fn pg_filter_known_property(
     client: &tokio_postgres::Client,
     system_id: &str,
     predicate: &PropertyPredicate,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
+    // Asked up front (at most `SMALL_SYSTEM_CONCEPTS` index entries) only
+    // when the answer changes the statement.
+    let probe = if predicate.whole_system_probe(|| true) == Probe::PerConcept {
+        let larger = client
+            .query_opt(
+                "SELECT 1 FROM concepts WHERE system_id = $1 OFFSET $2 LIMIT 1",
+                &[
+                    &system_id,
+                    &(known_properties::SMALL_SYSTEM_CONCEPTS as i64),
+                ],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+            .is_some();
+        predicate.whole_system_probe(|| !larger)
+    } else {
+        Probe::Sets
+    };
     let mut texts: Vec<String> = vec![system_id.to_string()];
-    let condition = predicate.sql("c.id", Probe::Sets, &mut |value| {
+    let condition = predicate.sql("c.id", probe, &mut |value| {
         texts.push(value.to_string());
         format!("${}", texts.len())
     });

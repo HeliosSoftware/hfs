@@ -46,6 +46,17 @@ const OTHER_URI: &str = "http://kp-4127.example/cs/other-uri";
 /// Properties of its own, one declared with a uri and one without.
 const CUSTOM: &str = "http://kp-4127.example/cs/custom";
 
+/// The concepts of `DECLARED` among enough concepts without properties to
+/// make it a large code system, which is filtered by another statement than
+/// a small one.
+const PADDED: &str = "http://kp-4127.example/cs/padded";
+const PADDING: usize = 2_100;
+/// Declares `#status` and `#deprecated` properties of another namespace, as
+/// the HL7 work group code systems do.
+const OTHER_NAMESPACE: &str = "http://kp-4127.example/cs/other-namespace";
+/// Combinations of the flags and a status.
+const COMBINED: &str = "http://kp-4127.example/cs/combined";
+
 const ALL: [&str; 7] = [
     "abstract",
     "active",
@@ -82,6 +93,16 @@ fn concepts(not_selectable: &str) -> Value {
         ]},
         {"code": "plain", "display": "No properties"}
     ])
+}
+
+fn pad(n: usize) -> String {
+    format!("pad{n:04}")
+}
+
+fn padded_concepts() -> Value {
+    let mut all = concepts("abstract").as_array().cloned().unwrap_or_default();
+    all.extend((0..PADDING).map(|n| json!({"code": pad(n), "display": format!("Padding {n}")})));
+    Value::Array(all)
 }
 
 fn stored_url(name: &str) -> String {
@@ -137,6 +158,49 @@ async fn load(app: &App) {
                     {"code": "leaf", "display": "Leaf"}
                 ]
             }},
+            {"resource": {
+                "resourceType": "CodeSystem", "url": PADDED, "version": "1.0.0",
+                "status": "active", "content": "complete", "caseSensitive": true,
+                "property": [
+                    {"code": "abstract", "uri": standard("notSelectable"), "type": "boolean"}
+                ],
+                "concept": padded_concepts()
+            }},
+            {"resource": {
+                "resourceType": "CodeSystem", "url": OTHER_NAMESPACE, "version": "1.0.0",
+                "status": "active", "content": "complete", "caseSensitive": true,
+                "property": [
+                    {"code": "entityStatus", "type": "code",
+                     "uri": "http://kp-4127.example/organizational-entity-properties#status"},
+                    {"code": "jiraDeprecated", "type": "boolean",
+                     "uri": "http://kp-4127.example/jira-properties#deprecated"}
+                ],
+                "concept": [
+                    {"code": "closed", "display": "Closed group", "property": [
+                        {"code": "entityStatus", "valueCode": "inactive"},
+                        {"code": "jiraDeprecated", "valueBoolean": true}
+                    ]},
+                    {"code": "open", "display": "Open group", "property": [
+                        {"code": "entityStatus", "valueCode": "active"}
+                    ]}
+                ]
+            }},
+            {"resource": {
+                "resourceType": "CodeSystem", "url": COMBINED, "version": "1.0.0",
+                "status": "active", "content": "complete", "caseSensitive": true,
+                "concept": [
+                    {"code": "both-flags", "display": "Inactive and deprecated", "property": [
+                        {"code": "inactive", "valueBoolean": true},
+                        {"code": "deprecated", "valueBoolean": true}
+                    ]},
+                    {"code": "active-deprecated", "display": "Active, deprecated", "property": [
+                        {"code": "status", "valueCode": "active"},
+                        {"code": "deprecated", "valueBoolean": true}
+                    ]},
+                    {"code": "defined", "display": "Defined", "definition": "A definition"}
+                ]
+            }},
+            {"resource": stored("combined", json!({"system": COMBINED}))},
             {"resource": stored("whole", json!({"system": DECLARED}))},
             {"resource": stored("deprecated", json!({"system": DECLARED, "filter": [
                 {"property": "deprecated", "op": "=", "value": "true"}]}))},
@@ -169,8 +233,8 @@ async fn load(app: &App) {
         status == StatusCode::OK || status == StatusCode::MULTI_STATUS,
         "import: {status} {imported}"
     );
-    assert_eq!(imported["code_systems"], 4, "{imported}");
-    assert_eq!(imported["value_sets"], 4, "{imported}");
+    assert_eq!(imported["code_systems"], 7, "{imported}");
+    assert_eq!(imported["value_sets"], 5, "{imported}");
 }
 
 fn filtered(system: &str, property: &str, op: &str, value: &str) -> Value {
@@ -385,8 +449,15 @@ async fn assert_filters(app: &App) {
         ("deprecated", "exists", "true", without(&[])),
         ("deprecated", "exists", "false", vec![]),
     ];
-    for system in [DECLARED, UNDECLARED] {
+    for system in [DECLARED, UNDECLARED, PADDED] {
         for (property, op, value, expected) in &cases {
+            // A concept without properties is selected wherever `plain` is.
+            let mut expected: Vec<String> = expected.iter().map(|c| c.to_string()).collect();
+            if system == PADDED && expected.iter().any(|c| c == "plain") {
+                expected.extend((0..PADDING).map(pad));
+                expected.sort();
+            }
+            let expected = &expected;
             let body = expand(app, filtered(system, property, op, value), json!([])).await;
             assert_eq!(
                 codes_of(&body),
@@ -784,6 +855,222 @@ async fn assert_inactive_coding_is_named(app: &App) {
     }
 }
 
+/// A `#status` / `#deprecated` property of another namespace is not the
+/// standard one: it is not returned unasked, it does not make a concept
+/// inactive, and a filter on `status` does not read it.
+async fn assert_other_namespace_is_another_property(app: &App) {
+    let whole = json!({"resourceType": "ValueSet", "status": "active",
+                       "compose": {"include": [{"system": OTHER_NAMESPACE}]}});
+    let body = expand(app, whole.clone(), json!([])).await;
+    assert_eq!(codes_of(&body), ["closed", "open"]);
+    assert!(declared_of(&body).is_empty(), "{body}");
+    for code in ["closed", "open"] {
+        let e = entry(&body, code);
+        assert!(properties_of(e).is_empty(), "{code}: {body}");
+        assert!(e.get("inactive").is_none(), "{code}: {body}");
+    }
+    for (property, op, value, expected) in [
+        ("status", "=", "inactive", vec![]),
+        ("status", "exists", "true", vec![]),
+        ("inactive", "=", "true", vec![]),
+        ("deprecated", "=", "true", vec![]),
+        ("deprecated", "=", "false", vec!["closed", "open"]),
+        ("entityStatus", "=", "inactive", vec!["closed"]),
+    ] {
+        let body = expand(
+            app,
+            filtered(OTHER_NAMESPACE, property, op, value),
+            json!([]),
+        )
+        .await;
+        assert_eq!(codes_of(&body), expected, "{property} {op} {value}");
+    }
+    // Asked for by its own code, it is returned like any property.
+    let body = expand(
+        app,
+        whole,
+        json!([{"name": "property", "valueString": "entityStatus"}]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(entry(&body, "closed")),
+        [("entityStatus".to_string(), "inactive".to_string())]
+    );
+}
+
+/// `$expand` and `$validate-code` read a concept with several of the
+/// properties the same way: the `inactive` flag decides the status before the
+/// `deprecated` flag does, and a stated status stays the status.
+async fn assert_combined_properties_agree(app: &App) {
+    let whole = json!({"resourceType": "ValueSet", "status": "active",
+                       "compose": {"include": [{"system": COMBINED}]}});
+    let body = expand(app, whole.clone(), json!([])).await;
+    let status = |value: &str| vec![("status".to_string(), value.to_string())];
+    assert_eq!(
+        properties_of(entry(&body, "both-flags")),
+        status("inactive")
+    );
+    assert_eq!(entry(&body, "both-flags")["inactive"], true, "{body}");
+    assert!(
+        properties_of(entry(&body, "active-deprecated")).is_empty(),
+        "{body}"
+    );
+
+    for (code, inactive) in [("both-flags", true), ("active-deprecated", false)] {
+        let body = app
+            .post(
+                "/ValueSet/$validate-code",
+                json!({"resourceType": "Parameters", "parameter": [
+                    {"name": "url", "valueUri": stored_url("combined")},
+                    {"name": "system", "valueUri": COMBINED},
+                    {"name": "code", "valueCode": code}
+                ]}),
+            )
+            .await;
+        assert_eq!(parameter(&body, "result")["valueBoolean"], true, "{body}");
+        // Deprecated by its flag: warned about. Its status is not
+        // `deprecated`, so the answer does not say so.
+        assert_eq!(
+            issues_with(&body, "DEPRECATED_CONCEPT_FOUND").len(),
+            1,
+            "{code}: {body}"
+        );
+        assert!(parameter(&body, "status").is_null(), "{code}: {body}");
+        assert_eq!(
+            parameter(&body, "inactive")["valueBoolean"] == true,
+            inactive,
+            "{code}: {body}"
+        );
+        assert_eq!(
+            issues_with(&body, "INACTIVE_CONCEPT_FOUND").len(),
+            usize::from(inactive),
+            "{code}: {body}"
+        );
+    }
+
+    // `definition` named beside the wildcard is returned with everything
+    // that is stored.
+    let body = expand(
+        app,
+        whole,
+        json!([
+            {"name": "property", "valueString": "*"},
+            {"name": "property", "valueString": "definition"}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(entry(&body, "defined")),
+        [("definition".to_string(), "A definition".to_string())]
+    );
+    assert!(
+        properties_of(entry(&body, "active-deprecated"))
+            .contains(&("deprecated".to_string(), "true".to_string())),
+        "{body}"
+    );
+}
+
+/// A list too long for one statement is refused as a bad value set, not
+/// answered with a server error.
+async fn assert_long_value_lists_are_refused(app: &App) {
+    let list = |n: usize| {
+        (0..n)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    for op in ["in", "not-in"] {
+        let body = expand(
+            app,
+            filtered(DECLARED, "status", op, &list(5_000)),
+            json!([]),
+        )
+        .await;
+        assert_eq!(
+            codes_of(&body).len(),
+            if op == "in" { 0 } else { ALL.len() },
+            "{op}"
+        );
+        let (status, body) = app
+            .post_status(
+                "/ValueSet/$expand",
+                json!({"resourceType": "Parameters", "parameter": [
+                    {"name": "valueSet",
+                     "resource": filtered(DECLARED, "status", op, &list(70_000))}
+                ]}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{op}: {body}");
+    }
+}
+
+/// A filter on a built-in property together with the `filter` text
+/// parameter: the text narrows what the property filter selects, on a code
+/// system with more text matches than a full-text candidate list holds.
+async fn assert_text_filter_narrows_a_property_filter(app: &App) {
+    const BIG: &str = "http://kp-4127.example/cs/big";
+    let concepts: Vec<Value> = (0..6_000)
+        .map(|n| {
+            let display = if n % 10 == 0 {
+                format!("Other item {n}")
+            } else {
+                format!("Record entry {n}")
+            };
+            let mut property = Vec::new();
+            if n % 4 == 0 {
+                property.push(json!({"code": "status", "valueCode": "active"}));
+            }
+            if n % 2 == 1 {
+                property.push(json!({"code": "inactive", "valueBoolean": true}));
+            }
+            json!({"code": format!("b{n:05}"), "display": display, "property": property})
+        })
+        .collect();
+    let (status, imported) = app
+        .post_status(
+            "/import",
+            json!({"resourceType": "Bundle", "type": "collection", "entry": [{"resource": {
+                "resourceType": "CodeSystem", "url": BIG, "version": "1.0.0",
+                "status": "active", "content": "complete", "caseSensitive": true,
+                "concept": concepts
+            }}]}),
+        )
+        .await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::MULTI_STATUS,
+        "import: {status} {imported}"
+    );
+
+    // Mid-word, so that only a substring match finds it.
+    let text = "ecor";
+    for (property, value, selected) in [("status", "active", 1_500), ("inactive", "false", 3_000)] {
+        let all = expand(app, filtered(BIG, property, "=", value), json!([])).await;
+        assert_eq!(codes_of(&all).len(), selected, "{property} = {value}");
+        let mut expected: Vec<String> = contains(&all)
+            .into_iter()
+            .filter(|e| {
+                e["display"]
+                    .as_str()
+                    .is_some_and(|d| d.to_lowercase().contains(text))
+            })
+            .filter_map(|e| e["code"].as_str().map(str::to_string))
+            .collect();
+        expected.sort();
+        assert!(!expected.is_empty() && expected.len() < selected);
+        let narrowed = expand(
+            app,
+            filtered(BIG, property, "=", value),
+            json!([{"name": "filter", "valueString": text}]),
+        )
+        .await;
+        assert_eq!(
+            codes_of(&narrowed),
+            expected,
+            "{property} = {value} with filter text"
+        );
+    }
+}
+
 async fn assert_contract(app: App) {
     load(&app).await;
     assert_filters(&app).await;
@@ -794,6 +1081,10 @@ async fn assert_contract(app: App) {
     assert_requested_properties(&app).await;
     assert_deprecated_validation(&app).await;
     assert_inactive_coding_is_named(&app).await;
+    assert_other_namespace_is_another_property(&app).await;
+    assert_combined_properties_agree(&app).await;
+    assert_long_value_lists_are_refused(&app).await;
+    assert_text_filter_narrows_a_property_filter(&app).await;
 }
 
 #[cfg(feature = "sqlite")]

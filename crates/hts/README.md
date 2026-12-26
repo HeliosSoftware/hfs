@@ -1144,11 +1144,17 @@ declarations, on both storage backends:
 
 - A property the CodeSystem declares with the uri
   `http://hl7.org/fhir/concept-properties#<name>` is the standard one whatever
-  code it has there (`notSelectable` declared as `abstract`, say). When the
-  CodeSystem declares no such uri, the standard code is used. A property
-  declared under the standard code with another uri is a property of its own:
-  the filter compares its stored values, and it marks nothing `abstract` or
-  `inactive`.
+  code it has there (`notSelectable` declared as `abstract`, say). The whole
+  uri has to match: a property of another namespace whose uri merely ends in
+  `#status` or `#deprecated` (the `entityStatus` and `jiraDeprecated` of the
+  HL7 work group code systems) is not the standard one. The one exception is
+  `http://snomed.info/field/Concept.active`, the uri FHIR gives the `inactive`
+  property of SNOMED CT. The standard code counts as well when the CodeSystem
+  does not declare it. A property declared under the standard code with
+  another uri is a property of its own: the filter compares its stored values.
+  Such a `notSelectable` or `inactive` look-alike marks nothing `abstract` or
+  `inactive`; a `status` look-alike still does, because the `inactive` flag of
+  an expansion reads the property named `status` whatever its uri (#4217).
 - `inactive` is true for a concept whose `inactive` property is `true` or whose
   `status` is `retired` or `inactive`. `deprecated` is true for a concept whose
   `deprecated` property is `true` or whose `status` is `deprecated`; a retired
@@ -1158,12 +1164,15 @@ declarations, on both storage backends:
 - Operators: `=`, `in`, `not-in` and `exists` (`value` `true` or `false`,
   anything else is a `400`). A concept that has no value is selected only by
   `not-in` and by `exists` = `false`. Values are compared case-sensitively:
-  `inactive = TRUE` selects nothing.
+  `inactive = TRUE` selects nothing. An `in` or `not-in` list takes at most
+  5,000 different values; a longer one is a `400`.
 
 `exists` also works on any other property stored for the concepts.
 `ValueSet/$validate-code` applies the same rules. A deprecated code stays
-valid: the answer has `status` = `deprecated` and a `DEPRECATED_CONCEPT_FOUND`
-warning, and no `inactive` parameter.
+valid: the answer has a `DEPRECATED_CONCEPT_FOUND` warning and no `inactive`
+parameter, and `status` = `deprecated` when that is the concept's status as
+the expansion reports it (not when the concept states another status, or is
+inactive by its `inactive` flag as well).
 
 ### ValueSets that carry an expansion
 

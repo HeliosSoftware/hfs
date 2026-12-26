@@ -523,7 +523,10 @@ fn populate_properties<'a, B: TerminologyBackend>(
         use crate::types::PropertyValue;
         let every_property = requested.contains("*");
         let lookup: Vec<String> = if every_property {
-            vec!["*".to_string()]
+            // The names stay in the list: a backend returns what is stored
+            // for `*`, and `definition` (a column, not a stored property)
+            // only when it is named.
+            requested.iter().cloned().collect()
         } else {
             let mut names: IndexSet<String> = requested.clone();
             names.insert(STATUS_PROPERTY.to_string());
