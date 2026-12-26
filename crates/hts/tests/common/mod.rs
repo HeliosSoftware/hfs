@@ -2,6 +2,7 @@
 #![allow(dead_code)] // items are shared across test binaries; not all are used in each
 
 pub mod bundles;
+pub mod modifier_scenarios;
 
 #[cfg(feature = "sqlite")]
 use helios_hts::{backends::SqliteTerminologyBackend, config::HtsConfig, state::AppState};
@@ -382,6 +383,7 @@ pub fn build_params(entries: &[(&str, &str, &str)]) -> String {
 #[cfg(feature = "postgres")]
 pub struct TestAppPg {
     router: Router,
+    refused_index: std::sync::Arc<helios_hts::modifiers::RefusedIndexCache>,
 }
 
 #[cfg(feature = "postgres")]
@@ -408,6 +410,12 @@ impl TestAppPg {
     /// closure missing on purpose would otherwise race every other test in
     /// the binary starting up concurrently.
     pub async fn new_isolated() -> Self {
+        Self::connect(&Self::isolated_database_url().await).await
+    }
+
+    /// Create a fresh database in the shared container, with the resource
+    /// store schema applied, and return its URL for [`Self::connect`].
+    pub async fn isolated_database_url() -> String {
         use helios_persistence::backends::postgres::PostgresBackend;
 
         let shared = pg_http_url().await;
@@ -431,10 +439,12 @@ impl TestAppPg {
             .await
             .expect("Failed to initialize PostgreSQL resource store schema (isolated)");
 
-        Self::connect(&url).await
+        url
     }
 
-    async fn connect(url: &str) -> Self {
+    /// Open a server on the database at `url`, applying the HTS schema and
+    /// its migrations as a starting server does.
+    pub async fn connect(url: &str) -> Self {
         use helios_hts::backends::PostgresTerminologyBackend;
         use helios_persistence::backends::postgres::PostgresBackend;
 
@@ -446,11 +456,35 @@ impl TestAppPg {
             .await
             .expect("Failed to open PostgreSQL resource store");
 
+        let refused_index = backend.refused_index_cache();
         let state = PgAppState::new(backend).with_resource_store_pg(resource_store);
 
         let config = PgHtsConfig::default();
         let router = helios_hts::server::create_app(&config, state);
-        TestAppPg { router }
+        TestAppPg {
+            router,
+            refused_index,
+        }
+    }
+
+    /// The backend's `(index loads, reference statements)` of the
+    /// refused-resource check, see `helios_hts::modifiers`.
+    pub fn refused_index_statements(&self) -> (u64, u64) {
+        self.refused_index.statement_counts()
+    }
+
+    /// `(entries, bytes)` the backend remembers about the URLs requests
+    /// named, see `helios_hts::modifiers::RefusedIndex::remembered_size`.
+    pub fn refused_index_memo(&self) -> (usize, usize) {
+        self.refused_index
+            .get()
+            .map(|index| index.remembered_size())
+            .unwrap_or_default()
+    }
+
+    /// The router, for scenarios shared with the SQLite tests.
+    pub fn router(&self) -> &Router {
+        &self.router
     }
 
     /// POST a FHIR JSON body to `path` with one extra request header,
