@@ -416,7 +416,8 @@ pub const MAX_SQL_COMPOUND_SELECT_TERMS: i32 = 128;
 ///
 /// It is twice [`MAX_SQL_VALUE_BYTES`], so one value at that cap still fits,
 /// and about 2,700 bytes a row at the default `HFS_SOF_SQLQUERY_MAX_ROWS`
-/// (100,000), which is about 80 cells of NULLs or numbers. A value is counted before it is copied out of SQLite, so a
+/// (100,000), which is 37 cells of NULLs or numbers: about 3.7 million
+/// cells in all. A value is counted before it is copied out of SQLite, so a
 /// result past the budget fails with [`SqlQueryError::ResultTooLarge`]
 /// without the value that passed it being read.
 ///
@@ -854,7 +855,9 @@ pub fn read_query_result(
 }
 
 /// Bytes one cell of a buffered result occupies whatever it holds, a NULL
-/// included: its slot in the row.
+/// included: its slot in the row. 72 in this workspace, where `serde_json`
+/// has `preserve_order` (a `Value` holds an `IndexMap` inline); the book and
+/// the `helios-rest` README state that figure, and a test pins it.
 const BUFFERED_CELL_BYTES: usize = std::mem::size_of::<Option<Value>>();
 
 /// What one value of a result adds to the byte count that
@@ -1188,6 +1191,15 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    /// The book and the `helios-rest` README say a cell counts 72 bytes and
+    /// that 37 columns of NULLs or numbers fit at the default row limit. If
+    /// a `serde_json` feature changes the size of a `Value`, correct both.
+    #[test]
+    fn the_documented_cell_size_is_the_one_counted() {
+        assert_eq!(BUFFERED_CELL_BYTES, 72);
+        assert_eq!(MAX_SQL_RESULT_BYTES / BUFFERED_CELL_BYTES / 100_000, 37);
     }
 
     /// Rows past `max_rows` are not read, so they do not count.
