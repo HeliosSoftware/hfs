@@ -2010,3 +2010,37 @@ fn a_key_one_edit_from_a_field_is_still_suggested() {
         unknown[0].fixes
     );
 }
+
+/// The length filter of the typo suggestion counts characters, as the edit
+/// distance does: a key one or two edits from a field keeps its suggestion
+/// when those edits are multi-byte characters, and a key three edits away
+/// gets none.
+#[test]
+fn a_key_with_multi_byte_characters_near_a_field_is_still_suggested() {
+    let suggestion = |key: &str| {
+        let mut doc = valid_doc();
+        let resource = doc["resource"].take();
+        doc.as_object_mut().unwrap().remove("resource");
+        doc[key] = resource;
+        let diagnostics = lint_view_definition(&doc);
+        let unknown = diagnostics_of(&diagnostics, DiagnosticCode::UnknownKey);
+        unknown[0].fixes.iter().find_map(|fix| match fix {
+            Fix::RenameKey { to, .. } => Some(to.clone()),
+            _ => None,
+        })
+    };
+    for key in [
+        "résource",
+        "resourc€",
+        "resource€",
+        "resourc😀",
+        "resource😀",
+        "resource😀😀",
+        "r€sourc€",
+    ] {
+        assert_eq!(suggestion(key).as_deref(), Some("resource"), "{key}");
+    }
+    for key in ["résourcé€", "resource😀😀😀"] {
+        assert_eq!(suggestion(key), None, "{key}");
+    }
+}

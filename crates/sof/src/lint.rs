@@ -1435,9 +1435,10 @@ fn is_singular_plural_variant(a: &str, b: &str) -> bool {
 }
 
 /// The largest edit distance at which [`suggest_key`] still suggests a field.
-/// Two strings whose lengths differ by more than this are further apart than
-/// it, so no distance is computed for them: the fields are ASCII, and a key
-/// that is not has more bytes per character, never fewer.
+/// Two strings whose lengths in characters differ by more than this are
+/// further apart than it, so no distance is computed for them. The lengths
+/// are counted in characters, as the distance is: a key with a multi-byte
+/// character is one edit from a field and several bytes longer.
 const MAX_SUGGESTION_DISTANCE: usize = 2;
 
 /// The best `unknown-key` typo suggestion for `key` among `fields`, or
@@ -1453,11 +1454,12 @@ fn suggest_key<'a>(
     existing: &serde_json::Map<String, Value>,
 ) -> Option<&'a str> {
     let key_lower = key.to_ascii_lowercase();
+    let key_chars = key_lower.chars().count();
     fields
         .iter()
         .enumerate()
         .filter(|(_, f)| !existing.contains_key(f.key))
-        .filter(|(_, f)| f.key.len().abs_diff(key_lower.len()) <= MAX_SUGGESTION_DISTANCE)
+        .filter(|(_, f)| f.key.chars().count().abs_diff(key_chars) <= MAX_SUGGESTION_DISTANCE)
         .filter_map(|(index, f)| {
             let candidate_lower = f.key.to_ascii_lowercase();
             let distance = damerau_levenshtein_distance(&key_lower, &candidate_lower);
