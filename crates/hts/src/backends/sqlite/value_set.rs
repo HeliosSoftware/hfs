@@ -4540,6 +4540,14 @@ fn apply_compose_filters(
             .into_iter()
             .map(|c| c.code)
             .collect();
+            // The closure of a code holds the code itself. An empty one
+            // means the code system does not have the code: what is not
+            // below it is not defined, and the filter selects nothing, as
+            // `is-a` does.
+            if closure.is_empty() {
+                result = Some(Vec::new());
+                continue;
+            }
             match result.as_mut() {
                 Some(prev) => prev.retain(|c| !closure.contains(&c.code)),
                 None => {
@@ -5942,6 +5950,12 @@ fn apply_compose_filters_to_candidates(
             ("concept", "is-not-a") => {
                 let codes: Vec<String> = candidates.iter().map(|c| c.code.clone()).collect();
                 let closure = batch_descendants_in_set(conn, system_id, value, true, &codes)?;
+                // No candidate below the code: either none is, or the code
+                // system does not have the code, and then nothing is
+                // selected (one lookup, in this case only).
+                if closure.is_empty() && !concept_is_stored(conn, system_id, value)? {
+                    candidates.clear();
+                }
                 candidates.retain(|c| !closure.contains(&c.code));
             }
             (_, "=") => {
@@ -5994,6 +6008,13 @@ fn apply_compose_filters_to_candidates(
         }
     }
     Ok(candidates)
+}
+
+/// Whether the code system `system_id` has the concept `code`.
+fn concept_is_stored(conn: &Connection, system_id: &str, code: &str) -> Result<bool, HtsError> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM concepts WHERE system_id = ?1 AND code = ?2)")
+        .and_then(|mut stmt| stmt.query_row(rusqlite::params![system_id, code], |row| row.get(0)))
+        .map_err(|e| HtsError::StorageError(e.to_string()))
 }
 
 /// Check which of `candidates` have `(property = value)` in `concept_properties`.

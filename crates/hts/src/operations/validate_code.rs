@@ -1790,6 +1790,9 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
         // The value set the code is validated against: the first one read.
         let mut source: Option<StatusSource> = None;
         let mut source_read = false;
+        // The source, kept when the code is not in it: its definition is
+        // then checked for codes its code system does not have.
+        let mut invalid_source: Option<(String, serde_json::Value)> = None;
         while let Some(current_url) = to_visit.pop() {
             // Strip any `|version` suffix for the visited-set so a
             // versionless and a pinned reference to the same VS aren't
@@ -1832,6 +1835,9 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
             };
             if is_source {
                 source = Some(StatusSource::of(&vs, vs_uri.clone()));
+                if !resp.result {
+                    invalid_source = Some((lookup_url.clone(), vs.clone()));
+                }
                 // The code system's statuses, now that the source is known.
                 if let Some(cs_uri) = cs_uri.as_deref() {
                     let mut at = cs_status_at;
@@ -1887,6 +1893,18 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
                     }
                 }
             }
+        }
+        if let (Some((source_url, source_vs)), Some(sys)) = (invalid_source, effective_system) {
+            report_invalid_value_set(
+                backend,
+                ctx,
+                &source_url,
+                &source_vs,
+                sys,
+                version.as_deref(),
+                &mut resp,
+            )
+            .await;
         }
         // The value set is not a stored one (an inline `valueSet`, a
         // `tx-resource`), so there is no source to compare with.
@@ -2406,6 +2424,63 @@ fn apply_active_only_inactive(
     if !texts.is_empty() {
         resp.message = Some(texts.join("; "));
     }
+}
+
+/// Says that a code is not in a value set whose definition is not valid.
+///
+/// Called when `resp` is a failure. A definition that lists a code of
+/// `system`, or filters on the hierarchy of one, that the code system does
+/// not have (see [`super::invalid_content`]) gets a
+/// `VALUESET_INVALID_FOR_VALIDATION` error next to the reason the code is not
+/// in it, and `message` is rebuilt to carry it.
+async fn report_invalid_value_set<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    value_set_url: &str,
+    value_set: &serde_json::Value,
+    system: &str,
+    version: Option<&str>,
+    resp: &mut ValidateCodeResponse,
+) {
+    let versions: HashMap<String, String> = version
+        .map(|version| (system.to_string(), version.to_string()))
+        .into_iter()
+        .collect();
+    let unknown = super::invalid_content::unknown_codes(
+        backend,
+        ctx,
+        value_set,
+        &versions,
+        Some(system),
+        |_, _| false,
+    )
+    .await;
+    if unknown.is_empty() {
+        return;
+    }
+    let reasons: Vec<String> = unknown.iter().map(|code| code.describe()).collect();
+    resp.issues.push(ValidationIssue {
+        severity: "error".into(),
+        fhir_code: "invalid".into(),
+        tx_code: "vs-invalid".into(),
+        text: format!(
+            "The ValueSet '{value_set_url}' is not valid, so a code cannot be validated \
+             against it: {}",
+            reasons.join("; ")
+        ),
+        expression: None,
+        location: None,
+        message_id: Some("VALUESET_INVALID_FOR_VALIDATION".into()),
+    });
+    let mut texts: Vec<&str> = resp
+        .issues
+        .iter()
+        .filter(|issue| issue.severity == "error")
+        .map(|issue| issue.text.as_str())
+        .collect();
+    texts.sort_unstable();
+    texts.dedup();
+    resp.message = Some(texts.join("; "));
 }
 
 /// Build a CODESYSTEM_CS_NO_SUPPLEMENT failure response: when the caller's

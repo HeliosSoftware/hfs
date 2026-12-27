@@ -48,6 +48,7 @@ pub mod expand;
 pub mod format;
 pub mod health;
 pub mod import_bundle;
+mod invalid_content;
 pub mod lookup;
 pub mod metadata;
 pub mod params;

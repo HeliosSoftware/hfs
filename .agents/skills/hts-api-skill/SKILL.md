@@ -236,6 +236,12 @@ The same variant gives the same status and OperationOutcome on a direct
 endpoint, on its `/{id}/` form and in a root batch entry. ValueSet-version
 checks and unknown CodeSystem-version issues of the type-level `$expand` are
 400 with their own IG-compatible outcome shape.
+
+A `$expand` that answers 200 may still have something to say: an
+`expansion-issue` extension on `expansion` refers to a contained
+`OperationOutcome` whose warnings name the codes of the definition that the
+code system does not have. Show them next to the expansion; it is complete
+otherwise.
 Pre-handler infrastructure failures (malformed JSON, 408, 413, 415) may
 **not** use the standard OperationOutcome shape — the UI must gracefully
 render both.

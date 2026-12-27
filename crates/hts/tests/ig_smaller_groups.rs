@@ -932,6 +932,196 @@ async fn assert_infer_system_lookups_are_bounded(app: App) {
     assert!(issues(&outcome)[0].4.contains(&unknown(7)), "{outcome}");
 }
 
+// ── value sets that refer to codes their code system does not have ──────────
+
+/// `(message id, severity, issue code, tx-issue-type, text)` of the issues
+/// an expansion points to with `expansion-issue`.
+fn expansion_issues(response: &Value) -> Vec<(String, String, String, String, String)> {
+    let references: Vec<&str> = response["expansion"]["extension"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["url"] == "http://hl7.org/fhir/StructureDefinition/expansion-issue")
+        .filter_map(|e| e["valueReference"]["reference"].as_str())
+        .collect();
+    response["contained"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            let id = format!("#{}", c["id"].as_str().unwrap_or_default());
+            references.contains(&id.as_str())
+        })
+        .flat_map(issues)
+        .collect()
+}
+
+fn expanded_codes(response: &Value) -> Vec<&str> {
+    response["expansion"]["contains"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["code"].as_str())
+        .collect()
+}
+
+/// A value set that lists a code, or filters on the hierarchy of a code,
+/// that its code system does not have is still expanded: the code adds
+/// nothing, and an `expansion-issue` warning names it. Validating against it
+/// says that the value set is not valid when the code is not in it.
+async fn assert_unknown_codes_in_a_definition_are_reported(app: App) {
+    let system = "http://example.org/4132/invalid/cs";
+    let listed = "http://example.org/4132/invalid/listed";
+    let is_a = "http://example.org/4132/invalid/is-a";
+    let is_not_a = "http://example.org/4132/invalid/is-not-a";
+    let sound = "http://example.org/4132/invalid/sound";
+    let filtering = |url: &str, op: &str, value: &str| {
+        json!({
+            "resourceType": "ValueSet",
+            "url": url,
+            "version": "1.0.0",
+            "status": "active",
+            "compose": {"include": [
+                {"system": system, "concept": [{"code": "a"}]},
+                {"system": system, "filter": [{"property": "concept", "op": op, "value": value}]},
+            ]},
+        })
+    };
+    app.import(bundle(&[
+        code_system(
+            system,
+            "1",
+            json!([
+                {"code": "a", "display": "A"},
+                {"code": "b", "display": "B", "concept": [{"code": "b1", "display": "B1"}]}
+            ]),
+        ),
+        enumerating(listed, system, &["a", "nope"]),
+        filtering(is_a, "is-a", "nope"),
+        filtering(is_not_a, "is-not-a", "nope"),
+        filtering(sound, "is-not-a", "b"),
+    ]))
+    .await;
+    let expand = |url: &'static str| {
+        app.post_ok(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": url}])),
+        )
+    };
+
+    // Expansion: the codes that exist, and a warning for the one that does not.
+    for (url, id) in [
+        (listed, "VALUESET_EXPANSION_INCLUDE_UNKNOWN_CODE"),
+        (is_a, "VALUESET_EXPANSION_FILTER_UNKNOWN_CODE"),
+        (is_not_a, "VALUESET_EXPANSION_FILTER_UNKNOWN_CODE"),
+    ] {
+        let response = expand(url).await;
+        assert_eq!(expanded_codes(&response), ["a"], "{url}: {response}");
+        let found = expansion_issues(&response);
+        assert_eq!(found.len(), 1, "{url}: {response}");
+        let (message_id, severity, code, kind, text) = &found[0];
+        assert_eq!(
+            (
+                message_id.as_str(),
+                severity.as_str(),
+                code.as_str(),
+                kind.as_str()
+            ),
+            (id, "warning", "code-invalid", "invalid-code"),
+            "{url}: {response}"
+        );
+        assert!(text.contains("'nope'") && text.contains(system), "{text}");
+    }
+    // A definition whose codes all exist says nothing.
+    let response = expand(sound).await;
+    assert_eq!(expanded_codes(&response), ["a"], "{response}");
+    assert!(expansion_issues(&response).is_empty(), "{response}");
+    assert!(response.get("contained").is_none(), "{response}");
+
+    // Validation: a code that is not in such a value set.
+    let validate = |url: &'static str, code: &'static str| {
+        app.post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": url},
+                {"name": "system", "valueUri": system},
+                {"name": "code", "valueCode": code}
+            ])),
+        )
+    };
+    for (url, code, ids) in [
+        (
+            listed,
+            "nope",
+            vec![
+                "None_of_the_provided_codes_are_in_the_value_set_one",
+                "Unknown_Code_in_Version",
+                "VALUESET_INVALID_FOR_VALIDATION",
+            ],
+        ),
+        (
+            is_a,
+            "other",
+            vec![
+                "None_of_the_provided_codes_are_in_the_value_set_one",
+                "Unknown_Code_in_Version",
+                "VALUESET_INVALID_FOR_VALIDATION",
+            ],
+        ),
+        // `is-not-a` an unknown code selects nothing, so `b` is not in it.
+        (
+            is_not_a,
+            "b",
+            vec![
+                "None_of_the_provided_codes_are_in_the_value_set_one",
+                "VALUESET_INVALID_FOR_VALIDATION",
+            ],
+        ),
+    ] {
+        let response = validate(url, code).await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(false)),
+            "{url}: {response}"
+        );
+        let found = validation_issues(&response);
+        let found_ids: Vec<&str> = found.iter().map(|i| i.0.as_str()).collect();
+        assert_eq!(found_ids, ids, "{url}: {response}");
+        let invalid = found.last().expect("an issue");
+        assert_eq!(
+            (invalid.1.as_str(), invalid.2.as_str(), invalid.3.as_str()),
+            ("error", "invalid", "vs-invalid"),
+            "{url}: {response}"
+        );
+        assert!(
+            invalid.4.contains(url) && invalid.4.contains("'nope'"),
+            "{url}: {response}"
+        );
+        let message = value(&response, "message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(message.contains(&invalid.4), "{url}: {response}");
+    }
+    // A code that is in the value set is valid, and nothing is said.
+    let response = validate(listed, "a").await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    assert!(validation_issues(&response).is_empty(), "{response}");
+    // A code that is not in a sound value set gets no such issue.
+    let response = validate(sound, "b1").await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    let found = validation_issues(&response);
+    let found_ids: Vec<&str> = found.iter().map(|i| i.0.as_str()).collect();
+    assert_eq!(
+        found_ids,
+        ["None_of_the_provided_codes_are_in_the_value_set_one"],
+        "{response}"
+    );
+}
+
 macro_rules! on_both_stores {
     ($($contract:ident => $sqlite:ident, $postgres:ident;)*) => {$(
         #[cfg(feature = "sqlite")]
@@ -958,4 +1148,5 @@ on_both_stores! {
     assert_draft_is_relative_to_the_value_set => draft_is_relative_to_the_value_set_sqlite, draft_is_relative_to_the_value_set_postgres;
     assert_unknown_system_is_not_guessed_around => unknown_system_is_not_guessed_around_sqlite, unknown_system_is_not_guessed_around_postgres;
     assert_infer_system_lookups_are_bounded => infer_system_lookups_are_bounded_sqlite, infer_system_lookups_are_bounded_postgres;
+    assert_unknown_codes_in_a_definition_are_reported => unknown_codes_in_a_definition_are_reported_sqlite, unknown_codes_in_a_definition_are_reported_postgres;
 }

@@ -3836,8 +3836,9 @@ async fn pg_filter_is_a(
         .collect())
 }
 
-/// `is-not-a`: every concept in `system_id` except `root_code` and its
-/// descendants.
+/// `is-not-a`: every concept outside the closure of `root_code`. A code the
+/// code system does not have is no root of anything, and what is not below
+/// it is not defined: the filter selects nothing, as `is-a` does.
 async fn pg_filter_is_not_a(
     client: &tokio_postgres::Client,
     system_url: &str,
@@ -3856,6 +3857,10 @@ async fn pg_filter_is_not_a(
             "SELECT c.code, c.display
                FROM concepts c
               WHERE c.system_id = $1
+                AND EXISTS (
+                    SELECT 1 FROM concepts root
+                     WHERE root.system_id = $1 AND root.code = $2
+                )
                 AND NOT EXISTS (
                     SELECT 1 FROM concept_closure cc
                      WHERE cc.system_id = $1

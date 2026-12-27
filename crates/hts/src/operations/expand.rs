@@ -4685,6 +4685,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
         }
     }
     response["expansion"] = expansion;
+    if let Some(vs) = source_vs.as_ref() {
+        attach_expansion_issues(state.backend(), &ctx, vs, &mut response).await;
+    }
 
     // ── R4 / R4B downconversion ──────────────────────────────────────────────
     // R4 and R4B `ValueSet.expansion` lack `property[]`, both at the
@@ -4864,6 +4867,106 @@ pub(super) fn downconvert_property_to_r4_extension(response: &mut Value) {
 
     if let Some(contains) = expansion.get_mut("contains") {
         walk_contains(contains);
+    }
+}
+
+/// Says in the expansion which codes the definition of `value_set` refers
+/// to that the code system does not have (see
+/// [`super::invalid_content`]): a contained OperationOutcome with a warning
+/// for each, and an `expansion-issue` extension on the expansion that refers
+/// to it. Such a code adds nothing to the expansion, which is otherwise
+/// complete.
+///
+/// A code that is in the expansion is in the code system, so a value set
+/// whose listed codes all came back costs no lookup.
+async fn attach_expansion_issues<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    value_set: &Value,
+    response: &mut Value,
+) {
+    let mut versions: HashMap<String, String> = HashMap::new();
+    let mut expanded: HashSet<(String, String)> = HashSet::new();
+    {
+        let expansion = &response["expansion"];
+        for parameter in expansion["parameter"].as_array().into_iter().flatten() {
+            if parameter["name"] == "used-codesystem" {
+                if let Some((system, version)) = parameter["valueUri"]
+                    .as_str()
+                    .and_then(|uri| uri.split_once('|'))
+                {
+                    versions.insert(system.to_string(), version.to_string());
+                }
+            }
+        }
+        let mut pending: Vec<&Value> = expansion["contains"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        while let Some(entry) = pending.pop() {
+            if let (Some(system), Some(code)) = (entry["system"].as_str(), entry["code"].as_str()) {
+                expanded.insert((system.to_string(), code.to_ascii_lowercase()));
+            }
+            pending.extend(entry["contains"].as_array().into_iter().flatten());
+        }
+    }
+    let unknown = super::invalid_content::unknown_codes(
+        backend,
+        ctx,
+        value_set,
+        &versions,
+        None,
+        |system, code| expanded.contains(&(system.to_string(), code.to_ascii_lowercase())),
+    )
+    .await;
+    if unknown.is_empty() {
+        return;
+    }
+    let issues: Vec<Value> = unknown
+        .iter()
+        .map(|code| {
+            json!({
+                "extension": [{
+                    "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                    "valueString": code.expansion_message_id(),
+                }],
+                "severity": "warning",
+                "code": "code-invalid",
+                "details": {
+                    "coding": [{
+                        "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                        "code": "invalid-code",
+                    }],
+                    "text": code.expansion_text(),
+                },
+            })
+        })
+        .collect();
+    let taken = |id: &str| {
+        response["contained"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|resource| resource["id"] == id)
+    };
+    let id = (1..)
+        .map(|n| format!("oo{n}"))
+        .find(|id| !taken(id))
+        .unwrap_or_default();
+    let outcome = json!({"resourceType": "OperationOutcome", "id": id, "issue": issues});
+    match response.get_mut("contained").and_then(Value::as_array_mut) {
+        Some(contained) => contained.push(outcome),
+        None => response["contained"] = json!([outcome]),
+    }
+    let reference = json!({
+        "url": "http://hl7.org/fhir/StructureDefinition/expansion-issue",
+        "valueReference": {"reference": format!("#{id}")},
+    });
+    let expansion = &mut response["expansion"];
+    match expansion.get_mut("extension").and_then(Value::as_array_mut) {
+        Some(extensions) => extensions.push(reference),
+        None => expansion["extension"] = json!([reference]),
     }
 }
 
