@@ -216,9 +216,13 @@ UI implications:
   browser-to-HTS calls will succeed cross-origin but they leak the HTS URL.
   Prefer the server-side proxy pattern in §6.
 - When HTS is reached through HFS (via `HFS_TERMINOLOGY_SERVER` for search
-  modifier pre-processing or validation), only HFS routes carry auth. There
-  is no HFS FHIR route that transparently proxies HTS operations today
-  (confirmed by [HTS auth-gap review](22d3fbbc-ff61-4c26-a7ea-a4726aaba59e)).
+  modifier pre-processing or validation), only HFS routes carry auth.
+- HFS forwards `CodeSystem/$lookup|$validate-code|$subsumes`,
+  `ValueSet/$expand|$validate-code` (also on `ValueSet/[id]`) and
+  `ConceptMap/$translate` to HTS (#4230), under the caller's HFS scopes and
+  without the caller's credentials. `$closure`, `$batch-validate-code` and
+  imports are not forwarded. See `crates/rest/README.md`, "Terminology
+  Operations".
 
 ## 6. UI integration in `crates/ui`
 
@@ -247,7 +251,8 @@ Do not ship a browser-side HTS client. The workspace already has three
 in-process clients:
 
 - [helios_rest::terminology::TerminologyServiceClient](../../crates/rest/src/terminology.rs)
-  — `$expand` only (used for search `:in` / `:below` / `:above` modifiers)
+  — `$expand` for search `:in` / `:below` / `:above` modifiers, and the
+  forwarding of clients' terminology operations
 - [helios_fhirpath::TerminologyClient](../../crates/fhirpath/src/terminology_client.rs)
   — broadest coverage: `$expand`, `$lookup`, `$validate-code` (CS + VS),
   `$subsumes`, `$translate`

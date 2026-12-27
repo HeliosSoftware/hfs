@@ -101,6 +101,18 @@ fn reindex_stored_bytes_cap_from_env() -> bool {
     pg_opt_in_flag_from_env("HFS_PG_REINDEX_STORED_BYTES_CAP")
 }
 
+/// The composite row limit of one resource, from `HFS_PG_MAX_COMPOSITE_ROWS`.
+///
+/// Unset is the default of 65,536. A value that is not a whole number, or is
+/// under the floor of 1,024, is a configuration error: see
+/// [`parse_max_composite_rows`](super::search::composite_rows::parse_max_composite_rows).
+fn max_composite_rows_from_env() -> StorageResult<usize> {
+    super::search::composite_rows::parse_max_composite_rows(
+        std::env::var("HFS_PG_MAX_COMPOSITE_ROWS").ok().as_deref(),
+    )
+    .map_err(config_error)
+}
+
 /// Whether PostgreSQL bulk index rebuild also defers `resource_fts` GIN indexes
 /// (`idx_fts_content`, `idx_fts_narrative`) alongside `search_index` value
 /// indexes. Default `false` (keeps the `resource_fts` GIN indexes live). Opt
@@ -231,6 +243,10 @@ pub struct PostgresBackend {
     /// byte-capped reindex pages by `pg_column_size(data)` (compressed stored
     /// bytes) instead of `octet_length(data::text)` (decoded JSON text bytes).
     pub(super) reindex_stored_bytes_cap: bool,
+    /// Most composite `search_index` rows one resource becomes on the
+    /// denormalized layout (`HFS_PG_MAX_COMPOSITE_ROWS`, default
+    /// [`DEFAULT_MAX_COMPOSITE_ROWS`](super::search::composite_rows::DEFAULT_MAX_COMPOSITE_ROWS)).
+    max_composite_rows: usize,
     /// Opt-in (`HFS_PG_BULK_INDEX_REBUILD_FTS`, default `false`): also defer
     /// `resource_fts` GIN indexes during PostgreSQL bulk index rebuild.
     pub(super) bulk_index_rebuild_fts: bool,
@@ -1245,6 +1261,8 @@ impl PostgresBackend {
 
     /// Creates a new PostgreSQL backend with the given configuration.
     pub async fn new(mut config: PostgresConfig) -> StorageResult<Self> {
+        // Before connecting, so a refused value stops the start at once.
+        let max_composite_rows = max_composite_rows_from_env()?;
         check_count_by_tenant_statement_timeout_ms(config.count_by_tenant_statement_timeout_ms)
             .map_err(|message| {
                 crate::error::StorageError::Backend(BackendError::Internal {
@@ -1340,6 +1358,7 @@ impl PostgresBackend {
             stored_by_tenant,
             overlay_fingerprint_ttl: overlay_fingerprint_ttl_from_env(),
             reindex_stored_bytes_cap: reindex_stored_bytes_cap_from_env(),
+            max_composite_rows,
             bulk_index_rebuild_fts: bulk_index_rebuild_fts_from_env(),
             covering_reference_index: covering_reference_index_from_env(),
             fast_type_counts: fast_type_counts_from_env(),
@@ -1402,6 +1421,25 @@ impl PostgresBackend {
     pub fn with_reindex_stored_bytes_cap(mut self, enabled: bool) -> Self {
         self.reindex_stored_bytes_cap = enabled;
         self
+    }
+
+    /// Sets the most composite `search_index` rows one resource becomes on the
+    /// denormalized layout, as `HFS_PG_MAX_COMPOSITE_ROWS` does. A group of
+    /// composite component values that would take a resource past the limit is
+    /// not indexed, so composite searches do not find that resource through
+    /// it. Refuses a value under 1,024.
+    ///
+    /// The limit applies to resources written or reindexed from now on; rows
+    /// already in the index are not revisited.
+    pub fn with_max_composite_rows(mut self, rows: usize) -> StorageResult<Self> {
+        self.max_composite_rows =
+            super::search::composite_rows::check_max_composite_rows(rows).map_err(config_error)?;
+        Ok(self)
+    }
+
+    /// The composite row limit of one resource.
+    pub(crate) fn max_composite_rows(&self) -> usize {
+        self.max_composite_rows
     }
 
     /// Opts into deferring `resource_fts` GIN indexes alongside `search_index`

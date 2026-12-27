@@ -1122,6 +1122,64 @@ curl -X POST http://localhost:8090/ValueSet/\$expand \
   }'
 ```
 
+#### Concept properties in an expansion
+
+`contains[].property` is filled when properties are asked for, with the
+repeatable `property` request parameter or with `ValueSet.compose.property`
+(in an R4 value set, the
+`http://hl7.org/fhir/5.0/StructureDefinition/extension-ValueSet.compose.property`
+extension on `compose`). Either takes property codes or `*` for every property
+the concepts have. Whatever is asked, a code that is not active carries a
+`status` property: the stated one, or `inactive` / `deprecated` when the code
+system only sets the `inactive` or `deprecated` flag. `expansion.property`
+declares each property the expansion returns, with the `uri` of the
+CodeSystem's declaration; a requested property the code system does not have
+is not declared, and an expansion that returns no property has no
+`expansion.property`.
+
+#### Filters on `notSelectable`, `status`, `inactive` and `deprecated`
+
+`compose.include.filter` on these four names follows the code system's
+declarations, on both storage backends:
+
+- A property the CodeSystem declares with the uri
+  `http://hl7.org/fhir/concept-properties#<name>` is the standard one whatever
+  code it has there (`notSelectable` declared as `abstract`, say). The whole
+  uri has to match: a property of another namespace whose uri merely ends in
+  `#status` or `#deprecated` (the `entityStatus` and `jiraDeprecated` of the
+  HL7 work group code systems) is not the standard one. The one exception is
+  `http://snomed.info/field/Concept.active`, the uri FHIR gives the `inactive`
+  property of SNOMED CT. The standard code counts as well when the CodeSystem
+  does not declare it. A property declared under the standard code with
+  another uri is a property of its own: the filter compares its stored values.
+  Such a `notSelectable` or `inactive` look-alike marks nothing `abstract` or
+  `inactive`; a `status` look-alike still does, because the `inactive` flag of
+  an expansion reads the property named `status` whatever its uri (#4217).
+- `inactive` is true for a concept whose `inactive` property is `true` or whose
+  `status` is `retired` or `inactive`. `deprecated` is true for a concept whose
+  `deprecated` property is `true` or whose `status` is `deprecated`; a retired
+  concept is not deprecated. Both always have a value, `true` or `false`.
+- `status` is the stated status, else `inactive` or `deprecated` when the flag
+  is set. `notSelectable` has a value only when stated.
+- Operators: `=`, `in`, `not-in` and `exists` (`value` `true` or `false`,
+  anything else is a `400`). A concept that has no value is selected only by
+  `not-in` and by `exists` = `false`. Values are compared case-sensitively:
+  `inactive = TRUE` selects nothing. An `in` or `not-in` list takes at most
+  5,000 different values; a longer one is a `400`.
+
+`exists` also works on any other property stored for the concepts.
+`ValueSet/$validate-code` applies the same rules. A deprecated code stays
+valid: the answer has a `DEPRECATED_CONCEPT_FOUND` warning and no `inactive`
+parameter, and `status` = `deprecated` when that is the concept's status as
+the expansion reports it (not when the concept states another status, or is
+inactive by its `inactive` flag as well).
+
+`activeOnly=true` and `excludeNotForUI=true` leave out the codes that
+`inactive = true` and `notSelectable = true` select (see "What an expansion
+counts" below), also from an include that has one of these filters: the
+filter is applied first, and `total`, `count` and `offset` refer to what
+remains.
+
 ### ValueSets that carry an expansion
 
 A ValueSet can carry an expansion of its own (`ValueSet.expansion`), for example one a
@@ -1208,6 +1266,33 @@ curl -G http://localhost:8090/ValueSet/\$expand \
 - Supported: `*`, `=`, `<<`, `~<<`, `<`, `<!`, `>>`, `/` (regex), `^{a,b}` / `~^{a,b}`, `^(valueSet)`, `;` `,` `-`, grouping. Parsed but answered with 501: `!!<`, `?`, `.` (of), `^{filter…}`, `prop^URI`.
 - Malformed VCL returns 400 with an `OperationOutcome` naming the 1-based position.
 - Limits: 64 KiB expression (measured after percent-decoding; the `url` value itself may be up to three times that), 32 nesting levels; `$validate-code` over very large sets returns 422 `too-costly`.
+
+#### What an expansion counts
+
+`expansion.total` is the number of codes in the expansion that was asked
+for, and `count` / `offset` page through that same list:
+
+- A code that two includes both bring in is listed, and counted, once.
+- An include that lists codes (`compose.include.concept`) contributes those
+  codes and no others: an abstract code does not bring its children with it.
+- `activeOnly=true` (or a value set with `compose.inactive: false`) leaves
+  the inactive codes out, and `excludeNotForUI=true` leaves the abstract
+  (`notSelectable`) codes out. They are left out before the expansion is
+  counted and paged, so `total` does not count them, a page is never shorter
+  than `count` because of them, and `count=0` returns the same total as the
+  full expansion. In a nested expansion the children of a code that was
+  left out stay, at the level where it stood.
+- A designation that states no language is returned with the language of its
+  code system (`CodeSystem.language`), when the code system has one.
+- `activeOnly` and `excludeNotForUI` are read from a GET query string as well
+  as from a POST `Parameters` body (`activeOnly=true` on a GET used to be
+  ignored).
+- A value set that names more than one version of a code system lists a code
+  once per version, paged or not.
+
+The first restricted request for a value set reads the flags of all its
+codes once; the restricted list is then kept in memory next to the
+unrestricted one, so later pages cost the same as unrestricted pages.
 
 ### Check Concept Hierarchy
 
@@ -1341,8 +1426,9 @@ HFS propagates the URL to its embedded FHIRPath engine as `FHIRPATH_TERMINOLOGY_
 | FHIR search `:not-in` modifier | Not implemented: answered `501 Not Implemented` |
 | FHIRPath `memberOf()` | `POST /ValueSet/$validate-code` |
 | FHIRPath `subsumes()` | `POST /CodeSystem/$subsumes` |
+| `CodeSystem/$lookup`, `$validate-code`, `$subsumes`, `ValueSet/$expand`, `$validate-code`, `ConceptMap/$translate` on HFS | The same operation; the answer is passed back ([details](../rest/README.md#terminology-operations)) |
 
-Without `HFS_TERMINOLOGY_SERVER`, these features fail with a clear error naming the variable to set — the search modifiers return `501 Not Implemented`, and the FHIRPath functions raise an evaluation error. They deliberately do not fall back to a public terminology server or to a silent `false`, because both would send codes to a server the operator never chose, or quietly produce wrong answers.
+Without `HFS_TERMINOLOGY_SERVER`, these features fail with a clear error naming the variable to set — the search modifiers and the forwarded operations return `501 Not Implemented`, and the FHIRPath functions raise an evaluation error. They deliberately do not fall back to a public terminology server or to a silent `false`, because both would send codes to a server the operator never chose, or quietly produce wrong answers.
 
 When HTS is set but a search expansion fails, HFS answers according to the request's `Prefer: handling` (#3466); a search entry in a batch or transaction Bundle follows the Bundle request's. With `Prefer: handling=strict` the search fails with an OperationOutcome: `400` when HTS answers `404` (unknown ValueSet) or another `4xx`, `422` when it answers `422` (an expansion above `HTS_MAX_EXPANSION_SIZE`, default 3500, with issue code `too-costly`, or for example a circular ValueSet reference), `501` when it answers `501`, and `503` (with `Retry-After`) when HTS cannot be reached, answers `401`, `403`, `429` or another `5xx`, or answers something that is not an expansion. Under lenient handling (the default) the parameter is dropped and the first searchset page reports it in a `search.mode = outcome` warning entry; a `_summary=count` answer has no entries to carry it, so count with `handling=strict` when an over-count matters. An expansion with no codes is not a failure: the parameter then matches nothing. See [helios-rest](../rest/README.md) for the full search behavior, including chained and `_has` parameters.
 

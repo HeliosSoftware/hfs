@@ -330,6 +330,7 @@ pub use work_budget::{
 /// Why [`evaluate_expression_typed`] failed. Its `Display` text is exactly the `String`
 /// [`evaluate_expression`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExpressionError {
     /// The expression did not parse; the message [`parse_expression`] returned.
     Parse(String),
@@ -841,6 +842,15 @@ fn check_chain_depth(depth: usize) -> Result<(), String> {
     }
 }
 
+/// Stack left below which a shallow parse moves to a new segment. In an
+/// unoptimized build one parser frame takes over 200 KiB and a short expression
+/// over 1 MiB, more than an async handler may have left on a 2 MiB worker. The
+/// parser's own check starts at 64 KiB left, which one such frame steps over.
+const INLINE_PARSE_RED_ZONE_BYTES: usize = 1536 * 1024;
+
+/// Size of that segment.
+const INLINE_PARSE_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Runs `parse` inline when `depth` is shallow, or on a dedicated large-stack
 /// thread when it is deeper, so a deeply nested expression cannot overflow the
 /// caller's (possibly 2 MB) stack. Depth past [`MAX_NESTING_DEPTH`] is the
@@ -850,7 +860,11 @@ fn check_chain_depth(depth: usize) -> Result<(), String> {
 /// process, which a stack overflow gives no chance to unwind.
 fn run_parse<T: Send>(depth: usize, parse: impl FnOnce() -> T + Send) -> T {
     if depth <= INLINE_PARSE_DEPTH {
-        return parse();
+        return stacker::maybe_grow(
+            INLINE_PARSE_RED_ZONE_BYTES,
+            INLINE_PARSE_SEGMENT_BYTES,
+            parse,
+        );
     }
     std::thread::scope(|scope| {
         std::thread::Builder::new()

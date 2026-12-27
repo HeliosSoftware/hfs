@@ -800,7 +800,7 @@ impl EvaluationContext {
             unresolved_identifier_policy: self.unresolved_identifier_policy,
             current_aggregate_total: self.current_aggregate_total.clone(),
             current_index: self.current_index, // Inherit current index from parent
-            trace_outputs: Arc::new(Mutex::new(Vec::new())), // New trace outputs for child
+            trace_outputs: Arc::clone(&self.trace_outputs), // Share trace outputs with child
             // The parent link exists for `lookup_variable`, which walks only
             // `variables` up the chain — so it carries the variable chain and
             // not a second deep copy of `this`. A child is created for every
@@ -815,6 +815,16 @@ impl EvaluationContext {
             root_record: self.root_record.clone(),
             resolution_full_urls: Arc::clone(&self.resolution_full_urls),
             local_base_url: self.local_base_url.clone(),
+        }
+    }
+
+    /// A copy of this context for a step of the same evaluation: what `trace()`
+    /// records in it reaches this context too. `Clone` gives the copy a list of
+    /// its own instead, for a caller that evaluates separately on each copy.
+    pub(crate) fn clone_for_evaluation(&self) -> EvaluationContext {
+        EvaluationContext {
+            trace_outputs: Arc::clone(&self.trace_outputs),
+            ..self.clone()
         }
     }
 
@@ -1251,12 +1261,15 @@ fn evaluate_unbudgeted(
                 // If no current_item and we have resources, pass the resource as current_item
                 if current_item.is_none() && !context.resources.is_empty() {
                     let resource = context.root_resource_value();
-                    let (result, _updated_context) =
-                        evaluate_with_context(expr, context.clone(), Some(resource.as_ref()))?;
+                    let (result, _updated_context) = evaluate_with_context(
+                        expr,
+                        context.clone_for_evaluation(),
+                        Some(resource.as_ref()),
+                    )?;
                     return Ok(result);
                 } else {
                     let (result, _updated_context) =
-                        evaluate_with_context(expr, context.clone(), current_item)?;
+                        evaluate_with_context(expr, context.clone_for_evaluation(), current_item)?;
                     return Ok(result);
                 }
             }
@@ -1418,7 +1431,7 @@ fn evaluate_unbudgeted(
         Expression::Union(left, right) => {
             let left_result = evaluate(left, context, current_item)?;
             let right_result = evaluate(right, context, current_item)?;
-            union_collections(&left_result, &right_result)
+            union_collections(&left_result, &right_result, context)
         }
         Expression::Inequality(left, op, right) => {
             let left_result = evaluate(left, context, current_item)?;
@@ -3431,8 +3444,11 @@ fn evaluate_where_with_context(
         child_context.current_index = Some(index);
 
         // Evaluate criteria with child context
-        let (criteria_result, _updated_child) =
-            evaluate_with_context(criteria_expr, child_context.clone(), Some(item))?;
+        let (criteria_result, _updated_child) = evaluate_with_context(
+            criteria_expr,
+            child_context.clone_for_evaluation(),
+            Some(item),
+        )?;
         crate::work_budget::release_to(held);
         // Note: For now we don't merge contexts from each iteration
         // This is a limitation but matches the current where() behavior
@@ -3588,8 +3604,11 @@ fn evaluate_select_with_context(
     } else {
         for item in items_to_project {
             // Evaluate projection with child context
-            let (projection_result, _updated_child) =
-                evaluate_with_context(projection_expr, child_context.clone(), Some(&item))?;
+            let (projection_result, _updated_child) = evaluate_with_context(
+                projection_expr,
+                child_context.clone_for_evaluation(),
+                Some(&item),
+            )?;
             // Note: For now we don't merge contexts from each iteration
             // This is a limitation but matches the current select() behavior
             if let EvaluationResult::Collection {
@@ -4179,7 +4198,7 @@ fn call_function_unchecked(
             let other_collection = &args[0];
 
             // Delegate to the dedicated function in subset_functions.rs
-            crate::subset_functions::subset_of_function(invocation_base, other_collection)
+            crate::subset_functions::subset_of_function(invocation_base, other_collection, context)
         }
         "supersetOf" => {
             // Checks if the invocation collection is a superset of the argument collection
@@ -4191,7 +4210,11 @@ fn call_function_unchecked(
             let other_collection = &args[0];
 
             // Delegate to the dedicated function in subset_functions.rs
-            crate::subset_functions::superset_of_function(invocation_base, other_collection)
+            crate::subset_functions::superset_of_function(
+                invocation_base,
+                other_collection,
+                context,
+            )
         }
         "toDecimal" => {
             // Delegate to the dedicated function in conversion_functions.rs
@@ -8954,10 +8977,12 @@ fn apply_type_operation(
     }
 }
 
-/// Combines two collections into a union
+/// Combines two collections into a union, dropping items equal ('=') to one
+/// already added, as `union()` does
 fn union_collections(
     left: &EvaluationResult,
     right: &EvaluationResult,
+    context: &EvaluationContext,
 ) -> Result<EvaluationResult, EvaluationError> {
     let left_items = match left {
         EvaluationResult::Collection { items, .. } => items.clone(),
@@ -8971,25 +8996,38 @@ fn union_collections(
         _ => vec![right.clone()],
     };
 
-    // Removed unused `result` variable assignment
+    let items: Vec<EvaluationResult> = left_items.into_iter().chain(right_items).collect();
     let mut union_items = Vec::new();
-    // Use HashSet to track items already added to ensure uniqueness based on FHIRPath equality
-    let mut added_items_set = HashSet::new();
 
-    // Add items from the left collection if they haven't been added
-    // Now iterates over `left_items` directly, which hasn't been moved
-    for item in left_items {
-        if added_items_set.insert(item.clone()) {
-            refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
-            union_items.push(item); // Push the original item, not a clone from `result`
+    // Fast path: booleans, strings, integers and decimals hash on a canonical key.
+    let keep = items
+        .iter()
+        .map(crate::distinct_functions::fast_key)
+        .collect::<Option<Vec<_>>>()
+        .map(|keys| {
+            let mut seen = HashSet::with_capacity(keys.len());
+            keys.into_iter()
+                .map(|key| seen.insert(key))
+                .collect::<Vec<_>>()
+        });
+
+    match keep {
+        Some(keep) => {
+            for (item, keep) in items.into_iter().zip(keep) {
+                if keep {
+                    refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
+                    union_items.push(item);
+                }
+            }
         }
-    }
-
-    // Add items from the right collection if they haven't been added
-    for item in right_items {
-        if added_items_set.insert(item.clone()) {
-            refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
-            union_items.push(item);
+        // General path: pairwise '=' (complex types, quantities, dates and times).
+        None => {
+            for item in items {
+                if !crate::set_operations::holds_equal(&union_items, &item, context)? {
+                    refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
+                    union_items.push(item);
+                }
+            }
         }
     }
 

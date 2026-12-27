@@ -37,7 +37,7 @@ use helios_fhirpath_support::EvaluationResult;
 /// ```
 /// Whether `items` holds an item equal ('=') to `item`. Each comparison made
 /// is one step of the evaluation's work budget, which also reads its deadline.
-fn holds_equal(
+pub(crate) fn holds_equal(
     items: &[EvaluationResult],
     item: &EvaluationResult,
     context: &EvaluationContext,

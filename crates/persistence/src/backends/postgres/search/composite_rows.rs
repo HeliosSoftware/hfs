@@ -123,12 +123,14 @@ impl CompositeRow {
 /// A group becomes the cross product of its axes, so its rows are the product
 /// of the number of values on each: an instance with thousands of codings on
 /// two token components would be millions of rows from a small resource. One
-/// resource gets at most [`MAX_COMPOSITE_ROWS`] composite rows. A group whose
-/// product would take the total past that contributes none and is logged; its
-/// components are still indexed one by one, so only the composite parameter
-/// misses that instance.
+/// resource gets at most `max_rows` composite rows
+/// (`HFS_PG_MAX_COMPOSITE_ROWS`, default [`DEFAULT_MAX_COMPOSITE_ROWS`]). A
+/// group whose product would take the total past that contributes none and is
+/// logged; its components are still indexed one by one, so only the composite
+/// parameter misses that instance.
 pub(crate) fn fold_composites(
     values: Vec<ExtractedValue>,
+    max_rows: usize,
 ) -> (Vec<ExtractedValue>, Vec<CompositeRow>) {
     let mut plain = Vec::new();
     // Preserve first-seen order so output is deterministic (tests, and stable
@@ -192,12 +194,12 @@ pub(crate) fn fold_composites(
             .try_fold(1usize, |product, (_, members)| {
                 product.checked_mul(members.len())
             })
-            .filter(|product| rows.len().saturating_add(*product) <= MAX_COMPOSITE_ROWS);
+            .filter(|product| rows.len().saturating_add(*product) <= max_rows);
         if crossed.is_none() {
             tracing::warn!(
                 param = %param_name,
                 group,
-                limit = MAX_COMPOSITE_ROWS,
+                limit = max_rows,
                 "composite group dropped: its combinations pass the composite row limit of one resource"
             );
             continue;
@@ -227,8 +229,45 @@ pub(crate) fn fold_composites(
     (plain, rows)
 }
 
-/// Most composite rows [`fold_composites`] makes for one resource.
-pub(crate) const MAX_COMPOSITE_ROWS: usize = 65_536;
+/// Most composite rows [`fold_composites`] makes for one resource when
+/// `HFS_PG_MAX_COMPOSITE_ROWS` is not set.
+pub(crate) const DEFAULT_MAX_COMPOSITE_ROWS: usize = 65_536;
+
+/// The lowest `HFS_PG_MAX_COMPOSITE_ROWS` a backend accepts.
+///
+/// A group past the limit is dropped without failing the write: the resource
+/// is stored and only composite searches stop finding it. A limit low enough
+/// to cut ordinary resources would therefore show up as missing results and
+/// nothing else, so a value under this floor is refused at startup instead.
+pub(crate) const MIN_MAX_COMPOSITE_ROWS: usize = 1_024;
+
+/// Checks a composite row limit against [`MIN_MAX_COMPOSITE_ROWS`].
+pub(crate) fn check_max_composite_rows(rows: usize) -> Result<usize, String> {
+    if rows < MIN_MAX_COMPOSITE_ROWS {
+        return Err(format!(
+            "HFS_PG_MAX_COMPOSITE_ROWS must be at least {MIN_MAX_COMPOSITE_ROWS}, got {rows}: \
+             a composite group past the limit is not indexed, so a low limit makes composite \
+             searches miss resources"
+        ));
+    }
+    Ok(rows)
+}
+
+/// The limit an `HFS_PG_MAX_COMPOSITE_ROWS` value asks for.
+///
+/// Unset or blank is [`DEFAULT_MAX_COMPOSITE_ROWS`]. Anything else must be a
+/// whole number of at least [`MIN_MAX_COMPOSITE_ROWS`]; a value that is not is
+/// an error rather than the default, so a typo cannot quietly leave a
+/// deployment on a limit its operator did not choose.
+pub(crate) fn parse_max_composite_rows(raw: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(DEFAULT_MAX_COMPOSITE_ROWS);
+    };
+    let rows = raw.parse::<usize>().map_err(|_| {
+        format!("HFS_PG_MAX_COMPOSITE_ROWS must be a whole number of rows, got '{raw}'")
+    })?;
+    check_max_composite_rows(rows)
+}
 
 /// Whether a token value carries neither a code nor a system, and so can be
 /// no composite axis.
@@ -320,7 +359,7 @@ mod tests {
 
     #[test]
     fn token_plus_quantity_folds_to_one_row() {
-        let (plain, rows) = fold_composites(vec![
+        let (plain, rows) = fold(vec![
             component(
                 "code-value-quantity",
                 SearchParamType::Token,
@@ -347,7 +386,7 @@ mod tests {
     fn two_token_components_use_distinct_slots() {
         // Observation.code-value-concept: token + token. Without slotting these
         // would overwrite one another and the parameter would be unsearchable.
-        let (_, rows) = fold_composites(vec![
+        let (_, rows) = fold(vec![
             component(
                 "code-value-concept",
                 SearchParamType::Token,
@@ -373,7 +412,7 @@ mod tests {
         // The blood-pressure panel: systolic in group 0, diastolic in group 1.
         // A row that mixed them would let ?code-value-quantity=systolic$gt90
         // match on the diastolic value — the exact bug the GROUP BY prevented.
-        let (_, rows) = fold_composites(vec![
+        let (_, rows) = fold(vec![
             component(
                 "component-code-value-quantity",
                 SearchParamType::Token,
@@ -417,7 +456,7 @@ mod tests {
         // A CodeableConcept with two codings is ordinary. Both codes must be
         // searchable against the same quantity, so the group yields two rows —
         // exactly the pairs the old MAX(CASE …) HAVING would have accepted.
-        let (_, rows) = fold_composites(vec![
+        let (_, rows) = fold(vec![
             component(
                 "code-value-quantity",
                 SearchParamType::Token,
@@ -456,7 +495,7 @@ mod tests {
         // no `valueDateTime`, so `code-value-date` has only its token axis. No
         // well-formed `code-value-date=<token>$<date>` query can match it, and
         // on the benchmark corpus these were ~5M unreachable rows.
-        let (_, rows) = fold_composites(vec![component(
+        let (_, rows) = fold(vec![component(
             "code-value-date",
             SearchParamType::Token,
             token("8480-6"),
@@ -470,7 +509,7 @@ mod tests {
     fn one_incomplete_group_does_not_suppress_a_complete_one() {
         // Two component groups on one Observation: the first has both axes, the
         // second only its code. Dropping is per-group, not per-parameter.
-        let (_, rows) = fold_composites(vec![
+        let (_, rows) = fold(vec![
             component(
                 "component-code-value-quantity",
                 SearchParamType::Token,
@@ -511,7 +550,7 @@ mod tests {
         )
         .with_composite_group(0)
         .with_composite_slot(1);
-        let (_, rows) = fold_composites(vec![legacy]);
+        let (_, rows) = fold(vec![legacy]);
         assert_eq!(rows.len(), 1);
     }
 
@@ -532,7 +571,7 @@ mod tests {
         // so the text keeps a row of its own. Crossing it with the quantity
         // doubled the composite for a row `build_composite_condition` can never
         // name.
-        let (_, rows) = fold_composites(vec![
+        let (_, rows) = fold(vec![
             component(
                 "code-value-quantity",
                 SearchParamType::Token,
@@ -571,7 +610,7 @@ mod tests {
             identifier_type_system: None,
             identifier_type_code: None,
         };
-        let (_, rows) = fold_composites(vec![
+        let (_, rows) = fold(vec![
             component(
                 "code-value-quantity",
                 SearchParamType::Token,
@@ -607,7 +646,7 @@ mod tests {
     fn both_axes_shed_their_text_tokens() {
         // token x token: `code-value-concept` wrote 2 x 2 = 4 rows per instance
         // on the benchmark corpus, three of them unreachable.
-        let (_, rows) = fold_composites(vec![
+        let (_, rows) = fold(vec![
             component(
                 "code-value-concept",
                 SearchParamType::Token,
@@ -648,7 +687,7 @@ mod tests {
         // search can name, so the instance is unsearchable and contributes
         // nothing — the same conclusion the arity check reaches for a group
         // that is missing a component outright.
-        let (_, rows) = fold_composites(vec![
+        let (_, rows) = fold(vec![
             component(
                 "code-value-quantity",
                 SearchParamType::Token,
@@ -675,7 +714,7 @@ mod tests {
             SearchParamType::Token,
             token("8480-6"),
         );
-        let (plain, rows) = fold_composites(vec![plain_in.clone()]);
+        let (plain, rows) = fold(vec![plain_in.clone()]);
         assert!(rows.is_empty());
         assert_eq!(plain.len(), 1);
         assert_eq!(plain[0].param_name, plain_in.param_name);
@@ -697,6 +736,11 @@ mod tests {
             },
         );
         assert_eq!(row.value_reference.as_deref(), Some("Patient/1"));
+    }
+
+    /// The fold at the default row limit.
+    fn fold(values: Vec<ExtractedValue>) -> (Vec<ExtractedValue>, Vec<CompositeRow>) {
+        fold_composites(values, DEFAULT_MAX_COMPOSITE_ROWS)
     }
 
     fn concept_group(group: u32, codes: usize, values: usize) -> Vec<ExtractedValue> {
@@ -724,13 +768,13 @@ mod tests {
 
     #[test]
     fn a_group_within_the_row_limit_is_crossed() {
-        let (_, rows) = fold_composites(concept_group(0, 256, 256));
-        assert_eq!(rows.len(), MAX_COMPOSITE_ROWS);
+        let (_, rows) = fold(concept_group(0, 256, 256));
+        assert_eq!(rows.len(), DEFAULT_MAX_COMPOSITE_ROWS);
     }
 
     #[test]
     fn a_group_past_the_row_limit_is_dropped() {
-        let (plain, rows) = fold_composites(concept_group(0, 2_500, 2_500));
+        let (plain, rows) = fold(concept_group(0, 2_500, 2_500));
         assert!(plain.is_empty());
         assert!(rows.is_empty());
     }
@@ -740,10 +784,56 @@ mod tests {
         let mut values = concept_group(0, 200, 200);
         values.extend(concept_group(1, 200, 200));
         values.extend(concept_group(2, 3, 2));
-        let (_, rows) = fold_composites(values);
+        let (_, rows) = fold(values);
         let per_group = |group: i32| rows.iter().filter(|r| r.composite_group == group).count();
         assert_eq!(per_group(0), 40_000);
         assert_eq!(per_group(1), 0);
         assert_eq!(per_group(2), 6);
+    }
+
+    #[test]
+    fn the_row_limit_is_the_one_passed_in() {
+        // 40 x 40 = 1,600 rows: dropped at a limit of 1,024, kept at 2,000.
+        let (_, rows) = fold_composites(concept_group(0, 40, 40), 1_024);
+        assert!(rows.is_empty());
+        let (_, rows) = fold_composites(concept_group(0, 40, 40), 2_000);
+        assert_eq!(rows.len(), 1_600);
+        // 32 x 32 is exactly the lower limit.
+        let (_, rows) = fold_composites(concept_group(0, 32, 32), 1_024);
+        assert_eq!(rows.len(), 1_024);
+    }
+
+    #[test]
+    fn an_unset_or_blank_row_limit_is_the_default() {
+        assert_eq!(
+            parse_max_composite_rows(None),
+            Ok(DEFAULT_MAX_COMPOSITE_ROWS)
+        );
+        assert_eq!(
+            parse_max_composite_rows(Some("")),
+            Ok(DEFAULT_MAX_COMPOSITE_ROWS)
+        );
+        assert_eq!(
+            parse_max_composite_rows(Some("  ")),
+            Ok(DEFAULT_MAX_COMPOSITE_ROWS)
+        );
+    }
+
+    #[test]
+    fn a_row_limit_at_or_above_the_floor_is_taken() {
+        assert_eq!(parse_max_composite_rows(Some("1024")), Ok(1_024));
+        assert_eq!(parse_max_composite_rows(Some(" 4096 ")), Ok(4_096));
+        assert_eq!(parse_max_composite_rows(Some("1000000")), Ok(1_000_000));
+    }
+
+    #[test]
+    fn a_row_limit_under_the_floor_or_not_a_number_is_refused() {
+        for raw in ["0", "1023", "-1", "4k", "65536.0"] {
+            let error = parse_max_composite_rows(Some(raw)).unwrap_err();
+            assert!(
+                error.contains("HFS_PG_MAX_COMPOSITE_ROWS"),
+                "{raw}: {error}"
+            );
+        }
     }
 }

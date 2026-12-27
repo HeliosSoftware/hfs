@@ -335,3 +335,34 @@ async fn refused_patch_is_not_applied() {
         assert!(stored.get("active").is_none(), "{label}");
     }
 }
+
+/// A Bundle sent as XML is refused by its media type, as a single resource is,
+/// not reported as invalid JSON.
+#[cfg(not(feature = "xml"))]
+#[tokio::test]
+async fn an_xml_body_is_415_when_xml_is_not_built() {
+    let server = server();
+    for (path, body) in [
+        (
+            "/Patient",
+            r#"<Patient xmlns="http://hl7.org/fhir"><active value="true"/></Patient>"#,
+        ),
+        (
+            "/",
+            r#"<Bundle xmlns="http://hl7.org/fhir"><type value="batch"/></Bundle>"#,
+        ),
+    ] {
+        let response = server
+            .post(path)
+            .add_header(CONTENT_TYPE, FHIR_XML)
+            .bytes(body.into())
+            .await;
+        let text = response.text();
+        assert_eq!(
+            response.status_code(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{path}: {text}"
+        );
+        assert!(text.contains("application/fhir+xml"), "{path}: {text}");
+    }
+}

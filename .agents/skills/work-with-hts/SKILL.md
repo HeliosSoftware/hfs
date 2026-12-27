@@ -100,6 +100,17 @@ curl -G http://localhost:8090/ValueSet/\$expand \
   --data-urlencode 'url=http://fhir.org/VCL?v1=%28http%3A%2F%2Fsnomed.info%2Fsct%29%3C%3C404684003'
 ```
 
+## Built-in concept properties
+
+`notSelectable`, `status`, `inactive`, `deprecated` (#4127). The rules live in `crates/hts/src/backends/known_properties.rs` and are shared by both backends and by `operations/expand.rs`; details in the "Concept properties in an expansion" and "Filters on …" sections of `crates/hts/README.md`.
+
+- **Which stored property:** the one the CodeSystem declares with exactly the uri `http://hl7.org/fhir/concept-properties#<name>`, whatever its local code (another namespace's `…#status` / `…#deprecated`, as THO's `entityStatus` / `jiraDeprecated`, is not it; the one extra uri is FHIR's SNOMED CT `inactive`, `http://snomed.info/field/Concept.active`); plus the standard code unless it is declared with another uri (`local_property_codes`).
+- **Derived values:** `inactive` = flag `true` or `status` in `retired`/`inactive`; `deprecated` = flag `true` or `status` = `deprecated` (retired is not deprecated); `status` = stated, else implied by a flag. `inactive`/`deprecated` always have a value, `notSelectable`/`status` only when stated or implied.
+- **Filters:** `=`, `in`, `not-in`, `exists` become one `PropertyPredicate`, rendered by `PropertyPredicate::sql` for SQLite and PostgreSQL alike, all values bound: "has" as `id IN (SELECT concept_id FROM concept_properties …)` (driven from the `(property, value, concept_id)` index, like the plain `=` filter) or, for a few candidates and for a code system of at most 2,000 concepts (`SMALL_SYSTEM_CONCEPTS`), as a correlated `EXISTS`; "has not" always as `NOT EXISTS` (an anti-join, no `NOT IN` set that must fit working memory); `PropertyPredicate::matches` is the same rule in Rust, used by the unit tests. No value: selected only by `not-in` and `exists=false`. Case-sensitive. At most 5,000 values in an `in` / `not-in` list (`MAX_FILTER_VALUES`), else 400. `exists` on any other stored property works too. On SQLite such a filter is never "batchable" in `expand_inline_filtered`: with `filter` text it goes through `apply_compose_filters` and the substring filter, not the FTS-candidates-first branch.
+- **Expansion:** `property` request parameter and `ValueSet.compose.property` (R4: the `extension-ValueSet.compose.property` extension on `compose`), names or `*`. A code that is not active always gets a `status` property (synthesised from the flags when not stated); `expansion.property` declares only what is returned. One batched property lookup per code system, none per code.
+- **`$validate-code`:** a deprecated code gives a `DEPRECATED_CONCEPT_FOUND` warning, not `inactive`, and `status=deprecated` when that is its status by the same rule `$expand` uses (`concept_known_values`). In a CodeableConcept every inactive coding is warned about at `CodeableConcept.coding[i]`.
+- **Tests:** `crates/hts/tests/known_properties.rs` runs one contract on both stores.
+
 ## VCL (Value Set Composition Language)
 
 Spec: <https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html> (CI build 0.1.0, still moving). Code: `crates/hts/src/vcl/` (parser → AST → `ValueSet` JSON).
@@ -124,6 +135,8 @@ Spec: <https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html> (CI build 0.1.0, sti
 
 Known limits: `$validate-code` on a VCL set expands it fully, so large sets (e.g. `(sct)<<404684003`) return 422 `too-costly` at the default `HTS_MAX_EXPANSION_SIZE` (3500); that inline path ignores `tx-resource`, version pins and `activeOnly`; an unloaded system gives 404 rather than `result=false`; include cycles give warning+empty on SQLite but `VsInvalid` on PostgreSQL. VCL is not advertised in `/metadata` (the IG `capterms.json` fixture expects exactly 12 `expansion.parameter` entries) and has no HTS UI entry yet.
 
+`$expand` counting: `expansion.total` and `count`/`offset` pages come from one list. `activeOnly=true` (also on GET, where it used to be ignored), `compose.inactive: false` and `excludeNotForUI=true` leave codes out before counting and paging; a code two includes bring in is listed once (once per version when the compose names several versions of a code system); an enumerated include does not add the children of an abstract code; a designation without a language is returned with `CodeSystem.language`. See "What an expansion counts" in `crates/hts/README.md`.
+
 ## ValueSets that carry an expansion
 
 `ValueSet.expansion` is used only when the compose cannot be (none, a code system not loaded, an import not found); a usable compose always wins. The stored expansion then answers `$expand` and `$validate-code` with `count`/`offset`/`filter`/`activeOnly`/`excludeNotForUI`/`excludeNested` applied, and a request it was not made for (language, designations, properties, supplements, code system version, or only part of an expansion) is refused with 400 `not-supported` / `VALUESET_STORED_EXPANSION_*`. The logic is in `crates/hts/src/operations/stored_expansion.rs`, above the backends, so SQLite and PostgreSQL behave alike; the rule is spelled out in `crates/hts/README.md` ("ValueSets that carry an expansion").
@@ -136,6 +149,7 @@ Set `HFS_TERMINOLOGY_SERVER=http://localhost:8090` on HFS to enable:
 
 - FHIR search `:in` modifier, and `:below` / `:above` on a token `system|code` value, using ValueSet expansion to filter by code (`:not-in` is not implemented: `501`).
 - FHIRPath `memberOf()` and `subsumes()` delegation through `FHIRPATH_TERMINOLOGY_SERVER`.
+- The terminology operations on HFS itself (`CodeSystem/$lookup`, `ValueSet/$expand`, `ConceptMap/$translate`, …), forwarded to HTS (#4230, details in `crates/rest/README.md`).
 
 When an expansion fails, `Prefer: handling=strict` fails the search with an OperationOutcome (`400` for an HTS `404`/`4xx`, `422` for `422`/`too-costly`, `501` for `501`, `503` when HTS is unreachable or answers `401`/`403`/`429`/`5xx`); lenient handling (the default) drops the parameter and reports it in a `search.mode = outcome` warning entry (#3466, details in `crates/rest/README.md`). HFS follows a redirect from the terminology server only on the same scheme, host and port; any other `3xx` is a failed expansion, handled like a `5xx` (#3639).
 
