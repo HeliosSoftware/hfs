@@ -258,7 +258,11 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     )?
                 };
 
-            let (concept_id, display, definition) = find_concept(&conn, &system_id, &req.code)?;
+            // The code as the code system stores it: `req.code` unless the code
+            // system is not case sensitive and writes it in another case.
+            let (concept_id, display, definition, stored_code) =
+                find_concept_any_case(&conn, &system_id, &req.code)?;
+            let code: &str = stored_code.as_deref().unwrap_or(&req.code);
 
             let requested = RequestedProperties::new(&req.properties);
             let mut properties = fetch_properties(&conn, concept_id)?;
@@ -267,13 +271,8 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             // Callers (and the tx-ecosystem IG fixtures) expect these to
             // appear alongside the stored properties when property=* or any
             // explicit filter names them, and only then are they read.
-            let mut synthesised = fetch_synthesised_properties(
-                &conn,
-                &system_id,
-                &req.code,
-                &properties,
-                &requested,
-            )?;
+            let mut synthesised =
+                fetch_synthesised_properties(&conn, &system_id, code, &properties, &requested)?;
             // The description of a parent or child is that code's display, so it
             // follows `displayLanguage` as the display itself does. Only the ones
             // asked for are here, so the rest costs nothing.
@@ -281,7 +280,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 && synthesised.iter().any(crate::language::names_related_code)
             {
                 let languages = crate::language::requested_languages(Some(lang));
-                let related = fetch_related_designations(&conn, &system_id, &req.code)?;
+                let related = fetch_related_designations(&conn, &system_id, code)?;
                 for property in &mut synthesised {
                     if let Some(rows) = related.get(&property.value) {
                         crate::language::localise_related_descriptions(
@@ -317,7 +316,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     all_designations.extend(fetch_designations_cross_version(
                         &conn,
                         &req.system,
-                        &req.code,
+                        code,
                         &system_id,
                         lang,
                     )?);
@@ -508,8 +507,12 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             };
 
             // Unknown code is also a "false" result, not an error.
-            let display = match find_concept(&conn, &system_id, &req.code) {
-                Ok((_, display, _)) => display,
+            let (display, normalized_code) = match find_concept_any_case(
+                &conn,
+                &system_id,
+                &req.code,
+            ) {
+                Ok((_, display, _, stored_code)) => (display, stored_code),
                 Err(HtsError::NotFound(_)) => {
                     // Match the IG `validation/cs-code-bad-code` text format
                     // exactly: "Unknown code 'X' in the CodeSystem 'url'
@@ -651,6 +654,26 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 }
             });
 
+            // A code written in another case than the code system has it is
+            // valid in a code system that is not case sensitive; the answer
+            // says how the code system writes it.
+            if let Some(stored) = normalized_code.as_deref() {
+                issues.push(crate::types::ValidationIssue {
+                    severity: "information".into(),
+                    fhir_code: "business-rule".into(),
+                    tx_code: "code-rule".into(),
+                    text: crate::backends::code_case::case_difference_text(
+                        &req.code,
+                        stored,
+                        &system,
+                        resolved_cs_version.as_deref(),
+                    ),
+                    expression: Some("Coding.code".into()),
+                    location: Some("Coding.code".into()),
+                    message_id: Some("CODE_CASE_DIFFERENCE".into()),
+                });
+            }
+
             Ok(ValidateCodeResponse {
                 result: message.is_none() || lenient,
                 message,
@@ -661,7 +684,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 issues,
                 caused_by_unknown_system: None,
                 concept_status: None,
-                normalized_code: None,
+                normalized_code,
             })
         })
         .await
@@ -708,12 +731,16 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 .unchecked_transaction()
                 .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
-            // Both codes must exist in this system.
-            find_concept(&conn, &system_id, &req.code_a)?;
-            find_concept(&conn, &system_id, &req.code_b)?;
+            // Both codes must exist in this system. From here on they are
+            // compared the way the code system writes them, so that a code
+            // system that is not case sensitive takes them in any case.
+            let (_, _, _, stored_a) = find_concept_any_case(&conn, &system_id, &req.code_a)?;
+            let (_, _, _, stored_b) = find_concept_any_case(&conn, &system_id, &req.code_b)?;
+            let code_a: &str = stored_a.as_deref().unwrap_or(&req.code_a);
+            let code_b: &str = stored_b.as_deref().unwrap_or(&req.code_b);
 
             // Same code → equivalent.
-            if req.code_a == req.code_b {
+            if code_a == code_b {
                 return Ok(SubsumesResponse {
                     outcome: SubsumptionOutcome::Equivalent,
                 });
@@ -722,14 +749,14 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             super::schema::ensure_closure_usable(&conn, &system_id)?;
 
             // Does A subsume B?  (A is an ancestor of B)
-            if check_ancestor(&conn, &system_id, &req.code_a, &req.code_b)? {
+            if check_ancestor(&conn, &system_id, code_a, code_b)? {
                 return Ok(SubsumesResponse {
                     outcome: SubsumptionOutcome::Subsumes,
                 });
             }
 
             // Is A subsumed by B?  (B is an ancestor of A)
-            if check_ancestor(&conn, &system_id, &req.code_b, &req.code_a)? {
+            if check_ancestor(&conn, &system_id, code_b, code_a)? {
                 return Ok(SubsumesResponse {
                     outcome: SubsumptionOutcome::SubsumedBy,
                 });
@@ -1438,23 +1465,25 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             // Read content + resource_json + version in one query so we can
             // confirm the row really is a supplement before returning.
             let sql = format!(
-                "SELECT content, version, json_extract(resource_json, '$.supplements') \
+                "SELECT content, version, json_extract(resource_json, '$.supplements'), \
+                        json_extract(resource_json, '$.caseSensitive') \
                  FROM code_systems \
                  WHERE url = ?1 \
                  ORDER BY {} LIMIT 1",
                 crate::backends::cs_precedence_order_by("code_systems")
             );
-            let row: Option<(String, Option<String>, Option<String>)> = conn
+            let row: Option<(String, Option<String>, Option<String>, Option<bool>)> = conn
                 .query_row(&sql, rusqlite::params![supplement_url], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<bool>>(3).unwrap_or(None),
                     ))
                 })
                 .optional()
                 .map_err(|e| HtsError::StorageError(e.to_string()))?;
-            let Some((content, version, target)) = row else {
+            let Some((content, version, target, case_sensitive)) = row else {
                 return Ok(None);
             };
             if content != "supplement" {
@@ -1463,10 +1492,12 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             let Some(target) = target else {
                 return Ok(None);
             };
-            Ok(Some(SupplementInfo::from_canonical(
+            Ok(Some(supplement_info(
+                &conn,
                 &target,
                 &supplement_url,
                 version.as_deref(),
+                case_sensitive,
             )))
         })
         .await
@@ -1493,7 +1524,8 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             // supplement the server must not use (`crate::modifiers`) is not
             // applied on the server's own initiative.
             let sql = format!(
-                "SELECT url, version, json_extract(resource_json, '$.supplements') \
+                "SELECT url, version, json_extract(resource_json, '$.supplements'), \
+                        json_extract(resource_json, '$.caseSensitive') \
                  FROM code_systems \
                  WHERE content = 'supplement' \
                    AND (use_refusal IS NULL OR use_refusal = '') \
@@ -1515,22 +1547,26 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                             row.get::<_, String>(0)?,
                             row.get::<_, Option<String>>(1)?,
                             row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<bool>>(3).unwrap_or(None),
                         ))
                     },
                 )
+                .map_err(|e| HtsError::StorageError(e.to_string()))?
+                .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            drop(stmt);
             let mut out: Vec<SupplementInfo> = Vec::new();
-            for r in rows {
-                let (url, version, target) =
-                    r.map_err(|e| HtsError::StorageError(e.to_string()))?;
+            for (url, version, target, case_sensitive) in rows {
                 let Some(target) = target else { continue };
                 if out.last().is_some_and(|prev| prev.supplement_url() == url) {
                     continue;
                 }
-                out.push(SupplementInfo::from_canonical(
+                out.push(supplement_info(
+                    &conn,
                     &target,
                     &url,
                     version.as_deref(),
+                    case_sensitive,
                 ));
             }
             Ok(out)
@@ -1561,6 +1597,14 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            // A supplement of a code system that is not case sensitive may
+            // write a code in another case than the caller does: such
+            // spellings are queried too, and what they bring is returned
+            // under the code the caller asked about.
+            let spellings =
+                super::code_case::supplement_spellings(&conn, &supplement_urls, &codes)?;
+            let asked = codes;
+            let codes = spellings.with_stored(&asked);
 
             // Two IN-clauses: one for the supplement URL set, one for the
             // code set. We also pull s.url and s.version so the response can
@@ -1692,7 +1736,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     },
                 );
             }
-            Ok(out)
+            Ok(spellings.under_asked(out, &asked))
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
@@ -1720,6 +1764,14 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            // A supplement of a code system that is not case sensitive may
+            // write a code in another case than the caller does: such
+            // spellings are queried too, and what they bring is returned
+            // under the code the caller asked about.
+            let spellings =
+                super::code_case::supplement_spellings(&conn, &supplement_urls, &codes)?;
+            let asked = codes;
+            let codes = spellings.with_stored(&asked);
             let mut idx = 1usize;
             let url_ph = (idx..idx + supplement_urls.len())
                 .map(|i| format!("?{i}"))
@@ -1785,7 +1837,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 let (code, property) = r.map_err(|e| HtsError::StorageError(e.to_string()))?;
                 out.entry(code).or_default().push(property);
             }
-            Ok(out)
+            Ok(spellings.under_asked(out, &asked))
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
@@ -1851,6 +1903,14 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            // A supplement of a code system that is not case sensitive may
+            // write a code in another case than the caller does: such
+            // spellings are queried too, and what they bring is returned
+            // under the code the caller asked about.
+            let spellings =
+                super::code_case::supplement_spellings(&conn, &supplement_urls, &codes)?;
+            let asked = codes;
+            let codes = spellings.with_stored(&asked);
             let placeholders = (1..=supplement_urls.len())
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
@@ -1887,10 +1947,32 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     out.entry(code).or_default().push(entry);
                 }
             }
-            Ok(out)
+            Ok(spellings.under_asked(out, &asked))
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+}
+
+/// The [`SupplementInfo`] of a stored supplement. `case_sensitive` is what
+/// the supplement states. Only when it states something is the code system it
+/// supplements read, to tell whether the two agree
+/// ([`SupplementInfo::with_case_sensitivity`]); a supplement whose code
+/// system is not stored has nothing to disagree with.
+fn supplement_info(
+    conn: &rusqlite::Connection,
+    supplements: &str,
+    supplement_url: &str,
+    supplement_version: Option<&str>,
+    case_sensitive: Option<bool>,
+) -> SupplementInfo {
+    let info = SupplementInfo::from_canonical(supplements, supplement_url, supplement_version);
+    if case_sensitive.is_none() {
+        return info;
+    }
+    match super::code_case::supplemented_case_sensitive(conn, supplements) {
+        Some(code_system_states) => info.with_case_sensitivity(case_sensitive, code_system_states),
+        None => info,
     }
 }
 
@@ -2245,6 +2327,34 @@ fn find_concept(
         }
         other => HtsError::StorageError(other.to_string()),
     })
+}
+
+/// [`find_concept`] for a code that may be written in another case than the
+/// code system stores it in.
+///
+/// The code is looked for as written first. Only when that finds nothing and
+/// the code system is not case sensitive is its stored spelling looked up
+/// ([`super::code_case::stored_spelling`]). The last field is that spelling,
+/// `None` when the code is stored as written.
+#[allow(clippy::type_complexity)]
+fn find_concept_any_case(
+    conn: &rusqlite::Connection,
+    system_id: &str,
+    code: &str,
+) -> Result<(i64, Option<String>, Option<String>, Option<String>), HtsError> {
+    match find_concept(conn, system_id, code) {
+        Ok((id, display, definition)) => Ok((id, display, definition, None)),
+        Err(HtsError::NotFound(not_found)) => {
+            match super::code_case::stored_spelling(conn, system_id, code)? {
+                Some(stored) => {
+                    let (id, display, definition) = find_concept(conn, system_id, &stored)?;
+                    Ok((id, display, definition, Some(stored)))
+                }
+                None => Err(HtsError::NotFound(not_found)),
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// Fetch all properties for a concept.

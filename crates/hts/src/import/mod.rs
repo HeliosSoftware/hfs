@@ -61,6 +61,42 @@ pub(crate) const NATIVE_OWNED_SYSTEMS: [(&str, &str); 11] = [
     (dicom::DICOM_URL, dicom::DICOM_ID),
 ];
 
+/// `CodeSystem.caseSensitive` of the code systems the native importers load,
+/// where their publisher or the reference terminology server states one.
+///
+/// The importers write it into the CodeSystem they create
+/// ([`bundle_builder::build_code_system_resource`]). A row an earlier release
+/// imported has no `caseSensitive`; for it this is the value read (see
+/// `backends::code_case`), so that such a database does not start treating
+/// UCUM, DICOM or the HL7 v2 tables as not case sensitive, which is how a
+/// code system that says nothing is read.
+///
+/// * UCUM: the specification's case sensitive (`c/s`) codes are the FHIR
+///   codes; `mm` and `Mm` are different units.
+/// * DICOM and the HL7 v2 tables: their published CodeSystem resources state
+///   `true`.
+/// * SNOMED CT, LOINC, ICD-10-CM, ICD-9-CM and the NUCC provider taxonomy:
+///   their CodeSystem resources (LOINC's own, and tx.fhir.org's for the
+///   others) state `false`.
+///
+/// RxNorm, NDC, MeSH and the NCI Thesaurus are not listed: no statement was
+/// found for them, and they are read as any code system that states nothing.
+pub(crate) fn known_case_sensitivity(url: &str) -> Option<bool> {
+    const V2_TABLES: &str = "http://terminology.hl7.org/CodeSystem/v2-";
+    if url == ucum::UCUM_URL || url == dicom::DICOM_URL || url.starts_with(V2_TABLES) {
+        return Some(true);
+    }
+    [
+        snomed_rf2::SNOMED_URL,
+        loinc_csv::LOINC_URL,
+        icd10_cm::ICD10CM_URL,
+        icd9_cm::ICD9CM_URL,
+        nucc::NUCC_URL,
+    ]
+    .contains(&url)
+    .then_some(false)
+}
+
 use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 

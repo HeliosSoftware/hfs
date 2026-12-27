@@ -106,6 +106,9 @@ pub(crate) fn invalidate_cs_id_cache() {
             w.clear();
         }
     }
+    // Every write to `code_systems` lands here; what is remembered about
+    // `caseSensitive` goes with the ids.
+    super::code_case::invalidate_case_cache();
 }
 
 /// Resolve `system_id` for a CodeSystem canonical URL, preferring rows that
@@ -589,7 +592,11 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 // Inline ValueSet: extract compose and expand directly.
                 // Systems not in the DB push a warning and are skipped; callers
                 // receive partial results plus `expansion.parameter` warnings.
-                let compose = &vs_resource["compose"];
+                // The fast paths below read the compose directly, so its codes
+                // are put in the code systems' spelling first (the cache keys
+                // are of the compose as respelled, too).
+                let respelled = respelled_compose(&conn, &vs_resource["compose"])?;
+                let compose = respelled.as_ref().unwrap_or(&vs_resource["compose"]);
                 // Detect "every include uses explicit concept[]" enumeration on
                 // the inline body, mirroring the URL-path detection below.
                 // The IG validator injects every fixture VS as a `tx-resource`
@@ -907,6 +914,11 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 codes
             } else {
                 let url = req.url.as_deref().unwrap();
+                // `<cs>?fhir_vs=isa/<code>` names the code as the code system
+                // stores it from here on, so that every spelling of the code
+                // is one value set, and one cache entry (#4130).
+                let stored_spelling_url = implicit_vs_in_stored_spelling(&conn, url);
+                let url = stored_spelling_url.as_deref().unwrap_or(url);
                 // Resolve expansion codes — either from an explicit ValueSet or from an
                 // implicit one defined by `CodeSystem.valueSet`.
                 //
@@ -982,6 +994,15 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             Vec::new()
                         } else {
                             fetch_cache(&conn, &vs_id)?
+                        };
+                        // As for an inline value set: the paths below read
+                        // the stored compose directly, so its codes are put in
+                        // the code systems' spelling first. Not needed for an
+                        // expansion that is served from the cache.
+                        let compose_json = if cached.is_empty() {
+                            respelled_compose_json(&conn, compose_json)?
+                        } else {
+                            compose_json
                         };
                         if cached.is_empty() {
                             // Fast page for paginated requests on large extensional ValueSets
@@ -1663,7 +1684,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 && req
                                     .system
                                     .as_deref()
-                                    .map(|s| is_concept_inactive(&backend, &conn,s, &req.code))
+                                    .map(|s| is_concept_inactive_any_case(&backend, &conn,s, &req.code))
                                     .unwrap_or(false);
                             let code_unknown_in_cs = found.is_none()
                                 && req
@@ -1726,7 +1747,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             && req
                                 .system
                                 .as_deref()
-                                .map(|s| is_concept_inactive(&backend, &conn,s, &req.code))
+                                .map(|s| is_concept_inactive_any_case(&backend, &conn,s, &req.code))
                                 .unwrap_or(false);
                         let code_unknown_in_cs = found.is_none()
                             && req
@@ -1824,9 +1845,23 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 // is marked `caseSensitive: false`. Mixed-system VSes that
                 // include both case-sensitive and case-insensitive systems still
                 // get strict comparison for the case-sensitive ones.
+                //
+                // An entry counts only when it is the concept the request
+                // means: its code is how the code system stores the code
+                // sent. A code system that has the code as sent as a concept
+                // of its own (`M` next to `m`), or several other spellings
+                // of it, gives no such entry, and the code is not in the
+                // value set (#4130).
                 let ci_filtered: Vec<&ExpansionContains> = ci_candidates
                     .into_iter()
-                    .filter(|c| cs_is_case_insensitive(&conn, &c.system))
+                    .filter(|c| {
+                        cs_is_case_insensitive(&conn, &c.system)
+                            && super::code_case::stored_spelling_in_url(
+                                &conn, &c.system, &req.code,
+                            )
+                            .as_deref()
+                                == Some(c.code.as_str())
+                    })
                     .collect();
                 if !ci_filtered.is_empty() {
                     if let Some(c) = ci_filtered.first() {
@@ -2147,7 +2182,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 && req
                     .system
                     .as_deref()
-                    .map(|s| is_concept_inactive(&backend, &conn,s, &req.code))
+                    .map(|s| is_concept_inactive_any_case(&backend, &conn,s, &req.code))
                     .unwrap_or(false);
             // The bare URL-level check: is the code anywhere in the CS, any
             // version? Used as a first cut. A version-pinned caller may still
@@ -3560,6 +3595,12 @@ fn compute_expansion_depth_inner(
                 }
             }
         }
+    }
+
+    // Codes written in another case than a code system that is not case
+    // sensitive stores them are read as the stored code from here on.
+    if let Some(respelled) = respelled_compose(conn, &compose)? {
+        compose = respelled;
     }
 
     let empty_arr = vec![];
@@ -6773,6 +6814,48 @@ fn resolve_compose_system_id(
     Ok(chosen)
 }
 
+/// `compose` with the codes it writes in another case than a code system
+/// that is not case sensitive stores them replaced by the stored codes, or
+/// `None` when there is nothing to replace (the usual case: nothing is copied
+/// and, for case sensitive code systems, nothing is read).
+///
+/// See [`crate::backends::code_case`]. Every path that evaluates a compose
+/// goes through this first, so that enumerated concepts, filter values,
+/// excludes and the de-duplication of the result all see one spelling.
+fn respelled_compose(
+    conn: &Connection,
+    compose: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, HtsError> {
+    let spellings = super::code_case::compose_spellings(conn, compose, |url, version| {
+        Ok(resolve_compose_system_id(conn, url, version)?.map(|(id, _)| id))
+    })?;
+    if spellings.is_empty() {
+        return Ok(None);
+    }
+    let mut respelled = compose.clone();
+    crate::backends::code_case::respell_compose(&mut respelled, &spellings);
+    Ok(Some(respelled))
+}
+
+/// [`respelled_compose`] for a stored `compose_json`.
+fn respelled_compose_json(
+    conn: &Connection,
+    compose_json: Option<String>,
+) -> Result<Option<String>, HtsError> {
+    let Some(raw) = compose_json else {
+        return Ok(None);
+    };
+    // A compose without a letter in any code has nothing to respell; most
+    // stored composes parse here and stop.
+    let Ok(compose) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(Some(raw));
+    };
+    Ok(Some(match respelled_compose(conn, &compose)? {
+        Some(respelled) => respelled.to_string(),
+        None => raw,
+    }))
+}
+
 /// Find the canonical URL of a CodeSystem whose `valueSet` property equals `vs_url`.
 ///
 /// When a CodeSystem carries `"valueSet": "http://..."` it implicitly defines a
@@ -7137,6 +7220,9 @@ fn lookup_value_set_version(
 /// `code-invalid` / `invalid-code` issue ("Unknown code 'X' in the
 /// CodeSystem 'url' version 'Y'") when the VS validation already failed
 /// because the code is absent from the underlying CS.
+///
+/// A code system that is not case sensitive has the code in whatever case it
+/// is written; that is only looked at when the code is not there as written.
 fn is_code_in_cs(conn: &Connection, system_url: &str, code: &str) -> bool {
     conn.query_row(
         "SELECT 1
@@ -7148,6 +7234,53 @@ fn is_code_in_cs(conn: &Connection, system_url: &str, code: &str) -> bool {
         |_| Ok(()),
     )
     .is_ok()
+        || super::code_case::stored_spelling_in_url(conn, system_url, code).is_some()
+}
+
+/// The spelling the stored version `version` of the code system
+/// `system_url` has `code` under, when it is not there as written.
+fn stored_spelling_at_version(
+    conn: &Connection,
+    system_url: &str,
+    version: &str,
+    code: &str,
+) -> Option<String> {
+    if !crate::backends::code_case::can_differ_by_case(code) {
+        return None;
+    }
+    let system_id: String = conn
+        .query_row(
+            "SELECT id FROM code_systems WHERE url = ?1 AND version = ?2 LIMIT 1",
+            rusqlite::params![system_url, version],
+            |row| row.get(0),
+        )
+        .ok()?;
+    super::code_case::spelling_of(conn, &system_id, code)
+        .ok()
+        .flatten()
+}
+
+/// [`is_concept_inactive`] for a code as a request writes it: in a code
+/// system that is not case sensitive, the concept is looked for under its
+/// stored spelling when it is not there as written.
+fn is_concept_inactive_any_case(
+    backend: &SqliteTerminologyBackend,
+    conn: &Connection,
+    system_url: &str,
+    code: &str,
+) -> bool {
+    if is_concept_inactive(backend, conn, system_url, code) {
+        return true;
+    }
+    if !crate::backends::code_case::can_differ_by_case(code)
+        || !cs_is_case_insensitive(conn, system_url)
+    {
+        return false;
+    }
+    match super::code_case::stored_spelling_in_url(conn, system_url, code) {
+        Some(stored) if stored != code => is_concept_inactive(backend, conn, system_url, &stored),
+        _ => false,
+    }
 }
 
 /// Like [`is_code_in_cs`] but scoped to a specific stored CS version.  Used
@@ -7171,6 +7304,7 @@ fn is_code_in_cs_at_version(
         |_| Ok(()),
     )
     .is_ok()
+        || stored_spelling_at_version(conn, system_url, version, code).is_some()
 }
 
 /// Returns true when the (system_url, version) pair is stored as a CS row.
@@ -7261,28 +7395,15 @@ fn cs_content_for_url(
     v
 }
 
-/// Returns `true` when the CodeSystem at `system_url` has `caseSensitive: false`
-/// in its stored resource. The FHIR spec defaults `caseSensitive` to absent
-/// (treated as case-sensitive by validators), so this returns `true` ONLY when
-/// the stored CS explicitly sets `caseSensitive: false`. Drives the
-/// case-insensitive code lookup fallback in `$validate-code` and emits the
-/// `CODE_CASE_DIFFERENCE` informational issue when the caller's code differs
-/// from the canonical form by case.
+/// Whether codes that differ only by case are one code in the code system
+/// `system_url`, as the server resolves that URL: its `caseSensitive` is
+/// `false` or absent (see [`crate::backends::code_case`]). `false` for a URL
+/// that is not stored.
 fn cs_is_case_insensitive(conn: &Connection, system_url: &str) -> bool {
-    let sql = format!(
-        "SELECT json_extract(resource_json, '$.caseSensitive') \
-         FROM code_systems \
-         WHERE url = ?1 \
-         ORDER BY {} LIMIT 1",
-        crate::backends::cs_precedence_order_by("code_systems")
-    );
-    conn.query_row(&sql, rusqlite::params![system_url], |row| {
-        row.get::<_, Option<i64>>(0)
-    })
-    .ok()
-    .flatten()
-    .map(|v| v == 0)
-    .unwrap_or(false)
+    match resolve_system_id_cached(conn, system_url) {
+        Ok(Some(system_id)) => super::code_case::is_case_insensitive(conn, &system_id),
+        _ => false,
+    }
 }
 
 /// Extract the pinned CS version from a VS compose JSON for a given system URL.
@@ -7499,15 +7620,24 @@ fn lookup_display_at_version(
     version: &str,
     code: &str,
 ) -> Option<String> {
-    conn.query_row(
-        "SELECT c.display FROM concepts c \
-         JOIN code_systems cs ON c.system_id = cs.id \
-         WHERE cs.url = ?1 AND cs.version = ?2 AND c.code = ?3",
-        rusqlite::params![system_url, version, code],
-        |row| row.get::<_, Option<String>>(0),
-    )
-    .ok()
-    .flatten()
+    let read = |code: &str| -> Option<Option<String>> {
+        conn.query_row(
+            "SELECT c.display FROM concepts c \
+             JOIN code_systems cs ON c.system_id = cs.id \
+             WHERE cs.url = ?1 AND cs.version = ?2 AND c.code = ?3",
+            rusqlite::params![system_url, version, code],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+    };
+    match read(code) {
+        Some(display) => display,
+        // Not there as written: under its stored spelling, when the code
+        // system is not case sensitive.
+        None => stored_spelling_at_version(conn, system_url, version, code)
+            .and_then(|stored| read(&stored))
+            .flatten(),
+    }
 }
 
 /// Check whether `req_ver` (caller-supplied CS version) conflicts with what is
@@ -8250,7 +8380,13 @@ fn finish_validate_code_response(
             // by case, and the underlying CodeSystem is `caseSensitive: false`.
             // Matches the IG `case/case-coding-insensitive-code1-{2,3}` fixtures.
             if let Some(canonical) = normalized_code {
-                let cs_qualifier: String = match (system_for_msg, cs_version_for_msg) {
+                // The version the answer names for the code system: the one
+                // asked for, else the one the concept was found in.
+                let version_validated = req_version_hint
+                    .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
+                    .or(concept.version.as_deref())
+                    .or(cs_version_for_msg);
+                let cs_qualifier: String = match (system_for_msg, version_validated) {
                     (Some(s), Some(v)) => format!("{s}|{v}"),
                     (Some(s), None) => s.to_string(),
                     _ => String::new(),
@@ -8360,6 +8496,61 @@ fn finish_validate_code_response(
 /// Returns the matching [`ExpansionContains`] on success, or `None` when the
 /// code is not a member of the implicit ValueSet.
 fn validate_fhir_vs(
+    conn: &Connection,
+    cs_url: &str,
+    pattern: &FhirVsPattern,
+    code: &str,
+    system: Option<&str>,
+) -> Result<Option<ExpansionContains>, HtsError> {
+    let found = validate_fhir_vs_as_written(conn, cs_url, pattern, code, system)?;
+    if found.is_some() || system.is_some_and(|sys| sys != cs_url) {
+        return Ok(found);
+    }
+    // Not a member as written. In a code system that is not case sensitive
+    // the code, and the root of `isa/<root>`, may be stored in another case
+    // (#4130); a case sensitive code system costs no statement here.
+    let Some(system_id) = resolve_system_id_cached(conn, cs_url)? else {
+        return Ok(None);
+    };
+    let stored_code =
+        super::code_case::spelling_of(conn, &system_id, code)?.filter(|stored| stored != code);
+    let stored_pattern = match pattern {
+        FhirVsPattern::IsA(root) => super::code_case::spelling_of(conn, &system_id, root)?
+            .filter(|stored| stored != root)
+            .map(FhirVsPattern::IsA),
+        FhirVsPattern::AllConcepts => None,
+    };
+    if stored_code.is_none() && stored_pattern.is_none() {
+        return Ok(None);
+    }
+    validate_fhir_vs_as_written(
+        conn,
+        cs_url,
+        stored_pattern.as_ref().unwrap_or(pattern),
+        stored_code.as_deref().unwrap_or(code),
+        system,
+    )
+}
+
+/// `<cs>?fhir_vs=isa/<code>` with the code as the code system stores it,
+/// when that is another spelling than the URL's. `None` for every other URL,
+/// and without a statement for a code system that is case sensitive.
+fn implicit_vs_in_stored_spelling(conn: &Connection, url: &str) -> Option<String> {
+    let (cs_url, FhirVsPattern::IsA(root)) = parse_fhir_vs_url(url)? else {
+        return None;
+    };
+    if !crate::backends::code_case::can_differ_by_case(&root) {
+        return None;
+    }
+    let system_id = resolve_system_id_cached(conn, &cs_url).ok()??;
+    super::code_case::spelling_of(conn, &system_id, &root)
+        .ok()?
+        .filter(|stored| *stored != root)
+        .map(|stored| format!("{cs_url}?fhir_vs=isa/{stored}"))
+}
+
+/// [`validate_fhir_vs`] for the code and the pattern as written.
+fn validate_fhir_vs_as_written(
     conn: &Connection,
     cs_url: &str,
     pattern: &FhirVsPattern,

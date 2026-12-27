@@ -138,6 +138,22 @@ Handlers that honor language: `$lookup`, `$expand`, both `$validate-code`
 variants, `$batch-validate-code`. `$subsumes`, `$translate`, and `$closure`
 do **not** uniformly read the header — set `displayLanguage` explicitly there.
 
+### 4.3a Case of codes
+
+A code system is case sensitive only when it states `caseSensitive: true`;
+`false` or no value means `ALPHA`, `Alpha` and `alpha` are one code (ASCII
+letters only). On such a system a code typed in any case is found by
+`$lookup`, valid in both `$validate-code` variants and `$batch-validate-code`,
+and comparable in `$subsumes`. The response `code` echoes what was sent; show
+the server's spelling from `normalized-code` (`$validate-code`, present only
+when it differs, together with an `information` issue `CODE_CASE_DIFFERENCE`,
+which is not an error). `$expand` and `$closure` always return the code as the
+code system writes it, so a client that compares its own input with expansion
+codes must fold case itself for these systems. A `useSupplement` naming a
+supplement that states another `caseSensitive` than its code system is a `400`.
+`$lookup` returns a property that a supplement adds with its own value type
+(`valueCode`, `valueBoolean`, `valueInteger`, …), not always `valueString`.
+
 ### 4.4 Compression, body limits, timeouts
 
 Supported request encodings: `gzip`, `deflate`, `br`, `zstd`. Unsupported →

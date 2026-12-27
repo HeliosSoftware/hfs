@@ -422,6 +422,67 @@ pub fn apply(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)
 }
 
+/// Create the index that finds a code written in another case than it is
+/// stored in, for code systems that are not case sensitive (#4130).
+///
+/// It is a partial index: only concepts whose code has an upper-case ASCII
+/// letter are in it, keyed by `(system_id, code COLLATE NOCASE)`. A code
+/// without one is its own lower-case form and is found through the unique
+/// `(system_id, code)` index, so numeric code systems (SNOMED CT, RxNorm,
+/// NDC) add no entry. See [`crate::backends::code_case`].
+///
+/// On a database from before the index existed this reads `concepts` once
+/// and empties the stored expansions, in one transaction. That is a one-off,
+/// logged with its duration; later starts find the index and do nothing. An older `hts` binary keeps working on the database
+/// afterwards: SQLite maintains the index for its writes too.
+pub fn ensure_code_case_index(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let name = super::code_case::CODE_CASE_INDEX;
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    let has_concepts: bool =
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM concepts)", [], |row| {
+            row.get(0)
+        })?;
+    if has_concepts {
+        tracing::info!(
+            index = name,
+            "Building the index for codes written in another case; this reads every concept once"
+        );
+    }
+    let started = std::time::Instant::now();
+    // One transaction: the index is what says "done" to the next start, so
+    // it must not exist unless the stored expansions are gone. A start that
+    // is interrupted here leaves neither change behind and the next start
+    // does both again.
+    //
+    // The expansions go because a release that compared every code exactly
+    // stored them, and they may lack codes this one finds. They are a cache:
+    // the next `$expand` of each value set computes it again.
+    let tx = conn.unchecked_transaction()?;
+    let dropped = tx.execute("DELETE FROM value_set_expansions", [])?
+        + tx.execute("DELETE FROM implicit_expansion_cache", [])?;
+    tx.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS {name} \
+             ON concepts(system_id, code COLLATE NOCASE) WHERE code <> lower(code);"
+    ))?;
+    tx.commit()?;
+    if has_concepts || dropped > 0 {
+        tracing::info!(
+            index = name,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            stored_expansion_rows_dropped = dropped,
+            "Built the index for codes written in another case"
+        );
+    }
+    Ok(())
+}
+
 /// Build (or rebuild) the transitive ancestor closure for one code system.
 ///
 /// Deletes any existing closure rows for `system_id`, then recomputes the

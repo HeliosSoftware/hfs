@@ -19,8 +19,8 @@ use crate::types::{
 };
 
 use super::value_set::{
-    cs_content_for_url, cs_is_case_insensitive, cs_property_local_codes, cs_version_for_msg,
-    detect_cs_version_mismatch, is_concept_abstract, is_concept_inactive,
+    cs_content_for_url, cs_property_local_codes, cs_version_for_msg, detect_cs_version_mismatch,
+    is_concept_abstract, is_concept_inactive,
 };
 use super::{PostgresTerminologyBackend, ResolvedMetaCache, error_chain};
 
@@ -171,13 +171,16 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 .await?
             };
 
-        let (concept_id, display, definition) =
-            find_concept(&client, &system_id, &req.code).await?;
+        // The code as the code system stores it: `req.code` unless the code
+        // system is not case sensitive and writes it in another case.
+        let (concept_id, display, definition, stored_code) =
+            find_concept_any_case(&client, &self.code_case_flags, &system_id, &req.code).await?;
+        let code: &str = stored_code.as_deref().unwrap_or(&req.code);
 
         let requested = RequestedProperties::new(&req.properties);
         let mut properties = fetch_properties(&client, concept_id).await?;
         let mut synthesised =
-            fetch_synthesised_properties(&client, &system_id, &req.code, &properties, &requested)
+            fetch_synthesised_properties(&client, &system_id, code, &properties, &requested)
                 .await?;
         // The description of a parent or child is that code's display, so it
         // follows `displayLanguage` as the display itself does. Only the ones
@@ -186,7 +189,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             && synthesised.iter().any(crate::language::names_related_code)
         {
             let languages = crate::language::requested_languages(Some(lang));
-            let related = fetch_related_designations(&client, &system_id, &req.code).await?;
+            let related = fetch_related_designations(&client, &system_id, code).await?;
             for property in &mut synthesised {
                 if let Some(rows) = related.get(&property.value) {
                     crate::language::localise_related_descriptions(
@@ -220,14 +223,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 })
             {
                 all_designations.extend(
-                    fetch_designations_cross_version(
-                        &client,
-                        &req.system,
-                        &req.code,
-                        &system_id,
-                        lang,
-                    )
-                    .await?,
+                    fetch_designations_cross_version(&client, &req.system, code, &system_id, lang)
+                        .await?,
                 );
             }
         }
@@ -441,10 +438,10 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
 
         // ─── Find the concept. ────────────────────────────────────────────────
         //
-        // Try the literal code first. When the CS is case-insensitive and
-        // there's no literal hit, fall back to a case-insensitive scan and
-        // record the canonical (correct-case) `normalized_code` for the IG
-        // `case/case-coding-insensitive-*` fixtures.
+        // Try the literal code first. When the code system is not case
+        // sensitive and there is no literal hit, look for the spelling it
+        // stores the code under (two index probes, see
+        // `backends::code_case`) and record it as `normalized_code`.
         //
         // Scope to the resolved CS row's `system_id` when available so a
         // request pinned to version 1.0.0 doesn't accidentally pick up a
@@ -457,19 +454,25 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         let concept_lookup = if let Some(sid) = resolved_system_id.as_deref() {
             match find_concept_by_system_id(&client, sid, &req.code).await {
                 Some(c) => Some(c),
+                // Not there as written: under its stored spelling, when the
+                // code system is not case sensitive.
                 None => {
-                    if cs_is_case_insensitive(&client, &system).await {
-                        if let Some(c) = find_concept_by_system_id_ci(&client, sid, &req.code).await
-                        {
-                            if c.code != req.code {
-                                normalized_code = Some(c.code.clone());
+                    match super::code_case::stored_spelling(
+                        &client,
+                        Some(&self.code_case_flags),
+                        sid,
+                        &req.code,
+                    )
+                    .await?
+                    {
+                        Some(stored) => {
+                            let found = find_concept_by_system_id(&client, sid, &stored).await;
+                            if found.is_some() {
+                                normalized_code = Some(stored);
                             }
-                            Some(c)
-                        } else {
-                            None
+                            found
                         }
-                    } else {
-                        None
+                        None => None,
                     }
                 }
             }
@@ -480,17 +483,17 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             match find_concept_by_url(&client, &system, &req.code).await {
                 Some(c) => Some(c),
                 None => {
-                    if cs_is_case_insensitive(&client, &system).await {
-                        if let Some(c) = find_concept_by_url_ci(&client, &system, &req.code).await {
-                            if c.code != req.code {
-                                normalized_code = Some(c.code.clone());
+                    match super::code_case::stored_spelling_in_url(&client, &system, &req.code)
+                        .await
+                    {
+                        Some(stored) => {
+                            let found = find_concept_by_url(&client, &system, &stored).await;
+                            if found.is_some() {
+                                normalized_code = Some(stored);
                             }
-                            Some(c)
-                        } else {
-                            None
+                            found
                         }
-                    } else {
-                        None
+                        None => None,
                     }
                 }
             }
@@ -626,15 +629,13 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // Case-insensitive normalisation note. The IG `case/case-coding-
         // insensitive-*` fixtures expect a CODE_CASE_DIFFERENCE informational
         // issue identifying the canonical code.
-        // TODO: parity — SQLite CS validate_code doesn't currently emit this.
         if let Some(canonical) = normalized_code.as_deref() {
-            let cs_qualifier = match cs_version_for_msg(&client, &system).await {
-                Some(v) => format!("{system}|{v}"),
-                None => system.clone(),
-            };
-            let text = format!(
-                "The code '{}' differs from the correct code '{canonical}' by case. Although the code system '{cs_qualifier}' is case insensitive, implementers are strongly encouraged to use the correct case anyway",
-                req.code
+            let text = crate::backends::code_case::case_difference_text(
+                &req.code,
+                canonical,
+                &system,
+                // The version that was validated, as SQLite names it.
+                resolved_cs_version.as_deref(),
             );
             issues.push(crate::types::ValidationIssue {
                 severity: "information".into(),
@@ -752,14 +753,22 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         )
         .await?;
 
-        find_concept(&client, &system_id, &req.code_a).await?;
-        find_concept(&client, &system_id, &req.code_b).await?;
+        // Both codes must exist in this system. From here on they are
+        // compared the way the code system writes them, so that a code
+        // system that is not case sensitive takes them in any case.
+        let flags = &self.code_case_flags;
+        let (_, _, _, stored_a) =
+            find_concept_any_case(&client, flags, &system_id, &req.code_a).await?;
+        let (_, _, _, stored_b) =
+            find_concept_any_case(&client, flags, &system_id, &req.code_b).await?;
+        let code_a: &str = stored_a.as_deref().unwrap_or(&req.code_a);
+        let code_b: &str = stored_b.as_deref().unwrap_or(&req.code_b);
 
-        let outcome = if req.code_a == req.code_b {
+        let outcome = if code_a == code_b {
             SubsumptionOutcome::Equivalent
-        } else if check_ancestor(&client, &system_id, &req.code_a, &req.code_b).await? {
+        } else if check_ancestor(&client, &system_id, code_a, code_b).await? {
             SubsumptionOutcome::Subsumes
-        } else if check_ancestor(&client, &system_id, &req.code_b, &req.code_a).await? {
+        } else if check_ancestor(&client, &system_id, code_b, code_a).await? {
             SubsumptionOutcome::SubsumedBy
         } else {
             SubsumptionOutcome::NotSubsumed
@@ -1216,6 +1225,19 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
 
         // Mirrors sqlite/code_system.rs:1477-1532.
+        // A supplement of a code system that is not case sensitive may
+        // write a code in another case than the caller does: such spellings
+        // are queried too, and what they bring is returned under the code
+        // the caller asked about.
+        let spellings = super::code_case::supplement_spellings(
+            &client,
+            &self.code_case_flags,
+            supplement_urls,
+            codes,
+        )
+        .await?;
+        let asked = codes;
+        let codes = &spellings.with_stored(asked);
         let rows = client
             .query(
                 "SELECT resource_json FROM code_systems
@@ -1239,7 +1261,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 out.entry(code).or_default().push(entry);
             }
         }
-        Ok(out)
+        Ok(spellings.under_asked(out, asked))
     }
 
     async fn refused_resources(
@@ -1286,7 +1308,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
 
         let sql = format!(
-            "SELECT content, version, resource_json->>'supplements' \
+            "SELECT content, version, resource_json->>'supplements', \
+                    resource_json->>'caseSensitive' \
              FROM code_systems \
              WHERE url = $1 \
              ORDER BY {} LIMIT 1",
@@ -1306,11 +1329,16 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         let Some(target) = target else {
             return Ok(None);
         };
-        Ok(Some(SupplementInfo::from_canonical(
-            &target,
-            supplement_url,
-            version.as_deref(),
-        )))
+        Ok(Some(
+            supplement_info(
+                &client,
+                &target,
+                supplement_url,
+                version.as_deref(),
+                r.get::<_, Option<String>>(3).as_deref(),
+            )
+            .await,
+        ))
     }
 
     async fn global_supplements(
@@ -1331,7 +1359,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // `codesystem-supplement-global` extension with the value `true`,
         // rows of one URL in the server's order of preference.
         let sql = format!(
-            "SELECT url, version, resource_json->>'supplements' \
+            "SELECT url, version, resource_json->>'supplements', \
+                    resource_json->>'caseSensitive' \
              FROM code_systems \
              WHERE content = 'supplement' \
                AND (use_refusal IS NULL OR use_refusal = '') \
@@ -1353,11 +1382,16 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             if out.last().is_some_and(|prev| prev.supplement_url() == url) {
                 continue;
             }
-            out.push(SupplementInfo::from_canonical(
-                &target,
-                &url,
-                version.as_deref(),
-            ));
+            out.push(
+                supplement_info(
+                    &client,
+                    &target,
+                    &url,
+                    version.as_deref(),
+                    row.get::<_, Option<String>>(3).as_deref(),
+                )
+                .await,
+            );
         }
         let found = std::sync::Arc::new(out);
         if let Ok(mut w) = self.global_supplements_cache.write() {
@@ -1382,6 +1416,19 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
 
         // Mirrors sqlite/code_system.rs:1261-1345.
+        // A supplement of a code system that is not case sensitive may
+        // write a code in another case than the caller does: such spellings
+        // are queried too, and what they bring is returned under the code
+        // the caller asked about.
+        let spellings = super::code_case::supplement_spellings(
+            &client,
+            &self.code_case_flags,
+            supplement_urls,
+            codes,
+        )
+        .await?;
+        let asked = codes;
+        let codes = &spellings.with_stored(asked);
         let rows = client
             .query(
                 "SELECT c.code, cd.language, cd.use_system, cd.use_code, cd.value,
@@ -1458,7 +1505,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 },
             );
         }
-        Ok(out)
+        Ok(spellings.under_asked(out, asked))
     }
 
     async fn supplement_property_values(
@@ -1479,6 +1526,19 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
 
         // Empty `properties` slice = "every property" (lookup wildcard mode).
         // Mirrors sqlite/code_system.rs:1347-1434.
+        // A supplement of a code system that is not case sensitive may
+        // write a code in another case than the caller does: such spellings
+        // are queried too, and what they bring is returned under the code
+        // the caller asked about.
+        let spellings = super::code_case::supplement_spellings(
+            &client,
+            &self.code_case_flags,
+            supplement_urls,
+            codes,
+        )
+        .await?;
+        let asked = codes;
+        let codes = &spellings.with_stored(asked);
         let want_all_props = properties.is_empty();
         let rows = if want_all_props {
             client
@@ -1522,7 +1582,31 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 description: None,
             });
         }
-        Ok(out)
+        Ok(spellings.under_asked(out, asked))
+    }
+}
+
+/// The [`SupplementInfo`] of a stored supplement. `case_sensitive` is what
+/// the supplement states (`resource_json->>'caseSensitive'`). Only when it
+/// states something is the code system it supplements read, to tell whether
+/// the two agree ([`SupplementInfo::with_case_sensitivity`]); a supplement
+/// whose code system is not stored has nothing to disagree with.
+async fn supplement_info(
+    client: &tokio_postgres::Client,
+    supplements: &str,
+    supplement_url: &str,
+    supplement_version: Option<&str>,
+    case_sensitive: Option<&str>,
+) -> SupplementInfo {
+    let info = SupplementInfo::from_canonical(supplements, supplement_url, supplement_version);
+    let case_sensitive = match case_sensitive {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => return info,
+    };
+    match super::code_case::supplemented_case_sensitive(client, supplements).await {
+        Some(code_system_states) => info.with_case_sensitivity(case_sensitive, code_system_states),
+        None => info,
     }
 }
 
@@ -1700,28 +1784,6 @@ async fn find_concept_by_system_id(
     })
 }
 
-/// Case-insensitive variant of [`find_concept_by_system_id`]. Only called when
-/// the CodeSystem has `caseSensitive: false`.
-async fn find_concept_by_system_id_ci(
-    client: &tokio_postgres::Client,
-    system_id: &str,
-    code: &str,
-) -> Option<ValidateConcept> {
-    let row = client
-        .query_opt(
-            "SELECT code, display FROM concepts
-             WHERE system_id = $1 AND LOWER(code) = LOWER($2) LIMIT 1",
-            &[&system_id, &code],
-        )
-        .await
-        .ok()
-        .flatten()?;
-    Some(ValidateConcept {
-        code: row.get(0),
-        display: row.get(1),
-    })
-}
-
 /// Look up a concept by CodeSystem URL + literal code. Walks all CS rows that
 /// share `system_url` (handles URLs with multiple stored versions), preferring
 /// the row whose `version` sorts highest.
@@ -1734,33 +1796,6 @@ async fn find_concept_by_url(
         "SELECT c.code, c.display FROM concepts c \
          JOIN code_systems s ON s.id = c.system_id \
          WHERE s.url = $1 AND c.code = $2 \
-         ORDER BY {} LIMIT 1",
-        crate::backends::cs_precedence_order_by("s")
-    );
-    let row = client
-        .query_opt(&sql, &[&system_url, &code])
-        .await
-        .ok()
-        .flatten()?;
-    Some(ValidateConcept {
-        code: row.get(0),
-        display: row.get(1),
-    })
-}
-
-/// Case-insensitive variant of [`find_concept_by_url`]. Only called when the
-/// CodeSystem has `caseSensitive: false` — returns the canonical (stored)
-/// code so the caller can populate `normalized_code` when it differs from
-/// the request.
-async fn find_concept_by_url_ci(
-    client: &tokio_postgres::Client,
-    system_url: &str,
-    code: &str,
-) -> Option<ValidateConcept> {
-    let sql = format!(
-        "SELECT c.code, c.display FROM concepts c \
-         JOIN code_systems s ON s.id = c.system_id \
-         WHERE s.url = $1 AND LOWER(c.code) = LOWER($2) \
          ORDER BY {} LIMIT 1",
         crate::backends::cs_precedence_order_by("s")
     );
@@ -1798,6 +1833,36 @@ async fn find_concept(
         .ok_or_else(|| HtsError::NotFound(format!("Concept not found: {code}")))?;
 
     Ok((row.get(0), row.get(1), row.get(2)))
+}
+
+/// [`find_concept`] for a code that may be written in another case than the
+/// code system stores it in.
+///
+/// The code is looked for as written first. Only when that finds nothing and
+/// the code system is not case sensitive is its stored spelling looked up
+/// ([`super::code_case::stored_spelling`]). The last field is that spelling,
+/// `None` when the code is stored as written.
+#[allow(clippy::type_complexity)]
+async fn find_concept_any_case(
+    client: &tokio_postgres::Client,
+    flags: &super::code_case::CaseFlags,
+    system_id: &str,
+    code: &str,
+) -> Result<(i64, Option<String>, Option<String>, Option<String>), HtsError> {
+    match find_concept(client, system_id, code).await {
+        Ok((id, display, definition)) => Ok((id, display, definition, None)),
+        Err(HtsError::NotFound(not_found)) => {
+            match super::code_case::stored_spelling(client, Some(flags), system_id, code).await? {
+                Some(stored) => {
+                    let (id, display, definition) =
+                        find_concept(client, system_id, &stored).await?;
+                    Ok((id, display, definition, Some(stored)))
+                }
+                None => Err(HtsError::NotFound(not_found)),
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// Fetch all properties for a concept.
