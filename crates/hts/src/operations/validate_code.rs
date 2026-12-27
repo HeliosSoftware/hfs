@@ -4809,7 +4809,8 @@ async fn detect_bad_vs_import<B: TerminologyBackend>(
     None
 }
 
-/// Inspect the named ValueSet's `valueset-supplement` extensions and verify
+/// Inspect the supplements the named ValueSet asks for (`valueset-supplement`
+/// extensions, `useSupplement` expansion parameters on its compose) and verify
 /// every referenced supplement CodeSystem is loaded. Returns the resolved
 /// [`SupplementInfo`] list on success so callers can auto-apply the supplements
 /// (matches the IG `extensions/validate-coding-good-supplement` fixtures —
@@ -4844,26 +4845,9 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
         Some(v) => v,
         None => return Ok(Vec::new()),
     };
-    let exts = match vs.get("extension").and_then(|e| e.as_array()) {
-        Some(a) => a,
-        None => return Ok(Vec::new()),
-    };
     let mut out: Vec<SupplementInfo> = Vec::new();
-    for ext in exts {
-        if ext.get("url").and_then(|u| u.as_str())
-            != Some("http://hl7.org/fhir/StructureDefinition/valueset-supplement")
-        {
-            continue;
-        }
-        let raw = match ext
-            .get("valueCanonical")
-            .or_else(|| ext.get("valueUri"))
-            .and_then(|v| v.as_str())
-        {
-            Some(s) => s,
-            None => continue,
-        };
-        let bare = raw.split('|').next().unwrap_or(raw);
+    for raw in super::supplements::asked_for_by_value_set(&vs) {
+        let bare = raw.split('|').next().unwrap_or(&raw);
         match backend.supplement_target(ctx, bare).await? {
             Some(info) => {
                 info.usable()?;

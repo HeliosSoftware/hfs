@@ -4,7 +4,8 @@
 //! A supplement is in use for a code system when
 //!
 //! * the request (`useSupplement`) or the value set (`valueset-supplement`
-//!   extension) refers to it, or
+//!   extension, or a `useSupplement` `valueset-expansion-parameter` on its
+//!   compose) refers to it, or
 //! * it is marked global (`codesystem-supplement-global` = `true`),
 //!
 //! and its `CodeSystem.supplements` canonical names that code system. When
@@ -19,6 +20,47 @@ use helios_persistence::tenant::TenantContext;
 pub(crate) fn canonical_url(canonical: &str) -> &str {
     canonical.split('|').next().unwrap_or(canonical)
 }
+
+/// Most supplements one value set can ask for; the rest are ignored.
+pub(crate) const MAX_VALUE_SET_SUPPLEMENTS: usize = 32;
+
+/// The supplements `value_set` asks for, as the canonicals it gives: with the
+/// `valueset-supplement` extension, and with a `useSupplement`
+/// `valueset-expansion-parameter` on its compose. Each once, in that order.
+pub(crate) fn asked_for_by_value_set(value_set: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    let extensions = value_set
+        .get("extension")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|extension| {
+            extension.get("url").and_then(Value::as_str) == Some(VALUESET_SUPPLEMENT)
+        })
+        .filter_map(|extension| {
+            extension
+                .get("valueCanonical")
+                .or_else(|| extension.get("valueUri"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    let empty = Value::Null;
+    let compose = value_set.get("compose").unwrap_or(&empty);
+    let parameters = crate::backends::compose_parameters::texts(compose, "useSupplement");
+    let mut asked: Vec<String> = Vec::new();
+    for canonical in extensions.chain(parameters) {
+        if canonical.is_empty() || asked.contains(&canonical) {
+            continue;
+        }
+        if asked.len() >= MAX_VALUE_SET_SUPPLEMENTS {
+            break;
+        }
+        asked.push(canonical);
+    }
+    asked
+}
+
+const VALUESET_SUPPLEMENT: &str = "http://hl7.org/fhir/StructureDefinition/valueset-supplement";
 
 /// The error for a supplement that the request or the value set requires and
 /// that cannot be used. The text names the supplement, as the IG expects.

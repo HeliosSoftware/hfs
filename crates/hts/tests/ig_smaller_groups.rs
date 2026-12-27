@@ -1122,6 +1122,173 @@ async fn assert_unknown_codes_in_a_definition_are_reported(app: App) {
     );
 }
 
+fn expansion_parameters<'a>(response: &'a Value, name: &str) -> Vec<&'a Value> {
+    response["expansion"]["parameter"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["name"] == name)
+        .filter_map(|p| {
+            p.as_object()?
+                .iter()
+                .find(|(key, _)| key.starts_with("value"))
+                .map(|(_, value)| value)
+        })
+        .collect()
+}
+
+// ── expansion parameters a value set declares on its compose ────────────────
+
+fn compose_parameter(name: &str, key: &str, value: Value) -> Value {
+    json!({"url": "http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter",
+           "extension": [{"url": "name", "valueCode": name}, {"url": "value", key: value}]})
+}
+
+/// `system-version`, `versionsMatch` and `useSupplement` declared on a
+/// compose apply to `$expand` and to `$validate-code` of that value set.
+async fn assert_compose_expansion_parameters_apply(app: App) {
+    let system = "http://example.org/4132/compose/cs";
+    let dutch = "http://example.org/4132/compose/nl";
+    let defaulted = "http://example.org/4132/compose/defaulted";
+    let merged = "http://example.org/4132/compose/merged";
+    let unmerged = "http://example.org/4132/compose/unmerged";
+    let supplemented = "http://example.org/4132/compose/supplemented";
+    let plain = "http://example.org/4132/compose/plain";
+    let value_set = |url: &str, compose: Value| {
+        json!({"resourceType": "ValueSet", "url": url, "version": "1", "status": "active",
+               "compose": compose})
+    };
+    let both_versions = json!([
+        {"system": system, "version": "1.0.0"},
+        {"system": system, "version": "2.0.0"}
+    ]);
+    let excluding = json!([{"system": system, "version": "1.0.0", "concept": [{"code": "b"}]}]);
+    app.import(bundle(&[
+        code_system(
+            system,
+            "1.0.0",
+            json!([{"code": "a", "display": "A"}, {"code": "b", "display": "B"},
+                   {"code": "c", "display": "C"}]),
+        ),
+        code_system(
+            system,
+            "2.0.0",
+            json!([{"code": "a", "display": "A"}, {"code": "b", "display": "B two"},
+                   {"code": "d", "display": "D"}]),
+        ),
+        json!({"resourceType": "CodeSystem", "url": dutch, "version": "1",
+               "status": "active", "content": "supplement", "supplements": system,
+               "concept": [{"code": "a",
+                            "designation": [{"language": "nl", "value": "Aa"}]}]}),
+        value_set(
+            defaulted,
+            json!({"extension": [compose_parameter(
+                       "system-version", "valueCanonical", json!(format!("{system}|1.0.0")))],
+                   "include": [{"system": system}]}),
+        ),
+        value_set(
+            merged,
+            json!({"extension": [compose_parameter("versionsMatch", "valueString", json!("true"))],
+                   "include": both_versions, "exclude": excluding}),
+        ),
+        value_set(unmerged, json!({"include": both_versions, "exclude": excluding})),
+        value_set(
+            supplemented,
+            json!({"extension": [compose_parameter("useSupplement", "valueCanonical", json!(dutch))],
+                   "include": [{"system": system, "version": "2.0.0"}]}),
+        ),
+        value_set(plain, json!({"include": [{"system": system, "version": "2.0.0"}]})),
+    ]))
+    .await;
+    let expand = |url: &'static str, extra: Value| {
+        let mut entries = vec![json!({"name": "url", "valueUri": url})];
+        entries.extend(extra.as_array().expect("array").iter().cloned());
+        app.post_ok("/ValueSet/$expand", parameters(Value::Array(entries)))
+    };
+    let validate = |url: &'static str, coding: Value| {
+        app.post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": url},
+                {"name": "coding", "valueCoding": coding}
+            ])),
+        )
+    };
+
+    // system-version: the value set's default decides the version of an
+    // include that names none, and is echoed; the request's own wins.
+    let response = expand(defaulted, json!([])).await;
+    assert_eq!(expanded_codes(&response), ["a", "b", "c"], "{response}");
+    assert_eq!(
+        expansion_parameters(&response, "used-codesystem"),
+        [&json!(format!("{system}|1.0.0"))],
+        "{response}"
+    );
+    assert_eq!(
+        response["expansion"]["parameter"]
+            .as_array()
+            .expect("parameters")
+            .iter()
+            .find(|p| p["name"] == "system-version"),
+        Some(&json!({"name": "system-version", "valueUri": format!("{system}|1.0.0")})),
+        "{response}"
+    );
+    let response = expand(
+        defaulted,
+        json!([{"name": "system-version", "valueUri": format!("{system}|2.0.0")}]),
+    )
+    .await;
+    assert_eq!(expanded_codes(&response), ["a", "b", "d"], "{response}");
+
+    // versionsMatch=true: the exclusion of `b` from version 1 takes it out
+    // of version 2 too, in the expansion and in validation. Without it the
+    // exclusion is of that version only.
+    let response = expand(merged, json!([])).await;
+    assert!(!expanded_codes(&response).contains(&"b"), "{response}");
+    let response = validate(merged, json!({"system": system, "code": "b"})).await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    let response = expand(unmerged, json!([])).await;
+    assert!(expanded_codes(&response).contains(&"b"), "{response}");
+    let response = validate(unmerged, json!({"system": system, "code": "b"})).await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+
+    // useSupplement: the supplement is used, so its display is a valid one
+    // and the expansion reports it.
+    let dutch_display = json!({"system": system, "code": "a", "display": "Aa"});
+    let response = validate(supplemented, dutch_display.clone()).await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    let response = validate(plain, dutch_display).await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    let in_dutch = || json!([{"name": "displayLanguage", "valueCode": "nl"}]);
+    let response = expand(supplemented, in_dutch()).await;
+    assert_eq!(
+        response["expansion"]["contains"][0]["display"], "Aa",
+        "{response}"
+    );
+    assert_eq!(
+        expansion_parameters(&response, "used-supplement"),
+        [&json!(format!("{dutch}|1"))],
+        "{response}"
+    );
+    assert!(
+        expansion_parameters(&response, "useSupplement").is_empty(),
+        "{response}"
+    );
+    let response = expand(plain, in_dutch()).await;
+    assert_eq!(
+        response["expansion"]["contains"][0]["display"], "A",
+        "{response}"
+    );
+}
+
 macro_rules! on_both_stores {
     ($($contract:ident => $sqlite:ident, $postgres:ident;)*) => {$(
         #[cfg(feature = "sqlite")]
@@ -1149,4 +1316,5 @@ on_both_stores! {
     assert_unknown_system_is_not_guessed_around => unknown_system_is_not_guessed_around_sqlite, unknown_system_is_not_guessed_around_postgres;
     assert_infer_system_lookups_are_bounded => infer_system_lookups_are_bounded_sqlite, infer_system_lookups_are_bounded_postgres;
     assert_unknown_codes_in_a_definition_are_reported => unknown_codes_in_a_definition_are_reported_sqlite, unknown_codes_in_a_definition_are_reported_postgres;
+    assert_compose_expansion_parameters_apply => compose_expansion_parameters_apply_sqlite, compose_expansion_parameters_apply_postgres;
 }

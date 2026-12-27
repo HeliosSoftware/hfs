@@ -3601,36 +3601,8 @@ fn compute_expansion_depth_inner(
     // expansion-parameter extension on `compose`, exclude clauses that pin
     // a specific `version` only remove codes from *that* version. The
     // IG `overload-expand-exclude-versioned` fixture depends on this.
-    let versions_match_false = compose
-        .get("extension")
-        .and_then(|e| e.as_array())
-        .map(|exts| {
-            exts.iter().any(|ext| {
-                let url_match = ext.get("url").and_then(|u| u.as_str())
-                    == Some("http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter");
-                if !url_match {
-                    return false;
-                }
-                let inner = ext.get("extension").and_then(|e| e.as_array());
-                let mut name = None;
-                let mut value = None;
-                if let Some(arr) = inner {
-                    for sub in arr {
-                        match sub.get("url").and_then(|u| u.as_str()) {
-                            Some("name") => {
-                                name = sub.get("valueCode").and_then(|v| v.as_str());
-                            }
-                            Some("value") => {
-                                value = sub.get("valueString").and_then(|v| v.as_str());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                name == Some("versionsMatch") && value == Some("false")
-            })
-        })
-        .unwrap_or(false);
+    let versions_match = crate::backends::compose_parameters::versions_match(&compose);
+    let versions_match_false = versions_match == Some(false);
 
     let excludes = compose["exclude"].as_array().unwrap_or(&empty_arr);
     if !excludes.is_empty() {
@@ -3645,6 +3617,13 @@ fn compute_expansion_depth_inner(
         // version-blind `denied` set.
         if !versions_match_false {
             for (sys, _ver, code) in &denied_whole_versioned {
+                denied.insert((sys.clone(), code.clone()));
+            }
+        }
+        // A value set that says `versionsMatch=true` asks for every exclude
+        // to apply whatever the version, a listed code included.
+        if versions_match == Some(true) {
+            for (sys, _ver, code) in &denied_concept_versioned {
                 denied.insert((sys.clone(), code.clone()));
             }
         }
