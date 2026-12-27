@@ -1157,18 +1157,22 @@ async fn build_or_refuse_closure(
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM concept_closure_stale WHERE system_id = $1),
                     EXISTS (SELECT 1 FROM concept_closure WHERE system_id = $1),
-                    EXISTS (SELECT 1 FROM concept_closure_refused
-                            WHERE system_id = $1 AND row_limit >= $2)",
-            &[&system_id, &row_limit(max_rows)],
+                    (SELECT row_limit FROM concept_closure_refused WHERE system_id = $1)",
+            &[&system_id],
         )
         .await
         .map_err(db)?;
-    let (stale, built, refused): (bool, bool, bool) = (state.get(0), state.get(1), state.get(2));
-    if !stale && refused {
-        return Err(refused_closure(canonical));
-    }
-    if !stale && built {
-        return Ok(false);
+    let (stale, built, refused): (bool, bool, Option<i64>) =
+        (state.get(0), state.get(1), state.get(2));
+    match refused {
+        // Refused meanwhile, under this limit or a higher one.
+        Some(limit) if !stale && limit >= row_limit(max_rows) => {
+            return Err(refused_closure(canonical));
+        }
+        // Built meanwhile. A refused system keeps the closure it had, so
+        // closure rows alone do not say that.
+        None if !stale && built => return Ok(false),
+        _ => {}
     }
     let built = write_concept_closure(&tx, system_id, max_rows).await;
     match &built {
