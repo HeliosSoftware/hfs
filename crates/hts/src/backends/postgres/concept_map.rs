@@ -1,7 +1,8 @@
 //! PostgreSQL implementation of [`ConceptMapOperations`].
 //!
-//! `$translate` without a `url` answers only from the maps of the strongest
-//! authority rank among the matches, as the SQLite backend does.
+//! `$translate` is answered by [`crate::translate_engine`], the same rules on
+//! every backend; this backend supplies its two reads
+//! ([`super::translate_store`]) and a response cache.
 
 #![cfg(feature = "postgres")]
 
@@ -12,39 +13,30 @@ use std::sync::Arc;
 use crate::error::HtsError;
 use crate::traits::ConceptMapOperations;
 use crate::types::{
-    ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest, TranslateResponse,
-    TranslationMatch,
+    ClosureRequest, ClosureResponse, MapGroupQuery, ResourceSearchQuery, StoredMap,
+    StoredMapElement, TranslateRequest, TranslateResponse,
 };
 
 use super::code_system::build_synthetic_resource;
 use super::{PG_TRANSLATE_RESPONSE_CACHE_MAX, PostgresTerminologyBackend, error_chain};
 
-/// Build the $translate response cache key. Folds every TranslateRequest
-/// field that affects the output rows.
+/// The `$translate` response cache key: the whole request, since every field
+/// of it can change the answer.
 fn translate_cache_key(req: &TranslateRequest) -> String {
-    format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        req.url.as_deref().unwrap_or(""),
-        req.system.as_deref().unwrap_or(""),
-        req.code,
-        req.source.as_deref().unwrap_or(""),
-        req.target.as_deref().unwrap_or(""),
-        req.target_system.as_deref().unwrap_or(""),
-        req.target_code.as_deref().unwrap_or(""),
-        if req.reverse { "1" } else { "0" },
-        req.date.as_deref().unwrap_or(""),
-    )
+    serde_json::to_string(req).unwrap_or_default()
 }
 
 #[async_trait]
 impl ConceptMapOperations for PostgresTerminologyBackend {
     async fn translate(
         &self,
-        _ctx: &TenantContext,
+        ctx: &TenantContext,
         req: TranslateRequest,
     ) -> Result<TranslateResponse, HtsError> {
         // CM01/CM02 hot-path memo — bench pool entries repeat the same
-        // translation tuples across 50 VUs.
+        // translation tuples across 50 VUs. The answer also depends on the
+        // stored value sets and code systems; any write to them clears the
+        // cache (`invalidate_caches`).
         let cache_key = translate_cache_key(&req);
         if let Ok(read) = self.translate_response_cache.read() {
             if let Some(arc) = read.get(&cache_key) {
@@ -52,70 +44,97 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
             }
         }
 
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
-
-        // Reverse mode is set explicitly via `reverse=true`, *or* implicitly
-        // when the caller supplied `targetCode` instead of `sourceCode` (R5).
-        let reverse = req.reverse || req.target_code.is_some();
-        let lookup_code: &str = if req.target_code.is_some() {
-            req.target_code.as_deref().unwrap_or("")
-        } else {
-            req.code.as_str()
-        };
-        let (search_sys, other_side_sys) = if req.target_code.is_some() {
-            (req.target_system.as_deref(), req.system.as_deref())
-        } else {
-            (req.system.as_deref(), req.target_system.as_deref())
-        };
-
-        let rows = query_translate_elements(
-            &client,
-            lookup_code,
-            search_sys,
-            other_side_sys,
-            req.url.as_deref(),
-            reverse,
-            req.date.as_deref(),
-        )
-        .await?;
-
-        let matches: Vec<TranslationMatch> = rows
-            .into_iter()
-            .map(|r| TranslationMatch {
-                equivalence: r.equivalence,
-                concept_system: r.concept_system,
-                concept_code: r.concept_code,
-                concept_display: r.display,
-                source: Some(r.map_url),
-                map_version: r.map_version,
-                source_system: r.input_system,
-                source_code: r.input_code,
-            })
-            .collect();
-
-        let result = !matches.is_empty();
-
-        let response = TranslateResponse {
-            result,
-            message: if result {
-                None
-            } else {
-                Some("No mapping found for the provided code".into())
-            },
-            matches,
-        };
+        let response = crate::translate_engine::translate(self, ctx, &req).await?;
         if let Ok(mut w) = self.translate_response_cache.write() {
-            if crate::backends::cache_key_fits(&cache_key)
+            if !cache_key.is_empty()
+                && crate::backends::cache_key_fits(&cache_key)
                 && (w.len() < PG_TRANSLATE_RESPONSE_CACHE_MAX || w.contains_key(&cache_key))
             {
                 w.insert(cache_key, Arc::new(response.clone()));
             }
         }
         Ok(response)
+    }
+
+    async fn translate_all(
+        &self,
+        ctx: &TenantContext,
+        requests: Vec<TranslateRequest>,
+    ) -> Result<Vec<TranslateResponse>, HtsError> {
+        if requests.len() == 1 {
+            let request = requests.into_iter().next().expect("one request");
+            return Ok(vec![self.translate(ctx, request).await?]);
+        }
+        // The codings of one call share the engine's budgets, so what one
+        // of them is answered can depend on the others: such an answer is
+        // not written to the cache. A cached answer was computed alone, with
+        // the whole budget, and may be used.
+        let mut answers: Vec<Option<TranslateResponse>> = Vec::with_capacity(requests.len());
+        if let Ok(read) = self.translate_response_cache.read() {
+            for request in &requests {
+                answers.push(
+                    read.get(&translate_cache_key(request))
+                        .map(|cached| (**cached).clone()),
+                );
+            }
+        } else {
+            answers.resize(requests.len(), None);
+        }
+        let pending: Vec<TranslateRequest> = requests
+            .into_iter()
+            .zip(&answers)
+            .filter(|(_, answer)| answer.is_none())
+            .map(|(request, _)| request)
+            .collect();
+        let mut computed = crate::translate_engine::translate_all(self, ctx, &pending)
+            .await?
+            .into_iter();
+        Ok(answers
+            .into_iter()
+            .map(|answer| answer.or_else(|| computed.next()).unwrap_or_default())
+            .collect())
+    }
+
+    async fn value_sets_resolvable(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<Vec<String>, HtsError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        super::translate_store::value_sets_resolvable(&client, urls).await
+    }
+
+    async fn translate_maps(
+        &self,
+        _ctx: &TenantContext,
+        query: MapGroupQuery,
+    ) -> Result<Vec<StoredMap>, HtsError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        super::translate_store::maps(&client, &query).await
+    }
+
+    async fn translate_elements(
+        &self,
+        _ctx: &TenantContext,
+        system: &str,
+        code: &str,
+        reverse: bool,
+        map_id: Option<&str>,
+    ) -> Result<Vec<StoredMapElement>, HtsError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        super::translate_store::elements(&client, system, code, reverse, map_id).await
     }
 
     async fn closure(
@@ -228,94 +247,4 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
         }
         Ok(results)
     }
-}
-
-// ── Private helpers ────────────────────────────────────────────────────────────
-
-/// Internal row type for translate queries.
-struct TranslateRow {
-    concept_system: String,
-    concept_code: String,
-    equivalence: String,
-    map_url: String,
-    map_version: Option<String>,
-    display: Option<String>,
-    input_system: Option<String>,
-    input_code: Option<String>,
-    authority_rank: Option<i32>,
-}
-
-/// Query `concept_map_elements` for matching translations.
-///
-/// `reverse = false` (default): search source_code, return target.
-/// `reverse = true`: search target_code, return source.
-///
-/// `other_side_sys` restricts the result-side system (target side in forward
-/// mode, source side in reverse mode).
-///
-/// Without `map_url`, only the rows of the strongest-ranked matching maps are
-/// returned (see [`crate::backends::retain_strongest_rank`]).
-async fn query_translate_elements(
-    client: &tokio_postgres::Client,
-    code: &str,
-    system: Option<&str>,
-    other_side_sys: Option<&str>,
-    map_url: Option<&str>,
-    reverse: bool,
-    date: Option<&str>,
-) -> Result<Vec<TranslateRow>, HtsError> {
-    // Per FHIR $translate semantics, the response's `concept` Coding is always
-    // the ConceptMap element's target side, and `source` is always its source
-    // side — INDEPENDENT of forward vs reverse. Only the LOOKUP column
-    // changes between modes (source.code for forward, target.code for
-    // reverse). The IG `translate/translate-reverse` fixture pins this:
-    // input target/code1, output concept = target/code1 (the looked-up
-    // target), source = source/code-1 (the resolved source). Mirrors
-    // sqlite/concept_map.rs:283-338.
-    //
-    // Also: don't echo the resolved-side display. The IG fixtures expect
-    // bare {system, code} Codings without `display`, and SQLite hard-codes
-    // None for the same reason. The LEFT JOIN was a PG over-reach.
-    let (lookup_code_col, lookup_sys_col, other_sys_col) = if !reverse {
-        ("cme.source_code", "cme.source_system", "cme.target_system")
-    } else {
-        ("cme.target_code", "cme.target_system", "cme.source_system")
-    };
-    let sql = format!(
-        "SELECT cme.target_system, cme.target_code, cme.equivalence, cm.url, cm.version,
-                NULL::text AS display, cme.source_system, cme.source_code, cm.authority_rank
-         FROM concept_map_elements cme
-         JOIN concept_maps cm ON cm.id = cme.map_id
-         WHERE {lookup_code_col} = $1
-           AND ($2::text IS NULL OR {lookup_sys_col} = $2)
-           AND ($3::text IS NULL OR {other_sys_col} = $3)
-           AND ($4::text IS NULL OR cm.url = $4)
-           AND ($5::text IS NULL OR (cm.resource_json->>'date') <= $5)
-           -- A map this server must not use (crate::modifiers) is no candidate.
-           AND (cm.use_refusal IS NULL OR cm.use_refusal = '')"
-    );
-
-    let rows = client
-        .query(&sql, &[&code, &system, &other_side_sys, &map_url, &date])
-        .await
-        .map_err(|e| HtsError::StorageError(format!("Query error: {}", error_chain(&e))))?;
-
-    let mut rows: Vec<TranslateRow> = rows
-        .into_iter()
-        .map(|row| TranslateRow {
-            concept_system: row.get(0),
-            concept_code: row.get(1),
-            equivalence: row.get(2),
-            map_url: row.get(3),
-            map_version: row.get(4),
-            display: row.get(5),
-            input_system: row.get(6),
-            input_code: row.get(7),
-            authority_rank: row.get(8),
-        })
-        .collect();
-    if map_url.is_none() {
-        crate::backends::retain_strongest_rank(&mut rows, |row| row.authority_rank);
-    }
-    Ok(rows)
 }

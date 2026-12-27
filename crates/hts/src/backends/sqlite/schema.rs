@@ -204,10 +204,17 @@ CREATE TABLE IF NOT EXISTS concept_maps (
     -- See code_systems.authority_rank.
     authority_rank INTEGER,
     -- See code_systems.use_refusal.
-    use_refusal    TEXT
+    use_refusal    TEXT,
+    -- 1 once the map's groups are in concept_map_groups; see
+    -- `super::translate_store`.
+    groups_indexed INTEGER
 );
 
 -- ── Concept Map Elements ───────────────────────────────────────────────────────
+-- One row per source code and target. `source_code` is empty for an element
+-- that names a value set, `target_code` for a target that does and for the
+-- statement that a code has no mapping; `extra` (JSON) says which, and holds
+-- the comments and the dependsOn / product of the target.
 CREATE TABLE IF NOT EXISTS concept_map_elements (
     id            INTEGER PRIMARY KEY,
     map_id        TEXT NOT NULL REFERENCES concept_maps(id) ON DELETE CASCADE,
@@ -215,8 +222,13 @@ CREATE TABLE IF NOT EXISTS concept_map_elements (
     source_code   TEXT NOT NULL,
     target_system TEXT NOT NULL,
     target_code   TEXT NOT NULL,
-    equivalence   TEXT NOT NULL DEFAULT 'equivalent'
+    equivalence   TEXT NOT NULL DEFAULT 'equivalent',
+    extra         TEXT
 );
+
+-- `concept_map_groups` (ConceptMap.group without its elements) is created
+-- by `super::translate_store::migrate`, which also replaces an earlier form
+-- of the table.
 CREATE INDEX IF NOT EXISTS idx_map_source
     ON concept_map_elements(map_id, source_system, source_code);
 -- Forward and reverse lookup by code (without knowing map_id first).

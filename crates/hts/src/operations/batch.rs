@@ -44,6 +44,7 @@ fn error_status(e: &HtsError) -> &'static str {
         HtsError::Gone(_) => "410",
         HtsError::NotSupported(_) => "501",
         HtsError::InvalidRequest(_)
+        | HtsError::ParameterNotSupported(_)
         | HtsError::InvalidData(_)
         | HtsError::VsInvalid(_)
         | HtsError::StoredExpansionRefused { .. }
@@ -69,7 +70,9 @@ fn error_to_outcome(e: &HtsError) -> Value {
     let code = match e {
         HtsError::NotFound(_) => "not-found",
         HtsError::Gone(_) => "deleted",
-        HtsError::NotSupported(_) | HtsError::StoredExpansionRefused { .. } => "not-supported",
+        HtsError::NotSupported(_)
+        | HtsError::ParameterNotSupported(_)
+        | HtsError::StoredExpansionRefused { .. } => "not-supported",
         // VsInvalid maps to FHIR issue code `invalid` (same as InvalidRequest)
         // but carries a distinct `tx-issue-type=vs-invalid` coding in the
         // top-level error response (see `HtsError::into_response`). Inside a
