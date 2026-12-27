@@ -1418,7 +1418,7 @@ fn evaluate_unbudgeted(
         Expression::Union(left, right) => {
             let left_result = evaluate(left, context, current_item)?;
             let right_result = evaluate(right, context, current_item)?;
-            union_collections(&left_result, &right_result)
+            union_collections(&left_result, &right_result, context)
         }
         Expression::Inequality(left, op, right) => {
             let left_result = evaluate(left, context, current_item)?;
@@ -4179,7 +4179,7 @@ fn call_function_unchecked(
             let other_collection = &args[0];
 
             // Delegate to the dedicated function in subset_functions.rs
-            crate::subset_functions::subset_of_function(invocation_base, other_collection)
+            crate::subset_functions::subset_of_function(invocation_base, other_collection, context)
         }
         "supersetOf" => {
             // Checks if the invocation collection is a superset of the argument collection
@@ -4191,7 +4191,11 @@ fn call_function_unchecked(
             let other_collection = &args[0];
 
             // Delegate to the dedicated function in subset_functions.rs
-            crate::subset_functions::superset_of_function(invocation_base, other_collection)
+            crate::subset_functions::superset_of_function(
+                invocation_base,
+                other_collection,
+                context,
+            )
         }
         "toDecimal" => {
             // Delegate to the dedicated function in conversion_functions.rs
@@ -8954,10 +8958,12 @@ fn apply_type_operation(
     }
 }
 
-/// Combines two collections into a union
+/// Combines two collections into a union, dropping items equal ('=') to one
+/// already added, as `union()` does
 fn union_collections(
     left: &EvaluationResult,
     right: &EvaluationResult,
+    context: &EvaluationContext,
 ) -> Result<EvaluationResult, EvaluationError> {
     let left_items = match left {
         EvaluationResult::Collection { items, .. } => items.clone(),
@@ -8971,25 +8977,38 @@ fn union_collections(
         _ => vec![right.clone()],
     };
 
-    // Removed unused `result` variable assignment
+    let items: Vec<EvaluationResult> = left_items.into_iter().chain(right_items).collect();
     let mut union_items = Vec::new();
-    // Use HashSet to track items already added to ensure uniqueness based on FHIRPath equality
-    let mut added_items_set = HashSet::new();
 
-    // Add items from the left collection if they haven't been added
-    // Now iterates over `left_items` directly, which hasn't been moved
-    for item in left_items {
-        if added_items_set.insert(item.clone()) {
-            refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
-            union_items.push(item); // Push the original item, not a clone from `result`
+    // Fast path: booleans, strings, integers and decimals hash on a canonical key.
+    let keep = items
+        .iter()
+        .map(crate::distinct_functions::fast_key)
+        .collect::<Option<Vec<_>>>()
+        .map(|keys| {
+            let mut seen = HashSet::with_capacity(keys.len());
+            keys.into_iter()
+                .map(|key| seen.insert(key))
+                .collect::<Vec<_>>()
+        });
+
+    match keep {
+        Some(keep) => {
+            for (item, keep) in items.into_iter().zip(keep) {
+                if keep {
+                    refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
+                    union_items.push(item);
+                }
+            }
         }
-    }
-
-    // Add items from the right collection if they haven't been added
-    for item in right_items {
-        if added_items_set.insert(item.clone()) {
-            refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
-            union_items.push(item);
+        // General path: pairwise '=' (complex types, quantities, dates and times).
+        None => {
+            for item in items {
+                if !crate::set_operations::holds_equal(&union_items, &item, context)? {
+                    refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
+                    union_items.push(item);
+                }
+            }
         }
     }
 

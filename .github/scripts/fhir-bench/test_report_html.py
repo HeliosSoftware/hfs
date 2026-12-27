@@ -57,6 +57,27 @@ def run(args):
     return subprocess.run([sys.executable, "-I", SCRIPT] + args, capture_output=True, text=True, timeout=300)
 
 
+class ErrorRate(unittest.TestCase):
+    """import: failed Bundles / Bundles; every other suite: http_req_failed (#1898)."""
+
+    def load(self, suite, checks):
+        sys.path.insert(0, HERE)
+        import report_html
+        with tempfile.TemporaryDirectory() as d:
+            put(d, suite + ".json", k6(extra={"http_req_failed": {"value": 0.0266}, "checks": checks}))
+            return report_html.load_suite(d, suite, {})["err"]
+
+    def test_import_counts_bundles_not_requests(self):
+        self.assertEqual(self.load("import", {"passes": 920, "fails": 52}), 5.35)
+        self.assertEqual(self.load("import", {"passes": 1002, "fails": 0}), 0)
+
+    def test_import_without_checks_falls_back_to_requests(self):
+        self.assertEqual(self.load("import", {}), 2.66)
+
+    def test_other_suites_count_requests(self):
+        self.assertEqual(self.load("crud", {"passes": 920, "fails": 52}), 2.66)
+
+
 class SyntheticRun(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

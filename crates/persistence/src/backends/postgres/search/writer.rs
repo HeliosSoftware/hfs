@@ -1081,6 +1081,10 @@ impl PostgresSearchIndexWriter {
     /// a grouped aggregate over one row per component.
     ///
     /// Returns the number of rows written.
+    ///
+    /// Composite values are folded at the default row limit of one resource
+    /// (65,536), not at a backend's `HFS_PG_MAX_COMPOSITE_ROWS`.
+    ///
     /// This low-level API accepts arbitrary extracted values and a raw client.
     /// Callers must provide their own transaction, tenant/resource advisory
     /// locks, current-row freshness check, and atomic replacement of stale
@@ -1095,7 +1099,14 @@ impl PostgresSearchIndexWriter {
         layout: IndexLayout,
         values: Vec<ExtractedValue>,
     ) -> StorageResult<usize> {
-        let rows = Self::build_rows(resource_type, resource_id, last_updated, layout, values);
+        let rows = Self::build_rows(
+            resource_type,
+            resource_id,
+            last_updated,
+            layout,
+            super::composite_rows::DEFAULT_MAX_COMPOSITE_ROWS,
+            values,
+        );
         Self::insert_rows(client, tenant_id, resource_type, resource_id, &rows).await?;
         Ok(rows.len())
     }
@@ -1110,12 +1121,16 @@ impl PostgresSearchIndexWriter {
         resource_id: &str,
         last_updated: DateTime<Utc>,
         layout: IndexLayout,
+        max_composite_rows: usize,
         values: Vec<ExtractedValue>,
     ) -> Vec<IndexRow> {
         // `drop_resources_backed` first: `_id`/`_lastUpdated` restate columns on
         // `resources` and are answered from there, so they never become rows.
-        let (plain, composites) =
-            Self::split_for_layout(Self::drop_resources_backed(values), layout);
+        let (plain, composites) = Self::split_for_layout(
+            Self::drop_resources_backed(values),
+            layout,
+            max_composite_rows,
+        );
 
         let mut rows: Vec<IndexRow> = Vec::with_capacity(plain.len() + composites.len());
         for value in &plain {
@@ -1218,12 +1233,15 @@ impl PostgresSearchIndexWriter {
     fn split_for_layout(
         values: Vec<ExtractedValue>,
         layout: IndexLayout,
+        max_composite_rows: usize,
     ) -> (
         Vec<ExtractedValue>,
         Vec<super::composite_rows::CompositeRow>,
     ) {
         match layout {
-            IndexLayout::Denormalized => super::composite_rows::fold_composites(values),
+            IndexLayout::Denormalized => {
+                super::composite_rows::fold_composites(values, max_composite_rows)
+            }
             IndexLayout::Legacy => (values, Vec::new()),
         }
     }
@@ -1995,8 +2013,11 @@ mod tests {
         };
         let values = vec![component("8480-6", 1), component("8462-4", 2)];
 
-        let (plain, folded) =
-            PostgresSearchIndexWriter::split_for_layout(values.clone(), IndexLayout::Denormalized);
+        let (plain, folded) = PostgresSearchIndexWriter::split_for_layout(
+            values.clone(),
+            IndexLayout::Denormalized,
+            super::super::composite_rows::DEFAULT_MAX_COMPOSITE_ROWS,
+        );
         assert_eq!(folded.len(), 1, "the pair folds into one row");
         assert_eq!(
             IndexRow::from_composite(&folded[0], None).composite_slot,
@@ -2004,8 +2025,11 @@ mod tests {
         );
         assert!(plain.is_empty(), "nothing is left unfolded");
 
-        let (plain, folded) =
-            PostgresSearchIndexWriter::split_for_layout(values, IndexLayout::Legacy);
+        let (plain, folded) = PostgresSearchIndexWriter::split_for_layout(
+            values,
+            IndexLayout::Legacy,
+            super::super::composite_rows::DEFAULT_MAX_COMPOSITE_ROWS,
+        );
         assert_eq!(plain.len(), 2, "one row per component");
         assert!(folded.is_empty(), "nothing is folded on a legacy layout");
     }
