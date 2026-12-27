@@ -1071,6 +1071,173 @@ async fn assert_text_filter_narrows_a_property_filter(app: &App) {
     }
 }
 
+/// One restricted expansion, whole and in pages of `page`: `total` is the
+/// number of codes the whole expansion lists, every page states that total,
+/// the pages together are the whole list with no code twice, and an entry
+/// carries the same properties on its page as in the whole list. Returns the
+/// codes.
+async fn assert_pages_add_up(
+    app: &App,
+    value_set: &Value,
+    restriction: &[Value],
+    page: usize,
+    what: &str,
+) -> Vec<String> {
+    let mut parameters = restriction.to_vec();
+    parameters.push(json!({"name": "property", "valueString": "status"}));
+    parameters.push(json!({"name": "property", "valueString": "inactive"}));
+    let whole = expand(app, value_set.clone(), Value::Array(parameters.clone())).await;
+    let codes = codes_of(&whole);
+    assert_eq!(
+        whole["expansion"]["total"],
+        json!(codes.len()),
+        "{what}: total of the whole list"
+    );
+    let properties: std::collections::HashMap<String, Vec<(String, String)>> = contains(&whole)
+        .into_iter()
+        .map(|e| {
+            (
+                e["code"].as_str().unwrap_or_default().to_string(),
+                properties_of(e),
+            )
+        })
+        .collect();
+    assert_eq!(properties.len(), codes.len(), "{what}: a code listed twice");
+
+    let mut paged: Vec<String> = Vec::new();
+    let mut offset = 0;
+    while offset < codes.len() {
+        let mut with_page = parameters.clone();
+        with_page.push(json!({"name": "count", "valueInteger": page}));
+        with_page.push(json!({"name": "offset", "valueInteger": offset}));
+        let body = expand(app, value_set.clone(), Value::Array(with_page)).await;
+        assert_eq!(
+            body["expansion"]["total"],
+            json!(codes.len()),
+            "{what}: total at offset {offset}"
+        );
+        let entries = contains(&body);
+        assert_eq!(
+            entries.len(),
+            page.min(codes.len() - offset),
+            "{what}: size of the page at offset {offset}"
+        );
+        for e in entries {
+            let code = e["code"].as_str().unwrap_or_default().to_string();
+            assert_eq!(
+                Some(&properties_of(e)),
+                properties.get(&code),
+                "{what}: properties of {code} at offset {offset}"
+            );
+            paged.push(code);
+        }
+        offset += page;
+    }
+    paged.sort();
+    assert_eq!(paged, codes, "{what}: the pages together");
+    codes
+}
+
+/// A filter on a built-in property together with `activeOnly` and
+/// `excludeNotForUI`: the request parameters leave out the codes the
+/// `inactive = true` and `notSelectable = true` filters select, by the same
+/// rules, before the expansion is counted and paged.
+async fn assert_filters_with_a_restricted_expansion(app: &App) {
+    let active_only = json!({"name": "activeOnly", "valueBoolean": true});
+    let no_abstract = json!({"name": "excludeNotForUI", "valueBoolean": true});
+    let restrictions: [(&str, Vec<Value>, &[&str]); 3] = [
+        (
+            "activeOnly",
+            vec![active_only.clone()],
+            &["retired", "flagged-inactive"],
+        ),
+        ("excludeNotForUI", vec![no_abstract.clone()], &["abstract"]),
+        (
+            "activeOnly + excludeNotForUI",
+            vec![active_only.clone(), no_abstract],
+            &["retired", "flagged-inactive", "abstract"],
+        ),
+    ];
+    let filters = [
+        ("deprecated", "=", "false"),
+        ("status", "not-in", "deprecated"),
+        ("status", "exists", "true"),
+        ("notSelectable", "exists", "true"),
+        ("inactive", "=", "true"),
+        ("notSelectable", "=", "true"),
+    ];
+    for (system, page) in [(DECLARED, 2), (UNDECLARED, 2), (PADDED, 1_000)] {
+        for (property, op, value) in filters {
+            let value_set = filtered(system, property, op, value);
+            let unrestricted = codes_of(&expand(app, value_set.clone(), json!([])).await);
+            for (name, parameters, left_out) in &restrictions {
+                let what = format!("{system} {property} {op} {value} with {name}");
+                let expected: Vec<String> = unrestricted
+                    .iter()
+                    .filter(|c| !left_out.contains(&c.as_str()))
+                    .cloned()
+                    .collect();
+                let codes = assert_pages_add_up(app, &value_set, parameters, page, &what).await;
+                assert_eq!(codes, expected, "{what}");
+            }
+        }
+    }
+
+    // What a filter selects and what the parameter leaves out are the same
+    // codes: nothing is left of one under the other.
+    for (property, parameter) in [
+        ("inactive", "activeOnly"),
+        ("notSelectable", "excludeNotForUI"),
+    ] {
+        let body = expand(
+            app,
+            filtered(DECLARED, property, "=", "true"),
+            json!([{"name": parameter, "valueBoolean": true}]),
+        )
+        .await;
+        assert_eq!(codes_of(&body), Vec::<String>::new(), "{property}");
+        assert_eq!(body["expansion"]["total"], json!(0), "{property}: {body}");
+    }
+
+    // Includes that overlap: a code is listed once, with its properties,
+    // and the restriction and the pages apply to that list.
+    let overlapping = json!({
+        "resourceType": "ValueSet",
+        "url": "http://kp-4127.example/vs/overlapping",
+        "status": "active",
+        "compose": {"include": [
+            {"system": DECLARED,
+             "filter": [{"property": "inactive", "op": "=", "value": "false"}]},
+            {"system": DECLARED,
+             "filter": [{"property": "notSelectable", "op": "exists", "value": "true"}]},
+            {"system": DECLARED, "concept": [{"code": "plain"}, {"code": "retired"}]},
+        ]},
+    });
+    let codes = assert_pages_add_up(app, &overlapping, &[], 2, "overlapping").await;
+    assert_eq!(codes, without(&["flagged-inactive"]), "overlapping");
+    let codes =
+        assert_pages_add_up(app, &overlapping, &[active_only], 2, "overlapping, active").await;
+    assert_eq!(
+        codes,
+        without(&["flagged-inactive", "retired"]),
+        "overlapping, active"
+    );
+    let body = expand(
+        app,
+        overlapping,
+        json!([{"name": "property", "valueString": "status"}]),
+    )
+    .await;
+    assert_eq!(
+        properties_of(entry(&body, "retired")),
+        [("status".to_string(), "retired".to_string())]
+    );
+    assert_eq!(
+        properties_of(entry(&body, "deprecated")),
+        [("status".to_string(), "deprecated".to_string())]
+    );
+}
+
 async fn assert_contract(app: App) {
     load(&app).await;
     assert_filters(&app).await;
@@ -1083,6 +1250,7 @@ async fn assert_contract(app: App) {
     assert_inactive_coding_is_named(&app).await;
     assert_other_namespace_is_another_property(&app).await;
     assert_combined_properties_agree(&app).await;
+    assert_filters_with_a_restricted_expansion(&app).await;
     assert_long_value_lists_are_refused(&app).await;
     assert_text_filter_narrows_a_property_filter(&app).await;
 }

@@ -1174,6 +1174,12 @@ parameter, and `status` = `deprecated` when that is the concept's status as
 the expansion reports it (not when the concept states another status, or is
 inactive by its `inactive` flag as well).
 
+`activeOnly=true` and `excludeNotForUI=true` leave out the codes that
+`inactive = true` and `notSelectable = true` select (see "What an expansion
+counts" below), also from an include that has one of these filters: the
+filter is applied first, and `total`, `count` and `offset` refer to what
+remains.
+
 ### ValueSets that carry an expansion
 
 A ValueSet can carry an expansion of its own (`ValueSet.expansion`), for example one a
