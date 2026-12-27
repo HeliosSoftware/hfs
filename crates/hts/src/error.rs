@@ -21,6 +21,8 @@
 //! | [`PreconditionFailed`] | 412 | `conflict` | `conflict` |
 //! | [`TooCostly`] | 422 | `too-costly` | `too-costly` |
 //! | [`Busy`] | 503 | `throttled` | `throttled` |
+//! | [`UnknownModifier`] | 422 | `business-rule` | `vs-invalid` (ValueSet modifier extension) or none |
+//! | [`StoredExpansionRefused`] | 400 | `not-supported` | `vs-invalid` |
 //!
 //! [`NotFound`]: HtsError::NotFound
 //! [`Gone`]: HtsError::Gone
@@ -34,6 +36,8 @@
 //! [`PreconditionFailed`]: HtsError::PreconditionFailed
 //! [`TooCostly`]: HtsError::TooCostly
 //! [`Busy`]: HtsError::Busy
+//! [`UnknownModifier`]: HtsError::UnknownModifier
+//! [`StoredExpansionRefused`]: HtsError::StoredExpansionRefused
 
 use axum::{
     Json,
@@ -120,6 +124,28 @@ pub enum HtsError {
     /// `Retry-After` header and FHIR issue code `throttled`.
     #[error("Server busy: {0}")]
     Busy(String),
+
+    /// The operation would use a resource that carries a modifier extension
+    /// or implicit rules this server does not understand (see
+    /// [`crate::modifiers`]). Carries the finding and its message. Maps to
+    /// HTTP 422 with FHIR issue code `business-rule`.
+    #[error("{1}")]
+    UnknownModifier(Box<crate::modifiers::Refusal>, String),
+
+    /// A ValueSet can only be answered from the expansion stored in it
+    /// (`ValueSet.expansion`), and that expansion was not made the way this
+    /// request asks: another display language, a property or designation it
+    /// does not have, another code system version, or only part of an
+    /// expansion. Maps to HTTP 400 with FHIR issue code `not-supported`, a
+    /// `tx-issue-type=vs-invalid` coding and `message_id` as the
+    /// `operationoutcome-message-id` extension.
+    #[error("{message}")]
+    StoredExpansionRefused {
+        /// One of the `VALUESET_STORED_EXPANSION_*` message ids.
+        message_id: &'static str,
+        /// The text of the issue.
+        message: String,
+    },
 }
 
 /// The text a response carries in place of the message of an
@@ -153,7 +179,9 @@ impl HtsError {
             | HtsError::Conflict(msg)
             | HtsError::PreconditionFailed(msg)
             | HtsError::TooCostly(msg)
-            | HtsError::Busy(msg) => msg,
+            | HtsError::Busy(msg)
+            | HtsError::UnknownModifier(_, msg) => msg,
+            HtsError::StoredExpansionRefused { message, .. } => message,
         }
     }
 
@@ -183,6 +211,39 @@ impl HtsError {
     }
 }
 
+/// The OperationOutcome for [`HtsError::UnknownModifier`], in the shape the
+/// tx-ecosystem IG's `modifiers` and `implicit-rules` suites expect: issue
+/// code `business-rule`, the message id, the path of the element as
+/// `location` and `expression`, and a tx-issue-type coding only where
+/// [`crate::modifiers::Refusal::tx_issue_type`] has one.
+pub(crate) fn unknown_modifier_outcome(
+    refusal: &crate::modifiers::Refusal,
+    message: &str,
+) -> serde_json::Value {
+    let mut details = json!({ "text": message });
+    if let Some(code) = refusal.tx_issue_type() {
+        details["coding"] = json!([{
+            "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+            "code": code,
+        }]);
+    }
+    json!({
+        "resourceType": "OperationOutcome",
+        "issue": [{
+            "extension": [{
+                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                "valueString": refusal.message_id(),
+            }],
+            "severity": "error",
+            "code": "business-rule",
+            "details": details,
+            "diagnostics": message,
+            "location": [refusal.path],
+            "expression": [refusal.path],
+        }]
+    })
+}
+
 impl HtsError {
     /// The HTTP status this error is answered with.
     pub fn status_code(&self) -> StatusCode {
@@ -190,13 +251,16 @@ impl HtsError {
             HtsError::NotFound(_) => StatusCode::NOT_FOUND,
             HtsError::Gone(_) => StatusCode::GONE,
             HtsError::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
-            HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => {
-                StatusCode::BAD_REQUEST
-            }
+            HtsError::InvalidRequest(_)
+            | HtsError::InvalidData(_)
+            | HtsError::VsInvalid(_)
+            | HtsError::StoredExpansionRefused { .. } => StatusCode::BAD_REQUEST,
             HtsError::Internal(_) | HtsError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             HtsError::Conflict(_) => StatusCode::CONFLICT,
             HtsError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
-            HtsError::TooCostly(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            HtsError::TooCostly(_) | HtsError::UnknownModifier(..) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             HtsError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -234,6 +298,34 @@ impl HtsError {
                 }]
             });
         }
+        if let HtsError::UnknownModifier(refusal, msg) = self {
+            return unknown_modifier_outcome(refusal, msg);
+        }
+
+        if let HtsError::StoredExpansionRefused {
+            message_id,
+            message,
+        } = self
+        {
+            return json!({
+                "resourceType": "OperationOutcome",
+                "issue": [{
+                    "extension": [{
+                        "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                        "valueString": message_id,
+                    }],
+                    "severity": "error",
+                    "code": "not-supported",
+                    "details": {
+                        "coding": [{
+                            "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                            "code": "vs-invalid",
+                        }],
+                        "text": message,
+                    },
+                }]
+            });
+        }
 
         let diagnostics = self.client_message();
 
@@ -252,7 +344,11 @@ impl HtsError {
             HtsError::VsInvalid(_) => ("invalid", "vs-invalid"),
             HtsError::Internal(_) | HtsError::StorageError(_) => ("exception", "exception"),
             HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => ("conflict", "conflict"),
-            HtsError::TooCostly(_) => unreachable!("handled above"),
+            HtsError::TooCostly(_)
+            | HtsError::UnknownModifier(..)
+            | HtsError::StoredExpansionRefused { .. } => {
+                unreachable!("handled above")
+            }
             HtsError::Busy(_) => ("throttled", "throttled"),
         };
 

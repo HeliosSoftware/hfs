@@ -23,6 +23,7 @@ pub mod bulk_common;
 pub mod bulk_export;
 pub mod bulk_submit;
 pub mod bulk_submit_jwks;
+mod bundle_operation;
 pub mod capabilities;
 pub mod compartment;
 mod conditional_support;

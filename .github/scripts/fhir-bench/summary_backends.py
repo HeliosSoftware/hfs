@@ -39,7 +39,7 @@
 # Input: the *.txt files "Run benchmark suites" wrote under
 # bench-results/<backend>/ — runner-info.txt, import-completeness.txt,
 # bulk-import.txt, es-drain.txt, host-contention.txt, search-counts.txt, crud-residue.txt,
-# import-mongo-txn-errors.txt, es-sync-metrics-after-drain.txt,
+# es-sync-metrics-after-drain.txt,
 # containers-state.txt, plus insert.json
 # (the insert suite's k6 --summary-export). Each section below is skipped,
 # not fatal, when its file is absent (e.g. a leg that died before that file
@@ -270,7 +270,7 @@ if backend.startswith("mongodb"):
           f"WiredTiger cache **{ri.get('mongo_wt_cache_gb', '?')} GB** (Postgres: shared_buffers "
           f"{pg_shared_buffers}; both also use the host page cache). Each FHIR "
           "transaction bundle is one multi-document transaction (lifetime "
-          f"{ri.get('mongo_txn_lifetime_s', '900')} s); an aborted transaction fails that bundle's "
+          f"{ri.get('mongo_txn_lifetime_s', '900')} s); HFS retries a transient abort, and a Bundle that still fails fails its "
           "`Bundle import` check — see Checks ✗ on the Batch/Transaction Import row (in Results, below) and "
           "`txn.aborted` in `import-mongostat.txt`.")
 
@@ -408,24 +408,6 @@ if isinstance(sqr, dict) and isinstance(sqr.get("metrics"), dict):
     print("\n_The first two views read the first rows of a flat view (warm cache, LIMIT stops "
           "early); the filtered view is the scan; Mongo returns unsorted rows; *-elasticsearch "
           "legs use the primary store's runner._")
-
-# Mongo transaction-abort count (F8): this counts matching HFS log
-# LINES across the whole log (startup, prewarm and import), not
-# bundles — a heuristic, not an exact bundle-failure count (a
-# WriteConflict retried into a VersionConflict, for instance, won't
-# match this grep). The exact per-bundle failure count is the
-# import row's Checks ✗ above.
-mte_path = f"{results_dir}/import-mongo-txn-errors.txt"
-if os.path.exists(mte_path):
-    try:
-        mte_n = int(open(mte_path).read().strip() or "0")
-    except ValueError:
-        mte_n = 0
-    if mte_n > 0:
-        print(f"\n⚠ **Mongo transaction errors (heuristic):** {mte_n} HFS log line(s) matching "
-              "WriteConflict/TransientTransactionError/TransactionTooLargeForCache/NoSuchTransaction/"
-              "commit-failed — bundle failures are the Batch/Transaction Import row's Checks ✗ (in Results, below), "
-              "not this count.")
 
 # Final ES sync failures (spec §15d): composite_secondary_sync_failures_total
 # (observability/composite_metrics.rs SECONDARY_SYNC_FAILURES) is a

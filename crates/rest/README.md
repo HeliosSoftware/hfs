@@ -1216,9 +1216,11 @@ limits keep their defaults; the values and the reasons are documented on
 not affected.
 
 The rows read from one such statement (the query's own, and each SQL View the
-embedded engine runs) may hold at most 256 MiB of values in total
-(`MAX_SQL_RESULT_BYTES`, not configurable). Text counts its bytes, a BLOB the
-bytes of its base64 form, a number 8 bytes. A result past it is a `422` that
+embedded engine runs) may hold at most 256 MiB in total
+(`MAX_SQL_RESULT_BYTES`, not configurable). Every cell counts 72 bytes, a NULL
+and a number included; text adds its bytes and a BLOB the bytes of its base64
+form. A result of NULLs or numbers so ends at about 3.7 million cells, 37
+columns at the default 100,000 rows. A result past it is a `422` that
 names the limit (`result exceeds the limit of 268435456 bytes of values for one
 SQL statement`); unlike the row limit it does not cut the result. This bounds
 what the server buffers of a result. It does not bound what SQLite holds while
@@ -1445,7 +1447,7 @@ search entry and the same search at `GET [base]/[type]?…`.
 | `HEAD` | 405 | `not-supported` |
 | `ifMatch` precondition failed | 412 | `conflict` |
 | write validation failed | 422 | the validator's own issues |
-| `request.url` names an operation (`$lookup`, `[type]/$expand`, `[type]/[id]/$everything`, …), on any method | 501 | `not-supported` |
+| `request.url` names an operation a Bundle entry does not run (`$lookup`, `[type]/$expand`, `[type]/[id]/$purge`, …; see [Operation entries](#operation-entries)), on any method | 501 | `not-supported` |
 | `Binary` JSON Patch in an R4/R4B bundle | 501 | `not-supported` |
 | storage error | per class | `deleted`, `conflict`, `multiple-matches`, `transient`, `timeout`, `exception`, … |
 
@@ -1597,12 +1599,44 @@ them, from the same thing each handler checks before answering `501` (#3015):
   and `sql-export` where its export controller is; `reindex` where there is an
   index to rebuild.
 
+### Operation Entries
+
+A `batch` or `transaction` entry may invoke these operations (#868). They run
+through the same code as the direct request, with the same inputs, scopes and
+limits:
+
+| Entry | Inputs |
+|---|---|
+| `POST [type]/$validate`, `POST [type]/[id]/$validate` | the entry's `resource` (the resource itself, or a `Parameters`), and `mode` / `profile` in the URL |
+| `GET [type]/[id]/$validate` | the stored resource; `mode` / `profile` in the URL |
+| `GET`/`POST Patient/$everything`, `GET`/`POST Patient/[id]/$everything` | the URL's query and, on `POST`, a `Parameters` in the entry's `resource` |
+
+The entry answers `200` with the operation's result as its `resource`: an
+`OperationOutcome` for `$validate`, also when the resource is invalid, and a
+`searchset` Bundle for `$everything`.
+
+- In a `batch`, a refused operation is that entry's own outcome.
+- In a `transaction`, missing scope or unusable inputs fail the whole bundle
+  before anything is written. The operation itself runs after the commit, as
+  searches do, so it sees what the bundle wrote; a failure at that point (a
+  missing patient, say) is the entry's own outcome, because the writes have
+  committed.
+
+Any other operation URL (`POST ValueSet/$lookup`, `GET ValueSet/$expand?…`,
+`GET Patient/123/$meta`, `POST $diff`) is refused with `501 not-supported`,
+naming the operation and the entry's index: as that entry's outcome in a `batch`,
+and as the whole bundle's error in a `transaction`. HFS serves no terminology
+operations itself, so an entry cannot run them; send them to the terminology
+server (forwarding them is tracked in #4230). An absolute URL and a
+percent-encoded `%24` are read as the same operation. A `$` in the query string
+is not an operation, and a `$` in a segment before the last is a `400 value`.
+
 ### Current Limitations
 
 The following FHIR transaction features are not yet implemented:
 - **Conditional reference resolution in batches** - a `transaction` resolves references like `Patient?identifier=12345` in its resources (#459): one match rewrites the reference to `Type/id`, and zero or several fail the bundle. A `batch` leaves them as written
 - **HEAD entries** - refused with `405 not-supported`. `HEAD` is a legal `http-verb` code and is served on the instance-read route, but not inside a Bundle
-- **Operation entries** - an entry whose `request.url` ends in an operation (`POST ValueSet/$lookup`, `GET Patient/123/$everything`, `GET ValueSet/$expand?…`, `POST $diff`) is not dispatched. It is refused with `501 not-supported`, naming the operation and the entry's index and saying to invoke it directly against the REST API: as that entry's own outcome in a `batch` (its siblings still run), and as the whole bundle's error in a `transaction` (nothing is applied). This holds for every method, for absolute URLs and for a percent-encoded `%24`; a `$` in the query string is not an operation, and a `$` in a segment before the last is a `400 value`. Dispatching the operations the server implements (`$validate`, `$everything`, the terminology operations) from entries is tracked in #868. Before #868, a `GET` entry of this shape answered `200` with the first two path segments read as a resource (`GET Patient/123/$everything` returned `Patient/123`), and a `POST` entry was refused as an unknown resource type
+- **Operation entries** - only `$validate` and `Patient/$everything` run from an entry; every other operation is refused with `501 not-supported` (see [Operation entries](#operation-entries))
 - **Prefer header** - `return=minimal` and `return=OperationOutcome` not honored
 - **Duplicate detection** - Same resource appearing twice in a transaction is not detected
 - **Transaction entry failures after dispatch** - a transaction entry that fails once the backend is executing it is still collapsed to `400 processing`, with the real status stringified into the message (`Entry failed with status 404`). The backends discard the entry result at their `status >= 400` guard and return `TransactionError::BundleError`, which carries neither. Tracked separately; the per-entry codes above are the `batch` arm and the transaction refusals raised *before* dispatch
