@@ -52,7 +52,9 @@ fn error_status(e: &HtsError) -> &'static str {
         HtsError::Internal(_) | HtsError::StorageError(_) => "500",
         HtsError::Conflict(_) => "409",
         HtsError::PreconditionFailed(_) => "412",
-        HtsError::TooCostly(_) | HtsError::UnknownModifier(..) => "422",
+        HtsError::TooCostly(_) | HtsError::UnknownModifier(..) | HtsError::CircularReference(_) => {
+            "422"
+        }
         HtsError::Busy(_) => "503",
     }
 }
@@ -88,6 +90,7 @@ fn error_to_outcome(e: &HtsError) -> Value {
         HtsError::TooCostly(_) => "too-costly",
         HtsError::Busy(_) => "throttled",
         HtsError::UnknownModifier(..) => "business-rule",
+        HtsError::CircularReference(_) => "processing",
     };
     json!({
         "resourceType": "OperationOutcome",

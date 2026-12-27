@@ -7561,49 +7561,7 @@ pub(crate) fn cs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
 /// `err`, and the status it answers it with.
 pub(crate) fn vs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
     invalid_display_language_outcome(err)
-        .or_else(|| vs_cyclic_validate_outcome(err))
         .unwrap_or_else(|| (err.status_code(), err.operation_outcome()))
-}
-
-/// Build a `code: "processing"` cycle-detection OperationOutcome for
-/// validate-code paths so they match the IG `big/big-circle-validate` shape
-/// (the same fixture used by `$expand`'s cyclic_reference_response, but
-/// reachable via VS-validate-code as well).  Returns `None` when `err` is
-/// not a cycle so the caller falls through to the generic [`HtsError`]
-/// [`IntoResponse`] path.
-fn vs_cyclic_validate_response(err: &HtsError) -> Option<Response> {
-    use axum::response::IntoResponse;
-    vs_cyclic_validate_outcome(err).map(|(status, body)| (status, Json(body)).into_response())
-}
-
-/// The status and body of [`vs_cyclic_validate_response`].
-fn vs_cyclic_validate_outcome(err: &HtsError) -> Option<(StatusCode, Value)> {
-    let HtsError::VsInvalid(msg) = err else {
-        return None;
-    };
-    if !msg.starts_with("Cyclic reference detected when excluding ") {
-        return None;
-    }
-    let body = json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "extension": [{
-                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
-                "valueString": "VALUESET_CIRCULAR_REFERENCE"
-            }],
-            "severity": "error",
-            "code": "processing",
-            "details": {
-                "coding": [{
-                    "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
-                    "code": "vs-invalid"
-                }],
-                "text": msg
-            },
-            "diagnostics": msg
-        }]
-    });
-    Some((StatusCode::UNPROCESSABLE_ENTITY, body))
 }
 
 /// POST /ValueSet/$validate-code
@@ -7623,10 +7581,7 @@ pub async fn vs_validate_code_handler<B: TerminologyBackend>(
             if let Some(resp) = invalid_display_language_response(&e) {
                 return Ok(resp);
             }
-            match vs_cyclic_validate_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
+            Err(e)
         }
     }
 }
@@ -7648,10 +7603,7 @@ pub async fn get_vs_validate_code_handler<B: TerminologyBackend>(
             if let Some(resp) = invalid_display_language_response(&e) {
                 return Ok(resp);
             }
-            match vs_cyclic_validate_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
+            Err(e)
         }
     }
 }

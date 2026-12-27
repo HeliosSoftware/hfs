@@ -21,6 +21,7 @@
 //! | [`Conflict`] | 409 | `conflict` | `conflict` |
 //! | [`PreconditionFailed`] | 412 | `conflict` | `conflict` |
 //! | [`TooCostly`] | 422 | `too-costly` | `too-costly` |
+//! | [`CircularReference`] | 422 | `processing` | `vs-invalid` |
 //! | [`Busy`] | 503 | `throttled` | `throttled` |
 //! | [`UnknownModifier`] | 422 | `business-rule` | `vs-invalid` (ValueSet modifier extension) or none |
 //! | [`StoredExpansionRefused`] | 400 | `not-supported` | `vs-invalid` |
@@ -38,6 +39,7 @@
 //! [`Conflict`]: HtsError::Conflict
 //! [`PreconditionFailed`]: HtsError::PreconditionFailed
 //! [`TooCostly`]: HtsError::TooCostly
+//! [`CircularReference`]: HtsError::CircularReference
 //! [`Busy`]: HtsError::Busy
 //! [`UnknownModifier`]: HtsError::UnknownModifier
 //! [`StoredExpansionRefused`]: HtsError::StoredExpansionRefused
@@ -105,6 +107,15 @@ pub enum HtsError {
     /// from other 400-class request problems.
     #[error("Invalid ValueSet: {0}")]
     VsInvalid(String),
+
+    /// The value sets a ValueSet definition imports or excludes refer back to
+    /// one of themselves, so there is nothing to expand or validate against.
+    /// The message names the references in the order they were followed.
+    /// Maps to HTTP 422 with FHIR issue code `processing`, a
+    /// `tx-issue-type=vs-invalid` coding and the message id
+    /// `VALUESET_CIRCULAR_REFERENCE`.
+    #[error("Circular ValueSet reference: {0}")]
+    CircularReference(String),
 
     /// An unexpected server-side error that is not attributable to the caller.
     /// Maps to HTTP 500.
@@ -185,6 +196,17 @@ pub const SERVER_FAULT_MESSAGE: &str = "The server could not complete the reques
 pub const BUSY_RETRY_AFTER_SECS: u64 = 5;
 
 impl HtsError {
+    /// The error for value set references that come back to one of
+    /// themselves. `chain` is the references in the order they were followed,
+    /// ending with the one that was met a second time.
+    pub fn circular_reference<S: AsRef<str>>(chain: &[S]) -> Self {
+        let chain: Vec<&str> = chain.iter().map(AsRef::as_ref).collect();
+        HtsError::CircularReference(format!(
+            "Cyclic reference detected between ValueSets: [{}]",
+            chain.join(", ")
+        ))
+    }
+
     /// Whether this is a server-side fault whose message must not reach a
     /// client: it can carry database driver or connection-pool text.
     pub fn is_server_fault(&self) -> bool {
@@ -205,6 +227,7 @@ impl HtsError {
             | HtsError::InvalidRequest(msg)
             | HtsError::InvalidData(msg)
             | HtsError::VsInvalid(msg)
+            | HtsError::CircularReference(msg)
             | HtsError::Conflict(msg)
             | HtsError::PreconditionFailed(msg)
             | HtsError::TooCostly(msg)
@@ -290,9 +313,9 @@ impl HtsError {
             HtsError::Internal(_) | HtsError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             HtsError::Conflict(_) => StatusCode::CONFLICT,
             HtsError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
-            HtsError::TooCostly(_) | HtsError::UnknownModifier(..) => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            HtsError::TooCostly(_)
+            | HtsError::UnknownModifier(..)
+            | HtsError::CircularReference(_) => StatusCode::UNPROCESSABLE_ENTITY,
             HtsError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -331,6 +354,27 @@ impl HtsError {
         }
         if let HtsError::UnknownModifier(refusal, msg) = self {
             return unknown_modifier_outcome(refusal, msg);
+        }
+        if let HtsError::CircularReference(msg) = self {
+            return json!({
+                "resourceType": "OperationOutcome",
+                "issue": [{
+                    "extension": [{
+                        "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                        "valueString": "VALUESET_CIRCULAR_REFERENCE",
+                    }],
+                    "severity": "error",
+                    "code": "processing",
+                    "details": {
+                        "coding": [{
+                            "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                            "code": "vs-invalid",
+                        }],
+                        "text": msg,
+                    },
+                    "diagnostics": msg,
+                }]
+            });
         }
 
         if let HtsError::StoredExpansionRefused {
@@ -404,6 +448,7 @@ impl HtsError {
             HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => ("conflict", "conflict"),
             HtsError::TooCostly(_)
             | HtsError::UnknownModifier(..)
+            | HtsError::CircularReference(_)
             | HtsError::StoredExpansionRefused { .. }
             | HtsError::VersionError { .. } => {
                 unreachable!("handled above")

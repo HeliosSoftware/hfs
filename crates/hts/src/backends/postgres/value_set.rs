@@ -2367,6 +2367,9 @@ async fn compute_expansion_for_validation(
 struct ExpansionWalk {
     /// References being expanded, for cycle detection.
     visited: HashSet<String>,
+    /// The same references in the order they were followed, for the message
+    /// of a circular reference.
+    chain: Vec<String>,
     /// Work done for the whole request.
     budget: ExpansionBudget,
     /// `Some` while a code is being validated: a clause that pins a code
@@ -3075,11 +3078,12 @@ async fn pg_resolve_vs_reference(
     contained: &HashMap<&str, &serde_json::Value>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     if walk.visited.contains(ref_url) {
-        return Err(HtsError::VsInvalid(format!(
-            "Cyclic reference detected when excluding {ref_url} via [{ref_url}]"
-        )));
+        let mut chain: Vec<&str> = walk.chain.iter().map(String::as_str).collect();
+        chain.push(ref_url);
+        return Err(HtsError::circular_reference(&chain));
     }
     walk.visited.insert(ref_url.to_owned());
+    walk.chain.push(ref_url.to_owned());
 
     if let Some(id) = ref_url.strip_prefix('#') {
         // Look up the matching contained ValueSet and recurse into its
@@ -3109,6 +3113,7 @@ async fn pg_resolve_vs_reference(
             Ok(vec![])
         };
         walk.visited.remove(ref_url);
+        walk.chain.pop();
         return result;
     }
 
@@ -3144,6 +3149,7 @@ async fn pg_resolve_vs_reference(
         )
         .await;
         walk.visited.remove(ref_url);
+        walk.chain.pop();
         return result;
     }
 
@@ -3186,6 +3192,7 @@ async fn pg_resolve_vs_reference(
         };
 
     walk.visited.remove(ref_url);
+    walk.chain.pop();
     result
 }
 

@@ -447,6 +447,7 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
                         | HtsError::Gone(_)
                         | HtsError::NotSupported(_)
                         | HtsError::VsInvalid(_)
+                        | HtsError::CircularReference(_)
                         | HtsError::TooCostly(_)
                         | HtsError::UnknownModifier(..)
                         | HtsError::StoredExpansionRefused { .. }

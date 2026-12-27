@@ -159,6 +159,101 @@ async fn assert_invalid_regex_is_named(app: App) {
     }
 }
 
+// ── circular value set references ────────────────────────────────────────────
+
+/// Value sets that import each other are refused with the chain of
+/// references, whichever of them is asked for, on `$expand` and
+/// `$validate-code`, stored or contained.
+async fn assert_circular_references_are_refused(app: App) {
+    let system = "http://example.org/4132/circle/cs";
+    let a = "http://example.org/4132/circle/a";
+    let b = "http://example.org/4132/circle/b";
+    let importing = |url: &str, other: &str| {
+        json!({
+            "resourceType": "ValueSet",
+            "url": url,
+            "status": "active",
+            "compose": {"include": [{"valueSet": [other]}]},
+        })
+    };
+    app.import(bundle(&[
+        code_system(system, "1", json!([{"code": "a", "display": "A"}])),
+        importing(a, b),
+        importing(b, a),
+    ]))
+    .await;
+
+    let circular = |status: StatusCode, outcome: &Value, what: &str| {
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{what}: {outcome}"
+        );
+        let found = issues(outcome);
+        assert_eq!(found.len(), 1, "{what}: {outcome}");
+        let (id, severity, code, tx, text) = &found[0];
+        assert_eq!(
+            (id.as_str(), severity.as_str(), code.as_str(), tx.as_str()),
+            (
+                "VALUESET_CIRCULAR_REFERENCE",
+                "error",
+                "processing",
+                "vs-invalid"
+            ),
+            "{what}: {outcome}"
+        );
+        assert!(
+            text.starts_with("Cyclic reference detected between ValueSets: ["),
+            "{what}: {outcome}"
+        );
+        assert!(text.contains(a) && text.contains(b), "{what}: {outcome}");
+    };
+
+    let (status, outcome) = app
+        .post(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": a}])),
+        )
+        .await;
+    circular(status, &outcome, "$expand");
+
+    let (status, outcome) = app
+        .post(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": a},
+                {"name": "system", "valueUri": system},
+                {"name": "code", "valueCode": "a"}
+            ])),
+        )
+        .await;
+    circular(status, &outcome, "$validate-code");
+
+    // Contained value sets that import each other.
+    let contained = json!({
+        "resourceType": "ValueSet",
+        "url": "http://example.org/4132/circle/contained",
+        "status": "active",
+        "contained": [
+            {"resourceType": "ValueSet", "id": "x", "status": "active",
+             "compose": {"include": [{"valueSet": ["#y"]}]}},
+            {"resourceType": "ValueSet", "id": "y", "status": "active",
+             "compose": {"include": [{"valueSet": ["#x"]}]}}
+        ],
+        "compose": {"include": [{"valueSet": ["#x"]}]},
+    });
+    let (status, outcome) = app
+        .post(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "valueSet", "resource": contained}])),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{outcome}");
+    let found = issues(&outcome);
+    assert_eq!(found[0].0, "VALUESET_CIRCULAR_REFERENCE", "{outcome}");
+    assert!(found[0].4.contains("#x, #y, #x"), "{outcome}");
+}
+
 macro_rules! on_both_stores {
     ($($contract:ident => $sqlite:ident, $postgres:ident;)*) => {$(
         #[cfg(feature = "sqlite")]
@@ -178,4 +273,5 @@ macro_rules! on_both_stores {
 
 on_both_stores! {
     assert_invalid_regex_is_named => invalid_regex_is_named_sqlite, invalid_regex_is_named_postgres;
+    assert_circular_references_are_refused => circular_references_are_refused_sqlite, circular_references_are_refused_postgres;
 }
