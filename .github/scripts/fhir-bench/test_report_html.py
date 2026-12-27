@@ -223,6 +223,30 @@ class MissingInputs(unittest.TestCase):
         self.assertEqual(self.leg(data)["checks"]["load"], [
             "bad", "peak 9.0 · contended (import: +10 containers; bulk-import: 0 MB free)"])
 
+    def test_contended_leg_is_not_valid_in_the_verdict(self):  # #4260
+        def verdict(edit):
+            _, data = self.build(edit)
+            return data["verdict_all"]
+
+        valid = "Valid (corpus, errors, containers, ES, host contention all fine): "
+        clean = verdict(lambda d: None)
+        self.assertEqual(clean["title"], "1 of 1 legs valid")
+        self.assertTrue(clean["items"][0][1].startswith(valid))
+        self.assertNotIn("contended", json.dumps(clean))
+        v = verdict(lambda d: put(
+            d, "host-contention.txt",
+            "10:00:00Z suite=crud phase=start host_loadavg=9.0 8.0 7.0 host_containers=3 host_mem_avail_mb=0\n"))
+        self.assertEqual((v["title"], v["sev"]), ("0 of 1 legs valid", "bad"))
+        self.assertFalse([i for i in v["items"] if i[0] == "ok"])
+        self.assertIn(["bad", "Docker host contended: sqlite (crud: 0 MB free); do not compare these suites."], v["items"])
+
+    def test_contention_reason_covers_the_postgres_rule(self):
+        sys.path.insert(0, HERE)
+        import report_html as rh
+        d = {"leg": "postgres", "pg_ms": 3.5, "host_contended": {"search": "0 MB free"}}
+        self.assertEqual(rh.contention_reason(d), "search: 0 MB free; crud: pg 3.50 ms/call")
+        self.assertEqual(rh.contention_reason(dict(d, leg="postgres-elasticsearch")), "search: 0 MB free")
+
     def test_prose_numbers_not_literals(self):
         html, data = self.build(lambda d: put(d, "import.json", k6(extra={"vus_max": {"max": 37}})))
         self.assertEqual(self.leg(data)["suites"]["import"]["vus"], 37)
