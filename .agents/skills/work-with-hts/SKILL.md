@@ -205,6 +205,19 @@ Bounds per request: each distinct imported value set is resolved once and shared
 
 The index is created at the first start on an older database (logged with its duration; the stored value set expansions are dropped in the same transaction, and the index is the "done" marker). See "Code systems that are not case sensitive" in `crates/hts/README.md`.
 
+## Reserved code spaces
+
+A code system may reserve code spaces for user-defined codes with the `codesystem-reservedCodeSpace` extension (#4138): a `reservedCodeSpace` regex that must match all of the code, and an optional `default-display` (else `User-assigned`). Such a code is valid whether or not anything defines it; a supplement in use (usually `extension-codes`) may give it a display.
+
+- The stores know only the concepts a code system defines, so all of it is in `operations/reserved_code_space.rs`, the same for both stores. The stores only read the spaces: `CodeSystemOperations::reserved_code_spaces` (one statement per code system version, then `backends::reserved_code_spaces::ReservedCodeSpaceCache` until `invalidate_caches`). Parsing and matching: `traits::ReservedCodeSpaces` (at most 16 spaces, patterns up to 512 bytes, codes up to 4096 bytes; the `regex` crate, so linear time).
+- It runs only after the store did not find the code: `$lookup` on `NotFound`, `$validate-code` on an `Unknown_Code_in…` issue (`rescue_code_system_answer`, `rescue_value_set_answer`). A code system that reserves nothing costs no statement beyond the first read.
+- Display tiers: nothing defines the code → the default display is a placeholder, another display is accepted with the `information` issue `Display_Name_Not_Fixed_use_Supplement` (`apply_language_display_validation` leaves such an answer alone); a referenced supplement → a wrong display is a `warning`; a global supplement → an `error`.
+- Value set membership is read from the compose (`Definitions::selects`): an include of all of the code system or one that lists the code, through imports (at most 32 value sets, 16 deep; anything unread means "not a member"), less excludes. A filter never selects a reserved code.
+- `$expand` appends the listed reserved codes after the store's page (`ExpansionAdditions::page` does the `offset`/`count` arithmetic, `total` grows) and marks the expansion `valueset-unclosed` when the value set holds reserved codes it does not list. More than 10,000 listed reserved codes is `too-costly`.
+- Not covered: `$validate-code` with an inline or `tx-resource` value set, `$subsumes`, `$translate`.
+
+See "Reserved code spaces" in `crates/hts/README.md`.
+
 ## HFS Integration
 
 Set `HFS_TERMINOLOGY_SERVER=http://localhost:8090` on HFS to enable:

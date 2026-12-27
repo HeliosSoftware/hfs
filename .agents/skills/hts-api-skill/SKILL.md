@@ -154,6 +154,17 @@ supplement that states another `caseSensitive` than its code system is a `400`.
 `$lookup` returns a property that a supplement adds with its own value type
 (`valueCode`, `valueBoolean`, `valueInteger`, …), not always `valueString`.
 
+A code system may reserve code spaces for user-defined codes
+(`codesystem-reservedCodeSpace`). A code in one is valid although the code
+system does not define it: `$lookup` answers 200 with the display a supplement
+gives it or a default (`User-assigned`), and `$validate-code` answers
+`result=true`; an `information` issue `Display_Name_Not_Fixed_use_Supplement`
+means the display sent was not checked, and is not an error. `$expand` lists
+only the reserved codes the value set lists, and marks an expansion that
+cannot list them all with the `valueset-unclosed` extension: show such an
+expansion as incomplete, and do not conclude from it that a code is not in
+the value set.
+
 ### 4.4 Compression, body limits, timeouts
 
 Supported request encodings: `gzip`, `deflate`, `br`, `zstd`. Unsupported →

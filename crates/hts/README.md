@@ -1270,9 +1270,68 @@ is not added when the language only comes from the `Accept-Language` header.
 warning is added only when none of the listed languages has a display, and
 never when the list holds the wildcard `*`.
 
-Not supported: supplements passed in `tx-resource`, compose filters on a
-property that only a supplement defines, and `extension-codes` supplements
-(codes in a code system's reserved code space).
+Not supported: supplements passed in `tx-resource`, and compose filters on a
+property that only a supplement defines.
+
+### Reserved code spaces
+
+A code system can reserve part of its code space for users to define their
+own codes, with the
+[`codesystem-reservedCodeSpace`](http://hl7.org/fhir/StructureDefinition/codesystem-reservedCodeSpace)
+extension: its `reservedCodeSpace` part is a regular expression, and its
+optional `default-display` part a display for the codes that match. A code is
+in the space when the expression matches all of it (`X.+` reserves `X1`, not
+`X` and not `AX1`), in any case when the code system is not case sensitive.
+
+A code in a reserved code space is a valid code of the code system, whether
+or not anything defines it:
+
+- **Display.** A supplement in use may define the code (a concept with a
+  `display`); such supplements usually have `content=supplement` and the
+  type `extension-codes`. The display is that of a global supplement if one
+  defines the code, else that of a referenced supplement, else the
+  `default-display` of the space, or `User-assigned` when the space has none.
+- **`$lookup`** returns the code (200, where a code the code system does not
+  define is a 404) with that display, `inactive = false`, and the
+  designations of the supplements in use. Not with `date`: a lookup as of a
+  date is about what the code system defined then.
+- **`$validate-code`** answers `result=true`. What a `display` that differs
+  amounts to depends on what defines the code:
+
+  | The code is defined by | A different display is |
+  |------------------------|------------------------|
+  | nothing (default display, a placeholder) | accepted; an `information` issue `Display_Name_Not_Fixed_use_Supplement` says it was not checked |
+  | a referenced supplement | a `warning`, `result=true` |
+  | a global supplement | an `error`, `result=false` (a `warning` with `lenient-display-validation`) |
+
+- **In a value set**, the code is a member of an include of all of its code
+  system and of an include that lists it, also through imported value sets,
+  less what an `exclude` takes away the same way. A filter never selects a
+  reserved code, not even `concept in`: the code has no properties and no
+  place in a hierarchy. A reserved code that is not in the value set is
+  reported as not in the value set, and no longer as an unknown code.
+- **`$expand`** lists the reserved codes the value set lists, after the codes
+  the code system defines (they count in `total`, and `offset`/`count` page
+  over them; the text `filter` looks at their code and display). When the
+  value set holds reserved codes it does not list (an include of all of the
+  code system), the expansion cannot be complete and carries the
+  `valueset-unclosed` extension with a `valueset-unclosed-reason`. A value
+  set that only uses filters is closed.
+
+Limits: a code system has at most 16 code spaces, an expression is at most
+512 characters (and must compile within the size limit of the linear-time
+`regex` engine, so no look-around or back-references), and a code longer than
+4096 characters is in no space. A space that cannot be used is ignored with a
+warning in the log; the others still apply. To decide membership the
+definition of the value set is read with the value sets it imports, at most
+32 of them and 16 deep: beyond that, or when an import is missing, a reserved
+code is treated as any code the code system does not define. `$expand`
+refuses (422 `too-costly`) a value set that lists more than 10,000 codes in
+reserved code spaces.
+
+Not covered: `$validate-code` against a value set passed inline (`valueSet`)
+or as a `tx-resource`, `$subsumes`, `$translate`, and compose filters, for
+which a reserved code is still a code the code system does not define.
 
 ### Code systems that are not case sensitive
 
