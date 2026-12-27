@@ -12,6 +12,10 @@
 //! already knows to be in the code system is not looked up, at most
 //! [`MAX_CHECKED_SYSTEMS`] code system versions and [`MAX_CHECKED_CODES`]
 //! codes are looked at, and it stops after [`MAX_REPORTED_CODES`] findings.
+//! The codes of a code system are looked up together, in whatever case they
+//! are written when the code system is not case sensitive; only a code that
+//! lookup does not find is confirmed on its own, and at most
+//! [`MAX_CONFIRMED_CODES`] are.
 //!
 //! A code in a code space the code system reserves
 //! (`codesystem-reservedCodeSpace`) is not unknown: a value set may list it.
@@ -32,6 +36,11 @@ pub(super) const MAX_CHECKED_SYSTEMS: usize = 16;
 pub(super) const MAX_CHECKED_CODES: usize = 5_000;
 /// Most unknown codes reported for one ValueSet.
 pub(super) const MAX_REPORTED_CODES: usize = 10;
+/// Most codes of one ValueSet that are confirmed one by one, with a
+/// `CodeSystem/$validate-code` each, because the store does not list them.
+/// When that many have been confirmed the check ends: what it found so far
+/// is reported, and the rest of the definition is not looked at.
+pub(super) const MAX_CONFIRMED_CODES: usize = 20;
 
 /// Most reserved code spaces of one code system that are honoured; a code
 /// system with more is not checked.
@@ -230,9 +239,11 @@ fn reserved_code_space_patterns(code_system: &Value) -> Option<Vec<Regex>> {
 ///
 /// A code system that is not stored, or whose content is not `complete`,
 /// cannot show a code to be unknown and is skipped. A code the store does
-/// not list is confirmed with `CodeSystem/$validate-code`, which knows about
-/// letter case and grammars. Storage errors end the check without findings:
-/// it adds a warning to an answer, and is no reason to fail it.
+/// not list, in any case where the code system is not case sensitive, is
+/// confirmed with `CodeSystem/$validate-code`, which knows about grammars;
+/// at most [`MAX_CONFIRMED_CODES`] codes are, and then the check ends.
+/// Storage errors end the check without findings: it adds a warning to an
+/// answer, and is no reason to fail it.
 pub(super) async fn unknown_codes<B: TerminologyBackend>(
     backend: &B,
     ctx: &TenantContext,
@@ -243,6 +254,7 @@ pub(super) async fn unknown_codes<B: TerminologyBackend>(
 ) -> Vec<UnknownCode> {
     let mut found: Vec<UnknownCode> = Vec::new();
     let mut budget = MAX_CHECKED_CODES;
+    let mut confirmations = MAX_CONFIRMED_CODES;
     for ((system, pinned), codes) in referenced_codes(value_set, only_system)
         .into_iter()
         .take(MAX_CHECKED_SYSTEMS)
@@ -292,6 +304,10 @@ pub(super) async fn unknown_codes<B: TerminologyBackend>(
             {
                 continue;
             }
+            if confirmations == 0 {
+                return found;
+            }
+            confirmations -= 1;
             let request = ValidateCodeRequest {
                 selected_value_set_id: None,
                 url: None,

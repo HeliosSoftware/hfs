@@ -1122,6 +1122,79 @@ async fn assert_unknown_codes_in_a_definition_are_reported(app: App) {
     );
 }
 
+/// The unknown-code check looks the codes of a code system up together, in
+/// whatever case they are written, and confirms one by one only what that
+/// does not find: at most 20 codes, after which it ends.
+async fn assert_unknown_code_confirmations_are_bounded(app: App) {
+    // Codes written in another case than a code system that is not case
+    // sensitive are found by the lookup: none of them is confirmed, so the
+    // unknown code after 30 of them is still reached.
+    let folding = "http://example.org/4132/confirm/cs";
+    let other_case = "http://example.org/4132/confirm/other-case";
+    let mut insensitive = code_system(
+        folding,
+        "1",
+        Value::Array(
+            (0..30)
+                .map(|n| json!({"code": format!("CODE{n}")}))
+                .collect(),
+        ),
+    );
+    insensitive["caseSensitive"] = json!(false);
+    let written: Vec<String> = (0..30).map(|n| format!("code{n}")).collect();
+    let mut listed: Vec<&str> = written.iter().map(String::as_str).collect();
+    listed.push("nope");
+
+    // A code system with a grammar accepts codes it does not list, and those
+    // are confirmed one by one. UCUM stores its atoms; a unit composed of
+    // them is valid without being listed.
+    let ucum = "http://unitsofmeasure.org";
+    let units: Vec<String> = ["m", "k", "u", "n", "d", "c"]
+        .iter()
+        .flat_map(|mass| ["m", "d", "u", "n", "c"].map(|volume| format!("{mass}g/{volume}L")))
+        .collect();
+    let within = "http://example.org/4132/confirm/within";
+    let beyond = "http://example.org/4132/confirm/beyond";
+    let composed = |url: &str, valid: usize| {
+        let mut codes: Vec<&str> = units.iter().take(valid).map(String::as_str).collect();
+        codes.push("no such unit");
+        let mut value_set = enumerating(url, ucum, &codes);
+        value_set["compose"]["include"][0]["version"] = json!("4132");
+        value_set
+    };
+    app.import(bundle(&[
+        insensitive,
+        enumerating(other_case, folding, &listed),
+        code_system(ucum, "4132", json!([{"code": "g"}, {"code": "L"}])),
+        composed(within, 19),
+        composed(beyond, 20),
+    ]))
+    .await;
+    let expand = |url: &'static str| {
+        app.post_ok(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": url}])),
+        )
+    };
+    let unknown = |response: &Value| -> Vec<String> {
+        expansion_issues(response)
+            .into_iter()
+            .map(|(_, _, _, _, text)| text)
+            .collect()
+    };
+
+    let found = unknown(&expand(other_case).await);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("'nope'"), "{found:?}");
+
+    // 19 valid units and the unknown one: 20 confirmations, the last finds it.
+    let found = unknown(&expand(within).await);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("'no such unit'"), "{found:?}");
+    // 20 valid units use the confirmations up: the 21st code is not looked at.
+    assert_eq!(unknown(&expand(beyond).await), Vec::<String>::new());
+}
+
 // ── text filter, in the language asked for ───────────────────────────────────
 
 fn expansion_parameters<'a>(response: &'a Value, name: &str) -> Vec<&'a Value> {
@@ -1527,6 +1600,7 @@ on_both_stores! {
     assert_unknown_system_is_not_guessed_around => unknown_system_is_not_guessed_around_sqlite, unknown_system_is_not_guessed_around_postgres;
     assert_infer_system_lookups_are_bounded => infer_system_lookups_are_bounded_sqlite, infer_system_lookups_are_bounded_postgres;
     assert_unknown_codes_in_a_definition_are_reported => unknown_codes_in_a_definition_are_reported_sqlite, unknown_codes_in_a_definition_are_reported_postgres;
+    assert_unknown_code_confirmations_are_bounded => unknown_code_confirmations_are_bounded_sqlite, unknown_code_confirmations_are_bounded_postgres;
     assert_text_filter_searches_the_language_asked_for => text_filter_searches_the_language_asked_for_sqlite, text_filter_searches_the_language_asked_for_postgres;
     assert_compose_expansion_parameters_apply => compose_expansion_parameters_apply_sqlite, compose_expansion_parameters_apply_postgres;
     assert_supplements_apply_through_imports => supplements_apply_through_imports_sqlite, supplements_apply_through_imports_postgres;

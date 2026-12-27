@@ -21,7 +21,9 @@ pub(crate) fn canonical_url(canonical: &str) -> &str {
     canonical.split('|').next().unwrap_or(canonical)
 }
 
-/// Most supplements one value set can ask for; the rest are ignored.
+/// Most supplements one value set can ask for with `useSupplement`
+/// parameters on its compose; the rest are ignored. Those it asks for with
+/// the `valueset-supplement` extension are all honoured.
 pub(crate) const MAX_VALUE_SET_SUPPLEMENTS: usize = 32;
 
 /// The supplements `value_set` asks for, as the canonicals it gives: with the
@@ -47,14 +49,22 @@ pub(crate) fn asked_for_by_value_set(value_set: &serde_json::Value) -> Vec<Strin
     let empty = Value::Null;
     let compose = value_set.get("compose").unwrap_or(&empty);
     let parameters = crate::backends::compose_parameters::texts(compose, "useSupplement");
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut asked: Vec<String> = Vec::new();
-    for canonical in extensions.chain(parameters) {
-        if canonical.is_empty() || asked.contains(&canonical) {
+    for canonical in extensions {
+        if !canonical.is_empty() && seen.insert(canonical.clone()) {
+            asked.push(canonical);
+        }
+    }
+    let mut from_compose = 0;
+    for canonical in parameters {
+        if canonical.is_empty() || !seen.insert(canonical.clone()) {
             continue;
         }
-        if asked.len() >= MAX_VALUE_SET_SUPPLEMENTS {
+        if from_compose >= MAX_VALUE_SET_SUPPLEMENTS {
             break;
         }
+        from_compose += 1;
         asked.push(canonical);
     }
     asked

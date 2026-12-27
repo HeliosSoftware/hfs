@@ -1164,6 +1164,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let resolved_cache = self.cs_resolved_meta_cache().clone();
         let system_url = system_url.to_string();
         let version = version.map(str::to_owned);
+        let asked: Vec<String> = codes.to_vec();
         let codes = serde_json::to_string(codes).map_err(|e| HtsError::Internal(e.to_string()))?;
 
         super::request_blocking(move || {
@@ -1189,7 +1190,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 .flatten();
             // The codes travel as one bound JSON array, so the statement is
             // the same text for any number of them.
-            let present = conn
+            let mut present = conn
                 .prepare_cached(
                     "SELECT code FROM concepts
                       WHERE system_id = ?1
@@ -1200,6 +1201,16 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                         .collect::<rusqlite::Result<std::collections::HashSet<String>>>()
                 })
                 .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            // A code system that is not case sensitive has a code in
+            // whatever case it is written.
+            let missing: Vec<&str> = asked
+                .iter()
+                .map(String::as_str)
+                .filter(|code| !present.contains(*code))
+                .collect();
+            present.extend(super::code_case::written_in_another_case(
+                &conn, &system_id, &missing,
+            )?);
             Ok(crate::types::CodesPresent {
                 system_known: true,
                 content,
