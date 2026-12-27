@@ -502,7 +502,7 @@ as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 - The first copy of the designations and extensions of each listed concept does not count, so a compose that gives each code once never reaches that limit.
 - With the most `validation` entries a request may have, the parameters they share may take about 268 KB together.
 
-A code system whose hierarchy has more than 200,000,000 ancestor-descendant pairs (SNOMED CT has about 20 million) gets no precomputed closure, and most hierarchy requests cannot answer without one. Importing it is refused with `422` and stores nothing: the whole bundle is refused and the answer names the code system. Creating or updating a code system with `POST` or `PUT` has a lower limit, 1,000,000 pairs, because its closure is built inside the request; a larger one is refused with `422`, nothing is stored, a previous version stays as it was, and it has to be loaded with `hts import` or `POST /import`. A load in chunks is only measured when it is finalized, once its content is stored: `POST /import?finalize=true` then answers `207` with the code system in `errors`, and `hts import` prints it and exits with `2`. Later finalizes and imports that do not write that code system again succeed; `POST /import?finalize=true` lists it in `closures_still_refused`. The server logs an error for such a code system at every startup and starts anyway; it does not measure the hierarchy again until the code system is written again or an HTS version has a higher limit. Until it is deleted or replaced by a smaller one, every request that needs its closure is refused with `422` and an OperationOutcome with code `too-costly` that names the code system, on both backends: `$expand` and `$validate-code` on `?fhir_vs=isa/<code>` or on ValueSets with an `is-a`, `descendent-of`, `is-not-a` or `generalizes` filter, and `$subsumes` on SQLite. Requests that walk the stored hierarchy instead still answer: `$subsumes` on PostgreSQL, a ValueSet on SQLite where one of the first three filters is the only one (but not a flat page of an inline `is-a` or `descendent-of`, that is `count` with `excludeNested=true`), `child-of`, ECL and `$closure`. `$lookup` and everything else about the code system work as usual.
+<a id="hierarchy-closure-limit"></a>A code system whose hierarchy has more than 200,000,000 ancestor-descendant pairs (SNOMED CT has about 20 million) gets no precomputed closure, and most hierarchy requests cannot answer without one. Importing it is refused with `422` and stores nothing: the whole bundle is refused and the answer names the code system. Creating or updating a code system with `POST` or `PUT` has a lower limit, 1,000,000 pairs, because its closure is built inside the request; a larger one is refused with `422`, nothing is stored, a previous version stays as it was, and it has to be loaded with `hts import` or `POST /import`. A load in chunks is only measured when it is finalized, once its content is stored: `POST /import?finalize=true` then answers `207` with the code system in `errors`, and `hts import` prints it and exits with `2`. Later finalizes and imports that do not write that code system again succeed; `POST /import?finalize=true` lists it in `closures_still_refused`. The server logs an error for such a code system at every startup and starts anyway; it does not measure the hierarchy again until the code system is written again or an HTS version has a higher limit. At a startup, and when a load is finalized, a code system that was written with `POST` or `PUT` is held to the 1,000,000 of those requests, so one that an earlier HTS version stored without reading the hierarchy in its properties is refused there too (see [Concept Hierarchy](#concept-hierarchy)). Until it is deleted or replaced by a smaller one, every request that needs its closure is refused with `422` and an OperationOutcome with code `too-costly` that names the code system, on both backends: `$expand` and `$validate-code` on `?fhir_vs=isa/<code>` or on ValueSets with an `is-a`, `descendent-of`, `is-not-a`, `generalizes` or `descendent-leaf` filter, and `$subsumes` on SQLite. Requests that walk the stored hierarchy instead still answer: `$subsumes` on PostgreSQL, a ValueSet on SQLite where one of the first three filters is the only one (but not a flat page of an inline `is-a` or `descendent-of`, that is `count` with `excludeNested=true`), `child-of`, ECL and `$closure`. `$lookup` and everything else about the code system work as usual.
 
 At most 16 batches (`POST /` and `$batch-validate-code` together) run at once; `HTS_BATCH_SLOTS` changes the number, up to 256. A request waits up to 5 s for a slot, once its body has arrived and before it is parsed, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. At most 4 times `HTS_BATCH_SLOTS` requests wait (64 by default); one beyond that gets the same `503` at once.
 
@@ -1558,9 +1558,12 @@ A property is a parent or child property when the code system declares it
 (`CodeSystem.property`) with the uri
 `http://hl7.org/fhir/concept-properties#parent` or `…#child`, under whatever
 code: the HL7 v3 code systems name theirs `subsumedBy`. A property whose code
-is literally `parent` or `child` counts too, declared or not, unless the code
-system declares that code with the uri of the other one. Only values of type
-`code` state an edge.
+is literally `parent` or `child` counts too when the code system does not
+declare it. A `child` code that is declared with any other uri is another
+property and states no edge. A `parent` code that is declared with another
+uri still states the parent, as in earlier releases, unless that uri is the
+child one (#4287 is about treating it as `child` is treated). Only values of
+type `code` state an edge.
 
 - A concept may have several parents, by any mix of the three ways. Everything
   that reads the hierarchy follows every parent.
@@ -1571,7 +1574,9 @@ system declares that code with the uri of the other one. Only values of type
   is never its own `descendent-of`.
 - In a code system that is not case sensitive (`caseSensitive` absent or
   `false`), a property value that is no code as written names the concept
-  whose code is the same ignoring case.
+  whose code is the same ignoring case. When several codes are, it names
+  none of them, as for a code in a request (see
+  [Code systems that are not case sensitive](#code-systems-that-are-not-case-sensitive)).
 - A concept of a code system without any hierarchy is within itself: `is-a X`
   selects `X`, `is-not-a X` everything else.
 
@@ -1599,7 +1604,43 @@ system that has no such property (SNOMED CT, LOINC, RxNorm) is not read; and
 a closure is built for each code system that has none. Both steps are
 transactions that leave nothing behind when interrupted, each is logged with
 the time it took, and on PostgreSQL servers starting together do them one
-after the other: the second finds the work done.
+after the other: the second finds the work done. The server does not listen
+until both are done.
+
+What that first start costs is set by the closures it builds. A closure has
+one row for every pair of a concept and one of its ancestors, and one for
+each concept with itself, so its size follows from the shape of the
+hierarchy and not from the size of the code system:
+
+| Code system | Concepts | Closure rows | Closure stored | Built in |
+|---|---|---|---|---|
+| Flat, 5,000,000 concepts | 5,000,000 | 5,000,000 | 0.8 GB | 8 s |
+| Two parents per concept, 6 levels | 1,111,110 | 18,956,910 | 2.5 GB | 72 s |
+| One chain, each concept under the one before | 6,000 | 18,003,000 | 2.7 GB | 38 s |
+| The same chain, twice as long | 12,000 | 72,006,000 | 11.2 GB | 232 s |
+
+The times are those of the first start after an upgrade on SQLite, on one
+developer machine, release build; a later start takes as long as before the
+upgrade. SNOMED CT, with about 20 million rows, is not in the table because
+its closure was built when it was imported and is not built again. A row
+takes 130 to 160 bytes with its indexes, and
+while a closure is written SQLite's write-ahead log can grow by as much
+again, so allow twice the size on disk for that start. A flat code system
+costs a row per concept; the cost of a hierarchy grows with its depth and
+with the number of parents per concept.
+
+The [limit on a closure](#hierarchy-closure-limit) applies to this step as to
+a write. A stored code system that was loaded with `hts import` or
+`POST /import` and whose properties state a hierarchy of more than 200,000,000
+pairs gets its edges and no closure. One that was written with `POST` or `PUT`
+is held to the limit of those requests, 1,000,000 pairs, so a resource that an
+earlier release accepted without reading its hierarchy cannot hold up a start:
+it is measured, which takes well under a second, and not built. In both cases
+the server logs an error that names the code system and starts, later starts
+do not measure it again, and the requests that need its closure are refused as
+described there; the code system keeps the closure rows it had, which nothing
+reads while it is refused. Importing it again with `hts import` or
+`POST /import` builds the closure under the higher limit.
 
 ### Translate a Code
 
