@@ -2138,9 +2138,10 @@ async fn editor_render_replaces_the_rows_of_a_document_past_its_path_budget() {
 /// resource still gets its rows.
 #[tokio::test]
 async fn editor_render_replaces_the_rows_of_a_document_past_its_budget() {
-    for doc in [
-        patient_past_the_node_budget(),
-        patient_past_the_render_budget(),
+    // Each empty contact is an error (#3973); the names are all valid.
+    for (doc, errors) in [
+        (patient_past_the_node_budget(), 0),
+        (patient_past_the_render_budget(), 4_000),
     ] {
         let doc = doc.to_string();
         for pane in ["", "form"] {
@@ -2150,7 +2151,7 @@ async fn editor_render_replaces_the_rows_of_a_document_past_its_budget() {
             assert_too_large_for_the_form(&body, doc.len());
             // What the editor scripts need to mount, mirror and save.
             assert!(body.contains("id=\"editor-form\""));
-            assert!(body.contains("data-error-count=\"0\""));
+            assert!(body.contains(&format!("data-error-count=\"{errors}\"")));
             assert!(body.contains("id=\"editor-doc\""));
             assert!(body.contains("id=\"editor-pretty\""));
             assert_eq!(body.contains("id=\"editor-source\""), pane.is_empty());
@@ -2169,6 +2170,8 @@ async fn editor_render_replaces_the_rows_of_a_document_past_its_budget() {
         assert_eq!(status, StatusCode::OK);
         assert!(!body.contains("data-editor-too-large"));
         assert!(body.contains(" data-path=\""));
+        // An item added but not filled in yet holds Save back (#3973).
+        assert!(body.contains("data-error-count=\"1\""));
     }
 }
 

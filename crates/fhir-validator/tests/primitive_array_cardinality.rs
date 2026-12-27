@@ -1,5 +1,5 @@
 //! Issue #3971: `min`/`max` on a primitive array count every position that
-//! has a value or a non-null `_element` sidecar item. Extra sidecar
+//! has a value or an `_element` sidecar item with content. Extra sidecar
 //! positions beyond the value array are elements.
 
 use helios_fhir::FhirVersion;
@@ -135,6 +135,33 @@ fn a_sidecar_item_fills_min_when_the_value_array_is_short() {
         cardinality_at(&found, ErrorKind::Max).is_empty(),
         "{found:?}"
     );
+}
+
+/// #3973: a sidecar item without content is not an element, so it neither
+/// fills `min` nor exceeds `max`.
+#[test]
+fn sidecar_items_without_content_do_not_count() {
+    let validator = given_bounds();
+    for empty in [json!({}), json!({ "extension": [] })] {
+        let short = errors(
+            &validator,
+            GIVEN_BOUNDS,
+            patient_with_given(json!({ "given": ["a"], "_given": [null, empty] })),
+        );
+        let min = cardinality_at(&short, ErrorKind::Min);
+        assert_eq!(min.len(), 1, "{short:?}");
+        assert_eq!(min[0].2, "expected 2 > 1");
+
+        let full = errors(
+            &validator,
+            GIVEN_BOUNDS,
+            patient_with_given(json!({
+                "given": ["a", "b", "c"],
+                "_given": [null, null, null, empty]
+            })),
+        );
+        assert!(cardinality_at(&full, ErrorKind::Max).is_empty(), "{full:?}");
+    }
 }
 
 #[test]
