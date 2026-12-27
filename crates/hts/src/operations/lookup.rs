@@ -39,7 +39,7 @@ use crate::error::HtsError;
 use crate::language::requested_languages;
 use crate::state::{AppState, CacheEpoch, LookupHandlerCache, NotFoundCache};
 use crate::traits::{SupplementInfo, TerminologyBackend};
-use crate::types::{DesignationValue, LookupRequest, ResourceIdentity};
+use crate::types::{DesignationValue, LookupRequest, PropertyValue, ResourceIdentity};
 
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
@@ -386,6 +386,15 @@ async fn process_lookup_inner<B: TerminologyBackend>(
     // Both backends always set it, so there is no falling back to
     // `resp.display`, which may be a translation.
     let own_display = resp.default_display.clone();
+    // A designation that states no language is in the language of the code
+    // system, as the display is.
+    if let Some(lang) = cs_language.as_deref() {
+        for designation in &mut resp.designations {
+            if designation.language.is_none() {
+                designation.language = Some(lang.to_string());
+            }
+        }
+    }
     if let (Some(lang), Some(disp)) = (cs_language.as_deref(), own_display) {
         let already = resp
             .designations
@@ -566,22 +575,52 @@ async fn process_lookup_inner<B: TerminologyBackend>(
         parameter.push(json!({"name": "display", "valueString": display}));
     }
 
+    // What `property` asks for beside the properties of the concept. With no
+    // `property` the server chooses, and returns the definition and the
+    // designations; `*` asks for everything; a list asks for what it names,
+    // and a name the server does not know is ignored.
+    let requested_properties = collect_str_params(&params, "property");
+    let asks_everything = requested_properties.iter().any(|p| p == "*");
+    let asks = |name: &str| {
+        requested_properties.is_empty()
+            || asks_everything
+            || requested_properties.iter().any(|p| p == name)
+    };
+
     // Top-level concept definition (free-form text from concepts.definition).
-    if let Some(def) = resp.definition {
+    if let Some(def) = resp.definition.filter(|_| asks("definition")) {
         parameter.push(json!({"name": "definition", "valueString": def}));
     }
 
     // Echo back the system + code so the IG fixtures can confirm what we
-    // looked up; also surface `abstract` from the notSelectable property
-    // when set.
+    // looked up.
     parameter.push(json!({"name": "system", "valueUri": system}));
     parameter.push(json!({"name": "code", "valueCode": code}));
-    if resp
-        .properties
-        .iter()
-        .any(|p| p.code == "notSelectable" && p.value == "true")
-    {
-        parameter.push(json!({"name": "abstract", "valueBoolean": true}));
+
+    // A concept that is not selectable always says so, with `abstract` and
+    // the `notSelectable` property, whatever was asked for. One that is
+    // selectable says so when asked: by `*`, or by name.
+    let has_not_selectable = resp.properties.iter().any(|p| p.code == "notSelectable");
+    let not_selectable = resp.not_selectable
+        || resp
+            .properties
+            .iter()
+            .any(|p| p.code == "notSelectable" && p.value == "true");
+    let asked_for_selectable = !requested_properties.is_empty()
+        && (asks_everything
+            || requested_properties
+                .iter()
+                .any(|p| p == "notSelectable" || p == "abstract"));
+    if not_selectable || asked_for_selectable {
+        parameter.push(json!({"name": "abstract", "valueBoolean": not_selectable}));
+        if !has_not_selectable {
+            resp.properties.push(PropertyValue {
+                code: "notSelectable".into(),
+                value_type: "boolean".into(),
+                value: not_selectable.to_string(),
+                description: None,
+            });
+        }
     }
 
     for prop in resp.properties {
@@ -593,6 +632,9 @@ async fn process_lookup_inner<B: TerminologyBackend>(
         parameter.push(json!({"name": "property", "part": parts}));
     }
 
+    if !asks("designation") {
+        resp.designations.clear();
+    }
     for desig in resp.designations {
         let mut parts: Vec<Value> = vec![];
 

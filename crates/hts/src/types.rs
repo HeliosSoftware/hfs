@@ -101,6 +101,11 @@ pub struct LookupResponse {
     pub definition: Option<String>,
     pub properties: Vec<PropertyValue>,
     pub designations: Vec<DesignationValue>,
+    /// Whether the concept is not selectable (abstract): it has the
+    /// `notSelectable` property with the value true. Known whether or not
+    /// `properties` was asked to hold that property.
+    #[serde(default)]
+    pub not_selectable: bool,
 }
 
 // ─── $validate-code ───────────────────────────────────────────────────────────

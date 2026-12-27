@@ -217,6 +217,11 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             let related = fetch_related_designations(&client, &system_id, &req.code).await?;
             crate::language::localise_related_descriptions(&mut synth_props, &requested, &related);
         }
+        // Read before `property` narrows what is returned: a concept that
+        // is not selectable is always reported as such.
+        let not_selectable = stored_props
+            .iter()
+            .any(|p| p.code == "notSelectable" && p.value == "true");
         let properties = if want_all {
             let mut out = stored_props;
             out.extend(synth_props);
@@ -303,6 +308,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             definition,
             properties,
             designations,
+            not_selectable,
         };
         // Populate the response cache so the warm path can return it directly.
         if let Some(k) = cache_key {

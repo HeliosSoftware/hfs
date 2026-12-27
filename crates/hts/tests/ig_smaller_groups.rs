@@ -254,6 +254,109 @@ async fn assert_circular_references_are_refused(app: App) {
     assert!(found[0].4.contains("#x, #y, #x"), "{outcome}");
 }
 
+// ── $lookup ──────────────────────────────────────────────────────────────────
+
+fn lookup_names(response: &Value) -> Vec<String> {
+    response["parameter"]
+        .as_array()
+        .expect("Parameters")
+        .iter()
+        .map(|p| {
+            let name = p["name"].as_str().unwrap_or_default();
+            match p["part"][0]["valueCode"].as_str() {
+                Some(code) if name == "property" => format!("property:{code}"),
+                _ => name.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// `$lookup` returns what `property` asks for: definition and designations
+/// only when asked for (or when nothing is asked for), and `abstract`
+/// with the `notSelectable` property of a concept that is not selectable.
+async fn assert_lookup_returns_what_is_asked_for(app: App) {
+    let system = "http://example.org/4132/lookup/cs";
+    let mut cs = code_system(
+        system,
+        "1",
+        json!([
+            {"code": "a", "display": "A", "definition": "The letter A",
+             "designation": [{"value": "Ah"}]},
+            {"code": "g", "display": "Group",
+             "property": [{"code": "notSelectable", "valueBoolean": true}]}
+        ]),
+    );
+    cs["language"] = json!("en");
+    cs["property"] = json!([{"code": "notSelectable", "type": "boolean"}]);
+    app.import(bundle(&[cs])).await;
+
+    let lookup = |code: &'static str, properties: &'static [&'static str]| {
+        let app = &app;
+        async move {
+            let mut entries = vec![
+                json!({"name": "system", "valueUri": system}),
+                json!({"name": "code", "valueCode": code}),
+            ];
+            entries.extend(
+                properties
+                    .iter()
+                    .map(|p| json!({"name": "property", "valueCode": p})),
+            );
+            app.post_ok("/CodeSystem/$lookup", parameters(Value::Array(entries)))
+                .await
+        }
+    };
+
+    // Nothing asked for: everything, and the designation is in the code
+    // system's language.
+    let all = lookup("a", &[]).await;
+    let names = lookup_names(&all);
+    assert!(names.contains(&"definition".to_string()), "{all}");
+    assert!(names.contains(&"designation".to_string()), "{all}");
+    let designation = all["parameter"]
+        .as_array()
+        .expect("parameters")
+        .iter()
+        .find(|p| p["name"] == "designation")
+        .expect("designation");
+    assert!(
+        designation["part"]
+            .as_array()
+            .expect("parts")
+            .iter()
+            .any(|part| part["name"] == "language" && part["valueCode"] == "en"),
+        "{all}"
+    );
+
+    // A property that the code system does not have: neither definition nor
+    // designations come back in its place.
+    let other = lookup("a", &["unknown-property"]).await;
+    let names = lookup_names(&other);
+    assert!(!names.contains(&"definition".to_string()), "{other}");
+    assert!(!names.contains(&"designation".to_string()), "{other}");
+    assert_eq!(value(&other, "display"), Some(&json!("A")), "{other}");
+
+    let asked = lookup("a", &["definition", "designation"]).await;
+    let names = lookup_names(&asked);
+    assert!(names.contains(&"definition".to_string()), "{asked}");
+    assert!(names.contains(&"designation".to_string()), "{asked}");
+
+    // A concept that is not selectable says so, whatever is asked for.
+    for properties in [&[][..], &["unknown-property"][..]] {
+        let group = lookup("g", properties).await;
+        assert_eq!(value(&group, "abstract"), Some(&json!(true)), "{group}");
+        assert!(
+            lookup_names(&group).contains(&"property:notSelectable".to_string()),
+            "{group}"
+        );
+    }
+    // A selectable one only when asked.
+    let plain = lookup("a", &["unknown-property"]).await;
+    assert!(value(&plain, "abstract").is_none(), "{plain}");
+    let asked = lookup("a", &["notSelectable"]).await;
+    assert_eq!(value(&asked, "abstract"), Some(&json!(false)), "{asked}");
+}
+
 // ── draft content, and codings outside the value set ─────────────────────────
 
 /// A draft code system used from an active value set is reported with the
@@ -346,5 +449,6 @@ macro_rules! on_both_stores {
 on_both_stores! {
     assert_invalid_regex_is_named => invalid_regex_is_named_sqlite, invalid_regex_is_named_postgres;
     assert_circular_references_are_refused => circular_references_are_refused_sqlite, circular_references_are_refused_postgres;
+    assert_lookup_returns_what_is_asked_for => lookup_returns_what_is_asked_for_sqlite, lookup_returns_what_is_asked_for_postgres;
     assert_draft_is_relative_to_the_value_set => draft_is_relative_to_the_value_set_sqlite, draft_is_relative_to_the_value_set_postgres;
 }
