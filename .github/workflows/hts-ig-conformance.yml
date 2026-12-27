@@ -191,9 +191,9 @@ jobs:
       # of those bake in terminology content that only tx.fhir.org has loaded
       # server-side — content the IG itself does not ship as a fixture and the
       # request body does not carry. No server lacking that private content
-      # can reproduce the expected response, so we exclude them from the gate
-      # (same spirit as the ConceptMap-novs.json fixture skip). The validator
-      # still runs them; we just don't count them as failures here.
+      # can reproduce the expected response, so we exclude them from the gate.
+      # The validator still runs them; we just don't count them as failures
+      # here.
       #
       # Format: one `suite/test` name per line (matches report.json .test[].name).
       # Blank lines and `#` comments are ignored. Keep each entry's rationale
@@ -490,13 +490,10 @@ jobs:
           for suite in cases.get('suites', []) or []:
               for rel in suite.get('setup', []) or []:
                   paths.add(os.path.join(base, rel))
-          # Skip ConceptMap-novs.json — it shares a `url=.../ConceptMap/full`
-          # with ConceptMap-full.json, and our schema does INSERT-OR-REPLACE
-          # on (url) which causes the second file to wipe the first's
-          # element rows via CASCADE. Picking `-full` consistently keeps
-          # the translate/translate-1 test fixture in place.
-          paths = {p for p in paths
-                   if os.path.basename(p) != 'ConceptMap-novs.json'}
+          # Every setup file is imported. ConceptMap-novs.json used to be
+          # left out because it shared its URL with ConceptMap-full.json; it
+          # has had a URL of its own (`.../ConceptMap/novs`) since, and
+          # `translate/translate-map-no-group` names it.
           # Sort for deterministic import order. Without this, iteration
           # order varies across runners, and same-URL-different-version pairs
           # (e.g. codesystem-version-1.json + -2.json) silently flip which one

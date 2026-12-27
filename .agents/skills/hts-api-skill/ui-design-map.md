@@ -151,10 +151,10 @@ Framework conventions (Askama layout, HxRequest, i18n) are in
 |---|---|
 | Route | `POST /ui/hts/concept-maps/{id}/translate` |
 | HTS calls | `POST /ConceptMap/{id}/$translate` or `POST /ConceptMap/$translate` |
-| Inputs | Map source (canonical / id), forward/reverse toggle, source input-mode (`code`+`system` / `Coding` / `CodeableConcept`), target constraints (`targetCode` for reverse, `targetSystem`, `source`, `target`), `date` |
-| Output | `Parameters`: repeatable `match` groups, each with `concept`, R4/R4B `equivalence` **or** R5/R6 `relationship`, `originMap` (forward) / `source` (reverse); trailing `result` |
+| Inputs | Map source (canonical / id), forward/reverse toggle, source input-mode (`code`+`system` / `Coding` / `CodeableConcept`), target constraints (`targetCode` for reverse, `targetSystem`, `source`, `target`), `date`. Reverse is sent as `targetCode` (+ `targetSystem`) and never as `reverse`, which an R5/R6 HTS refuses |
+| Output | `Parameters`: `result`, optional `message`, repeatable `match` groups, each with `concept` (or `noMap`), R4/R4B `equivalence` **or** R5/R6 `relationship`, `originMap` as `url\|version` (R4/R4B repeat it as `source`) and `sourceConcept`; then optional `error`, `used-conceptmap`, and `issues` (an OperationOutcome saying why the named map gives no translation). In a reverse translation `concept` is the target asked for and `sourceConcept` the answer |
 | Fragment | `partials/hts-translate-matches.html` — match grid with columns `code`, `system`, `display`, `equivalence`/`relationship`, `origin` |
-| Edge cases | Version-of-ConceptMap, dependency, and lowercase `targetsystem` are **not** accepted — do not add form fields; no matches returns HTTP 200 with `result=false`; equivalence vs. relationship column depends on compiled FHIR version — read from response, do not assume |
+| Edge cases | `dependency` is accepted and ignored — do not add a form field; no matches returns HTTP 200 with `result=false`, and so does a map HTS does not hold (reason in `issues`); equivalence vs. relationship column depends on compiled FHIR version — read from response, do not assume |
 
 ## 9. ConceptMap `$closure` — `/ui/hts/concept-maps/closure`
 

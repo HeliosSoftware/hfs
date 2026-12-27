@@ -9,7 +9,8 @@ use helios_persistence::tenant::TenantContext;
 
 use crate::error::HtsError;
 use crate::types::{
-    ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest, TranslateResponse,
+    ClosureRequest, ClosureResponse, MapGroupQuery, ResourceSearchQuery, StoredMap,
+    StoredMapElement, TranslateRequest, TranslateResponse,
 };
 
 /// Operations on FHIR ConceptMap resources.
@@ -34,14 +35,71 @@ pub trait ConceptMapOperations: Send + Sync {
 
     /// Translate a code from one system to another using a ConceptMap.
     ///
-    /// If `url` is provided, only that ConceptMap is consulted; otherwise all
-    /// stored maps are searched.  Returns `result = false` (not an error) when
-    /// no mapping exists.
+    /// If `url` is provided, only that ConceptMap is consulted; otherwise the
+    /// stored maps that go from the concept's code system are.  Returns
+    /// `result = false` (not an error) when no mapping exists, a named map
+    /// that is not stored included.
+    ///
+    /// Implementations answer through [`crate::translate_engine::translate`],
+    /// which is where the rules of the operation live; a backend supplies
+    /// the two reads below.
     async fn translate(
         &self,
         ctx: &TenantContext,
         req: TranslateRequest,
     ) -> Result<TranslateResponse, HtsError>;
+
+    /// Answer every request of `requests`, which are the codings of one
+    /// `$translate` call, in order.
+    ///
+    /// Implementations answer through
+    /// [`crate::translate_engine::translate_all`], so the codings share what
+    /// was read and the budgets of the engine, which are the call's.
+    async fn translate_all(
+        &self,
+        ctx: &TenantContext,
+        requests: Vec<TranslateRequest>,
+    ) -> Result<Vec<TranslateResponse>, HtsError>;
+
+    /// Those of `urls` (value set URLs without a version) that
+    /// `ValueSet/$validate-code` can resolve from what is stored: the URL of
+    /// a stored value set, or the `valueSet` of a stored code system (its
+    /// implicit value set of all codes). One statement.
+    ///
+    /// `$translate` asks this when a concept meets many maps with a scope,
+    /// so that a scope whose lookup can only fail is not looked up. It has
+    /// to cover every value set the backend's `validate_code` resolves
+    /// from a stored row: a URL it leaves out is taken as not evaluable.
+    /// The forms that need no stored row (`?fhir_vs`, the mimetypes value
+    /// set) are not asked about; the engine always looks those up.
+    async fn value_sets_resolvable(
+        &self,
+        ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<Vec<String>, HtsError>;
+
+    /// The stored maps `$translate` may use for `query`, with their groups,
+    /// ordered by URL: one indexed statement. A map operations refuse to use
+    /// (see [`crate::modifiers`]) is left out. A map named by URL comes back
+    /// with all its groups, even when it has none.
+    async fn translate_maps(
+        &self,
+        ctx: &TenantContext,
+        query: MapGroupQuery,
+    ) -> Result<Vec<StoredMap>, HtsError>;
+
+    /// The element rows for `code` in `system`, in the order the maps list
+    /// them: one indexed statement, whatever the number of rows. `reverse`
+    /// matches the target side instead of the source side. `map_id` limits
+    /// the rows to one map.
+    async fn translate_elements(
+        &self,
+        ctx: &TenantContext,
+        system: &str,
+        code: &str,
+        reverse: bool,
+        map_id: Option<&str>,
+    ) -> Result<Vec<StoredMapElement>, HtsError>;
 
     /// Answer one call on a named closure table the backend stores:
     /// initialise it, add concepts to it, resynchronise from a version, or
