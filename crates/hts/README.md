@@ -492,11 +492,13 @@ Limits, all fixed: a request may carry at most 1000 `concept` parameters, whose 
 
 At most 8 answers are built at once, on either backend. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. A request refused for a malformed body does not take a slot.
 
-<a id="request-work-limits"></a>A small request can ask for far more work than its size suggests. Three more fixed limits bound that; past any of them the request is refused with `422` and an OperationOutcome with code `too-costly`:
+<a id="request-work-limits"></a>A small request can ask for far more work than its size suggests. Five more fixed limits bound that; past any of them the request is refused with `422` and an OperationOutcome with code `too-costly`:
 
 - Expanding one ValueSet compose may gather at most 3,000,000 codes, counted over every `include`, `exclude` and `valueSet` entry, the nested ones included. A `valueSet` reference repeated within one compose is expanded once: its codes count when they are gathered, and again for each further clause that uses it. Resolving a reference and reading a large compose count too, as a few hundred codes at most in ordinary use. The hierarchy terms of one compose are limited to 1024 on either backend.
 - `$expand` repeats at most 64 MiB of `compose.include[].concept[]` designations and extensions on the expansion. The first copy of each listed concept does not count, so a compose that gives each code once never reaches the limit.
 - In `$batch-validate-code` and in the validation of a CodeableConcept, the number of `validation` entries (or codings) times the size of the parameters they all share may be at most 256 MiB. With 1 KiB of shared parameters that is 262,144 codes. The number of `validation` entries, or of `entry` elements in a batch Bundle, has no limit of its own.
+- A `codeableConcept` given to `$validate-code` may carry at most 100 codings. Every coding is validated and reported on its own, so the answer grows with their number. The limit applies to `CodeSystem/$validate-code` and `ValueSet/$validate-code` (by `url`, by id or with an inline `valueSet`), to each `validation` entry of `$batch-validate-code` and to each such entry of a batch Bundle; an entry over the limit is refused by itself and the other entries are answered. It is checked before any coding is read.
+- The CodeableConcepts of one request may carry at most 5,000 codings between them: over all the `validation` entries of one `$batch-validate-code`, or all the `$validate-code` entries of one batch or transaction Bundle. That is 1,000 entries of five codings each, or 50 CodeableConcepts of 100. A request over the total is refused as a whole, before any entry is answered, as it is for the limit above this one on shared parameters. Entries that carry a `code` or a `coding` do not count, and their number has no limit of its own.
 
 Request bodies sent with `Content-Encoding: gzip` (also `deflate`, `br`,
 `zstd`) are decompressed transparently; unsupported encodings are rejected
@@ -912,8 +914,9 @@ curl -X POST http://localhost:8090/ \
         "resource": {
           "resourceType": "Parameters",
           "parameter": [
-            {"name": "url",  "valueUri":  "http://hl7.org/fhir/ValueSet/observation-codes"},
-            {"name": "code", "valueCode": "718-7"}
+            {"name": "url",    "valueUri":  "http://hl7.org/fhir/ValueSet/observation-codes"},
+            {"name": "system", "valueUri":  "http://loinc.org"},
+            {"name": "code",   "valueCode": "718-7"}
           ]
         }
       }
@@ -1041,6 +1044,79 @@ A display that matches a designation marked withdrawn or deprecated (the
 longer a correct display. It is reported as a `display-comment` issue that
 names the status and the correct display: an `error` with `result=false`, or
 a `warning` with `lenient-display-validation`.
+
+#### What cannot be validated, and unknown code systems
+
+`$validate-code` separates a request it cannot act on (HTTP 4xx and an
+OperationOutcome) from content it can report on (HTTP 200, `result=false` and
+`issues`). The rules are the same for `CodeSystem/$validate-code`,
+`ValueSet/$validate-code` (by `url`, by id, or with an inline `valueSet`), for
+`GET` and `POST`, and for each entry of `$batch-validate-code`.
+
+| Request | Answer |
+|---|---|
+| `code` and no code system (`CodeSystem/$validate-code` without `url` or `system`) | 400 |
+| `code` against a value set, without `system` and without `inferSystem=true` | 400 |
+| `coding` without a `code`, or without a `system` (the `url` of the request and `inferSystem` do not stand in for it) | 200, `result=false`, a `warning` issue (`invalid` / `invalid-data`) |
+| `codeableConcept` with no coding that has both a system and a code (text only, say) | 200, `result=false` |
+| `codeableConcept` with more than 100 codings | 422 `too-costly` (see [request work limits](#request-work-limits)) |
+| `code` with an empty `system` | as without `system` |
+| a coding of a `codeableConcept` with no system or no code, next to usable ones | the others are validated; a `warning` issue names the coding |
+
+Every code system of a CodeableConcept that the server does not have is
+reported, at the `system` of its coding (`CodeableConcept.coding[n].system`):
+
+- Another coding is valid: `result=true`, and the unknown system is a
+  `warning`.
+- No coding is valid: `result=false`. An unknown system that may be the reason
+  is returned as `x-caused-by-unknown-system`. When the result would be false
+  anyway (a coding of a known system was not valid, or the value set does not
+  include the unknown system), it is returned as `x-unknown-system`. Both
+  parameters repeat, once for each system.
+
+Against code systems, a CodeableConcept is valid when one of its codings is
+valid in its own code system; the code, system and display of the answer are
+those of the first valid coding.
+
+A code system that sets `versionNeeded` gets a `warning`
+(`CODESYSTEM_VERSION_NEEDED`) for a code that names no version; the result is
+not changed by it.
+
+#### Code system versions
+
+The version of a code system that a code is validated in, or that an expansion
+is made from, is chosen in this order: `force-system-version`, the version the
+request names for the code (`Coding.version`, `version`, `systemVersion`), the
+version the value set pins (`compose.include.version`), `system-version`, and
+the server's default (the newest release it has).
+
+- `system-version` or `force-system-version` given twice with one version for a
+  code system counts once. Two different versions for one code system are
+  refused: HTTP 400, issue code `exception`, `tx-issue-type` `version-error`,
+  message id `SYSTEM_VERSION_MULTIPLE_DEFAULT` or
+  `SYSTEM_VERSION_MULTIPLE_OVERRIDE`.
+- `check-system-version` never chooses the version. The version is chosen as if
+  the parameter was not there and then checked: a version that does not match
+  is an `error` issue `VALUESET_VERSION_CHECK` (`result=false` on
+  `$validate-code`, HTTP 4xx on `$expand`). An expansion does not list
+  `check-system-version` in `expansion.parameter`.
+  `CodeSystem/$validate-code` checks the same way.
+- The clauses of a compose are a union. When a clause pins a code system
+  version the server does not have, a code that another clause selects is
+  still in the value set (`result=true`). A code that no other clause selects
+  cannot be decided: `result=false`, `UNKNOWN_CODESYSTEM_VERSION`, once for
+  each version and not for each clause, and `x-caused-by-unknown-system` with
+  `system|version`. No `version` parameter is returned in that case, since no
+  version was validated against; a code the code system does not have at all
+  is reported as `Unknown_Code_in_Version` as well. The same holds when the
+  clause is in an imported value set. (`$expand` of such a value set is still
+  refused.)
+- An `exclude` that names a version takes its codes out of that version only.
+  A value set that includes versions 1.0.0 and 1.2.0 of a code system and
+  excludes a code in 1.0.0 still has that code in 1.2.0.
+- A code with no version that is not in the value set is looked up in the
+  version the value set takes its codes of that system from, when that is one
+  version; `Unknown_Code_in_Version` then names that version.
 
 ### CodeSystem supplements
 

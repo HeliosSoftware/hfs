@@ -31,6 +31,8 @@ The `indexing` (`$reindex`) suite was removed. Recover it from git history if ne
 
 On the Elasticsearch legs the rows `↳ search indexing (seconds)` read `(= ingest)`: the index was built while ingesting, so the value is the ingest time, not a separate rebuild.
 
+`⚠` on a suite's cells means the shared Docker host was contended while that suite ran on that leg, or a backend container died. The rule is in `host_contention.py` (shared by `compare_legs.py` and `report_html.py`): less than 1,024 MB free in the suite's start or end reading of `host-contention.txt`, or 10 or more containers added between the two; on the `postgres` leg also crud above 3 ms per call. The reasons are in the Leg health table. Do not read such a cell as a regression, and no best is marked in its row.
+
 ## Report outputs
 
 Each run produces, in this order:

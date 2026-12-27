@@ -97,11 +97,35 @@ pub(crate) fn reindex_definition() -> Value {
         "parameter": [
             {
                 "name": "clearExisting", "use": "in", "min": 0, "max": "1", "type": "boolean",
-                "documentation": "Clear each index before rebuilding it. Defaults to false, which overwrites entries in place; a resource deleted from the primary since the last index keeps its stale entry unless this is set."
+                "documentation": "Rebuild the scope, then drop the index entries of resources the primary no longer holds. The index is not emptied first. Defaults to false, which overwrites entries in place; a resource deleted from the primary since the last index keeps its stale entry unless this is set."
+            },
+            {
+                "name": "clearOnly", "use": "in", "min": 0, "max": "1", "type": "boolean",
+                "documentation": "Empty the scope's index entries and do not rebuild them. The scope stays unsearchable until a later rebuild."
+            },
+            {
+                "name": "metadataOnly", "use": "in", "min": 0, "max": "1", "type": "boolean",
+                "documentation": "Recompute only per-resource search metadata and leave the search index untouched. MongoDB only; 501 elsewhere."
+            },
+            {
+                "name": "skipExistingMetadata", "use": "in", "min": 0, "max": "1", "type": "boolean",
+                "documentation": "With metadataOnly, leave alone resources whose metadata is already current."
             },
             {
                 "name": "batchSize", "use": "in", "min": 0, "max": "1", "type": "integer",
-                "documentation": "Resources read and rewritten per page. Defaults to 100."
+                "documentation": "Resources read and rewritten per page. Defaults to 100; capped at 10,000."
+            },
+            {
+                "name": "idStart", "use": "in", "min": 0, "max": "1", "type": "string",
+                "documentation": "First resource id to reindex (included), compared as a string. Type level only; 501 on a backend without id ranges."
+            },
+            {
+                "name": "idEnd", "use": "in", "min": 0, "max": "1", "type": "string",
+                "documentation": "Resource id where the run stops (not included), compared as a string. Type level only; 501 on a backend without id ranges."
+            },
+            {
+                "name": "updatedSince", "use": "in", "min": 0, "max": "1", "type": "instant",
+                "documentation": "Rebuild only resources stored or updated at or after this instant. 501 on a backend without a time index."
             },
             {
                 "name": "jobId", "use": "out", "min": 1, "max": "1", "type": "string",
@@ -303,13 +327,14 @@ mod tests {
             "no HL7 counterpart to subset — unlike the SQL on FHIR pair"
         );
 
-        // The in-parameters are exactly the two the kick-off handler reads; an
-        // OperationDefinition that named others would advertise support that
-        // does not exist.
-        let names = param_names(&d);
-        assert!(names.contains(&"clearExisting"));
-        assert!(names.contains(&"batchSize"));
-        assert!(names.contains(&"jobId"));
+        // The in-parameters are exactly the ones the kick-off handler accepts:
+        // it answers 400 for any other name.
+        let mut names = param_names(&d);
+        names.sort_unstable();
+        let mut expected = crate::handlers::reindex::REINDEX_PARAMETERS.to_vec();
+        expected.push("jobId");
+        expected.sort_unstable();
+        assert_eq!(names, expected);
     }
 
     #[test]

@@ -211,6 +211,42 @@ class MissingInputs(unittest.TestCase):
         self.assertNotIn("T00:00:00Z", html)
         self.assertIn('D.date?fdate(D.date,true):"unknown"', html)
 
+    def test_contended_host_marks_its_suites(self):  # same rule as compare_legs.py (#1953)
+        line = "10:0%d:00Z suite=%s phase=%s host_loadavg=9.0 8.0 7.0 host_containers=%d host_mem_avail_mb=%d\n"
+        text = "".join(line % l for l in (
+            (0, "import", "start", 13, 4826), (1, "import", "end", 23, 1580),
+            (2, "crud", "start", 23, 5000), (3, "crud", "end", 23, 5000),
+            (4, "bulk-import", "start", 23, 0), (5, "bulk-import", "end", 23, 5000)))
+        _, data = self.build(lambda d: put(d, "host-contention.txt", text))
+        mk = self.leg(data)["markers"]
+        self.assertEqual((mk["import"], mk["crud"], mk["bulk"]), ("⚠", "", "⚠"))
+        self.assertEqual(self.leg(data)["checks"]["load"], [
+            "bad", "peak 9.0 · contended (import: +10 containers; bulk-import: 0 MB free)"])
+
+    def test_contended_leg_is_not_valid_in_the_verdict(self):  # #4260
+        def verdict(edit):
+            _, data = self.build(edit)
+            return data["verdict_all"]
+
+        valid = "Valid (corpus, errors, containers, ES, host contention all fine): "
+        clean = verdict(lambda d: None)
+        self.assertEqual(clean["title"], "1 of 1 legs valid")
+        self.assertTrue(clean["items"][0][1].startswith(valid))
+        self.assertNotIn("contended", json.dumps(clean))
+        v = verdict(lambda d: put(
+            d, "host-contention.txt",
+            "10:00:00Z suite=crud phase=start host_loadavg=9.0 8.0 7.0 host_containers=3 host_mem_avail_mb=0\n"))
+        self.assertEqual((v["title"], v["sev"]), ("0 of 1 legs valid", "bad"))
+        self.assertFalse([i for i in v["items"] if i[0] == "ok"])
+        self.assertIn(["bad", "Docker host contended: sqlite (crud: 0 MB free); do not compare these suites."], v["items"])
+
+    def test_contention_reason_covers_the_postgres_rule(self):
+        sys.path.insert(0, HERE)
+        import report_html as rh
+        d = {"leg": "postgres", "pg_ms": 3.5, "host_contended": {"search": "0 MB free"}}
+        self.assertEqual(rh.contention_reason(d), "search: 0 MB free; crud: pg 3.50 ms/call")
+        self.assertEqual(rh.contention_reason(dict(d, leg="postgres-elasticsearch")), "search: 0 MB free")
+
     def test_prose_numbers_not_literals(self):
         html, data = self.build(lambda d: put(d, "import.json", k6(extra={"vus_max": {"max": 37}})))
         self.assertEqual(self.leg(data)["suites"]["import"]["vus"], 37)
@@ -391,7 +427,7 @@ class LegacyTrend(unittest.TestCase):
         return b
 
     def leg(self, bulk):
-        return {"leg": "sqlite", "ic": None, "suites": {}, "died": False, "drain": None, "pg_ms": None,
+        return {"leg": "sqlite", "ic": None, "suites": {}, "died": False, "host_contended": {}, "drain": None, "pg_ms": None,
                 "bulk": bulk, "host": [], "start": "2026-10-27T10:00:00Z", "sha": "abc", "ref": "main",
                 "runner": "r", "markers": {}, "run": "9"}
 
