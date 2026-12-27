@@ -32,8 +32,8 @@ All six standard [FHIR Terminology Service](http://hl7.org/fhir/terminology-serv
 | `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Maintain a client's [closure table](https://hl7.org/fhir/terminology-service.html#closure), kept by the server under a name: initialise it, add concepts one call at a time and get back the subsumption entries each one makes, resynchronise from a version, dispose of it. At most 1000 `concept` parameters per request and at most 50,000 `target` entries in an answer (more of either is 422 `too-costly`); at most 8 answers are built at once (see [`$closure`](#closure-limits)) |
 
 - [CRUD and search](https://hl7.org/fhir/http.html) for CodeSystem, ValueSet, and ConceptMap resources
-- [Batch](https://hl7.org/fhir/http.html#transaction) endpoint supporting `$validate-code` and `$translate` in a single request
-- `$batch-validate-code` on `ValueSet` and on `CodeSystem` (`POST /ValueSet/$batch-validate-code`, `POST /CodeSystem/$batch-validate-code`), as the [HL7 terminology ecosystem IG](https://build.fhir.org/ig/HL7/fhir-tx-ecosystem-ig/) describes it: the parameters given once at the top level (`url`, `lenient-display-validation`, `displayLanguage`, ...) apply to every `validation` entry, an entry's own parameter replaces the shared one, and each entry is answered, in order, with what `$validate-code` of that resource type answers for it: its `Parameters`, or its `OperationOutcome` when the entry cannot be validated, which does not fail the batch. On `CodeSystem`, an entry with no `url` is validated against the code system its `coding` names
+- [Batch](https://hl7.org/fhir/http.html#transaction) endpoint supporting `$validate-code` and `$translate` in a single request; at most 1000 entries per Bundle and 8 MiB of results (see [Batch Support](#batch-support))
+- `$batch-validate-code` on `ValueSet` and on `CodeSystem` (`POST /ValueSet/$batch-validate-code`, `POST /CodeSystem/$batch-validate-code`), as the [HL7 terminology ecosystem IG](https://build.fhir.org/ig/HL7/fhir-tx-ecosystem-ig/) describes it: the parameters given once at the top level (`url`, `lenient-display-validation`, `displayLanguage`, ...) apply to every `validation` entry, an entry's own parameter replaces the shared one, and each entry is answered, in order, with what `$validate-code` of that resource type answers for it: its `Parameters`, or its `OperationOutcome` when the entry cannot be validated, which does not fail the batch. On `CodeSystem`, an entry with no `url` is validated against the code system its `coding` names. Both forms take at most 1000 `validation` entries and 8 MiB of results (see [Batch Support](#batch-support))
 - Implicit ValueSet expansion: when a CodeSystem's `valueSet` URL is requested and no explicit ValueSet exists, all codes in that system are returned ([FHIR R5 §4.8.7](https://hl7.org/fhir/codesystem.html#implicit))
 - [Value Set Composition Language (VCL)](https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html) expressions as implicit ValueSets (`http://fhir.org/VCL?v1=<expr>`) in `$expand`, `$validate-code` and `$batch-validate-code`; see [Expand a VCL expression](#expand-a-vcl-expression)
 - Dual `/metadata` response modes: `CapabilityStatement` (default) and `TerminologyCapabilities`
@@ -415,6 +415,12 @@ Options:
       --cors-origins <ORIGINS>     Allowed CORS origins [env: HTS_CORS_ORIGINS=] [default: *]
       --max-body-size <BYTES>      Maximum request body size in bytes [env: HTS_MAX_BODY_SIZE=]
                                    [default: 10485760]
+      --batch-slots <N>            Batches (POST / and $batch-validate-code) that may run
+                                   at once, from 1 to 256
+                                   [env: HTS_BATCH_SLOTS=] [default: 16]
+      --expansion-cache-bytes <BYTES>
+                                   Bytes of computed expansions kept in memory (PostgreSQL)
+                                   [env: HTS_EXPANSION_CACHE_BYTES=] [default: 1073741824]
       --max-expansion-size <N>     Max codes in a ValueSet expansion [env: HTS_MAX_EXPANSION_SIZE=]
                                    [default: 3500]
       --api-token <API_TOKEN>      Shared bearer token for the routes that change content
@@ -440,7 +446,9 @@ Options:
 | `HTS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the HTS web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui/hts` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. Whatever the list, every `/ui/hts` response also carries `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`. |
 | `HTS_MAX_BODY_SIZE` | 10485760 | Max request body size (bytes; applies to the decompressed body for compressed requests) |
 | `HTS_MAX_SEARCH_PAGE_BYTES` | 10485760 | Max size in bytes of the entries on one search page (`GET /CodeSystem`, `/ValueSet`, `/ConceptMap`). A page that would exceed it ends early, with fewer entries than `_count`, and carries a `next` link for the rest. A page always holds at least one entry, so a single resource larger than the limit is still returned, alone. |
-| `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. A request that sets `count` is served a page instead: the total is not checked, and a `count` above the limit in force for the request is lowered to it (`expansion.parameter` reports the page size served). A tree (`hierarchical=true`) expansion ignores `count` and is always checked. A tree lists a concept under each of its parents, so it can hold more entries than `expansion.total` reports; the limit applies to the entries of the tree as well as to the total. |
+| `HTS_BATCH_SLOTS` | 16 | How many batches (`POST /` and `$batch-validate-code` together) may run at once, from 1 to 256. Another one waits up to 5 s and then gets `503`; at most 4 times this number wait, and any beyond that get `503` at once. Each running batch may hold 8 MiB of results. A batch counts until its answer is computed: an answer being sent, also up to 8 MiB, is held on top of those until the client has read it. |
+| `HTS_EXPANSION_CACHE_BYTES` | 1073741824 | Bytes of computed ValueSet expansions the PostgreSQL backend keeps in memory, so that another page or filter of the same expansion is not computed again. A code takes about 75 bytes (24 plus its code and display; systems and versions are stored once), so the default of 1 GiB holds about 14 million codes: several whole code systems of the size of SNOMED CT, or 10,000 codes for each of more than 1,400 composes. One expansion may take half of it; a larger one is not kept. Memory is only taken as expansions are computed. Once it is full, a new expansion evicts others at random and their next page is computed again, so lower it on a small host and raise it when many large ValueSets are paged at once. `0` keeps nothing. The SQLite backend ignores it. |
+| `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. With `filter`, only the codes the filter leaves are counted, on SQLite and PostgreSQL alike. A request that sets `count` is served a page instead: the total is not checked, and a `count` above the limit in force for the request is lowered to it (`expansion.parameter` reports the page size served). A tree (`hierarchical=true`) expansion ignores `count` and is always checked. A tree lists a concept under each of its parents, so it can hold more entries than `expansion.total` reports; the limit applies to the entries of the tree as well as to the total. |
 | `HTS_MAX_EXPANSION_SIZE_CEILING` | 100000 | Largest value a request may set the limit to through the `X-TOO-COSTLY-THRESHOLD` header. The header lowers the limit for its own request or raises it up to this ceiling, never beyond. A ceiling below `HTS_MAX_EXPANSION_SIZE` is treated as `HTS_MAX_EXPANSION_SIZE`, with a warning at startup. The built-in web UI offers thresholds up to this value. |
 | `HTS_BOOTSTRAP_DIR` | (none) | Directory of terminology files synchronized into the database on startup. The Docker image sets this to `/app/terminology-data`. |
 | `HTS_BOOTSTRAP_BATCH_SIZE` | 5000 | Concepts per import batch during bootstrap sync. Larger batches amortize per-batch transaction/bookkeeping overhead for big terminologies (SNOMED CT, LOINC) at the cost of peak memory. |
@@ -461,6 +469,42 @@ ValueSet `url` has its own limit (see
 These operations also refuse with `400` a `valueInteger`, `valueBoolean` or
 `valueDecimal` that carries an array or an object. A JSON string there is read
 as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
+
+<a id="request-limits"></a>What one request may ask for, and what its answer may hold, is limited too. These limits are fixed. Over one of them the request is refused with `422` and an OperationOutcome with code `too-costly`; nothing is cut silently except where the table says so.
+
+| Limit | Value | Applies to |
+|---|---|---|
+| Entries of a Bundle | 1000 | `POST /` |
+| Size of the answer's entries | 8 MiB | `POST /` and `$batch-validate-code`; the whole request is refused |
+| `validation` parameters | 1000 | `$batch-validate-code`, on `ValueSet` and on `CodeSystem` |
+| `coding` elements of one CodeableConcept | 100 | every terminology operation except `$translate`, which accepts 20 and answers more with `400`. An entry of a batch over the limit is refused by itself and the other entries are answered |
+| `coding` elements of all the CodeableConcepts of one request | 5,000 | `$batch-validate-code`, and the `$validate-code` entries of a Bundle in `POST /`; the whole request is refused before any entry is answered. Entries that carry a `code` or a `coding` do not count |
+| `useSupplement` parameters | 32 | every terminology operation. In `$batch-validate-code` those shared by the batch and those of the validation count together, and the refusal says how many came from each |
+| `property` parameters | 256 | every terminology operation (`$lookup` and `$expand` use them) |
+| `include` and `exclude` entries of an inline ValueSet, its contained ValueSets included | 1000 | `valueSet` and `tx-resource` parameters, VCL expressions |
+| `valueSet[]` references of one such entry | 64 | the same |
+| Size of the expansion written | 64 MiB | `ValueSet/$expand`, whether it is computed or taken from the expansion a ValueSet carries. Measured as compact JSON |
+| Matches | 1000 per request | `ConceptMap/$translate`, after the maps of weaker authority are left out and before the target scope is applied. Pass `url` or `targetSystem` to narrow the request; a target scope does not |
+| Mappings read | 50,000 per code | `ConceptMap/$translate`, before the maps of weaker authority are left out. Pass `url` to narrow the request; `targetSystem` does not |
+| Content of the matches (`dependsOn`, `product` and so on) | 8 MiB per request | `ConceptMap/$translate` |
+| ConceptMap groups read | 10,000 per lookup of the maps | `ConceptMap/$translate` |
+| `child` properties | 10,000 | `CodeSystem/$lookup` that names `child`; without a `property` list, or with `*`, the first 10,000 by code are listed |
+| Codes gathered to compute an expansion | 3,000,000; on PostgreSQL 100 times `HTS_MAX_EXPANSION_SIZE` if that is more. The `X-TOO-COSTLY-THRESHOLD` header does not raise it | `ValueSet/$expand`, `ValueSet/$validate-code`, also when `count` asks for one page. See [below](#request-work-limits) for what counts |
+| Hierarchy terms of one compose | 1024 | the same |
+| Concepts read by the terms of one ECL expression | 3,000,000 | the same, on SQLite; also a single `is-a`, `descendent-of`, `is-not-a` or `generalizes` filter that is evaluated as ECL. A concept that several terms read counts for each |
+| Repeated `compose.include[].concept[]` designations and extensions | 64 MiB | `ValueSet/$expand` |
+| `validation` entries, or codings of a CodeableConcept, times the size of the parameters they all share | 256 MiB | `$batch-validate-code`, `$validate-code` |
+
+<a id="request-work-limits"></a>How the limits from "Codes gathered" on are counted:
+
+- The codes gathered for one ValueSet compose are those of every `include`, `exclude` and `valueSet` entry, the nested ones included. A `valueSet` reference repeated within one compose is expanded once: its codes count when they are gathered, and again for each further clause that uses it. Resolving a reference and reading a large compose count too, as a few hundred codes at most in ordinary use.
+- Hierarchy terms are counted over all the filters of one compose.
+- The first copy of the designations and extensions of each listed concept does not count, so a compose that gives each code once never reaches that limit.
+- With the most `validation` entries a request may have, the parameters they share may take about 268 KB together.
+
+A code system whose hierarchy has more than 200,000,000 ancestor-descendant pairs (SNOMED CT has about 20 million) gets no precomputed closure, and most hierarchy requests cannot answer without one. Importing it is refused with `422` and stores nothing: the whole bundle is refused and the answer names the code system. Creating or updating a code system with `POST` or `PUT` has a lower limit, 1,000,000 pairs, because its closure is built inside the request; a larger one is refused with `422`, nothing is stored, a previous version stays as it was, and it has to be loaded with `hts import` or `POST /import`. A load in chunks is only measured when it is finalized, once its content is stored: `POST /import?finalize=true` then answers `207` with the code system in `errors`, and `hts import` prints it and exits with `2`. Later finalizes and imports that do not write that code system again succeed; `POST /import?finalize=true` lists it in `closures_still_refused`. The server logs an error for such a code system at every startup and starts anyway; it does not measure the hierarchy again until the code system is written again or an HTS version has a higher limit. Until it is deleted or replaced by a smaller one, every request that needs its closure is refused with `422` and an OperationOutcome with code `too-costly` that names the code system, on both backends: `$expand` and `$validate-code` on `?fhir_vs=isa/<code>` or on ValueSets with an `is-a`, `descendent-of`, `is-not-a` or `generalizes` filter, and `$subsumes` on SQLite. Requests that walk the stored hierarchy instead still answer: `$subsumes` on PostgreSQL, a ValueSet on SQLite where one of the first three filters is the only one (but not a flat page of an inline `is-a` or `descendent-of`, that is `count` with `excludeNested=true`), `child-of`, ECL and `$closure`. `$lookup` and everything else about the code system work as usual.
+
+At most 16 batches (`POST /` and `$batch-validate-code` together) run at once; `HTS_BATCH_SLOTS` changes the number, up to 256. A request waits up to 5 s for a slot, once its body has arrived and before it is parsed, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. At most 4 times `HTS_BATCH_SLOTS` requests wait (64 by default); one beyond that gets the same `503` at once.
 
 <a id="closure-limits"></a>**`$closure`** is served at `POST /$closure` (where the specification defines it) and at `POST /ConceptMap/$closure`. Both work on the same closure tables, which are stored in the database and so outlive a restart and are shared by every server on one PostgreSQL database. A request is a `Parameters` resource with the table's `name` (1 to 64 characters, no whitespace) and:
 
@@ -491,14 +535,6 @@ curl -s -X POST 'http://localhost:8090/$closure' -H 'Content-Type: application/f
 Limits, all fixed: a request may carry at most 1000 `concept` parameters, whose concepts may have at most 250,000 ancestors between them, and an answer may hold at most 50,000 `target` entries over all code systems; a table may hold at most 10,000 concepts and 250,000 entries, and HTS keeps at most 1,000,000 ancestors for the concepts of one table (each concept is stored with the ancestors it had when it was added); the `tx-resource` code systems kept with a table may take at most 5 MiB; and the server keeps at most 1000 tables. Past any of these the request is refused with `422` and an OperationOutcome with code `too-costly`, and changes nothing. Tables are not expired: a client that is done with one disposes of it. The answer is kept as positions among its codes and written once into the response buffer, rather than built as a JSON tree first.
 
 At most 8 answers are built at once, on either backend. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. A request refused for a malformed body does not take a slot.
-
-<a id="request-work-limits"></a>A small request can ask for far more work than its size suggests. Five more fixed limits bound that; past any of them the request is refused with `422` and an OperationOutcome with code `too-costly`:
-
-- Expanding one ValueSet compose may gather at most 3,000,000 codes, counted over every `include`, `exclude` and `valueSet` entry, the nested ones included. A `valueSet` reference repeated within one compose is expanded once: its codes count when they are gathered, and again for each further clause that uses it. Resolving a reference and reading a large compose count too, as a few hundred codes at most in ordinary use. The hierarchy terms of one compose are limited to 1024 on either backend.
-- `$expand` repeats at most 64 MiB of `compose.include[].concept[]` designations and extensions on the expansion. The first copy of each listed concept does not count, so a compose that gives each code once never reaches the limit.
-- In `$batch-validate-code` and in the validation of a CodeableConcept, the number of `validation` entries (or codings) times the size of the parameters they all share may be at most 256 MiB. With 1 KiB of shared parameters that is 262,144 codes. The number of `validation` entries, or of `entry` elements in a batch Bundle, has no limit of its own.
-- A `codeableConcept` given to `$validate-code` may carry at most 100 codings. Every coding is validated and reported on its own, so the answer grows with their number. The limit applies to `CodeSystem/$validate-code` and `ValueSet/$validate-code` (by `url`, by id or with an inline `valueSet`), to each `validation` entry of `$batch-validate-code` and to each such entry of a batch Bundle; an entry over the limit is refused by itself and the other entries are answered. It is checked before any coding is read.
-- The CodeableConcepts of one request may carry at most 5,000 codings between them: over all the `validation` entries of one `$batch-validate-code`, or all the `$validate-code` entries of one batch or transaction Bundle. That is 1,000 entries of five codings each, or 50 CodeableConcepts of 100. A request over the total is refused as a whole, before any entry is answered, as it is for the limit above this one on shared parameters. Entries that carry a `code` or a `coding` do not count, and their number has no limit of its own.
 
 Request bodies sent with `Content-Encoding: gzip` (also `deflate`, `br`,
 `zstd`) are decompressed transparently; unsupported encodings are rejected
@@ -560,7 +596,11 @@ The `value_set_expansions` table acts as a write-through cache: the first `$expa
 
 Per-concept reads on the hot operation paths (`$lookup`, `$validate-code`, `$expand`) are served by dedicated indexes rather than table scans. Concept resolution uses the `UNIQUE(system_id, code)` index on `concepts` (so a separate explicit index on the same columns would be redundant), while properties and designations are keyed by `concept_id` — `concept_properties(concept_id, …)` and `concept_designations(concept_id)`. The transitive `concept_closure` table makes `$subsumes` and `is-a` filters O(1) index seeks instead of recursive traversals.
 
-On top of the SQL layer, the SQLite backend keeps small bounded in-memory caches of assembled `$lookup` / `$validate-code` responses and per-concept status flags, keyed on the full request. When a cache reaches its bound it evicts an existing entry (random replacement) and admits the new one, so a working set larger than the bound — e.g. diverse-code `$lookup` traffic against a 600 K-concept SNOMED system — keeps hot codes cached rather than freezing the cache at capacity and locking out every later code. Reads take a shared lock and never block each other; recency is deliberately not tracked, since bumping it on every read would require an exclusive lock and serialize lookups. Caches are flushed when the underlying data changes (import, PUT, DELETE).
+On top of the SQL layer, the SQLite backend keeps small bounded in-memory caches of assembled `$lookup` / `$validate-code` responses and per-concept status flags, keyed on the full request. When a cache reaches its bound it evicts an existing entry (random replacement) and admits the new one, so a working set larger than the bound — e.g. diverse-code `$lookup` traffic against a 600 K-concept SNOMED system — keeps hot codes cached rather than freezing the cache at capacity and locking out every later code. Reads take a shared lock and never block each other; recency is deliberately not tracked, since bumping it on every read would require an exclusive lock and serialize lookups. Caches are flushed when the underlying data changes (import, PUT, DELETE). The assembled `$lookup` answers are also bounded in bytes (64 MiB).
+
+The PostgreSQL backend keeps the same kind of caches for `$lookup`, `$translate`, `$subsumes` and the first descendants of a `?fhir_vs=isa/` root, 64 MiB each, and one of computed expansions, 1 GiB (`HTS_EXPANSION_CACHE_BYTES`). All evict when full. An expansion is kept whatever `HTS_MAX_EXPANSION_SIZE` says, so paging through a large system with `count` computes it once, unless it takes more than half of that cache (about 7 million codes by default): then each page computes it again, or reads it from `value_set_expansions` when the ValueSet is stored. Requests that miss for the same expansion at the same time share one computation. The order of the codes is the same whether a page is computed, kept in memory or read from `value_set_expansions`, which stores the place of each code, so following the pages gives every code once.
+
+These in-memory caches belong to one server process, on both backends, and only a write that this process handles flushes them. Nothing tells a running server that its database was changed by `hts import` or by another replica, and the entries do not expire, so it may keep answering from the old content. After such a change, restart every other server that uses the database.
 
 ### PostgreSQL
 
@@ -891,6 +931,14 @@ curl "http://localhost:8090/metadata?mode=terminology"
 
 Unsupported entry operations return a `400` entry-level `OperationOutcome` without failing the overall batch.
 
+A Bundle may carry at most 1000 entries. A Bundle with more is refused as a whole, before any entry runs, with `422` and an OperationOutcome with code `too-costly`; unlike the entry-level `400`s above, no `batch-response` is returned. This limit is fixed. The entries of the answer may take at most 8 MiB together; a Bundle that would exceed that is refused the same way once it does. An `entry` that is present but is not an array is refused with `400`.
+
+A failed entry carries the status and the `OperationOutcome` that the operation's own endpoint would answer with. The `Accept-Language` header of the request sets the display language of the `$validate-code` entries that have no `displayLanguage` parameter, as on their own endpoints.
+
+At most 16 batches run at once (`HTS_BATCH_SLOTS`); see the [request limits](#request-limits) for that and for what one entry may hold.
+
+`POST /ValueSet/$batch-validate-code` and `POST /CodeSystem/$batch-validate-code` have the same fixed limits: at most 1000 `validation` parameters per request, otherwise `422` with code `too-costly` before any of them runs, and at most 8 MiB of results, otherwise the whole request is refused with the same `422` once it exceeds that. `Accept-Language` sets the display language there too; a `displayLanguage` parameter of the batch or of one `validation` takes precedence.
+
 ```bash
 curl -X POST http://localhost:8090/ \
   -H "Content-Type: application/fhir+json" \
@@ -947,7 +995,7 @@ rebuild is O(n²) across the load, so pass `?defer_closure=true` on every chunk
 except the last, and `?finalize=true` on the **last** chunk. Deferred chunks
 leave the system with hierarchy edges but no closure until it is finalized (or
 the server restarts), during which `$subsumes` answers `not-subsumed`. The
-finalizing response includes `closures_rebuilt`.
+finalizing response includes `closures_rebuilt`, also when it is a `207`.
 
 ```bash
 curl -X POST "http://localhost:8090/import?finalize=true" \
@@ -960,7 +1008,11 @@ can take longer than the 30 s request timeout. If it is still running after
 20 s, the server answers `202 Accepted` with `"closures_rebuild": "pending"`
 and lets the rebuild finish in the background. A client disconnect does not
 cancel it either. To wait for it, re-send `finalize=true` with an empty Bundle
-until the status is `200`:
+until the status is no longer `202`. `200` means it is done; `207` means it
+failed, and `errors` says what. A code system that the background rebuild
+refused because its hierarchy is too large is listed in
+`closures_still_refused` of that `200`; sending `finalize=true` again does not
+change it:
 
 ```bash
 curl -X POST "http://localhost:8090/import?finalize=true" \
@@ -1058,7 +1110,7 @@ OperationOutcome) from content it can report on (HTTP 200, `result=false` and
 | `code` against a value set, without `system` and without `inferSystem=true` | 400 |
 | `coding` without a `code`, or without a `system` (the `url` of the request and `inferSystem` do not stand in for it) | 200, `result=false`, a `warning` issue (`invalid` / `invalid-data`) |
 | `codeableConcept` with no coding that has both a system and a code (text only, say) | 200, `result=false` |
-| `codeableConcept` with more than 100 codings | 422 `too-costly` (see [request work limits](#request-work-limits)) |
+| `codeableConcept` with more than 100 codings | 422 `too-costly` (see [request limits](#request-limits)) |
 | `code` with an empty `system` | as without `system` |
 | a coding of a `codeableConcept` with no system or no code, next to usable ones | the others are validated; a `warning` issue names the coding |
 
@@ -1552,7 +1604,7 @@ Without `url` no `issues` are reported: which maps the server considers is its o
 
 **Storage.** `$translate` reads `concept_map_groups` (one row per group: systems, versions, `unmapped`) and `concept_map_elements`, whose `extra` column (JSON) holds what a row has besides its codes. A database written by an earlier HTS gets both when a server opens it: each stored ConceptMap is indexed again from its resource, once, and `concept_maps.groups_indexed` records it.
 
-**Limits** (fixed). They are the request's: the codings of a CodeableConcept share them, and a coding that repeats an earlier one is translated once. One request checks its concepts against the scopes of at most 50 maps, follows at most 20 `other-map` references, expands at most 20 value sets, checks at most 50 targets against a target scope and validates targets in at most 20 code systems; what is left out is said in `message` or in a `note`. That a value set cannot be evaluated (a `target` or a map scope that is not stored, say) is found out once a request, not once per code. A map scope that cannot be evaluated limits nothing and is not counted among the 50. When a concept meets more than 4 maps with a scope, one statement tells which of the scopes resolve to a value set at all (a stored value set, or the `valueSet` of a stored code system); a scope that does not is not looked up, because the lookup could only fail, so the answer does not depend on what the request looked up before.
+**Limits** (fixed). They are the request's: the codings of a CodeableConcept share them, and a coding that repeats an earlier one is translated once. One request checks its concepts against the scopes of at most 50 maps, follows at most 20 `other-map` references, expands at most 20 value sets, checks at most 50 targets against a target scope and validates targets in at most 20 code systems; what these limits leave out is said in `message` or in a `note`, except as noted below. Other limits refuse the whole request. A CodeableConcept with more than 20 codings is a `400`. These are a `422` with code `too-costly`: more than 1000 matches in the request, counted before the target scope is applied, so a target scope does not avoid it; more than 50,000 mappings read for one code, counted before the maps of weaker authority are dropped and whatever the `targetSystem`; more than 8 MiB of match content (`dependsOn`, `product` and so on) in the request, whether or not some codings are answered from a cache: one coding is held to it before the target scope is applied, and the codings together by what the target scope leaves; and more than 10,000 ConceptMap groups read. Two things are not reported: of the targets their code system does not list, only the first 20 are validated, and the rest are returned as the map gives them; and when one coding of a CodeableConcept is translated, the messages about codings that were not are left out. That a value set cannot be evaluated (a `target` or a map scope that is not stored, say) is found out once a request, not once per code. A map scope that cannot be evaluated limits nothing and is not counted among the 50. When a concept meets more than 4 maps with a scope, one statement tells which of the scopes resolve to a value set at all (a stored value set, or the `valueSet` of a stored code system); a scope that does not is not looked up, because the lookup could only fail, so the answer does not depend on what the request looked up before.
 
 **Groups.** A ConceptMap may have several groups for the same two code systems that differ in the version of one of them (`group.source` / `group.target` with `|version`; R4 `sourceVersion` / `targetVersion`). Each is stored and used on its own: its elements, its `unmapped`, and the version a request has to ask for.
 

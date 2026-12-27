@@ -21,8 +21,9 @@ use serde_json::Value;
 use crate::error::HtsError;
 use crate::types::ExpansionContains;
 
-/// Most work one compose expansion may do, nested references included. One
-/// unit is one code gathered from a CodeSystem or ValueSet.
+/// Most work one compose expansion may do, nested references included, unless
+/// the backend sets another limit. One unit is one code gathered from a
+/// CodeSystem or ValueSet.
 ///
 /// About eight complete SNOMED CT editions. The entries gathered are held in
 /// memory, so this is also what bounds the memory of one expansion.
@@ -35,23 +36,44 @@ const REFERENCE_WORK: usize = 100;
 const BYTES_PER_WORK_UNIT: usize = 100;
 
 /// The work done so far for one request's compose.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ExpansionBudget {
     spent: usize,
+    limit: usize,
+}
+
+impl Default for ExpansionBudget {
+    fn default() -> Self {
+        Self::with_limit(MAX_EXPANSION_WORK)
+    }
 }
 
 impl ExpansionBudget {
+    pub(crate) fn with_limit(limit: usize) -> Self {
+        Self { spent: 0, limit }
+    }
+
+    /// `LIMIT` for a query whose rows are counted: one more than fits, so that
+    /// [`Self::charge_codes`] sees the excess without the rest being read.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn row_limit(&self) -> i64 {
+        i64::try_from(self.limit.saturating_sub(self.spent))
+            .unwrap_or(i64::MAX)
+            .saturating_add(1)
+    }
+
     /// Counts `codes` gathered codes.
     ///
     /// # Errors
     ///
-    /// `HtsError::TooCostly` once the total passes [`MAX_EXPANSION_WORK`].
+    /// `HtsError::ExpansionTooCostly` once the total passes the limit.
     pub(crate) fn charge_codes(&mut self, codes: usize) -> Result<(), HtsError> {
         self.spent = self.spent.saturating_add(codes);
-        if self.spent > MAX_EXPANSION_WORK {
-            return Err(HtsError::TooCostly(format!(
-                "the ValueSet compose gathers more than the maximum of {MAX_EXPANSION_WORK} \
-                 codes over all its include, exclude and valueSet entries"
+        if self.spent > self.limit {
+            return Err(HtsError::ExpansionTooCostly(format!(
+                "the ValueSet compose gathers more than the maximum of {} codes \
+                 over all its include, exclude and valueSet entries",
+                self.limit
             )));
         }
         Ok(())
@@ -146,7 +168,7 @@ impl<'a> RefMemo<'a> {
     ///
     /// # Errors
     ///
-    /// `HtsError::TooCostly` when reusing expansions passes the budget.
+    /// `HtsError::ExpansionTooCostly` when reusing expansions passes the budget.
     pub(crate) fn use_clause(
         &mut self,
         clause: &'a Value,
@@ -201,11 +223,11 @@ mod tests {
         budget.charge_codes(MAX_EXPANSION_WORK).unwrap();
         assert!(matches!(
             budget.charge_codes(1),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
         assert!(matches!(
             ExpansionBudget::default().charge_codes(usize::MAX),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
     }
 

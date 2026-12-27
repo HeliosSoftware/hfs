@@ -64,6 +64,7 @@ use crate::operations::validate_code::{
     get_validate_code_handler, get_vs_validate_by_id, get_vs_validate_code_handler,
     validate_code_handler, vs_validate_by_id_post, vs_validate_code_handler,
 };
+use crate::slots::SLOT_WAIT;
 use crate::state::AppState;
 use crate::traits::TerminologyBackend;
 
@@ -77,6 +78,14 @@ use crate::traits::TerminologyBackend;
 /// compatible method routers per path.
 async fn root_redirect() -> Response {
     Redirect::permanent("/ui/hts").into_response()
+}
+
+/// `state` with the request limits of `config`.
+fn configured<B>(config: &HtsConfig, state: AppState<B>) -> AppState<B>
+where
+    B: TerminologyBackend,
+{
+    state.with_batch_slots(config.batch_slots as usize, SLOT_WAIT)
 }
 
 /// Build the Axum application router with all middleware and routes.
@@ -93,6 +102,7 @@ pub fn create_app<B>(config: &HtsConfig, state: AppState<B>) -> Router
 where
     B: TerminologyBackend + BundleImportBackend + Clone,
 {
+    let state = configured(config, state);
     let cors = build_cors(config);
 
     let allowed_hosts = crate::allowed_hosts::from_settings(&config.host, &config.allowed_hosts);
@@ -494,5 +504,30 @@ mod ui_frame_ancestors_tests {
     #[test]
     fn a_setting_with_a_bad_entry_lets_nobody_frame_the_ui() {
         assert!(ui_frame_ancestors(Some("self, *")).is_none());
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod configured_tests {
+    use super::configured;
+    use crate::backends::sqlite::SqliteTerminologyBackend;
+    use crate::config::HtsConfig;
+    use crate::state::AppState;
+
+    #[tokio::test]
+    async fn the_batch_slots_follow_the_setting() {
+        for slots in [1, 6] {
+            let config = HtsConfig {
+                batch_slots: slots,
+                ..HtsConfig::default()
+            };
+            let backend = SqliteTerminologyBackend::in_memory().unwrap();
+            let state = configured(&config, AppState::new(backend));
+            let held: Vec<_> = (0..slots)
+                .map(|_| state.batch_slots().try_acquire().expect("a free slot"))
+                .collect();
+            assert!(state.batch_slots().try_acquire().is_none());
+            drop(held);
+        }
     }
 }

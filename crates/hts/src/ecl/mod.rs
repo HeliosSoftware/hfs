@@ -128,7 +128,7 @@ pub const MAX_COMPOSE_FOCUS_CONCEPTS: usize = parser::MAX_FOCUS_CONCEPTS;
 ///
 /// # Errors
 ///
-/// Returns `HtsError::TooCostly` when the total passes the limit.
+/// Returns `HtsError::ExpansionTooCostly` when the total passes the limit.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub fn check_compose_focus_budget(compose: &serde_json::Value) -> Result<(), HtsError> {
     let mut total = 0usize;
@@ -143,7 +143,7 @@ pub fn check_compose_focus_budget(compose: &serde_json::Value) -> Result<(), Hts
             for filter in filters {
                 total = total.saturating_add(filter_focus_concepts(filter));
                 if total > MAX_COMPOSE_FOCUS_CONCEPTS {
-                    return Err(HtsError::TooCostly(format!(
+                    return Err(HtsError::ExpansionTooCostly(format!(
                         "the ValueSet compose filters carry more than the maximum of \
                          {MAX_COMPOSE_FOCUS_CONCEPTS} hierarchy terms in total"
                     )));
@@ -215,7 +215,7 @@ mod tests {
     fn is_too_costly(compose: &Value) -> bool {
         match check_compose_focus_budget(compose) {
             Ok(()) => false,
-            Err(HtsError::TooCostly(_)) => true,
+            Err(HtsError::ExpansionTooCostly(_)) => true,
             Err(other) => panic!("unexpected error: {other:?}"),
         }
     }

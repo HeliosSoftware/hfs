@@ -1637,9 +1637,9 @@ mod vcl {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn vcl_expand_self_importing_value_set_is_rejected() {
-        // PostgreSQL turns a cyclic include into `VsInvalid` rather than the
-        // warning + empty set SQLite produces. The type-level `$expand`
-        // handler renders that message as 422 (`vs-invalid`).
+        // PostgreSQL turns a cyclic include into `CyclicValueSet` rather than the
+        // warning + empty set SQLite produces. It is answered
+        // as 422 (`vs-invalid`).
         let app = app().await;
         let (status, body) = expand_with(
             &app,

@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 use std::sync::Arc;
 
+use crate::backends::response_cache::{cache_key, recall, remember};
 use crate::error::HtsError;
 use crate::traits::ConceptMapOperations;
 use crate::types::{
@@ -18,12 +19,12 @@ use crate::types::{
 };
 
 use super::code_system::build_synthetic_resource;
-use super::{PG_TRANSLATE_RESPONSE_CACHE_MAX, PostgresTerminologyBackend, error_chain};
+use super::{PostgresTerminologyBackend, error_chain};
 
 /// The `$translate` response cache key: the whole request, since every field
 /// of it can change the answer.
 fn translate_cache_key(req: &TranslateRequest) -> String {
-    serde_json::to_string(req).unwrap_or_default()
+    cache_key(req)
 }
 
 #[async_trait]
@@ -38,21 +39,16 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
         // stored value sets and code systems; any write to them clears the
         // cache (`invalidate_caches`).
         let cache_key = translate_cache_key(&req);
-        if let Ok(read) = self.translate_response_cache.read() {
-            if let Some(arc) = read.get(&cache_key) {
-                return Ok((**arc).clone());
-            }
+        if let Some(answer) = recall(&self.translate_response_cache, &cache_key) {
+            return Ok((*answer).clone());
         }
 
         let response = crate::translate_engine::translate(self, ctx, &req).await?;
-        if let Ok(mut w) = self.translate_response_cache.write() {
-            if !cache_key.is_empty()
-                && crate::backends::cache_key_fits(&cache_key)
-                && (w.len() < PG_TRANSLATE_RESPONSE_CACHE_MAX || w.contains_key(&cache_key))
-            {
-                w.insert(cache_key, Arc::new(response.clone()));
-            }
-        }
+        remember(
+            &self.translate_response_cache,
+            cache_key,
+            Arc::new(response.clone()),
+        );
         Ok(response)
     }
 
@@ -69,30 +65,13 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
         // of them is answered can depend on the others: such an answer is
         // not written to the cache. A cached answer was computed alone, with
         // the whole budget, and may be used.
-        let mut answers: Vec<Option<TranslateResponse>> = Vec::with_capacity(requests.len());
-        if let Ok(read) = self.translate_response_cache.read() {
-            for request in &requests {
-                answers.push(
-                    read.get(&translate_cache_key(request))
-                        .map(|cached| (**cached).clone()),
-                );
-            }
-        } else {
-            answers.resize(requests.len(), None);
-        }
-        let pending: Vec<TranslateRequest> = requests
-            .into_iter()
-            .zip(&answers)
-            .filter(|(_, answer)| answer.is_none())
-            .map(|(request, _)| request)
-            .collect();
-        let mut computed = crate::translate_engine::translate_all(self, ctx, &pending)
-            .await?
-            .into_iter();
-        Ok(answers
-            .into_iter()
-            .map(|answer| answer.or_else(|| computed.next()).unwrap_or_default())
-            .collect())
+        crate::translate_engine::translate_all_cached(self, ctx, &requests, |request| {
+            recall(
+                &self.translate_response_cache,
+                &translate_cache_key(request),
+            )
+        })
+        .await
     }
 
     async fn value_sets_resolvable(

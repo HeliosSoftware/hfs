@@ -105,6 +105,9 @@ struct StatusView {
     counts_concepts: Option<u32>,
     issues: Vec<String>,
     outcome: Option<OutcomeView>,
+    /// HTTP status of a rejection that came without a JSON body, so the
+    /// partial can name the status. `None` otherwise.
+    unexplained_status: Option<u16>,
     request_url: String,
     raw_body: String,
     /// The `raw_body` rendered into the shared highlighted JSON view, or empty
@@ -140,6 +143,7 @@ impl StatusView {
             counts_concepts: cc,
             issues: result.issues,
             outcome: result.outcome,
+            unexplained_status: result.unexplained_status,
             request_url: result.request_url,
             raw_body: result.raw_body,
             raw_body_json: String::new(),
@@ -159,6 +163,7 @@ impl StatusView {
             counts_concepts: None,
             issues: Vec::new(),
             outcome: Some(outcome),
+            unexplained_status: None,
             request_url: String::new(),
             raw_body: String::new(),
             raw_body_json: String::new(),
@@ -178,6 +183,7 @@ impl StatusView {
             counts_concepts: None,
             issues: Vec::new(),
             outcome: None,
+            unexplained_status: None,
             request_url,
             raw_body: String::new(),
             raw_body_json: String::new(),
@@ -192,6 +198,12 @@ impl StatusView {
     /// every payload before #897.
     fn highlight(&mut self, i18n: &I18n) {
         self.raw_body_json = crate::raw_fold::highlight_json(i18n, &self.raw_body);
+    }
+
+    /// True for a bodyless (or non-JSON) 408: the server gave up waiting, so
+    /// the import was not refused and may be partly stored.
+    fn is_timed_out(&self) -> bool {
+        self.unexplained_status == Some(408)
     }
 
     fn issue_count(&self) -> usize {

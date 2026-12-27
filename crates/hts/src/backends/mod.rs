@@ -20,6 +20,9 @@ pub(crate) mod closure;
 pub(crate) mod code_case;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod concept_closure;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod expansion_budget;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -58,6 +61,9 @@ pub(crate) mod regex_filter;
 pub(crate) mod request_scope;
 
 pub(crate) mod resource_identity;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod response_cache;
 
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
@@ -199,6 +205,64 @@ impl CacheKeyBytes for i32 {
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn cache_key_fits<K: CacheKeyBytes>(key: &K) -> bool {
     key.key_bytes() <= BACKEND_CACHE_MAX_KEY_BYTES
+}
+
+/// Drops the repeats of a code that several includes select, as storing the
+/// expansion does: the pages and the total must not depend on whether it was
+/// computed or read back.
+pub(crate) fn keep_first_of_each_code(codes: &mut Vec<crate::types::ExpansionContains>) {
+    let mut seen: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::with_capacity(codes.len());
+    let first: Vec<bool> = codes
+        .iter()
+        .map(|c| seen.insert((&c.system, &c.code)))
+        .collect();
+    let mut first = first.into_iter();
+    codes.retain(|_| first.next().unwrap_or(true));
+}
+
+/// Whether `codes` lists one code of a code system more than once, which it
+/// only does when the entries differ in code system version.
+///
+/// `compose_has_multi_version_pins` sees the versions a compose names itself;
+/// the versions can also come from the value sets it imports, and then only
+/// the result shows them. The caches keyed on `(system, code)` cannot hold
+/// such a result, so it is not written to them.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn holds_a_code_in_two_versions(codes: &[crate::types::ExpansionContains]) -> bool {
+    let mut seen: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::with_capacity(codes.len());
+    codes
+        .iter()
+        .any(|c| !seen.insert((c.system.as_str(), c.code.as_str())))
+}
+
+/// Hex SHA-256 of `data`, for a cache key that stands for a request body or a
+/// set of parameters. The key is all that identifies the cached answer, so
+/// the hash must not let a caller craft a second input with the same key.
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Truncate a URL to at most 80 characters for `hts::probe` log labels,
+/// appending an ellipsis when it was shortened. Operates on `char` boundaries,
+/// so a URL with a multibyte character straddling byte 80 is truncated safely
+/// rather than panicking as a raw `&u[..80]` byte slice would.
+pub(crate) fn truncate_url_for_probe(u: &str) -> String {
+    let mut chars = u.chars();
+    let head: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 
 /// Precedence among `code_systems` rows sharing one canonical URL.
@@ -344,6 +408,102 @@ pub(crate) fn retain_strongest_rank<T>(rows: &mut Vec<T>, rank_of: impl Fn(&T) -
     }
 }
 
+/// Most matches one `$translate` answer may hold.
+pub(crate) const MAX_TRANSLATE_MATCHES: usize = 1000;
+
+/// Most bytes of content (texts, `dependsOn` and `product`) the matches of
+/// one `$translate` request may hold. Each match has its own copy of what its
+/// element says, so a large attribute is multiplied by the matches.
+pub(crate) const MAX_TRANSLATE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Most ConceptMap groups `$translate` reads to find the maps that apply. The
+/// query asks for one more, as for [`MAX_TRANSLATE_ROWS`].
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const MAX_TRANSLATE_GROUPS: usize = 10_000;
+
+/// Most ConceptMap elements `$translate` reads for one code. The query asks
+/// for one more, so that a full answer can be told from a cut one.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const MAX_TRANSLATE_ROWS: usize = closure::MAX_CLOSURE_TARGETS;
+
+/// Refuses a `$translate` that found more than `limit` `what`. It is refused
+/// rather than cut: an answer missing some targets would read as a complete
+/// mapping.
+///
+/// # Errors
+///
+/// [`HtsError::TooCostly`](crate::error::HtsError::TooCostly).
+pub(crate) fn ensure_translate_within(
+    count: usize,
+    limit: usize,
+    what: &str,
+) -> Result<(), crate::error::HtsError> {
+    if count > limit {
+        return Err(crate::error::HtsError::TooCostly(format!(
+            "$translate found more than {limit} {what}, the most one request may ask for. \
+             Name the ConceptMap (url), the source and target systems and a single coding to \
+             narrow the request; one that already does asks for more than this server returns \
+             at once, and the ConceptMap itself has to be read instead"
+        )));
+    }
+    Ok(())
+}
+
+/// Most `child` properties one `$lookup` answer lists.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const MAX_LOOKUP_CHILDREN: usize = 10_000;
+
+/// The properties a `$lookup` request asked for. None named, or `*`, means
+/// every property the concept has.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) struct RequestedProperties<'a> {
+    named: &'a [String],
+    all: bool,
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+impl<'a> RequestedProperties<'a> {
+    pub(crate) fn new(named: &'a [String]) -> Self {
+        Self {
+            named,
+            all: named.is_empty() || named.iter().any(|p| p == "*"),
+        }
+    }
+
+    fn names(&self, property: &str) -> bool {
+        self.named.iter().any(|p| p == property)
+    }
+
+    pub(crate) fn wants(&self, property: &str) -> bool {
+        self.all || self.names(property)
+    }
+
+    /// Holds `children`, read with a limit of [`MAX_LOOKUP_CHILDREN`] plus
+    /// one, to that many. A request that names `child` is refused when there
+    /// are more, because it asked for the list; one that only asked for every
+    /// property gets the first ones, so that the root of a large flat code
+    /// system can still be looked up.
+    ///
+    /// # Errors
+    ///
+    /// [`HtsError::TooCostly`](crate::error::HtsError::TooCostly).
+    pub(crate) fn bound_children<T>(
+        &self,
+        children: &mut Vec<T>,
+    ) -> Result<(), crate::error::HtsError> {
+        if children.len() > MAX_LOOKUP_CHILDREN {
+            if self.names("child") {
+                return Err(crate::error::HtsError::TooCostly(format!(
+                    "The concept has more than {MAX_LOOKUP_CHILDREN} children; use \
+                     ValueSet/$expand with a child-of filter to page through them"
+                )));
+            }
+            children.truncate(MAX_LOOKUP_CHILDREN);
+        }
+        Ok(())
+    }
+}
+
 /// True when `ver` is the sentinel `current` (case-insensitive).
 ///
 /// IG Publisher, VSAC stubs, and CQL-generated Library `dataRequirement` entries
@@ -355,17 +515,31 @@ pub(super) fn code_system_version_is_current(ver: &str) -> bool {
     ver.eq_ignore_ascii_case("current")
 }
 
-/// Truncate a URL to at most 80 characters for `hts::probe` log labels,
-/// appending an ellipsis when it was shortened. Operates on `char` boundaries,
-/// so a URL with a multibyte character straddling byte 80 is truncated safely
-/// rather than panicking as a raw `&u[..80]` byte slice would.
-pub(crate) fn truncate_url_for_probe(u: &str) -> String {
-    let mut chars = u.chars();
-    let head: String = chars.by_ref().take(80).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
+#[cfg(test)]
+mod probe_label_tests {
+    use super::*;
+
+    #[test]
+    fn truncate_url_for_probe_is_char_safe() {
+        // Short and exactly-80-char inputs pass through unchanged.
+        assert_eq!(truncate_url_for_probe("http://x/vs"), "http://x/vs");
+        let exactly_80 = "a".repeat(80);
+        assert_eq!(truncate_url_for_probe(&exactly_80), exactly_80);
+
+        // Longer input is truncated to 80 chars with an ellipsis.
+        let long = "a".repeat(81);
+        assert_eq!(
+            truncate_url_for_probe(&long),
+            format!("{}…", "a".repeat(80))
+        );
+
+        // A multibyte character straddling byte 80: the old `&u[..80]` byte slice
+        // panicked here; the char-based truncation keeps 80 chars safely.
+        let multibyte = "€".repeat(100); // 3 bytes each → byte 80 falls mid-char
+        assert_eq!(
+            truncate_url_for_probe(&multibyte),
+            format!("{}…", "€".repeat(80))
+        );
     }
 }
 
@@ -440,6 +614,16 @@ mod precedence_tests {
         assert_eq!(ranked(&[("legacy", None), ("x", Some(0))]), ["x"]);
         assert_eq!(ranked(&[("legacy", None), ("b", Some(1))]), ["legacy", "b"]);
         assert!(ranked(&[]).is_empty());
+    }
+
+    #[test]
+    fn translate_is_refused_only_past_the_limit() {
+        let limit = MAX_TRANSLATE_MATCHES;
+        assert!(ensure_translate_within(limit, limit, "matches").is_ok());
+        assert!(matches!(
+            ensure_translate_within(limit + 1, limit, "matches"),
+            Err(crate::error::HtsError::TooCostly(_))
+        ));
     }
 
     // Locks the exact ORDER BY text. The precedence order is the single arbiter
