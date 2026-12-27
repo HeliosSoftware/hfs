@@ -20,6 +20,9 @@ pub(crate) mod closure;
 pub(crate) mod expansion_budget;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod expansion_restriction;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod hierarchy;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
