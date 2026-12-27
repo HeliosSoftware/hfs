@@ -842,6 +842,42 @@ async fn assert_expansion_contract(app: App) {
     );
 }
 
+// ── is-not-a on a code system with no hierarchy ──────────────────────────────
+
+/// `is-not-a` leaves out the code it names and what is below it. In a code
+/// system with no hierarchy nothing is below it, and the code itself is
+/// still left out. No reserved code is selected either.
+async fn assert_is_not_a_contract(app: App) {
+    let Fixture { system, names, .. } = fixture(&app).await;
+    let url = names.url("vs-is-not-a");
+    app.import(bundle(vec![value_set(
+        &url,
+        json!({"include": [{"system": system, "filter": [
+            {"property": "concept", "op": "is-not-a", "value": "A1"}]}]}),
+    )]))
+    .await;
+    let response = app
+        .post_ok(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": url}])),
+        )
+        .await;
+    assert_eq!(entries(&response), ["A2 Code A2"], "{response}");
+    assert!(!is_unclosed(&response), "{response}");
+    for (code, result) in [("A2", true), ("A1", false), ("X99", false)] {
+        let response = app
+            .post_ok(
+                "/ValueSet/$validate-code",
+                parameters(json!([
+                    {"name": "url", "valueUri": url},
+                    {"name": "coding", "valueCoding": {"system": system, "code": code}}
+                ])),
+            )
+            .await;
+        assert_eq!(value(&response, "result"), result, "{code}: {response}");
+    }
+}
+
 // ── Code systems that change, and that reserve nothing ───────────────────────
 
 async fn assert_definition_contract(app: App) {
@@ -932,6 +968,11 @@ mod sqlite {
     async fn definition() {
         assert_definition_contract(app()).await;
     }
+
+    #[tokio::test]
+    async fn is_not_a() {
+        assert_is_not_a_contract(app()).await;
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -965,5 +1006,10 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn definition() {
         assert_definition_contract(app().await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn is_not_a() {
+        assert_is_not_a_contract(app().await).await;
     }
 }
