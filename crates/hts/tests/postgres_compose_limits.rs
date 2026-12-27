@@ -7,6 +7,8 @@
 
 mod common;
 
+use std::time::{Duration, Instant};
+
 use axum::http::StatusCode;
 use common::{TestAppPg, bundles};
 use serde_json::{Value, json};
@@ -108,6 +110,29 @@ async fn an_invalid_filter_is_reported_after_the_result_is_empty() {
         let (status, body) = expand(&app, include).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid:?}: {body}");
     }
+}
+
+/// The filters after an empty result are only compiled, without a statement
+/// that would let the request be dropped. The patterns here take far longer to
+/// compile together than the request is given. A later await would also report
+/// the timeout, but only once every pattern is compiled, so the time it took is
+/// what tells the two apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn checking_the_filters_of_an_empty_result_can_be_abandoned() {
+    let url = "http://pg-3984.example/cs/abandoned";
+    let app = TestAppPg::new().await;
+    import(&app, url).await;
+    let patterns: Vec<String> = (0..2000).map(|i| format!(r"\w{{20}}{i}")).collect();
+    let mut all = vec![("kind", "=", "y")];
+    all.extend(patterns.iter().map(|p| ("code", "regex", p.as_str())));
+    let include = json!({ "system": url, "filter": filters(&all) });
+
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(Duration::from_secs(1), expand(&app, include)).await;
+    let took = started.elapsed();
+
+    assert!(outcome.is_err(), "the request ran to its end: {outcome:?}");
+    assert!(took < Duration::from_secs(15), "abandoned after {took:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

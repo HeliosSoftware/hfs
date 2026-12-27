@@ -3092,7 +3092,7 @@ async fn pg_resolve_vs_reference(
 ///
 /// Every set read for a filter is charged to `budget`. Once the intersection
 /// is empty the remaining filters read nothing; an invalid one is still
-/// reported.
+/// reported, and each distinct `regex` pattern is compiled only once for that.
 async fn apply_compose_filters_pg(
     client: &tokio_postgres::Client,
     system_url: &str,
@@ -3157,6 +3157,8 @@ async fn apply_compose_filters_pg(
 
     let mut result: Option<HashSet<String>> = None;
     let mut display_map: HashMap<String, Option<String>> = HashMap::new();
+    // `regex` patterns already found valid while the result was empty.
+    let mut checked_patterns: HashSet<&str> = HashSet::new();
 
     for f in filters {
         let property = f["property"].as_str().unwrap_or("");
@@ -3174,8 +3176,14 @@ async fn apply_compose_filters_pg(
         let known = known_filter_predicate_pg(client, system_id, property, op, value).await?;
 
         if result.as_ref().is_some_and(HashSet::is_empty) {
-            if known.is_none() {
+            // Nothing else awaits here and the caller sets the number of
+            // filters: yield so the request timeout can drop this future.
+            tokio::task::yield_now().await;
+            if known.is_none() && !(op == "regex" && checked_patterns.contains(value)) {
                 check_pg_filter(system_url, op, value)?;
+                if op == "regex" {
+                    checked_patterns.insert(value);
+                }
             }
             continue;
         }

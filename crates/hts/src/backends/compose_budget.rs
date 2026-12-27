@@ -109,6 +109,7 @@ impl RowBudget {
         let limit = self.limit.saturating_mul(REQUEST_TOTAL_FACTOR);
         match &self.request_total {
             Some(total) if total.rows.load(Ordering::Relaxed) > limit => {
+                total.spent.store(true, Ordering::Relaxed);
                 Err(HtsError::TooCostly(format!(
                     "the request reads more than {limit} codes in total to evaluate its value \
                      sets ({REQUEST_TOTAL_FACTOR} times HTS_MAX_COMPOSE_ROWS)"

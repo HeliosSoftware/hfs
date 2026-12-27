@@ -54,6 +54,10 @@
 //! [`MAX_FAILED_SCOPE_LOOKUPS`] map scopes are looked up in vain: with more
 //! scopes than that, those that resolve to no value set are told apart in
 //! one statement and not looked up.
+//!
+//! The rows read to evaluate value sets have one total for the request as
+//! well (`HTS_MAX_COMPOSE_ROWS`); a request that spends it is refused as
+//! `too-costly`.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -62,6 +66,7 @@ use std::pin::Pin;
 use helios_persistence::tenant::TenantContext;
 use serde::Deserialize;
 
+use crate::backends::request_rows;
 use crate::error::HtsError;
 use crate::traits::{CodeSystemOperations, ConceptMapOperations, ValueSetOperations};
 use crate::types::{
@@ -436,7 +441,7 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
         let member = match ValueSetOperations::validate_code(self.backend, self.ctx, request).await
         {
             Ok(response) => Some(response.result),
-            Err(error) if error.is_server_fault() => return Err(error),
+            Err(error) if fails_the_request(&error) => return Err(error),
             Err(error) => {
                 // These say the value set is the reason, whatever the code.
                 // Any other refusal could be about this code: it is taken
@@ -600,12 +605,21 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
                 )
             }
             Ok(_) => None,
-            Err(error) if error.is_server_fault() => return Err(error),
+            Err(error) if fails_the_request(&error) => return Err(error),
             Err(_) => None,
         };
         self.expansions.insert(canonical.to_owned(), codes.clone());
         Ok(codes)
     }
+}
+
+/// Whether a failed evaluation of a value set fails the translation, rather
+/// than saying that this server cannot evaluate the value set: a server
+/// fault, or the request's total of rows spent (see
+/// [`request_rows::with_total`]). Ignoring the latter would answer with maps
+/// whose scope was never checked.
+fn fails_the_request(error: &HtsError) -> bool {
+    error.is_server_fault() || (matches!(error, HtsError::TooCostly(_)) && request_rows::spent())
 }
 
 /// A map that applies, with the groups and element rows that concern the

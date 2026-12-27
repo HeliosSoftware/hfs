@@ -6128,7 +6128,11 @@ fn query_ancestors_full(
 /// with `vs-invalid`; the HL7 tx-ecosystem fixtures we know of do not use
 /// them.  So is a pattern whose compiled program is over
 /// [`REGEX_SIZE_LIMIT`](crate::backends::regex_filter::REGEX_SIZE_LIMIT).
+///
+/// Fails once the request this thread is working for has been dropped: a
+/// filter on an empty set compiles its pattern and matches no row.
 fn compile_vs_regex(pattern: &str) -> Result<Regex, HtsError> {
+    super::request_scope::check()?;
     crate::backends::regex_filter::compile(pattern)
 }
 
@@ -13968,6 +13972,17 @@ mod tests {
             extensions: vec![],
             contains: vec![],
         }
+    }
+
+    /// A filter on an empty set matches no row, so compiling its pattern is
+    /// where an abandoned request has to stop.
+    #[test]
+    fn an_abandoned_request_compiles_no_pattern() {
+        let _scope = super::super::request_scope::abandoned_for_test();
+        assert!(matches!(
+            compile_vs_regex("A[0-9]+"),
+            Err(HtsError::TooCostly(_))
+        ));
     }
 
     /// The regex matching loops keep what they kept before for a request

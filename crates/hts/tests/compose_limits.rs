@@ -869,3 +869,63 @@ async fn a_deferred_closure_loses_no_codes() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn a_translation_reads_a_bounded_number_of_rows_in_total() {
+    // A limit of 6 rows allows 60 for the whole request. Every map has a
+    // source scope of its own that reads six rows and does not hold `arm`.
+    let app = app_with_limit(6).await;
+    let target = "http://hts.test/cs/translate-target";
+    for i in 0..12 {
+        let url = format!("http://hts.test/vs/scope-{i}");
+        let mut scope = whole_system(1);
+        scope["id"] = json!(format!("scope-{i}"));
+        scope["url"] = json!(url);
+        scope["compose"]["exclude"] = json!([{ "system": SYS, "concept": [{ "code": "arm" }] }]);
+        import(&app, scope).await;
+        import(
+            &app,
+            json!({
+                "resourceType": "ConceptMap", "id": format!("map-{i}"),
+                "url": format!("http://hts.test/cm/{i}"), "status": "active",
+                "sourceUri": url,
+                "group": [{
+                    "source": SYS, "target": target,
+                    "element": [{
+                        "code": "arm",
+                        "target": [{ "code": "x", "equivalence": "equivalent" }]
+                    }]
+                }]
+            }),
+        )
+        .await;
+    }
+    let translate = |url: Option<&str>| {
+        let mut parameter = vec![
+            json!({ "name": "system", "valueUri": SYS }),
+            json!({ "name": "code", "valueCode": "arm" }),
+        ];
+        parameter.extend(url.map(|url| json!({ "name": "url", "valueUri": url })));
+        json!({ "resourceType": "Parameters", "parameter": parameter }).to_string()
+    };
+
+    // One map is within the total: its scope is checked and does not hold
+    // the code.
+    let (status, body) = app
+        .post_fhir(
+            "/ConceptMap/$translate",
+            translate(Some("http://hts.test/cm/0")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["parameter"][0]["valueBoolean"], false, "{body}");
+
+    // All of them are not. The maps left unchecked must not be applied as if
+    // they had no scope.
+    let (status, body) = app
+        .post_fhir("/ConceptMap/$translate", translate(None))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["issue"][0]["code"], "too-costly", "{body}");
+    assert!(body.to_string().contains("codes in total"), "{body}");
+}
