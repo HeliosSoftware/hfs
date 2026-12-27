@@ -3570,6 +3570,30 @@ mod chaining {
         );
     }
 
+    /// The `_has=Type:ref:param:value` form finds what the key form finds, and
+    /// nests like it.
+    #[tokio::test]
+    async fn test_has_value_form_nests() {
+        let (server, backend) = create_test_server().await;
+        seed_chain_name_data(&backend).await;
+
+        for url in [
+            "/Patient?_has=Observation:subject:code:1234-5",
+            "/Patient?_has:Encounter:subject:_has:Observation:encounter:code=1234-5",
+            "/Patient?_has=Encounter:subject:_has:Observation:encounter:code:1234-5",
+        ] {
+            assert_eq!(ids(&server, url).await, ["ps"], "{url}");
+        }
+        assert!(
+            ids(
+                &server,
+                "/Patient?_has=Encounter:subject:_has:Observation:encounter:code:no-such-code"
+            )
+            .await
+            .is_empty()
+        );
+    }
+
     /// The `501` a search gets, as (status, OperationOutcome text).
     async fn outcome(server: &TestServer, url: &str) -> (StatusCode, String) {
         let response = server
