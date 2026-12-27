@@ -14,7 +14,7 @@
 //! elements) — plus `concept_closure` used by `$closure`.
 
 use crate::backends::concept_closure::{
-    ClosureRebuild, Hierarchy, MAX_CLOSURE_ROWS, Walk, refused_closure,
+    ClosureRebuild, Hierarchy, MAX_CLOSURE_ROWS, MAX_REST_CLOSURE_ROWS, Walk, refused_closure,
 };
 use crate::error::HtsError;
 
@@ -698,6 +698,46 @@ fn row_limit(max_rows: usize) -> i64 {
     i64::try_from(max_rows).unwrap_or(i64::MAX)
 }
 
+/// Which code systems were written with `POST` or `PUT`: the resource store,
+/// when this database holds one, has them under their public id.
+struct RestWritten {
+    has_resources: bool,
+}
+
+impl RestWritten {
+    fn of(conn: &rusqlite::Connection) -> rusqlite::Result<Self> {
+        let has_resources = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'resources')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(Self { has_resources })
+    }
+
+    fn wrote(&self, conn: &rusqlite::Connection, system_id: &str) -> rusqlite::Result<bool> {
+        use crate::backends::resource_identity::ResourceKind;
+        if !self.has_resources {
+            return Ok(false);
+        }
+        conn.prepare_cached(&format!(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM   (SELECT {} AS public_id FROM code_systems WHERE id = ?1) AS stored
+                 JOIN   resources r ON r.id = stored.public_id
+                 WHERE  r.tenant_id = ?2 AND r.resource_type = ?3 AND r.is_deleted = 0)",
+            ResourceKind::CodeSystem.sqlite_identity_expression(),
+        ))?
+        .query_row(
+            rusqlite::params![
+                system_id,
+                helios_persistence::tenant::SYSTEM_TENANT,
+                ResourceKind::CodeSystem.resource_type()
+            ],
+            |row| row.get(0),
+        )
+    }
+}
+
 /// [`build_concept_closure`] with another limit, that also records a refusal.
 fn build_or_refuse_closure(
     conn: &rusqlite::Connection,
@@ -889,9 +929,9 @@ pub(crate) fn migrate_concept_closure_within(
     max_rows: usize,
 ) -> Result<ClosureRebuild, HtsError> {
     // Find every system that has concepts but no closure rows at all (two
-    // index probes per code system, whatever the number of concepts), and
-    // whether it is known to be refused under this limit.
-    let systems_needing_closure: Vec<(String, bool)> = {
+    // index probes per code system, whatever the number of concepts), the
+    // limit it was refused under if it was, and whether it was written since.
+    let systems_needing_closure: Vec<(String, Option<i64>, bool)> = {
         let mut stmt = conn
             .prepare(
                 "WITH needing AS (
@@ -908,22 +948,34 @@ pub(crate) fn migrate_concept_closure_within(
              UNION
              SELECT system_id FROM concept_closure_refused)
              SELECT system_id,
-                    EXISTS (SELECT 1 FROM concept_closure_refused r
-                            WHERE  r.system_id = needing.system_id AND r.row_limit >= ?1)
-                    AND NOT EXISTS (SELECT 1 FROM concept_closure_stale s
-                                    WHERE  s.system_id = needing.system_id)
+                    (SELECT r.row_limit FROM concept_closure_refused r
+                     WHERE  r.system_id = needing.system_id),
+                    EXISTS (SELECT 1 FROM concept_closure_stale s
+                            WHERE  s.system_id = needing.system_id)
              FROM   needing",
             )
             .map_err(db)?;
-        stmt.query_map([row_limit(max_rows)], |r| Ok((r.get(0)?, r.get(1)?)))
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .and_then(Iterator::collect)
             .map_err(db)?
     };
     let mut outcome = ClosureRebuild::default();
+    let rest = RestWritten::of(conn).map_err(db)?;
 
     let started = std::time::Instant::now();
-    for (sid, still_refused) in &systems_needing_closure {
-        let (built, refused) = if *still_refused {
+    for (sid, refused_under, stale) in &systems_needing_closure {
+        // A code system written with `POST` or `PUT` gets no more rows here
+        // than that request would have given it: an earlier release stored
+        // it without reading the hierarchy its properties state (#4131), so
+        // its closure was never measured.
+        let max_rows = if rest.wrote(conn, sid).map_err(db)? {
+            max_rows.min(MAX_REST_CLOSURE_ROWS)
+        } else {
+            max_rows
+        };
+        let still_refused =
+            !stale && refused_under.is_some_and(|limit| limit >= row_limit(max_rows));
+        let (built, refused) = if still_refused {
             (ensure_closure_usable(conn, sid), &mut outcome.still_refused)
         } else {
             (
@@ -949,7 +1001,7 @@ pub(crate) fn migrate_concept_closure_within(
                 continue;
             }
             // Written or built by another process since the query above.
-            Ok(()) if *still_refused => continue,
+            Ok(()) if still_refused => continue,
             result => result?,
         }
         outcome.rebuilt += 1;

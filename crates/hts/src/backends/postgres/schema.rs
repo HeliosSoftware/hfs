@@ -12,7 +12,7 @@
 
 use super::error_chain;
 use crate::backends::concept_closure::{
-    ClosureRebuild, Hierarchy, MAX_CLOSURE_ROWS, Walk, refused_closure,
+    ClosureRebuild, Hierarchy, MAX_CLOSURE_ROWS, MAX_REST_CLOSURE_ROWS, Walk, refused_closure,
 };
 use crate::error::HtsError;
 
@@ -1218,10 +1218,26 @@ pub(crate) async fn migrate_concept_closure_within(
     client: &mut tokio_postgres::Client,
     max_rows: usize,
 ) -> Result<ClosureRebuild, HtsError> {
-    let systems_needing_closure: Vec<(String, String, bool)> = client
+    // A code system written with `POST` or `PUT` is in the resource store,
+    // when this database holds one, under its public id.
+    let has_resources: bool = client
+        .query_one("SELECT to_regclass('resources') IS NOT NULL", &[])
+        .await
+        .map_err(db)?
+        .get(0);
+    let rest_written = if has_resources {
+        "EXISTS (SELECT 1 FROM resources res
+                 WHERE  res.tenant_id = $1 AND res.resource_type = $2
+                   AND  res.id = COALESCE(cs.resource_json->>'id', cs.id)
+                   AND  NOT res.is_deleted)"
+    } else {
+        "$1::text IS NULL AND $2::text IS NULL"
+    };
+    let systems_needing_closure: Vec<(String, String, Option<i64>, bool, bool)> = client
         .query(
-            "SELECT cs.id, cs.url || COALESCE('|' || cs.version, ''),
-                    r.row_limit IS NOT NULL AND r.row_limit >= $1 AND s.system_id IS NULL
+            &format!(
+                "SELECT cs.id, cs.url || COALESCE('|' || cs.version, ''),
+                    r.row_limit, s.system_id IS NOT NULL, {rest_written}
              FROM code_systems cs
              LEFT JOIN concept_closure_refused r ON r.system_id = cs.id
              LEFT JOIN concept_closure_stale s ON s.system_id = cs.id
@@ -1236,19 +1252,34 @@ pub(crate) async fn migrate_concept_closure_within(
                        LIMIT  1
                    ))
                 OR s.system_id IS NOT NULL
-                OR r.system_id IS NOT NULL",
-            &[&row_limit(max_rows)],
+                OR r.system_id IS NOT NULL"
+            ),
+            &[
+                &helios_persistence::tenant::SYSTEM_TENANT,
+                &crate::backends::resource_identity::ResourceKind::CodeSystem.resource_type(),
+            ],
         )
         .await
         .map_err(db)?
         .into_iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
         .collect();
 
     let started = std::time::Instant::now();
     let mut outcome = ClosureRebuild::default();
-    for (sid, canonical, still_refused) in &systems_needing_closure {
-        let (built, refused) = if *still_refused {
+    for (sid, canonical, refused_under, stale, rest_written) in &systems_needing_closure {
+        // A code system written with `POST` or `PUT` gets no more rows here
+        // than that request would have given it: an earlier release stored
+        // it without reading the hierarchy its properties state (#4131), so
+        // its closure was never measured.
+        let max_rows = if *rest_written {
+            max_rows.min(MAX_REST_CLOSURE_ROWS)
+        } else {
+            max_rows
+        };
+        let still_refused =
+            !stale && refused_under.is_some_and(|limit| limit >= row_limit(max_rows));
+        let (built, refused) = if still_refused {
             (Err(refused_closure(canonical)), &mut outcome.still_refused)
         } else {
             (

@@ -1333,6 +1333,10 @@ fn chain_codes(range: std::ops::RangeInclusive<usize>) -> Vec<String> {
 /// edges; never answered from the closure that is not there. What needs
 /// only the concepts and the edges is answered.
 async fn assert_hierarchy_is_refused_not_wrong(app: &App, name: &str) {
+    assert_hierarchy_of_a_chain_is_refused_not_wrong(app, name, CHAIN_LEN).await
+}
+
+async fn assert_hierarchy_of_a_chain_is_refused_not_wrong(app: &App, name: &str, length: usize) {
     let refusal = |status: StatusCode, outcome: &Value, what: &str| {
         let text = too_costly(status, outcome, what);
         assert!(text.contains(&url(name)), "{what}: {text}");
@@ -1349,7 +1353,7 @@ async fn assert_hierarchy_is_refused_not_wrong(app: &App, name: &str) {
         refused += 1;
     }
 
-    let last = CHAIN_LEN - 1;
+    let last = length - 1;
     for (op, selected, has_k95) in [
         ("is-a", chain_codes(90..=last), true),
         ("descendent-of", chain_codes(91..=last), true),
@@ -1578,6 +1582,178 @@ async fn postgres_upgrade_refuses_a_closure_over_the_limit_and_builds_the_rest()
     for app in [App::Postgres(first), App::Postgres(second)] {
         assert_chain_answers(&app, name).await;
         assert_upgraded(&app).await;
+    }
+}
+
+/// A chain long enough for its closure to pass what a `POST` or `PUT` may
+/// give a code system (1,000,000 rows), and far below what an import may.
+const REST_CHAIN_LEN: usize = 1500;
+const REST_CHAIN_CLOSURE: i64 = (REST_CHAIN_LEN * (REST_CHAIN_LEN + 1) / 2) as i64;
+
+/// The chain as a server before #4131 took it: the property that states the
+/// hierarchy is one that server did not read. Declared here without the uri
+/// that makes it a parent property, which [`DECLARE_PARENT_SQLITE`] and
+/// [`DECLARE_PARENT_POSTGRES`] add to the stored resource afterwards.
+fn chain_not_read_as_hierarchy(name: &str) -> Value {
+    let mut system = chain_system(name, REST_CHAIN_LEN);
+    system["resource"]["property"] = json!([{"code": "subsumedBy", "type": "code"}]);
+    system
+}
+
+const DECLARE_PARENT_SQLITE: &str = r#"UPDATE code_systems SET resource_json = replace(
+    resource_json, '{"code":"subsumedBy","type":"code"}',
+    '{"code":"subsumedBy","uri":"http://hl7.org/fhir/concept-properties#parent","type":"code"}')
+    WHERE url LIKE 'http://ph-4131.example/cs/rest-chain-%'"#;
+const DECLARE_PARENT_POSTGRES: &str = r#"UPDATE code_systems SET resource_json = jsonb_set(
+    resource_json, '{property}',
+    '[{"code":"subsumedBy","uri":"http://hl7.org/fhir/concept-properties#parent","type":"code"}]')
+    WHERE url LIKE 'http://ph-4131.example/cs/rest-chain-%'"#;
+
+/// Stores the chain twice on a server that does not read its hierarchy:
+/// with `PUT`, and in an import.
+async fn store_rest_chains(app: &App, written: &str, imported: &str) {
+    let mut resource = chain_not_read_as_hierarchy(written)["resource"].clone();
+    resource["id"] = json!(written);
+    let (status, created) = app
+        .put_status(&format!("/CodeSystem/{written}"), resource)
+        .await;
+    assert!(status.is_success(), "{status} {created}");
+    let import = json!({"resourceType": "Bundle", "type": "collection",
+        "entry": [chain_not_read_as_hierarchy(imported)]});
+    let (status, outcome) = app.post_status("/import", import).await;
+    assert!(status.is_success(), "{status} {outcome}");
+    assert_eq!(subsumes(app, written, "k0", "k5").await, "not-subsumed");
+}
+
+/// What the server answers after the start that read the hierarchy of both
+/// chains: the imported one has its closure, the one written with `PUT` is
+/// over the limit of that request and is refused, not answered wrongly.
+async fn assert_rest_chain_is_refused_and_the_import_answers(
+    app: &App,
+    written: &str,
+    imported: &str,
+) {
+    assert_eq!(subsumes(app, imported, "k0", "k1499").await, "subsumes");
+    assert_eq!(
+        select(app, imported, "is-a", "k1497").await,
+        strings(&["k1497", "k1498", "k1499"])
+    );
+    assert_hierarchy_of_a_chain_is_refused_not_wrong(app, written, REST_CHAIN_LEN).await;
+}
+
+/// The start after an upgrade holds a code system that was written with
+/// `PUT` to the closure limit of that request, and one that was imported to
+/// the limit of an import: the first gets its edges and no closure, the
+/// second is built, the server starts, and the next start changes nothing.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_start_holds_a_rest_written_code_system_to_the_rest_limit() {
+    use helios_hts::backends::SqliteTerminologyBackend;
+    use helios_hts::config::HtsConfig;
+    use helios_hts::state::AppState;
+    use helios_persistence::backends::sqlite::SqliteBackend;
+
+    let (written, imported) = ("rest-chain-written-sqlite", "rest-chain-imported-sqlite");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("hts.db");
+    let open = || {
+        let store = SqliteBackend::open(&path).unwrap();
+        store.init_schema().unwrap();
+        let backend = SqliteTerminologyBackend::new(path.to_str().unwrap()).unwrap();
+        let pool = backend.pool().clone();
+        let state = AppState::new(backend).with_resource_store(store);
+        let router = helios_hts::server::create_app(&HtsConfig::default(), state);
+        (App::Sqlite(common::TestApp::from_router(router)), pool)
+    };
+    let count = |pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>, sql: &str, url: &str| {
+        pool.get()
+            .unwrap()
+            .query_row(sql, [url], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let edges = "SELECT COUNT(*) FROM concept_hierarchy h JOIN code_systems s ON s.id = h.system_id
+                 WHERE s.url = ?1";
+    let closure = "SELECT COUNT(*) FROM concept_closure c JOIN code_systems s ON s.id = c.system_id
+                   WHERE s.url = ?1";
+    let refused = "SELECT COUNT(*) FROM concept_closure_refused r
+                   JOIN code_systems s ON s.id = r.system_id WHERE s.url = ?1";
+
+    let (app, pool) = open();
+    store_rest_chains(&app, written, imported).await;
+    {
+        let conn = pool.get().unwrap();
+        assert_eq!(conn.execute(DECLARE_PARENT_SQLITE, []).unwrap(), 2);
+        conn.execute("DELETE FROM bootstrap_imports WHERE path = ?1", [MARKER])
+            .unwrap();
+    }
+    drop((app, pool));
+
+    for start in 0..2 {
+        let (app, pool) = open();
+        for name in [written, imported] {
+            let edges = count(&pool, edges, &url(name));
+            assert_eq!(edges, REST_CHAIN_LEN as i64 - 1, "{name}, start {start}");
+        }
+        assert_eq!(count(&pool, closure, &url(imported)), REST_CHAIN_CLOSURE);
+        assert_eq!(count(&pool, refused, &url(imported)), 0);
+        // What it had before, each concept within itself, and nothing more.
+        assert_eq!(count(&pool, closure, &url(written)), REST_CHAIN_LEN as i64);
+        assert_eq!(count(&pool, refused, &url(written)), 1);
+        assert_rest_chain_is_refused_and_the_import_answers(&app, written, imported).await;
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_start_holds_a_rest_written_code_system_to_the_rest_limit() {
+    let (written, imported) = (
+        "rest-chain-written-postgres",
+        "rest-chain-imported-postgres",
+    );
+    let database = common::TestAppPg::isolated_database_url().await;
+    let (client, connection) = tokio_postgres::connect(&database, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    async fn count(client: &tokio_postgres::Client, sql: &str, url: &str) -> i64 {
+        client.query_one(sql, &[&url]).await.unwrap().get(0)
+    }
+    let edges = "SELECT COUNT(*) FROM concept_hierarchy h JOIN code_systems s ON s.id = h.system_id
+                 WHERE s.url = $1";
+    let closure = "SELECT COUNT(*) FROM concept_closure c JOIN code_systems s ON s.id = c.system_id
+                   WHERE s.url = $1";
+    let refused = "SELECT COUNT(*) FROM concept_closure_refused r
+                   JOIN code_systems s ON s.id = r.system_id WHERE s.url = $1";
+
+    let app = App::Postgres(common::TestAppPg::connect(&database).await);
+    store_rest_chains(&app, written, imported).await;
+    assert_eq!(
+        client.execute(DECLARE_PARENT_POSTGRES, &[]).await.unwrap(),
+        2
+    );
+    client
+        .execute("DELETE FROM bootstrap_imports WHERE path = $1", &[&MARKER])
+        .await
+        .unwrap();
+    drop(app);
+
+    for start in 0..2 {
+        let app = App::Postgres(common::TestAppPg::connect(&database).await);
+        for name in [written, imported] {
+            let edges = count(&client, edges, &url(name)).await;
+            assert_eq!(edges, REST_CHAIN_LEN as i64 - 1, "{name}, start {start}");
+        }
+        assert_eq!(
+            count(&client, closure, &url(imported)).await,
+            REST_CHAIN_CLOSURE
+        );
+        assert_eq!(count(&client, refused, &url(imported)).await, 0);
+        assert_eq!(
+            count(&client, closure, &url(written)).await,
+            REST_CHAIN_LEN as i64
+        );
+        assert_eq!(count(&client, refused, &url(written)).await, 1);
+        assert_rest_chain_is_refused_and_the_import_answers(&app, written, imported).await;
     }
 }
 
