@@ -449,6 +449,7 @@ pub(crate) struct ValueSetSource<'a> {
 /// value set is read from the definition: see [`Definitions::selects`]. When
 /// it is not, the answer still says so, and no longer says that the code is
 /// unknown. Returns whether the answer changed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn rescue_value_set_answer<B: TerminologyBackend>(
     backend: &B,
     ctx: &TenantContext,
@@ -510,6 +511,49 @@ pub(crate) async fn rescue_value_set_answer<B: TerminologyBackend>(
         }
     }
     Ok(true)
+}
+
+/// `ValueSet/$validate-code` against a value set the request supplies, which
+/// is answered from its expansion: the entry the expansion would have for
+/// `code` if it could list every reserved code the value set holds. `None`
+/// for a code that is in no reserved code space or not in the value set.
+///
+/// The caller has not found the code in the expansion. Supplements a request
+/// refers to are not used on this path; global ones are.
+pub(crate) async fn member_of_definition<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    value_set: &Value,
+    params: &[Value],
+    system: &str,
+    code: &str,
+) -> Result<Option<ExpansionContains>, HtsError> {
+    let Some(reserved) = resolve(backend, ctx, system, None, code, &[]).await? else {
+        return Ok(None);
+    };
+    let scope = ImportScope {
+        params,
+        default_versions: &HashMap::new(),
+    };
+    let definitions = Definitions::read(backend, ctx, value_set, &scope).await?;
+    let member = definitions.selects(&Target {
+        system,
+        version: reserved.code_system.version.as_deref(),
+        code: Some(code),
+        any_case: reserved.code_system.any_case,
+    });
+    Ok(member.then(|| ExpansionContains {
+        system: system.to_string(),
+        version: reserved.code_system.version.clone(),
+        code: code.to_string(),
+        display: Some(reserved.display),
+        is_abstract: None,
+        inactive: None,
+        designations: vec![],
+        properties: vec![],
+        extensions: vec![],
+        contains: vec![],
+    }))
 }
 
 // ── Value set definitions ────────────────────────────────────────────────────

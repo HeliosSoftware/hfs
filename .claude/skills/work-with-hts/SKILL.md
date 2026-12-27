@@ -216,7 +216,8 @@ A code system may reserve code spaces for user-defined codes with the `codesyste
 - Display tiers: nothing defines the code → the default display is a placeholder, another display is accepted with the `information` issue `Display_Name_Not_Fixed_use_Supplement` (`apply_language_display_validation` leaves such an answer alone); a referenced supplement → a wrong display is a `warning`; a global supplement → an `error`.
 - Value set membership is read from the compose (`Definitions::selects`): an include of all of the code system or one that lists the code, through imports (at most 32 value sets, 16 deep; anything unread means "not a member"), less excludes. A filter never selects a reserved code.
 - `$expand` appends the listed reserved codes after the store's page (`ExpansionAdditions::page` does the `offset`/`count` arithmetic, `total` grows) and marks the expansion `valueset-unclosed` when the value set holds reserved codes it does not list. More than 10,000 listed reserved codes is `too-costly`.
-- Not covered: `$validate-code` with an inline or `tx-resource` value set, `$subsumes`, `$translate`.
+- `$validate-code` with an inline or `tx-resource` value set is answered from an expansion: `member_of_definition` supplies the entry for a reserved code the definition holds (global supplements only).
+- Not covered: `$subsumes`, `$translate`, value sets answered from a stored `expansion`.
 
 See "Reserved code spaces" in `crates/hts/README.md`.
 

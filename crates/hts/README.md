@@ -1330,9 +1330,12 @@ code is treated as any code the code system does not define. `$expand`
 refuses (422 `too-costly`) a value set that lists more than 10,000 codes in
 reserved code spaces.
 
-Not covered: `$validate-code` against a value set passed inline (`valueSet`)
-or as a `tx-resource`, `$subsumes`, `$translate`, and compose filters, for
-which a reserved code is still a code the code system does not define.
+Not covered: `$subsumes`, `$translate`, and compose filters, for which a
+reserved code is still a code the code system does not define; and a value
+set that is answered from its stored `expansion` (it has the codes its
+expansion lists). `$validate-code` against a value set passed inline
+(`valueSet`) or as a `tx-resource` uses global supplements for a reserved
+code, not the ones the request refers to.
 
 ### Code systems that are not case sensitive
 

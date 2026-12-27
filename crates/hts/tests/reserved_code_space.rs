@@ -648,6 +648,43 @@ async fn assert_value_set_validation_contract(app: App) {
         );
     }
 
+    // A value set the request supplies, which is answered from its expansion.
+    let inline = |compose: Value, code: &str, shown: Option<&str>| {
+        let mut coding = json!({"system": system, "code": code});
+        if let Some(shown) = shown {
+            coding["display"] = json!(shown);
+        }
+        app.post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "valueSet", "resource": {
+                    "resourceType": "ValueSet", "status": "active", "compose": compose}},
+                {"name": "coding", "valueCoding": coding}
+            ])),
+        )
+    };
+    let whole = json!({"include": [include(json!({}))]});
+    let list = json!({"include": [include(json!({"concept": [{"code": "A1"}, {"code": "X99"}]}))]});
+    let regex = json!({"include": [include(json!({"filter": [
+        {"property": "code", "op": "regex", "value": "X.*"}]}))]});
+    assert_member(&inline(whole.clone(), "X99", None).await, "User-assigned");
+    assert_member(&inline(whole.clone(), "XG1", None).await, "Global Code One");
+    assert_member(&inline(list.clone(), "X99", None).await, "User-assigned");
+    for (compose, code) in [(&list, "X98"), (&regex, "X99")] {
+        let response = inline(compose.clone(), code, None).await;
+        assert_eq!(value(&response, "result"), false, "{code}: {response}");
+        assert!(
+            !issues(&response).iter().any(|i| i.1 == "invalid-code"),
+            "{code}: {response}"
+        );
+    }
+    let response = inline(whole.clone(), "X99", Some("Mine")).await;
+    assert_eq!(value(&response, "result"), true, "{response}");
+    assert_eq!(issues(&response)[0].0, "information", "{response}");
+    let response = inline(whole, "XG1", Some("Other")).await;
+    assert_eq!(value(&response, "result"), false, "{response}");
+    assert_eq!(issues(&response)[0].1, "invalid-display", "{response}");
+
     // A code in no reserved space is unknown, as before.
     let response = validate(&all, "B1", None).await;
     assert_eq!(value(&response, "result"), false, "{response}");

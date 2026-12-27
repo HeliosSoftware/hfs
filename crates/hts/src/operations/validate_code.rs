@@ -5337,6 +5337,25 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             }
         }
 
+        // The expansion has the codes code systems define. A code in a code
+        // space its code system reserves is in the value set when the
+        // definition holds it. Looked at only for a code that was not found.
+        let reserved_entry = match (matched, in_system.as_deref()) {
+            (None, Some(system)) if !answered_from_stored => {
+                reserved_code_space::member_of_definition(
+                    state.backend(),
+                    &ctx,
+                    &value_set.resource,
+                    params,
+                    system,
+                    &in_code,
+                )
+                .await?
+            }
+            _ => None,
+        };
+        let matched = matched.or(reserved_entry.as_ref());
+
         let resolved_system: Option<String> = matched
             .map(|c| c.system.clone())
             .or_else(|| in_system.clone());
@@ -5383,6 +5402,18 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             } else {
                 from_entry()
             };
+            if reserved_entry.is_some() {
+                reserved_code_space::rescue_code_system_answer(
+                    state.backend(),
+                    &ctx,
+                    &[],
+                    &concept.system,
+                    &in_code,
+                    in_display.as_deref(),
+                    &mut cs_resp,
+                )
+                .await?;
+            }
             if answered_from_stored && cs_resp.cs_version.is_none() {
                 cs_resp.cs_version = concept.version.clone();
             }
