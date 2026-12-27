@@ -445,7 +445,7 @@ async fn stored_mime_instance_contract(app: InstanceApp) {
     }
 
     let (status, body) = app
-        .get("/ValueSet/mime-unversioned/$validate-code?code=text%2Fcql")
+        .get("/ValueSet/mime-unversioned/$validate-code?code=text%2Fcql&inferSystem=true")
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_valid(&body, true);

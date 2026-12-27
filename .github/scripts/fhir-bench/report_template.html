@@ -199,7 +199,7 @@ dialog#zoomDlg::backdrop{background:rgba(0,0,0,.55)}
 
 <section id="validity-section">
   <h2><span class="num">1</span>Is this run valid?</h2>
-  <p class="lead">Before looking at speeds: every leg must have loaded the whole corpus, with no errors and with its containers alive.</p>
+  <p class="lead">Before looking at speeds: every leg must have loaded the whole corpus, with no errors, with its containers alive and on a Docker host that was not contended.</p>
   <div class="card scroll"><table class="validity" id="validity"></table></div>
   <p class="how"><b>How to read this:</b> <span class="st ok"><i>✓</i>ok</span> met · <span class="st warn"><i>!</i>warning</span> use with care · <span class="st bad"><i>✗</i>fail</span> those numbers are not comparable · <span class="st na"><i>–</i></span> not applicable.</p>
   <p class="note" id="loadNote"></p>
@@ -394,7 +394,7 @@ function fdate(iso, withTime){
   return s;
 }
 const short = iso => { if(!iso) return "n/a"; const d=new Date(iso); return isNaN(d) ? "n/a" : d.getUTCDate()+"-"+MONTHS[d.getUTCMonth()]; };
-const MARK_TXT = {"†":"† incomplete corpus or ES not drained","‡":"‡ errors > "+TH.err_pct_high+" % or failed checks","⚠":"⚠ container down or Postgres contended"};
+const MARK_TXT = {"†":"† incomplete corpus or ES not drained","‡":"‡ errors > "+TH.err_pct_high+" % or failed checks","⚠":"⚠ container down or Docker host contended"};
 const markTip = m => m ? "\n"+[...m].map(c=>MARK_TXT[c]).join("\n") : "";
 const NODATA = '<p class="note">No data.</p>';
 const suite = (l,s) => (L[l] && L[l].suites && L[l].suites[s]) || null;
@@ -427,7 +427,7 @@ function renderHeader(){
   $("verdict").innerHTML = `<div class="title">Verdict: ${esc(v.title)}.</div><ul>`+
     v.items.map(([s,t])=>`<li>${st(s)} ${esc(t)}</li>`).join("")+"</ul>";
   $("verdict").style.borderLeftColor = col;
-  $("glossMarks").textContent = `† incomplete corpus (<${TH.import_target} Bundles) or ES not drained · ‡ more than ${TH.err_pct_high} % errors or failed checks · ⚠ container down or Postgres contended (>${TH.pg_contended_ms} ms/call in crud).`;
+  $("glossMarks").textContent = `† incomplete corpus (<${TH.import_target} Bundles) or ES not drained · ‡ more than ${TH.err_pct_high} % errors or failed checks · ⚠ container down, or Docker host contended during the suite (<${TH.host_mem_low_mb} MB free, ${TH.host_containers_growth}+ containers added by other jobs, or Postgres >${TH.pg_contended_ms} ms/call in crud).`;
   const src = LEGS.length ? L[LEGS[0]] : null;
   const vus = s => src && src.suites[s] && src.suites[s].vus ? src.suites[s].vus+" VUs" : "n/a";
   $("glossSuites").textContent = `Batch/Transaction Import ${vus("import")} · crud ${vus("crud")} · search ${vus("search")} · $sql-run ${vus("sql-run")} · insert ${vus("insert")} · Bulk Import: one $bulk-submit job, the clock runs until the data can be searched.`;
@@ -1285,7 +1285,7 @@ function renderFull(){
   $("full").innerHTML = h+"</tbody>";
   sortable($("full"));
   const runners = new Set(LEGS.map(l=>L[l].runner+"|"+L[l].cpus+"|"+L[l].ram));
-  $("marksNote").innerHTML = `<b>Marks:</b> † incomplete corpus (&lt;${TH.import_target} Bundles) or ES not drained · ‡ more than ${TH.err_pct_high} % errors or any failed check · ⚠ container down or Postgres with more than ${TH.pg_contended_ms} ms per call in crud. Throughput in req/s, except import, bulk import, ingest (resources/s), $sql-run rows (rows/s) and search indexing (seconds; <b>inline (during ingest)</b> when HFS indexed while ingesting, so that time is the ingest time). No value is marked as "best"${runners.size>1?": the legs ran on different hardware":""}.`;
+  $("marksNote").innerHTML = `<b>Marks:</b> † incomplete corpus (&lt;${TH.import_target} Bundles) or ES not drained · ‡ more than ${TH.err_pct_high} % errors or any failed check · ⚠ container down, or Docker host contended during the suite (&lt;${TH.host_mem_low_mb} MB free at its start or end, ${TH.host_containers_growth} or more containers added by other jobs, or Postgres with more than ${TH.pg_contended_ms} ms per call in crud). Throughput in req/s, except import, bulk import, ingest (resources/s), $sql-run rows (rows/s) and search indexing (seconds; <b>inline (during ingest)</b> when HFS indexed while ingesting, so that time is the ingest time). No value is marked as "best"${runners.size>1?": the legs ran on different hardware":""}.`;
 }
 function renderHealth(){
   let h = `<thead><tr><th>Leg</th><th>Runner</th><th class="n">Bundles</th><th class="n">Entries imported</th><th class="n">Import scenario</th><th>ES</th><th class="n">Load at crud start</th><th class="n">Peak load</th><th class="n">crud residue</th><th>Containers</th></tr></thead><tbody>`;

@@ -47,7 +47,8 @@ fn error_status(e: &HtsError) -> &'static str {
         | HtsError::ParameterNotSupported(_)
         | HtsError::InvalidData(_)
         | HtsError::VsInvalid(_)
-        | HtsError::StoredExpansionRefused { .. } => "400",
+        | HtsError::StoredExpansionRefused { .. }
+        | HtsError::VersionError { .. } => "400",
         HtsError::Internal(_) | HtsError::StorageError(_) => "500",
         HtsError::Conflict(_) => "409",
         HtsError::PreconditionFailed(_) => "412",
@@ -80,7 +81,9 @@ fn error_to_outcome(e: &HtsError) -> Value {
         HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => {
             "invalid"
         }
-        HtsError::Internal(_) | HtsError::StorageError(_) => "exception",
+        HtsError::Internal(_) | HtsError::StorageError(_) | HtsError::VersionError { .. } => {
+            "exception"
+        }
         HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => "conflict",
         HtsError::TooCostly(_) => "too-costly",
         HtsError::Busy(_) => "throttled",
@@ -104,6 +107,12 @@ async fn dispatch_entry<B: TerminologyBackend>(
     url: &str,
     resource: &Value,
 ) -> Result<Value, HtsError> {
+    // Before the entry's parameters are copied.
+    if matches!(url, "CodeSystem/$validate-code" | "ValueSet/$validate-code") {
+        if let Some(parameters) = resource.get("parameter").and_then(Value::as_array) {
+            super::params::ensure_codeable_concept_within_limit(parameters)?;
+        }
+    }
     let params = extract_parameter_array(resource)?;
     match url {
         "CodeSystem/$validate-code" => process_validate_code(state, params).await,
@@ -146,6 +155,20 @@ pub async fn batch_handler<B: TerminologyBackend>(
 
     // ── Process entries ───────────────────────────────────────────────────────
     let entries = body["entry"].as_array().map_or(&[][..], Vec::as_slice);
+    // For the whole Bundle, before the first entry runs: the codings of the
+    // CodeableConcepts of its `$validate-code` entries, counted in place.
+    super::params::ensure_request_codings_within_limit(
+        entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry["request"]["url"].as_str(),
+                    Some("CodeSystem/$validate-code" | "ValueSet/$validate-code")
+                )
+            })
+            .filter_map(|entry| entry["resource"]["parameter"].as_array())
+            .map(Vec::as_slice),
+    )?;
     let mut response_entries: Vec<Value> = Vec::with_capacity(entries.len());
 
     for entry in entries {
@@ -322,7 +345,8 @@ mod tests {
                         "resourceType": "Parameters",
                         "parameter": [
                             {"name": "url", "valueUri": "http://example.org/vs"},
-                            {"name": "code", "valueCode": "A"}
+                            {"name": "code", "valueCode": "A"},
+                            {"name": "inferSystem", "valueBoolean": true}
                         ]
                     },
                     "request": {"method": "POST", "url": "ValueSet/$validate-code"}
@@ -386,7 +410,8 @@ mod tests {
                         "resourceType": "Parameters",
                         "parameter": [
                             {"name": "url", "valueUri": "http://example.org/vs"},
-                            {"name": "code", "valueCode": "A"}
+                            {"name": "code", "valueCode": "A"},
+                            {"name": "inferSystem", "valueBoolean": true}
                         ]
                     },
                     "request": {"method": "POST", "url": "ValueSet/$validate-code"}
