@@ -1170,6 +1170,101 @@ Not supported: supplements passed in `tx-resource`, compose filters on a
 property that only a supplement defines, and `extension-codes` supplements
 (codes in a code system's reserved code space).
 
+### Code systems that are not case sensitive
+
+`CodeSystem.caseSensitive` says whether `ALPHA`, `Alpha` and `alpha` are one
+code. HTS reads it this way:
+
+- `caseSensitive = true`: a code is the code as written, nothing else.
+- `caseSensitive = false`, **or no `caseSensitive` at all**: codes that differ
+  only by case are one code. (FHIR asks a server that does not know the rule
+  to accept a code in any case; the tx-ecosystem tests read a missing value
+  the same way.)
+- A supplement has the case sensitivity of the code system it supplements. It
+  need not state `caseSensitive`; one that states another value than its code
+  system (a missing value on the code system counts as `false`) is refused:
+  a request that asks for it gets a `400` `invalid` OperationOutcome that
+  names the supplement, and a global one is left out.
+
+Only the ASCII letters `A`–`Z` are folded. `Ä` and `ä`, `ß` and `SS`, and the
+composed and decomposed form of a character stay different codes. Both stores
+compute it the same way, whatever the locale of the database.
+
+What a client sees, on a code system that is not case sensitive:
+
+| Operation | A code written in another case |
+|---|---|
+| `$lookup` | is found; `code` echoes the request, the properties (`parent`, `child`), designations and supplement content are those of the stored concept |
+| `CodeSystem/$validate-code`, `ValueSet/$validate-code`, `$batch-validate-code` | is valid; `code` echoes the request, `normalized-code` is the code as the code system writes it, and an `information` issue `CODE_CASE_DIFFERENCE` says so. Display, `inactive` and status are those of the stored concept |
+| `$subsumes` | `codeA` and `codeB` are compared as the stored concepts: `alpha` and `ALPHA` are `equivalent` |
+| `$expand` | a `compose` may write enumerated concepts, `exclude` concepts and the value of a `concept` filter (`is-a`, `descendent-of`, `is-not-a`, `generalizes`, `child-of`, `descendent-leaf`, `=`, `!=`, `in`, `not-in`) in any case. The expansion has the code as the code system writes it, once, however often and in however many spellings the compose lists it |
+| implicit value sets | `<code system>?fhir_vs=isa/<code>` is one value set whatever the case of `<code>`, for `$expand` and `$validate-code` |
+| `$closure` | a concept that has no ancestors under the spelling sent is looked up in its other spellings; the table and the answer then hold the code as the code system writes it |
+| supplements | a supplement may write a code in another case than the code system and than the request; its designations and properties are found either way. An entry belongs to the one concept its code means in the code system (the rule above), so where the code system stores `m` and `M`, an entry written `M` is about `M` only, and where it stores `pH` and `PH`, an entry written `ph` is about neither |
+
+The values of other properties stay case sensitive (`inactive = TRUE` selects
+nothing, see below), and so do codes of a case sensitive code system: a value
+set that lists `alpha` for a code system that only has `Alpha` selects nothing.
+`$translate` matches source codes as written (not changed here).
+
+`$lookup` returns a property a supplement adds with the type the supplement
+gives it (`valueCode`, `valueBoolean`, `valueInteger`, …), as it does for a
+property of the code system itself and as `$expand` already did. Earlier
+releases returned every such value except a Coding as `valueString`.
+
+A code system may have codes of its own that differ only by case (`m` for
+metre and `M` for mega, `pH` and `PH`) and still state `caseSensitive: false`,
+or state nothing. HTS does not guess between them, whichever of the two the
+code system does:
+
+- a code is always found as written first, so `m` is metre and `M` is mega,
+  in every operation, and a value set that lists only `m` does not contain
+  `M`;
+- a spelling that is not stored and matches exactly one stored code is that
+  code (`ALPHA` for `Alpha`);
+- a spelling that is not stored and matches several stored codes (`ph`) is
+  not found: `$lookup` answers 404, `$validate-code` `result=false`, and a
+  `compose` that writes it selects nothing.
+
+**Cost.** A code is looked for as written first, so a case sensitive code
+system and a code in the stored case take the statements they always took.
+Only when that finds nothing, the code has a letter in it and the code system
+is not case sensitive is the stored spelling looked up, through two index
+lookups: the lower-case form in the unique `(system_id, code)` index, and a
+partial index over the concepts whose code has an upper-case letter
+(`idx_concepts_code_nocase` on SQLite, `idx_concepts_code_fold` on
+PostgreSQL). Codes without an upper-case letter (SNOMED CT, RxNorm, NDC, the
+numeric LOINC codes) are not in that index.
+
+**Upgrading.** The index is created at the first start on a database that
+does not have it. On a database with content this reads every concept once
+and is logged (`Building the index for codes written in another case`, then
+`Built the index …` with `elapsed_ms`); on PostgreSQL writes to `concepts`
+wait while it is built. The expansions HTS stored for value sets are dropped
+in the same transaction, since they were computed with exact comparison; they
+are computed again on the next `$expand` of each value set. A start that is
+interrupted does neither and the next start does both. Later starts do
+nothing. An older `hts` binary still works on the database afterwards, but
+the expansions it stores follow its exact-comparison rule and a newer binary
+serves them as they are: do not let an older binary serve from the database
+after the upgrade. The index holds every code with an upper-case letter, also
+those of code systems that state `caseSensitive: true`.
+
+Measured on a database where nearly every code has an upper-case letter (the
+worst case): 0.2 s for 900,000 concepts and 1.6 s for 5.9 million on SQLite,
+0.3 s and 1.7 s on PostgreSQL. The index takes about 30 bytes (SQLite) to 40
+bytes (PostgreSQL) for each such code, and importing a code system made only
+of such codes took about 10 % longer on SQLite.
+
+**Imported terminologies.** The native importers state `caseSensitive` in the
+CodeSystem they create where the publisher or the reference terminology server
+states one: `true` for UCUM, DICOM and the HL7 v2 tables; `false` for
+SNOMED CT, LOINC, ICD-10-CM, ICD-9-CM and the NUCC provider taxonomy. RxNorm,
+NDC, MeSH and the NCI Thesaurus are stored without it. A terminology imported
+by an earlier release has no `caseSensitive`; for the URLs above the value
+listed here is used all the same, so UCUM stays case sensitive (`mm` and `Mm`
+are different units) without importing it again.
+
 ### Expand a ValueSet
 
 ```bash

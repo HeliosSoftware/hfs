@@ -2424,7 +2424,10 @@ async fn process_expand_inner<B: TerminologyBackend>(
         for raw in &supplement_inputs {
             let bare = raw.split('|').next().unwrap_or(raw);
             match state.backend().supplement_target(&ctx, bare).await? {
-                Some(info) => applied_supplements.push(info),
+                Some(info) => {
+                    info.usable()?;
+                    applied_supplements.push(info)
+                }
                 None => {
                     missing_supplement.get_or_insert_with(|| {
                         HtsError::NotFound(format!("Required supplement not found: {bare}"))
@@ -2968,6 +2971,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 }
                 match state.backend().supplement_target(&ctx, &bare).await {
                     Ok(Some(info)) => {
+                        info.usable()?;
                         supplement_inputs.push(raw.clone());
                         applied_supplements.push(info);
                         known.insert(bare);
@@ -6594,8 +6598,8 @@ mod tests {
                         "annotation",
                         json!({"name": "value", "valueString": "Plain text"}),
                     ),
-                    ("rank", json!({"name": "value", "valueString": "7"})),
-                    ("label", json!({"name": "value", "valueString": "LABEL"})),
+                    ("rank", json!({"name": "value", "valueInteger": 7})),
+                    ("label", json!({"name": "value", "valueCode": "LABEL"})),
                     (
                         "undeclared",
                         json!({"name": "value", "valueString": "Plain text"}),

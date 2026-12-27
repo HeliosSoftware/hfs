@@ -594,6 +594,128 @@ pub async fn apply(client: &tokio_postgres::Client) -> Result<(), tokio_postgres
     result
 }
 
+/// The name of the index [`ensure_code_case_index`] creates.
+pub const CODE_CASE_INDEX: &str = "idx_concepts_code_fold";
+
+/// The statement that finds the stored spellings of codes written in another
+/// case (`backends/postgres/code_case.rs`): `$1` the code system, `$2` the
+/// codes to find as written (their lower-case forms among them), `$3` the
+/// codes folded to lower case. The first branch is a lookup in the unique
+/// `(system_id, code)` index, the second in [`CODE_CASE_INDEX`], whose
+/// expression and predicate it repeats. Public so that a test can read its
+/// plan.
+pub const CODE_CASE_PROBE_SQL: &str = "SELECT code FROM concepts \
+      WHERE system_id = $1 AND code = ANY($2::text[]) \
+     UNION \
+     SELECT code FROM concepts \
+      WHERE system_id = $1 \
+        AND code COLLATE \"C\" <> lower(code COLLATE \"C\") \
+        AND lower(code COLLATE \"C\") = ANY($3::text[])";
+
+/// Create the index that finds a code written in another case than it is
+/// stored in, for code systems that are not case sensitive (#4130).
+///
+/// It is a partial index: only concepts whose code has an upper-case ASCII
+/// letter are in it, keyed by `(system_id, lower(code COLLATE "C"))`. A code
+/// without one is its own lower-case form and is found through the unique
+/// `(system_id, code)` index, so numeric code systems (SNOMED CT, RxNorm,
+/// NDC) add no entry. `lower()` under the C collation folds the ASCII letters
+/// only, whatever the locale of the database. See
+/// [`crate::backends::code_case`].
+///
+/// On a database from before the index existed this reads `concepts` once
+/// (and blocks writes to it meanwhile, as any plain `CREATE INDEX` does) and
+/// empties `value_set_expansions`, in one transaction. That is a one-off,
+/// logged with its duration; later starts find the index and do nothing. An older `hts` binary keeps working on the database
+/// afterwards: PostgreSQL maintains the index for its writes too.
+///
+/// Concurrent callers are serialized by the schema advisory lock.
+pub async fn ensure_code_case_index(
+    client: &tokio_postgres::Client,
+) -> Result<(), tokio_postgres::Error> {
+    let name = CODE_CASE_INDEX;
+    let exists = async || {
+        client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_indexes \
+                 WHERE schemaname = current_schema() AND indexname = $1)",
+                &[&name],
+            )
+            .await
+            .map(|row| row.get::<_, bool>(0))
+    };
+    if exists().await? {
+        return Ok(());
+    }
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&HTS_SCHEMA_LOCK])
+        .await?;
+    let result = async {
+        // Another instance may have built it while this one waited.
+        if exists().await? {
+            return Ok(());
+        }
+        let has_concepts: bool = client
+            .query_one("SELECT EXISTS(SELECT 1 FROM concepts)", &[])
+            .await?
+            .get(0);
+        if has_concepts {
+            tracing::info!(
+                index = name,
+                "Building the index for codes written in another case; this reads every concept once"
+            );
+        }
+        let started = std::time::Instant::now();
+        // One transaction: the index is what says "done" to the next start,
+        // so it must not exist unless the stored expansions are gone. A
+        // start that is interrupted here leaves neither change behind and
+        // the next start does both again.
+        //
+        // The expansions go because a release that compared every code
+        // exactly stored them, and they may lack codes this one finds. They
+        // are a cache: the next `$expand` of each value set computes it
+        // again.
+        client.batch_execute("BEGIN").await?;
+        let step = async {
+            let dropped = client
+                .execute("DELETE FROM value_set_expansions", &[])
+                .await?;
+            client
+                .batch_execute(&format!(
+                    "CREATE INDEX IF NOT EXISTS {name} \
+                         ON concepts (system_id, lower(code COLLATE \"C\")) \
+                      WHERE code COLLATE \"C\" <> lower(code COLLATE \"C\")"
+                ))
+                .await?;
+            client.batch_execute("COMMIT").await?;
+            Ok::<u64, tokio_postgres::Error>(dropped)
+        }
+        .await;
+        let dropped = match step {
+            Ok(dropped) => dropped,
+            Err(error) => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                return Err(error);
+            }
+        };
+        if has_concepts || dropped > 0 {
+            tracing::info!(
+                index = name,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                stored_expansion_rows_dropped = dropped,
+                "Built the index for codes written in another case"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    // Always release the lock, even when the build failed.
+    let _ = client
+        .execute("SELECT pg_advisory_unlock($1)", &[&HTS_SCHEMA_LOCK])
+        .await;
+    result
+}
+
 /// Build (or rebuild) the transitive ancestor closure for one code system.
 ///
 /// Deletes any existing closure rows for `system_id`, then recomputes the

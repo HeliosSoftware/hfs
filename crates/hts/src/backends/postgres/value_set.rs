@@ -336,6 +336,22 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         )));
                     }
                 };
+                // `isa/<code>` names the code as the code system stores it
+                // from here on, so that every spelling of the code is one
+                // value set, and one cache entry (#4130).
+                let stored_spelling = implicit_vs_in_stored_spelling(
+                    &client,
+                    &self.code_case_flags,
+                    &system_id,
+                    &cs_url,
+                    &pattern,
+                )
+                .await?;
+                let (stored_spelling_url, pattern) = match stored_spelling {
+                    Some((url, pattern)) => (Some(url), pattern),
+                    None => (None, pattern),
+                };
+                let url = stored_spelling_url.as_deref().unwrap_or(url);
 
                 // ── Iter 7k: paginated closure-table fast path ─────────────
                 // For `?fhir_vs=isa/X` with a bounded `count` and no other
@@ -569,6 +585,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 let page_offset = req.offset.unwrap_or(0) as usize;
                                 if let Some((page, total)) = compose_page_fast_pg(
                                     &client,
+                                    &self.code_case_flags,
                                     compose_json.as_deref(),
                                     page_offset,
                                     count as usize,
@@ -781,6 +798,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         let page_offset = req.offset.unwrap_or(0) as usize;
                         if let Some((page, total)) = compose_page_fast_pg(
                             &client,
+                            &self.code_case_flags,
                             Some(&compose_str),
                             page_offset,
                             count as usize,
@@ -1295,6 +1313,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     if let Some((cs_url, pattern)) = parse_fhir_vs_url(&url) {
                         let found = validate_fhir_vs(
                             &client,
+                            &self.code_case_flags,
                             &cs_url,
                             &pattern,
                             &req.code,
@@ -1312,7 +1331,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         };
                         let inactive_in_cs = if found.is_none() {
                             match req.system.as_deref() {
-                                Some(s) => is_concept_inactive(&client, s, &req.code).await,
+                                Some(s) => {
+                                    is_concept_inactive_any_case(&client, s, &req.code).await
+                                }
                                 None => false,
                             }
                         } else {
@@ -1367,6 +1388,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             let pattern = FhirVsPattern::AllConcepts;
                             let found = validate_fhir_vs(
                                 &client,
+                                &self.code_case_flags,
                                 &cs_url,
                                 &pattern,
                                 &req.code,
@@ -1386,7 +1408,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             };
                             let inactive_in_cs = if found.is_none() {
                                 match req.system.as_deref() {
-                                    Some(s) => is_concept_inactive(&client, s, &req.code).await,
+                                    Some(s) => {
+                                        is_concept_inactive_any_case(&client, s, &req.code).await
+                                    }
                                     None => false,
                                 }
                             } else {
@@ -1482,8 +1506,18 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     .collect()
             };
             let mut ci_filtered: Vec<&ExpansionContains> = Vec::new();
+            // An entry counts only when it is the concept the request means:
+            // its code is how the code system stores the code sent. A code
+            // system that has the code as sent as a concept of its own (`M`
+            // next to `m`), or several other spellings of it, gives no such
+            // entry, and the code is not in the value set (#4130).
             for c in ci_candidates {
-                if cs_is_case_insensitive(&client, &c.system).await {
+                if cs_is_case_insensitive(&client, &c.system).await
+                    && super::code_case::stored_spelling_in_url(&client, &c.system, &req.code)
+                        .await
+                        .as_deref()
+                        == Some(c.code.as_str())
+                {
                     ci_filtered.push(c);
                 }
             }
@@ -1848,7 +1882,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         };
         let inactive_in_cs = if found.is_none() {
             match req.system.as_deref() {
-                Some(s) => is_concept_inactive(&client, s, &req.code).await,
+                Some(s) => is_concept_inactive_any_case(&client, s, &req.code).await,
                 None => false,
             }
         } else {
@@ -2636,15 +2670,37 @@ async fn compute_expansion_inner_body(
         // and feed `used-codesystem` deduplication in `operations/expand.rs`.
         // Mirrors the SQLite `cs_version.clone()` writes in
         // `sqlite/value_set.rs:compute_expansion_with_versions`.
-        let cs_version: Option<String> = client
+        // The same statement reads what the code system says about case,
+        // for the codes of this clause (below).
+        let cs_row = client
             .query_opt(
-                "SELECT version FROM code_systems WHERE id = $1",
+                "SELECT version, content, resource_json->>'caseSensitive' \
+                 FROM code_systems WHERE id = $1",
                 &[&system_id],
             )
             .await
             .ok()
-            .flatten()
-            .and_then(|r| r.get::<_, Option<String>>(0));
+            .flatten();
+        let cs_version: Option<String> =
+            cs_row.as_ref().and_then(|r| r.get::<_, Option<String>>(0));
+
+        // Codes this clause writes in another case than a code system that
+        // is not case sensitive stores them are read as the stored codes
+        // from here on: enumerated concepts and filter values alike (#4130).
+        // A supplement has the case rule of its code system, which is read
+        // separately.
+        let case_sensitive = cs_row
+            .as_ref()
+            .filter(|r| r.get::<_, Option<String>>(1).as_deref() != Some("supplement"))
+            .map(|r| {
+                crate::backends::code_case::stated_or_known(
+                    system_url,
+                    super::code_case::stated(r.get::<_, Option<String>>(2)),
+                )
+            });
+        let respelled_inc =
+            super::code_case::respelled_clause(client, &system_id, inc, case_sensitive).await?;
+        let inc = respelled_inc.as_ref().unwrap_or(inc);
 
         // ── Filter-only include fast path ───────────────────────────────
         // When the include carries `filter[]` but no explicit `concept[]`,
@@ -2900,6 +2956,23 @@ async fn compute_expansion_inner_body(
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        // As for an include: the codes this clause writes are read in the
+        // spelling of its code system (#4130). Only a clause that writes a
+        // code with a letter in it reads anything for this.
+        let respelled_exc = if exc_system.is_empty()
+            || crate::backends::code_case::clause_codes_once(exc).is_empty()
+        {
+            None
+        } else {
+            let exc_forced = force_system_versions.get(&exc_system).map(String::as_str);
+            let exc_def = system_version_defaults.get(&exc_system).map(String::as_str);
+            let exc_version = exc_forced.or(exc["version"].as_str()).or(exc_def);
+            match resolve_compose_system_id(client, &exc_system, exc_version).await? {
+                Some(id) => super::code_case::respelled_clause(client, &id, exc, None).await?,
+                None => None,
+            }
+        };
+        let exc = respelled_exc.as_ref().unwrap_or(exc);
         if let Some(codes) = exc["concept"].as_array() {
             for entry in codes {
                 if let Some(code) = entry["code"].as_str() {
@@ -4646,6 +4719,78 @@ async fn resolve_system_id_pg(
 ///   `root` to check whether `code` is a descendant-or-self.
 async fn validate_fhir_vs(
     client: &tokio_postgres::Client,
+    case_flags: &super::code_case::CaseFlags,
+    cs_url: &str,
+    pattern: &FhirVsPattern,
+    code: &str,
+    system: Option<&str>,
+) -> Result<Option<ExpansionContains>, HtsError> {
+    let found = validate_fhir_vs_as_written(client, cs_url, pattern, code, system).await?;
+    if found.is_some() || system.is_some_and(|sys| sys != cs_url) {
+        return Ok(found);
+    }
+    // Not a member as written. In a code system that is not case sensitive
+    // the code, and the root of `isa/<root>`, may be stored in another case
+    // (#4130).
+    let Some(system_id) = resolve_system_id_pg(client, cs_url).await? else {
+        return Ok(None);
+    };
+    let any_case =
+        super::code_case::is_case_insensitive(client, Some(case_flags), &system_id).await;
+    let stored_code = super::code_case::spelling_of(client, &system_id, code, any_case)
+        .await?
+        .filter(|stored| stored != code);
+    let stored_pattern =
+        implicit_vs_in_stored_spelling(client, case_flags, &system_id, cs_url, pattern)
+            .await?
+            .map(|(_, pattern)| pattern);
+    if stored_code.is_none() && stored_pattern.is_none() {
+        return Ok(None);
+    }
+    validate_fhir_vs_as_written(
+        client,
+        cs_url,
+        stored_pattern.as_ref().unwrap_or(pattern),
+        stored_code.as_deref().unwrap_or(code),
+        system,
+    )
+    .await
+}
+
+/// `<cs>?fhir_vs=isa/<code>` with the code as the code system stores it,
+/// when that is another spelling than the pattern's: the URL and the
+/// pattern. `None` for every other pattern, and without a statement for a
+/// code system known to be case sensitive.
+async fn implicit_vs_in_stored_spelling(
+    client: &tokio_postgres::Client,
+    case_flags: &super::code_case::CaseFlags,
+    system_id: &str,
+    cs_url: &str,
+    pattern: &FhirVsPattern,
+) -> Result<Option<(String, FhirVsPattern)>, HtsError> {
+    let FhirVsPattern::IsA(root) = pattern else {
+        return Ok(None);
+    };
+    if !crate::backends::code_case::can_differ_by_case(root) {
+        return Ok(None);
+    }
+    let any_case = super::code_case::is_case_insensitive(client, Some(case_flags), system_id).await;
+    Ok(
+        super::code_case::spelling_of(client, system_id, root, any_case)
+            .await?
+            .filter(|stored| stored != root)
+            .map(|stored| {
+                (
+                    format!("{cs_url}?fhir_vs=isa/{stored}"),
+                    FhirVsPattern::IsA(stored),
+                )
+            }),
+    )
+}
+
+/// [`validate_fhir_vs`] for the code and the pattern as written.
+async fn validate_fhir_vs_as_written(
+    client: &tokio_postgres::Client,
     cs_url: &str,
     pattern: &FhirVsPattern,
     code: &str,
@@ -4765,6 +4910,28 @@ async fn pg_lookup_cs_display(
     version: Option<&str>,
     code: &str,
 ) -> Option<String> {
+    if let Some(found) = pg_lookup_cs_display_as_written(client, system_url, version, code).await {
+        return found;
+    }
+    // Not there as written: under its stored spelling, when the code system
+    // is not case sensitive.
+    let stored = match version {
+        Some(v) => super::code_case::stored_spelling_at_version(client, system_url, v, code).await,
+        None => super::code_case::stored_spelling_in_url(client, system_url, code).await,
+    }?;
+    pg_lookup_cs_display_as_written(client, system_url, version, &stored)
+        .await
+        .flatten()
+}
+
+/// The display of `code` as written: `None` when the code is not there,
+/// `Some(None)` when it is and has no display.
+async fn pg_lookup_cs_display_as_written(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    version: Option<&str>,
+    code: &str,
+) -> Option<Option<String>> {
     let row = match version {
         Some(v) => client
             .query_opt(
@@ -4791,7 +4958,7 @@ async fn pg_lookup_cs_display(
             .ok()
             .flatten(),
     }?;
-    row.get::<_, Option<String>>(0)
+    Some(row.get::<_, Option<String>>(0))
 }
 
 pub(super) async fn cs_version_for_msg(
@@ -4829,28 +4996,31 @@ pub(super) async fn cs_content_for_url(
         .and_then(|r| r.get::<_, Option<String>>(0))
 }
 
-/// Returns `true` when the CodeSystem at `system_url` has `caseSensitive: false`
-/// explicitly set. The FHIR default (absent) is treated as case-sensitive.
+/// Whether codes that differ only by case are one code in the code system
+/// `system_url`, as the server resolves that URL: its `caseSensitive` is
+/// `false` or absent (see [`crate::backends::code_case`]). `false` for a URL
+/// that is not stored.
 pub(super) async fn cs_is_case_insensitive(
     client: &tokio_postgres::Client,
     system_url: &str,
 ) -> bool {
     let sql = format!(
-        "SELECT (resource_json->>'caseSensitive') FROM code_systems \
-         WHERE url = $1 ORDER BY {} LIMIT 1",
+        "SELECT id FROM code_systems WHERE url = $1 ORDER BY {} LIMIT 1",
         crate::backends::cs_precedence_order_by("code_systems")
     );
-    let row = match client.query_opt(&sql, &[&system_url]).await {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
-    matches!(
-        row.and_then(|r| r.get::<_, Option<String>>(0)),
-        Some(s) if s.eq_ignore_ascii_case("false")
-    )
+    match client.query_opt(&sql, &[&system_url]).await {
+        Ok(Some(row)) => {
+            let id: String = row.get(0);
+            super::code_case::is_case_insensitive(client, None, &id).await
+        }
+        _ => false,
+    }
 }
 
 /// `true` when the code exists in the named CodeSystem (any version).
+///
+/// A code system that is not case sensitive has the code in whatever case it
+/// is written; that is only looked at when the code is not there as written.
 async fn is_code_in_cs(client: &tokio_postgres::Client, system_url: &str, code: &str) -> bool {
     client
         .query_one(
@@ -4864,6 +5034,26 @@ async fn is_code_in_cs(client: &tokio_postgres::Client, system_url: &str, code: 
         .await
         .map(|r| r.get::<_, bool>(0))
         .unwrap_or(false)
+        || super::code_case::stored_spelling_in_url(client, system_url, code)
+            .await
+            .is_some()
+}
+
+/// [`is_concept_inactive`] for a code as a request writes it: in a code
+/// system that is not case sensitive, the concept is looked for under its
+/// stored spelling when it is not there as written.
+async fn is_concept_inactive_any_case(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    code: &str,
+) -> bool {
+    if is_concept_inactive(client, system_url, code).await {
+        return true;
+    }
+    match super::code_case::stored_spelling_in_url(client, system_url, code).await {
+        Some(stored) if stored != code => is_concept_inactive(client, system_url, &stored).await,
+        _ => false,
+    }
 }
 
 /// Like [`is_code_in_cs`] but scoped to a specific stored CS version.
@@ -4885,6 +5075,9 @@ async fn is_code_in_cs_at_version(
         .await
         .map(|r| r.get::<_, bool>(0))
         .unwrap_or(false)
+        || super::code_case::stored_spelling_at_version(client, system_url, version, code)
+            .await
+            .is_some()
 }
 
 /// Returns true when the (system_url, version) pair is stored as a CS row.
@@ -5779,7 +5972,13 @@ fn finish_validate_code_response(
             }
             // Case-insensitive normalisation note (IG `case/case-coding-insensitive-*`).
             if let Some(canonical) = normalized_code {
-                let cs_qualifier: String = match (system_for_msg, cs_version_for_msg) {
+                // The version the answer names for the code system: the one
+                // asked for, else the one the concept was found in.
+                let version_validated = req_version_hint
+                    .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
+                    .or(concept.version.as_deref())
+                    .or(cs_version_for_msg);
+                let cs_qualifier: String = match (system_for_msg, version_validated) {
                     (Some(s), Some(v)) => format!("{s}|{v}"),
                     (Some(s), None) => s.to_string(),
                     _ => String::new(),
@@ -5986,6 +6185,7 @@ fn build_implicit_compose_value(cs_url: &str, pattern: &FhirVsPattern) -> serde_
 /// so the typical fast path makes zero DB calls.
 async fn compose_page_fast_pg(
     client: &tokio_postgres::Client,
+    case_flags: &super::code_case::CaseFlags,
     compose_json: Option<&str>,
     offset: usize,
     limit: usize,
@@ -6038,6 +6238,42 @@ async fn compose_page_fast_pg(
             return Ok(None);
         }
     }
+
+    // The page is built from the codes as the compose writes them. For a
+    // code system that is not case sensitive they may be written in another
+    // case than it stores them: those are put in the stored spelling first
+    // (#4130), with one statement for all the codes of a code system. What is
+    // known about a code system is remembered, so that this costs a case
+    // sensitive one nothing after the first request, and a compose whose
+    // codes have no letters nothing at all.
+    let mut spellings = crate::backends::code_case::ComposeSpellings::new();
+    for system in crate::backends::code_case::compose_systems_with_codes(&compose) {
+        if !super::code_case::url_is_case_insensitive(client, case_flags, &system.0).await {
+            continue;
+        }
+        let Some(system_id) =
+            resolve_compose_system_id(client, &system.0, system.1.as_deref()).await?
+        else {
+            continue;
+        };
+        let codes = crate::backends::code_case::compose_codes(&compose, &system);
+        let map =
+            super::code_case::system_spellings(client, case_flags, &system_id, &codes).await?;
+        if !map.is_empty() {
+            spellings.insert(system, map);
+        }
+    }
+    let compose = if spellings.is_empty() {
+        compose
+    } else {
+        let mut respelled = compose.clone();
+        crate::backends::code_case::respell_compose(&mut respelled, &spellings);
+        respelled
+    };
+    let includes = match compose["include"].as_array() {
+        Some(a) => a,
+        None => return Ok(None),
+    };
 
     // Collect (system_url, code, embedded_display) triples in compose order.
     let mut all_triples: Vec<(String, String, Option<String>)> = Vec::new();

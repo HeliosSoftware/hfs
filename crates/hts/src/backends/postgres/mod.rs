@@ -6,6 +6,7 @@
 pub mod schema;
 
 mod closure_table;
+pub(crate) mod code_case;
 mod code_system;
 mod concept_map;
 pub(crate) mod resource_identity;
@@ -331,6 +332,9 @@ pub struct PostgresTerminologyBackend {
     /// (`CodeSystemOperations::global_supplements`), asked for on every
     /// `$lookup`, `$expand` and `$validate-code`.
     pub(super) global_supplements_cache: Arc<RwLock<Option<crate::traits::GlobalSupplements>>>,
+    /// Which stored code systems are not case sensitive, see
+    /// [`code_case::CaseFlags`]. Cleared by `invalidate_caches`.
+    pub(super) code_case_flags: Arc<code_case::CaseFlags>,
 }
 
 impl PostgresTerminologyBackend {
@@ -363,6 +367,12 @@ impl PostgresTerminologyBackend {
 
             resource_identity::migrate(&mut client).await?;
             use_refusal::migrate(&client).await?;
+            schema::ensure_code_case_index(&client).await.map_err(|e| {
+                HtsError::StorageError(format!(
+                    "Failed to create the code case index: {}",
+                    error_chain(&e)
+                ))
+            })?;
             translate_store::migrate(&mut client).await?;
 
             // Backfill `concept_closure` for any system that has hierarchy edges
@@ -397,6 +407,7 @@ impl PostgresTerminologyBackend {
             translate_response_cache: Arc::new(RwLock::new(HashMap::new())),
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            code_case_flags: Arc::default(),
         })
     }
 
@@ -653,8 +664,10 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             translate_response_cache,
             refused_index,
             global_supplements_cache,
+            code_case_flags,
         } = self;
         refused_index.clear();
+        code_case_flags.clear();
 
         if let Ok(mut guard) = global_supplements_cache.write() {
             *guard = None;
