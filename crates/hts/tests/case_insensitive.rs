@@ -979,6 +979,149 @@ async fn assert_the_note_names_the_version_validated(app: App) {
     }
 }
 
+/// Every form of `$validate-code` input, and the answers for a version that
+/// is not stored: a code written in another case gets the answer of the code
+/// as the code system writes it, plus the note about its case when it is
+/// valid.
+async fn assert_every_input_form_contract(app: App) {
+    let names = Canonicals::new();
+    let ci = names.url("ci");
+    let all = names.url("vs-all");
+    app.import(bundle(vec![
+        code_system(&ci, Some(false)),
+        value_set(&all, json!({"include": [{"system": ci}]})),
+    ]))
+    .await;
+
+    let note = "CODE_CASE_DIFFERENCE".to_string();
+    let forms = |code: &str| -> Vec<(&'static str, &'static str, Value)> {
+        let cc = json!({"coding": [
+            {"system": ci, "code": code},
+            {"system": ci, "code": "Gamma"}
+        ]});
+        vec![
+            (
+                "cs code",
+                "/CodeSystem/$validate-code",
+                json!([
+                {"name": "url", "valueUri": ci}, {"name": "code", "valueCode": code}]),
+            ),
+            (
+                "cs coding",
+                "/CodeSystem/$validate-code",
+                json!([
+                {"name": "coding", "valueCoding": {"system": ci, "code": code}}]),
+            ),
+            (
+                "cs codeableConcept",
+                "/CodeSystem/$validate-code",
+                json!([
+                {"name": "url", "valueUri": ci}, {"name": "codeableConcept", "valueCodeableConcept": cc}]),
+            ),
+            (
+                "cs code, version not stored",
+                "/CodeSystem/$validate-code",
+                json!([
+                {"name": "url", "valueUri": ci}, {"name": "version", "valueString": "9.9.9"},
+                {"name": "code", "valueCode": code}]),
+            ),
+            (
+                "cs coding, version not stored",
+                "/CodeSystem/$validate-code",
+                json!([
+                {"name": "coding", "valueCoding": {"system": ci, "version": "9.9.9", "code": code}}]),
+            ),
+            (
+                "vs code",
+                "/ValueSet/$validate-code",
+                json!([
+                {"name": "url", "valueUri": all}, {"name": "system", "valueUri": ci},
+                {"name": "code", "valueCode": code}]),
+            ),
+            (
+                "vs coding",
+                "/ValueSet/$validate-code",
+                json!([
+                {"name": "url", "valueUri": all},
+                {"name": "coding", "valueCoding": {"system": ci, "code": code}}]),
+            ),
+            (
+                "vs codeableConcept",
+                "/ValueSet/$validate-code",
+                json!([
+                {"name": "url", "valueUri": all},
+                {"name": "codeableConcept", "valueCodeableConcept": cc}]),
+            ),
+            (
+                "vs code, version not stored",
+                "/ValueSet/$validate-code",
+                json!([
+                {"name": "url", "valueUri": all}, {"name": "system", "valueUri": ci},
+                {"name": "systemVersion", "valueString": "9.9.9"},
+                {"name": "code", "valueCode": code}]),
+            ),
+            (
+                "vs coding, version not stored",
+                "/ValueSet/$validate-code",
+                json!([
+                {"name": "url", "valueUri": all},
+                {"name": "coding", "valueCoding": {"system": ci, "version": "9.9.9", "code": code}}]),
+            ),
+            (
+                "vs code, system inferred",
+                "/ValueSet/$validate-code",
+                json!([
+                {"name": "url", "valueUri": all}, {"name": "inferSystem", "valueBoolean": true},
+                {"name": "code", "valueCode": code}]),
+            ),
+        ]
+    };
+    for other in ["beta", "BETA"] {
+        for ((form, path, exact), (_, _, written)) in forms("Beta").into_iter().zip(forms(other)) {
+            let (exact_status, exact) = app.post(path, parameters(exact)).await;
+            let (status, answer) = app.post(path, parameters(written)).await;
+            assert_eq!(status, exact_status, "{form} {other}: {answer}");
+            if !status.is_success() {
+                continue;
+            }
+            assert_eq!(
+                values(&answer, "result"),
+                values(&exact, "result"),
+                "{form} {other}: {answer} instead of {exact}"
+            );
+            let mut ids = message_ids(&answer);
+            ids.retain(|id| *id != note);
+            assert_eq!(
+                ids,
+                message_ids(&exact),
+                "{form} {other}: {answer} instead of {exact}"
+            );
+            if value(&answer, "result") == true {
+                assert!(
+                    message_ids(&answer).contains(&note),
+                    "{form} {other}: the note is missing in {answer}"
+                );
+            }
+        }
+    }
+
+    // The limit on the codings of one CodeableConcept is applied to codes in
+    // any case alike.
+    let many: Vec<Value> = (0..101)
+        .map(|_| json!({"system": ci, "code": "beta"}))
+        .collect();
+    let (status, answer) = app
+        .post(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": all},
+                {"name": "codeableConcept", "valueCodeableConcept": {"coding": many}}
+            ])),
+        )
+        .await;
+    assert!(status.is_client_error(), "{status} {answer}");
+}
+
 /// Supplements of a code system that is not case sensitive.
 async fn assert_supplement_contract(app: App) {
     let names = Canonicals::new();
@@ -1330,6 +1473,11 @@ mod sqlite {
     }
 
     #[tokio::test]
+    async fn every_input_form() {
+        assert_every_input_form_contract(app()).await;
+    }
+
+    #[tokio::test]
     async fn the_note_names_the_version_validated() {
         assert_the_note_names_the_version_validated(app()).await;
     }
@@ -1378,6 +1526,11 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn codes_that_differ_only_by_case() {
         assert_colliding_codes_contract(app().await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_input_form() {
+        assert_every_input_form_contract(app().await).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
