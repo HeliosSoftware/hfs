@@ -1,8 +1,9 @@
 //! Bundle entries whose `request.url` names a FHIR operation (#868, step 1).
 //!
-//! An entry URL such as `ValueSet/$lookup`, `Patient/123/$everything` or
-//! `$diff` names an *operation*, which a Bundle entry cannot run: the handlers
-//! behind those routes are not dispatched from `batch.rs`. What was wrong was
+//! An entry URL such as `ValueSet/$lookup`, `Patient/123/$meta` or `$diff`
+//! names an *operation*. A Bundle entry runs `$validate` and
+//! `Patient/$everything` (`bundle_operation_dispatch.rs`) and no other: the
+//! handlers behind those routes are not dispatched from `batch.rs`. What was wrong was
 //! how the entry was refused, and for `GET` that it was not refused at all:
 //!
 //! - `POST ValueSet/$lookup` took its last segment for a resource type, so the
@@ -181,12 +182,12 @@ async fn batch_get_instance_operation_is_refused_not_read_as_the_instance() {
 
     let entries = post_batch(
         &server,
-        vec![json!({ "request": { "method": "GET", "url": "Patient/p1/$everything" } })],
+        vec![json!({ "request": { "method": "GET", "url": "Patient/p1/$meta" } })],
     )
     .await;
 
     assert_eq!(entries.len(), 1);
-    assert_batch_entry_refused(&entries[0], "$everything");
+    assert_batch_entry_refused(&entries[0], "$meta");
     assert!(
         !entries[0].to_string().contains(SEEDED_FAMILY),
         "the Patient must not have been read: {}",
@@ -278,7 +279,7 @@ async fn batch_operation_entry_does_not_stop_its_siblings() {
                 "request": { "method": "POST", "url": "Patient" },
                 "resource": { "resourceType": "Patient", "name": [{ "family": "Before" }] }
             }),
-            json!({ "request": { "method": "GET", "url": "Patient/p1/$everything" } }),
+            json!({ "request": { "method": "GET", "url": "Patient/p1/$meta" } }),
             json!({
                 "request": { "method": "POST", "url": "Patient" },
                 "resource": { "resourceType": "Patient", "name": [{ "family": "After" }] }
@@ -289,7 +290,7 @@ async fn batch_operation_entry_does_not_stop_its_siblings() {
 
     assert_eq!(entries.len(), 3);
     assert_eq!(entries[0]["response"]["status"], "201 Created");
-    assert_batch_entry_refused(&entries[1], "$everything");
+    assert_batch_entry_refused(&entries[1], "$meta");
     assert_eq!(entries[2]["response"]["status"], "201 Created");
     assert_eq!(
         patient_count(&backend).await,
@@ -308,9 +309,9 @@ async fn batch_operation_url_is_refused_on_every_method() {
     let entries = post_batch(
         &server,
         vec![
-            json!({ "request": { "method": "GET", "url": "Patient/p1/$everything" } }),
+            json!({ "request": { "method": "GET", "url": "Patient/p1/$meta" } }),
             json!({
-                "request": { "method": "POST", "url": "Patient/p1/$validate" },
+                "request": { "method": "POST", "url": "Patient/p1/$meta-add" },
                 "resource": { "resourceType": "Parameters" }
             }),
             json!({
@@ -330,7 +331,7 @@ async fn batch_operation_url_is_refused_on_every_method() {
     for (entry, operation) in
         entries
             .iter()
-            .zip(["$everything", "$validate", "$purge", "$purge", "$expunge"])
+            .zip(["$meta", "$meta-add", "$purge", "$purge", "$expunge"])
     {
         assert_batch_entry_refused(entry, operation);
     }
@@ -359,10 +360,10 @@ async fn batch_absolute_and_percent_encoded_operation_urls_are_refused() {
             json!({
                 "request": {
                     "method": "GET",
-                    "url": "http://localhost:8080/Patient/p1/$everything"
+                    "url": "http://localhost:8080/Patient/p1/$meta"
                 }
             }),
-            json!({ "request": { "method": "GET", "url": "Patient/p1/%24everything" } }),
+            json!({ "request": { "method": "GET", "url": "Patient/p1/%24meta" } }),
             json!({
                 "request": { "method": "POST", "url": "http://localhost:8080/ValueSet/$lookup" },
                 "resource": { "resourceType": "Parameters" }
@@ -371,8 +372,8 @@ async fn batch_absolute_and_percent_encoded_operation_urls_are_refused() {
     )
     .await;
 
-    assert_batch_entry_refused(&entries[0], "$everything");
-    assert_batch_entry_refused(&entries[1], "$everything");
+    assert_batch_entry_refused(&entries[0], "$meta");
+    assert_batch_entry_refused(&entries[1], "$meta");
     assert_batch_entry_refused(&entries[2], "$lookup");
 }
 
@@ -479,7 +480,7 @@ async fn transaction_with_an_operation_entry_fails_whole_and_writes_nothing() {
 
 /// A transaction's instance-read entry runs inside the storage transaction, so
 /// before the fix the backend's `[type]/[id]` parser took the last two segments
-/// of `Patient/p1/$everything` for the type `p1` and the id `$everything`, and
+/// of `Patient/p1/$meta` for the type `p1` and the id `$meta`, and
 /// the bundle failed as the opaque "Entry failed with status 404" - not an
 /// honest refusal. (A transaction `DELETE` of such a URL answered `204` for a
 /// delete of nothing: see the mutation test below.)
@@ -492,7 +493,7 @@ async fn transaction_get_instance_operation_is_refused_not_read_as_the_instance(
         &server,
         bundle_of(
             "transaction",
-            vec![json!({ "request": { "method": "GET", "url": "Patient/p1/$everything" } })],
+            vec![json!({ "request": { "method": "GET", "url": "Patient/p1/$meta" } })],
         ),
     )
     .await;
@@ -500,7 +501,7 @@ async fn transaction_get_instance_operation_is_refused_not_read_as_the_instance(
     response.assert_status(StatusCode::NOT_IMPLEMENTED);
     let body = response.text();
     let outcome: Value = serde_json::from_str(&body).expect("OperationOutcome");
-    assert_operation_refusal_text(&outcome, "$everything");
+    assert_operation_refusal_text(&outcome, "$meta");
     assert!(
         !body.contains(SEEDED_FAMILY),
         "the Patient must not have been read: {body}"
@@ -521,7 +522,7 @@ async fn transaction_mutation_operation_urls_never_reach_storage() {
     for (method, url) in [
         ("DELETE", "Patient/p1/$expunge"),
         ("PUT", "Patient/p1/$purge"),
-        ("POST", "Patient/p1/$validate"),
+        ("POST", "Patient/p1/$meta-add"),
     ] {
         let mut entry = json!({ "request": { "method": method, "url": url } });
         if method != "DELETE" {

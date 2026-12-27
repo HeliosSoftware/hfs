@@ -23,7 +23,7 @@ use axum::{
 use helios_audit::{AuditAction, AuditEventBuilder, AuditSink, DenialRecorded, ExclusionFilter};
 
 use crate::audit::AttributeToPrincipal;
-use crate::error::ForbiddenReason;
+use crate::error::{ForbiddenReason, RestError};
 use crate::extractors::{TrustedProxies, client_addr};
 use helios_auth::{
     AccessScope, AuthConfig, AuthError, AuthProvider, FhirOperation, Principal, SmartPermissions,
@@ -1002,6 +1002,38 @@ fn patient_scope_refusal(what: &str) -> String {
     format!(
         "{what} is not available under a patient/ scope: it cannot be confined to the launch patient's compartment"
     )
+}
+
+/// Authorizes one operation a Bundle entry invokes as this layer authorizes
+/// the direct request, from what the operation's route declares (#868).
+///
+/// `path` is the path the FHIR router would be handed. The error is the `403`
+/// the direct request gets, with `context` naming the entry. A route that runs
+/// no scope check here is authorized by its handler, which a Bundle entry does
+/// not go through, so it is refused.
+pub(crate) fn authorize_entry_operation(
+    principal: &Principal,
+    method: &str,
+    path: &str,
+    context: &str,
+) -> Result<(), RestError> {
+    let forbidden = |message: String| RestError::Forbidden {
+        message: format!("{message} ({context})"),
+    };
+    let Classified::Operation(resource_type, operation) = classify(None, path, path, method) else {
+        return Err(forbidden(format!(
+            "{method} {path} is not available in a Bundle entry"
+        )));
+    };
+    match SmartScopePolicy::check(principal, &resource_type, operation) {
+        Ok(AccessScope::Unrestricted) => Ok(()),
+        Ok(AccessScope::PatientCompartment { patient_id }) => {
+            patient_compartment_check(None, path, path, method, &patient_id).map_err(forbidden)
+        }
+        Err(_) => Err(forbidden(format!(
+            "Insufficient scope for {operation} on {resource_type}"
+        ))),
+    }
 }
 
 /// Whether a compartment-confined grant may proceed with a request (#1618):

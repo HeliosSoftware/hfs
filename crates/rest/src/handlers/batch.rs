@@ -40,6 +40,7 @@ use crate::extractors::{FhirVersionExtractor, TenantExtractor};
 use crate::fhir_types::{
     admit_resource_type, is_valid_resource_type, is_valid_resource_type_for_version,
 };
+use crate::handlers::bundle_operation::{OperationCall, PreparedOperation};
 use crate::handlers::extract_patient_from_resource;
 use crate::handlers::history::{HistoryLevel, execute_history_bundle, parse_history_query};
 use crate::handlers::patch::StoredContentGrant;
@@ -620,8 +621,32 @@ where
     // response entries carry no resource.
     let mut withheld_patch_bodies: std::collections::HashSet<usize> =
         std::collections::HashSet::new();
+    // The entries that invoke an operation (#868). They are authorized and
+    // their inputs judged here, where a refusal fails the bundle before any
+    // write, and run after the commit with the deferred GET entries: the
+    // operations dispatched only read.
+    let mut deferred_operations: Vec<(usize, BundleEntry, PreparedOperation)> = Vec::new();
 
-    for (index, entry) in json_entries.into_iter().enumerate() {
+    for (index, mut entry) in json_entries.into_iter().enumerate() {
+        if let Some((call, bundle_entry)) = take_operation_entry(&mut entry) {
+            let operation = call
+                .prepare(
+                    state,
+                    &tenant,
+                    fhir_version,
+                    principal,
+                    bundle_entry.resource.as_ref(),
+                    &format!("transaction entry {index}"),
+                )
+                .map_err(|error| match error {
+                    RestError::BadRequest { message } => RestError::BadRequest {
+                        message: format!("Entry {index}: {message}"),
+                    },
+                    other => other,
+                })?;
+            deferred_operations.push((index, bundle_entry, operation));
+            continue;
+        }
         match parse_bundle_entry(entry) {
             Ok((mut bundle_entry, full_url)) => {
                 // A GET entry is a search, read, vread or history read by its
@@ -1231,7 +1256,7 @@ where
             //
             // Each runs under its own compartment, as it does in a batch.
             let mut deferred_results: Vec<(usize, BundleEntry, BundleEntryResult)> =
-                Vec::with_capacity(deferred_gets.len());
+                Vec::with_capacity(deferred_gets.len() + deferred_operations.len());
             for (index, entry, deferred) in deferred_gets {
                 let result = execute_get_entry(
                     state,
@@ -1243,6 +1268,10 @@ where
                     entry.if_none_match.as_deref(),
                 )
                 .await;
+                deferred_results.push((index, entry, result));
+            }
+            for (index, entry, operation) in deferred_operations {
+                let result = operation_result(operation.execute(state, &tenant).await);
                 deferred_results.push((index, entry, result));
             }
 
@@ -1338,7 +1367,14 @@ where
                 failure_status.as_u16(),
                 create_operation_outcome("error", failure_code, &failure_description),
             );
-            let deferred_entries = deferred_gets.iter().map(|(index, entry, _)| (index, entry));
+            let deferred_entries = deferred_gets
+                .iter()
+                .map(|(index, entry, _)| (index, entry))
+                .chain(
+                    deferred_operations
+                        .iter()
+                        .map(|(index, entry, _)| (index, entry)),
+                );
             for (orig_idx, entry) in indexed_entries
                 .iter()
                 .map(|(index, entry, _)| (index, entry))
@@ -1601,7 +1637,25 @@ where
     let if_none_match = request.get("ifNoneMatch").and_then(|v| v.as_str());
     let if_none_exist = request.get("ifNoneExist").and_then(|v| v.as_str());
 
-    // A URL that names an operation is refused before anything reads it as a
+    // An operation this server runs from a Bundle entry (#868).
+    if let Some(call) = OperationCall::parse(bundle_method_to_http_method(&method), url) {
+        let prepared = call.prepare(
+            state,
+            tenant,
+            fhir_version,
+            principal,
+            entry.get("resource"),
+            &format!("batch entry {index}"),
+        );
+        return match prepared {
+            // Boxed: a walk's future is large, and this one is polled inside
+            // every batch entry's.
+            Ok(operation) => operation_result(Box::pin(operation.execute(state, tenant)).await),
+            Err(e) => entry_failure(e),
+        };
+    }
+
+    // Any other URL that names an operation is refused before anything reads it as a
     // type, an id or a search: the URL parsers below keep only the first or the
     // last two segments and would answer `GET Patient/p1/$everything` as a read
     // of `Patient/p1` (#868). The transaction arm refuses the same URLs through
@@ -2972,7 +3026,27 @@ fn emit_entry_audit<S>(
     let get_target = (method == "GET")
         .then(|| classify_get_entry_url(url).ok())
         .flatten();
-    let history_audit = get_target.as_ref().and_then(GetEntryTarget::history_audit);
+    // An operation entry is audited as an execution on the type and id its URL
+    // names, as the direct request is (#868).
+    let operation_call = OperationCall::parse(method, url);
+    let history_audit = match &operation_call {
+        Some(call) => {
+            let patient = call.everything_patient(principal);
+            Some(HistoryAudit {
+                action: helios_audit::balp::detect_interaction(
+                    call.method(),
+                    &call.path(),
+                    Some(call.resource_type()),
+                    call.id(),
+                ),
+                resource_type: call.resource_type(),
+                id: call.id(),
+                answers_with_bundle: true,
+                patient: patient.map(|id| format!("Patient/{id}")),
+            })
+        }
+        None => get_target.as_ref().and_then(GetEntryTarget::history_audit),
+    };
 
     let action = history_audit
         .as_ref()
@@ -3421,8 +3495,9 @@ fn parse_entry_method(request: &Value) -> Result<BundleMethod, EntryMethodRefusa
 /// operation (#868).
 ///
 /// A URL whose **last** path segment begins with `$` names an operation
-/// (`$lookup`, `[type]/$expand`, `[type]/[id]/$everything`), which a Bundle
-/// entry does not dispatch. It is refused honestly rather than left to the
+/// (`$lookup`, `[type]/$expand`, `[type]/[id]/$purge`). The few a Bundle entry
+/// runs are taken out first ([`OperationCall::parse`]); the rest are not
+/// dispatched. They are refused honestly rather than left to the
 /// entry parsers, which know only resources: the POST parser takes the last
 /// segment for a resource type, the GET parser keeps the first two segments of
 /// an address and so answered `GET Patient/p1/$everything` as a read of
@@ -3730,7 +3805,8 @@ fn classify_get_entry_url(url: &str) -> Result<GetEntryTarget, String> {
 }
 
 /// How the audit trail names a vread, history or compartment-search `GET`
-/// entry, which is not how it names a plain read or type search (#2380, #3051).
+/// entry or an operation entry, which is not how it names a plain read or type
+/// search (#2380, #3051, #868).
 struct HistoryAudit<'a> {
     /// What the audit middleware records for the direct request.
     action: AuditAction,
@@ -3738,7 +3814,8 @@ struct HistoryAudit<'a> {
     id: Option<&'a str>,
     /// The entry answers with a `history` Bundle, which names no entity. A
     /// vread's body is the version itself, and does. A compartment search
-    /// answers with a `searchset` Bundle, which names none either.
+    /// answers with a `searchset` Bundle, which names none either, and neither
+    /// does an operation's answer.
     answers_with_bundle: bool,
     /// The patient a search of a `Patient` compartment is about; `None` for
     /// every other shape, whose patient comes from the entity.
@@ -4004,6 +4081,41 @@ where
             resource_type: resource_type.to_string(),
             version,
         })
+    }
+}
+
+/// Takes a transaction entry that invokes an operation a Bundle entry runs
+/// (#868), leaving any other entry, malformed ones included, to
+/// [`parse_bundle_entry`].
+///
+/// The submitted resource is an operation input, not a resource to create, so
+/// it keeps the `id` a `POST` entry's resource loses.
+fn take_operation_entry(entry: &mut Value) -> Option<(OperationCall, BundleEntry)> {
+    let request = entry.get("request")?;
+    let method = parse_entry_method(request).ok()?;
+    let url = request.get("url")?.as_str()?.to_string();
+    let call = OperationCall::parse(bundle_method_to_http_method(&method), &url)?;
+    let resource = entry.get_mut("resource").map(Value::take);
+    let bundle_entry = BundleEntry {
+        method,
+        url,
+        resource,
+        if_match: None,
+        if_none_match: None,
+        if_none_exist: None,
+        full_url: None,
+        criteria: None,
+        update_only: false,
+    };
+    Some((call, bundle_entry))
+}
+
+/// The entry result of an operation: `200` with the resource it answers with,
+/// or its failure.
+fn operation_result(outcome: RestResult<Value>) -> BundleEntryResult {
+    match outcome {
+        Ok(resource) => searchset_result(resource),
+        Err(e) => entry_failure(e),
     }
 }
 
