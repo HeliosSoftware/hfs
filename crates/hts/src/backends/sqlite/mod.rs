@@ -890,8 +890,8 @@ impl SqliteTerminologyBackend {
         })
     }
 
-    /// Replaces how many `concept_closure` rows an import, or the finalization
-    /// of one, may give a code system before it is refused with
+    /// Replaces how many `concept_closure` rows an import, the finalization of
+    /// one, or a REST write may give a code system before it is refused with
     /// [`HtsError::TooCostly`]. The default is 200,000,000.
     pub fn with_max_closure_rows(mut self, rows: usize) -> Self {
         self.max_closure_rows = rows;
@@ -1182,6 +1182,10 @@ impl TerminologyCaches for SqliteTerminologyBackend {
 
 #[async_trait]
 impl BundleImportBackend for SqliteTerminologyBackend {
+    fn max_closure_rows(&self) -> usize {
+        self.max_closure_rows
+    }
+
     /// Parse a FHIR Bundle from raw JSON bytes and insert all contained
     /// terminology resources into SQLite.
     ///

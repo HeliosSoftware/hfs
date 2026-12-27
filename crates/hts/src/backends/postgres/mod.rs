@@ -437,8 +437,8 @@ impl PostgresTerminologyBackend {
         self
     }
 
-    /// Replaces how many `concept_closure` rows an import, or the finalization
-    /// of one, may give a code system before it is refused with
+    /// Replaces how many `concept_closure` rows an import, the finalization of
+    /// one, or a REST write may give a code system before it is refused with
     /// [`HtsError::TooCostly`]. The default is 200,000,000.
     pub fn with_max_closure_rows(mut self, rows: usize) -> Self {
         self.max_closure_rows = rows;
@@ -1049,6 +1049,10 @@ impl TerminologyMetadata for PostgresTerminologyBackend {
 
 #[async_trait]
 impl BundleImportBackend for PostgresTerminologyBackend {
+    fn max_closure_rows(&self) -> usize {
+        self.max_closure_rows
+    }
+
     /// Parse a FHIR Bundle via the shared [`bundle_parser`] and write all
     /// contained resources into the PostgreSQL normalized tables.
     async fn import_bundle(
@@ -1355,12 +1359,15 @@ impl BundleImportBackend for PostgresTerminologyBackend {
     }
 }
 
-/// Strict normalized replacement inside the active persistence transaction.
+/// Strict normalized replacement inside the active persistence transaction. A
+/// code system whose closure would take more than `max_closure_rows` rows is
+/// refused with [`HtsError::TooCostly`]; the caller rolls back.
 pub(crate) async fn write_resource_in_transaction(
     client: &deadpool_postgres::Client,
     resource_type: &str,
     content: &serde_json::Value,
     replace_id: Option<&str>,
+    max_closure_rows: usize,
 ) -> Result<(), HtsError> {
     let parsed = crate::import::parse_crud_resource(resource_type, content)?;
     let kind = crate::backends::resource_identity::ResourceKind::from_resource_type(resource_type)
@@ -1437,6 +1444,11 @@ pub(crate) async fn write_resource_in_transaction(
             .await
             .map_err(|error| HtsError::StorageError(error_chain(&error)))?;
         let sid: String = row.get(0);
+        // The build applies the default limit itself. Only a lower one needs
+        // this extra walk.
+        if max_closure_rows < MAX_CLOSURE_ROWS {
+            schema::ensure_closure_within(&***client, &sid, max_closure_rows).await?;
+        }
         schema::build_concept_closure_in_transaction(&***client, &sid).await?;
     }
     for vs in &parsed.value_sets {

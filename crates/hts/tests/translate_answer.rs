@@ -175,6 +175,69 @@ async fn a_value_set_that_cannot_be_evaluated_is_looked_up_once() {
     assert_eq!(reader.value_set_lookups(), 2);
 }
 
+/// A target value set gives a match per code, each with the element's
+/// `dependsOn`: a large attribute is refused once the matches of the request
+/// hold too much of it, also when it is the codings together that do.
+#[tokio::test]
+async fn a_large_attribute_is_not_repeated_without_limit() {
+    use serde_json::{Value, json};
+
+    let app = TestApp::new();
+    let ns = "http://t.example/n";
+    let (source, target) = (format!("{ns}/cs/source"), format!("{ns}/cs/target"));
+    let codes: Vec<Value> = (0..20).map(|i| json!({"code": format!("k{i}")})).collect();
+    // Twenty matches of each: 2 MB, 6 MB, 6 MB and 20 MB.
+    let element = |code: &str, size: usize| {
+        json!({"code": code, "target": [{
+            "valueSet": format!("{ns}/vs/all"),
+            "relationship": "equivalent",
+            "dependsOn": [{"attribute": "a", "valueString": "x".repeat(size)}]
+        }]})
+    };
+    scenarios::import(
+        app.router(),
+        &[
+            json!({"resourceType": "CodeSystem", "url": target, "version": "1", "status": "active",
+                   "content": "complete", "concept": codes}),
+            json!({"resourceType": "ValueSet", "url": format!("{ns}/vs/all"), "version": "1",
+                   "status": "active", "compose": {"include": [{"system": target}]}}),
+            json!({"resourceType": "ConceptMap", "url": format!("{ns}/cm"), "version": "1",
+            "status": "active", "group": [{"source": source, "target": target, "element": [
+                element("small", 100_000),
+                element("medium", 300_000),
+                element("medium-too", 300_000),
+                element("large", 1_000_000),
+            ]}]}),
+        ],
+    )
+    .await;
+    for (asked, expected) in [
+        (&["small"][..], 200),
+        (&["medium"][..], 200),
+        (&["large"][..], 422),
+        (&["medium", "medium-too"][..], 422),
+    ] {
+        let coding: Vec<Value> = asked
+            .iter()
+            .map(|code| json!({"system": source, "code": code}))
+            .collect();
+        let (status, body) = scenarios::translate(
+            app.router(),
+            &json!({"resourceType": "Parameters", "parameter": [
+                {"name": "codeableConcept", "valueCodeableConcept": {"coding": coding}}
+            ]}),
+        )
+        .await;
+        assert_eq!(status, expected, "{asked:?}");
+        if expected == 200 {
+            let matches = body["parameter"].as_array().unwrap().iter();
+            assert_eq!(matches.filter(|p| p["name"] == "match").count(), 20);
+        } else {
+            assert_eq!(body["issue"][0]["code"], "too-costly", "{body}");
+        }
+    }
+}
+
 /// A database written before `$translate` stored the groups of a map
 /// (`concept_map_groups`, `concept_map_elements.extra`,
 /// `concept_maps.groups_indexed`): opening it adds them from the stored

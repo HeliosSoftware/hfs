@@ -249,6 +249,87 @@ async fn an_expansion_over_the_size_limit_is_kept_for_its_next_page() {
     );
 }
 
+/// Without `count` the size limit applies to what the text filter leaves,
+/// whether the expansion is computed, kept, or not shared at all.
+#[tokio::test]
+async fn the_size_limit_applies_to_what_the_filter_leaves() {
+    let mut fixture = Fixture::new().await;
+    let system = fixture.url("filtered");
+    let concepts = ["x1", "x2", "y"].map(|code| json!({"code": code}));
+    fixture
+        .import(
+            json!({"resourceType": "CodeSystem", "url": system, "status": "active",
+            "content": "complete", "concept": concepts.to_vec()}),
+        )
+        .await;
+    let compose = json!({"include": [{"system": system}]});
+    fixture
+        .import(
+            json!({"resourceType": "ValueSet", "url": fixture.url("filtered-vs"),
+            "status": "active", "compose": compose}),
+        )
+        .await;
+    let url = |url: String| ExpandRequest {
+        url: Some(url),
+        ..Default::default()
+    };
+    let inline = ExpandRequest {
+        value_set: Some(json!({"resourceType": "ValueSet", "compose": compose})),
+        ..Default::default()
+    };
+    let requests = [
+        ("implicit", url(format!("{system}?fhir_vs"))),
+        ("stored", url(fixture.url("filtered-vs"))),
+        ("inline", inline.clone()),
+        (
+            "active only",
+            ExpandRequest {
+                active_only: true,
+                ..inline.clone()
+            },
+        ),
+        (
+            "not shared",
+            ExpandRequest {
+                tx_resources: vec![json!({"resourceType": "ValueSet", "url": "http://x/other"})],
+                ..inline.clone()
+            },
+        ),
+        (
+            "tree",
+            ExpandRequest {
+                hierarchical: Some(true),
+                ..inline
+            },
+        ),
+    ];
+    let cached = fixture.backend.clone();
+    for backend in [cached.clone().with_expansion_cache_bytes(0), cached] {
+        fixture.backend = backend;
+        for (name, request) in &requests {
+            let filtered = |filter: Option<&str>| ExpandRequest {
+                filter: filter.map(str::to_string),
+                max_expansion_size: Some(1),
+                ..request.clone()
+            };
+            // The second time from memory, where there is one.
+            for _ in 0..2 {
+                let answer = fixture.expand(filtered(Some("Y"))).await;
+                let answer = answer.unwrap_or_else(|e| panic!("{name}: {e}"));
+                let codes: Vec<_> = answer.contains.iter().map(|c| c.code.as_str()).collect();
+                assert_eq!((answer.total, codes), (Some(1), vec!["y"]), "{name}");
+                for filter in [None, Some("x")] {
+                    let refused = fixture.expand(filtered(filter)).await;
+                    assert!(
+                        matches!(refused, Err(HtsError::ExpansionTooCostly(_))),
+                        "{name}, {filter:?}: {refused:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_dated_request_is_not_answered_from_an_undated_one() {
     let fixture = Fixture::new().await;

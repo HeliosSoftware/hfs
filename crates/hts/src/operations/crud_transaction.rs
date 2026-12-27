@@ -54,11 +54,14 @@ pub(super) trait CrudTransaction: Transaction {
         kind: ResourceKind,
         id: &str,
     ) -> Result<Option<i32>, HtsError>;
+    /// Write the normalized rows of `content`. A code system whose closure
+    /// would take more than `max_closure_rows` rows is refused.
     async fn normalize(
         &mut self,
         kind: ResourceKind,
         content: Value,
         replace: bool,
+        max_closure_rows: usize,
     ) -> Result<(), HtsError>;
     async fn remove_normalized(&mut self, kind: ResourceKind, id: &str) -> Result<(), HtsError>;
 }
@@ -189,6 +192,7 @@ impl CrudTransaction for SqliteTransaction {
         kind: ResourceKind,
         content: Value,
         replace: bool,
+        max_closure_rows: usize,
     ) -> Result<(), HtsError> {
         self.run_on_connection(move |conn| {
             let id = if replace {
@@ -201,6 +205,7 @@ impl CrudTransaction for SqliteTransaction {
                 kind.resource_type(),
                 &content,
                 id,
+                max_closure_rows,
             ))
         })
         .await
@@ -287,6 +292,7 @@ impl CrudTransaction for PostgresTransaction {
         kind: ResourceKind,
         content: Value,
         replace: bool,
+        max_closure_rows: usize,
     ) -> Result<(), HtsError> {
         let client = self.transaction_client().await.map_err(storage_error)?;
         let id = if replace {
@@ -299,6 +305,7 @@ impl CrudTransaction for PostgresTransaction {
             kind.resource_type(),
             &content,
             id,
+            max_closure_rows,
         )
         .await
     }

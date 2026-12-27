@@ -25,8 +25,10 @@
 //!
 //! At most [`BATCH_SLOTS`] batches run at once, `$batch-validate-code`
 //! included; another one waits for a slot, before its body is parsed, and is
-//! then refused with `503` / `throttled` (see [`BatchBody`]).  The loop yields
-//! to the runtime once per entry, so the request timeout can end it.
+//! then refused with `503` / `throttled` (see [`BatchBody`]).  While
+//! [`BATCH_WAITERS_PER_SLOT`] batches wait for each slot, another one is refused
+//! at once.  The loop yields to the runtime once per entry, so the request
+//! timeout can end it.
 //!
 //! # FHIR specification
 //! <https://hl7.org/fhir/http.html#transaction>
@@ -73,12 +75,19 @@ pub const MAX_BATCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// ValueSet validations had a third or more of them refused.
 pub const BATCH_SLOTS: usize = 16;
 
+/// How many batches may wait for each batch slot.
+///
+/// A waiting batch holds its body, up to the body limit, so this bounds what
+/// the ones that wait hold between them.
+pub const BATCH_WAITERS_PER_SLOT: usize = 4;
+
 /// The JSON body of a batch request, `POST /` or `$batch-validate-code`, and
 /// the batch slot it was parsed in.
 ///
 /// The slot is taken once the body has arrived, so that a slow upload does not
 /// keep it from other batches, and before the body is parsed, which takes
-/// several times its size in memory. Keep `slot` until the batch is answered.
+/// several times its size in memory. For the same reason a batch counts as
+/// waiting ([`BATCH_WAITERS_PER_SLOT`]) only once its body has arrived. Keep `slot` until the batch is answered.
 pub struct BatchBody {
     pub(crate) body: Value,
     pub(crate) slot: OwnedSemaphorePermit,
@@ -708,6 +717,51 @@ mod tests {
             assert!(state.batch_slots().try_acquire().is_some(), "given back");
             upload.abort();
         }
+    }
+
+    /// Batches past the ones that may wait are refused without waiting;
+    /// uploads that never end are not among the ones that wait.
+    #[tokio::test]
+    async fn a_batch_is_refused_at_once_when_too_many_wait() {
+        let state = make_state().with_batch_slots(1, Duration::from_secs(600));
+        let app = app_of(state.clone());
+        let mut uploads = Vec::new();
+        for _ in 0..2 * BATCH_WAITERS_PER_SLOT {
+            let started = std::sync::Arc::new(tokio::sync::Notify::new());
+            let reading = started.clone();
+            let stalled = Body::from_stream(futures::stream::once(async move {
+                reading.notify_one();
+                std::future::pending::<Result<&str, std::io::Error>>().await
+            }));
+            let request = Request::post("/")
+                .header(header::CONTENT_TYPE, "application/fhir+json")
+                .body(stalled)
+                .unwrap();
+            uploads.push(tokio::spawn(app.clone().oneshot(request)));
+            started.notified().await;
+        }
+
+        let held = state.batch_slots().acquire().await.unwrap();
+        let waiting: Vec<_> = (0..BATCH_WAITERS_PER_SLOT)
+            .map(|_| tokio::spawn(post_json(app.clone(), bundle_of("batch", 1))))
+            .collect();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(waiting.iter().all(|batch| !batch.is_finished()));
+
+        let refused = post_json(app.clone(), bundle_of("batch", 1));
+        let refused = tokio::time::timeout(Duration::from_secs(60), refused).await;
+        let refused = refused.expect("refused without waiting");
+        assert_eq!(refused.status(), 503);
+        assert!(refused.headers().contains_key(header::RETRY_AFTER));
+
+        drop(held);
+        for batch in waiting {
+            assert_eq!(batch.await.unwrap().status(), 200);
+        }
+        assert!(uploads.iter().all(|upload| !upload.is_finished()));
+        uploads.iter().for_each(|upload| upload.abort());
     }
 
     /// Entries that fail before any backend call never wait, so without a

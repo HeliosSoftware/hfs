@@ -106,10 +106,11 @@ pub struct HtsConfig {
     #[arg(long, env = "HTS_MAX_SEARCH_PAGE_BYTES", default_value = "10485760")]
     pub max_search_page_bytes: usize,
 
-    /// How many batches (`POST /` and `ValueSet/$batch-validate-code`
-    /// together) may run at once; at least 1. Another one waits up to 5 s and
-    /// is then refused with HTTP 503. Each running batch may hold 8 MiB of
-    /// results.
+    /// How many batches (`POST /`, `ValueSet/$batch-validate-code` and
+    /// `CodeSystem/$batch-validate-code` together) may run at once. The
+    /// minimum is 1. Another one waits up to 5 s and is then refused with
+    /// HTTP 503. At most 4 times this number wait; any beyond that are
+    /// refused at once. Each running batch may hold 8 MiB of results.
     #[arg(long, env = "HTS_BATCH_SLOTS", default_value = "16",
           value_parser = clap::value_parser!(u32).range(1..))]
     pub batch_slots: u32,

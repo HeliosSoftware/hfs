@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use crate::operations::batch::BATCH_SLOTS;
+use crate::operations::batch::{BATCH_SLOTS, BATCH_WAITERS_PER_SLOT};
 use crate::operations::closure::CLOSURE_SLOTS;
 use crate::slots::{RequestSlots, SLOT_WAIT};
 use crate::traits::TerminologyBackend;
@@ -561,7 +561,8 @@ impl<B: TerminologyBackend> AppState<B> {
                 BATCH_SLOTS,
                 SLOT_WAIT,
                 "Too many batch requests are being answered; retry shortly",
-            ),
+            )
+            .with_waiters_per_slot(BATCH_WAITERS_PER_SLOT),
         }
     }
 
@@ -666,7 +667,8 @@ impl<B: TerminologyBackend> AppState<B> {
     }
 
     /// Replaces the slots `POST /` and `$batch-validate-code` run in, like
-    /// [`Self::with_closure_slots`]. The default is 16 slots and 5 s;
+    /// [`Self::with_closure_slots`]. At most 4 requests for each slot wait at
+    /// once; more are refused without waiting. The default is 16 slots and 5 s;
     /// [`create_app`](crate::server::create_app) sets `HTS_BATCH_SLOTS` of them.
     pub fn with_batch_slots(mut self, slots: usize, wait: Duration) -> Self {
         self.batch_slots = self.batch_slots.resized(slots, wait);

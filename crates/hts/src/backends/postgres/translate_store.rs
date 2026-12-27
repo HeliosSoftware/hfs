@@ -16,7 +16,7 @@ use tokio_postgres::Client;
 use super::error_chain;
 use super::schema::HTS_SCHEMA_LOCK;
 use super::use_refusal::run_ddl;
-use crate::backends::{MAX_TRANSLATE_ROWS, ensure_translate_within};
+use crate::backends::{MAX_TRANSLATE_GROUPS, MAX_TRANSLATE_ROWS, ensure_translate_within};
 use crate::error::HtsError;
 use crate::import::bundle_parser::parse_concept_map_value;
 use crate::types::{MapGroupQuery, StoredMap, StoredMapElement, StoredMapGroup};
@@ -313,6 +313,7 @@ pub(crate) async fn maps(
                                   m.target_system COLLATE \"C\",
                                   m.source_version COLLATE \"C\" NULLS FIRST,
                                   m.target_version COLLATE \"C\" NULLS FIRST";
+    let row_limit = MAX_TRANSLATE_GROUPS + 1;
     // Each statement has two halves: the maps whose groups are indexed, and
     // the maps that are not (none, after `migrate`), whose groups are read
     // off their element rows through the partial index. The column names are
@@ -334,7 +335,7 @@ pub(crate) async fn maps(
                        FROM concept_maps cm
                        JOIN concept_map_elements e ON e.map_id = cm.id
                       WHERE cm.url = $1 AND cm.groups_indexed IS NULL AND {usable}
-                     ) m {ORDER}"
+                     ) m {ORDER} LIMIT {row_limit}"
                 ),
                 &[url, &query.date],
             )
@@ -362,13 +363,14 @@ pub(crate) async fn maps(
                        JOIN concept_map_elements e ON e.map_id = cm.id
                       WHERE cm.groups_indexed IS NULL
                         AND e.{near} = $1 AND ($2::text IS NULL OR e.{far} = $2) AND {usable}
-                     ) m {ORDER}"
+                     ) m {ORDER} LIMIT {row_limit}"
                 ),
                 &[&query.system, &query.other_system, &query.date],
             )
             .await
     }
     .map_err(storage_error)?;
+    ensure_translate_within(rows.len(), MAX_TRANSLATE_GROUPS, "ConceptMap groups")?;
 
     let mut maps: Vec<StoredMap> = Vec::new();
     for row in rows {
@@ -396,12 +398,14 @@ pub(crate) async fn maps(
                 target_version: row.get(9),
                 unmapped: row.get(10),
             };
-            // Groups that differ in a version are groups of their own.
-            if !groups.iter().any(|known| {
-                known.source_system == group.source_system
-                    && known.target_system == group.target_system
-                    && known.source_version == group.source_version
-                    && known.target_version == group.target_version
+            // Groups that differ in a version are groups of their own. The
+            // rows are in the order of what tells groups apart, so a repeated
+            // one follows the first.
+            if groups.last().is_none_or(|known| {
+                known.source_system != group.source_system
+                    || known.target_system != group.target_system
+                    || known.source_version != group.source_version
+                    || known.target_version != group.target_version
             }) {
                 groups.push(group);
             }

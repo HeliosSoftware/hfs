@@ -408,6 +408,16 @@ pub(crate) fn retain_strongest_rank<T>(rows: &mut Vec<T>, rank_of: impl Fn(&T) -
 /// Most matches one `$translate` answer may hold.
 pub(crate) const MAX_TRANSLATE_MATCHES: usize = 1000;
 
+/// Most bytes of content (texts, `dependsOn` and `product`) the matches of
+/// one `$translate` request may hold. Each match has its own copy of what its
+/// element says, so a large attribute is multiplied by the matches.
+pub(crate) const MAX_TRANSLATE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Most ConceptMap groups `$translate` reads to find the maps that apply. The
+/// query asks for one more, as for [`MAX_TRANSLATE_ROWS`].
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const MAX_TRANSLATE_GROUPS: usize = 10_000;
+
 /// Most ConceptMap elements `$translate` reads for one code. The query asks
 /// for one more, so that a full answer can be told from a cut one.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -427,8 +437,10 @@ pub(crate) fn ensure_translate_within(
 ) -> Result<(), crate::error::HtsError> {
     if count > limit {
         return Err(crate::error::HtsError::TooCostly(format!(
-            "$translate found more than {limit} {what} for this code; \
-             name the ConceptMap (url) or the systems to narrow it"
+            "$translate found more than {limit} {what}, the most one request may ask for. \
+             Name the ConceptMap (url), the source and target systems and a single coding to \
+             narrow the request; one that already does asks for more than this server returns \
+             at once, and the ConceptMap itself has to be read instead"
         )));
     }
     Ok(())

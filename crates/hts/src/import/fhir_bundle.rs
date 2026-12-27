@@ -8,7 +8,7 @@
 //! the order guaranteed by [`crate::import::bundle_parser::parse_bundle`].
 
 #[cfg(feature = "sqlite")]
-use crate::backends::concept_closure::refusal_of;
+use crate::backends::concept_closure::{MAX_CLOSURE_ROWS, refusal_of};
 #[cfg(feature = "sqlite")]
 use crate::backends::resource_identity::ResourceKind;
 #[cfg(feature = "sqlite")]
@@ -1099,13 +1099,16 @@ pub(crate) fn delete_concept_map(conn: &Connection, id: &str) -> Result<(), HtsE
     Ok(())
 }
 
-/// Strict replacement on the caller's active resource transaction.
+/// Strict replacement on the caller's active resource transaction. A code
+/// system whose closure would take more than `max_closure_rows` rows is refused
+/// with [`HtsError::TooCostly`]; the caller rolls back.
 #[cfg(feature = "sqlite")]
 pub(crate) fn write_resource_in_transaction(
     conn: &Connection,
     resource_type: &str,
     content: &serde_json::Value,
     replace_id: Option<&str>,
+    max_closure_rows: usize,
 ) -> Result<(), HtsError> {
     let parsed = crate::import::parse_crud_resource(resource_type, content)?;
     let kind = ResourceKind::from_resource_type(resource_type).ok_or_else(|| {
@@ -1174,6 +1177,11 @@ pub(crate) fn write_resource_in_transaction(
                 |row| row.get(0),
             )
             .map_err(|error| HtsError::StorageError(error.to_string()))?;
+        // The build applies the default limit itself. Only a lower one needs
+        // this extra walk.
+        if max_closure_rows < MAX_CLOSURE_ROWS {
+            schema::ensure_closure_within(conn, &sid, max_closure_rows)?;
+        }
         schema::build_concept_closure_in_transaction(conn, &sid)?;
     }
     for vs in &parsed.value_sets {
@@ -1873,8 +1881,14 @@ mod tests {
             let resource = hierarchical_cs();
             for replace_id in [None, resource["id"].as_str()] {
                 let tx = conn.unchecked_transaction().unwrap();
-                super::write_resource_in_transaction(&tx, "CodeSystem", &resource, replace_id)
-                    .unwrap();
+                super::write_resource_in_transaction(
+                    &tx,
+                    "CodeSystem",
+                    &resource,
+                    replace_id,
+                    super::MAX_CLOSURE_ROWS,
+                )
+                .unwrap();
                 tx.commit().unwrap();
             }
         }

@@ -28,7 +28,7 @@ Route count: **44**
 | GET | `/health` | – | json-only | Process health | Always 200; does **not** check database |
 | GET | `/metadata` | – | +xml | CapabilityStatement | `mode=terminology` → TerminologyCapabilities; other values fall back to CapabilityStatement |
 | GET | `/metrics` | – | text/plain | Prometheus text | 503 with plain-text body if recorder skipped |
-| POST | `/` | Bundle | +xml | Root batch/transaction | Accepts `batch` / `transaction`; **not atomic**; only three entry URLs supported (see below); more than 1000 entries or 8 MiB of results → whole request 422 `too-costly`; 16 at once (`HTS_BATCH_SLOTS`), else 503; `entry` not an array → 400 |
+| POST | `/` | Bundle | +xml | Root batch/transaction | Accepts `batch` / `transaction`; **not atomic**; only three entry URLs supported (see below); more than 1000 entries or 8 MiB of results → whole request 422 `too-costly`; 16 at once with `$batch-validate-code` (`HTS_BATCH_SLOTS`), else 503 after 5 s, or at once when 4 x that number already wait; `entry` not an array → 400 |
 | POST | `/import` | Raw JSON Bundle | json-only | FHIR Bundle import | Returns non-FHIR JSON summary; 200 / 202 / 207 / 400 / 500, and 422 (nothing imported) for a code system hierarchy too large to index |
 | POST | `/$closure` | Params | +xml | Closure-table maintenance (system level) | Stateful: see the ConceptMap section; `/ConceptMap/$closure` is the same handler |
 
@@ -165,7 +165,7 @@ Standard `HtsError` → HTTP mapping applies to most 4xx/5xx responses.
 | 200 | Success. Also: `$validate-code` / `$translate` "no match" with `result=false` |
 | 201 | Create returned resource + `Location` + ETag |
 | 204 | Delete success. Also: HFS-side `/ui/editor/expand` degrade path (no terminology server, upstream failure, or a caller who may not search `ValueSet`) |
-| 207 | `/import` only: 200 = clean, 207 = partial success (non-fatal errors in `errors[]`; an entry for a server fault names the resource and carries a fixed sentence, the detail is in the HTS log), 400 = bad JSON / non-Bundle root, 500 = backend failure |
+| 207 | `/import` only: 200 = clean, 202 = closure rebuild still running (`finalize=true`), 207 = partial success (non-fatal errors in `errors[]`; an entry for a server fault names the resource and carries a fixed sentence, the detail is in the HTS log), 400 = bad JSON / non-Bundle root, 422 = a code system hierarchy too large to index (nothing imported; with `finalize=true` a system loaded in deferred chunks is a 207 instead, every time), 500 = backend failure |
 | 400 | `InvalidRequest`, `VsInvalid`, `InvalidDisplayLanguage`, `StoredExpansionRefused` (a ValueSet answered from its `expansion` that was not made the way the request asks; issue code `not-supported`, message id `VALUESET_STORED_EXPANSION_*`) |
 | 401 | `HTS_API_TOKEN` is set and a write (create/update/delete, `/import`, `/ui/hts/import`) lacks `Authorization: Bearer <token>`; `WWW-Authenticate: Bearer`, OperationOutcome code `login` |
 | 404 | `NotFound` — unknown resource/concept/supplement |
@@ -173,10 +173,10 @@ Standard `HtsError` → HTTP mapping applies to most 4xx/5xx responses.
 | 412 | `PreconditionFailed` — `If-Match` mismatch |
 | 413 | Body over `HTS_MAX_BODY_SIZE` (post-decompression) |
 | 415 | Unsupported request encoding or media type |
-| 422 | `ExpansionTooCostly`, `TooCostly` (batch / `$batch-validate-code` / `$closure` / `$translate` / `$lookup` children / repeated parameter / inline compose limits), `CyclicValueSet`, `UnknownModifier` |
+| 422 | `ExpansionTooCostly`, `TooCostly` (batch / `$batch-validate-code` / `$closure` / `$translate` / `$lookup` children / repeated parameter / inline compose limits; a code system hierarchy too large to index, on create, update, `/import` and requests that need its closure), `CyclicValueSet`, `UnknownModifier` |
 | 500 | `Internal` / `StorageError` |
 | 501 | `NotSupported` (e.g. `$lookup` with `expression`) |
-| 503 | `Busy` — `$closure`, batch or PostgreSQL expansion slots all taken for 5 s; `Retry-After: 5`, OperationOutcome code `throttled` |
+| 503 | `Busy` — `$closure`, batch or PostgreSQL expansion slots all taken for 5 s, or at once when 4 x `HTS_BATCH_SLOTS` batches already wait; `Retry-After: 5`, OperationOutcome code `throttled` |
 
 ---
 

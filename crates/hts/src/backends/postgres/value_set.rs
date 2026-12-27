@@ -217,9 +217,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // its own key) or is skipped, so the request reaches the common tail
         // of this function, which restricts, then counts, then pages.
         let restriction = ExpansionRestriction::of(&req);
-        // The cap is on the expansion the caller asked for: a restricted one
-        // is checked once the restriction was applied, as on SQLite.
-        let cap_enforced = unpaged && !restriction.any();
+        // The cap is on the expansion the caller asked for: one with a text
+        // filter or a restriction is checked once that was applied, as on
+        // SQLite.
+        let cap_enforced = unpaged && takes_every_code(&req);
 
         // ── Pool-free warm-hit fast path ─────────────────────────────────
         // Check the in-memory inline_compose_cache before acquiring a pool
@@ -270,8 +271,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     .url
                     .as_deref()
                     .is_some_and(|url| parse_fhir_vs_url(url).is_some());
-            enforce_cap(codes.len(), unpaged, req.max_expansion_size, implicit)?;
-            return Ok(codes.page(&req));
+            return page_within_cap(&codes, &req, implicit);
         }
         let load_limit = self.load_limit(req.persisted_expansion_limit.or(req.max_expansion_size));
 
@@ -601,12 +601,13 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 load_limit,
                             )
                             .await?;
-                            // An expansion that is refused below is not
-                            // written either.
-                            let answered =
+                            // An unpaged request over its cap writes nothing,
+                            // also when its text filter leaves few enough
+                            // codes to answer.
+                            let within_cap =
                                 enforce_cap(codes.len(), unpaged, req.max_expansion_size, false)
                                     .is_ok();
-                            if answered
+                            if within_cap
                                 && !bypass_persistent_cache
                                 && !holds_a_code_in_two_versions(&codes)
                             {
@@ -987,7 +988,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         }
 
         retain_kept(&mut filtered, &dropped);
-        if restriction.any() {
+        if !takes_every_code(&req) {
             enforce_cap(
                 filtered.len(),
                 unpaged,
@@ -2105,8 +2106,8 @@ impl PostgresTerminologyBackend {
 
     /// Runs `compute` for `req`, under `key` when the result may be shared
     /// with other requests. The request's own result is refused here over its
-    /// cap, unless a restriction is still to be applied to it; a shared one is
-    /// answered by [`Self::answer_shared`].
+    /// cap, unless a text filter or a restriction is still to be applied to it;
+    /// a shared one is answered by [`Self::answer_shared`].
     async fn expand_shared<'k>(
         &self,
         key: Option<&'k str>,
@@ -2114,7 +2115,7 @@ impl PostgresTerminologyBackend {
         implicit: bool,
         compute: impl Future<Output = Result<Vec<ExpansionContains>, HtsError>>,
     ) -> Result<Computed<'k>, HtsError> {
-        let cap_enforced = req.count.is_none() && !ExpansionRestriction::of(req).any();
+        let cap_enforced = req.count.is_none() && takes_every_code(req);
         let Some(key) = key else {
             let codes = compute.await?;
             enforce_cap(codes.len(), cap_enforced, req.max_expansion_size, implicit)?;
@@ -2159,14 +2160,43 @@ impl PostgresTerminologyBackend {
         } else {
             codes
         };
+        page_within_cap(codes, req, implicit)
+    }
+}
+
+/// Whether `req` asks for every code of the expansion: neither a text filter
+/// nor a restriction leaves any out.
+fn takes_every_code(req: &ExpandRequest) -> bool {
+    req.filter.is_none() && !ExpansionRestriction::of(req).any()
+}
+
+/// The page of `codes` that `req` asks for. Without `count` it is refused when
+/// more codes than the cap are left by the text filter.
+fn page_within_cap(
+    codes: &CompactExpansion,
+    req: &ExpandRequest,
+    implicit: bool,
+) -> Result<ExpandResponse, HtsError> {
+    let (None, Some(limit), Some(filter)) = (req.count, req.max_expansion_size, &req.filter) else {
         enforce_cap(
             codes.len(),
             req.count.is_none(),
             req.max_expansion_size,
             implicit,
         )?;
-        Ok(codes.page(req))
-    }
+        return Ok(codes.page(req));
+    };
+    // One pass counts every match and builds no more of them than the cap,
+    // which is all of them when the answer is not refused.
+    let answer = codes.page(&ExpandRequest {
+        filter: Some(filter.clone()),
+        offset: req.offset,
+        count: Some(limit),
+        ..Default::default()
+    });
+    let total = answer.total.unwrap_or_default() as usize;
+    enforce_cap(total, true, req.max_expansion_size, implicit)?;
+    Ok(answer)
 }
 
 /// What [`PostgresTerminologyBackend::expand_shared`] hands back.

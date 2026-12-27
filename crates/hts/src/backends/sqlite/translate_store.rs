@@ -12,7 +12,7 @@
 
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::backends::{MAX_TRANSLATE_ROWS, ensure_translate_within};
+use crate::backends::{MAX_TRANSLATE_GROUPS, MAX_TRANSLATE_ROWS, ensure_translate_within};
 use crate::error::HtsError;
 use crate::import::bundle_parser::parse_concept_map_value;
 use crate::import::fhir_bundle::write_concept_map_content;
@@ -225,6 +225,7 @@ pub(crate) fn maps(conn: &Connection, query: &MapGroupQuery) -> Result<Vec<Store
              AND ({date} IS NULL OR json_extract(cm.resource_json, '$.date') <= {date})"
         )
     };
+    let row_limit = MAX_TRANSLATE_GROUPS + 1;
     // Each statement has two halves: the maps whose groups are indexed, and
     // the maps that are not (none, after `migrate`), whose groups are read
     // off their element rows through the partial index. The column names are
@@ -243,7 +244,8 @@ pub(crate) fn maps(conn: &Connection, query: &MapGroupQuery) -> Result<Vec<Store
                    FROM concept_maps cm
                    JOIN concept_map_elements e ON e.map_id = cm.id
                   WHERE cm.url = ?1 AND cm.groups_indexed IS NULL AND {usable}
-                  ORDER BY 2, 7, 8, 9, 10"
+                  ORDER BY 2, 7, 8, 9, 10
+                  LIMIT {row_limit}"
             ),
             vec![url, &query.date],
         )
@@ -267,7 +269,8 @@ pub(crate) fn maps(conn: &Connection, query: &MapGroupQuery) -> Result<Vec<Store
                    JOIN concept_map_elements e ON e.map_id = cm.id
                   WHERE cm.groups_indexed IS NULL
                     AND e.{near} = ?1 AND (?2 IS NULL OR e.{far} = ?2) AND {usable}
-                  ORDER BY 2, 7, 8, 9, 10"
+                  ORDER BY 2, 7, 8, 9, 10
+                  LIMIT {row_limit}"
             ),
             vec![&query.system, &query.other_system, &query.date],
         )
@@ -275,7 +278,10 @@ pub(crate) fn maps(conn: &Connection, query: &MapGroupQuery) -> Result<Vec<Store
     let mut stmt = conn.prepare_cached(&sql).map_err(storage_error)?;
     let mut rows = stmt.query(params.as_slice()).map_err(storage_error)?;
     let mut maps: Vec<StoredMap> = Vec::new();
+    let mut read = 0usize;
     while let Some(row) = rows.next().map_err(storage_error)? {
+        read += 1;
+        ensure_translate_within(read, MAX_TRANSLATE_GROUPS, "ConceptMap groups")?;
         let id: String = row.get(0).map_err(storage_error)?;
         if maps.last().is_none_or(|map| map.id != id) {
             maps.push(StoredMap {
@@ -300,12 +306,14 @@ pub(crate) fn maps(conn: &Connection, query: &MapGroupQuery) -> Result<Vec<Store
                 target_version: row.get(9).map_err(storage_error)?,
                 unmapped: row.get(10).map_err(storage_error)?,
             };
-            // Groups that differ in a version are groups of their own.
-            if !groups.iter().any(|known| {
-                known.source_system == group.source_system
-                    && known.target_system == group.target_system
-                    && known.source_version == group.source_version
-                    && known.target_version == group.target_version
+            // Groups that differ in a version are groups of their own. The
+            // rows are in the order of what tells groups apart, so a repeated
+            // one follows the first.
+            if groups.last().is_none_or(|known| {
+                known.source_system != group.source_system
+                    || known.target_system != group.target_system
+                    || known.source_version != group.source_version
+                    || known.target_version != group.target_version
             }) {
                 groups.push(group);
             }

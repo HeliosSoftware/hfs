@@ -415,7 +415,7 @@ pub struct ExpandRequest {
     /// as [`Self::active_only`].
     #[serde(default)]
     pub exclude_not_for_ui: bool,
-    /// Server-side ceiling: if the full (unfiltered) expansion exceeds this
+    /// Server-side ceiling: if the expansion, after any text filter, exceeds this
     /// value the backend returns `HtsError::ExpansionTooCostly`. `None` means no limit.
     #[serde(skip)]
     pub max_expansion_size: Option<u32>,

@@ -867,3 +867,100 @@ async fn a_long_non_ascii_url_is_answered_not_panicked_on() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
+
+/// Sends one request to `router`, with `body` as FHIR JSON.
+async fn send(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    use tower::ServiceExt;
+
+    let body = body.map_or_else(String::new, Value::to_string);
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/fhir+json")
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    let json = serde_json::from_slice(&bytes.unwrap()).unwrap_or(Value::Null);
+    (status, json)
+}
+
+/// The scenario of the two tests below, on a server that allows a code system
+/// 5 closure rows: a chain of two concepts takes 3, one of three takes 6.
+async fn a_code_system_over_the_closure_limit_is_not_written(router: axum::Router) {
+    const URL: &str = "http://fan-out.example/cs/chain";
+    let chain = |below: Value| {
+        json!({"resourceType": "CodeSystem", "id": "chain", "url": URL, "status": "active",
+            "content": "complete",
+            "concept": [{"code": "a", "concept": [{"code": "b", "concept": below}]}]})
+    };
+    let small = chain(json!([]));
+    let large = chain(json!([{"code": "c"}]));
+    let lookup = |code: &str| format!("/CodeSystem/$lookup?system={URL}&code={code}");
+
+    assert_too_costly(send(&router, "POST", "/CodeSystem", Some(&large)).await);
+    assert_too_costly(send(&router, "PUT", "/CodeSystem/chain", Some(&large)).await);
+    let (status, found) = send(&router, "GET", &format!("/CodeSystem?url={URL}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert!(
+        found["entry"].as_array().is_none_or(Vec::is_empty),
+        "{found}"
+    );
+    let (status, body) = send(&router, "GET", "/CodeSystem/chain", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = send(&router, "GET", &lookup("a"), None).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+
+    // A refused replacement leaves the resource and its concepts as they were.
+    let (status, body) = send(&router, "PUT", "/CodeSystem/chain", Some(&small)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (_, before) = send(&router, "GET", "/CodeSystem/chain", None).await;
+    assert_too_costly(send(&router, "PUT", "/CodeSystem/chain", Some(&large)).await);
+    let (_, after) = send(&router, "GET", "/CodeSystem/chain", None).await;
+    assert_eq!(before, after);
+    let (status, body) = send(&router, "GET", &lookup("b"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(&router, "GET", &lookup("c"), None).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_rest_write_over_the_closure_limit_stores_nothing_on_sqlite() {
+    use helios_hts::{backends::SqliteTerminologyBackend, config::HtsConfig, state::AppState};
+    use helios_persistence::backends::sqlite::SqliteBackend;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("hts.db");
+    let store = SqliteBackend::open(&path).unwrap();
+    store.init_schema().unwrap();
+    let backend = SqliteTerminologyBackend::new(path.to_str().unwrap())
+        .unwrap()
+        .with_max_closure_rows(5);
+    let state = AppState::new(backend).with_resource_store(store);
+    let router = helios_hts::server::create_app(&HtsConfig::default(), state);
+    a_code_system_over_the_closure_limit_is_not_written(router).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rest_write_over_the_closure_limit_stores_nothing_on_postgres() {
+    use helios_hts::{backends::PostgresTerminologyBackend, config::HtsConfig, state::AppState};
+    use helios_persistence::backends::postgres::PostgresBackend;
+
+    let url = common::TestAppPg::isolated_database_url().await;
+    let store = PostgresBackend::from_connection_string(&url).await.unwrap();
+    let backend = PostgresTerminologyBackend::new(&url)
+        .await
+        .unwrap()
+        .with_max_closure_rows(5);
+    let state = AppState::new(backend).with_resource_store_pg(store);
+    let router = helios_hts::server::create_app(&HtsConfig::default(), state);
+    a_code_system_over_the_closure_limit_is_not_written(router).await;
+}

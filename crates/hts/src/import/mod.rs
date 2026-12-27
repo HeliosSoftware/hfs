@@ -541,6 +541,14 @@ pub trait BundleImportBackend: Send + Sync {
         Ok(0)
     }
 
+    /// Most `concept_closure` rows one code system may take. A write that
+    /// needs more, through import or REST, is refused with
+    /// [`HtsError::TooCostly`]. The default is no limit, for a backend with no
+    /// closure table.
+    fn max_closure_rows(&self) -> usize {
+        usize::MAX
+    }
+
     /// Remove all HTS normalized rows for the resource identified by `resource_url`.
     ///
     /// Used when removing an entire canonical terminology, including all its

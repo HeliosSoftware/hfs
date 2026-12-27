@@ -1153,13 +1153,32 @@ mod tests {
         assert_eq!(resp.status(), 200);
     }
 
+    /// A timeout of zero polls its future once. What runs around the loop, and
+    /// each entry, is answered within that one poll, so only the yield between
+    /// the entries lets the timeout end the batch.
     #[tokio::test]
     async fn a_timeout_ends_validations_that_never_wait() {
-        let answer = post_json(
-            make_app(),
-            validations_without_a_code(MAX_BATCH_VALIDATIONS),
-        );
-        assert!(tokio::time::timeout(Duration::ZERO, answer).await.is_err());
+        async fn one_poll<T>(answer: impl Future<Output = T>) -> Option<T> {
+            tokio::time::timeout(Duration::ZERO, answer).await.ok()
+        }
+        let state = make_state();
+        for uri in [
+            "/ValueSet/$batch-validate-code",
+            "/CodeSystem/$batch-validate-code",
+        ] {
+            let post = |n| post_to(app_of(state.clone()), uri, validations_without_a_code(n));
+            // The first request on a state waits for the index of refused
+            // resources to load.
+            assert_eq!(post(1).await.status(), 200);
+
+            let around = one_poll(post(0)).await;
+            assert_eq!(around.expect("no wait around the loop").status(), 200);
+            assert!(one_poll(post(MAX_BATCH_VALIDATIONS)).await.is_none());
+        }
+        let entry = one_poll(process_vs_validate_code(&state, vec![])).await;
+        assert!(entry.expect("no wait in a ValueSet entry").is_err());
+        let entry = one_poll(process_validate_code(&state, vec![])).await;
+        assert!(entry.expect("no wait in a CodeSystem entry").is_err());
     }
 
     #[tokio::test]

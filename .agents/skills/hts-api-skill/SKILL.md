@@ -143,7 +143,8 @@ do **not** uniformly read the header — set `displayLanguage` explicitly there.
 Supported request encodings: `gzip`, `deflate`, `br`, `zstd`. Unsupported →
 415. Decompressed payload > `HTS_MAX_BODY_SIZE` (default 10 MiB) → 413.
 Per-request timeout is 30 seconds → 408. Expansion beyond
-`HTS_MAX_EXPANSION_SIZE` (CLI default 3,500) → 422 with `too-costly`. The UI
+`HTS_MAX_EXPANSION_SIZE` (CLI default 3,500) → 422 with `too-costly`; with `filter`, only the codes the
+filter leaves count, on both backends. The UI
 can inject a request-scoped ceiling via the `X-TOO-COSTLY-THRESHOLD` header;
 the server clamps it to `HTS_MAX_EXPANSION_SIZE_CEILING` (default 100,000,
 never below `HTS_MAX_EXPANSION_SIZE`). `count` skips the check for flat pages
@@ -153,15 +154,18 @@ which returns the whole tree. A root batch (`POST /`) Bundle with more than
 with per-entry outcomes; `$batch-validate-code` does the same past 1000
 `validation` parameters. Also 422 `too-costly`, all fixed: a root batch or
 `$batch-validate-code` whose answer entries pass 8 MiB, an expansion over 64 MiB, more than 100 `coding`
-in a CodeableConcept, 32 `useSupplement`, 256 `property`, 1000 `include` +
+in a CodeableConcept (`$translate` accepts 20 and answers more with 400), 32 `useSupplement`, 256 `property`, 1000 `include` +
 `exclude` entries (64 `valueSet[]` references each) in an inline ValueSet,
-1000 `$translate` matches, and 10,000 children in a `$lookup` that names
+1000 `$translate` matches (counted before the target scope is applied), 50,000
+mappings read for one code (`targetSystem` does not reduce them), 8 MiB of
+`$translate` match content, 10,000 ConceptMap groups read by one `$translate`, and 10,000 children in a `$lookup` that names
 `child` (without a `property` list the first 10,000 are returned). A code
 system whose hierarchy was too large to index (over 200,000,000
 ancestor-descendant pairs) gives the same 422, with its name in the text, for
 `$subsumes` and hierarchy filters that need the index. At most 16
 root batches and `$batch-validate-code` requests run at once (`HTS_BATCH_SLOTS`); the next ones
-wait 5 s and then get 503 `throttled` with `Retry-After: 5`.
+wait 5 s and then get 503 `throttled` with `Retry-After: 5`. At most 4 times that
+number wait; any beyond that get the 503 at once.
 
 ### 4.5 Error model — always parse OperationOutcome
 

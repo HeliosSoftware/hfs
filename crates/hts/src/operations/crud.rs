@@ -18,6 +18,7 @@
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod inner {
     use crate::backends::resource_identity::ResourceKind;
+    use crate::import::BundleImportBackend;
     use crate::import::bundle_parser::AUTHORITY_OWNER;
     use crate::operations::crud_transaction::{self, CrudTransaction, storage_error};
     use axum::{
@@ -182,7 +183,7 @@ mod inner {
     }
 
     /// Create raw content and normalized terminology in one transaction.
-    async fn create_resource<B: TerminologyBackend>(
+    async fn create_resource<B: TerminologyBackend + BundleImportBackend>(
         resource_type: &'static str,
         state: AppState<B>,
         mut body: Value,
@@ -210,7 +211,12 @@ mod inner {
                 .await
                 .map_err(storage_error)?;
             transaction
-                .normalize(kind, stored.content_with_meta(), false)
+                .normalize(
+                    kind,
+                    stored.content_with_meta(),
+                    false,
+                    state.backend().max_closure_rows(),
+                )
                 .await?;
             Ok(stored)
         }
@@ -281,7 +287,7 @@ mod inner {
 
     /// Create, update or restore a logical resource atomically, retaining its
     /// history and keeping normalized terminology in the same transaction.
-    async fn update_resource<B: TerminologyBackend>(
+    async fn update_resource<B: TerminologyBackend + BundleImportBackend>(
         resource_type: &'static str,
         state: AppState<B>,
         id: String,
@@ -359,7 +365,12 @@ mod inner {
                 ),
             };
             transaction
-                .normalize(kind, stored.content_with_meta(), replace)
+                .normalize(
+                    kind,
+                    stored.content_with_meta(),
+                    replace,
+                    state.backend().max_closure_rows(),
+                )
                 .await?;
             Ok((stored, status))
         }
@@ -403,7 +414,7 @@ mod inner {
 
     // ── CodeSystem CRUD ────────────────────────────────────────────────────────
 
-    pub async fn create_code_system<B: TerminologyBackend>(
+    pub async fn create_code_system<B: TerminologyBackend + BundleImportBackend>(
         State(state): State<AppState<B>>,
         RawQuery(raw): RawQuery,
         headers: HeaderMap,
@@ -449,7 +460,7 @@ mod inner {
         .await
     }
 
-    pub async fn update_code_system<B: TerminologyBackend>(
+    pub async fn update_code_system<B: TerminologyBackend + BundleImportBackend>(
         State(state): State<AppState<B>>,
         Path(id): Path<String>,
         RawQuery(raw): RawQuery,
@@ -473,7 +484,7 @@ mod inner {
 
     // ── ValueSet CRUD ──────────────────────────────────────────────────────────
 
-    pub async fn create_value_set<B: TerminologyBackend>(
+    pub async fn create_value_set<B: TerminologyBackend + BundleImportBackend>(
         State(state): State<AppState<B>>,
         RawQuery(raw): RawQuery,
         headers: HeaderMap,
@@ -513,7 +524,7 @@ mod inner {
         .await
     }
 
-    pub async fn update_value_set<B: TerminologyBackend>(
+    pub async fn update_value_set<B: TerminologyBackend + BundleImportBackend>(
         State(state): State<AppState<B>>,
         Path(id): Path<String>,
         RawQuery(raw): RawQuery,
@@ -537,7 +548,7 @@ mod inner {
 
     // ── ConceptMap CRUD ────────────────────────────────────────────────────────
 
-    pub async fn create_concept_map<B: TerminologyBackend>(
+    pub async fn create_concept_map<B: TerminologyBackend + BundleImportBackend>(
         State(state): State<AppState<B>>,
         RawQuery(raw): RawQuery,
         headers: HeaderMap,
@@ -583,7 +594,7 @@ mod inner {
         .await
     }
 
-    pub async fn update_concept_map<B: TerminologyBackend>(
+    pub async fn update_concept_map<B: TerminologyBackend + BundleImportBackend>(
         State(state): State<AppState<B>>,
         Path(id): Path<String>,
         RawQuery(raw): RawQuery,

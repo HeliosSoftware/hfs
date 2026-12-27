@@ -61,6 +61,18 @@ pub(crate) fn refusal_of(url: &str, error: HtsError) -> HtsError {
     }
 }
 
+/// Runs `work`, which takes long and never awaits, so that a worker thread of
+/// a multi-threaded runtime hands its other tasks over first. Runs it as it is
+/// on a current-thread runtime, where `block_in_place` panics, and outside of
+/// a runtime. On a `spawn_blocking` thread `block_in_place` does nothing more.
+fn off_the_worker<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 /// A code system's hierarchy, with the concepts as positions in the list it
 /// was built from.
 pub(crate) struct Hierarchy<'a> {
@@ -94,12 +106,17 @@ impl<'a> Hierarchy<'a> {
     /// Counting walks the hierarchy once more than storing alone would, all
     /// in memory: for SNOMED CT that is about a second beside the tens of
     /// seconds its rows take to write, and nothing is written for a code
-    /// system that is refused.
+    /// system that is refused. On a multi-threaded runtime the walk does not
+    /// keep a worker from its other tasks.
     ///
     /// # Errors
     ///
     /// [`HtsError::TooCostly`].
     pub(crate) fn ensure_closure_within(&self, limit: usize) -> Result<(), HtsError> {
+        off_the_worker(|| self.count_closure(limit))
+    }
+
+    fn count_closure(&self, limit: usize) -> Result<(), HtsError> {
         let mut walk = Walk::new(self);
         let mut rows = 0usize;
         for ancestor in 0..self.children.len() {
@@ -206,5 +223,27 @@ mod tests {
             matches!(refused, Err(HtsError::TooCostly(_))),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn the_closure_is_counted_in_and_out_of_every_runtime() {
+        fn count() {
+            let concepts = codes(&["a", "b"]);
+            let mut hierarchy = Hierarchy::new(&concepts);
+            hierarchy.add_edge("a", "b");
+            hierarchy.ensure_closure_within(3).unwrap();
+            assert!(hierarchy.ensure_closure_within(2).is_err());
+        }
+        count();
+        for mut runtime in [
+            tokio::runtime::Builder::new_current_thread(),
+            tokio::runtime::Builder::new_multi_thread(),
+        ] {
+            runtime.build().unwrap().block_on(async {
+                count();
+                tokio::spawn(async { count() }).await.unwrap();
+                tokio::task::spawn_blocking(count).await.unwrap();
+            });
+        }
     }
 }
