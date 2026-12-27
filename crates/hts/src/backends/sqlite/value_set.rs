@@ -7497,7 +7497,7 @@ fn lookup_display_at_version(
 /// - echo_version: the CS version to echo in the response `version` parameter.
 ///
 /// Returns `None` when there is no mismatch (caller should proceed normally).
-fn detect_cs_version_mismatch(
+pub(super) fn detect_cs_version_mismatch(
     conn: &Connection,
     system_url: &str,
     req_ver: &str,

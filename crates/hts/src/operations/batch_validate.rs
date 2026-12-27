@@ -44,10 +44,10 @@ use crate::traits::TerminologyBackend;
 
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
-    coding_entries_from_codeable_concept, ensure_fan_out_within_limit,
-    ensure_scalar_params_within_limit, ensure_value_set_scalar_params_within_limit,
-    extract_coding_full, extract_parameter_array, find_codeable_concept_param, find_str_param,
-    shared_param_bytes,
+    coding_entries_from_codeable_concept, ensure_codeable_concept_within_limit,
+    ensure_fan_out_within_limit, ensure_scalar_params_within_limit,
+    ensure_value_set_scalar_params_within_limit, extract_coding_full, find_codeable_concept_param,
+    find_str_param, shared_param_bytes, take_parameter_array,
 };
 use super::validate_code::{
     InlineValueSet, cs_validate_code_failure, process_validate_code, process_vs_validate_code,
@@ -182,6 +182,8 @@ async fn validate_entry<B: TerminologyBackend>(
     inherited: &[Value],
     principal: Option<&InlineValueSet>,
 ) -> Result<Value, HtsError> {
+    // Before the entry is copied.
+    ensure_codeable_concept_within_limit(v_params)?;
     let names_value_set =
         find_str_param(v_params, "url").is_some() || has_param(v_params, "valueSet");
     let params = [v_params, inherited].concat();
@@ -293,6 +295,12 @@ pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
     let mut answers: Vec<Value> = Vec::with_capacity(validations.len());
     for v in validations {
         let v_params = entry_params(v);
+        // Before the entry is read or copied: an entry over the limit is
+        // answered as `$validate-code` answers it.
+        if let Err(err) = ensure_codeable_concept_within_limit(v_params) {
+            answers.push(cs_validate_code_failure(&err).1);
+            continue;
+        }
         let names_code_system = names_own_code_system(v_params, shared_url.as_deref());
         let shared = inherited.iter().filter(|p| {
             let name = p.get("name").and_then(|v| v.as_str());
@@ -329,7 +337,7 @@ pub async fn vs_batch_validate_handler<B: TerminologyBackend>(
 ) -> Result<Response, HtsError> {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
-    let params = extract_parameter_array(&body)?;
+    let params = take_parameter_array(body)?;
     Ok(fhir_respond(
         process_vs_batch_validate(&state, params).await?,
         format,
@@ -345,7 +353,7 @@ pub async fn cs_batch_validate_handler<B: TerminologyBackend>(
 ) -> Result<Response, HtsError> {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
-    let params = extract_parameter_array(&body)?;
+    let params = take_parameter_array(body)?;
     Ok(fhir_respond(
         process_cs_batch_validate(&state, params).await?,
         format,

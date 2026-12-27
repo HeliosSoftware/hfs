@@ -492,11 +492,12 @@ Limits, all fixed: a request may carry at most 1000 `concept` parameters, whose 
 
 At most 8 answers are built at once, on either backend. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. A request refused for a malformed body does not take a slot.
 
-<a id="request-work-limits"></a>A small request can ask for far more work than its size suggests. Three more fixed limits bound that; past any of them the request is refused with `422` and an OperationOutcome with code `too-costly`:
+<a id="request-work-limits"></a>A small request can ask for far more work than its size suggests. Four more fixed limits bound that; past any of them the request is refused with `422` and an OperationOutcome with code `too-costly`:
 
 - Expanding one ValueSet compose may gather at most 3,000,000 codes, counted over every `include`, `exclude` and `valueSet` entry, the nested ones included. A `valueSet` reference repeated within one compose is expanded once: its codes count when they are gathered, and again for each further clause that uses it. Resolving a reference and reading a large compose count too, as a few hundred codes at most in ordinary use. The hierarchy terms of one compose are limited to 1024 on either backend.
 - `$expand` repeats at most 64 MiB of `compose.include[].concept[]` designations and extensions on the expansion. The first copy of each listed concept does not count, so a compose that gives each code once never reaches the limit.
 - In `$batch-validate-code` and in the validation of a CodeableConcept, the number of `validation` entries (or codings) times the size of the parameters they all share may be at most 256 MiB. With 1 KiB of shared parameters that is 262,144 codes. The number of `validation` entries, or of `entry` elements in a batch Bundle, has no limit of its own.
+- A `codeableConcept` given to `$validate-code` may carry at most 100 codings. Every coding is validated and reported on its own, so the answer grows with their number. The limit applies to `CodeSystem/$validate-code` and `ValueSet/$validate-code` (by `url`, by id or with an inline `valueSet`), to each `validation` entry of `$batch-validate-code` and to each such entry of a batch Bundle; an entry over the limit is refused by itself and the other entries are answered. It is checked before any coding is read.
 
 Request bodies sent with `Content-Encoding: gzip` (also `deflate`, `br`,
 `zstd`) are decompressed transparently; unsupported encodings are rejected
@@ -911,8 +912,9 @@ curl -X POST http://localhost:8090/ \
         "resource": {
           "resourceType": "Parameters",
           "parameter": [
-            {"name": "url",  "valueUri":  "http://hl7.org/fhir/ValueSet/observation-codes"},
-            {"name": "code", "valueCode": "718-7"}
+            {"name": "url",    "valueUri":  "http://hl7.org/fhir/ValueSet/observation-codes"},
+            {"name": "system", "valueUri":  "http://loinc.org"},
+            {"name": "code",   "valueCode": "718-7"}
           ]
         }
       }
@@ -1055,6 +1057,8 @@ OperationOutcome) from content it can report on (HTTP 200, `result=false` and
 | `code` against a value set, without `system` and without `inferSystem=true` | 400 |
 | `coding` without a `code`, or without a `system` (the `url` of the request and `inferSystem` do not stand in for it) | 200, `result=false`, a `warning` issue (`invalid` / `invalid-data`) |
 | `codeableConcept` with no coding that has both a system and a code (text only, say) | 200, `result=false` |
+| `codeableConcept` with more than 100 codings | 422 `too-costly` (see [request work limits](#request-work-limits)) |
+| `code` with an empty `system` | as without `system` |
 | a coding of a `codeableConcept` with no system or no code, next to usable ones | the others are validated; a `warning` issue names the coding |
 
 Every code system of a CodeableConcept that the server does not have is

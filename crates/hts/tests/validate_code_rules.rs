@@ -40,6 +40,10 @@ const VS_GROUP_UNKNOWN: &str = "http://rules.example/vs/group-unknown";
 const VS_IMPORT_10: &str = "http://rules.example/vs/import-10";
 const VS_MIXED_EXCLUDE: &str = "http://rules.example/vs/mixed-exclude";
 const VS_NEEDS: &str = "http://rules.example/vs/needs-version";
+/// The id of a value set over [`COLOURS`], for the instance route.
+const VS_BY_ID: &str = "rules-by-id";
+/// `MAX_CODEABLE_CONCEPT_CODINGS`.
+const MOST_CODINGS: usize = 100;
 
 fn bundle() -> String {
     let ver = |version: &str, label: &str, codes: &[&str]| {
@@ -96,7 +100,12 @@ fn bundle() -> String {
                 ],
                 "exclude": [{"system": VER, "version": "1.0.0", "concept": [{"code": "code1"}]}]
             })),
-            value_set(VS_NEEDS, json!({"include": [{"system": NEEDS}]}))
+            value_set(VS_NEEDS, json!({"include": [{"system": NEEDS}]})),
+            {"resource": {
+                "resourceType": "ValueSet", "id": VS_BY_ID, "url": "http://rules.example/vs/by-id",
+                "version": "5.0.0", "status": "active",
+                "compose": {"include": [{"system": COLOURS}]}
+            }}
         ]
     })
     .to_string()
@@ -395,6 +404,16 @@ macro_rules! scenarios {
                     .await;
                 assert_eq!(status, StatusCode::OK, "{answer}");
                 assert_eq!(result(&answer), Some(true), "{answer}");
+
+                // An empty `system` names nothing.
+                let (status, answer) = app
+                    .post_fhir(
+                        "/ValueSet/$validate-code",
+                        parameters(json!([url(VS_COLOURS), code,
+                            {"name": "system", "valueUri": ""}])),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
 
                 // A bare code against no code system at all.
                 let (status, answer) = app
@@ -801,6 +820,235 @@ macro_rules! scenarios {
                     .filter_map(|p| p["valueUri"].as_str())
                     .collect();
                 assert_eq!(used, [format!("{supplied}|3.0.0")], "{answer}");
+
+                // Two versions supplied: an import that names no version
+                // takes the highest, one that names a version takes that one,
+                // and `used-valueset` names the version that was expanded.
+                let version = |version: &str, code: &str| {
+                    json!({"name": "tx-resource", "resource": {
+                        "resourceType": "ValueSet", "status": "active",
+                        "url": supplied, "version": version,
+                        "compose": {"include": [
+                            {"system": COLOURS, "concept": [{"code": code}]}]}}})
+                };
+                for (import, code, used_version) in [
+                    (supplied.to_string(), "green", "2.0.0"),
+                    (format!("{supplied}|1.0.0"), "red", "1.0.0"),
+                    (format!("{supplied}|2.0.0"), "green", "2.0.0"),
+                ] {
+                    let (status, answer) = app
+                        .post_fhir(
+                            "/ValueSet/$expand",
+                            parameters(json!([
+                                {"name": "valueSet", "resource": {
+                                    "resourceType": "ValueSet", "status": "active",
+                                    "url": "http://rules.example/vs/outer",
+                                    "compose": {"include": [{"valueSet": [import]}]}}},
+                                version("1.0.0", "red"),
+                                version("2.0.0", "green")
+                            ])),
+                        )
+                        .await;
+                    assert_eq!(status, StatusCode::OK, "{import}: {answer}");
+                    let codes: Vec<&str> = answer["expansion"]["contains"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c["code"].as_str())
+                        .collect();
+                    assert_eq!(codes, [code], "{import}: {answer}");
+                    let used: Vec<&str> = answer["expansion"]["parameter"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|p| p["name"] == "used-valueset")
+                        .filter_map(|p| p["valueUri"].as_str())
+                        .collect();
+                    assert_eq!(used, [format!("{supplied}|{used_version}")], "{import}: {answer}");
+                }
+            }
+
+            /// A CodeableConcept may carry `MOST_CODINGS` codings: one more is
+            /// refused, on every path, and for a batch entry on that entry
+            /// alone.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_codeable_concept_over_the_coding_limit_is_refused() {
+                let app = $app;
+                app.import_bundle_ok(&bundle()).await;
+                let concept = |codings: usize| cc(&vec![coding(COLOURS, "red"); codings]);
+                // Codings that cannot be validated count as well.
+                let no_systems = |codings: usize| cc(&vec![json!({"code": "red"}); codings]);
+                let inline = json!({"name": "valueSet", "resource": {
+                    "resourceType": "ValueSet", "status": "active",
+                    "compose": {"include": [{"system": COLOURS}]}}});
+                let refused = |status: StatusCode, answer: &Value, what: &str| {
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {answer}");
+                    assert_eq!(answer["resourceType"], "OperationOutcome", "{what}: {answer}");
+                    assert_eq!(answer["issue"][0]["code"], "too-costly", "{what}: {answer}");
+                };
+
+                let by_id = format!("/ValueSet/{VS_BY_ID}/$validate-code");
+                for (path, source) in [
+                    ("/CodeSystem/$validate-code", vec![]),
+                    ("/ValueSet/$validate-code", vec![url(VS_COLOURS)]),
+                    ("/ValueSet/$validate-code", vec![inline.clone()]),
+                    (by_id.as_str(), vec![]),
+                ] {
+                    let with = |concept: Value| {
+                        let mut all = source.clone();
+                        all.push(concept);
+                        parameters(json!(all))
+                    };
+                    let (status, answer) = app.post_fhir(path, with(concept(MOST_CODINGS))).await;
+                    assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+                    assert_eq!(result(&answer), Some(true), "{path}: {answer}");
+                    let (status, answer) =
+                        app.post_fhir(path, with(no_systems(MOST_CODINGS))).await;
+                    assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+                    assert_eq!(result(&answer), Some(false), "{path}: {answer}");
+
+                    for over in [concept(MOST_CODINGS + 1), no_systems(MOST_CODINGS + 1)] {
+                        let (status, answer) = app.post_fhir(path, with(over)).await;
+                        refused(status, &answer, path);
+                    }
+                }
+
+                // The other spellings of the parameter are counted too.
+                let parts: Vec<Value> = (0..=MOST_CODINGS)
+                    .map(|_| json!({"name": "coding", "valueCoding": coding(COLOURS, "red")}))
+                    .collect();
+                for spelled in [
+                    json!({"name": "valueCodeableConcept", "valueCodeableConcept": {
+                        "coding": vec![coding(COLOURS, "red"); MOST_CODINGS + 1]}}),
+                    json!({"name": "codeableConcept", "part": parts}),
+                ] {
+                    let (status, answer) = app
+                        .post_fhir("/CodeSystem/$validate-code", parameters(json!([spelled])))
+                        .await;
+                    refused(status, &answer, "spelling");
+                }
+
+                // A batch: the entry over the limit is refused, the other
+                // one is answered.
+                let entry = |source: Option<Value>, concept: Value| {
+                    let mut all: Vec<Value> = source.into_iter().collect();
+                    all.push(concept);
+                    json!({"name": "validation", "resource": {
+                        "resourceType": "Parameters", "parameter": all}})
+                };
+                for (path, source) in [
+                    ("/CodeSystem/$batch-validate-code", None),
+                    ("/ValueSet/$batch-validate-code", Some(url(VS_COLOURS))),
+                ] {
+                    let (status, answer) = app
+                        .post_fhir(
+                            path,
+                            parameters(json!([
+                                entry(source.clone(), concept(MOST_CODINGS + 1)),
+                                entry(source.clone(), concept(MOST_CODINGS))
+                            ])),
+                        )
+                        .await;
+                    assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+                    let answers = named(&answer, "validation");
+                    assert_eq!(answers.len(), 2, "{path}: {answer}");
+                    assert_eq!(
+                        answers[0]["resource"]["issue"][0]["code"], "too-costly",
+                        "{path}: {answer}"
+                    );
+                    assert_eq!(result(&answers[1]["resource"]), Some(true), "{path}: {answer}");
+                }
+
+                // A batch Bundle.
+                let bundle_entry = |operation: &str, mut all: Vec<Value>, concept: Value| {
+                    all.push(concept);
+                    json!({"request": {"method": "POST", "url": operation},
+                        "resource": {"resourceType": "Parameters", "parameter": all}})
+                };
+                let (status, answer) = app
+                    .post_fhir(
+                        "/",
+                        json!({"resourceType": "Bundle", "type": "batch", "entry": [
+                            bundle_entry("CodeSystem/$validate-code", vec![],
+                                concept(MOST_CODINGS + 1)),
+                            bundle_entry("ValueSet/$validate-code", vec![url(VS_COLOURS)],
+                                concept(MOST_CODINGS + 1)),
+                            bundle_entry("ValueSet/$validate-code", vec![url(VS_COLOURS)],
+                                concept(MOST_CODINGS))
+                        ]})
+                        .to_string(),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                let statuses: Vec<&str> = answer["entry"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e["response"]["status"].as_str())
+                    .map(|status| &status[..3])
+                    .collect();
+                assert_eq!(statuses, ["422", "422", "200"], "{answer}");
+            }
+
+            /// A coding of a CodeableConcept in a version of a known code
+            /// system that is not loaded could not be checked: the version is
+            /// reported as unknown, and named in `x-caused-by-unknown-system`.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_coding_at_an_unknown_version_of_a_known_system_is_reported() {
+                let app = $app;
+                app.import_bundle_ok(&bundle()).await;
+                let stale = json!({"system": VER, "code": "code1", "version": "9.9.9"});
+
+                let (status, answer) = app
+                    .post_fhir(
+                        "/CodeSystem/$validate-code",
+                        parameters(json!([cc(std::slice::from_ref(&stale))])),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(result(&answer), Some(false), "{answer}");
+                assert_eq!(
+                    issues(&answer),
+                    [(
+                        "error".to_string(),
+                        "UNKNOWN_CODESYSTEM_VERSION".to_string(),
+                        "CodeableConcept.coding[0].system".to_string()
+                    )],
+                    "{answer}"
+                );
+                assert_eq!(
+                    canonicals(&answer, "x-caused-by-unknown-system"),
+                    [format!("{VER}|9.9.9")],
+                    "{answer}"
+                );
+
+                // Next to a valid coding it is a warning.
+                let (_, answer) = app
+                    .post_fhir(
+                        "/CodeSystem/$validate-code",
+                        parameters(json!([cc(&[coding(COLOURS, "red"), stale.clone()])])),
+                    )
+                    .await;
+                assert_eq!(result(&answer), Some(true), "{answer}");
+                assert!(
+                    has_issue(&answer, "warning", "UNKNOWN_CODESYSTEM_VERSION"),
+                    "{answer}"
+                );
+
+                // The same for a Coding.
+                let (_, answer) = app
+                    .post_fhir(
+                        "/CodeSystem/$validate-code",
+                        parameters(json!([{"name": "coding", "valueCoding": stale}])),
+                    )
+                    .await;
+                assert_eq!(result(&answer), Some(false), "{answer}");
+                assert!(has_issue(&answer, "error", "UNKNOWN_CODESYSTEM_VERSION"), "{answer}");
+                assert_eq!(
+                    canonicals(&answer, "x-caused-by-unknown-system"),
+                    [format!("{VER}|9.9.9")],
+                    "{answer}"
+                );
             }
 
             /// `$batch-validate-code` answers each entry as `$validate-code`

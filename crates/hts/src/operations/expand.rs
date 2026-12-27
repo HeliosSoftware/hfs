@@ -4251,71 +4251,71 @@ async fn process_expand_inner<B: TerminologyBackend>(
             // version strings: precedence depends on `authority_rank`, a storage
             // column absent from the resource JSON, so a Rust-side sort would echo
             // a re-published copy while the backend expanded the original.
+            // A value set the request supplies (`tx-resource`) is the one a
+            // reference resolves to, before the store: its version is the one
+            // that was expanded. The choice among several is the backends'
+            // (`TxValueSets`).
+            let supplied = crate::tx_resources::tx_value_set_in_params(
+                &params,
+                &bare_url,
+                pinned_version.as_deref(),
+            );
             let count_hint = if pinned_version.is_some() { 1 } else { 20 };
-            let resolved_vs_version: Option<String> = if pinned_version.is_none() {
-                ValueSetOperations::value_set_version_for_url(state.backend(), &ctx, &bare_url)
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-            let referenced_vs: Option<Value> = ValueSetOperations::search(
-                state.backend(),
-                &ctx,
-                crate::types::ResourceSearchQuery {
-                    url: Some(bare_url.clone()),
-                    version: pinned_version.clone(),
-                    count: Some(count_hint),
-                    ..Default::default()
-                },
-            )
-            .await
-            .ok()
-            .and_then(|mut hits| {
-                if pinned_version.is_some() {
-                    hits.pop()
-                } else if let Some(ref resolved) = resolved_vs_version {
-                    hits.iter()
-                        .find(|r| {
-                            r.get("version").and_then(|x| x.as_str()) == Some(resolved.as_str())
-                        })
-                        .cloned()
-                        .or_else(|| {
-                            hits.sort_by(|a, b| {
-                                let av = a.get("version").and_then(|x| x.as_str()).unwrap_or("");
-                                let bv = b.get("version").and_then(|x| x.as_str()).unwrap_or("");
-                                bv.cmp(av)
-                            });
-                            hits.into_iter().next()
-                        })
+            let resolved_vs_version: Option<String> =
+                if supplied.is_none() && pinned_version.is_none() {
+                    ValueSetOperations::value_set_version_for_url(state.backend(), &ctx, &bare_url)
+                        .await
+                        .ok()
+                        .flatten()
                 } else {
-                    // Backend has no opinion: fall back to highest version.
-                    hits.sort_by(|a, b| {
-                        let av = a.get("version").and_then(|x| x.as_str()).unwrap_or("");
-                        let bv = b.get("version").and_then(|x| x.as_str()).unwrap_or("");
-                        bv.cmp(av)
-                    });
-                    hits.into_iter().next()
-                }
-            });
-            // A value set the store does not have may be one the request
-            // supplies (`tx-resource`): that is the one that was expanded,
-            // and its version is the one that was used.
-            let referenced_vs = referenced_vs.or_else(|| {
-                params
-                    .iter()
-                    .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("tx-resource"))
-                    .filter_map(|p| p.get("resource"))
-                    .find(|r| {
-                        r.get("resourceType").and_then(|v| v.as_str()) == Some("ValueSet")
-                            && r.get("url").and_then(|v| v.as_str()) == Some(bare_url.as_str())
-                            && pinned_version.as_deref().is_none_or(|want| {
-                                r.get("version").and_then(|v| v.as_str()) == Some(want)
+                    None
+                };
+            let stored_vs: Option<Value> = if supplied.is_some() {
+                None
+            } else {
+                ValueSetOperations::search(
+                    state.backend(),
+                    &ctx,
+                    crate::types::ResourceSearchQuery {
+                        url: Some(bare_url.clone()),
+                        version: pinned_version.clone(),
+                        count: Some(count_hint),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .ok()
+                .and_then(|mut hits| {
+                    if pinned_version.is_some() {
+                        hits.pop()
+                    } else if let Some(ref resolved) = resolved_vs_version {
+                        hits.iter()
+                            .find(|r| {
+                                r.get("version").and_then(|x| x.as_str()) == Some(resolved.as_str())
                             })
-                    })
-                    .cloned()
-            });
+                            .cloned()
+                            .or_else(|| {
+                                hits.sort_by(|a, b| {
+                                    let av =
+                                        a.get("version").and_then(|x| x.as_str()).unwrap_or("");
+                                    let bv =
+                                        b.get("version").and_then(|x| x.as_str()).unwrap_or("");
+                                    bv.cmp(av)
+                                });
+                                hits.into_iter().next()
+                            })
+                    } else {
+                        // Backend has no opinion: fall back to highest version.
+                        hits.sort_by(|a, b| {
+                            let av = a.get("version").and_then(|x| x.as_str()).unwrap_or("");
+                            let bv = b.get("version").and_then(|x| x.as_str()).unwrap_or("");
+                            bv.cmp(av)
+                        });
+                        hits.into_iter().next()
+                    }
+                })
+            };
+            let referenced_vs = supplied.cloned().or(stored_vs);
             let resolved_version = referenced_vs
                 .as_ref()
                 .and_then(|h| {

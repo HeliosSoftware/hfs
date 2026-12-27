@@ -202,7 +202,9 @@ needs `url` or `system`. `VersionError` is two different versions of one code
 system in `system-version` or `force-system-version` (`$validate-code` and
 `$expand`). An answer with `result=false` may carry `x-caused-by-unknown-system`
 (the code could not be checked: show "could not be validated", not "invalid")
-or `x-unknown-system`; both can repeat. See "What cannot be validated, and
+or `x-unknown-system`; both can repeat. A `codeableConcept` may carry at
+most 100 codings: more is **422** `too-costly` (`TooCostly`), for a batch
+entry on that entry alone. See "What cannot be validated, and
 unknown code systems" in `crates/hts/README.md`.
 
 ## 5. Auth gaps the UI must handle

@@ -341,7 +341,9 @@ IG Publisher validates Library `contentType` bindings by POSTing to
 
 - **`code`** (bare code, no `system`) — e.g. `text/cql`, `application/elm+json`
   together with `inferSystem=true`, which the HL7 validator sends for a
-  `code` element. A bare `code` with neither `system` nor `inferSystem=true`
+  `code` element (checked in the terminology client of validator 7.0.10: it
+  sends a `coding`, or a `code` with `inferSystem=true`, never a bare code).
+  A bare `code` with neither `system` nor `inferSystem=true`
   is refused with 400, as the terminology ecosystem IG requires (#4128): the
   server cannot tell what code system the code is from.
 - **`valueSet`** — inline copy of the core `mimetypes` ValueSet from the FHIR
@@ -386,7 +388,8 @@ curl -s -X POST 'http://127.0.0.1:9091/ValueSet/$validate-code' \
   -H 'Content-Type: application/fhir+json' \
   -d '{"resourceType":"Parameters","parameter":[
     {"name":"url","valueUri":"http://hl7.org/fhir/ValueSet/mimetypes"},
-    {"name":"code","valueCode":"text/cql"}
+    {"name":"code","valueCode":"text/cql"},
+    {"name":"inferSystem","valueBoolean":true}
   ]}'
 
 # Inline — Publisher Library contentType shape (no url param)
@@ -394,6 +397,7 @@ curl -s -X POST 'http://127.0.0.1:9091/ValueSet/$validate-code' \
   -H 'Content-Type: application/fhir+json' \
   -d '{"resourceType":"Parameters","parameter":[
     {"name":"code","valueCode":"text/cql"},
+    {"name":"inferSystem","valueBoolean":true},
     {"name":"valueSet","resource":{
       "resourceType":"ValueSet",
       "url":"http://hl7.org/fhir/ValueSet/mimetypes",

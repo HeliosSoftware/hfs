@@ -104,6 +104,12 @@ async fn dispatch_entry<B: TerminologyBackend>(
     url: &str,
     resource: &Value,
 ) -> Result<Value, HtsError> {
+    // Before the entry's parameters are copied.
+    if matches!(url, "CodeSystem/$validate-code" | "ValueSet/$validate-code") {
+        if let Some(parameters) = resource.get("parameter").and_then(Value::as_array) {
+            super::params::ensure_codeable_concept_within_limit(parameters)?;
+        }
+    }
     let params = extract_parameter_array(resource)?;
     match url {
         "CodeSystem/$validate-code" => process_validate_code(state, params).await,

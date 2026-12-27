@@ -40,9 +40,8 @@ use super::format::{fhir_respond, negotiate_format};
 use super::params::{
     coding_entries_from_codeable_concept, collect_canonical_params, collect_resource_params,
     ensure_fan_out_within_limit, extract_codeable_concept, extract_coding_full,
-    extract_parameter_array, find_codeable_concept_param, find_coding_param, find_resource_param,
-    find_str_param, parse_query_string, query_params_to_fhir_params, shared_param_bytes,
-    split_versioned_canonical,
+    find_codeable_concept_param, find_coding_param, find_resource_param, find_str_param,
+    parse_query_string, query_params_to_fhir_params, shared_param_bytes, split_versioned_canonical,
 };
 use super::validate_input::{
     CodingInput, CodingProblem, cc_coding_path, codeable_concept_codings,
@@ -2469,6 +2468,8 @@ pub(crate) async fn process_validate_code<B: TerminologyBackend>(
     state: &AppState<B>,
     mut params: Vec<Value>,
 ) -> Result<Value, HtsError> {
+    // First: nothing has looked at the codings yet.
+    super::params::ensure_codeable_concept_within_limit(&params)?;
     super::params::ensure_scalar_params_within_limit(&params)?;
     crate::modifiers::ensure_request_usable(state, &params).await?;
     // `url=X|V` (or the `system` alias) is validated as `X` + `version=V`
@@ -2961,6 +2962,10 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
     // Codings of code systems the server does not have.
     let mut unknown: Vec<&CodingInput> = Vec::new();
     let mut unknown_systems: Vec<String> = Vec::new();
+    // Codings of a version of a code system the server does not have, and
+    // what could not be used (`system|version`).
+    let mut unknown_versions: Vec<(&CodingInput, ValidateCodeResponse)> = Vec::new();
+    let mut unknown_canonicals: Vec<String> = Vec::new();
     // Codings that are not valid in a code system the server has.
     let mut failed: Vec<(&CodingInput, ValidateCodeResponse)> = Vec::new();
 
@@ -3017,11 +3022,21 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
             &mut resp,
         )
         .await;
-        if resp.caused_by_unknown_system.as_deref() == Some(system) {
-            unknown_systems.push(system.to_string());
-            unknown.push(input);
-        } else {
-            failed.push((input, resp));
+        match resp.caused_by_unknown_system.clone() {
+            Some(canonical) if canonical == system => {
+                unknown_systems.push(system.to_string());
+                unknown_canonicals.push(canonical);
+                unknown.push(input);
+            }
+            // The code system is known and the version is not: the coding
+            // could not be checked either.
+            Some(canonical) => {
+                if !unknown_canonicals.contains(&canonical) {
+                    unknown_canonicals.push(canonical);
+                }
+                unknown_versions.push((input, resp));
+            }
+            None => failed.push((input, resp)),
         }
     }
 
@@ -3036,6 +3051,13 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
                 other.version.as_deref(),
                 "warning",
             ));
+        }
+        for (other, mut unchecked) in unknown_versions {
+            point_issues_at_coding(&mut unchecked.issues, other.index);
+            for issue in &mut unchecked.issues {
+                issue.severity = "warning".into();
+            }
+            resp.issues.extend(unchecked.issues);
         }
         resp.issues.extend(problems);
         let no_version_path = input
@@ -3102,6 +3124,10 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
             "error",
         ));
     }
+    for (input, mut resp) in unknown_versions {
+        point_issues_at_coding(&mut resp.issues, input.index);
+        issues.extend(resp.issues);
+    }
     if issues.is_empty() && problems.is_empty() {
         // A CodeableConcept with no coding at all.
         issues.push(ValidationIssue {
@@ -3121,7 +3147,7 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
         } else {
             "x-unknown-system"
         },
-        &unknown_systems,
+        &unknown_canonicals,
     );
     Ok(unvalidated_response(
         None,
@@ -3263,7 +3289,7 @@ pub async fn validate_code_handler<B: TerminologyBackend>(
 ) -> Result<Response, HtsError> {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
-    let mut params = extract_parameter_array(&body)?;
+    let mut params = super::params::take_parameter_array(body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     match process_validate_code(&state, params).await {
         Ok(v) => Ok(fhir_respond(v, format)),
@@ -4722,6 +4748,7 @@ pub(crate) async fn process_vs_validate_code_against<B: TerminologyBackend>(
     params: &[Value],
     value_set: &InlineValueSet,
 ) -> Result<Value, HtsError> {
+    super::params::ensure_codeable_concept_within_limit(params)?;
     super::params::ensure_value_set_scalar_params_within_limit(params)?;
     process_inline_vs_validate_code(state, params, value_set).await
 }
@@ -4774,7 +4801,8 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             let sys_opt = if sys.is_empty() { None } else { Some(sys) };
             vec![(sys_opt, cd, disp, RequestPath::Coding)]
         } else if let Some(cd) = find_str_param(params, "code") {
-            let system = find_str_param(params, "system");
+            // An empty `system` names nothing.
+            let system = find_str_param(params, "system").filter(|s| !s.is_empty());
             ensure_code_names_its_system(params, system.as_deref())?;
             vec![(
                 system,
@@ -5305,6 +5333,8 @@ async fn process_vs_validate_code_selected<B: TerminologyBackend>(
     params: Vec<Value>,
     instance: Option<&Value>,
 ) -> Result<Value, HtsError> {
+    // First: nothing has looked at the codings yet.
+    super::params::ensure_codeable_concept_within_limit(&params)?;
     super::params::ensure_value_set_scalar_params_within_limit(&params)?;
     crate::modifiers::ensure_request_usable(state, &params).await?;
     // ── Handler-level response cache (VS path) ───────────────────────────────
@@ -5862,7 +5892,8 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
 
     // ── Path 1: bare `code` parameter ────────────────────────────────────────────
     if let Some(code) = find_str_param(&params, "code") {
-        let system = find_str_param(&params, "system");
+        // An empty `system` names nothing.
+        let system = find_str_param(&params, "system").filter(|s| !s.is_empty());
         ensure_code_names_its_system(&params, system.as_deref())?;
         let display = find_str_param(&params, "display");
         let original_version = find_str_param(&params, "version").or(system_version.clone());
@@ -7584,7 +7615,7 @@ pub async fn vs_validate_code_handler<B: TerminologyBackend>(
 ) -> Result<Response, HtsError> {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
-    let mut params = extract_parameter_array(&body)?;
+    let mut params = super::params::take_parameter_array(body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     match process_vs_validate_code(&state, params).await {
         Ok(v) => Ok(fhir_respond(v, format)),
@@ -7667,6 +7698,14 @@ pub async fn vs_validate_by_id_post<B: TerminologyBackend>(
         .resource_by_id("ValueSet", &id)?
         .ok_or_else(|| HtsError::NotFound(format!("ValueSet/{id}")))?;
 
+    // Before the body is copied.
+    if let Some(parameters) = body
+        .as_ref()
+        .and_then(|Json(body)| body.get("parameter"))
+        .and_then(Value::as_array)
+    {
+        super::params::ensure_codeable_concept_within_limit(parameters)?;
+    }
     let raw_params = super::params::optional_parameter_array(body.as_ref().map(|Json(v)| v))?;
     let mut params = instance_validate_params(raw_params, &instance)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
