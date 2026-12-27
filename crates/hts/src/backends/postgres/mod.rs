@@ -10,6 +10,7 @@ pub(crate) mod code_case;
 mod code_system;
 mod concept_map;
 pub(crate) mod resource_identity;
+pub(crate) mod translate_store;
 pub(crate) mod use_refusal;
 mod value_set;
 
@@ -372,6 +373,7 @@ impl PostgresTerminologyBackend {
                     error_chain(&e)
                 ))
             })?;
+            translate_store::migrate(&mut client).await?;
 
             // Backfill `concept_closure` for any system that has hierarchy edges
             // but no closure rows yet. Idempotent and per-system, so existing
@@ -2066,9 +2068,9 @@ async fn release_concept_map_id(
     }
 }
 
-/// Move a stored map, with its elements, from `old_id` to the unused `new_id`.
-/// `concept_map_elements.map_id` has no `ON UPDATE CASCADE`, so the elements
-/// wait on a placeholder row while the map's primary key changes.
+/// Move a stored map, with its groups and elements, from `old_id` to the
+/// unused `new_id`. Their `map_id` has no `ON UPDATE CASCADE`, so they wait on
+/// a placeholder row while the map's primary key changes.
 async fn rekey_concept_map(
     client: &impl GenericClient,
     old_id: &str,
@@ -2076,12 +2078,14 @@ async fn rekey_concept_map(
 ) -> Result<(), HtsError> {
     let parked = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let move_elements = "UPDATE concept_map_elements SET map_id = $1 WHERE map_id = $2";
-    let steps: [(&str, &[&(dyn tokio_postgres::types::ToSql + Sync)]); 5] = [
+    let move_groups = "UPDATE concept_map_groups SET map_id = $1 WHERE map_id = $2";
+    let steps: [(&str, &[&(dyn tokio_postgres::types::ToSql + Sync)]); 7] = [
         (
             "INSERT INTO concept_maps (id, url, created_at) VALUES ($1, $1, '')",
             &[&parked],
         ),
         (move_elements, &[&parked, &old_id]),
+        (move_groups, &[&parked, &old_id]),
         (
             "UPDATE concept_maps SET id = $1,
                resource_json = jsonb_set(resource_json, '{id}', to_jsonb($1::text))
@@ -2089,6 +2093,7 @@ async fn rekey_concept_map(
             &[&new_id, &old_id],
         ),
         (move_elements, &[&new_id, &parked]),
+        (move_groups, &[&new_id, &parked]),
         ("DELETE FROM concept_maps WHERE id = $1", &[&parked]),
     ];
     for (sql, params) in steps {
@@ -2097,6 +2102,134 @@ async fn rekey_concept_map(
             .await
             .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
     }
+    Ok(())
+}
+
+/// A connection [`write_concept_map_content`] writes through: a pooled one
+/// during an import ([`Pooled`]), the plain transaction of the startup
+/// migration ([`InMigration`]). `deadpool_postgres::GenericClient` cannot be
+/// named for both: it is not implemented for a plain `tokio_postgres`
+/// transaction.
+pub(super) trait MapContentSink: Sync {
+    fn execute<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> impl std::future::Future<Output = Result<u64, tokio_postgres::Error>> + Send + 'a;
+}
+
+pub(super) struct Pooled<'c, C>(pub &'c C);
+
+impl<C: GenericClient> MapContentSink for Pooled<'_, C> {
+    fn execute<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> impl std::future::Future<Output = Result<u64, tokio_postgres::Error>> + Send + 'a {
+        self.0.execute(statement, params)
+    }
+}
+
+pub(super) struct InMigration<'c, 't>(pub &'c tokio_postgres::Transaction<'t>);
+
+impl MapContentSink for InMigration<'_, '_> {
+    fn execute<'a>(
+        &'a self,
+        statement: &'a str,
+        params: &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> impl std::future::Future<Output = Result<u64, tokio_postgres::Error>> + Send + 'a {
+        self.0.execute(statement, params)
+    }
+}
+
+/// Rows per `INSERT` of [`write_concept_map_content`].
+const MAP_ELEMENT_INSERT_BATCH: usize = 5000;
+
+/// Replace the groups and elements stored for the map `map_id` with those of
+/// `cm`, and mark the map as indexed for `$translate`
+/// (`concept_maps.groups_indexed`). The elements go in
+/// [`MAP_ELEMENT_INSERT_BATCH`] rows per statement, in the order the map
+/// lists them.
+///
+/// Used by the import and by the migration that indexes the maps of a
+/// database written before `concept_map_groups` existed
+/// ([`translate_store`]).
+pub(super) async fn write_concept_map_content(
+    client: &impl MapContentSink,
+    map_id: &str,
+    cm: &ParsedConceptMap,
+) -> Result<(), HtsError> {
+    let storage = |e: tokio_postgres::Error| HtsError::StorageError(error_chain(&e));
+    client
+        .execute(
+            "DELETE FROM concept_map_elements WHERE map_id = $1",
+            &[&map_id],
+        )
+        .await
+        .map_err(storage)?;
+    client
+        .execute(
+            "DELETE FROM concept_map_groups WHERE map_id = $1",
+            &[&map_id],
+        )
+        .await
+        .map_err(storage)?;
+
+    for group in &cm.groups {
+        client
+            .execute(
+                "INSERT INTO concept_map_groups
+                 (map_id, source_system, target_system, source_version, target_version, unmapped)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    &map_id,
+                    &group.source_system,
+                    &group.target_system,
+                    &group.source_version,
+                    &group.target_version,
+                    &group.unmapped,
+                ],
+            )
+            .await
+            .map_err(storage)?;
+    }
+
+    for batch in cm.elements.chunks(MAP_ELEMENT_INSERT_BATCH) {
+        let column = |value: fn(&bundle_parser::ParsedMapElement) -> &str| -> Vec<&str> {
+            batch.iter().map(value).collect()
+        };
+        let extra: Vec<Option<&str>> = batch.iter().map(|el| el.extra.as_deref()).collect();
+        client
+            .execute(
+                "INSERT INTO concept_map_elements
+                 (map_id, source_system, source_code, target_system, target_code, equivalence, extra)
+                 SELECT $1, t.source_system, t.source_code, t.target_system, t.target_code,
+                        t.equivalence, t.extra
+                   FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
+                        WITH ORDINALITY AS t(source_system, source_code, target_system,
+                                             target_code, equivalence, extra, position)
+                  ORDER BY t.position",
+                &[
+                    &map_id,
+                    &column(|el| &el.source_system),
+                    &column(|el| &el.source_code),
+                    &column(|el| &el.target_system),
+                    &column(|el| &el.target_code),
+                    &column(|el| &el.equivalence),
+                    &extra,
+                ],
+            )
+            .await
+            .map_err(storage)?;
+    }
+    client
+        .execute(
+            "UPDATE concept_maps SET groups_indexed = 1 WHERE id = $1",
+            &[&map_id],
+        )
+        .await
+        .map_err(storage)?;
     Ok(())
 }
 
@@ -2225,34 +2358,7 @@ async fn write_concept_map(
         })?
         .get(0);
 
-    // Remove stale elements before re-inserting.
-    client
-        .execute(
-            "DELETE FROM concept_map_elements WHERE map_id = $1",
-            &[&map_id],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-    for el in &cm.elements {
-        client
-            .execute(
-                "INSERT INTO concept_map_elements
-                 (map_id, source_system, source_code, target_system, target_code, equivalence)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT DO NOTHING",
-                &[
-                    &map_id,
-                    &el.source_system,
-                    &el.source_code,
-                    &el.target_system,
-                    &el.target_code,
-                    &el.equivalence,
-                ],
-            )
-            .await
-            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-    }
+    write_concept_map_content(&Pooled(client), &map_id, cm).await?;
 
     stats.concept_maps += 1;
     Ok(())

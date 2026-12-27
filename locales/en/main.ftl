@@ -1988,7 +1988,6 @@ hts-vs-expand-result-heading = Expansion
 hts-vs-expand-table-caption = Expansion members returned by the terminology server.
 hts-vs-expand-tree-note = Tree mode returns the whole hierarchy; the pager is flat-mode only.
 hts-cm-translate-table-caption = Translate matches returned by the terminology server.
-hts-cm-translate-origin-reverse-note = In reverse mode HTS omits originMap, so a match cannot be attributed to a specific concept map. Every Origin cell stays an em-dash by design — it is not a missing value.
 
 
 # Capability & Conformance page (HTS mirror of HFS's page). The shared

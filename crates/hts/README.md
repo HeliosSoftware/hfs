@@ -1422,7 +1422,65 @@ curl -X POST http://localhost:8090/ConceptMap/\$translate \
   }'
 ```
 
-With `url`, only that ConceptMap answers. Without `url`, HTS searches every stored ConceptMap, then keeps only the matches from the maps with the strongest authority rank among those that matched (see [ig-publisher-compatibility.md §2a](docs/ig-publisher-compatibility.md)). If a map from the package that owns its canonical URL matches, or one a native importer wrote from the publisher's own distribution (the SNOMED CT association-refset maps), maps of unknown provenance (`POST /import`, CRUD writes, CLI bundles) do not add targets to the answer. If only maps of unknown provenance match, they all answer. A map stored before ConceptMaps had a rank counts as unknown.
+The request is read in the R4 and in the R5 spelling, whichever FHIR version the server is built for:
+
+| | R4 | R5 |
+|---|---|---|
+| The concept to translate | `code` + `system`, `coding`, `codeableConcept` | `sourceCode` + `sourceSystem` (or `system`), `sourceCoding`, `sourceCodeableConcept` |
+| The code system wanted | `targetsystem` | `targetSystem` |
+| The value set the concept is in, and the one the targets have to be in | `source`, `target` | `sourceScope`, `targetScope` |
+| What maps *to* a concept | `reverse` = true, which makes the concept above a target concept | `targetCode` + `targetSystem`, `targetCoding`, `targetCodeableConcept` |
+| The map | `url` (may be `url\|version`), `conceptMapVersion` | the same |
+
+A server built for R5 refuses `reverse` with `400` and an OperationOutcome `not-supported`: R5 does not define it. Every coding of a CodeableConcept is translated (at most 20), and `result` is true when any of them was. A `code` needs its code system; only a request that names its map may leave it out, and the map's groups then say which code system the code is in. A request that names a source and a target concept is refused (`400`).
+
+The answer is a `Parameters` resource:
+
+| Parameter | |
+|---|---|
+| `result` | true when at least one match is a translation. A match that says "not related" (`not-related-to`; R4 `disjoint`) or "no mapping" is returned and is not one |
+| `message` | why there is no translation |
+| `match` | one per mapping, with the parts below |
+| `error` | one per target code that is not a code of its code system (the match is still returned as the map states it) |
+| `used-conceptmap` | each map (`url\|version`) a returned match came through by `unmapped.mode = other-map` |
+| `issues` | an OperationOutcome saying why the map the request named gives no translation (below) |
+
+| Part of `match` | |
+|---|---|
+| `concept` | the target Coding. `display` only where the map gives one (`unmapped.display`) |
+| `noMap` | `true`, in place of `concept`, where the map says the code has no mapping (R5 `noMap`, an R4 target with `unmatched`) |
+| `relationship` (R5) / `equivalence` (R4) | the map's relationship in the vocabulary of the version served, whichever the map was written in: an R5 `source-is-narrower-than-target` is `wider` on an R4 server, an R4 `subsumes` is `source-is-narrower-than-target` on an R5 server |
+| `originMap` | the map the translation entered, as `url\|version`. With `other-map` this is the map that deferred, not the one that supplied the code. An R4 server repeats it as `source` |
+| `sourceConcept` | the source Coding of the mapping: the concept translated, or in a reverse translation the concept that maps to the one asked for |
+| `sourceComment`, `targetComment` | the map's comments on the element and on the target |
+| `dependsOn`, `product` | as the map has them. R5: parts `attribute` and `value`; R4: parts `element` and `concept` |
+| `note` | the target could not be checked: its code system is not stored here |
+
+A reverse translation returns the mapping the same way round: `concept` is the target that was asked for and `sourceConcept` the answer.
+
+**Scope.** A map applies to a code only when the code is in its `sourceScope` (R4 `source[x]`), whether the server chose the map or the request named it; in reverse it is the `targetScope`. A scope value set this server cannot evaluate does not limit the map. A group that has no element for the code falls back to its `unmapped`: `fixed` (a code, or every code of a value set), `use-source-code` (R4 `provided`), or `other-map`, followed up to 8 maps deep. A target or an element may name a value set in place of a code; value sets of more than 1000 codes are not used.
+
+**A named map that gives no translation** is an answer, not an error: `200`, `result` false, and one `issues` entry with the reason. A map this server does not hold used to be a `404`.
+
+| `operationoutcome-message-id` | `tx-issue-type` | Reason |
+|---|---|---|
+| `TRANSLATE_CONCEPTMAP_UNKNOWN` | `not-found` | the map (at that version) is not stored |
+| `TRANSLATE_CONCEPTMAP_SOURCE_SCOPE` | `not-in-vs` | the code is not in the map's source scope |
+| `TRANSLATE_CONCEPTMAP_NO_GROUP` | `code-rule` | the map has no group from the code's system to the target asked for |
+| `TRANSLATE_CONCEPTMAP_TARGET_SCOPE` | `not-in-vs` | the map's targets for the code are outside the target scope asked for |
+| `TRANSLATE_CONCEPTMAP_NO_MAPPING` | `code-rule` | the groups that apply have no mapping for the code |
+
+Without `url` no `issues` are reported: which maps the server considers is its own business.
+
+**Maps and order.** With `url`, only that ConceptMap answers. Without `url`, HTS searches every stored ConceptMap, then keeps only the matches from the maps with the strongest authority rank among those that matched (see [ig-publisher-compatibility.md §2a](docs/ig-publisher-compatibility.md)). If a map from the package that owns its canonical URL matches, or one a native importer wrote from the publisher's own distribution (the SNOMED CT association-refset maps), maps of unknown provenance (`POST /import`, CRUD writes, CLI bundles) do not add targets to the answer. If only maps of unknown provenance match, they all answer. A map stored before ConceptMaps had a rank counts as unknown. Among the maps that apply, one that has an element for the code answers before any that only has an `unmapped` fallback, and a map that another one defers to is not asked a second time. Matches come in the order of the map URLs (bytewise), then of the elements in the map, on SQLite and PostgreSQL alike.
+
+**Storage.** `$translate` reads `concept_map_groups` (one row per group: systems, versions, `unmapped`) and `concept_map_elements`, whose `extra` column (JSON) holds what a row has besides its codes. A database written by an earlier HTS gets both when a server opens it: each stored ConceptMap is indexed again from its resource, once, and `concept_maps.groups_indexed` records it.
+
+**Limits** (fixed). They are the request's: the codings of a CodeableConcept share them, and a coding that repeats an earlier one is translated once. One request checks its concepts against the scopes of at most 50 maps, follows at most 20 `other-map` references, expands at most 20 value sets, checks at most 50 targets against a target scope and validates targets in at most 20 code systems; what is left out is said in `message` or in a `note`. That a value set cannot be evaluated (a `target` or a map scope that is not stored, say) is found out once a request, not once per code. A map scope that cannot be evaluated limits nothing and is not counted among the 50. When a concept meets more than 4 maps with a scope, one statement tells which of the scopes resolve to a value set at all (a stored value set, or the `valueSet` of a stored code system); a scope that does not is not looked up, because the lookup could only fail, so the answer does not depend on what the request looked up before.
+
+**Groups.** A ConceptMap may have several groups for the same two code systems that differ in the version of one of them (`group.source` / `group.target` with `|version`; R4 `sourceVersion` / `targetVersion`). Each is stored and used on its own: its elements, its `unmapped`, and the version a request has to ask for.
+
+**Upgrade.** The first start on a database written by an earlier HTS logs how many ConceptMaps it indexes, and its progress every 500 maps; the server answers when it is done. Memory during that start follows the largest stored ConceptMap, whose resource is parsed again (about twice the normal footprint with a 24 MB map). A start that is interrupted resumes where it stopped. If an earlier HTS binary runs against the upgraded database (a rollback), it works, but a ConceptMap it writes is not indexed again when the new binary returns: import such a map again.
 
 The rank is compared across every map that matches the request, whatever its target code system. For example, an inactive SNOMED CT code that an association refset maps to its replacement is answered by that refset alone, and a local map from the same code to another code system is left out. Pass `targetSystem` (or `url`) to get the local map's targets.
 
