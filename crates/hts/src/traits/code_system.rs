@@ -166,6 +166,24 @@ pub trait CodeSystemOperations: Send + Sync {
         properties: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<PropertyValue>>, HtsError>;
 
+    /// Which of `codes` the CodeSystem at `system_url` lists, in two
+    /// statements whatever the number of codes: one resolves the code system
+    /// (the version asked for, or the one an unversioned reference means),
+    /// one reads the codes.
+    ///
+    /// `$translate` checks the targets of its matches with this. It says
+    /// what the stored concepts are and nothing about codes a code system
+    /// accepts without listing them (a grammar, another letter case), so a
+    /// caller confirms a code that is not listed with
+    /// [`Self::validate_code`] before it calls the code invalid.
+    async fn concept_codes_present(
+        &self,
+        ctx: &TenantContext,
+        system_url: &str,
+        version: Option<&str>,
+        codes: &[String],
+    ) -> Result<crate::types::CodesPresent, HtsError>;
+
     /// Look up the `(is_abstract, inactive)` flags for a batch of concept codes
     /// in the given CodeSystem URL.
     ///

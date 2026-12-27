@@ -1,13 +1,45 @@
-//! Handler for `POST /ConceptMap/$translate`.
+//! Handler for `ConceptMap/$translate`.
 //!
-//! Accepts a FHIR Parameters resource naming the source concept — as `code` +
-//! `system`, a `coding`, or a `codeableConcept` (R5: the `source*` spellings, and
-//! the `target*` ones for reverse translation) — plus optional `url` (ConceptMap
-//! URL) and `reverse`. Returns a FHIR Parameters resource with a `result` boolean
-//! and zero or more `match` parts.
+//! Reads the request, asks the backend to translate each concept it names
+//! ([`ConceptMapOperations::translate`], whose rules are in
+//! [`crate::translate_engine`]) and writes the answer in the form of the FHIR
+//! version this server is built for.
+//!
+//! # The request
+//!
+//! The parameter names of R4 and of R5 are both read, whichever version the
+//! server speaks:
+//!
+//! | | R4 | R5 |
+//! |---|---|---|
+//! | the concept to translate | `code` + `system`, `coding`, `codeableConcept` | `sourceCode` + `sourceSystem` (or `system`), `sourceCoding`, `sourceCodeableConcept` |
+//! | its code system version | `version` | `version` |
+//! | the target concept, to ask what maps to it | `reverse` = true, which makes the concept above a target concept | `targetCode` + `targetSystem`, `targetCoding`, `targetCodeableConcept` |
+//! | the code system wanted | `targetsystem` | `targetSystem` |
+//! | the value set the concept is in | `source` | `sourceScope` |
+//! | the value set the targets have to be in | `target` | `targetScope` |
+//! | the map | `url`, `conceptMapVersion` | `url`, `conceptMapVersion` |
+//!
+//! `reverse` is not an R5 parameter: a server built for R5 refuses it (400,
+//! `not-supported`). Every coding of a CodeableConcept is translated, up to
+//! [`MAX_CODINGS`].
+//!
+//! # The answer
+//!
+//! A `Parameters` resource: `result`, `message`, one `match` per mapping, an
+//! `error` per target code that is not valid in its code system, a
+//! `used-conceptmap` per map a delegation (`unmapped.mode = other-map`) went
+//! through, and `issues` (an OperationOutcome) saying why the map the
+//! request named gave no translation. A `match` has `concept` (the target
+//! Coding) or `noMap`, `originMap`, `sourceConcept`, and where the map has
+//! them `sourceComment`, `targetComment`, `dependsOn` and `product`. The
+//! relationship is `relationship` with the R5 codes on an R5 server, and
+//! `equivalence` with the R4 codes on an R4 server, which also repeats
+//! `originMap` as `source`.
 //!
 //! # FHIR specification
-//! <https://hl7.org/fhir/conceptmap-operation-translate.html>
+//! <https://hl7.org/fhir/conceptmap-operation-translate.html>,
+//! <https://hl7.org/fhir/R4/conceptmap-operation-translate.html>
 
 use axum::{
     Json,
@@ -21,214 +53,413 @@ use serde_json::{Value, json};
 use crate::error::HtsError;
 use crate::state::AppState;
 use crate::traits::{ConceptMapOperations, TerminologyBackend};
-use crate::types::TranslateRequest;
+use crate::translate_engine::versioned;
+use crate::types::{TranslateIssue, TranslateRequest, TranslateResponse, TranslationMatch};
 
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
-    extract_codeable_concept, extract_coding, extract_parameter_array, find_str_param,
-    parse_query_string, query_params_to_fhir_params,
+    codeable_concept_from_parameter, coding_entries_from_codeable_concept, extract_coding_full,
+    extract_parameter_array, find_str_param, parse_query_string, query_params_to_fhir_params,
 };
 
-/// Resolve a `(system, code)` pair from the Coding/CodeableConcept spellings of a
-/// `$translate` input parameter.
-///
-/// The spec defines the source concept three ways — `code` + `system`, `coding`, or
-/// `codeableConcept` (R5: `sourceCoding` / `sourceCodeableConcept`, and the `target*`
-/// forms for reverse translation) — but this handler only ever read the scalar pair, so
-/// a spec-legal `coding` request was rejected as "Missing required parameter". See #287.
-///
-/// A CodeableConcept may carry several codings; the first is used, matching how
-/// `$validate-code` treats the same input.
-fn coding_pair(params: &[Value], coding_name: &str, cc_name: &str) -> Option<(String, String)> {
-    if let Some((system, code, _display)) = extract_coding(params, coding_name) {
-        return Some((system, code));
-    }
-    extract_codeable_concept(params, cc_name)?
-        .into_iter()
-        .next()
+/// The most codings of a CodeableConcept that one request may ask to
+/// translate. Each is a translation of its own.
+pub const MAX_CODINGS: usize = 20;
+
+/// Whether this server speaks the R5 form of the operation.
+const R5_FORM: bool = cfg!(any(feature = "R5", feature = "R6"));
+
+const MESSAGE_ID_EXTENSION: &str =
+    "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id";
+const TX_ISSUE_TYPE: &str = "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type";
+
+/// A concept the request names: code system, code, code system version.
+type Named = (Option<String>, String, Option<String>);
+
+fn first_param(params: &[Value], names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| find_str_param(params, name))
+        .filter(|value| !value.is_empty())
 }
 
-/// Core translation logic shared by the POST and GET handlers.
+/// The concepts named by one side of the request: `code_names` with
+/// `system`, else a Coding, else every coding of a CodeableConcept.
 ///
-/// Extracts the source concept (required — see [`coding_pair`] for the accepted
-/// spellings) and optional `url` (ConceptMap URL), `source`, `target`,
-/// `targetSystem`, `reverse`, and `date` from `params`, delegates to
-/// [`ConceptMapOperations::translate`], and assembles the FHIR `Parameters`
-/// response.
+/// `None` when the request names none on this side.
+fn named_concepts(
+    params: &[Value],
+    code_names: &[&str],
+    system: Option<&str>,
+    version: Option<&str>,
+    coding_names: &[&str],
+    codeable_concept_names: &[&str],
+) -> Result<Option<Vec<Named>>, HtsError> {
+    if let Some(code) = first_param(params, code_names) {
+        return Ok(Some(vec![(
+            system.map(str::to_owned),
+            code,
+            version.map(str::to_owned),
+        )]));
+    }
+    for name in coding_names {
+        if let Some((coding_system, code, coding_version, _display)) =
+            extract_coding_full(params, name)
+        {
+            return Ok(Some(vec![(
+                Some(coding_system)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| system.map(str::to_owned)),
+                code,
+                coding_version
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| version.map(str::to_owned)),
+            )]));
+        }
+    }
+    for name in codeable_concept_names {
+        let Some(concept) = params
+            .iter()
+            .find(|param| param.get("name").and_then(Value::as_str) == Some(*name))
+            .and_then(codeable_concept_from_parameter)
+        else {
+            continue;
+        };
+        let codings = coding_entries_from_codeable_concept(&concept).unwrap_or_default();
+        if codings.len() > MAX_CODINGS {
+            return Err(HtsError::InvalidRequest(format!(
+                "{name} has {} codings; at most {MAX_CODINGS} are translated in one request",
+                codings.len()
+            )));
+        }
+        // A coding without a code or without a system names no concept.
+        let named: Vec<Named> = codings
+            .iter()
+            .filter_map(|coding| {
+                let text = |key: &str| {
+                    coding
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                };
+                Some((Some(text("system")?), text("code")?, text("version")))
+            })
+            .collect();
+        if named.is_empty() {
+            return Err(HtsError::InvalidRequest(format!(
+                "{name} has no coding with a system and a code, so there is nothing to translate"
+            )));
+        }
+        return Ok(Some(named));
+    }
+    Ok(None)
+}
+
+/// Translate what `params` asks for and build the `Parameters` answer.
 ///
-/// `reverse` is parsed from `"true"` / `"false"` strings so it works for both
-/// GET (query-string) and POST (JSON boolean) inputs.
-///
-/// ## Returns
-///
-/// A FHIR `Parameters` resource with a `result` boolean and zero or more
-/// `match` parts.  Each `match` part contains `equivalence` and
-/// `relationship` codes, a `concept` (`valueCoding`) for the target side
-/// of the matched ConceptMap element, an `originMap` canonical reference,
-/// and (in reverse responses) a `source` (`valueCoding`) for the source
-/// side of the matched element.
+/// Shared by the POST and GET handlers, the instance-level routes and the
+/// batch endpoint. See the module documentation for the parameters read and
+/// the answer written.
 ///
 /// ## Errors
 ///
-/// Returns [`HtsError::InvalidRequest`] when no source concept is supplied in any
-/// of the accepted spellings.
+/// [`HtsError::InvalidRequest`] when the request names no concept, a code
+/// without a code system, or both a source and a target concept;
+/// [`HtsError::ParameterNotSupported`] for `reverse` on an R5 server.
 pub(crate) async fn process_translate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
     super::params::ensure_scalar_params_within_limit(&params)?;
     crate::modifiers::ensure_request_usable(state, &params).await?;
-    // R4 names: `code`, `system`. R5 names: `sourceCode`, `sourceSystem`,
-    // `targetCode`, `targetSystem`. Accept either form.
-    let mut source_code =
-        find_str_param(&params, "sourceCode").or_else(|| find_str_param(&params, "code"));
-    let mut target_code = find_str_param(&params, "targetCode");
-    let mut source_system =
-        find_str_param(&params, "sourceSystem").or_else(|| find_str_param(&params, "system"));
-    let mut target_system = find_str_param(&params, "targetSystem");
 
-    // The scalar pair wins when present; Coding/CodeableConcept only fill the gaps, so a
-    // request mixing the spellings keeps the explicit `code`/`system` the caller named.
-    if source_code.is_none() {
-        if let Some((system, code)) = coding_pair(&params, "coding", "codeableConcept")
-            .or_else(|| coding_pair(&params, "sourceCoding", "sourceCodeableConcept"))
-        {
-            source_code = Some(code);
-            source_system = source_system.or(Some(system).filter(|s| !s.is_empty()));
-        }
-    }
-    if target_code.is_none() {
-        if let Some((system, code)) = coding_pair(&params, "targetCoding", "targetCodeableConcept")
-        {
-            target_code = Some(code);
-            target_system = target_system.or(Some(system).filter(|s| !s.is_empty()));
-        }
-    }
-
-    // Need at least one of source code (forward) or target code (reverse).
-    // Name every accepted spelling so a client that sent a valid-but-unread
-    // shape (e.g. the R5 `sourceCoding`) can self-correct — the old message
-    // listed only the scalar forms and gave no hint the Coding/CodeableConcept
-    // spellings this handler accepts even exist. See #288.
-    if source_code.is_none() && target_code.is_none() {
-        return Err(HtsError::InvalidRequest(
-            "Missing source concept: provide code (with system), coding, or codeableConcept \
-             (R5 aliases sourceCode/sourceSystem, sourceCoding, sourceCodeableConcept accepted); \
-             for a reverse translation supply targetCode, targetCoding, or targetCodeableConcept"
+    // `reverse` arrives as a valueBoolean (POST) or the string "true" (GET).
+    let reverse = find_str_param(&params, "reverse").is_some_and(|value| value == "true");
+    if reverse && R5_FORM {
+        return Err(HtsError::ParameterNotSupported(
+            "The 'reverse' parameter is not defined in R5: name the target concept with \
+             targetCode, targetCoding or targetCodeableConcept instead"
                 .into(),
         ));
     }
 
-    // `reverse` arrives as valueBoolean (POST) or plain string "true"/"false" (GET).
-    let reverse_flag = find_str_param(&params, "reverse")
-        .map(|s| s == "true")
-        .unwrap_or(false);
-    // The request is reverse-mode if the caller asked for it explicitly
-    // (`reverse=true`) or supplied `targetCode` instead of `sourceCode`.
-    let is_reverse = reverse_flag || target_code.is_some();
+    let source_system = first_param(&params, &["sourceSystem", "system"]);
+    let target_system = first_param(&params, &["targetSystem", "targetsystem"]);
+    let version = first_param(&params, &["version"]);
+    let sources = named_concepts(
+        &params,
+        &["sourceCode", "code"],
+        source_system.as_deref(),
+        version.as_deref(),
+        &["sourceCoding", "coding"],
+        &["sourceCodeableConcept", "codeableConcept"],
+    )?;
+    let targets = named_concepts(
+        &params,
+        &["targetCode", "targetcode"],
+        target_system.as_deref(),
+        version.as_deref(),
+        &["targetCoding"],
+        &["targetCodeableConcept"],
+    )?;
 
-    let req = TranslateRequest {
-        url: find_str_param(&params, "url"),
-        system: source_system,
-        // `code` is the forward-mode lookup. Empty string when only
-        // `targetCode` is supplied (reverse mode keyed on `target_code`).
-        code: source_code.unwrap_or_default(),
-        source: find_str_param(&params, "source"),
-        target: find_str_param(&params, "target"),
-        target_system,
-        target_code,
-        reverse: reverse_flag,
-        date: find_str_param(&params, "date"),
+    let shared = TranslateRequest {
+        url: first_param(&params, &["url"]),
+        concept_map_version: first_param(&params, &["conceptMapVersion"]),
+        source: first_param(&params, &["sourceScope", "source"]),
+        target: first_param(&params, &["targetScope", "target"]),
+        reverse,
+        date: first_param(&params, &["date"]),
+        ..Default::default()
+    };
+    let requests: Vec<TranslateRequest> = match (sources, targets) {
+        (Some(_), Some(_)) => {
+            return Err(HtsError::InvalidRequest(
+                "Name either the concept to translate (code, coding, codeableConcept; R5 \
+                 sourceCode, sourceCoding, sourceCodeableConcept) or the target concept \
+                 (targetCode, targetCoding, targetCodeableConcept), not both"
+                    .into(),
+            ));
+        }
+        (Some(sources), None) => sources
+            .into_iter()
+            .map(|(system, code, version)| TranslateRequest {
+                system,
+                code,
+                version,
+                target_system: target_system.clone(),
+                ..shared.clone()
+            })
+            .collect(),
+        // The target concept is named: `system` is then the code system the
+        // answers come from.
+        (None, Some(targets)) => targets
+            .into_iter()
+            .map(|(system, code, version)| TranslateRequest {
+                system: source_system.clone(),
+                target_system: system,
+                target_code: Some(code),
+                version,
+                reverse: false,
+                ..shared.clone()
+            })
+            .collect(),
+        (None, None) => {
+            return Err(HtsError::InvalidRequest(
+                "Missing source concept: provide code (with system), coding, or codeableConcept \
+                 (R5 aliases sourceCode/sourceSystem, sourceCoding, sourceCodeableConcept accepted); \
+                 for a reverse translation supply targetCode, targetCoding, or targetCodeableConcept"
+                    .into(),
+            ));
+        }
     };
 
     let ctx = TenantContext::system();
-    let resp = ConceptMapOperations::translate(state.backend(), &ctx, req).await?;
-
-    // ── Build FHIR Parameters response ─────────────────────────────────────────
-    //
-    // The `match` parts come *before* `result` in the IG fixtures; emit in the
-    // same order so byte-for-byte comparison passes.
-    let mut parameter: Vec<Value> = Vec::with_capacity(resp.matches.len() + 2);
-
-    for m in resp.matches {
-        let mut parts: Vec<Value> = Vec::with_capacity(5);
-
-        // `concept` Coding always first — fixtures rely on this ordering.
-        // The IG translate fixtures expect bare {system, code} Codings here,
-        // so we only emit `display` when the backend resolved one. (For now
-        // it never does — see comment on `TranslateRow.display`.)
-        let mut concept_coding = serde_json::Map::new();
-        concept_coding.insert("system".into(), json!(m.concept_system));
-        concept_coding.insert("code".into(), json!(m.concept_code));
-        if let Some(disp) = m.concept_display.as_deref() {
-            if !disp.is_empty() {
-                concept_coding.insert("display".into(), json!(disp));
-            }
-        }
-        parts.push(json!({
-            "name": "concept",
-            "valueCoding": Value::Object(concept_coding),
-        }));
-
-        // R4 uses `equivalence`; R5/R6 renamed it to `relationship`. The
-        // tx-ecosystem fixtures mark each as `$optional$ version:N`, but the
-        // validator's TxTesterSorters alphabetises the part list before
-        // comparison. When we emit BOTH names the actual array has 4 parts
-        // sorted as [concept, equivalence, relationship, source] while the
-        // version-filtered expected has 3 parts sorted as [concept,
-        // relationship, source] (R5 case), and position-1 mismatches with
-        // "Expected:'relationship' Actual:'equivalence'". Emit only the
-        // version-appropriate name so both arrays sort identically.
-        #[cfg(any(feature = "R5", feature = "R6"))]
-        parts.push(json!({"name": "relationship", "valueCode": m.equivalence}));
-        #[cfg(not(any(feature = "R5", feature = "R6")))]
-        parts.push(json!({"name": "equivalence", "valueCode": m.equivalence}));
-
-        // `originMap` — canonical ConceptMap reference, with `|version` if known.
-        // Only emitted on forward translations: the IG `translate/translate-reverse`
-        // fixture omits originMap on reverse responses because the caller already
-        // knows which CM was queried (they invoked it explicitly).
-        if !is_reverse {
-            if let Some(src) = m.source.as_deref() {
-                let canonical = match m.map_version.as_deref() {
-                    Some(v) if !v.is_empty() => format!("{src}|{v}"),
-                    _ => src.to_owned(),
-                };
-                parts.push(json!({"name": "originMap", "valueCanonical": canonical}));
-            }
-        }
-
-        // For reverse responses include the source-side Coding of the
-        // matched ConceptMap element as a `source` part — IG `translate-
-        // reverse` fixture expects this so the caller can read the
-        // resolved source code. Skip in forward mode: the caller already
-        // knows the source code they sent.
-        if is_reverse {
-            if let (Some(sys), Some(code)) = (m.source_system.as_deref(), m.source_code.as_deref())
-            {
-                parts.push(json!({
-                    "name": "source",
-                    "valueCoding": {
-                        "system": sys,
-                        "code": code
-                    }
-                }));
-            }
-        }
-
-        parameter.push(json!({"name": "match", "part": parts}));
+    let mut answers = Vec::with_capacity(requests.len());
+    for request in requests {
+        answers.push(ConceptMapOperations::translate(state.backend(), &ctx, request).await?);
     }
+    Ok(parameters_of(combine(answers)))
+}
 
-    parameter.push(json!({"name": "result", "valueBoolean": resp.result}));
-
-    if let Some(msg) = resp.message {
-        parameter.push(json!({"name": "message", "valueString": msg}));
+/// One answer for the codings of a CodeableConcept: every match, and
+/// `result` true when any coding was translated. What explains a coding
+/// that was not translated is left out when another one was.
+fn combine(mut answers: Vec<TranslateResponse>) -> TranslateResponse {
+    if answers.len() == 1 {
+        return answers.remove(0);
     }
+    let result = answers.iter().any(|answer| answer.result);
+    let mut combined = TranslateResponse {
+        result,
+        ..Default::default()
+    };
+    let mut messages: Vec<String> = Vec::new();
+    fn add<T: PartialEq>(to: &mut Vec<T>, items: Vec<T>) {
+        for item in items {
+            if !to.contains(&item) {
+                to.push(item);
+            }
+        }
+    }
+    for answer in answers {
+        add(&mut combined.matches, answer.matches);
+        add(&mut combined.errors, answer.errors);
+        add(&mut combined.used_concept_maps, answer.used_concept_maps);
+        if answer.result || !result {
+            add(&mut combined.issues, answer.issues);
+            add(&mut messages, answer.message.into_iter().collect());
+        }
+    }
+    combined.message = (!messages.is_empty()).then(|| messages.join("; "));
+    combined
+}
 
-    Ok(json!({
+/// The `Parameters` resource for `answer`, in the form of the FHIR version
+/// this server speaks.
+fn parameters_of(answer: TranslateResponse) -> Value {
+    let mut parameter: Vec<Value> = Vec::with_capacity(answer.matches.len() + 4);
+    parameter.push(json!({"name": "result", "valueBoolean": answer.result}));
+    if let Some(message) = answer.message.filter(|message| !message.is_empty()) {
+        parameter.push(json!({"name": "message", "valueString": message}));
+    }
+    for found in &answer.matches {
+        parameter.push(json!({"name": "match", "part": match_parts(found, R5_FORM)}));
+    }
+    for error in answer.errors {
+        parameter.push(json!({"name": "error", "valueString": error}));
+    }
+    for map in answer.used_concept_maps {
+        parameter.push(json!({"name": "used-conceptmap", "valueUri": map}));
+    }
+    if !answer.issues.is_empty() {
+        parameter.push(json!({"name": "issues", "resource": issues_outcome(&answer.issues)}));
+    }
+    json!({
         "resourceType": "Parameters",
         "parameter": parameter
-    }))
+    })
+}
+
+fn issues_outcome(issues: &[TranslateIssue]) -> Value {
+    let issue: Vec<Value> = issues
+        .iter()
+        .map(|issue| {
+            json!({
+                "extension": [{"url": MESSAGE_ID_EXTENSION, "valueString": issue.message_id}],
+                "severity": "error",
+                "code": issue.code,
+                "details": {
+                    "coding": [{"system": TX_ISSUE_TYPE, "code": issue.tx_issue_type}],
+                    "text": issue.text,
+                },
+            })
+        })
+        .collect();
+    json!({"resourceType": "OperationOutcome", "issue": issue})
+}
+
+fn coding(system: &str, version: Option<&str>, code: &str, display: Option<&str>) -> Value {
+    let mut coding = serde_json::Map::new();
+    coding.insert("system".into(), json!(system));
+    if let Some(version) = version.filter(|version| !version.is_empty()) {
+        coding.insert("version".into(), json!(version));
+    }
+    coding.insert("code".into(), json!(code));
+    if let Some(display) = display.filter(|display| !display.is_empty()) {
+        coding.insert("display".into(), json!(display));
+    }
+    Value::Object(coding)
+}
+
+/// The parts of one `match`, in the R5 form or the R4 form.
+fn match_parts(found: &TranslationMatch, r5: bool) -> Vec<Value> {
+    let mut parts: Vec<Value> = Vec::with_capacity(8);
+    if found.no_map {
+        parts.push(json!({"name": "noMap", "valueBoolean": true}));
+    } else {
+        parts.push(json!({
+            "name": "concept",
+            "valueCoding": coding(
+                &found.concept_system,
+                found.concept_version.as_deref(),
+                &found.concept_code,
+                found.concept_display.as_deref(),
+            ),
+        }));
+        // The map's relationship in the vocabulary of the version served. A
+        // code of neither vocabulary is passed on as the map has it.
+        if !found.equivalence.is_empty() {
+            let stored = found.equivalence.as_str();
+            if r5 {
+                // R4's `unmatched` has no R5 code: it is what `noMap` says.
+                if stored != "unmatched" {
+                    let code = crate::translate_engine::relationship_r5(stored).unwrap_or(stored);
+                    parts.push(json!({"name": "relationship", "valueCode": code}));
+                }
+            } else {
+                let code = crate::translate_engine::equivalence_r4(stored).unwrap_or(stored);
+                parts.push(json!({"name": "equivalence", "valueCode": code}));
+            }
+        }
+    }
+    if let Some(map) = found.source.as_deref().filter(|map| !map.is_empty()) {
+        let canonical = versioned(map, found.map_version.as_deref());
+        parts.push(json!({"name": "originMap", "valueCanonical": canonical}));
+        // R4 names the map `source`; `originMap` is sent as well, for the
+        // clients that read the newer name.
+        if !r5 {
+            parts.push(json!({"name": "source", "valueCanonical": canonical}));
+        }
+    }
+    if let Some(comment) = found.source_comment.as_deref() {
+        parts.push(json!({"name": "sourceComment", "valueString": comment}));
+    }
+    if let (Some(system), Some(code)) =
+        (found.source_system.as_deref(), found.source_code.as_deref())
+    {
+        parts.push(json!({
+            "name": "sourceConcept",
+            "valueCoding": coding(system, found.source_version.as_deref(), code, None),
+        }));
+    }
+    if let Some(comment) = found.target_comment.as_deref() {
+        parts.push(json!({"name": "targetComment", "valueString": comment}));
+    }
+    if let Some(note) = found.note.as_deref() {
+        parts.push(json!({"name": "note", "valueString": note}));
+    }
+    for (name, attributes) in [
+        ("dependsOn", &found.depends_on),
+        ("product", &found.product),
+    ] {
+        for attribute in attributes {
+            if let Some(attribute_parts) = attribute_parts(attribute, r5) {
+                parts.push(json!({"name": name, "part": attribute_parts}));
+            }
+        }
+    }
+    parts
+}
+
+/// One `dependsOn` or `product` of a match, from the stored form
+/// (`attribute` and a `value[x]`). R5 names the parts `attribute` and
+/// `value`; R4 names them `element` and `concept`, a Coding.
+fn attribute_parts(stored: &Value, r5: bool) -> Option<Vec<Value>> {
+    let stored = stored.as_object()?;
+    let attribute = stored.get("attribute").and_then(Value::as_str);
+    let value = stored
+        .iter()
+        .find(|(key, _)| key.starts_with("value") && key.len() > "value".len());
+    let mut parts = Vec::with_capacity(2);
+    if let Some(attribute) = attribute {
+        let name = if r5 { "attribute" } else { "element" };
+        parts.push(json!({"name": name, "valueUri": attribute}));
+    }
+    match value {
+        Some((key, value)) if r5 => {
+            let mut part = serde_json::Map::new();
+            part.insert("name".into(), json!("value"));
+            part.insert(key.clone(), value.clone());
+            parts.push(Value::Object(part));
+        }
+        Some((key, value)) => {
+            let concept = if key == "valueCoding" {
+                value.clone()
+            } else {
+                // R4 has only a Coding to say the value with.
+                let code = match value {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                json!({"code": code})
+            };
+            parts.push(json!({"name": "concept", "valueCoding": concept}));
+        }
+        None => {}
+    }
+    (!parts.is_empty()).then_some(parts)
 }
 
 /// POST /ConceptMap/$translate
@@ -453,8 +684,8 @@ mod tests {
         let concept = parts.iter().find(|p| p["name"] == "concept").unwrap();
         assert_eq!(concept["valueCoding"]["code"], "X");
         assert_eq!(concept["valueCoding"]["system"], "http://example.org/tgt");
-        // The IG translate fixtures expect bare {system, code} Codings —
-        // display is intentionally omitted from the output.
+        // A target has no display unless the map gives one
+        // (`unmapped.display`).
         assert!(concept["valueCoding"].get("display").is_none());
     }
 
@@ -493,7 +724,8 @@ mod tests {
         let body = json!({
             "resourceType": "Parameters",
             "parameter": [
-                {"name": "code", "valueCode": "UNKNOWN"}
+                {"name": "code", "valueCode": "UNKNOWN"},
+                {"name": "system", "valueUri": "http://example.org/src"}
             ]
         });
 
@@ -506,6 +738,9 @@ mod tests {
         assert_eq!(result_param["valueBoolean"], false);
     }
 
+    /// R4 `reverse`: the concept named is a target concept, and the match
+    /// gives the source concept that maps to it in `sourceConcept`.
+    #[cfg(not(any(feature = "R5", feature = "R6")))]
     #[tokio::test]
     async fn translate_reverse_finds_source_code() {
         let app = make_app();
@@ -528,14 +763,39 @@ mod tests {
 
         let match_param = params.iter().find(|p| p["name"] == "match").unwrap();
         let parts = match_param["part"].as_array().unwrap();
-        // Reverse output: `concept` carries the supplied target Coding (X in tgt CS);
-        // `source` carries the resolved source Coding (A in src CS).
         let concept = parts.iter().find(|p| p["name"] == "concept").unwrap();
         assert_eq!(concept["valueCoding"]["code"], "X");
         assert_eq!(concept["valueCoding"]["system"], "http://example.org/tgt");
-        let source = parts.iter().find(|p| p["name"] == "source").unwrap();
+        let source = parts.iter().find(|p| p["name"] == "sourceConcept").unwrap();
         assert_eq!(source["valueCoding"]["code"], "A");
         assert_eq!(source["valueCoding"]["system"], "http://example.org/src");
+    }
+
+    /// `reverse` is not an R5 parameter: an R5 server refuses it as the
+    /// request's fault, and says how to ask instead.
+    #[cfg(any(feature = "R5", feature = "R6"))]
+    #[tokio::test]
+    async fn translate_reverse_is_refused_in_r5() {
+        let app = make_app();
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "sourceCode", "valueCode": "A"},
+                {"name": "sourceSystem", "valueUri": "http://example.org/src"},
+                {"name": "reverse", "valueBoolean": true}
+            ]
+        });
+
+        let resp = post_json(app, "/ConceptMap/$translate", body).await;
+        assert_eq!(resp.status(), 400);
+        let json = body_json(resp).await;
+        assert_eq!(json["resourceType"], "OperationOutcome");
+        assert_eq!(json["issue"][0]["code"], "not-supported");
+        assert_eq!(
+            json["issue"][0]["details"]["text"],
+            "The 'reverse' parameter is not defined in R5: name the target concept with \
+             targetCode, targetCoding or targetCodeableConcept instead"
+        );
     }
 
     // ── Coding / CodeableConcept source spellings (#287) ───────────────────────
@@ -602,7 +862,7 @@ mod tests {
         assert_eq!(result["valueBoolean"], true);
     }
 
-    /// A `codeableConcept` translates on its first coding.
+    /// A `codeableConcept` with one coding translates it.
     #[tokio::test]
     async fn translate_accepts_codeable_concept_param() {
         let app = make_app();
@@ -656,7 +916,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|p| p["name"] == "source")
+            .find(|p| p["name"] == "sourceConcept")
             .unwrap();
         assert_eq!(source["valueCoding"]["code"], "A");
     }
@@ -795,10 +1055,11 @@ mod tests {
         assert_eq!(concept["valueCoding"]["system"], "http://example.org/tgt");
     }
 
-    /// Reverse mode driven by `targetCode` + `sourceSystem` (no `reverse=true`).
-    /// Mirrors `translate/translate-reverse`.
+    /// Reverse translation the R5 way: `targetCode` + `targetSystem` name
+    /// the target concept, `sourceSystem` where the answers come from. Read
+    /// on an R4 server too.
     #[tokio::test]
-    async fn translate_reverse_via_target_code_emits_source_coding() {
+    async fn translate_reverse_via_target_code_gives_the_source_concept() {
         let app = make_app();
         let body = json!({
             "resourceType": "Parameters",
@@ -817,52 +1078,368 @@ mod tests {
         let m = params.iter().find(|p| p["name"] == "match").unwrap();
         let parts = m["part"].as_array().unwrap();
 
-        // Reverse output: `concept` carries the *target* side of the
-        // matched element (i.e. the supplied targetCode), and `source`
-        // carries the *source* side (the resolved code). This matches
-        // the IG `translate/translate-reverse` fixture exactly.
+        // `concept` is the target side of the mapping (the concept asked
+        // for) and `sourceConcept` the source side (the answer).
         let concept = parts.iter().find(|p| p["name"] == "concept").unwrap();
         assert_eq!(concept["valueCoding"]["code"], "X");
         assert_eq!(concept["valueCoding"]["system"], "http://example.org/tgt");
 
-        let source = parts.iter().find(|p| p["name"] == "source").unwrap();
+        let source = parts.iter().find(|p| p["name"] == "sourceConcept").unwrap();
         assert_eq!(source["valueCoding"]["code"], "A");
         assert_eq!(source["valueCoding"]["system"], "http://example.org/src");
     }
 
-    /// IG `translate/translate-reverse` fixture pins the part ordering. The
-    /// validator's TxTesterSorters alphabetises before comparison, so we just
-    /// need the right SET of parts (one of equivalence/relationship per the
-    /// build's FHIR version). originMap is suppressed in reverse mode.
+    /// The parts of a match, forward and reverse alike: R5 has `concept`,
+    /// `relationship`, `originMap` and `sourceConcept`; R4 has `equivalence`
+    /// for `relationship` and repeats the map as `source`.
     #[tokio::test]
-    async fn translate_reverse_part_ordering_matches_ig_fixture() {
-        let app = make_app();
+    async fn translate_match_has_the_parts_of_the_version_served() {
+        for parameters in [
+            json!([
+                {"name": "sourceSystem", "valueUri": "http://example.org/src"},
+                {"name": "sourceCode",   "valueCode": "A"},
+                {"name": "targetSystem", "valueUri": "http://example.org/tgt"}
+            ]),
+            json!([
+                {"name": "sourceSystem", "valueUri": "http://example.org/src"},
+                {"name": "targetCode",   "valueCode": "X"},
+                {"name": "targetSystem", "valueUri": "http://example.org/tgt"}
+            ]),
+        ] {
+            let body = json!({"resourceType": "Parameters", "parameter": parameters});
+            let resp = post_json(make_app(), "/ConceptMap/$translate", body).await;
+            assert_eq!(resp.status(), 200);
+            let json = body_json(resp).await;
+            let params = json["parameter"].as_array().unwrap();
+            let m = params.iter().find(|p| p["name"] == "match").unwrap();
+            let parts = m["part"].as_array().unwrap();
+
+            let mut names: Vec<&str> = parts.iter().filter_map(|p| p["name"].as_str()).collect();
+            names.sort_unstable();
+            let expected: Vec<&str> = if cfg!(any(feature = "R5", feature = "R6")) {
+                vec!["concept", "originMap", "relationship", "sourceConcept"]
+            } else {
+                vec![
+                    "concept",
+                    "equivalence",
+                    "originMap",
+                    "source",
+                    "sourceConcept",
+                ]
+            };
+            assert_eq!(names, expected, "{json}");
+
+            let part = |name: &str| parts.iter().find(|p| p["name"] == name).unwrap();
+            assert_eq!(
+                part("concept")["valueCoding"],
+                json!({"system": "http://example.org/tgt", "code": "X"})
+            );
+            assert_eq!(
+                part("sourceConcept")["valueCoding"],
+                json!({"system": "http://example.org/src", "code": "A"})
+            );
+            assert_eq!(
+                part("originMap")["valueCanonical"],
+                "http://example.org/cm|1.0"
+            );
+            if !cfg!(any(feature = "R5", feature = "R6")) {
+                assert_eq!(
+                    part("source")["valueCanonical"],
+                    "http://example.org/cm|1.0"
+                );
+            }
+        }
+    }
+
+    /// The relationship is said in the vocabulary of the version served,
+    /// whichever the map was written in: the R4 `wider` is the R5
+    /// `source-is-narrower-than-target`.
+    #[tokio::test]
+    async fn translate_converts_the_relationship_to_the_version_served() {
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "system", "valueUri": "http://example.org/src"},
+                {"name": "code",   "valueCode": "B"}
+            ]
+        });
+        let resp = post_json(make_app(), "/ConceptMap/$translate", body).await;
+        let json = body_json(resp).await;
+        let m = json["parameter"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "match")
+            .unwrap()
+            .clone();
+        let parts = m["part"].as_array().unwrap();
+        if cfg!(any(feature = "R5", feature = "R6")) {
+            let rel = parts.iter().find(|p| p["name"] == "relationship").unwrap();
+            assert_eq!(rel["valueCode"], "source-is-narrower-than-target");
+        } else {
+            let equiv = parts.iter().find(|p| p["name"] == "equivalence").unwrap();
+            assert_eq!(equiv["valueCode"], "wider");
+        }
+    }
+
+    /// A code without a code system names no concept ("if a code is
+    /// provided, a system must be provided"): 400, unless the request names
+    /// its map, whose groups then say which code system the code is in.
+    #[tokio::test]
+    async fn translate_code_without_system_needs_a_named_map() {
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [{"name": "code", "valueCode": "A"}]
+        });
+        let resp = post_json(make_app(), "/ConceptMap/$translate", body).await;
+        assert_eq!(resp.status(), 400);
+        let json = body_json(resp).await;
+        assert_eq!(json["issue"][0]["code"], "invalid");
+
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "url", "valueUri": "http://example.org/cm"},
+                {"name": "code", "valueCode": "A"}
+            ]
+        });
+        let resp = post_json(make_app(), "/ConceptMap/$translate", body).await;
+        assert_eq!(resp.status(), 200);
+        let json = body_json(resp).await;
+        let m = json["parameter"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "match")
+            .unwrap_or_else(|| panic!("a match: {json}"))
+            .clone();
+        let source = m["part"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "sourceConcept")
+            .unwrap();
+        assert_eq!(
+            source["valueCoding"],
+            json!({"system": "http://example.org/src", "code": "A"})
+        );
+    }
+
+    /// Naming a source concept and a target concept in one request is
+    /// ambiguous, and refused.
+    #[tokio::test]
+    async fn translate_source_and_target_concept_together_returns_400() {
         let body = json!({
             "resourceType": "Parameters",
             "parameter": [
                 {"name": "sourceSystem", "valueUri": "http://example.org/src"},
+                {"name": "sourceCode",   "valueCode": "A"},
                 {"name": "targetCode",   "valueCode": "X"},
                 {"name": "targetSystem", "valueUri": "http://example.org/tgt"}
             ]
         });
-        let resp = post_json(app, "/ConceptMap/$translate", body).await;
+        let resp = post_json(make_app(), "/ConceptMap/$translate", body).await;
+        assert_eq!(resp.status(), 400);
+    }
+
+    /// A CodeableConcept may not ask for more translations than
+    /// [`MAX_CODINGS`].
+    #[tokio::test]
+    async fn translate_refuses_a_codeable_concept_with_too_many_codings() {
+        let codings: Vec<Value> = (0..=MAX_CODINGS)
+            .map(|n| json!({"system": "http://example.org/src", "code": format!("c{n}")}))
+            .collect();
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "codeableConcept", "valueCodeableConcept": {"coding": codings}}
+            ]
+        });
+        let resp = post_json(make_app(), "/ConceptMap/$translate", body).await;
+        assert_eq!(resp.status(), 400);
+    }
+
+    /// Every coding of a CodeableConcept is looked at, not only the first:
+    /// the first has no map, the second translates.
+    #[tokio::test]
+    async fn translate_looks_at_every_coding_of_a_codeable_concept() {
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "codeableConcept", "valueCodeableConcept": {"coding": [
+                    {"system": "http://example.org/local", "code": "L1"},
+                    {"system": "http://example.org/src", "code": "A"},
+                    {"system": "http://example.org/src", "code": "B"}
+                ]}},
+                {"name": "targetSystem", "valueUri": "http://example.org/tgt"}
+            ]
+        });
+        let resp = post_json(make_app(), "/ConceptMap/$translate", body).await;
         assert_eq!(resp.status(), 200);
         let json = body_json(resp).await;
         let params = json["parameter"].as_array().unwrap();
-        let m = params.iter().find(|p| p["name"] == "match").unwrap();
-        let parts = m["part"].as_array().unwrap();
+        let result = params.iter().find(|p| p["name"] == "result").unwrap();
+        assert_eq!(result["valueBoolean"], true);
+        let targets: Vec<&str> = params
+            .iter()
+            .filter(|p| p["name"] == "match")
+            .flat_map(|m| m["part"].as_array().unwrap().iter())
+            .filter(|part| part["name"] == "concept")
+            .filter_map(|part| part["valueCoding"]["code"].as_str())
+            .collect();
+        assert_eq!(targets, vec!["X", "Y"]);
+        // What the first coding could not be translated for is not reported
+        // when another coding was translated.
+        assert!(params.iter().all(|p| p["name"] != "message"), "{json}");
+    }
 
-        let names: Vec<&str> = parts.iter().filter_map(|p| p["name"].as_str()).collect();
-        let equiv_or_rel = if cfg!(any(feature = "R5", feature = "R6")) {
-            "relationship"
-        } else {
-            "equivalence"
-        };
+    /// A named map this server does not have is an answer, not a 404:
+    /// `result` false and an `issues` OperationOutcome saying why.
+    #[tokio::test]
+    async fn translate_unknown_named_map_is_an_answer() {
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "url", "valueUri": "http://example.org/no-such-map"},
+                {"name": "system", "valueUri": "http://example.org/src"},
+                {"name": "code", "valueCode": "A"}
+            ]
+        });
+        let resp = post_json(make_app(), "/ConceptMap/$translate", body).await;
+        assert_eq!(resp.status(), 200);
+        let json = body_json(resp).await;
+        let params = json["parameter"].as_array().unwrap();
+        let result = params.iter().find(|p| p["name"] == "result").unwrap();
+        assert_eq!(result["valueBoolean"], false);
+        let issues = params.iter().find(|p| p["name"] == "issues").unwrap();
+        let issue = &issues["resource"]["issue"][0];
+        assert_eq!(issues["resource"]["resourceType"], "OperationOutcome");
+        assert_eq!(issue["severity"], "error");
+        assert_eq!(issue["code"], "not-found");
+        assert_eq!(issue["details"]["coding"][0]["code"], "not-found");
         assert_eq!(
-            names,
-            vec!["concept", equiv_or_rel, "source"],
-            "reverse-mode parts must be concept/<equivalence|relationship>/source"
+            issue["extension"][0]["valueString"],
+            "TRANSLATE_CONCEPTMAP_UNKNOWN"
         );
+        assert!(
+            issue["details"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("http://example.org/no-such-map")
+        );
+    }
+
+    #[test]
+    fn dependencies_and_products_are_written_in_both_forms() {
+        let found = TranslationMatch {
+            equivalence: "equivalent".into(),
+            concept_system: "http://example.org/tgt".into(),
+            concept_code: "X".into(),
+            depends_on: vec![json!({
+                "attribute": "http://example.org/attr/site",
+                "valueCoding": {"system": "http://example.org/sites", "code": "left"}
+            })],
+            product: vec![json!({
+                "attribute": "http://example.org/attr/units",
+                "valueString": "mg"
+            })],
+            ..Default::default()
+        };
+        let part = |parts: &[Value], name: &str| {
+            parts
+                .iter()
+                .find(|part| part["name"] == name)
+                .unwrap_or_else(|| panic!("no {name}"))
+                .clone()
+        };
+
+        let r5 = match_parts(&found, true);
+        assert_eq!(
+            part(&r5, "dependsOn")["part"],
+            json!([
+                {"name": "attribute", "valueUri": "http://example.org/attr/site"},
+                {"name": "value", "valueCoding": {"system": "http://example.org/sites", "code": "left"}}
+            ])
+        );
+        assert_eq!(
+            part(&r5, "product")["part"],
+            json!([
+                {"name": "attribute", "valueUri": "http://example.org/attr/units"},
+                {"name": "value", "valueString": "mg"}
+            ])
+        );
+
+        let r4 = match_parts(&found, false);
+        assert_eq!(
+            part(&r4, "dependsOn")["part"],
+            json!([
+                {"name": "element", "valueUri": "http://example.org/attr/site"},
+                {"name": "concept", "valueCoding": {"system": "http://example.org/sites", "code": "left"}}
+            ])
+        );
+        assert_eq!(
+            part(&r4, "product")["part"],
+            json!([
+                {"name": "element", "valueUri": "http://example.org/attr/units"},
+                {"name": "concept", "valueCoding": {"code": "mg"}}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_no_map_match_has_no_concept_and_no_relationship() {
+        let found = TranslationMatch {
+            equivalence: "unmatched".into(),
+            concept_system: "http://example.org/tgt".into(),
+            no_map: true,
+            source: Some("http://example.org/cm".into()),
+            source_system: Some("http://example.org/src".into()),
+            source_code: Some("A".into()),
+            source_comment: Some("not mapped".into()),
+            ..Default::default()
+        };
+        for r5 in [true, false] {
+            let parts = match_parts(&found, r5);
+            let mut names: Vec<&str> = parts.iter().filter_map(|p| p["name"].as_str()).collect();
+            names.sort_unstable();
+            let expected: Vec<&str> = if r5 {
+                vec!["noMap", "originMap", "sourceComment", "sourceConcept"]
+            } else {
+                vec![
+                    "noMap",
+                    "originMap",
+                    "source",
+                    "sourceComment",
+                    "sourceConcept",
+                ]
+            };
+            assert_eq!(names, expected);
+        }
+    }
+
+    #[test]
+    fn a_codeable_concept_answer_keeps_the_reasons_only_when_nothing_translated() {
+        let failed = |message: &str| TranslateResponse {
+            message: Some(message.into()),
+            ..Default::default()
+        };
+        let translated = TranslateResponse {
+            result: true,
+            matches: vec![TranslationMatch {
+                equivalence: "equivalent".into(),
+                concept_code: "X".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let one = combine(vec![failed("no map for the first"), translated.clone()]);
+        assert!(one.result);
+        assert_eq!(one.message, None);
+        assert_eq!(one.matches.len(), 1);
+
+        let none = combine(vec![failed("first"), failed("second"), failed("first")]);
+        assert!(!none.result);
+        assert_eq!(none.message.as_deref(), Some("first; second"));
     }
 
     /// `originMap` is emitted as `url|version` when the ConceptMap has a version.
@@ -885,74 +1462,6 @@ mod tests {
         let parts = m["part"].as_array().unwrap();
         let origin = parts.iter().find(|p| p["name"] == "originMap").unwrap();
         assert_eq!(origin["valueCanonical"], "http://example.org/cm|1.0");
-    }
-
-    /// Forward translation emits the version-appropriate name only —
-    /// `equivalence` in R4/R4B, `relationship` in R5/R6 — so the validator's
-    /// TxTesterSorters-alphabetised actual matches the version-filtered
-    /// expected at every position.
-    #[tokio::test]
-    async fn translate_emits_version_appropriate_relationship_name() {
-        let app = make_app();
-        let body = json!({
-            "resourceType": "Parameters",
-            "parameter": [
-                {"name": "sourceSystem", "valueUri": "http://example.org/src"},
-                {"name": "sourceCode",   "valueCode": "A"}
-            ]
-        });
-
-        let resp = post_json(app, "/ConceptMap/$translate", body).await;
-        let json = body_json(resp).await;
-        let parts = json["parameter"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["name"] == "match")
-            .unwrap()["part"]
-            .as_array()
-            .unwrap()
-            .clone();
-
-        if cfg!(any(feature = "R5", feature = "R6")) {
-            let rel = parts.iter().find(|p| p["name"] == "relationship").unwrap();
-            assert_eq!(rel["valueCode"], "equivalent");
-            assert!(parts.iter().all(|p| p["name"] != "equivalence"));
-        } else {
-            let equiv = parts.iter().find(|p| p["name"] == "equivalence").unwrap();
-            assert_eq!(equiv["valueCode"], "equivalent");
-            assert!(parts.iter().all(|p| p["name"] != "relationship"));
-        }
-    }
-
-    /// Forward responses do *not* include a `source` Coding — the caller
-    /// already knows the source code they sent.
-    #[tokio::test]
-    async fn translate_forward_omits_source_coding_part() {
-        let app = make_app();
-        let body = json!({
-            "resourceType": "Parameters",
-            "parameter": [
-                {"name": "sourceSystem", "valueUri": "http://example.org/src"},
-                {"name": "sourceCode",   "valueCode": "A"}
-            ]
-        });
-
-        let resp = post_json(app, "/ConceptMap/$translate", body).await;
-        let json = body_json(resp).await;
-        let parts = json["parameter"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["name"] == "match")
-            .unwrap()["part"]
-            .as_array()
-            .unwrap()
-            .clone();
-        assert!(
-            parts.iter().all(|p| p["name"] != "source"),
-            "forward response must not include `source` Coding part"
-        );
     }
 
     /// Neither `code` nor `targetCode` → 400.

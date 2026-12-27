@@ -9,7 +9,8 @@ use helios_persistence::tenant::TenantContext;
 
 use crate::error::HtsError;
 use crate::types::{
-    ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest, TranslateResponse,
+    ClosureRequest, ClosureResponse, MapGroupQuery, ResourceSearchQuery, StoredMap,
+    StoredMapElement, TranslateRequest, TranslateResponse,
 };
 
 /// Operations on FHIR ConceptMap resources.
@@ -34,14 +35,42 @@ pub trait ConceptMapOperations: Send + Sync {
 
     /// Translate a code from one system to another using a ConceptMap.
     ///
-    /// If `url` is provided, only that ConceptMap is consulted; otherwise all
-    /// stored maps are searched.  Returns `result = false` (not an error) when
-    /// no mapping exists.
+    /// If `url` is provided, only that ConceptMap is consulted; otherwise the
+    /// stored maps that go from the concept's code system are.  Returns
+    /// `result = false` (not an error) when no mapping exists, a named map
+    /// that is not stored included.
+    ///
+    /// Implementations answer through [`crate::translate_engine::translate`],
+    /// which is where the rules of the operation live; a backend supplies
+    /// the two reads below.
     async fn translate(
         &self,
         ctx: &TenantContext,
         req: TranslateRequest,
     ) -> Result<TranslateResponse, HtsError>;
+
+    /// The stored maps `$translate` may use for `query`, with their groups,
+    /// ordered by URL: one indexed statement. A map operations refuse to use
+    /// (see [`crate::modifiers`]) is left out. A map named by URL comes back
+    /// with all its groups, even when it has none.
+    async fn translate_maps(
+        &self,
+        ctx: &TenantContext,
+        query: MapGroupQuery,
+    ) -> Result<Vec<StoredMap>, HtsError>;
+
+    /// The element rows for `code` in `system`, in the order the maps list
+    /// them: one indexed statement, whatever the number of rows. `reverse`
+    /// matches the target side instead of the source side. `map_id` limits
+    /// the rows to one map.
+    async fn translate_elements(
+        &self,
+        ctx: &TenantContext,
+        system: &str,
+        code: &str,
+        reverse: bool,
+        map_id: Option<&str>,
+    ) -> Result<Vec<StoredMapElement>, HtsError>;
 
     /// Answer one call on a named closure table the backend stores:
     /// initialise it, add concepts to it, resynchronise from a version, or

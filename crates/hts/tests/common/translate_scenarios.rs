@@ -1,0 +1,1370 @@
+//! Scenarios for the answer of `ConceptMap/$translate` (issue #4129), run
+//! against both backends: `tests/translate_answer.rs` (SQLite) and
+//! `tests/postgres_http_tests.rs`.
+//!
+//! Each scenario takes the router and a URL prefix of its own and imports
+//! the same small set of resources under it: two code systems, their value
+//! sets, and maps that between them use every feature the answer has to
+//! report. The expected answers are written out per FHIR version: the build
+//! under test speaks R5 when the `R5` or `R6` feature is on, R4 otherwise.
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode},
+};
+use serde_json::{Map, Value, json};
+use tower::ServiceExt;
+
+/// Whether the server under test speaks the R5 form of the operation.
+pub const R5: bool = cfg!(any(feature = "R5", feature = "R6"));
+
+const COMMENT_EXTENSION: &str =
+    "http://hl7.org/fhir/6.0/StructureDefinition/extension-ConceptMap.group.element.comment";
+
+async fn call(
+    router: &Router,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/fhir+json")
+        .header("accept", "application/fhir+json")
+        .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// The names under which the resources of one scenario are stored.
+pub struct Names {
+    pub ns: String,
+}
+
+impl Names {
+    pub fn new(ns: &str) -> Self {
+        Self { ns: ns.to_owned() }
+    }
+    pub fn source(&self) -> String {
+        format!("{}/cs/source", self.ns)
+    }
+    pub fn target(&self) -> String {
+        format!("{}/cs/target", self.ns)
+    }
+    /// A code system this server does not hold.
+    pub fn elsewhere(&self) -> String {
+        format!("{}/cs/elsewhere", self.ns)
+    }
+    pub fn old(&self) -> String {
+        format!("{}/cs/old", self.ns)
+    }
+    pub fn vs(&self, name: &str) -> String {
+        format!("{}/vs/{name}", self.ns)
+    }
+    pub fn map(&self, name: &str) -> String {
+        format!("{}/cm/{name}", self.ns)
+    }
+}
+
+fn code_system(url: &str, codes: &[&str]) -> Value {
+    let concept: Vec<Value> = codes
+        .iter()
+        .map(|code| json!({"code": code, "display": format!("Display of {code}")}))
+        .collect();
+    json!({
+        "resourceType": "CodeSystem",
+        "url": url,
+        "version": "1.0.0",
+        "status": "active",
+        "content": "complete",
+        "caseSensitive": true,
+        "concept": concept,
+    })
+}
+
+fn value_set(url: &str, system: &str, codes: &[&str]) -> Value {
+    let concept: Vec<Value> = codes.iter().map(|code| json!({"code": code})).collect();
+    json!({
+        "resourceType": "ValueSet",
+        "url": url,
+        "version": "1.0.0",
+        "status": "active",
+        "compose": {"include": [{"system": system, "concept": concept}]},
+    })
+}
+
+/// The resources of a scenario.
+///
+/// | map | what it says |
+/// |---|---|
+/// | `full` 1.0 | scope `vs/source` (every source code but s6). s1 = t1; s2 is broader than t2 (source comment); s3 is narrower than t3 (target comment); s2b is not related to `gone`, which is no code of the target system; s4 has no mapping (comment); anything else is related to t4 (`unmapped`, fixed, with a display) |
+/// | `defer` 2.0 | scope `vs/source`. s7 = t3; anything else: ask `last` |
+/// | `last` 3.0 | scope `vs/source`. s8 = t3; anything else is related to `gone` |
+/// | `sets` 1.0 | from the target system back to the source system, value sets in place of codes: t1 maps to every code of `vs/s12`; every code of `vs/t23` maps to s3; anything else maps to every code of `vs/s45` |
+/// | `old` 1.0 | an R4 map from `cs/old`: o1 is `wider` than t1; o2 is `unmatched`; o3 = t2 when the site is left (`dependsOn`), and the product says the units; o4 = a code of a code system this server does not hold; any other code maps to the same code of the target system (`unmapped`, R4 `provided`) |
+pub fn resources(names: &Names) -> Vec<Value> {
+    let source = names.source();
+    let target = names.target();
+    vec![
+        code_system(
+            &source,
+            &["s1", "s2", "s2b", "s3", "s4", "s5", "s6", "s7", "s8"],
+        ),
+        code_system(&target, &["t1", "t2", "t3", "t4"]),
+        code_system(&names.old(), &["o1", "o2", "o3", "o4"]),
+        value_set(
+            &names.vs("source"),
+            &source,
+            &["s1", "s2", "s2b", "s3", "s4", "s5", "s7", "s8"],
+        ),
+        value_set(&names.vs("target-some"), &target, &["t1", "t4"]),
+        value_set(&names.vs("s12"), &source, &["s1", "s2"]),
+        value_set(&names.vs("t23"), &target, &["t2", "t3"]),
+        value_set(&names.vs("s45"), &source, &["s4", "s5"]),
+        json!({
+            "resourceType": "ConceptMap",
+            "url": names.map("full"),
+            "version": "1.0",
+            "status": "active",
+            "sourceScopeUri": names.vs("source"),
+            "group": [{
+                "source": source,
+                "target": target,
+                "element": [
+                    {"code": "s1", "target": [{"code": "t1", "relationship": "equivalent"}]},
+                    {"extension": [{"url": COMMENT_EXTENSION, "valueString": "about s2"}],
+                     "code": "s2",
+                     "target": [{"code": "t2", "relationship": "source-is-broader-than-target"}]},
+                    {"code": "s3",
+                     "target": [{"code": "t3", "relationship": "source-is-narrower-than-target",
+                                 "comment": "about t3"}]},
+                    {"code": "s2b", "target": [{"code": "gone", "relationship": "not-related-to"}]},
+                    {"extension": [{"url": COMMENT_EXTENSION, "valueString": "s4 is not mapped"}],
+                     "code": "s4", "noMap": true}
+                ],
+                "unmapped": {"mode": "fixed", "code": "t4", "display": "Target four",
+                             "relationship": "related-to"}
+            }]
+        }),
+        json!({
+            "resourceType": "ConceptMap",
+            "url": names.map("defer"),
+            "version": "2.0",
+            "status": "active",
+            "sourceScopeUri": names.vs("source"),
+            "group": [{
+                "source": source,
+                "target": target,
+                "element": [{"code": "s7", "target": [{"code": "t3", "relationship": "equivalent"}]}],
+                "unmapped": {"mode": "other-map", "otherMap": names.map("last")}
+            }]
+        }),
+        json!({
+            "resourceType": "ConceptMap",
+            "url": names.map("last"),
+            "version": "3.0",
+            "status": "active",
+            "sourceScopeUri": names.vs("source"),
+            "group": [{
+                "source": source,
+                "target": target,
+                "element": [{"code": "s8", "target": [{"code": "t3", "relationship": "equivalent"}]}],
+                "unmapped": {"mode": "fixed", "code": "gone", "display": "Gone",
+                             "relationship": "related-to"}
+            }]
+        }),
+        json!({
+            "resourceType": "ConceptMap",
+            "url": names.map("sets"),
+            "version": "1.0",
+            "status": "active",
+            "group": [{
+                "source": target,
+                "target": source,
+                "element": [
+                    {"code": "t1",
+                     "target": [{"valueSet": names.vs("s12"), "relationship": "equivalent"}]},
+                    {"valueSet": names.vs("t23"),
+                     "target": [{"code": "s3", "relationship": "equivalent"}]}
+                ],
+                "unmapped": {"mode": "fixed", "valueSet": names.vs("s45"),
+                             "relationship": "related-to"}
+            }]
+        }),
+        json!({
+            "resourceType": "ConceptMap",
+            "url": names.map("old"),
+            "version": "1.0",
+            "status": "active",
+            "group": [
+                {
+                    "source": names.old(),
+                    "target": target,
+                    "element": [
+                        {"code": "o1", "target": [{"code": "t1", "equivalence": "wider"}]},
+                        {"code": "o2", "target": [{"equivalence": "unmatched"}]},
+                        {"code": "o3", "target": [{
+                            "code": "t2",
+                            "equivalence": "equivalent",
+                            "dependsOn": [{"property": "http://example.org/attribute/site",
+                                           "system": "http://example.org/sites", "value": "left"}],
+                            "product": [{"property": "http://example.org/attribute/units",
+                                         "value": "mg"}]
+                        }]}
+                    ],
+                    "unmapped": {"mode": "provided"}
+                },
+                {
+                    "source": names.old(),
+                    "target": names.elsewhere(),
+                    "element": [
+                        {"code": "o4", "target": [{"code": "e1", "equivalence": "equivalent"}]}
+                    ]
+                }
+            ]
+        }),
+    ]
+}
+
+pub async fn import(router: &Router, resources: &[Value]) {
+    let entry: Vec<Value> = resources.iter().map(|r| json!({"resource": r})).collect();
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": entry});
+    let (status, body) = call(router, "POST", "/import", Some(&bundle)).await;
+    assert!(status.is_success(), "import: {status} {body}");
+}
+
+fn parameters(entries: &[(&str, &str, &str)]) -> Value {
+    let parameter: Vec<Value> = entries
+        .iter()
+        .map(|(name, key, value)| json!({"name": name, *key: value}))
+        .collect();
+    json!({"resourceType": "Parameters", "parameter": parameter})
+}
+
+pub async fn translate(router: &Router, request: &Value) -> (StatusCode, Value) {
+    call(router, "POST", "/ConceptMap/$translate", Some(request)).await
+}
+
+/// Translate and expect a `Parameters` answer.
+async fn answer(router: &Router, request: &Value) -> Value {
+    let (status, body) = translate(router, request).await;
+    assert_eq!(status, StatusCode::OK, "{request}: {body}");
+    assert_eq!(body["resourceType"], "Parameters", "{request}: {body}");
+    body
+}
+
+fn all<'a>(body: &'a Value, name: &str) -> Vec<&'a Value> {
+    body["parameter"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|parameter| parameter["name"] == name)
+        .collect()
+}
+
+fn result(body: &Value) -> bool {
+    let results = all(body, "result");
+    assert_eq!(results.len(), 1, "one result: {body}");
+    results[0]["valueBoolean"]
+        .as_bool()
+        .expect("result is a boolean")
+}
+
+/// The value of a parameter or part: whatever it has besides its name.
+fn value_of(parameter: &Value) -> Value {
+    let object = parameter.as_object().expect("a parameter");
+    if let Some(parts) = object.get("part") {
+        let mut inner = Map::new();
+        for part in parts.as_array().into_iter().flatten() {
+            inner.insert(part["name"].as_str().unwrap().to_owned(), value_of(part));
+        }
+        return Value::Object(inner);
+    }
+    object
+        .iter()
+        .find(|(key, _)| key.as_str() != "name")
+        .map(|(_, value)| value.clone())
+        .unwrap_or(Value::Null)
+}
+
+/// The matches of an answer, each as an object of its parts. A part that
+/// occurs more than once (`dependsOn`, `product`) is a list.
+fn matches(body: &Value) -> Vec<Value> {
+    all(body, "match")
+        .into_iter()
+        .map(|found| {
+            let mut parts = Map::new();
+            for part in found["part"].as_array().into_iter().flatten() {
+                let name = part["name"].as_str().unwrap().to_owned();
+                if name == "dependsOn" || name == "product" {
+                    let list = parts.entry(name).or_insert_with(|| json!([]));
+                    list.as_array_mut().unwrap().push(value_of(part));
+                } else {
+                    assert!(
+                        parts.insert(name.clone(), value_of(part)).is_none(),
+                        "part {name} twice: {body}"
+                    );
+                }
+            }
+            Value::Object(parts)
+        })
+        .collect()
+}
+
+/// A match as this server's FHIR version states it. `relationship` is the
+/// pair (R5 code, R4 code).
+fn expected(
+    concept: Option<Value>,
+    relationship: Option<(&str, &str)>,
+    origin: &str,
+    source_concept: Value,
+    more: Value,
+) -> Value {
+    let mut parts = Map::new();
+    match concept {
+        Some(concept) => {
+            parts.insert("concept".into(), concept);
+        }
+        None => {
+            parts.insert("noMap".into(), json!(true));
+        }
+    }
+    if let Some((r5, r4)) = relationship {
+        if R5 {
+            parts.insert("relationship".into(), json!(r5));
+        } else {
+            parts.insert("equivalence".into(), json!(r4));
+        }
+    }
+    parts.insert("originMap".into(), json!(origin));
+    if !R5 {
+        parts.insert("source".into(), json!(origin));
+    }
+    parts.insert("sourceConcept".into(), source_concept);
+    for (name, value) in more.as_object().into_iter().flatten() {
+        parts.insert(name.clone(), value.clone());
+    }
+    Value::Object(parts)
+}
+
+fn coding(system: &str, code: &str) -> Value {
+    json!({"system": system, "code": code})
+}
+
+fn issue_ids(body: &Value) -> Vec<String> {
+    let issues = all(body, "issues");
+    assert!(issues.len() <= 1, "one issues parameter: {body}");
+    issues
+        .first()
+        .map(|issues| {
+            let outcome = &issues["resource"];
+            assert_eq!(outcome["resourceType"], "OperationOutcome", "{body}");
+            outcome["issue"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|issue| {
+                    assert_eq!(issue["severity"], "error", "{body}");
+                    issue["extension"][0]["valueString"]
+                        .as_str()
+                        .expect("message id")
+                        .to_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn only_issue(body: &Value) -> Value {
+    let issues = all(body, "issues");
+    assert_eq!(issues.len(), 1, "an issues parameter: {body}");
+    let list = issues[0]["resource"]["issue"].as_array().expect("issues");
+    assert_eq!(list.len(), 1, "one issue: {body}");
+    list[0].clone()
+}
+
+fn strings(body: &Value, name: &str) -> Vec<String> {
+    all(body, name)
+        .into_iter()
+        .filter_map(|parameter| value_of(parameter).as_str().map(str::to_owned))
+        .collect()
+}
+
+#[track_caller]
+fn assert_names(text: &str, fragments: &[&str]) {
+    for fragment in fragments {
+        assert!(text.contains(fragment), "'{text}' does not name {fragment}");
+    }
+}
+
+/// What a client sees of one mapping, forward: `concept`, the relationship
+/// in the vocabulary of the version served, `originMap` (R4: `source` too),
+/// `sourceConcept`, the map's comments; a `noMap`; and an `error` for a
+/// target that is not a code of its code system.
+pub async fn matches_have_the_parts_of_the_version_served(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    import(router, &resources(&names)).await;
+    let (source, target) = (names.source(), names.target());
+    let full = format!("{}|1.0", names.map("full"));
+    let ask = |code: &str| {
+        parameters(&[
+            ("url", "valueUri", &names.map("full")),
+            ("system", "valueUri", &source),
+            ("code", "valueCode", code),
+            ("targetSystem", "valueUri", &target),
+        ])
+    };
+
+    let body = answer(router, &ask("s1")).await;
+    assert!(result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [expected(
+            Some(coding(&target, "t1")),
+            Some(("equivalent", "equivalent")),
+            &full,
+            coding(&source, "s1"),
+            json!({}),
+        )],
+        "{body}"
+    );
+    assert!(all(&body, "message").is_empty(), "{body}");
+    assert!(all(&body, "issues").is_empty(), "{body}");
+
+    let body = answer(router, &ask("s2")).await;
+    assert!(result(&body));
+    assert_eq!(
+        matches(&body),
+        [expected(
+            Some(coding(&target, "t2")),
+            Some(("source-is-broader-than-target", "narrower")),
+            &full,
+            coding(&source, "s2"),
+            json!({"sourceComment": "about s2"}),
+        )],
+        "{body}"
+    );
+
+    let body = answer(router, &ask("s3")).await;
+    assert!(result(&body));
+    assert_eq!(
+        matches(&body),
+        [expected(
+            Some(coding(&target, "t3")),
+            Some(("source-is-narrower-than-target", "wider")),
+            &full,
+            coding(&source, "s3"),
+            json!({"targetComment": "about t3"}),
+        )],
+        "{body}"
+    );
+
+    // The map says there is no mapping: a match without a concept, and no
+    // translation.
+    let body = answer(router, &ask("s4")).await;
+    assert!(!result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [expected(
+            None,
+            None,
+            &full,
+            coding(&source, "s4"),
+            json!({"sourceComment": "s4 is not mapped"}),
+        )],
+        "{body}"
+    );
+    assert_eq!(issue_ids(&body), ["TRANSLATE_CONCEPTMAP_NO_MAPPING"]);
+
+    // "Not related" is returned as the map states it, and is no translation.
+    // Its target is not a code of the target system: an error says so.
+    let body = answer(router, &ask("s2b")).await;
+    assert!(!result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [expected(
+            Some(coding(&target, "gone")),
+            Some(("not-related-to", "disjoint")),
+            &full,
+            coding(&source, "s2b"),
+            json!({}),
+        )],
+        "{body}"
+    );
+    let errors = strings(&body, "error");
+    assert_eq!(errors.len(), 1, "{body}");
+    assert_names(&errors[0], &["gone", &target]);
+
+    // No element for the code: the group's `unmapped` answers, with the
+    // display it gives.
+    let body = answer(router, &ask("s5")).await;
+    assert!(result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [expected(
+            Some(json!({"system": target, "code": "t4", "display": "Target four"})),
+            Some(("related-to", "relatedto")),
+            &full,
+            coding(&source, "s5"),
+            json!({}),
+        )],
+        "{body}"
+    );
+
+    // GET says the same as POST.
+    let (status, by_get) = call(
+        router,
+        "GET",
+        &format!(
+            "/ConceptMap/$translate?url={}&system={source}&code=s3&targetSystem={target}",
+            names.map("full")
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_get}");
+    assert_eq!(by_get, answer(router, &ask("s3")).await);
+}
+
+/// The parameter names of both versions are read: R4 `code`/`system`/
+/// `coding`/`codeableConcept`/`targetsystem`, R5 `sourceCode`/
+/// `sourceSystem`/`sourceCoding`/`sourceCodeableConcept`/`targetSystem`.
+pub async fn the_request_is_read_in_both_spellings(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    import(router, &resources(&names)).await;
+    let (source, target) = (names.source(), names.target());
+    let requests = [
+        parameters(&[
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s1"),
+            ("targetsystem", "valueUri", &target),
+        ]),
+        parameters(&[
+            ("sourceSystem", "valueUri", &source),
+            ("sourceCode", "valueCode", "s1"),
+            ("targetSystem", "valueUri", &target),
+        ]),
+        json!({"resourceType": "Parameters", "parameter": [
+            {"name": "coding", "valueCoding": {"system": source, "code": "s1"}},
+            {"name": "targetsystem", "valueUri": target}
+        ]}),
+        json!({"resourceType": "Parameters", "parameter": [
+            {"name": "sourceCoding", "valueCoding": {"system": source, "code": "s1"}},
+            {"name": "targetSystem", "valueUri": target}
+        ]}),
+        json!({"resourceType": "Parameters", "parameter": [
+            {"name": "codeableConcept",
+             "valueCodeableConcept": {"coding": [{"system": source, "code": "s1"}]}},
+            {"name": "targetsystem", "valueUri": target}
+        ]}),
+        json!({"resourceType": "Parameters", "parameter": [
+            {"name": "sourceCodeableConcept",
+             "valueCodeableConcept": {"coding": [{"system": source, "code": "s1"}]}},
+            {"name": "targetSystem", "valueUri": target}
+        ]}),
+    ];
+    let first = answer(router, &requests[0]).await;
+    assert!(result(&first), "{first}");
+    assert_eq!(
+        matches(&first),
+        [expected(
+            Some(coding(&target, "t1")),
+            Some(("equivalent", "equivalent")),
+            &format!("{}|1.0", names.map("full")),
+            coding(&source, "s1"),
+            json!({}),
+        )],
+        "{first}"
+    );
+    for request in &requests[1..] {
+        assert_eq!(answer(router, request).await, first, "{request}");
+    }
+}
+
+/// A map the request names that gives no translation is an answer with the
+/// reason, not an error: `result` false and one `issues` entry.
+pub async fn a_named_map_says_why_it_gives_no_translation(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    import(router, &resources(&names)).await;
+    let (source, target) = (names.source(), names.target());
+    let full = names.map("full");
+
+    // The map is not known.
+    let unknown = names.map("no-such-map");
+    let body = answer(
+        router,
+        &parameters(&[
+            ("url", "valueUri", &unknown),
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s1"),
+        ]),
+    )
+    .await;
+    assert!(!result(&body), "{body}");
+    assert!(matches(&body).is_empty(), "{body}");
+    let issue = only_issue(&body);
+    assert_eq!(
+        issue["extension"][0]["valueString"],
+        "TRANSLATE_CONCEPTMAP_UNKNOWN"
+    );
+    assert_eq!(issue["code"], "not-found");
+    assert_eq!(
+        issue["details"]["coding"][0],
+        json!({"system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type", "code": "not-found"})
+    );
+    assert_names(issue["details"]["text"].as_str().unwrap(), &[&unknown]);
+
+    // The version asked for is not the one stored.
+    let body = answer(
+        router,
+        &parameters(&[
+            ("url", "valueUri", &full),
+            ("conceptMapVersion", "valueString", "9.9"),
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s1"),
+        ]),
+    )
+    .await;
+    assert!(!result(&body), "{body}");
+    assert_eq!(issue_ids(&body), ["TRANSLATE_CONCEPTMAP_UNKNOWN"]);
+    assert_names(
+        only_issue(&body)["details"]["text"].as_str().unwrap(),
+        &[&format!("{full}|9.9")],
+    );
+
+    let reason = |body: &Value, id: &str, tx_issue_type: &str, fragments: &[&str]| {
+        assert!(!result(body), "{body}");
+        let issue = only_issue(body);
+        assert_eq!(issue["extension"][0]["valueString"], id, "{body}");
+        assert_eq!(issue["code"], "business-rule", "{body}");
+        assert_eq!(
+            issue["details"]["coding"][0]["code"], tx_issue_type,
+            "{body}"
+        );
+        assert_names(issue["details"]["text"].as_str().unwrap(), fragments);
+    };
+
+    // The code is outside the map's source scope: naming the map does not
+    // put it in, and the map's `unmapped` does not answer for it.
+    let body = answer(
+        router,
+        &parameters(&[
+            ("url", "valueUri", &full),
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s6"),
+        ]),
+    )
+    .await;
+    assert!(matches(&body).is_empty(), "{body}");
+    reason(
+        &body,
+        "TRANSLATE_CONCEPTMAP_SOURCE_SCOPE",
+        "not-in-vs",
+        &["s6", &full, &names.vs("source")],
+    );
+    assert_names(&strings(&body, "message").join(" "), &["s6"]);
+
+    // The map has no group between the two code systems.
+    let body = answer(
+        router,
+        &parameters(&[
+            ("url", "valueUri", &names.map("old")),
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s1"),
+            ("targetSystem", "valueUri", &target),
+        ]),
+    )
+    .await;
+    assert!(matches(&body).is_empty(), "{body}");
+    reason(
+        &body,
+        "TRANSLATE_CONCEPTMAP_NO_GROUP",
+        "code-rule",
+        &[&names.map("old"), &source, &target],
+    );
+
+    // The map's target for the code is outside the target scope asked for.
+    let scope = names.vs("target-some");
+    let body = answer(
+        router,
+        &parameters(&[
+            ("url", "valueUri", &full),
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s2"),
+            (
+                if R5 { "targetScope" } else { "target" },
+                "valueUri",
+                &scope,
+            ),
+        ]),
+    )
+    .await;
+    assert!(matches(&body).is_empty(), "{body}");
+    reason(
+        &body,
+        "TRANSLATE_CONCEPTMAP_TARGET_SCOPE",
+        "not-in-vs",
+        &["t2", &scope],
+    );
+
+    // The group applies and has no mapping for the code.
+    let body = answer(
+        router,
+        &parameters(&[
+            ("url", "valueUri", &names.map("defer")),
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s7"),
+            ("targetSystem", "valueUri", &names.elsewhere()),
+        ]),
+    )
+    .await;
+    reason(&body, "TRANSLATE_CONCEPTMAP_NO_GROUP", "code-rule", &[]);
+    let body = answer(
+        router,
+        &parameters(&[
+            ("url", "valueUri", &full),
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s4"),
+        ]),
+    )
+    .await;
+    reason(
+        &body,
+        "TRANSLATE_CONCEPTMAP_NO_MAPPING",
+        "code-rule",
+        &["s4", &full],
+    );
+
+    // The instance route names the map the same way.
+    let (status, listing) = call(router, "GET", &format!("/ConceptMap?url={full}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    let id = listing["entry"][0]["resource"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the map's id: {listing}"))
+        .to_owned();
+    let (status, by_id) = call(
+        router,
+        "POST",
+        &format!("/ConceptMap/{id}/$translate"),
+        Some(&parameters(&[
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s4"),
+        ])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_id}");
+    assert_eq!(by_id, body);
+}
+
+/// `unmapped`: `fixed` answers for a code the group has no element for,
+/// `other-map` asks the map it names. The match belongs to the map the
+/// translation entered, and `used-conceptmap` names the others. Without a
+/// named map, a map with an element for the code answers alone.
+pub async fn unmapped_codes_and_delegation(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    import(router, &resources(&names)).await;
+    let (source, target) = (names.source(), names.target());
+    let full = format!("{}|1.0", names.map("full"));
+    let defer = format!("{}|2.0", names.map("defer"));
+    let last = format!("{}|3.0", names.map("last"));
+    let unnamed = |code: &str| {
+        parameters(&[
+            ("system", "valueUri", &source),
+            ("code", "valueCode", code),
+            ("targetSystem", "valueUri", &target),
+        ])
+    };
+    let t4 = expected(
+        Some(json!({"system": target, "code": "t4", "display": "Target four"})),
+        Some(("related-to", "relatedto")),
+        &full,
+        coding(&source, "s5"),
+        json!({}),
+    );
+    let gone = expected(
+        Some(json!({"system": target, "code": "gone", "display": "Gone"})),
+        Some(("related-to", "relatedto")),
+        &defer,
+        coding(&source, "s5"),
+        json!({}),
+    );
+
+    // No map has an element for s5: `defer` asks `last`, `full` answers
+    // with its fixed code, and `last` is not asked a second time. The maps
+    // answer in the order of their URLs.
+    let body = answer(router, &unnamed("s5")).await;
+    assert!(result(&body), "{body}");
+    assert_eq!(matches(&body), [gone.clone(), t4.clone()], "{body}");
+    assert_eq!(
+        strings(&body, "used-conceptmap"),
+        std::slice::from_ref(&last),
+        "{body}"
+    );
+    let errors = strings(&body, "error");
+    assert_eq!(errors.len(), 1, "{body}");
+    assert_names(&errors[0], &["gone", &target]);
+
+    // Each of the maps, named.
+    let named = |map: &str| {
+        parameters(&[
+            ("url", "valueUri", &names.map(map)),
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s5"),
+            ("targetSystem", "valueUri", &target),
+        ])
+    };
+    let body = answer(router, &named("full")).await;
+    assert_eq!(matches(&body), std::slice::from_ref(&t4), "{body}");
+    assert!(strings(&body, "used-conceptmap").is_empty(), "{body}");
+    assert!(strings(&body, "error").is_empty(), "{body}");
+    let body = answer(router, &named("defer")).await;
+    assert_eq!(matches(&body), [gone], "{body}");
+    assert_eq!(
+        strings(&body, "used-conceptmap"),
+        std::slice::from_ref(&last),
+        "{body}"
+    );
+
+    // `url` may carry the version.
+    let body = answer(
+        router,
+        &parameters(&[
+            ("url", "valueUri", &full),
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s5"),
+        ]),
+    )
+    .await;
+    assert_eq!(matches(&body), std::slice::from_ref(&t4), "{body}");
+
+    // A map with an element for the code answers before any `unmapped`.
+    let body = answer(router, &unnamed("s7")).await;
+    assert!(result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [expected(
+            Some(coding(&target, "t3")),
+            Some(("equivalent", "equivalent")),
+            &defer,
+            coding(&source, "s7"),
+            json!({}),
+        )],
+        "{body}"
+    );
+    assert!(strings(&body, "used-conceptmap").is_empty(), "{body}");
+
+    // s6 is outside the scope of all three maps: nothing answers, not even
+    // an `unmapped`, and the message names the code.
+    let body = answer(router, &unnamed("s6")).await;
+    assert!(!result(&body), "{body}");
+    assert!(matches(&body).is_empty(), "{body}");
+    assert_names(&strings(&body, "message").join(" "), &["s6"]);
+
+    // A target scope keeps only the targets in it: t4 is, `gone` is not, and
+    // the map that was only passed through is no longer reported.
+    let scoped = parameters(&[
+        ("system", "valueUri", &source),
+        ("code", "valueCode", "s5"),
+        (
+            if R5 { "targetScope" } else { "target" },
+            "valueUri",
+            &names.vs("target-some"),
+        ),
+    ]);
+    let body = answer(router, &scoped).await;
+    assert!(result(&body), "{body}");
+    assert_eq!(matches(&body), [t4], "{body}");
+    assert!(strings(&body, "used-conceptmap").is_empty(), "{body}");
+    assert!(strings(&body, "error").is_empty(), "{body}");
+    assert!(strings(&body, "message").is_empty(), "{body}");
+
+    // No map goes from the target system: the message says from which code
+    // system, at which version, to what.
+    let body = answer(
+        router,
+        &parameters(&[
+            ("system", "valueUri", &names.old()),
+            ("code", "valueCode", "o1"),
+            ("targetSystem", "valueUri", &source),
+        ]),
+    )
+    .await;
+    assert!(!result(&body), "{body}");
+    assert_names(
+        &strings(&body, "message").join(" "),
+        &[&format!("{}|1.0.0", names.old()), &source],
+    );
+}
+
+/// Asking what maps to a concept. R5 names the target concept
+/// (`targetCode` + `targetSystem`, `targetCoding`); R4 has `reverse`, which
+/// an R5 server refuses. Either way the match is the mapping as the map has
+/// it: `concept` is its target side and `sourceConcept` its source side.
+pub async fn reverse_translation(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    import(router, &resources(&names)).await;
+    let (source, target) = (names.source(), names.target());
+    let full = format!("{}|1.0", names.map("full"));
+    let from_s1 = expected(
+        Some(coding(&target, "t1")),
+        Some(("equivalent", "equivalent")),
+        &full,
+        coding(&source, "s1"),
+        json!({}),
+    );
+
+    for request in [
+        parameters(&[
+            ("sourceSystem", "valueUri", &source),
+            ("targetCode", "valueCode", "t1"),
+            ("targetSystem", "valueUri", &target),
+        ]),
+        // The R4 tooling spelling of the same.
+        parameters(&[
+            ("system", "valueUri", &source),
+            ("targetcode", "valueCode", "t1"),
+            ("targetsystem", "valueUri", &target),
+        ]),
+        json!({"resourceType": "Parameters", "parameter": [
+            {"name": "sourceSystem", "valueUri": source},
+            {"name": "targetCoding", "valueCoding": {"system": target, "code": "t1"}}
+        ]}),
+        json!({"resourceType": "Parameters", "parameter": [
+            {"name": "sourceSystem", "valueUri": source},
+            {"name": "targetCodeableConcept", "valueCodeableConcept": {"coding": [
+                {"system": names.elsewhere(), "code": "e9"},
+                {"system": target, "code": "t1"}
+            ]}}
+        ]}),
+    ] {
+        let body = answer(router, &request).await;
+        assert!(result(&body), "{request}: {body}");
+        assert_eq!(
+            matches(&body),
+            std::slice::from_ref(&from_s1),
+            "{request}: {body}"
+        );
+    }
+
+    // t3 is the target of s3 in `full`, of s7 in `defer` and of s8 in
+    // `last`: the maps come in the order of their URLs.
+    let body = answer(
+        router,
+        &parameters(&[
+            ("sourceSystem", "valueUri", &source),
+            ("targetCode", "valueCode", "t3"),
+            ("targetSystem", "valueUri", &target),
+        ]),
+    )
+    .await;
+    let sources: Vec<String> = matches(&body)
+        .iter()
+        .map(|found| {
+            format!(
+                "{} {}",
+                found["sourceConcept"]["code"].as_str().unwrap(),
+                found["originMap"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            format!("s7 {}|2.0", names.map("defer")),
+            format!("s3 {full}"),
+            format!("s8 {}|3.0", names.map("last")),
+        ],
+        "{body}"
+    );
+
+    let with_reverse = parameters(&[
+        ("system", "valueUri", &target),
+        ("code", "valueCode", "t1"),
+        ("reverse", "valueBoolean", "true"),
+        ("targetsystem", "valueUri", &source),
+    ]);
+    let mut with_reverse = with_reverse;
+    with_reverse["parameter"][2] = json!({"name": "reverse", "valueBoolean": true});
+    let (status, body) = translate(router, &with_reverse).await;
+    if R5 {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["resourceType"], "OperationOutcome", "{body}");
+        assert_eq!(body["issue"][0]["code"], "not-supported", "{body}");
+        assert_eq!(
+            body["issue"][0]["details"]["coding"][0]["code"], "not-supported",
+            "{body}"
+        );
+        assert_eq!(
+            body["issue"][0]["details"]["text"],
+            "The 'reverse' parameter is not defined in R5: name the target concept with \
+             targetCode, targetCoding or targetCodeableConcept instead",
+            "{body}"
+        );
+    } else {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(result(&body), "{body}");
+        assert_eq!(matches(&body), [from_s1], "{body}");
+
+        // `reverse` turns the request round, so a source concept named with
+        // it finds no map into the source system.
+        let mut wrong_way = parameters(&[
+            ("system", "valueUri", &source),
+            ("code", "valueCode", "s1"),
+            ("targetsystem", "valueUri", &names.old()),
+        ]);
+        wrong_way["parameter"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "reverse", "valueBoolean": true}));
+        let body = answer(router, &wrong_way).await;
+        assert!(!result(&body), "{body}");
+        assert!(matches(&body).is_empty(), "{body}");
+        assert_names(
+            &strings(&body, "message").join(" "),
+            &[&source, &names.old()],
+        );
+    }
+}
+
+/// Every coding of a CodeableConcept is translated: `result` is true when
+/// any of them was, and the matches of all of them are returned.
+pub async fn every_coding_of_a_codeable_concept_is_translated(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    import(router, &resources(&names)).await;
+    let (source, target) = (names.source(), names.target());
+    let full = format!("{}|1.0", names.map("full"));
+    let ask = |codings: Value| {
+        json!({"resourceType": "Parameters", "parameter": [
+            {"name": if R5 { "sourceCodeableConcept" } else { "codeableConcept" },
+             "valueCodeableConcept": {"coding": codings, "text": "as the record has it"}},
+            {"name": if R5 { "targetSystem" } else { "targetsystem" }, "valueUri": target}
+        ]})
+    };
+    let to_t1 = expected(
+        Some(coding(&target, "t1")),
+        Some(("equivalent", "equivalent")),
+        &full,
+        coding(&source, "s1"),
+        json!({}),
+    );
+    let to_t3 = expected(
+        Some(coding(&target, "t3")),
+        Some(("source-is-narrower-than-target", "wider")),
+        &full,
+        coding(&source, "s3"),
+        json!({"targetComment": "about t3"}),
+    );
+
+    // The first coding has no map, the second translates.
+    let body = answer(
+        router,
+        &ask(json!([
+            {"system": names.elsewhere(), "code": "e1"},
+            {"system": source, "code": "s1"}
+        ])),
+    )
+    .await;
+    assert!(result(&body), "{body}");
+    assert_eq!(matches(&body), std::slice::from_ref(&to_t1), "{body}");
+    assert!(all(&body, "message").is_empty(), "{body}");
+    assert!(all(&body, "issues").is_empty(), "{body}");
+
+    // Both translate.
+    let body = answer(
+        router,
+        &ask(json!([
+            {"system": source, "code": "s1"},
+            {"system": source, "code": "s3"}
+        ])),
+    )
+    .await;
+    assert!(result(&body), "{body}");
+    assert_eq!(matches(&body), [to_t1, to_t3], "{body}");
+
+    // Neither translates: s4 has no mapping (the match says so), s6 is
+    // outside the scope of every map.
+    let body = answer(
+        router,
+        &ask(json!([
+            {"system": source, "code": "s4"},
+            {"system": source, "code": "s6"}
+        ])),
+    )
+    .await;
+    assert!(!result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [expected(
+            None,
+            None,
+            &full,
+            coding(&source, "s4"),
+            json!({"sourceComment": "s4 is not mapped"}),
+        )],
+        "{body}"
+    );
+    assert_names(&strings(&body, "message").join(" "), &["s6"]);
+
+    // A CodeableConcept with nothing to translate is the request's fault.
+    let (status, body) = translate(router, &ask(json!([{"display": "no code"}]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// A map can name a value set where it would name a code: a target value
+/// set gives one match per code in it, so does an `unmapped` value set, and
+/// in reverse an element value set maps from every code in it.
+pub async fn value_sets_in_place_of_codes(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    import(router, &resources(&names)).await;
+    // `sets` goes from the target system back to the source system.
+    let (from, to) = (names.target(), names.source());
+    let sets = format!("{}|1.0", names.map("sets"));
+    let ask = |code: &str| {
+        parameters(&[
+            ("url", "valueUri", &names.map("sets")),
+            ("system", "valueUri", &from),
+            ("code", "valueCode", code),
+        ])
+    };
+    let to_code = |from_code: &str, code: &str, relationship: (&str, &str)| {
+        expected(
+            Some(coding(&to, code)),
+            Some(relationship),
+            &sets,
+            coding(&from, from_code),
+            json!({}),
+        )
+    };
+
+    let body = answer(router, &ask("t1")).await;
+    assert!(result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [
+            to_code("t1", "s1", ("equivalent", "equivalent")),
+            to_code("t1", "s2", ("equivalent", "equivalent")),
+        ],
+        "{body}"
+    );
+
+    // t4 has no element: `unmapped` names a value set.
+    let body = answer(router, &ask("t4")).await;
+    assert!(result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [
+            to_code("t4", "s4", ("related-to", "relatedto")),
+            to_code("t4", "s5", ("related-to", "relatedto")),
+        ],
+        "{body}"
+    );
+
+    // In reverse, what maps to s3: every code of the element's value set.
+    let body = answer(
+        router,
+        &parameters(&[
+            ("url", "valueUri", &names.map("sets")),
+            ("sourceSystem", "valueUri", &from),
+            ("targetCode", "valueCode", "s3"),
+            ("targetSystem", "valueUri", &to),
+        ]),
+    )
+    .await;
+    assert!(result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [
+            to_code("t2", "s3", ("equivalent", "equivalent")),
+            to_code("t3", "s3", ("equivalent", "equivalent")),
+        ],
+        "{body}"
+    );
+}
+
+/// A map written in R4: its `equivalence` codes are said in the vocabulary
+/// of the version served, `unmatched` is a `noMap`, `dependsOn` and
+/// `product` are returned, and a target in a code system this server does
+/// not hold carries a `note`.
+pub async fn a_map_written_in_r4(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    import(router, &resources(&names)).await;
+    let (old, target) = (names.old(), names.target());
+    let map = format!("{}|1.0", names.map("old"));
+    let ask = |code: &str| parameters(&[("system", "valueUri", &old), ("code", "valueCode", code)]);
+
+    let body = answer(router, &ask("o1")).await;
+    assert!(result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [expected(
+            Some(coding(&target, "t1")),
+            Some(("source-is-narrower-than-target", "wider")),
+            &map,
+            coding(&old, "o1"),
+            json!({}),
+        )],
+        "{body}"
+    );
+
+    let body = answer(router, &ask("o2")).await;
+    assert!(!result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [expected(None, None, &map, coding(&old, "o2"), json!({}))],
+        "{body}"
+    );
+
+    let body = answer(router, &ask("o3")).await;
+    assert!(result(&body), "{body}");
+    let (attribute, value) = if R5 {
+        ("attribute", "value")
+    } else {
+        ("element", "concept")
+    };
+    assert_eq!(
+        matches(&body),
+        [expected(
+            Some(coding(&target, "t2")),
+            Some(("equivalent", "equivalent")),
+            &map,
+            coding(&old, "o3"),
+            json!({
+                "dependsOn": [{
+                    attribute: "http://example.org/attribute/site",
+                    value: {"system": "http://example.org/sites", "code": "left"}
+                }],
+                "product": [{
+                    attribute: "http://example.org/attribute/units",
+                    value: if R5 { json!("mg") } else { json!({"code": "mg"}) }
+                }]
+            }),
+        )],
+        "{body}"
+    );
+
+    // `unmapped` in R4's `provided` mode (R5 `use-source-code`): the code
+    // itself, in the target system, and no relationship is stated.
+    let body = answer(router, &ask("t3")).await;
+    assert!(result(&body), "{body}");
+    assert_eq!(
+        matches(&body),
+        [expected(
+            Some(coding(&target, "t3")),
+            None,
+            &map,
+            coding(&old, "t3"),
+            json!({})
+        )],
+        "{body}"
+    );
+
+    // `unmapped` belongs to its group, so the group into the other code
+    // system is asked for alone.
+    let body = answer(
+        router,
+        &parameters(&[
+            ("system", "valueUri", &old),
+            ("code", "valueCode", "o4"),
+            ("targetSystem", "valueUri", &names.elsewhere()),
+        ]),
+    )
+    .await;
+    assert!(result(&body), "{body}");
+    let found = matches(&body);
+    assert_eq!(found.len(), 1, "{body}");
+    assert_eq!(
+        found[0]["concept"],
+        coding(&names.elsewhere(), "e1"),
+        "{body}"
+    );
+    assert_names(
+        found[0]["note"].as_str().expect("a note"),
+        &[&names.elsewhere(), "e1"],
+    );
+    assert!(strings(&body, "error").is_empty(), "{body}");
+}
+
+/// The batch endpoint answers a `$translate` entry with the same resource.
+pub async fn a_batch_entry_gets_the_same_answer(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    import(router, &resources(&names)).await;
+    let request = parameters(&[
+        ("url", "valueUri", &names.map("full")),
+        ("system", "valueUri", &names.source()),
+        ("code", "valueCode", "s4"),
+    ]);
+    let alone = answer(router, &request).await;
+    let batch = json!({"resourceType": "Bundle", "type": "batch", "entry": [
+        {"resource": request, "request": {"method": "POST", "url": "ConceptMap/$translate"}}
+    ]});
+    let (status, body) = call(router, "POST", "/", Some(&batch)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["entry"][0]["resource"], alone, "{body}");
+}
+
+/// What a scenario's maps answer, for comparing a database before and after
+/// it is opened again: one request per feature the stored map data carries.
+pub async fn answers(router: &Router, names: &Names) -> Vec<Value> {
+    let (source, target) = (names.source(), names.target());
+    let mut answers = Vec::new();
+    for code in ["s1", "s2", "s3", "s2b", "s4", "s5", "s6", "s7"] {
+        answers.push(
+            answer(
+                router,
+                &parameters(&[
+                    ("system", "valueUri", &source),
+                    ("code", "valueCode", code),
+                    ("targetSystem", "valueUri", &target),
+                ]),
+            )
+            .await,
+        );
+    }
+    for code in ["t1", "t4"] {
+        answers.push(
+            answer(
+                router,
+                &parameters(&[
+                    ("url", "valueUri", &names.map("sets")),
+                    ("system", "valueUri", &target),
+                    ("code", "valueCode", code),
+                ]),
+            )
+            .await,
+        );
+    }
+    for code in ["o1", "o2", "o3"] {
+        answers.push(
+            answer(
+                router,
+                &parameters(&[
+                    ("system", "valueUri", &names.old()),
+                    ("code", "valueCode", code),
+                ]),
+            )
+            .await,
+        );
+    }
+    answers.push(
+        answer(
+            router,
+            &parameters(&[
+                ("sourceSystem", "valueUri", &source),
+                ("targetCode", "valueCode", "t3"),
+                ("targetSystem", "valueUri", &target),
+            ]),
+        )
+        .await,
+    );
+    answers
+}

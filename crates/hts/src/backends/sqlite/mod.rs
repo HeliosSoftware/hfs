@@ -21,6 +21,7 @@ pub(crate) mod concept_index_cache;
 mod concept_map;
 mod request_scope;
 pub(crate) mod resource_identity;
+pub(crate) mod translate_store;
 pub(crate) mod use_refusal;
 mod value_set;
 
@@ -639,6 +640,7 @@ impl SqliteTerminologyBackend {
             })?;
             // After every migration that rebuilds a resource table.
             use_refusal::migrate(&conn)?;
+            translate_store::migrate(&conn)?;
 
             // FTS prebuild + index pre-warm. Skipped when `prebuild_fts` is
             // false (server startup path): bootstrap re-imports run first and
@@ -850,6 +852,7 @@ impl SqliteTerminologyBackend {
             })?;
             // After every migration that rebuilds a resource table.
             use_refusal::migrate(&conn)?;
+            translate_store::migrate(&conn)?;
         }
 
         Ok(Self {
