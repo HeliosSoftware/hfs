@@ -121,6 +121,9 @@
 //!                      one of the two (default: `auto`)
 //! * `--reindex-since-margin SECS` (`HFS_BULK_SUBMIT_REINDEX_SINCE_MARGIN`, 900)
 //! * `--reindex-ids-max N` (`HFS_BULK_SUBMIT_REINDEX_IDS_MAX`, 50000)
+//! * `--sink-queue-bytes N --sink-in-flight-bytes N` the sink's byte bounds, per
+//!                      writer and over all writers (`HFS_BULK_SUBMIT_INDEX_QUEUE_BYTES`,
+//!                      `HFS_BULK_SUBMIT_INDEX_IN_FLIGHT_BYTES`; 0 = unbounded, #1640)
 //! * `--data-dir DIR`   directory holding `search-parameters-r4.json` (default: `./data`)
 //! * `--keep`           leave the database / indices / objects behind for inspection
 //! * `--no-fk`          `PRAGMA foreign_keys = OFF`, to price the index rows' parent check
@@ -256,6 +259,8 @@ struct Args {
     sink_concurrency: usize,
     sink_coalesce: usize,
     sink_page_bytes: usize,
+    sink_queue_bytes: usize,
+    sink_in_flight_bytes: usize,
     sink_max_wait_secs: u64,
 }
 
@@ -334,6 +339,18 @@ fn es_library_defaults() -> (usize, usize, usize, usize, usize, u64) {
     (1, 16, 4, 4, 32 * 1024 * 1024, 30)
 }
 
+/// The library's own `(queue_bytes, in_flight_bytes)` of the sink.
+#[cfg(feature = "elasticsearch")]
+fn sink_byte_defaults() -> (usize, usize) {
+    let sink = IngestIndexSinkConfig::default();
+    (sink.queue_bytes, sink.in_flight_bytes)
+}
+
+#[cfg(not(feature = "elasticsearch"))]
+fn sink_byte_defaults() -> (usize, usize) {
+    (64 * 1024 * 1024, 32 * 1024 * 1024)
+}
+
 fn parse_args() -> Args {
     let pid = std::process::id();
     let mut args = Args {
@@ -397,6 +414,10 @@ fn parse_args() -> Args {
             .unwrap_or(es_library_defaults().3),
         sink_page_bytes: env_parse("HFS_BULK_SUBMIT_INDEX_PAGE_BYTES")
             .unwrap_or(es_library_defaults().4),
+        sink_queue_bytes: env_parse("HFS_BULK_SUBMIT_INDEX_QUEUE_BYTES")
+            .unwrap_or(sink_byte_defaults().0),
+        sink_in_flight_bytes: env_parse("HFS_BULK_SUBMIT_INDEX_IN_FLIGHT_BYTES")
+            .unwrap_or(sink_byte_defaults().1),
         sink_max_wait_secs: env_parse("HFS_BULK_SUBMIT_INDEX_MAX_WAIT")
             .unwrap_or(es_library_defaults().5),
     };
@@ -469,6 +490,10 @@ fn parse_args() -> Args {
             "--sink-concurrency" => args.sink_concurrency = number(&mut it, "--sink-concurrency"),
             "--sink-coalesce" => args.sink_coalesce = number(&mut it, "--sink-coalesce"),
             "--sink-page-bytes" => args.sink_page_bytes = number(&mut it, "--sink-page-bytes"),
+            "--sink-queue-bytes" => args.sink_queue_bytes = number(&mut it, "--sink-queue-bytes"),
+            "--sink-in-flight-bytes" => {
+                args.sink_in_flight_bytes = number(&mut it, "--sink-in-flight-bytes")
+            }
             "--sink-max-wait" => args.sink_max_wait_secs = number(&mut it, "--sink-max-wait"),
             "--help" | "-h" => {
                 println!("usage: bulk_submit_bench [options] FILE.ndjson [FILE.ndjson ...]");
@@ -1640,6 +1665,8 @@ async fn run(args: Args) {
                 coalesce: args.sink_coalesce,
                 max_wait: Duration::from_secs(args.sink_max_wait_secs),
                 page_bytes: args.sink_page_bytes,
+                queue_bytes: args.sink_queue_bytes,
+                in_flight_bytes: args.sink_in_flight_bytes,
             };
             let sink = Arc::new(IngestIndexSink::new(
                 primary.storage(),
@@ -1783,11 +1810,13 @@ async fn run(args: Args) {
             ));
             if !args.defer_index {
                 line.push_str(&format!(
-                    " sink(queue={} concurrency={} coalesce={} page_bytes={} max_wait={}s)",
+                    " sink(queue={} concurrency={} coalesce={} page_bytes={} queue_bytes={} in_flight_bytes={} max_wait={}s)",
                     args.sink_queue,
                     args.sink_concurrency,
                     args.sink_coalesce,
                     args.sink_page_bytes,
+                    args.sink_queue_bytes,
+                    args.sink_in_flight_bytes,
                     args.sink_max_wait_secs
                 ));
             }
