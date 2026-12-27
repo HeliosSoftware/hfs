@@ -2320,6 +2320,7 @@ async fn compute_expansion(
 /// have the full inline VS body in hand (the `expand` inline-VS branch and
 /// the `validate_code` inline-VS branch when forwarding to the inline
 /// validator). Mirrors the SQLite `InlineResolutionContext` / Cluster 5c.
+#[allow(clippy::too_many_arguments)]
 async fn compute_expansion_with_contained(
     client: &tokio_postgres::Client,
     compose_json: Option<&str>,
