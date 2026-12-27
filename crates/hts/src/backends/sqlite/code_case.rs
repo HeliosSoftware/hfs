@@ -276,9 +276,10 @@ pub(super) fn spelling_of(
     Ok(code_case::stored_spelling(code, stored.iter().map(String::as_str)).map(str::to_owned))
 }
 
-/// [`stored_spelling`] over every stored version of the code system `url`,
-/// for the helpers that look a code up by URL. Storage errors read as "no
-/// other spelling".
+/// [`spelling_of`] over every stored version of the code system `url`, for
+/// the helpers that look a code up by URL: the code as written when a
+/// version that is not case sensitive stores it that way, otherwise its one
+/// other spelling. Storage errors read as "no other spelling".
 pub(super) fn stored_spelling_in_url(conn: &Connection, url: &str, code: &str) -> Option<String> {
     if !code_case::can_differ_by_case(code) {
         return None;
@@ -295,7 +296,7 @@ pub(super) fn stored_spelling_in_url(conn: &Connection, url: &str, code: &str) -
             .collect()
     };
     ids.iter()
-        .find_map(|id| stored_spelling(conn, id, code).ok().flatten())
+        .find_map(|id| spelling_of(conn, id, code).ok().flatten())
 }
 
 /// The stored spellings of the codes a compose writes in another case than
@@ -495,22 +496,35 @@ mod tests {
         assert_eq!(spelling("cs", "alpha"), None, "case sensitive");
     }
 
-    /// A code system that (wrongly) has two spellings of one code: the one
-    /// asked for when it is stored, otherwise the first in byte order.
+    /// A code system that (wrongly) has several spellings of one code: each
+    /// is found as written, and a spelling it does not store is not found.
     #[test]
-    fn one_of_several_spellings_is_chosen_the_same_way_every_time() {
+    fn one_of_several_spellings_is_never_guessed() {
         let backend = SqliteTerminologyBackend::in_memory().unwrap();
         let conn = backend.pool().get().unwrap();
-        seed(&conn, "ci", Some(false), &["code", "CODE", "Code"]);
+        seed(
+            &conn,
+            "ci",
+            Some(false),
+            &["code", "CODE", "Code", "m", "M"],
+        );
         assert_eq!(
             spelling_of(&conn, "ci", "Code").unwrap().as_deref(),
             Some("Code")
         );
-        assert_eq!(
-            spelling_of(&conn, "ci", "cODE").unwrap().as_deref(),
-            Some("CODE"),
-            "upper case sorts first"
-        );
+        assert_eq!(spelling_of(&conn, "ci", "cODE").unwrap(), None);
+        assert_eq!(stored_spelling(&conn, "ci", "cODE").unwrap(), None);
+        // Each of a pair is itself, also by URL.
+        for code in ["m", "M"] {
+            assert_eq!(
+                spelling_of(&conn, "ci", code).unwrap().as_deref(),
+                Some(code)
+            );
+            assert_eq!(
+                stored_spelling_in_url(&conn, "http://example.org/ci", code).as_deref(),
+                Some(code)
+            );
+        }
     }
 
     /// The codes without an upper-case letter are not in the index: a
@@ -536,6 +550,59 @@ mod tests {
             )
             .unwrap();
         assert_eq!(indexed, 2, "Mixed and ÄB");
+    }
+
+    /// The stored expansions and the index change together: when the index
+    /// cannot be built, the expansions of the older release are still there
+    /// for the next start to drop, and there is no index to say "done".
+    #[test]
+    fn an_index_build_that_fails_leaves_the_stored_expansions_for_the_next_start() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let conn = backend.pool().get().unwrap();
+        let index_exists = || -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                [CODE_CASE_INDEX],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let stored = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        seed(&conn, "ci", Some(false), &["Alpha"]);
+        conn.execute_batch(&format!(
+            "INSERT INTO value_sets (id, url, version, name, status, created_at, updated_at)
+             VALUES ('vs', 'http://example.org/vs', '1', 'n', 'active', 't', 't');
+             INSERT INTO value_set_expansions (value_set_id, system_url, code)
+             VALUES ('vs', 'http://example.org/ci', 'Alpha');
+             DROP INDEX {CODE_CASE_INDEX};
+             -- A table of that name makes CREATE INDEX fail.
+             CREATE TABLE {CODE_CASE_INDEX} (x);"
+        ))
+        .unwrap();
+
+        assert!(crate::backends::sqlite::schema::ensure_code_case_index(&conn).is_err());
+        assert!(!index_exists());
+        assert_eq!(stored("value_set_expansions"), 1, "rolled back");
+
+        conn.execute_batch(&format!("DROP TABLE {CODE_CASE_INDEX}"))
+            .unwrap();
+        crate::backends::sqlite::schema::ensure_code_case_index(&conn).unwrap();
+        assert!(index_exists());
+        assert_eq!(stored("value_set_expansions"), 0);
+
+        // With the index there, stored expansions are kept.
+        conn.execute_batch(
+            "INSERT INTO value_set_expansions (value_set_id, system_url, code)
+             VALUES ('vs', 'http://example.org/ci', 'Alpha');",
+        )
+        .unwrap();
+        crate::backends::sqlite::schema::ensure_code_case_index(&conn).unwrap();
+        assert_eq!(stored("value_set_expansions"), 1);
     }
 
     /// A database from before the index: the first start builds it and drops

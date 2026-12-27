@@ -1597,8 +1597,18 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     .collect()
             };
             let mut ci_filtered: Vec<&ExpansionContains> = Vec::new();
+            // An entry counts only when it is the concept the request means:
+            // its code is how the code system stores the code sent. A code
+            // system that has the code as sent as a concept of its own (`M`
+            // next to `m`), or several other spellings of it, gives no such
+            // entry, and the code is not in the value set (#4130).
             for c in ci_candidates {
-                if cs_is_case_insensitive(&client, &c.system).await {
+                if cs_is_case_insensitive(&client, &c.system).await
+                    && super::code_case::stored_spelling_in_url(&client, &c.system, &req.code)
+                        .await
+                        .as_deref()
+                        == Some(c.code.as_str())
+                {
                     ci_filtered.push(c);
                 }
             }
@@ -5744,7 +5754,13 @@ fn finish_validate_code_response(
             }
             // Case-insensitive normalisation note (IG `case/case-coding-insensitive-*`).
             if let Some(canonical) = normalized_code {
-                let cs_qualifier: String = match (system_for_msg, cs_version_for_msg) {
+                // The version the answer names for the code system: the one
+                // asked for, else the one the concept was found in.
+                let version_validated = req_version_hint
+                    .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
+                    .or(concept.version.as_deref())
+                    .or(cs_version_for_msg);
+                let cs_qualifier: String = match (system_for_msg, version_validated) {
                     (Some(s), Some(v)) => format!("{s}|{v}"),
                     (Some(s), None) => s.to_string(),
                     _ => String::new(),

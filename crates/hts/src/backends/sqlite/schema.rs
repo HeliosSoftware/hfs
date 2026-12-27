@@ -409,9 +409,9 @@ pub fn apply(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 /// `(system_id, code)` index, so numeric code systems (SNOMED CT, RxNorm,
 /// NDC) add no entry. See [`crate::backends::code_case`].
 ///
-/// On a database from before the index existed this reads `concepts` once.
-/// That is a one-off, logged with its duration; later starts find the index
-/// and do nothing. An older `hts` binary keeps working on the database
+/// On a database from before the index existed this reads `concepts` once
+/// and empties the stored expansions, in one transaction. That is a one-off,
+/// logged with its duration; later starts find the index and do nothing. An older `hts` binary keeps working on the database
 /// afterwards: SQLite maintains the index for its writes too.
 pub fn ensure_code_case_index(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     let name = super::code_case::CODE_CASE_INDEX;
@@ -434,16 +434,23 @@ pub fn ensure_code_case_index(conn: &rusqlite::Connection) -> rusqlite::Result<(
         );
     }
     let started = std::time::Instant::now();
-    conn.execute_batch(&format!(
+    // One transaction: the index is what says "done" to the next start, so
+    // it must not exist unless the stored expansions are gone. A start that
+    // is interrupted here leaves neither change behind and the next start
+    // does both again.
+    //
+    // The expansions go because a release that compared every code exactly
+    // stored them, and they may lack codes this one finds. They are a cache:
+    // the next `$expand` of each value set computes it again.
+    let tx = conn.unchecked_transaction()?;
+    let dropped = tx.execute("DELETE FROM value_set_expansions", [])?
+        + tx.execute("DELETE FROM implicit_expansion_cache", [])?;
+    tx.execute_batch(&format!(
         "CREATE INDEX IF NOT EXISTS {name} \
              ON concepts(system_id, code COLLATE NOCASE) WHERE code <> lower(code);"
     ))?;
-    if has_concepts {
-        // Expansions stored by a release that compared every code exactly
-        // may lack codes this one finds. They are a cache: the next
-        // `$expand` of each value set computes it again.
-        let dropped = conn.execute("DELETE FROM value_set_expansions", [])?
-            + conn.execute("DELETE FROM implicit_expansion_cache", [])?;
+    tx.commit()?;
+    if has_concepts || dropped > 0 {
         tracing::info!(
             index = name,
             elapsed_ms = started.elapsed().as_millis() as u64,

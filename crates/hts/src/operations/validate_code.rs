@@ -2068,12 +2068,13 @@ async fn rescue_via_supplements<B: TerminologyBackend>(
     if display_matches_supplement(backend, ctx, supplements, system_url, code, expected).await {
         resp.result = true;
         resp.message = None;
-        // Drop the structured issues too — the backend emitted an
-        // `invalid-display` error that is no longer applicable now that the
-        // supplement has supplied a matching designation. Without this the
-        // build_validate_response final_result computation would still see
-        // an error-severity issue and force result=false.
-        resp.issues.clear();
+        // Drop the backend's `invalid-display` error too: it no longer
+        // applies now that the supplement has supplied a matching
+        // designation, and build_validate_response would still see an
+        // error-severity issue and force result=false. What else the
+        // backend said about the code (that it was written in another case,
+        // #4130) stays.
+        resp.issues.retain(|i| i.tx_code != "invalid-display");
     }
 }
 

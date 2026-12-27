@@ -1136,9 +1136,19 @@ gives it (`valueCode`, `valueBoolean`, `valueInteger`, …), as it does for a
 property of the code system itself and as `$expand` already did. Earlier
 releases returned every such value except a Coding as `valueString`.
 
-A code system that (against the rule it states) stores two spellings of one
-code keeps both: a code is always found as written first, and for a spelling
-it does not store the first of the stored ones in byte order answers.
+A code system may have codes of its own that differ only by case (`m` for
+metre and `M` for mega, `pH` and `PH`) and still state `caseSensitive: false`,
+or state nothing. HTS does not guess between them, whichever of the two the
+code system does:
+
+- a code is always found as written first, so `m` is metre and `M` is mega,
+  in every operation, and a value set that lists only `m` does not contain
+  `M`;
+- a spelling that is not stored and matches exactly one stored code is that
+  code (`ALPHA` for `Alpha`);
+- a spelling that is not stored and matches several stored codes (`ph`) is
+  not found: `$lookup` answers 404, `$validate-code` `result=false`, and a
+  `compose` that writes it selects nothing.
 
 **Cost.** A code is looked for as written first, so a case sensitive code
 system and a code in the stored case take the statements they always took.
@@ -1155,9 +1165,14 @@ does not have it. On a database with content this reads every concept once
 and is logged (`Building the index for codes written in another case`, then
 `Built the index …` with `elapsed_ms`); on PostgreSQL writes to `concepts`
 wait while it is built. The expansions HTS stored for value sets are dropped
-at that point, since they were computed with exact comparison; they are
-computed again on the next `$expand` of each value set. Later starts do
-nothing. An older `hts` binary still works on the database afterwards.
+in the same transaction, since they were computed with exact comparison; they
+are computed again on the next `$expand` of each value set. A start that is
+interrupted does neither and the next start does both. Later starts do
+nothing. An older `hts` binary still works on the database afterwards, but
+the expansions it stores follow its exact-comparison rule and a newer binary
+serves them as they are: do not let an older binary serve from the database
+after the upgrade. The index holds every code with an upper-case letter, also
+those of code systems that state `caseSensitive: true`.
 
 Measured on a database where nearly every code has an upper-case letter (the
 worst case): 0.2 s for 900,000 concepts and 1.6 s for 5.9 million on SQLite,

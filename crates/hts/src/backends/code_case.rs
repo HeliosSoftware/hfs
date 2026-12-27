@@ -86,24 +86,31 @@ pub(crate) fn stated_or_known(url: &str, stated: Option<bool>) -> Option<bool> {
 /// The stored spelling to use for `requested`, among the `stored` codes of a
 /// code system that is not case sensitive.
 ///
-/// The spelling as requested wins when it is stored. Otherwise it is the
-/// stored code that folds to the same string; when a code system (wrongly)
-/// has several, the first in byte order, so that both backends and every
-/// request pick the same one.
+/// The spelling as requested wins when it is stored. Otherwise it is the one
+/// stored code that folds to the same string. When a code system (against
+/// the rule it follows) stores several such codes and none as requested,
+/// there is no telling which concept is meant: the answer is `None`, the
+/// code is not found, on both backends and for every request. A code system
+/// with the codes `m` and `M` therefore keeps both, each found as written
+/// only.
 pub(crate) fn stored_spelling<'a, I>(requested: &str, stored: I) -> Option<&'a str>
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let mut best: Option<&'a str> = None;
+    let mut other: Option<&'a str> = None;
+    let mut several = false;
     for candidate in stored {
         if candidate == requested {
             return Some(candidate);
         }
-        if same_code(candidate, requested) && best.is_none_or(|b| candidate < b) {
-            best = Some(candidate);
+        if same_code(candidate, requested) {
+            match other {
+                Some(seen) if seen != candidate => several = true,
+                _ => other = Some(candidate),
+            }
         }
     }
-    best
+    if several { None } else { other }
 }
 
 /// For each of `requested` that is not stored as written and has another
@@ -508,10 +515,24 @@ mod tests {
     }
 
     #[test]
-    fn the_spelling_as_requested_wins_then_the_first_in_byte_order() {
+    fn the_spelling_as_requested_wins_and_several_others_are_no_answer() {
         assert_eq!(stored_spelling("b", ["B", "b"]), Some("b"));
-        assert_eq!(stored_spelling("bB", ["bb", "BB", "Bb"]), Some("BB"));
+        assert_eq!(stored_spelling("B", ["B", "b"]), Some("B"));
+        assert_eq!(stored_spelling("bb", ["BB"]), Some("BB"));
+        assert_eq!(stored_spelling("bb", ["BB", "BB"]), Some("BB"));
+        // `bB` could be any of the three: no guess.
+        assert_eq!(stored_spelling("bB", ["bb", "BB", "Bb"]), None);
+        assert_eq!(stored_spelling("ph", ["pH", "PH"]), None);
         assert_eq!(stored_spelling("x", ["y"]), None);
+    }
+
+    #[test]
+    fn respell_leaves_a_code_with_several_other_spellings_as_written() {
+        let stored = vec!["pH".to_string(), "PH".to_string(), "Alpha".to_string()];
+        let map = respell(&["ph", "ALPHA", "PH"], &stored);
+        assert_eq!(map.get("ALPHA").map(String::as_str), Some("Alpha"));
+        assert!(!map.contains_key("ph"), "{map:?}");
+        assert!(!map.contains_key("PH"), "{map:?}");
     }
 
     #[test]

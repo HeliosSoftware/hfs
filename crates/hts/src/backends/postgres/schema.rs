@@ -624,9 +624,9 @@ pub const CODE_CASE_PROBE_SQL: &str = "SELECT code FROM concepts \
 /// [`crate::backends::code_case`].
 ///
 /// On a database from before the index existed this reads `concepts` once
-/// (and blocks writes to it meanwhile, as any plain `CREATE INDEX` does).
-/// That is a one-off, logged with its duration; later starts find the index
-/// and do nothing. An older `hts` binary keeps working on the database
+/// (and blocks writes to it meanwhile, as any plain `CREATE INDEX` does) and
+/// empties `value_set_expansions`, in one transaction. That is a one-off,
+/// logged with its duration; later starts find the index and do nothing. An older `hts` binary keeps working on the database
 /// afterwards: PostgreSQL maintains the index for its writes too.
 ///
 /// Concurrent callers are serialized by the schema advisory lock.
@@ -666,20 +666,39 @@ pub async fn ensure_code_case_index(
             );
         }
         let started = std::time::Instant::now();
-        client
-            .batch_execute(&format!(
-                "CREATE INDEX IF NOT EXISTS {name} \
-                     ON concepts (system_id, lower(code COLLATE \"C\")) \
-                  WHERE code COLLATE \"C\" <> lower(code COLLATE \"C\")"
-            ))
-            .await?;
-        if has_concepts {
-            // Expansions stored by a release that compared every code
-            // exactly may lack codes this one finds. They are a cache: the
-            // next `$expand` of each value set computes it again.
+        // One transaction: the index is what says "done" to the next start,
+        // so it must not exist unless the stored expansions are gone. A
+        // start that is interrupted here leaves neither change behind and
+        // the next start does both again.
+        //
+        // The expansions go because a release that compared every code
+        // exactly stored them, and they may lack codes this one finds. They
+        // are a cache: the next `$expand` of each value set computes it
+        // again.
+        client.batch_execute("BEGIN").await?;
+        let step = async {
             let dropped = client
                 .execute("DELETE FROM value_set_expansions", &[])
                 .await?;
+            client
+                .batch_execute(&format!(
+                    "CREATE INDEX IF NOT EXISTS {name} \
+                         ON concepts (system_id, lower(code COLLATE \"C\")) \
+                      WHERE code COLLATE \"C\" <> lower(code COLLATE \"C\")"
+                ))
+                .await?;
+            client.batch_execute("COMMIT").await?;
+            Ok::<u64, tokio_postgres::Error>(dropped)
+        }
+        .await;
+        let dropped = match step {
+            Ok(dropped) => dropped,
+            Err(error) => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                return Err(error);
+            }
+        };
+        if has_concepts || dropped > 0 {
             tracing::info!(
                 index = name,
                 elapsed_ms = started.elapsed().as_millis() as u64,

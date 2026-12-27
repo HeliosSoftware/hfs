@@ -340,7 +340,8 @@ pub(super) async fn stored_spelling_at_version(
         .ok()
         .flatten()?;
     let id: String = row.get(0);
-    stored_spelling(client, None, &id, code)
+    let any_case = is_case_insensitive(client, None, &id).await;
+    spelling_of(client, &id, code, any_case)
         .await
         .ok()
         .flatten()

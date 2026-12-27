@@ -1824,9 +1824,23 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 // is marked `caseSensitive: false`. Mixed-system VSes that
                 // include both case-sensitive and case-insensitive systems still
                 // get strict comparison for the case-sensitive ones.
+                //
+                // An entry counts only when it is the concept the request
+                // means: its code is how the code system stores the code
+                // sent. A code system that has the code as sent as a concept
+                // of its own (`M` next to `m`), or several other spellings
+                // of it, gives no such entry, and the code is not in the
+                // value set (#4130).
                 let ci_filtered: Vec<&ExpansionContains> = ci_candidates
                     .into_iter()
-                    .filter(|c| cs_is_case_insensitive(&conn, &c.system))
+                    .filter(|c| {
+                        cs_is_case_insensitive(&conn, &c.system)
+                            && super::code_case::stored_spelling_in_url(
+                                &conn, &c.system, &req.code,
+                            )
+                            .as_deref()
+                                == Some(c.code.as_str())
+                    })
                     .collect();
                 if !ci_filtered.is_empty() {
                     if let Some(c) = ci_filtered.first() {
@@ -7126,7 +7140,7 @@ fn stored_spelling_at_version(
             |row| row.get(0),
         )
         .ok()?;
-    super::code_case::stored_spelling(conn, &system_id, code)
+    super::code_case::spelling_of(conn, &system_id, code)
         .ok()
         .flatten()
 }
@@ -8223,7 +8237,13 @@ fn finish_validate_code_response(
             // by case, and the underlying CodeSystem is `caseSensitive: false`.
             // Matches the IG `case/case-coding-insensitive-code1-{2,3}` fixtures.
             if let Some(canonical) = normalized_code {
-                let cs_qualifier: String = match (system_for_msg, cs_version_for_msg) {
+                // The version the answer names for the code system: the one
+                // asked for, else the one the concept was found in.
+                let version_validated = req_version_hint
+                    .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
+                    .or(concept.version.as_deref())
+                    .or(cs_version_for_msg);
+                let cs_qualifier: String = match (system_for_msg, version_validated) {
                     (Some(s), Some(v)) => format!("{s}|{v}"),
                     (Some(s), None) => s.to_string(),
                     _ => String::new(),

@@ -146,6 +146,7 @@ Bounds per request: each distinct imported value set is resolved once and shared
 `CodeSystem.caseSensitive = true` is the only value that makes case count: `false` **or absent** means codes that differ only by case are one code (#4130). Folding is ASCII-only (`Ä` ≠ `ä`) and identical on both stores. A supplement has its code system's case sensitivity; one that states another is a `400` when requested and is skipped when global. The rules and helpers are in `crates/hts/src/backends/code_case.rs`, the per-store probes in `backends/{sqlite,postgres}/code_case.rs`.
 
 - **Never compare codes case-insensitively in SQL** (`LOWER(code) = LOWER(?)` defeats the index). Look the code up as written; on a miss call the store's `code_case::stored_spelling` (two index lookups: lower-case form in the unique `(system_id, code)` index, then the partial index `idx_concepts_code_nocase` / `idx_concepts_code_fold` over codes with an upper-case letter) and continue with the stored spelling.
+- **No guessing between stored codes.** The code as written always wins (`m` and `M` may both be codes); a spelling that is not stored is its one other stored spelling, and when several stored codes match it (`ph` for `pH`/`PH`) it is not found (`code_case::stored_spelling`). `ValueSet/$validate-code` takes an expansion entry in another case only when that entry is the stored spelling of the code sent.
 - A `compose` is "respelled" before it is evaluated: enumerated concepts and code-valued filter values (`concept`/`code`/`parent`/`child` with `=`, `!=`, `is-a`, `descendent-of`, `is-not-a`, `generalizes`, `child-of`, `descendent-leaf`, `in`, `not-in`) are replaced by the stored spelling (SQLite: `respelled_compose`; PostgreSQL: `respelled_clause` per clause, and in `compose_page_fast_pg`). Everything after that, de-duplication included, sees one spelling.
 - Whether a code system is not case sensitive is remembered: SQLite per database file (`code_case::CASE_CACHE`), PostgreSQL per backend instance (`CaseFlags`); both are cleared by `invalidate_caches`.
 - Answers echo the request's `code`; `$validate-code` adds `normalized-code` and an `information` issue `CODE_CASE_DIFFERENCE`. Expansions and `$closure` name the stored spelling.
@@ -154,7 +155,7 @@ Bounds per request: each distinct imported value set is resolved once and shared
 - `$lookup` returns supplement properties with the supplement's value type (`valueCode`, `valueBoolean`, …), no longer as `valueString`.
 - `$translate` still matches source codes as written.
 
-The index is created at the first start on an older database (logged with its duration; the stored value set expansions are dropped then). See "Code systems that are not case sensitive" in `crates/hts/README.md`.
+The index is created at the first start on an older database (logged with its duration; the stored value set expansions are dropped in the same transaction, and the index is the "done" marker). See "Code systems that are not case sensitive" in `crates/hts/README.md`.
 
 ## HFS Integration
 

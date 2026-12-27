@@ -682,6 +682,176 @@ async fn assert_value_set_contract(app: App) {
     assert_eq!(results, vec![&json!(true), &json!(false)], "{response}");
 }
 
+/// A code system that has codes of its own that differ only by case (`m` and
+/// `M`, `pH` and `PH`), whether it states `caseSensitive: false` or nothing:
+/// each code is found as written, a spelling that is neither is not a guess
+/// among them, and `$expand` and `ValueSet/$validate-code` agree.
+async fn assert_colliding_codes_contract(app: App) {
+    let names = Canonicals::new();
+    for (name, case_sensitive) in [("unstated", None), ("stated", Some(false))] {
+        let system = names.url(name);
+        let only_m = names.url(&format!("{name}-only-m"));
+        let all = names.url(&format!("{name}-all"));
+        let lists_ph = names.url(&format!("{name}-ph"));
+        let mut resource = json!({
+            "resourceType": "CodeSystem", "url": system, "version": "1.0.0",
+            "status": "active", "content": "complete",
+            "concept": [
+                {"code": "m", "display": "metre"},
+                {"code": "M", "display": "mega"},
+                {"code": "pH", "display": "acidity"},
+                {"code": "PH", "display": "pulmonary hypertension"},
+                {"code": "Alpha", "display": "Alpha display"}
+            ]
+        });
+        if let Some(value) = case_sensitive {
+            resource["caseSensitive"] = json!(value);
+        }
+        app.import(bundle(vec![
+            resource,
+            value_set(
+                &only_m,
+                json!({"include": [{"system": system, "concept": [{"code": "m"}]}]}),
+            ),
+            value_set(&all, json!({"include": [{"system": system}]})),
+            value_set(
+                &lists_ph,
+                json!({"include": [{"system": system, "concept": [
+                    {"code": "ph"}, {"code": "ALPHA"}
+                ]}]}),
+            ),
+        ]))
+        .await;
+
+        // The code system: every stored code is itself.
+        for (code, display) in [
+            ("m", "metre"),
+            ("M", "mega"),
+            ("pH", "acidity"),
+            ("PH", "pulmonary hypertension"),
+        ] {
+            let (status, response) = lookup(&app, &system, code).await;
+            assert_eq!(status, StatusCode::OK, "{name} {code}: {response}");
+            assert_eq!(value(&response, "display"), display, "{name} {code}");
+            let response = validate_in_code_system(&app, &system, code).await;
+            assert_eq!(
+                value(&response, "result"),
+                true,
+                "{name} {code}: {response}"
+            );
+            assert_eq!(value(&response, "display"), display, "{name} {code}");
+            assert!(
+                values(&response, "normalized-code").is_empty(),
+                "{response}"
+            );
+        }
+        // `ph` and `Ph` could be either concept: neither.
+        for code in ["ph", "Ph"] {
+            let (status, response) = lookup(&app, &system, code).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{name} {code}: {response}");
+            let response = validate_in_code_system(&app, &system, code).await;
+            assert_eq!(
+                value(&response, "result"),
+                false,
+                "{name} {code}: {response}"
+            );
+            let (status, response) = subsumes(&app, &system, code, "pH").await;
+            assert!(
+                status.is_client_error(),
+                "{name} {code}: {status} {response}"
+            );
+        }
+        // A code with one other spelling is still found.
+        let response = validate_in_code_system(&app, &system, "ALPHA").await;
+        assert_eq!(value(&response, "result"), true, "{name}: {response}");
+        assert_eq!(value(&response, "normalized-code"), "Alpha");
+
+        // The value set that lists `m` has `m`, not `M`.
+        for _ in 0..2 {
+            assert_eq!(codes(&expand(&app, &only_m).await), ["m"], "{name}");
+            let response = validate_in_value_set(&app, &only_m, &system, "m").await;
+            assert_eq!(value(&response, "result"), true, "{name}: {response}");
+            let response = validate_in_value_set(&app, &only_m, &system, "M").await;
+            assert_eq!(value(&response, "result"), false, "{name}: {response}");
+            assert!(
+                values(&response, "normalized-code").is_empty(),
+                "{response}"
+            );
+            assert!(
+                !response.to_string().contains("metre"),
+                "{name}: the answer is not about another concept: {response}"
+            );
+        }
+        // A compose that writes `ph` selects neither `pH` nor `PH`.
+        assert_eq!(codes(&expand(&app, &lists_ph).await), ["Alpha"], "{name}");
+
+        // `$expand` and `ValueSet/$validate-code` agree on every spelling,
+        // and the display is the one of the concept asked for.
+        for (value_set, members) in [
+            (&all, vec!["Alpha", "M", "PH", "m", "pH"]),
+            (&only_m, vec!["m"]),
+            (&lists_ph, vec!["Alpha"]),
+        ] {
+            assert_eq!(
+                sorted(codes(&expand(&app, value_set).await)),
+                members,
+                "{name}"
+            );
+            for code in ["m", "M", "pH", "PH", "ph", "Ph", "alpha", "ALPHA", "Alpha"] {
+                // The member the code means, if any: itself when it is a
+                // code, else its one other spelling.
+                let meant = if ["m", "M", "pH", "PH", "Alpha"].contains(&code) {
+                    Some(code)
+                } else if code.eq_ignore_ascii_case("alpha") {
+                    Some("Alpha")
+                } else {
+                    None
+                };
+                let expected = meant.is_some_and(|stored| members.contains(&stored));
+                let response = validate_in_value_set(&app, value_set, &system, code).await;
+                assert_eq!(
+                    value(&response, "result"),
+                    expected,
+                    "{name} {value_set} {code}: {response}"
+                );
+            }
+        }
+        let response = validate_in_value_set(&app, &all, &system, "M").await;
+        assert_eq!(value(&response, "display"), "mega", "{name}: {response}");
+    }
+}
+
+/// The note about the case of a code names the version of the code system
+/// that was validated, not the latest one.
+async fn assert_the_note_names_the_version_validated(app: App) {
+    let names = Canonicals::new();
+    let ci = names.url("ci");
+    let mut newer = code_system(&ci, Some(false));
+    newer["version"] = json!("2.0.0");
+    app.import(bundle(vec![code_system(&ci, Some(false)), newer]))
+        .await;
+    for version in ["1.0.0", "2.0.0"] {
+        let response = app
+            .post_ok(
+                "/CodeSystem/$validate-code",
+                parameters(json!([
+                    {"name": "url", "valueUri": ci},
+                    {"name": "version", "valueString": version},
+                    {"name": "code", "valueCode": "beta"}
+                ])),
+            )
+            .await;
+        assert_eq!(value(&response, "result"), true, "{response}");
+        let text = response.to_string();
+        assert!(
+            text.contains(&format!(
+                "the code system '{ci}|{version}' is case insensitive"
+            )),
+            "{version}: {response}"
+        );
+    }
+}
+
 /// Supplements of a code system that is not case sensitive.
 async fn assert_supplement_contract(app: App) {
     let names = Canonicals::new();
@@ -836,6 +1006,11 @@ async fn assert_supplement_contract(app: App) {
         )
         .await;
     assert_eq!(value(&response, "result"), true, "{response}");
+    assert_eq!(value(&response, "normalized-code"), "Beta", "{response}");
+    assert!(
+        message_ids(&response).contains(&"CODE_CASE_DIFFERENCE".to_string()),
+        "{response}"
+    );
 
     // A supplement that states another case sensitivity than its code system
     // is refused by every operation that is asked to use it.
@@ -1023,6 +1198,16 @@ mod sqlite {
     }
 
     #[tokio::test]
+    async fn codes_that_differ_only_by_case() {
+        assert_colliding_codes_contract(app()).await;
+    }
+
+    #[tokio::test]
+    async fn the_note_names_the_version_validated() {
+        assert_the_note_names_the_version_validated(app()).await;
+    }
+
+    #[tokio::test]
     async fn a_write_changes_the_rule() {
         assert_a_write_changes_the_rule(app()).await;
     }
@@ -1061,6 +1246,16 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn supplements() {
         assert_supplement_contract(app().await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codes_that_differ_only_by_case() {
+        assert_colliding_codes_contract(app().await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_note_names_the_version_validated() {
+        assert_the_note_names_the_version_validated(app().await).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

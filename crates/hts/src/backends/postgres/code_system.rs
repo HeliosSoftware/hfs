@@ -674,7 +674,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 &req.code,
                 canonical,
                 &system,
-                cs_version_for_msg(&client, &system).await.as_deref(),
+                // The version that was validated, as SQLite names it.
+                resolved_cs_version.as_deref(),
             );
             issues.push(crate::types::ValidationIssue {
                 severity: "information".into(),
