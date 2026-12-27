@@ -741,6 +741,130 @@ async fn assert_draft_is_relative_to_the_value_set(app: App) {
     assert!(outside[0].4.contains("#b"), "{response}");
 }
 
+// ── code systems the server does not have ────────────────────────────────────
+
+/// A value set that includes all of a code system the server does not have:
+/// the system of a code cannot be inferred from it, and a coding of that
+/// system is reported as of an unknown system, with the version it came
+/// with, and not as an unknown code.
+async fn assert_unknown_system_is_not_guessed_around(app: App) {
+    let known = "http://example.org/4132/unknown/cs";
+    let unknown = "http://example.org/4132/unknown/not-here";
+    let direct = "http://example.org/4132/unknown/direct";
+    let importing = "http://example.org/4132/unknown/importing";
+    let all_known = "http://example.org/4132/unknown/all-known";
+    let value_set = |url: &str, include: Value| {
+        json!({"resourceType": "ValueSet", "url": url, "version": "1.0.0", "status": "active",
+               "compose": {"include": include}})
+    };
+    app.import(bundle(&[
+        code_system(known, "1", json!([{"code": "a", "display": "A"}])),
+        value_set(all_known, json!([{"system": known}])),
+        value_set(direct, json!([{"system": known}, {"system": unknown}])),
+        value_set(
+            importing,
+            json!([{"valueSet": [all_known]}, {"system": unknown}]),
+        ),
+    ]))
+    .await;
+
+    let infer = |url: &'static str| {
+        parameters(json!([
+            {"name": "url", "valueUri": url},
+            {"name": "code", "valueCode": "a"},
+            {"name": "inferSystem", "valueBoolean": true}
+        ]))
+    };
+    for url in [direct, importing] {
+        let (status, outcome) = app.post("/ValueSet/$validate-code", infer(url)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{url}: {outcome}");
+        let found = issues(&outcome);
+        assert_eq!(found.len(), 1, "{url}: {outcome}");
+        assert_eq!(
+            (found[0].2.as_str(), found[0].3.as_str()),
+            ("not-found", "not-found"),
+            "{outcome}"
+        );
+        assert!(found[0].4.contains(unknown), "{url}: {outcome}");
+    }
+    // Every system known: inferred.
+    let response = app
+        .post_ok("/ValueSet/$validate-code", infer(all_known))
+        .await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    assert_eq!(
+        value(&response, "system"),
+        Some(&json!(known)),
+        "{response}"
+    );
+    // A code system the server knows without a stored resource (MIME types)
+    // is not an unknown one: the value set is still used to infer.
+    let mime = "http://example.org/4132/unknown/mime";
+    app.import(bundle(&[value_set(
+        mime,
+        json!([{"system": known}, {"system": "urn:ietf:bcp:13"}]),
+    )]))
+    .await;
+    let response = app
+        .post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": mime},
+                {"name": "code", "valueCode": "a"},
+                {"name": "inferSystem", "valueBoolean": true}
+            ])),
+        )
+        .await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    assert_eq!(
+        value(&response, "system"),
+        Some(&json!(known)),
+        "{response}"
+    );
+
+    // The system given: nothing to infer, and the code is in the value set.
+    let response = app
+        .post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": direct},
+                {"name": "system", "valueUri": known},
+                {"name": "code", "valueCode": "a"}
+            ])),
+        )
+        .await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+
+    // A coding of the unknown system, with a version.
+    let response = app
+        .post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": direct},
+                {"name": "coding", "valueCoding": {"system": unknown, "version": "1.0", "code": "a"}}
+            ])),
+        )
+        .await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    let found = validation_issues(&response);
+    let ids: Vec<&str> = found.iter().map(|i| i.0.as_str()).collect();
+    assert_eq!(ids, ["UNKNOWN_CODESYSTEM"], "{response}");
+    assert_eq!(
+        value(&response, "version"),
+        Some(&json!("1.0")),
+        "{response}"
+    );
+    assert_eq!(
+        value(&response, "x-caused-by-unknown-system"),
+        Some(&json!(unknown)),
+        "{response}"
+    );
+}
+
 macro_rules! on_both_stores {
     ($($contract:ident => $sqlite:ident, $postgres:ident;)*) => {$(
         #[cfg(feature = "sqlite")]
@@ -765,4 +889,5 @@ on_both_stores! {
     assert_supplement_with_code_system_url_is_refused => supplement_with_code_system_url_is_refused_sqlite, supplement_with_code_system_url_is_refused_postgres;
     assert_no_known_display_is_reported => no_known_display_is_reported_sqlite, no_known_display_is_reported_postgres;
     assert_draft_is_relative_to_the_value_set => draft_is_relative_to_the_value_set_sqlite, draft_is_relative_to_the_value_set_postgres;
+    assert_unknown_system_is_not_guessed_around => unknown_system_is_not_guessed_around_sqlite, unknown_system_is_not_guessed_around_postgres;
 }

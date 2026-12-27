@@ -1589,6 +1589,14 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
                 }
             }
             suppress_not_in_vs_for_unknown = true;
+            // Nor can the code be said to be unknown in a code system that
+            // is not known itself.
+            if value_set_url.is_some()
+                && resp.caused_by_unknown_system.as_deref() == effective_system
+            {
+                resp.issues
+                    .retain(|i| i.message_id.as_deref() != Some("Unknown_Code_in_Version"));
+            }
             // Synthesise the UNKNOWN_CODESYSTEM issue inline (since we're
             // returning `None` for `unknown_system`, `build_validate_response`
             // won't add it in its standard path). The IG fixture expects a
@@ -6116,6 +6124,17 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         // An empty `system` names nothing.
         let system = find_str_param(&params, "system").filter(|s| !s.is_empty());
         ensure_code_names_its_system(&params, system.as_deref())?;
+        if system.is_none() {
+            ensure_system_can_be_inferred(
+                state.backend(),
+                &ctx,
+                &params,
+                instance,
+                &url,
+                vs_version.as_deref(),
+            )
+            .await?;
+        }
         let display = find_str_param(&params, "display");
         let original_version = find_str_param(&params, "version").or(system_version.clone());
         // `version` (or `systemVersion`) is how a bare code carries its version.
@@ -6156,6 +6175,14 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         let mut resp = ValueSetOperations::validate_code(state.backend(), &ctx, req)
             .await
             .map_err(rewrite)?;
+        keep_version_of_unknown_system(
+            state.backend(),
+            &ctx,
+            system.as_deref(),
+            original_version.as_deref(),
+            &mut resp,
+        )
+        .await;
         // When force-system-version was active for this system, suppress the
         // backend's VS-pin mismatch issues — the forced version overrides the
         // VS pin entirely.
@@ -6474,6 +6501,14 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         let mut resp = ValueSetOperations::validate_code(state.backend(), &ctx, req)
             .await
             .map_err(rewrite)?;
+        keep_version_of_unknown_system(
+            state.backend(),
+            &ctx,
+            Some(&system),
+            original_version.as_deref(),
+            &mut resp,
+        )
+        .await;
         // When force-system-version was active for this system, suppress the
         // backend's VS-pin mismatch issues — the forced version overrides the
         // VS pin entirely.
@@ -7678,6 +7713,131 @@ fn ensure_code_names_its_system(params: &[Value], system: Option<&str>) -> Resul
         return Ok(());
     }
     Err(HtsError::InvalidData(NO_CODE_FOR_VALUE_SET.into()))
+}
+
+/// A code of a code system the server does not have is reported with the
+/// version it was sent with: there is no other version to report. Costs a
+/// lookup only for a code that is not valid, came with a version, and for
+/// which the backend found no version of the code system.
+async fn keep_version_of_unknown_system<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    system: Option<&str>,
+    version: Option<&str>,
+    resp: &mut ValidateCodeResponse,
+) {
+    if resp.result || resp.cs_version.is_some() {
+        return;
+    }
+    let (Some(system), Some(version)) = (system, version) else {
+        return;
+    };
+    if !canonical_is_stored(backend, ctx, system).await {
+        resp.cs_version = Some(version.to_string());
+    }
+}
+
+/// Most value sets followed to find out whether a system can be inferred.
+const MAX_INFER_VALUE_SETS: usize = 64;
+
+/// The system of a code cannot be inferred from a value set that includes
+/// all of a code system the server does not have: the code may be one of
+/// that system's, and nothing here can tell. Value sets the value set
+/// imports are followed, [`MAX_INFER_VALUE_SETS`] of them at most.
+///
+/// An include that lists its codes says what they are without the code
+/// system, and is not a reason to refuse.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::NotFound`] (HTTP 404) naming the code system.
+async fn ensure_system_can_be_inferred<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    params: &[Value],
+    instance: Option<&Value>,
+    url: &str,
+    vs_version: Option<&str>,
+) -> Result<(), HtsError> {
+    let tx_resources = collect_resource_params(params, "tx-resource");
+    let supplied = |resource_type: &str, canonical: &str| {
+        tx_resources.iter().find(|r| {
+            r.get("resourceType").and_then(Value::as_str) == Some(resource_type)
+                && r.get("url").and_then(Value::as_str) == Some(canonical)
+        })
+    };
+    let Some(first) = load_source_value_set(instance, backend, ctx, url, vs_version).await else {
+        return Ok(());
+    };
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(url.to_string());
+    let mut systems: Vec<String> = Vec::new();
+    let mut pending = vec![first];
+    while let Some(value_set) = pending.pop() {
+        let includes = value_set
+            .pointer("/compose/include")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for include in includes {
+            let lists_codes = include
+                .get("concept")
+                .and_then(Value::as_array)
+                .is_some_and(|concepts| !concepts.is_empty());
+            if let Some(system) = include.get("system").and_then(Value::as_str) {
+                if !lists_codes && !systems.iter().any(|known| known == system) {
+                    systems.push(system.to_string());
+                }
+            }
+            for reference in include
+                .get("valueSet")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let (imported, version) = match reference.split_once('|') {
+                    Some((imported, version)) => (imported, Some(version)),
+                    None => (reference, None),
+                };
+                if imported.starts_with('#')
+                    || seen.len() >= MAX_INFER_VALUE_SETS
+                    || !seen.insert(imported.to_string())
+                {
+                    continue;
+                }
+                let found = match supplied("ValueSet", imported) {
+                    Some(resource) => Some(resource.clone()),
+                    None => load_source_value_set(None, backend, ctx, imported, version).await,
+                };
+                pending.extend(found);
+            }
+        }
+    }
+    for system in systems {
+        // Sent with the request, or one the server knows without a resource.
+        if supplied("CodeSystem", &system).is_some() || system == crate::bcp13::BCP13_SYSTEM {
+            continue;
+        }
+        let stored = CodeSystemOperations::search(
+            backend,
+            ctx,
+            crate::types::ResourceSearchQuery {
+                url: Some(system.clone()),
+                count: Some(1),
+                ..Default::default()
+            },
+        )
+        .await?;
+        if stored.is_empty() {
+            return Err(HtsError::NotFound(format!(
+                "The system of the code cannot be inferred: the value set '{url}' includes \
+                 the code system '{system}', which this server has no definition of, and \
+                 the code may be one of its codes"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The answer of `ValueSet/$validate-code` to a `coding` that was supplied

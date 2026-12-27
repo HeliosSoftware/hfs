@@ -81,6 +81,8 @@ ValueSet reference cycles (#4132): `HtsError::CircularReference` (422 `processin
 
 Display validation (#4132): `apply_language_display_validation` in `operations/validate_code.rs` is where a display is judged against all the displays of a code. A code with no display of its own and no `designation-usage#display` designation has no known display: its other designations (synonyms) are accepted, and a display that is none of them gets `NO_KNOWN_DISPLAY` naming them, also for a code that is not in the value set (the backends then return the code system's display, never the caller's unchecked one). `CodeSystem/$validate-code` with a `codeableConcept` checks the display of the coding it validates, as it does for `code` and `coding`.
 
+`inferSystem` (#4132): `ensure_system_can_be_inferred` in `operations/validate_code.rs` refuses (404 `not-found`) a bare `code` without `system` when the value set, or one it imports (64 followed at most), includes all of a code system that is neither stored nor sent as `tx-resource`. Costs lookups on `inferSystem` requests only.
+
 `$lookup` (#4132): `definition` and `designation` come back when no `property` is asked for, or `*`, or by name; a designation without a language is in `CodeSystem.language`; a concept that is not selectable always has `abstract` = true and its `notSelectable` property, a selectable one has `abstract` = false only when `abstract`, `notSelectable` or `*` is asked for.
 
 ## Quick Examples

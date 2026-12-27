@@ -1111,6 +1111,16 @@ reported, at the `system` of its coding (`CodeableConcept.coding[n].system`):
   include the unknown system), it is returned as `x-unknown-system`. Both
   parameters repeat, once for each system.
 
+A value set that includes all of a code system the server does not have
+(an include with a `system` and no list of codes, in the value set or in one
+it imports) cannot be used to infer the system of a code: the code may be one
+of that system's. `ValueSet/$validate-code` with `inferSystem=true` and no
+`system` is then refused with **404** and an OperationOutcome (`not-found`)
+that names the code system, instead of answering from the systems it does
+have. With a `system`, the request is answered as before. A `coding` of such
+a system is reported as of an unknown code system only (not also as an
+unknown code), and the answer keeps the `version` the coding came with.
+
 Against code systems, a CodeableConcept is valid when one of its codings is
 valid in its own code system; the code, system and display of the answer are
 those of the first valid coding.
