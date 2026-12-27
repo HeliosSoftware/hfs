@@ -656,6 +656,20 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
         }
     }
 
+    // Whether the code has a display at all: its own, or a designation that
+    // is one (no use, or designation-usage#display). A code that has only
+    // other designations (synonyms) has no known display; they are still
+    // accepted, but a display that is none of them is told so.
+    fn is_display_designation(d: &crate::traits::ConceptDesignation) -> bool {
+        !d.value.is_empty()
+            && d.use_code
+                .as_deref()
+                .is_none_or(|c| c.eq_ignore_ascii_case("display"))
+    }
+    let has_known_display = default_display.is_some()
+        || designations.iter().any(is_display_designation)
+        || supplement_designations.iter().any(is_display_designation);
+
     let mut displays_for_lang: Vec<(String, Option<String>)> = Vec::new();
     if let Some(d) = default_display.as_deref() {
         displays_for_lang.push((d.to_string(), cs_language.clone()));
@@ -752,10 +766,26 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     // rescued the response in `rescue_via_supplements`).  Re-running our
     // narrower check here would spuriously turn an accepted display into a
     // mismatch error.
+    //
+    // A code with no display of its own was not checked by the backend at
+    // all (there is nothing to compare with), so it is checked here against
+    // its designations, whether or not it is in the value set.
     let has_existing_invalid_display = resp.issues.iter().any(|i| i.tx_code == "invalid-display");
-    if display_language.is_none() && !has_existing_invalid_display {
+    let only_designations = default_display.is_none() && !displays_for_lang.is_empty();
+    if display_language.is_none() && !has_existing_invalid_display && !only_designations {
         return;
     }
+    // Errors that are not about the display stay, with their outcome.
+    let other_failure: Option<String> = (only_designations && !resp.result)
+        .then(|| {
+            resp.issues
+                .iter()
+                .filter(|i| i.severity == "error" && i.tx_code != "invalid-display")
+                .map(|i| i.text.clone())
+                .collect::<Vec<_>>()
+        })
+        .filter(|texts| !texts.is_empty())
+        .map(|texts| texts.join("; "));
 
     // Decide whether the supplied display is valid. The accepted set mirrors
     // exactly the choices advertised by `format_valid_displays`:
@@ -831,7 +861,9 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     let expression: Option<String> = Some("Coding.display".to_string());
     let location: Option<String> = None;
 
-    if display_matches {
+    if display_matches && other_failure.is_some() {
+        // Nothing to say about the display, and the outcome is not its.
+    } else if display_matches {
         // The supplied display is valid. If the request asked for a language
         // that the CS doesn't have a designation in, emit the
         // `NO_VALID_DISPLAY_FOUND_NONE_FOR_LANG_OK` info-level notice.
@@ -881,10 +913,24 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
                 .iter()
                 .all(|(v, _)| !v.eq_ignore_ascii_case(expected));
 
-        let (text, message_id) = if !has_display_in_lang
-            && cs_language.is_some()
-            && display_language.is_some()
-        {
+        let (text, message_id) = if !has_known_display {
+            // Only designations that are not displays: name them.
+            let names = displays_for_lang
+                .iter()
+                .map(|(value, language)| match language.as_deref() {
+                    Some(language) if !language.is_empty() => format!("'{value}' ({language})"),
+                    _ => format!("'{value}'"),
+                })
+                .collect::<Vec<_>>();
+            let only = match names.as_slice() {
+                [one] => format!("only the designation {one}"),
+                many => format!("only {} designations: {}", many.len(), many.join(" or ")),
+            };
+            let txt = format!(
+                "Wrong Display Name '{expected}' for {system_url}#{code}. There is no known display for this code, {only} (for the language(s) '{lang_tail}')"
+            );
+            (txt, "NO_KNOWN_DISPLAY".to_string())
+        } else if !has_display_in_lang && cs_language.is_some() && display_language.is_some() {
             // No designation in the requested language — fall back to default.
             let default = default_display.as_deref().unwrap_or("");
             let txt = format!(
@@ -933,8 +979,18 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
             location,
             message_id: Some(message_id),
         });
-        resp.message = Some(text);
-        resp.result = lenient;
+        if default_display.is_none() {
+            // Not the display that was found wrong: what the code does have.
+            resp.display = displays_for_lang.first().map(|(value, _)| value.clone());
+        }
+        match other_failure {
+            Some(other) if !lenient => resp.message = Some(format!("{other}; {text}")),
+            Some(_) => {}
+            None => {
+                resp.message = Some(text);
+                resp.result = lenient;
+            }
+        }
     }
 }
 
@@ -3000,6 +3056,38 @@ fn cc_unknown_system_issue(
     }
 }
 
+/// In a built response, moves the issue about the display from the first
+/// coding of the CodeableConcept, where the response builder puts it, to
+/// coding `index`.
+fn point_display_issue_at_coding(response: &mut Value, index: usize) {
+    const FIRST: &str = "CodeableConcept.coding[0].display";
+    let issues = response
+        .get_mut("parameter")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("name").and_then(Value::as_str) == Some("issues"))
+        .filter_map(|p| {
+            p.pointer_mut("/resource/issue")
+                .and_then(Value::as_array_mut)
+        })
+        .flatten();
+    for issue in issues {
+        for field in ["expression", "location"] {
+            for path in issue
+                .get_mut(field)
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if path.as_str() == Some(FIRST) {
+                    *path = Value::String(format!("{}.display", cc_coding_path(index)));
+                }
+            }
+        }
+    }
+}
+
 /// Point the issues of one coding of a CodeableConcept at that coding:
 /// `Coding.code` becomes `CodeableConcept.coding[index].code`.
 fn point_issues_at_coding(issues: &mut [ValidationIssue], index: usize) {
@@ -3171,6 +3259,29 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
             .version
             .is_none()
             .then(|| format!("{}.version", cc_coding_path(input.index)));
+        // The display of the coding is checked as the `display` of a code or
+        // a Coding is: a display that differs from the code's is marked here,
+        // and judged against all the displays of the code (designations,
+        // languages) when the response is built.
+        let claimed_display = input.display.as_deref().filter(|d| !d.is_empty());
+        if let (Some(claimed), Some(actual)) = (claimed_display, resp.display.as_deref()) {
+            if !actual.eq_ignore_ascii_case(claimed) {
+                resp.issues.push(ValidationIssue {
+                    severity: if lenient_display_validation {
+                        "warning"
+                    } else {
+                        "error"
+                    }
+                    .into(),
+                    fhir_code: "invalid".into(),
+                    tx_code: "invalid-display".into(),
+                    text: format!("Wrong Display Name '{claimed}'"),
+                    expression: Some("Coding.display".into()),
+                    location: None,
+                    message_id: Some("Display_Name_for__should_be_one_of__instead_of".into()),
+                });
+            }
+        }
         let mut value = build_validate_response_versioned(
             state.backend(),
             ctx,
@@ -3181,12 +3292,15 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
             RequestPath::CodeableConcept,
             None,
             display_language,
-            None,
+            claimed_display,
             &[],
             lenient_display_validation,
             no_version_path.as_deref(),
         )
         .await;
+        if input.index != 0 {
+            point_display_issue_at_coding(&mut value, input.index);
+        }
         check_code_system_version(
             params,
             &mut value,

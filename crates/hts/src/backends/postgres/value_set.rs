@@ -1937,6 +1937,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             None
         };
 
+        let unchecked_display = found.is_none() && !code_unknown_in_cs && req.display.is_some();
         let mut response = finish_validate_code_response(
             found,
             &req.code,
@@ -1958,6 +1959,11 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         )?;
         if inactive_in_cs && !left_out_as_inactive {
             crate::backends::forget_not_active_rule(&mut response);
+        }
+        // A display the caller supplied is not echoed for a code that is not
+        // in the value set: it has not been checked.
+        if unchecked_display {
+            response.display = cs_display_lookup;
         }
         Ok(response)
     }

@@ -453,6 +453,222 @@ async fn assert_supplement_with_code_system_url_is_refused(app: App) {
     }
 }
 
+// ── a display for a code that has none ───────────────────────────────────────
+
+/// A code with no display, only synonyms: a display that is none of them is
+/// an error that says there is no known display and names the synonyms, on
+/// every path; a synonym is accepted.
+async fn assert_no_known_display_is_reported(app: App) {
+    let system = "http://example.org/4132/no-display/cs";
+    let value_set = "http://example.org/4132/no-display/vs";
+    let synonym = |value: &str| {
+        json!({"language": "de", "value": value,
+               "use": {"system": "http://snomed.info/sct", "code": "900000000000013009"}})
+    };
+    app.import(bundle(&[
+        code_system(
+            system,
+            "1.0.0",
+            json!([
+                {"code": "syn", "designation": [synonym("Eins")]},
+                {"code": "syn2", "designation": [synonym("Zwei a"), synonym("Zwei b")]},
+                {"code": "out", "designation": [synonym("Draussen")]},
+                {"code": "alt", "designation": [{"value": "Alt", "use": {
+                    "system": "http://terminology.hl7.org/CodeSystem/designation-usage",
+                    "code": "display"}}]},
+                {"code": "ok", "display": "Has a display"}
+            ]),
+        ),
+        enumerating(value_set, system, &["syn", "syn2", "alt", "ok"]),
+    ]))
+    .await;
+
+    let cs_code = |code: &str, display: &str| {
+        (
+            "/CodeSystem/$validate-code",
+            json!([{"name": "url", "valueUri": system}, {"name": "code", "valueCode": code},
+                   {"name": "display", "valueString": display}]),
+            "display".to_string(),
+        )
+    };
+    let cs_coding = |code: &str, display: &str| {
+        (
+            "/CodeSystem/$validate-code",
+            json!([{"name": "coding", "valueCoding": {"system": system, "code": code, "display": display}}]),
+            "Coding.display".to_string(),
+        )
+    };
+    let cs_concept = |code: &str, display: &str| {
+        (
+            "/CodeSystem/$validate-code",
+            json!([{"name": "codeableConcept", "valueCodeableConcept": {"coding": [
+                {"system": system, "code": code, "display": display}]}}]),
+            "CodeableConcept.coding[0].display".to_string(),
+        )
+    };
+    let vs_code = |code: &str, display: &str| {
+        (
+            "/ValueSet/$validate-code",
+            json!([{"name": "url", "valueUri": value_set}, {"name": "system", "valueUri": system},
+                   {"name": "code", "valueCode": code}, {"name": "display", "valueString": display}]),
+            "display".to_string(),
+        )
+    };
+    let vs_coding = |code: &str, display: &str| {
+        (
+            "/ValueSet/$validate-code",
+            json!([{"name": "url", "valueUri": value_set},
+                   {"name": "coding", "valueCoding": {"system": system, "code": code, "display": display}}]),
+            "Coding.display".to_string(),
+        )
+    };
+    let vs_concept = |code: &str, display: &str| {
+        (
+            "/ValueSet/$validate-code",
+            json!([{"name": "url", "valueUri": value_set},
+                   {"name": "codeableConcept", "valueCodeableConcept": {"coding": [
+                       {"system": system, "code": code, "display": display}]}}]),
+            "CodeableConcept.coding[0].display".to_string(),
+        )
+    };
+
+    for (path, entries, expression) in [
+        cs_code("syn", "Wrong"),
+        cs_coding("syn", "Wrong"),
+        cs_concept("syn", "Wrong"),
+        vs_code("syn", "Wrong"),
+        vs_coding("syn", "Wrong"),
+        vs_concept("syn", "Wrong"),
+    ] {
+        let response = app.post_ok(path, parameters(entries.clone())).await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(false)),
+            "{path} {entries}: {response}"
+        );
+        let found = validation_issues(&response);
+        assert_eq!(found.len(), 1, "{path} {entries}: {response}");
+        let (id, severity, code, tx, text) = &found[0];
+        assert_eq!(
+            (id.as_str(), severity.as_str(), code.as_str(), tx.as_str()),
+            ("NO_KNOWN_DISPLAY", "error", "invalid", "invalid-display"),
+            "{path} {entries}: {response}"
+        );
+        assert!(
+            text.contains("'Wrong'") && text.contains("#syn") && text.contains("'Eins' (de)"),
+            "{path}: {response}"
+        );
+        let outcome = value(&response, "issues").expect("issues");
+        assert_eq!(
+            outcome["issue"][0]["expression"][0],
+            json!(expression),
+            "{path}: {response}"
+        );
+        // The display that was found wrong is not given back as the code's.
+        assert_ne!(
+            value(&response, "display"),
+            Some(&json!("Wrong")),
+            "{path}: {response}"
+        );
+    }
+
+    // Both synonyms are named.
+    let (path, entries, _) = vs_coding("syn2", "Wrong");
+    let response = app.post_ok(path, parameters(entries)).await;
+    let found = validation_issues(&response);
+    assert!(
+        found[0].4.contains("'Zwei a' (de)") && found[0].4.contains("'Zwei b' (de)"),
+        "{response}"
+    );
+
+    // A synonym is accepted.
+    for (path, entries, _) in [
+        cs_code("syn", "Eins"),
+        cs_concept("syn", "Eins"),
+        vs_coding("syn", "Eins"),
+    ] {
+        let response = app.post_ok(path, parameters(entries.clone())).await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(true)),
+            "{path} {entries}: {response}"
+        );
+        assert!(
+            validation_issues(&response).is_empty(),
+            "{path}: {response}"
+        );
+    }
+
+    // Not in the value set, and the display is wrong as well: both errors.
+    let (path, entries, _) = vs_coding("out", "Wrong");
+    let response = app.post_ok(path, parameters(entries)).await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    let found = validation_issues(&response);
+    let ids: Vec<&str> = found.iter().map(|i| i.0.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "None_of_the_provided_codes_are_in_the_value_set_one",
+            "NO_KNOWN_DISPLAY"
+        ],
+        "{response}"
+    );
+    let message = value(&response, "message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        message.contains("Draussen") && message.contains("was not found"),
+        "{response}"
+    );
+    assert_ne!(
+        value(&response, "display"),
+        Some(&json!("Wrong")),
+        "{response}"
+    );
+
+    // A designation that is a display is one: the usual error names it.
+    for (path, entries, _) in [
+        cs_coding("alt", "Wrong"),
+        vs_coding("alt", "Wrong"),
+        cs_concept("alt", "Wrong"),
+    ] {
+        let response = app.post_ok(path, parameters(entries.clone())).await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(false)),
+            "{path} {entries}: {response}"
+        );
+        let found = validation_issues(&response);
+        assert_eq!(
+            found[0].0, "Display_Name_for__should_be_one_of__instead_of",
+            "{path}: {response}"
+        );
+        assert!(found[0].4.contains("'Alt'"), "{path}: {response}");
+    }
+
+    // A CodeableConcept is checked against the display the code has, as a
+    // Coding is.
+    let (path, entries, _) = cs_concept("ok", "Wrong");
+    let response = app.post_ok(path, parameters(entries)).await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    assert_eq!(
+        validation_issues(&response)[0].0,
+        "Display_Name_for__should_be_one_of__instead_of",
+        "{response}"
+    );
+    let (path, entries, _) = cs_concept("ok", "Has a display");
+    let response = app.post_ok(path, parameters(entries)).await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+}
+
 // ── draft content, and codings outside the value set ─────────────────────────
 
 /// A draft code system used from an active value set is reported with the
@@ -547,5 +763,6 @@ on_both_stores! {
     assert_circular_references_are_refused => circular_references_are_refused_sqlite, circular_references_are_refused_postgres;
     assert_lookup_returns_what_is_asked_for => lookup_returns_what_is_asked_for_sqlite, lookup_returns_what_is_asked_for_postgres;
     assert_supplement_with_code_system_url_is_refused => supplement_with_code_system_url_is_refused_sqlite, supplement_with_code_system_url_is_refused_postgres;
+    assert_no_known_display_is_reported => no_known_display_is_reported_sqlite, no_known_display_is_reported_postgres;
     assert_draft_is_relative_to_the_value_set => draft_is_relative_to_the_value_set_sqlite, draft_is_relative_to_the_value_set_postgres;
 }

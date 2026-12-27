@@ -2226,8 +2226,12 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             // parameter — never substituted into the not-in-vs message text
             // so the IG message stays "code 'system#code' was not found"
             // (without a parenthetical display).
-            let echo_display_lookup: Option<String> = if req.display.is_some()
-                || code_unknown_in_cs
+            //
+            // A display the caller supplied is not echoed for a code that is
+            // not in the value set: it has not been checked, so the code
+            // system's display is looked up for that case as well.
+            let echo_display_lookup: Option<String> = if code_unknown_in_cs
+                || (found.is_some() && req.display.is_some())
             {
                 None
             } else if let (Some(sys), Some(ver)) =
@@ -2237,6 +2241,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             } else {
                 None
             };
+            let unchecked_display =
+                found.is_none() && !code_unknown_in_cs && req.display.is_some();
             let mut response = finish_validate_code_response(
                 found,
                 &req.code,
@@ -2258,6 +2264,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             )?;
             if inactive_in_cs && !left_out_as_inactive {
                 crate::backends::forget_not_active_rule(&mut response);
+            }
+            if unchecked_display {
+                response.display = echo_display_lookup;
             }
             Ok(response)
             };
