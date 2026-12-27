@@ -1,0 +1,961 @@
+//! Behaviour the tx-ecosystem IG asks for in its smaller groups (#4132),
+//! through the same HTTP contract on both stores.
+
+mod common;
+
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+
+enum App {
+    #[cfg(feature = "sqlite")]
+    Sqlite(common::TestApp),
+    #[cfg(feature = "postgres")]
+    Postgres(common::TestAppPg),
+}
+
+impl App {
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let body = body.to_string();
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(app) => app.post_fhir(path, body).await,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(app) => app.post_fhir(path, body).await,
+        }
+    }
+
+    async fn post_ok(&self, path: &str, body: Value) -> Value {
+        let (status, response) = self.post(path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {response}");
+        response
+    }
+
+    async fn import(&self, bundle: Value) {
+        let bundle = bundle.to_string();
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(app) => app.import_bundle_ok(&bundle).await,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(app) => app.import_bundle_ok(&bundle).await,
+        };
+    }
+}
+
+fn parameters(entries: Value) -> Value {
+    json!({"resourceType": "Parameters", "parameter": entries})
+}
+
+fn bundle(resources: &[Value]) -> Value {
+    json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": resources.iter().map(|r| json!({"resource": r})).collect::<Vec<_>>(),
+    })
+}
+
+/// The value of the one top-level parameter called `name`, if any.
+fn value<'a>(response: &'a Value, name: &str) -> Option<&'a Value> {
+    response["parameter"]
+        .as_array()
+        .unwrap_or_else(|| panic!("not a Parameters resource: {response}"))
+        .iter()
+        .find(|p| p["name"] == name)
+        .and_then(|p| {
+            p.as_object()?
+                .iter()
+                .find(|(key, _)| key.starts_with("value") || *key == "resource")
+                .map(|(_, value)| value)
+        })
+}
+
+/// `(message id, severity, issue code, tx-issue-type, text)` of each issue.
+fn issues(outcome: &Value) -> Vec<(String, String, String, String, String)> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    outcome["issue"]
+        .as_array()
+        .unwrap_or_else(|| panic!("not an OperationOutcome: {outcome}"))
+        .iter()
+        .map(|issue| {
+            (
+                text(&issue["extension"][0]["valueString"]),
+                text(&issue["severity"]),
+                text(&issue["code"]),
+                text(&issue["details"]["coding"][0]["code"]),
+                text(&issue["details"]["text"]),
+            )
+        })
+        .collect()
+}
+
+fn validation_issues(response: &Value) -> Vec<(String, String, String, String, String)> {
+    value(response, "issues").map(issues).unwrap_or_default()
+}
+
+fn code_system(url: &str, version: &str, concepts: Value) -> Value {
+    json!({
+        "resourceType": "CodeSystem",
+        "url": url,
+        "version": version,
+        "status": "active",
+        "caseSensitive": true,
+        "content": "complete",
+        "concept": concepts,
+    })
+}
+
+fn enumerating(url: &str, system: &str, codes: &[&str]) -> Value {
+    json!({
+        "resourceType": "ValueSet",
+        "url": url,
+        "version": "1.0.0",
+        "status": "active",
+        "compose": {"include": [{
+            "system": system,
+            "concept": codes.iter().map(|c| json!({"code": c})).collect::<Vec<_>>(),
+        }]},
+    })
+}
+
+// ── regex filters ────────────────────────────────────────────────────────────
+
+/// A regex filter that does not compile is refused, on `$expand` and on
+/// `$validate-code`, with a text that names the pattern.
+async fn assert_invalid_regex_is_named(app: App) {
+    let system = "http://example.org/4132/regex/cs";
+    app.import(bundle(&[code_system(
+        system,
+        "1",
+        json!([{"code": "a", "display": "A"}]),
+    )]))
+    .await;
+    let value_set = json!({
+        "resourceType": "ValueSet",
+        "url": "http://example.org/4132/regex/vs",
+        "status": "active",
+        "compose": {"include": [{
+            "system": system,
+            "filter": [{"property": "code", "op": "regex", "value": "[unclosed(regex"}],
+        }]},
+    });
+    for (path, extra) in [
+        ("/ValueSet/$expand", json!([])),
+        (
+            "/ValueSet/$validate-code",
+            json!([{"name": "system", "valueUri": system}, {"name": "code", "valueCode": "a"}]),
+        ),
+    ] {
+        let mut entries = vec![json!({"name": "valueSet", "resource": value_set})];
+        entries.extend(extra.as_array().expect("array").iter().cloned());
+        let (status, outcome) = app.post(path, parameters(Value::Array(entries))).await;
+        assert!(status.is_client_error(), "{path}: {status} {outcome}");
+        let found = issues(&outcome);
+        assert_eq!(found[0].3, "vs-invalid", "{path}: {outcome}");
+        assert!(
+            found[0]
+                .4
+                .contains("The regex '[unclosed(regex' is not valid"),
+            "{path}: {outcome}"
+        );
+    }
+}
+
+// ── circular value set references ────────────────────────────────────────────
+
+/// Value sets that import each other are refused with the chain of
+/// references, whichever of them is asked for, on `$expand` and
+/// `$validate-code`, stored or contained.
+async fn assert_circular_references_are_refused(app: App) {
+    let system = "http://example.org/4132/circle/cs";
+    let a = "http://example.org/4132/circle/a";
+    let b = "http://example.org/4132/circle/b";
+    let importing = |url: &str, other: &str| {
+        json!({
+            "resourceType": "ValueSet",
+            "url": url,
+            "status": "active",
+            "compose": {"include": [{"valueSet": [other]}]},
+        })
+    };
+    app.import(bundle(&[
+        code_system(system, "1", json!([{"code": "a", "display": "A"}])),
+        importing(a, b),
+        importing(b, a),
+    ]))
+    .await;
+
+    let circular = |status: StatusCode, outcome: &Value, what: &str| {
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{what}: {outcome}"
+        );
+        let found = issues(outcome);
+        assert_eq!(found.len(), 1, "{what}: {outcome}");
+        let (id, severity, code, tx, text) = &found[0];
+        assert_eq!(
+            (id.as_str(), severity.as_str(), code.as_str(), tx.as_str()),
+            (
+                "VALUESET_CIRCULAR_REFERENCE",
+                "error",
+                "processing",
+                "vs-invalid"
+            ),
+            "{what}: {outcome}"
+        );
+        assert!(
+            text.starts_with("Cyclic reference detected between ValueSets: ["),
+            "{what}: {outcome}"
+        );
+        assert!(text.contains(a) && text.contains(b), "{what}: {outcome}");
+    };
+
+    let (status, outcome) = app
+        .post(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": a}])),
+        )
+        .await;
+    circular(status, &outcome, "$expand");
+
+    let (status, outcome) = app
+        .post(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": a},
+                {"name": "system", "valueUri": system},
+                {"name": "code", "valueCode": "a"}
+            ])),
+        )
+        .await;
+    circular(status, &outcome, "$validate-code");
+
+    // Contained value sets that import each other.
+    let contained = json!({
+        "resourceType": "ValueSet",
+        "url": "http://example.org/4132/circle/contained",
+        "status": "active",
+        "contained": [
+            {"resourceType": "ValueSet", "id": "x", "status": "active",
+             "compose": {"include": [{"valueSet": ["#y"]}]}},
+            {"resourceType": "ValueSet", "id": "y", "status": "active",
+             "compose": {"include": [{"valueSet": ["#x"]}]}}
+        ],
+        "compose": {"include": [{"valueSet": ["#x"]}]},
+    });
+    let (status, outcome) = app
+        .post(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "valueSet", "resource": contained}])),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{outcome}");
+    let found = issues(&outcome);
+    assert_eq!(found[0].0, "VALUESET_CIRCULAR_REFERENCE", "{outcome}");
+    assert!(found[0].4.contains("#x, #y, #x"), "{outcome}");
+}
+
+// ── $lookup ──────────────────────────────────────────────────────────────────
+
+fn lookup_names(response: &Value) -> Vec<String> {
+    response["parameter"]
+        .as_array()
+        .expect("Parameters")
+        .iter()
+        .map(|p| {
+            let name = p["name"].as_str().unwrap_or_default();
+            match p["part"][0]["valueCode"].as_str() {
+                Some(code) if name == "property" => format!("property:{code}"),
+                _ => name.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// `$lookup` returns what `property` asks for: definition and designations
+/// only when asked for (or when nothing is asked for), and `abstract`
+/// with the `notSelectable` property of a concept that is not selectable.
+async fn assert_lookup_returns_what_is_asked_for(app: App) {
+    let system = "http://example.org/4132/lookup/cs";
+    let mut cs = code_system(
+        system,
+        "1",
+        json!([
+            {"code": "a", "display": "A", "definition": "The letter A",
+             "designation": [{"value": "Ah"}]},
+            {"code": "g", "display": "Group",
+             "property": [{"code": "notSelectable", "valueBoolean": true}]}
+        ]),
+    );
+    cs["language"] = json!("en");
+    cs["property"] = json!([{"code": "notSelectable", "type": "boolean"}]);
+    app.import(bundle(&[cs])).await;
+
+    let lookup = |code: &'static str, properties: &'static [&'static str]| {
+        let app = &app;
+        async move {
+            let mut entries = vec![
+                json!({"name": "system", "valueUri": system}),
+                json!({"name": "code", "valueCode": code}),
+            ];
+            entries.extend(
+                properties
+                    .iter()
+                    .map(|p| json!({"name": "property", "valueCode": p})),
+            );
+            app.post_ok("/CodeSystem/$lookup", parameters(Value::Array(entries)))
+                .await
+        }
+    };
+
+    // Nothing asked for: everything, and the designation is in the code
+    // system's language.
+    let all = lookup("a", &[]).await;
+    let names = lookup_names(&all);
+    assert!(names.contains(&"definition".to_string()), "{all}");
+    assert!(names.contains(&"designation".to_string()), "{all}");
+    let designation = all["parameter"]
+        .as_array()
+        .expect("parameters")
+        .iter()
+        .find(|p| p["name"] == "designation")
+        .expect("designation");
+    assert!(
+        designation["part"]
+            .as_array()
+            .expect("parts")
+            .iter()
+            .any(|part| part["name"] == "language" && part["valueCode"] == "en"),
+        "{all}"
+    );
+
+    // A property that the code system does not have: neither definition nor
+    // designations come back in its place.
+    let other = lookup("a", &["unknown-property"]).await;
+    let names = lookup_names(&other);
+    assert!(!names.contains(&"definition".to_string()), "{other}");
+    assert!(!names.contains(&"designation".to_string()), "{other}");
+    assert_eq!(value(&other, "display"), Some(&json!("A")), "{other}");
+
+    let asked = lookup("a", &["definition", "designation"]).await;
+    let names = lookup_names(&asked);
+    assert!(names.contains(&"definition".to_string()), "{asked}");
+    assert!(names.contains(&"designation".to_string()), "{asked}");
+
+    // A concept that is not selectable says so, whatever is asked for.
+    for properties in [&[][..], &["unknown-property"][..]] {
+        let group = lookup("g", properties).await;
+        assert_eq!(value(&group, "abstract"), Some(&json!(true)), "{group}");
+        assert!(
+            lookup_names(&group).contains(&"property:notSelectable".to_string()),
+            "{group}"
+        );
+    }
+    // A selectable one only when asked.
+    let plain = lookup("a", &["unknown-property"]).await;
+    assert!(value(&plain, "abstract").is_none(), "{plain}");
+    let asked = lookup("a", &["notSelectable"]).await;
+    assert_eq!(value(&asked, "abstract"), Some(&json!(false)), "{asked}");
+}
+
+// ── a supplement with the url of its code system ─────────────────────────────
+
+/// A supplement that has the url of the code system it supplements makes
+/// every use of that url an error that names the supplement, whatever
+/// version is asked for.
+async fn assert_supplement_with_code_system_url_is_refused(app: App) {
+    let system = "http://example.org/4132/supplement-url/cs";
+    let v1 = "http://example.org/4132/supplement-url/v1";
+    let v2 = "http://example.org/4132/supplement-url/v2";
+    let pinned = |url: &str, version: &str| {
+        let mut vs = enumerating(url, system, &["a"]);
+        vs["compose"]["include"][0]["version"] = json!(version);
+        vs
+    };
+    let base = code_system(system, "1.0.0", json!([{"code": "a", "display": "A"}]));
+    app.import(bundle(&[base, pinned(v1, "1.0.0"), pinned(v2, "2.0.0")]))
+        .await;
+
+    // Usable until the supplement is there.
+    app.post_ok(
+        "/ValueSet/$expand",
+        parameters(json!([{"name": "url", "valueUri": v1}])),
+    )
+    .await;
+
+    app.import(bundle(&[json!({
+        "resourceType": "CodeSystem",
+        "url": system,
+        "version": "2.0.0",
+        "status": "active",
+        "content": "supplement",
+        "supplements": system,
+        "concept": [{"code": "a", "designation": [{"language": "da", "value": "Aa"}]}],
+    })]))
+    .await;
+
+    let coding = |version: &str| json!({"name": "coding", "valueCoding": {"system": system, "version": version, "code": "a"}});
+    let requests = [
+        (
+            "/ValueSet/$expand",
+            json!([{"name": "url", "valueUri": v1}]),
+        ),
+        (
+            "/ValueSet/$expand",
+            json!([{"name": "url", "valueUri": v2}]),
+        ),
+        (
+            "/ValueSet/$expand",
+            json!([{"name": "url", "valueUri": v1},
+                   {"name": "useSupplement", "valueCanonical": format!("{system}|2.0.0")}]),
+        ),
+        (
+            "/ValueSet/$validate-code",
+            json!([{"name": "url", "valueUri": v1}, coding("1.0.0")]),
+        ),
+        (
+            "/ValueSet/$validate-code",
+            json!([{"name": "url", "valueUri": v2}, coding("2.0.0")]),
+        ),
+        (
+            "/CodeSystem/$validate-code",
+            json!([{"name": "url", "valueUri": system}, {"name": "version", "valueString": "1.0.0"},
+                   {"name": "code", "valueCode": "a"}]),
+        ),
+        (
+            "/CodeSystem/$lookup",
+            json!([{"name": "system", "valueUri": system}, {"name": "code", "valueCode": "a"}]),
+        ),
+    ];
+    for (path, entries) in requests {
+        let (status, outcome) = app.post(path, parameters(entries.clone())).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path} {entries}: {outcome}"
+        );
+        let found = issues(&outcome);
+        assert_eq!(found.len(), 1, "{path}: {outcome}");
+        let (id, severity, code, tx, text) = &found[0];
+        assert_eq!(
+            (id.as_str(), severity.as_str(), code.as_str(), tx.as_str()),
+            (
+                "CODESYSTEM_CS_SUPP_SAME_URL",
+                "error",
+                "invalid",
+                "version-error"
+            ),
+            "{path}: {outcome}"
+        );
+        assert!(
+            text.contains(&format!("{system}|2.0.0")),
+            "{path}: {outcome}"
+        );
+    }
+}
+
+// ── a display for a code that has none ───────────────────────────────────────
+
+/// A code with no display, only synonyms: a display that is none of them is
+/// an error that says there is no known display and names the synonyms, on
+/// every path; a synonym is accepted.
+async fn assert_no_known_display_is_reported(app: App) {
+    let system = "http://example.org/4132/no-display/cs";
+    let value_set = "http://example.org/4132/no-display/vs";
+    let synonym = |value: &str| {
+        json!({"language": "de", "value": value,
+               "use": {"system": "http://snomed.info/sct", "code": "900000000000013009"}})
+    };
+    app.import(bundle(&[
+        code_system(
+            system,
+            "1.0.0",
+            json!([
+                {"code": "syn", "designation": [synonym("Eins")]},
+                {"code": "syn2", "designation": [synonym("Zwei a"), synonym("Zwei b")]},
+                {"code": "out", "designation": [synonym("Draussen")]},
+                {"code": "alt", "designation": [{"value": "Alt", "use": {
+                    "system": "http://terminology.hl7.org/CodeSystem/designation-usage",
+                    "code": "display"}}]},
+                {"code": "ok", "display": "Has a display"}
+            ]),
+        ),
+        enumerating(value_set, system, &["syn", "syn2", "alt", "ok"]),
+    ]))
+    .await;
+
+    let cs_code = |code: &str, display: &str| {
+        (
+            "/CodeSystem/$validate-code",
+            json!([{"name": "url", "valueUri": system}, {"name": "code", "valueCode": code},
+                   {"name": "display", "valueString": display}]),
+            "display".to_string(),
+        )
+    };
+    let cs_coding = |code: &str, display: &str| {
+        (
+            "/CodeSystem/$validate-code",
+            json!([{"name": "coding", "valueCoding": {"system": system, "code": code, "display": display}}]),
+            "Coding.display".to_string(),
+        )
+    };
+    let cs_concept = |code: &str, display: &str| {
+        (
+            "/CodeSystem/$validate-code",
+            json!([{"name": "codeableConcept", "valueCodeableConcept": {"coding": [
+                {"system": system, "code": code, "display": display}]}}]),
+            "CodeableConcept.coding[0].display".to_string(),
+        )
+    };
+    let vs_code = |code: &str, display: &str| {
+        (
+            "/ValueSet/$validate-code",
+            json!([{"name": "url", "valueUri": value_set}, {"name": "system", "valueUri": system},
+                   {"name": "code", "valueCode": code}, {"name": "display", "valueString": display}]),
+            "display".to_string(),
+        )
+    };
+    let vs_coding = |code: &str, display: &str| {
+        (
+            "/ValueSet/$validate-code",
+            json!([{"name": "url", "valueUri": value_set},
+                   {"name": "coding", "valueCoding": {"system": system, "code": code, "display": display}}]),
+            "Coding.display".to_string(),
+        )
+    };
+    let vs_concept = |code: &str, display: &str| {
+        (
+            "/ValueSet/$validate-code",
+            json!([{"name": "url", "valueUri": value_set},
+                   {"name": "codeableConcept", "valueCodeableConcept": {"coding": [
+                       {"system": system, "code": code, "display": display}]}}]),
+            "CodeableConcept.coding[0].display".to_string(),
+        )
+    };
+
+    for (path, entries, expression) in [
+        cs_code("syn", "Wrong"),
+        cs_coding("syn", "Wrong"),
+        cs_concept("syn", "Wrong"),
+        vs_code("syn", "Wrong"),
+        vs_coding("syn", "Wrong"),
+        vs_concept("syn", "Wrong"),
+    ] {
+        let response = app.post_ok(path, parameters(entries.clone())).await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(false)),
+            "{path} {entries}: {response}"
+        );
+        let found = validation_issues(&response);
+        assert_eq!(found.len(), 1, "{path} {entries}: {response}");
+        let (id, severity, code, tx, text) = &found[0];
+        assert_eq!(
+            (id.as_str(), severity.as_str(), code.as_str(), tx.as_str()),
+            ("NO_KNOWN_DISPLAY", "error", "invalid", "invalid-display"),
+            "{path} {entries}: {response}"
+        );
+        assert!(
+            text.contains("'Wrong'") && text.contains("#syn") && text.contains("'Eins' (de)"),
+            "{path}: {response}"
+        );
+        let outcome = value(&response, "issues").expect("issues");
+        assert_eq!(
+            outcome["issue"][0]["expression"][0],
+            json!(expression),
+            "{path}: {response}"
+        );
+        // The display that was found wrong is not given back as the code's.
+        assert_ne!(
+            value(&response, "display"),
+            Some(&json!("Wrong")),
+            "{path}: {response}"
+        );
+    }
+
+    // Both synonyms are named.
+    let (path, entries, _) = vs_coding("syn2", "Wrong");
+    let response = app.post_ok(path, parameters(entries)).await;
+    let found = validation_issues(&response);
+    assert!(
+        found[0].4.contains("'Zwei a' (de)") && found[0].4.contains("'Zwei b' (de)"),
+        "{response}"
+    );
+
+    // A synonym is accepted.
+    for (path, entries, _) in [
+        cs_code("syn", "Eins"),
+        cs_concept("syn", "Eins"),
+        vs_coding("syn", "Eins"),
+    ] {
+        let response = app.post_ok(path, parameters(entries.clone())).await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(true)),
+            "{path} {entries}: {response}"
+        );
+        assert!(
+            validation_issues(&response).is_empty(),
+            "{path}: {response}"
+        );
+    }
+
+    // Not in the value set, and the display is wrong as well: both errors.
+    let (path, entries, _) = vs_coding("out", "Wrong");
+    let response = app.post_ok(path, parameters(entries)).await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    let found = validation_issues(&response);
+    let ids: Vec<&str> = found.iter().map(|i| i.0.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "None_of_the_provided_codes_are_in_the_value_set_one",
+            "NO_KNOWN_DISPLAY"
+        ],
+        "{response}"
+    );
+    let message = value(&response, "message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        message.contains("Draussen") && message.contains("was not found"),
+        "{response}"
+    );
+    assert_ne!(
+        value(&response, "display"),
+        Some(&json!("Wrong")),
+        "{response}"
+    );
+
+    // A designation that is a display is one: the usual error names it.
+    for (path, entries, _) in [
+        cs_coding("alt", "Wrong"),
+        vs_coding("alt", "Wrong"),
+        cs_concept("alt", "Wrong"),
+    ] {
+        let response = app.post_ok(path, parameters(entries.clone())).await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(false)),
+            "{path} {entries}: {response}"
+        );
+        let found = validation_issues(&response);
+        assert_eq!(
+            found[0].0, "Display_Name_for__should_be_one_of__instead_of",
+            "{path}: {response}"
+        );
+        assert!(found[0].4.contains("'Alt'"), "{path}: {response}");
+    }
+
+    // A CodeableConcept is checked against the display the code has, as a
+    // Coding is.
+    let (path, entries, _) = cs_concept("ok", "Wrong");
+    let response = app.post_ok(path, parameters(entries)).await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    assert_eq!(
+        validation_issues(&response)[0].0,
+        "Display_Name_for__should_be_one_of__instead_of",
+        "{response}"
+    );
+    let (path, entries, _) = cs_concept("ok", "Has a display");
+    let response = app.post_ok(path, parameters(entries)).await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+}
+
+// ── draft content, and codings outside the value set ─────────────────────────
+
+/// A draft code system used from an active value set is reported with the
+/// value set it is used from; from a draft value set it is not reported.
+async fn assert_draft_is_relative_to_the_value_set(app: App) {
+    let system = "http://example.org/4132/draft/cs";
+    let active = "http://example.org/4132/draft/active";
+    let draft = "http://example.org/4132/draft/draft";
+    let mut cs = code_system(
+        system,
+        "1.0.0",
+        json!([{"code": "a", "display": "A"}, {"code": "b", "display": "B"}]),
+    );
+    cs["status"] = json!("draft");
+    let mut draft_vs = enumerating(draft, system, &["a"]);
+    draft_vs["status"] = json!("draft");
+    app.import(bundle(&[cs, enumerating(active, system, &["a"]), draft_vs]))
+        .await;
+
+    let validate = |url: &'static str| {
+        let app = &app;
+        async move {
+            app.post_ok(
+                "/ValueSet/$validate-code",
+                parameters(json!([
+                    {"name": "url", "valueUri": url},
+                    {"name": "coding", "valueCoding": {"system": system, "code": "a"}}
+                ])),
+            )
+            .await
+        }
+    };
+    let response = validate(active).await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    let found = validation_issues(&response);
+    assert_eq!(found.len(), 1, "{response}");
+    assert_eq!(found[0].0, "MSG_DRAFT_SRC_STATUS", "{response}");
+    assert_eq!(
+        found[0].4,
+        format!("Reference to draft CodeSystem {system}|1.0.0 from active ValueSet {active}|1.0.0"),
+        "{response}"
+    );
+
+    let response = validate(draft).await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    assert!(validation_issues(&response).is_empty(), "{response}");
+
+    // A CodeableConcept that is valid by one coding says which of its other
+    // codings are not in the value set.
+    let response = app
+        .post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": draft},
+                {"name": "codeableConcept", "valueCodeableConcept": {"coding": [
+                    {"system": system, "code": "b"},
+                    {"system": system, "code": "a"}
+                ]}}
+            ])),
+        )
+        .await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    let found = validation_issues(&response);
+    let outside: Vec<_> = found
+        .iter()
+        .filter(|i| i.3 == "this-code-not-in-vs")
+        .collect();
+    assert_eq!(outside.len(), 1, "{response}");
+    assert_eq!(outside[0].1, "information", "{response}");
+    assert!(outside[0].4.contains("#b"), "{response}");
+}
+
+// ── code systems the server does not have ────────────────────────────────────
+
+/// A value set that includes all of a code system the server does not have:
+/// the system of a code cannot be inferred from it, and a coding of that
+/// system is reported as of an unknown system, with the version it came
+/// with, and not as an unknown code.
+async fn assert_unknown_system_is_not_guessed_around(app: App) {
+    let known = "http://example.org/4132/unknown/cs";
+    let unknown = "http://example.org/4132/unknown/not-here";
+    let direct = "http://example.org/4132/unknown/direct";
+    let importing = "http://example.org/4132/unknown/importing";
+    let all_known = "http://example.org/4132/unknown/all-known";
+    let value_set = |url: &str, include: Value| {
+        json!({"resourceType": "ValueSet", "url": url, "version": "1.0.0", "status": "active",
+               "compose": {"include": include}})
+    };
+    app.import(bundle(&[
+        code_system(known, "1", json!([{"code": "a", "display": "A"}])),
+        value_set(all_known, json!([{"system": known}])),
+        value_set(direct, json!([{"system": known}, {"system": unknown}])),
+        value_set(
+            importing,
+            json!([{"valueSet": [all_known]}, {"system": unknown}]),
+        ),
+    ]))
+    .await;
+
+    let infer = |url: &'static str| {
+        parameters(json!([
+            {"name": "url", "valueUri": url},
+            {"name": "code", "valueCode": "a"},
+            {"name": "inferSystem", "valueBoolean": true}
+        ]))
+    };
+    for url in [direct, importing] {
+        let (status, outcome) = app.post("/ValueSet/$validate-code", infer(url)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{url}: {outcome}");
+        let found = issues(&outcome);
+        assert_eq!(found.len(), 1, "{url}: {outcome}");
+        assert_eq!(
+            (found[0].2.as_str(), found[0].3.as_str()),
+            ("not-found", "not-found"),
+            "{outcome}"
+        );
+        assert!(found[0].4.contains(unknown), "{url}: {outcome}");
+    }
+    // Every system known: inferred.
+    let response = app
+        .post_ok("/ValueSet/$validate-code", infer(all_known))
+        .await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    assert_eq!(
+        value(&response, "system"),
+        Some(&json!(known)),
+        "{response}"
+    );
+    // A code system the server knows without a stored resource (MIME types)
+    // is not an unknown one: the value set is still used to infer.
+    let mime = "http://example.org/4132/unknown/mime";
+    app.import(bundle(&[value_set(
+        mime,
+        json!([{"system": known}, {"system": "urn:ietf:bcp:13"}]),
+    )]))
+    .await;
+    let response = app
+        .post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": mime},
+                {"name": "code", "valueCode": "a"},
+                {"name": "inferSystem", "valueBoolean": true}
+            ])),
+        )
+        .await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    assert_eq!(
+        value(&response, "system"),
+        Some(&json!(known)),
+        "{response}"
+    );
+
+    // The system given: nothing to infer, and the code is in the value set.
+    let response = app
+        .post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": direct},
+                {"name": "system", "valueUri": known},
+                {"name": "code", "valueCode": "a"}
+            ])),
+        )
+        .await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+
+    // A coding of the unknown system, with a version.
+    let response = app
+        .post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": direct},
+                {"name": "coding", "valueCoding": {"system": unknown, "version": "1.0", "code": "a"}}
+            ])),
+        )
+        .await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    let found = validation_issues(&response);
+    let ids: Vec<&str> = found.iter().map(|i| i.0.as_str()).collect();
+    assert_eq!(ids, ["UNKNOWN_CODESYSTEM"], "{response}");
+    assert_eq!(
+        value(&response, "version"),
+        Some(&json!("1.0")),
+        "{response}"
+    );
+    assert_eq!(
+        value(&response, "x-caused-by-unknown-system"),
+        Some(&json!(unknown)),
+        "{response}"
+    );
+}
+
+/// What `inferSystem` looks up is bounded: a value set that names more code
+/// systems to look for than the limit is refused, whatever the request
+/// supplies, and a code system named many times counts once.
+async fn assert_infer_system_lookups_are_bounded(app: App) {
+    let known = "http://example.org/4132/bound/cs";
+    let importing = "http://example.org/4132/bound/importing";
+    let supplied = "http://example.org/4132/bound/supplied";
+    app.import(bundle(&[
+        code_system(known, "1", json!([{"code": "a", "display": "A"}])),
+        json!({"resourceType": "ValueSet", "url": importing, "version": "1.0.0",
+               "status": "active",
+               "compose": {"include": [{"system": known}, {"valueSet": [supplied]}]}}),
+        json!({"resourceType": "ValueSet", "url": supplied, "version": "1.0.0",
+               "status": "active", "compose": {"include": [{"system": known}]}}),
+    ]))
+    .await;
+    // The request sends its own copy of the imported value set, which is
+    // the one that is looked at, and names `systems` in it.
+    let infer = |systems: Vec<String>| {
+        let include: Vec<Value> = systems.iter().map(|s| json!({"system": s})).collect();
+        parameters(json!([
+            {"name": "url", "valueUri": importing},
+            {"name": "code", "valueCode": "a"},
+            {"name": "inferSystem", "valueBoolean": true},
+            {"name": "tx-resource", "resource": {
+                "resourceType": "ValueSet", "url": supplied, "status": "active",
+                "compose": {"include": include}}}
+        ]))
+    };
+    let unknown = |n: usize| format!("http://example.org/4132/bound/unknown-{n}");
+
+    // More code systems than are looked up: refused as too costly.
+    let (status, outcome) = app
+        .post(
+            "/ValueSet/$validate-code",
+            infer((0..200).map(unknown).collect()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{outcome}");
+    let found = issues(&outcome);
+    assert_eq!(found.len(), 1, "{outcome}");
+    assert_eq!(
+        (found[0].2.as_str(), found[0].3.as_str()),
+        ("too-costly", ""),
+        "{outcome}"
+    );
+    assert!(found[0].4.contains("give the system"), "{outcome}");
+    assert!(!found[0].4.contains("  "), "{outcome}");
+
+    // Within the limit they are looked up, and the first unknown one named.
+    let (status, outcome) = app
+        .post(
+            "/ValueSet/$validate-code",
+            infer((0..20).map(unknown).collect()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{outcome}");
+    assert!(issues(&outcome)[0].4.contains(&unknown(0)), "{outcome}");
+
+    // One code system named many times is one code system.
+    let (status, outcome) = app
+        .post("/ValueSet/$validate-code", infer(vec![unknown(7); 500]))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{outcome}");
+    assert!(issues(&outcome)[0].4.contains(&unknown(7)), "{outcome}");
+}
+
+macro_rules! on_both_stores {
+    ($($contract:ident => $sqlite:ident, $postgres:ident;)*) => {$(
+        #[cfg(feature = "sqlite")]
+        #[tokio::test]
+        async fn $sqlite() {
+            $contract(App::Sqlite(common::TestApp::with_resource_store())).await;
+        }
+
+        #[cfg(feature = "postgres")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $postgres() {
+            // A database of its own: what is refused is known store-wide.
+            $contract(App::Postgres(common::TestAppPg::new_isolated().await)).await;
+        }
+    )*};
+}
+
+on_both_stores! {
+    assert_invalid_regex_is_named => invalid_regex_is_named_sqlite, invalid_regex_is_named_postgres;
+    assert_circular_references_are_refused => circular_references_are_refused_sqlite, circular_references_are_refused_postgres;
+    assert_lookup_returns_what_is_asked_for => lookup_returns_what_is_asked_for_sqlite, lookup_returns_what_is_asked_for_postgres;
+    assert_supplement_with_code_system_url_is_refused => supplement_with_code_system_url_is_refused_sqlite, supplement_with_code_system_url_is_refused_postgres;
+    assert_no_known_display_is_reported => no_known_display_is_reported_sqlite, no_known_display_is_reported_postgres;
+    assert_draft_is_relative_to_the_value_set => draft_is_relative_to_the_value_set_sqlite, draft_is_relative_to_the_value_set_postgres;
+    assert_unknown_system_is_not_guessed_around => unknown_system_is_not_guessed_around_sqlite, unknown_system_is_not_guessed_around_postgres;
+    assert_infer_system_lookups_are_bounded => infer_system_lookups_are_bounded_sqlite, infer_system_lookups_are_bounded_postgres;
+}

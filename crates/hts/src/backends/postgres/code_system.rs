@@ -200,6 +200,11 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 }
             }
         }
+        // Read before `property` narrows what is returned: a concept that
+        // is not selectable is always reported as such.
+        let not_selectable = properties
+            .iter()
+            .any(|p| p.code == "notSelectable" && p.value == "true");
         properties.retain(|p| requested.wants(&p.code));
         properties.extend(synthesised);
 
@@ -266,6 +271,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             definition,
             properties,
             designations,
+            not_selectable,
         };
         // Populate the response cache so the warm path can return it directly.
         if let Some(k) = cache_key {

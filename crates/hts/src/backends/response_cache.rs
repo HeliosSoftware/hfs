@@ -192,6 +192,7 @@ mod tests {
                 description: None,
             }],
             designations: vec![],
+            not_selectable: false,
         })
     }
 

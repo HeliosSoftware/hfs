@@ -558,7 +558,7 @@ macro_rules! scenarios {
                 assert_eq!(body["issue"][0]["code"], "processing", "{body}");
                 let text = body["issue"][0]["details"]["text"].as_str().unwrap();
                 assert!(
-                    text.starts_with("Cyclic reference detected when excluding #loop via [#loop"),
+                    text.starts_with("Cyclic reference detected between ValueSets: ["),
                     "{text}"
                 );
             }

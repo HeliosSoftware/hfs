@@ -2278,8 +2278,12 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             // parameter — never substituted into the not-in-vs message text
             // so the IG message stays "code 'system#code' was not found"
             // (without a parenthetical display).
-            let echo_display_lookup: Option<String> = if req.display.is_some()
-                || code_unknown_in_cs
+            //
+            // A display the caller supplied is not echoed for a code that is
+            // not in the value set: it has not been checked, so the code
+            // system's display is looked up for that case as well.
+            let echo_display_lookup: Option<String> = if code_unknown_in_cs
+                || (found.is_some() && req.display.is_some())
             {
                 None
             } else if let (Some(sys), Some(ver)) =
@@ -2289,6 +2293,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             } else {
                 None
             };
+            let unchecked_display =
+                found.is_none() && !code_unknown_in_cs && req.display.is_some();
             let mut response = finish_validate_code_response(
                 found,
                 &req.code,
@@ -2310,6 +2316,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             )?;
             if inactive_in_cs && !left_out_as_inactive {
                 crate::backends::forget_not_active_rule(&mut response);
+            }
+            if unchecked_display {
+                response.display = echo_display_lookup;
             }
             Ok(response)
             };
@@ -3226,16 +3235,9 @@ struct InlineResolutionContext<'a> {
     /// Work done for the whole request; see [`ExpansionBudget`].
     budget: Rc<RefCell<ExpansionBudget>>,
     visited: std::collections::BTreeSet<Rc<str>>,
-    /// State carried while resolving an `exclude.valueSet[]` reference.
-    /// `Some((origin, chain))` once an exclude resolution has started:
-    /// `origin` is the URL the caller asked to exclude (target of the
-    /// outermost `exclude.valueSet[]` ref) and `chain` records the
-    /// in-order list of URLs traversed since then.  When a cycle is
-    /// detected anywhere inside this resolution we surface the failure
-    /// as a `VsInvalid` error matching the FHIR IG `big/expand-circle`
-    /// `VALUESET_CIRCULAR_REFERENCE` outcome instead of swallowing it
-    /// as a warning.  `None` outside any exclude path.
-    exclude_chain: Option<(Rc<str>, Vec<Rc<str>>)>,
+    /// The references followed to get here, in order, for the message of
+    /// a circular reference.
+    chain: Vec<Rc<str>>,
     /// `Some` while a code is being validated: a clause that pins a code
     /// system version nobody has loaded then contributes no codes and adds
     /// its `system|version` here, instead of failing the whole walk as it
@@ -3390,10 +3392,6 @@ fn compute_expansion_with_ctx(
 
 /// Expand the `valueSet[]` references of one include or exclude clause, reusing
 /// what `memo` holds. Each different reference gives one expansion, in order.
-///
-/// `excluding` starts an exclude chain, so that a cycle met below becomes an
-/// error with the path that led to it instead of a warning.
-#[allow(clippy::too_many_arguments)]
 fn expand_clause_refs<'r>(
     backend: &SqliteTerminologyBackend,
     conn: &Connection,
@@ -3402,25 +3400,13 @@ fn expand_clause_refs<'r>(
     depth: u8,
     ctx: &InlineResolutionContext<'_>,
     memo: &mut RefMemo<'r>,
-    excluding: bool,
 ) -> Result<Vec<Arc<RefExpansion>>, HtsError> {
     for ref_url in memo.missing(clause) {
         super::request_scope::check()?;
         ctx.budget.borrow_mut().charge_reference()?;
-        let mut ref_ctx = ctx.clone();
-        if excluding && ref_ctx.exclude_chain.is_none() {
-            // The origin is the URL the caller asked to exclude.
-            ref_ctx.exclude_chain = Some((Rc::from(ref_url), Vec::new()));
-        }
         let mut expansion = RefExpansion::default();
-        expansion.codes = resolve_vs_reference(
-            backend,
-            conn,
-            ref_url,
-            &mut expansion.warnings,
-            depth,
-            &ref_ctx,
-        )?;
+        expansion.codes =
+            resolve_vs_reference(backend, conn, ref_url, &mut expansion.warnings, depth, ctx)?;
         memo.store(ref_url, expansion);
     }
     memo.use_clause(clause, &mut ctx.budget.borrow_mut(), warnings)
@@ -3431,8 +3417,8 @@ fn expand_clause_refs<'r>(
 /// `tx-resource` map, and finally the local `value_sets` table.
 ///
 /// The visited-URL set guards against cycles (e.g. `vsA` references `vsB`
-/// which references `vsA`); a re-entry pushes a `vs-invalid` warning instead
-/// of recursing.
+/// which references `vsA`); a re-entry is an
+/// [`HtsError::CyclicValueSet`].
 fn resolve_vs_reference(
     backend: &SqliteTerminologyBackend,
     conn: &Connection,
@@ -3442,39 +3428,17 @@ fn resolve_vs_reference(
     ctx: &InlineResolutionContext<'_>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     if ctx.visited.contains(ref_url) {
-        // When the cycle is detected while resolving an `exclude.valueSet[]`
-        // reference, the FHIR IG `big/expand-circle` outcome fixture expects a
-        // hard 4xx error (issue.code=processing, message-id
-        // VALUESET_CIRCULAR_REFERENCE) rather than a silent warning. Honour
-        // that contract here and surface a typed error with the chain that
-        // led to the cycle so the operations layer can include it in the
-        // OperationOutcome diagnostics.
-        if let Some((origin, chain)) = ctx.exclude_chain.as_ref() {
-            // Build the chain string: the URLs traversed since the exclude
-            // resolution started, plus the current ref_url that closed the
-            // loop.  Format mirrors the FHIR IG `big/expand-circle` outcome:
-            // "Cyclic reference detected when excluding <origin> via [a, b]".
-            let mut full_chain: Vec<&str> = chain.iter().map(|url| &**url).collect();
-            full_chain.push(ref_url);
-            let chain_str = full_chain.join(", ");
-            return Err(HtsError::CyclicValueSet(format!(
-                "Cyclic reference detected when excluding {origin} via [{chain_str}]"
-            )));
-        }
-        warnings.push(format!(
-            "Cyclic ValueSet reference detected for {ref_url}; excluded from expansion (vs-invalid)"
-        ));
-        return Ok(vec![]);
+        // Value sets that import or exclude each other define nothing: the
+        // request is refused, whichever kind of reference closes the loop.
+        let mut chain: Vec<&str> = ctx.chain.iter().map(|url| &**url).collect();
+        chain.push(ref_url);
+        return Err(HtsError::circular_reference(&chain));
     }
 
     let mut child_ctx = ctx.clone();
     let ref_shared: Rc<str> = Rc::from(ref_url);
     child_ctx.visited.insert(Rc::clone(&ref_shared));
-    // Extend the exclude chain (if any) so a downstream cycle detected during
-    // a deeper recursion can report the full path it traversed.
-    if let Some((_, chain)) = child_ctx.exclude_chain.as_mut() {
-        chain.push(ref_shared);
-    }
+    child_ctx.chain.push(ref_shared);
 
     if let Some(compose_str) = ctx.lookup_compose(ref_url) {
         return compute_expansion_depth_inner(
@@ -3772,7 +3736,7 @@ fn expand_includes_per_clause(
             let mut first_ref_seen: HashSet<(String, String)> = HashSet::new();
 
             let expansions =
-                expand_clause_refs(backend, conn, inc, warnings, depth, ctx, &mut memo, false)?;
+                expand_clause_refs(backend, conn, inc, warnings, depth, ctx, &mut memo)?;
             for (idx, expansion) in expansions.iter().enumerate() {
                 let mut set: HashSet<(String, String)> = HashSet::new();
                 for c in &expansion.codes {
@@ -4127,7 +4091,7 @@ fn build_exclude_sets(
             }
             let mut ref_sets: Vec<HashSet<(String, String)>> = Vec::new();
             let expansions =
-                expand_clause_refs(backend, conn, exc, warnings, depth, ctx, &mut memo, true)?;
+                expand_clause_refs(backend, conn, exc, warnings, depth, ctx, &mut memo)?;
             for resolved in &expansions {
                 let mut set = HashSet::new();
                 for c in &resolved.codes {
@@ -14288,9 +14252,9 @@ mod tests {
             ]
         });
 
-        // Returns Ok rather than hanging. The non-cyclic include still
-        // resolves so the response is non-empty.
-        let resp = b
+        // Refused rather than hanging, with the references in the order
+        // they were followed.
+        let err = b
             .expand(
                 &ctx(),
                 ExpandRequest {
@@ -14299,15 +14263,14 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap_err();
 
-        let codes: Vec<&str> = resp.contains.iter().map(|c| c.code.as_str()).collect();
-        assert!(codes.contains(&"code1"));
-        assert!(
-            resp.warnings.iter().any(|w| w.contains("Cyclic")),
-            "expected a vs-invalid cycle warning, got {:?}",
-            resp.warnings
-        );
+        match err {
+            HtsError::CyclicValueSet(message) => {
+                assert!(message.contains("#a, #b, #a"), "{message}");
+            }
+            other => panic!("expected a circular reference, got {other:?}"),
+        }
     }
 
     /// `compose.exclude[].valueSet[]` intersected with explicit codes —

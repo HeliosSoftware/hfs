@@ -1891,6 +1891,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             None
         };
 
+        let unchecked_display = found.is_none() && !code_unknown_in_cs && req.display.is_some();
         let mut response = finish_validate_code_response(
             found,
             &req.code,
@@ -1912,6 +1913,11 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         )?;
         if inactive_in_cs && !left_out_as_inactive {
             crate::backends::forget_not_active_rule(&mut response);
+        }
+        // A display the caller supplied is not echoed for a code that is not
+        // in the value set: it has not been checked.
+        if unchecked_display {
+            response.display = cs_display_lookup;
         }
         Ok(response)
     }
@@ -2400,6 +2406,7 @@ async fn compute_expansion_with_contained(
     }
     let mut walk = ExpansionWalk {
         visited: HashSet::new(),
+        chain: Vec::new(),
         budget: ExpansionBudget::with_limit(load_limit),
         unknown_cs_versions: None,
     };
@@ -2429,6 +2436,7 @@ async fn compute_expansion_for_validation(
     let none: HashMap<String, String> = HashMap::new();
     let mut walk = ExpansionWalk {
         visited: HashSet::new(),
+        chain: Vec::new(),
         budget: ExpansionBudget::with_limit(load_limit),
         unknown_cs_versions: Some(Vec::new()),
     };
@@ -2450,6 +2458,9 @@ async fn compute_expansion_for_validation(
 struct ExpansionWalk {
     /// References being expanded, for cycle detection.
     visited: HashSet<String>,
+    /// The same references in the order they were followed, for the message
+    /// of a circular reference.
+    chain: Vec<String>,
     /// Work done for the whole request.
     budget: ExpansionBudget,
     /// `Some` while a code is being validated: a clause that pins a code
@@ -3199,11 +3210,12 @@ async fn pg_resolve_vs_reference(
     contained: &HashMap<&str, &serde_json::Value>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     if walk.visited.contains(ref_url) {
-        return Err(HtsError::CyclicValueSet(format!(
-            "Cyclic reference detected when excluding {ref_url} via [{ref_url}]"
-        )));
+        let mut chain: Vec<&str> = walk.chain.iter().map(String::as_str).collect();
+        chain.push(ref_url);
+        return Err(HtsError::circular_reference(&chain));
     }
     walk.visited.insert(ref_url.to_owned());
+    walk.chain.push(ref_url.to_owned());
 
     if let Some(id) = ref_url.strip_prefix('#') {
         // Look up the matching contained ValueSet and recurse into its
@@ -3233,6 +3245,7 @@ async fn pg_resolve_vs_reference(
             Ok(vec![])
         };
         walk.visited.remove(ref_url);
+        walk.chain.pop();
         return result;
     }
 
@@ -3268,6 +3281,7 @@ async fn pg_resolve_vs_reference(
         )
         .await;
         walk.visited.remove(ref_url);
+        walk.chain.pop();
         return result;
     }
 
@@ -3310,6 +3324,7 @@ async fn pg_resolve_vs_reference(
         };
 
     walk.visited.remove(ref_url);
+    walk.chain.pop();
     result
 }
 
