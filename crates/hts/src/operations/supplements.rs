@@ -42,6 +42,28 @@ pub(crate) fn supplement_wrong_version(
     ))
 }
 
+/// Log, once per supplement and process, that a global supplement is left
+/// out and why, so that an operator can tell where its designations went.
+fn warn_unusable_once(info: &SupplementInfo, reason: &HtsError) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    /// Enough for any real set of supplements; past it nothing more is
+    /// remembered, or logged.
+    const REMEMBERED: usize = 1024;
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let Ok(mut seen) = SEEN.get_or_init(Default::default).lock() else {
+        return;
+    };
+    if seen.len() < REMEMBERED && seen.insert(info.supplement_canonical.clone()) {
+        tracing::warn!(
+            supplement = %info.supplement_canonical,
+            code_system = %info.target_url,
+            reason = %reason,
+            "A global supplement is not used"
+        );
+    }
+}
+
 /// The stored global supplements that apply to version `version_in_use` of
 /// `system` and are not already in `have`.
 pub(crate) async fn applicable_global_supplements<B: TerminologyBackend>(
@@ -55,6 +77,16 @@ pub(crate) async fn applicable_global_supplements<B: TerminologyBackend>(
     Ok(all
         .iter()
         .filter(|info| info.applies_to(system, version_in_use))
+        // Nobody asked for a global supplement, so one that cannot be used
+        // (see `SupplementInfo::usable`) is left out instead of failing every
+        // request for its code system. The log says so once.
+        .filter(|info| match info.usable() {
+            Ok(()) => true,
+            Err(reason) => {
+                warn_unusable_once(info, &reason);
+                false
+            }
+        })
         .filter(|info| {
             !have
                 .iter()

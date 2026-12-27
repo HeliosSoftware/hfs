@@ -323,7 +323,10 @@ async fn process_lookup_inner<B: TerminologyBackend>(
     for raw in &supplement_inputs {
         let bare = canonical_url(raw);
         match state.backend().supplement_target(&ctx, bare).await? {
-            Some(info) if info.targets(&system) => applied_supplements.push(info),
+            Some(info) if info.targets(&system) => {
+                info.usable()?;
+                applied_supplements.push(info)
+            }
             _ => return Err(supplement_not_found(bare)),
         }
     }
@@ -520,13 +523,10 @@ async fn process_lookup_inner<B: TerminologyBackend>(
             if global_supplements.contains(info) && !used_global_supplements.contains(&info) {
                 used_global_supplements.push(info);
             }
-            resp.properties
-                .extend(list.iter().cloned().map(|mut property| {
-                    if property.value_type != "Coding" {
-                        property.value_type = "string".into();
-                    }
-                    property
-                }));
+            // The value keeps the type the supplement gives it (a
+            // `valueCode` stays a code), as a property of the code system
+            // itself does.
+            resp.properties.extend(list.iter().cloned());
         }
     }
 

@@ -16,6 +16,7 @@
 pub mod schema;
 
 mod closure_table;
+pub(crate) mod code_case;
 mod code_system;
 pub(crate) mod concept_index_cache;
 mod concept_map;
@@ -601,6 +602,9 @@ impl SqliteTerminologyBackend {
             schema::migrate_concept_closure(&conn).map_err(|e| {
                 HtsError::StorageError(format!("Failed to apply concept closure migration: {e}"))
             })?;
+            schema::ensure_code_case_index(&conn).map_err(|e| {
+                HtsError::StorageError(format!("Failed to create the code case index: {e}"))
+            })?;
             // Drop legacy column-level UNIQUE on code_systems.url so multi-version
             // CodeSystems can share a canonical URL. Idempotent — no-op when the
             // table was already created without that constraint.
@@ -823,6 +827,9 @@ impl SqliteTerminologyBackend {
                 HtsError::StorageError(format!(
                     "Failed to apply in-memory search column migration: {e}"
                 ))
+            })?;
+            schema::ensure_code_case_index(&conn).map_err(|e| {
+                HtsError::StorageError(format!("Failed to create the code case index: {e}"))
             })?;
             schema::migrate_code_systems_drop_url_unique(&mut conn).map_err(|e| {
                 HtsError::StorageError(format!(
@@ -1180,6 +1187,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         // regardless of which resource type was written, and both are cheap.
         invalidate_cs_id_cache();
         invalidate_cs_language_cache();
+        code_case::invalidate_case_cache();
     }
 }
 
