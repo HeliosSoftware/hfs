@@ -17,6 +17,9 @@ use std::sync::LazyLock;
 pub(crate) mod closure;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod code_case;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod expansion_budget;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]

@@ -328,6 +328,12 @@ pub struct SupplementInfo {
     pub target_url: String,
     pub target_version: Option<String>,
     pub supplement_canonical: String,
+    /// Why the supplement cannot be used, when it states a `caseSensitive`
+    /// other than that of the code system it supplements: a supplement has
+    /// the case sensitivity of its code system. `None` for a supplement that
+    /// does not state it, states the same, or whose code system is not
+    /// stored. Set by the backend; see [`Self::usable`].
+    pub case_conflict: Option<String>,
 }
 
 impl SupplementInfo {
@@ -350,6 +356,34 @@ impl SupplementInfo {
                 Some(v) => format!("{supplement_url}|{v}"),
                 None => supplement_url.to_string(),
             },
+            case_conflict: None,
+        }
+    }
+
+    /// Record what the supplement and the code system it supplements state
+    /// for `caseSensitive` (`None` = not stated). The supplement becomes
+    /// unusable when the two disagree.
+    pub fn with_case_sensitivity(
+        mut self,
+        supplement_states: Option<bool>,
+        code_system_states: Option<bool>,
+    ) -> Self {
+        self.case_conflict = crate::backends::code_case::supplement_case_conflict(
+            &self.supplement_canonical,
+            supplement_states,
+            &self.target_url,
+            code_system_states,
+        );
+        self
+    }
+
+    /// Fails for a supplement that must not be used: one that states a
+    /// `caseSensitive` other than that of the code system it supplements
+    /// (`CODESYSTEM_CS_SUPP_CASE_SENSITIVE`, `invalid` / `invalid-data`).
+    pub fn usable(&self) -> Result<(), HtsError> {
+        match &self.case_conflict {
+            Some(text) => Err(HtsError::InvalidData(text.clone())),
+            None => Ok(()),
         }
     }
 

@@ -55,6 +55,10 @@ pub(crate) async fn applicable_global_supplements<B: TerminologyBackend>(
     Ok(all
         .iter()
         .filter(|info| info.applies_to(system, version_in_use))
+        // Nobody asked for a global supplement, so one that cannot be used
+        // (see `SupplementInfo::usable`) is left out instead of failing every
+        // request for its code system.
+        .filter(|info| info.usable().is_ok())
         .filter(|info| {
             !have
                 .iter()

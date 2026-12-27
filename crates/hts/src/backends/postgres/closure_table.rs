@@ -219,8 +219,12 @@ async fn load_ancestors<C: GenericClient>(
     let mut system_ids: HashMap<&str, Option<String>> = HashMap::new();
     let mut budget = AncestorBudget::default();
     let mut concepts = Vec::new();
+    // Whether each code system is not case sensitive, read once per request
+    // and only for a code that has letters and no ancestors.
+    let mut case_insensitive: HashMap<String, bool> = HashMap::new();
     for (system, code) in closure::distinct_concepts(&req.concept) {
-        let ancestors = match kept.ancestors(system, code) {
+        let mut code = code.to_string();
+        let ancestors = match kept.ancestors(system, &code) {
             Some(ancestors) => ancestors,
             None => {
                 let system_id = match system_ids.get(system) {
@@ -232,7 +236,42 @@ async fn load_ancestors<C: GenericClient>(
                     }
                 };
                 match system_id {
-                    Some(system_id) => stored_ancestors(client, &system_id, code).await?,
+                    Some(system_id) => {
+                        let mut ancestors = stored_ancestors(client, &system_id, &code).await?;
+                        // A code without ancestors may be one the code system
+                        // writes in another case, when it is not case
+                        // sensitive: the table then holds the code as the
+                        // code system writes it, which is what the ancestors
+                        // of other concepts name (#4130).
+                        if ancestors.is_empty()
+                            && crate::backends::code_case::can_differ_by_case(&code)
+                        {
+                            let insensitive = match case_insensitive.get(&system_id) {
+                                Some(known) => *known,
+                                None => {
+                                    let read = super::code_case::is_case_insensitive(
+                                        client, None, &system_id,
+                                    )
+                                    .await;
+                                    case_insensitive.insert(system_id.clone(), read);
+                                    read
+                                }
+                            };
+                            if let Some(stored) = super::code_case::spelling_of(
+                                client,
+                                &system_id,
+                                &code,
+                                insensitive,
+                            )
+                            .await?
+                                && stored != code
+                            {
+                                ancestors = stored_ancestors(client, &system_id, &stored).await?;
+                                code = stored;
+                            }
+                        }
+                        ancestors
+                    }
                     None => Vec::new(),
                 }
             }
@@ -240,7 +279,7 @@ async fn load_ancestors<C: GenericClient>(
         budget.charge(ancestors.len())?;
         concepts.push(ConceptAncestors {
             system: system.to_string(),
-            code: code.to_string(),
+            code,
             ancestors,
         });
     }

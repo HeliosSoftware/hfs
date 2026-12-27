@@ -197,6 +197,11 @@ pub(crate) fn build_code_system_resource(
     if let Some(v) = meta.title {
         obj.insert("title".into(), json!(v));
     }
+    // What the code system says about the case of its codes, where that is
+    // known: a CodeSystem that leaves it out is read as not case sensitive.
+    if let Some(case_sensitive) = crate::import::known_case_sensitivity(meta.url) {
+        obj.insert("caseSensitive".into(), json!(case_sensitive));
+    }
     if !concepts.is_empty() {
         obj.insert(
             "concept".into(),
