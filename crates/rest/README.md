@@ -579,8 +579,10 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_INDEX_QUEUE` | `16` | Committed batches each index-during-ingest writer may hold queued. |
 | `HFS_BULK_SUBMIT_INDEX_CONCURRENCY` | `4` | Index-during-ingest writer tasks; a resource always goes to the same writer, so its versions are indexed in order. |
 | `HFS_BULK_SUBMIT_INDEX_COALESCE` | `4` | Queued batches one writer merges into a single write to the secondary. Raising it to `16` measured 34 % slower. |
-| `HFS_BULK_SUBMIT_INDEX_MAX_WAIT` | `30` | Seconds the ingest waits for room in a writer queue; past it the batch is marked unindexed and repaired by the deferred reindex, so a slow secondary never stalls the ingest or its lease. |
+| `HFS_BULK_SUBMIT_INDEX_MAX_WAIT` | `30` | Seconds the ingest waits for room in a writer queue while the secondary accepts no write at all, and the longest one write may take. As long as writes keep completing the ingest waits, so a slow secondary slows it down; past the limit the batch is marked unindexed and repaired by the deferred reindex, so a stalled secondary never blocks the ingest. |
 | `HFS_BULK_SUBMIT_INDEX_PAGE_BYTES` | `33554432` | Most bytes of resource content one write to the secondary carries; a larger coalesced page goes out in several writes, each within its own `HFS_BULK_SUBMIT_INDEX_MAX_WAIT`. `0` = unbounded. Measured (#939): 4 × 1,000 Provenance (~100 KB each) made one 400 MB page that timed out although Elasticsearch applied it. |
+| `HFS_BULK_SUBMIT_INDEX_QUEUE_BYTES` | `67108864` | Most bytes of resource content each index-during-ingest writer holds, queued and being written, before the ingest waits for it; it bounds memory where `HFS_BULK_SUBMIT_INDEX_QUEUE` only counts batches. `0` = unbounded (#1640). |
+| `HFS_BULK_SUBMIT_INDEX_IN_FLIGHT_BYTES` | `33554432` | Most bytes of resource content all writers together have in writes to the secondary at once; it also caps `HFS_BULK_SUBMIT_INDEX_PAGE_BYTES`. A write's `HFS_BULK_SUBMIT_INDEX_MAX_WAIT` starts when it has its share. `0` = unbounded (#1640). |
 | `HFS_BULK_SUBMIT_S3_INGEST_CONCURRENCY` | `64` | S3 only: entries one batch writes at once (serial when the batch repeats an id or `maxErrors` is set). Was `8`; on single-node MinIO 71,704 resources took 87–91 s at `8` and 36–40 s at `64`. Raise it against AWS S3, which is latency-bound. |
 | `HFS_BULK_SUBMIT_DEFER_INDEXING` | `true`; `false` on Elasticsearch composites | Bulk fast-load (#903), the default where the primary owns search. On `*-elasticsearch` modes the default is `false` (index each committed batch into Elasticsearch during the ingest, #1749): the primary extracts nothing there either way, so deferring only moved the whole Elasticsearch write after the ingest as a single-stream rebuild (measured 73 s against 9.8 s on the 72k mix on pg-es). Fast-load itself: ingest without search-index/FTS writes, then rebuild them after each manifest. Compatible automatic requests for one tenant share one active generation and one pending type set (#1087), so manifest overlap does not start concurrent full-type scans. The coordination is process-local and does not include explicit `$reindex`; a restart can still leave stored resources unsearchable until manual repair. See [`crates/hfs/tests/bulk_submit/REINDEX_COORDINATION_BENCHMARK.md`](../hfs/tests/bulk_submit/REINDEX_COORDINATION_BENCHMARK.md) for the exact lifecycle, limits, and PostgreSQL measurement protocol. Which value to run per backend: see [`$bulk-submit` indexing mode per storage backend](#bulk-submit-indexing-mode-per-storage-backend). Set `false` to close the post-publication window at the cost measured by `crates/hfs/tests/bulk_submit/run_defer_indexing_benchmark.sh`. On a composite with Elasticsearch, `false` selects index-during-ingest (#1127): each committed batch reaches the secondary through the `HFS_BULK_SUBMIT_INDEX_*` writers below, and the deferred reindex runs only for types with rejected entries. The former `HFS_BULK_SUBMIT_INDEX_DURING_INGEST` was folded into this switch (#1242); a server started with it set refuses to start and names the replacement. |
 | `HFS_BULK_SUBMIT_LEASE_DURATION` | `60` | Initial manifest lease length, seconds. Must exceed the heartbeat interval. |
@@ -624,7 +626,7 @@ HFS_ELASTICSEARCH_BULK_CONCURRENCY=4     # (4, formerly 1)
 
 The measurements also kept `HFS_ELASTICSEARCH_WRITE_REFRESH=wait_for`, a 200 ms refresh interval (the CI benchmark's value at the time; it uses 50 ms since #2558), `HFS_ELASTICSEARCH_REINDEX_REFRESH=false` for the rebuild and 32-connection database pools; those are the benchmark's own settings, not part of the recipe.
 
-What was measured and did **not** help: raising the Elasticsearch refresh interval from the 200 ms these measurements used to 1 s (about twice as slow with `HFS_ELASTICSEARCH_WRITE_REFRESH=wait_for`, about equal with `false`); a longer index queue with 8 index workers (unstable on `postgres` + Elasticsearch: 18, 132 and 64 s in three runs); and the earlier #941 recipe on `mongodb` + Elasticsearch (40 s). Deferred indexing also exists on Elasticsearch composites (`HFS_BULK_SUBMIT_DEFER_INDEXING=true`), but it is not recommended there. An earlier full-corpus measurement (18.96 M resources, #939) took 1 h 45 min inline against more than 7 h deferred. Leave `HFS_BULK_SUBMIT_INDEX_COALESCE`, `HFS_BULK_SUBMIT_INDEX_MAX_WAIT` and `HFS_BULK_SUBMIT_INDEX_PAGE_BYTES` at their defaults. Plan for about 15 GB of HFS memory while a file of large resources (~100 KB each) is ingested.
+What was measured and did **not** help: raising the Elasticsearch refresh interval from the 200 ms these measurements used to 1 s (about twice as slow with `HFS_ELASTICSEARCH_WRITE_REFRESH=wait_for`, about equal with `false`); a longer index queue with 8 index workers (unstable on `postgres` + Elasticsearch: 18, 132 and 64 s in three runs); and the earlier #941 recipe on `mongodb` + Elasticsearch (40 s). Deferred indexing also exists on Elasticsearch composites (`HFS_BULK_SUBMIT_DEFER_INDEXING=true`), but it is not recommended there. An earlier full-corpus measurement (18.96 M resources, #939) took 1 h 45 min inline against more than 7 h deferred. Leave `HFS_BULK_SUBMIT_INDEX_COALESCE`, `HFS_BULK_SUBMIT_INDEX_MAX_WAIT`, `HFS_BULK_SUBMIT_INDEX_PAGE_BYTES`, `HFS_BULK_SUBMIT_INDEX_QUEUE_BYTES` and `HFS_BULK_SUBMIT_INDEX_IN_FLIGHT_BYTES` at their defaults. Plan for about 11 GB of HFS memory while a file of large resources (~100 KB each) is ingested: before the sink was bounded in bytes (#1640), 6,000 Provenance (623 MB) followed by 18,000 smaller resources peaked at 18 GB in `bulk_submit_bench` on `sqlite` + Elasticsearch with 3,000 resources rejected; with the bounds, 11 GB and none.
 
 Leave `HFS_ELASTICSEARCH_REFRESH_INTERVAL` at its `1s` code default (the benchmark sets a short interval, 50 ms since #2558 and 200 ms before, together with `HFS_ELASTICSEARCH_WRITE_REFRESH=wait_for` in synchronous mode; `1s` with `wait_for` was slower, 46-50 s against 24 s, and `1s` with `false` was about equal to the recipe; the recommendation stands: do not tune it for bulk submit). An earlier version of this block set it to `30s`, but the 1 h 45 min figure above came from a run that also carried other import fixes, so it was never isolated. Measured in isolation (#1749; `pg-es`, PostgreSQL 16, Elasticsearch 8.15.0, 8 CPU / 23 GB, 919,752 resources, 3 runs per value), the interval does not change the import time: `1s` 223 s, `5s` 220 s, `30s` 220 s on average (under 2 % apart, which is within run-to-run noise). It only lowers Elasticsearch's CPU (about 95 % at `1s`, about 40 % at `30s`). A long interval has a cost: with `HFS_ELASTICSEARCH_WRITE_REFRESH=wait_for` every interactive write waits for the next refresh, and the server itself takes about 200 s to start on an empty cluster at `30s`, against 10 s at `1s`, because seeding the search parameters waits for refreshes too. `-1` together with `wait_for` never became ready in 10 minutes (three runs). The measurement at the full 18.96 M-resource scale is still open on #1749. Resources the index rejects under load are marked unindexed and rebuilt one by one when the manifest completes. They are stored, so the completion manifest lists them in its `outcome` file as `warning`s (`incomplete`, "HFS starts a reindex that rebuilds its search index entries once the manifest completes; no manual $reindex is needed"), not as errors, and they are not counted in `failed_entries`; only a server without an automatic reindex reports them as `error`s asking for `POST /{type}/$reindex` (#1666). The warning points at `GET /$reindex-status/{job_id}` to follow that repair; the job id is in the `deferred reindex generation started` log line. Only if no such job started is a manual `POST /{type}/$reindex` needed. The log says `rebuilding search index entries for the resources the index rejected during ingest`, or `indexed every resource during ingest; no deferred reindex needed` when there were none.
 
@@ -1216,9 +1218,11 @@ limits keep their defaults; the values and the reasons are documented on
 not affected.
 
 The rows read from one such statement (the query's own, and each SQL View the
-embedded engine runs) may hold at most 256 MiB of values in total
-(`MAX_SQL_RESULT_BYTES`, not configurable). Text counts its bytes, a BLOB the
-bytes of its base64 form, a number 8 bytes. A result past it is a `422` that
+embedded engine runs) may hold at most 256 MiB in total
+(`MAX_SQL_RESULT_BYTES`, not configurable). Every cell counts 72 bytes, a NULL
+and a number included; text adds its bytes and a BLOB the bytes of its base64
+form. A result of NULLs or numbers so ends at about 3.7 million cells, 37
+columns at the default 100,000 rows. A result past it is a `422` that
 names the limit (`result exceeds the limit of 268435456 bytes of values for one
 SQL statement`); unlike the row limit it does not cut the result. This bounds
 what the server buffers of a result. It does not bound what SQLite holds while
@@ -1445,7 +1449,7 @@ search entry and the same search at `GET [base]/[type]?…`.
 | `HEAD` | 405 | `not-supported` |
 | `ifMatch` precondition failed | 412 | `conflict` |
 | write validation failed | 422 | the validator's own issues |
-| `request.url` names an operation (`$lookup`, `[type]/$expand`, `[type]/[id]/$everything`, …), on any method | 501 | `not-supported` |
+| `request.url` names an operation a Bundle entry does not run (`$lookup`, `[type]/$expand`, `[type]/[id]/$purge`, …; see [Operation entries](#operation-entries)), on any method | 501 | `not-supported` |
 | `Binary` JSON Patch in an R4/R4B bundle | 501 | `not-supported` |
 | storage error | per class | `deleted`, `conflict`, `multiple-matches`, `transient`, `timeout`, `exception`, … |
 
@@ -1593,16 +1597,96 @@ them, from the same thing each handler checks before answering `501` (#3015):
   and a bulk-submit job store is wired (not on S3 in `bucket-per-tenant` mode
   without `HFS_S3_SYSTEM_BUCKET`);
 - Patient `everything`: where the storage searches, as for `search-type`;
+- CodeSystem `lookup`, `validate-code` and `subsumes`, ValueSet `expand` and
+  `validate-code`, ConceptMap `translate`: where `HFS_TERMINOLOGY_SERVER` is set
+  (#4230). The terminology server itself is not asked what it supports;
 - `sql-run`: where a SOF runner is wired, that is where `HFS_SOF_ENABLED` is on,
   and `sql-export` where its export controller is; `reindex` where there is an
   index to rebuild.
+
+### Terminology Operations
+
+HFS evaluates no terminology itself. It forwards these operations to the
+terminology server set in `HFS_TERMINOLOGY_SERVER` (HTS, or any FHIR terminology
+server) and answers with that server's answer (#4230):
+
+| Route (`GET` and `POST`) | Forwarded to | Scope |
+|---|---|---|
+| `CodeSystem/$lookup`, `CodeSystem/$validate-code`, `CodeSystem/$subsumes` | the same URL | search on `CodeSystem` |
+| `ValueSet/$expand`, `ValueSet/$validate-code` | the same URL | search on `ValueSet` |
+| `ConceptMap/$translate` | the same URL | search on `ConceptMap` |
+| `ValueSet/$lookup` | `CodeSystem/$lookup` | search on `CodeSystem` |
+| `ValueSet/[id]/$expand`, `ValueSet/[id]/$validate-code` | the type-level URL, with the ValueSet stored in HFS as the `valueSet` parameter | read on `ValueSet` |
+
+- `ValueSet/$lookup` is not a FHIR operation, but the specification's own example
+  transaction uses it, so it is accepted as another name for
+  `CodeSystem/$lookup`. `/metadata` does not list it.
+- A type-level request is answered from the terminology server's content only: a
+  ValueSet stored in HFS alone is not found by `ValueSet/$expand?url=…`. Use the
+  instance-level form, which sends it along. The code systems it refers to must
+  still be known to the terminology server. `url`, `valueSet` and
+  `valueSetVersion` are refused there with `400`.
+- The other instance-level forms (`CodeSystem/[id]/$…`, `ConceptMap/[id]/$translate`)
+  and `$closure` are not served.
+- The terminology server is one for all tenants, and receives the operation's
+  inputs and the `Accept-Language` header. The caller's credentials and tenant are
+  not sent. A `patient/` scope does not reach these operations.
+- `POST` takes a `Parameters` body or none; parameters in the URL are added to it.
+- The answer is in the FHIR version the terminology server speaks, in the format
+  the client asked for.
+
+| Terminology server | HFS answers |
+|---|---|
+| not configured | `501 not-supported`, naming `HFS_TERMINOLOGY_SERVER` |
+| `400`, `404`, `409`, `410`, `422`, `501` | the same status, with the issues of its OperationOutcome |
+| unreachable, no answer in 30 seconds, `429`, `503`, `504` | `503`, with `Retry-After` |
+| any other status, a redirect to another origin, or a body that is not the operation's answer | `502`; the body is not passed on |
+| a body over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` | `422 too-costly` |
+
+### Operation Entries
+
+A `batch` or `transaction` entry may invoke these operations (#868). They run
+through the same code as the direct request, with the same inputs, scopes and
+limits:
+
+| Entry | Inputs |
+|---|---|
+| `POST [type]/$validate`, `POST [type]/[id]/$validate` | the entry's `resource` (the resource itself, or a `Parameters`), and `mode` / `profile` in the URL |
+| `GET [type]/[id]/$validate` | the stored resource; `mode` / `profile` in the URL |
+| `GET`/`POST Patient/$everything`, `GET`/`POST Patient/[id]/$everything` | the URL's query and, on `POST`, a `Parameters` in the entry's `resource` |
+| the [terminology operations](#terminology-operations), `GET`/`POST` | the URL's query and, on `POST`, a `Parameters` in the entry's `resource` |
+
+The entry answers `200` with the operation's result as its `resource`: an
+`OperationOutcome` for `$validate`, also when the resource is invalid, a
+`searchset` Bundle for `$everything`, and the terminology server's answer for a
+terminology operation.
+
+- In a `batch`, a refused operation is that entry's own outcome.
+- In a `transaction`, missing scope or unusable inputs fail the whole bundle
+  before anything is written. The operation itself runs after the commit, as
+  searches do, so it sees what the bundle wrote; a failure at that point (a
+  missing patient, say) is the entry's own outcome, because the writes have
+  committed.
+- A type-level terminology operation in a `transaction` is the exception. Its
+  answer cannot depend on what the bundle writes, so it runs before anything is
+  written, and its failure fails the whole bundle, naming the entry. The
+  instance-level forms read a stored ValueSet and run after the commit.
+- The Bundle request's `Accept-Language` is not applied to a terminology entry;
+  use the `displayLanguage` parameter.
+
+Any other operation URL (`POST ConceptMap/$closure`, `GET Patient/123/$meta`,
+`POST $diff`) is refused with `501 not-supported`,
+naming the operation and the entry's index: as that entry's outcome in a `batch`,
+and as the whole bundle's error in a `transaction`. An absolute URL and a
+percent-encoded `%24` are read as the same operation. A `$` in the query string
+is not an operation, and a `$` in a segment before the last is a `400 value`.
 
 ### Current Limitations
 
 The following FHIR transaction features are not yet implemented:
 - **Conditional reference resolution in batches** - a `transaction` resolves references like `Patient?identifier=12345` in its resources (#459): one match rewrites the reference to `Type/id`, and zero or several fail the bundle. A `batch` leaves them as written
 - **HEAD entries** - refused with `405 not-supported`. `HEAD` is a legal `http-verb` code and is served on the instance-read route, but not inside a Bundle
-- **Operation entries** - an entry whose `request.url` ends in an operation (`POST ValueSet/$lookup`, `GET Patient/123/$everything`, `GET ValueSet/$expand?…`, `POST $diff`) is not dispatched. It is refused with `501 not-supported`, naming the operation and the entry's index and saying to invoke it directly against the REST API: as that entry's own outcome in a `batch` (its siblings still run), and as the whole bundle's error in a `transaction` (nothing is applied). This holds for every method, for absolute URLs and for a percent-encoded `%24`; a `$` in the query string is not an operation, and a `$` in a segment before the last is a `400 value`. Dispatching the operations the server implements (`$validate`, `$everything`, the terminology operations) from entries is tracked in #868. Before #868, a `GET` entry of this shape answered `200` with the first two path segments read as a resource (`GET Patient/123/$everything` returned `Patient/123`), and a `POST` entry was refused as an unknown resource type
+- **Operation entries** - only `$validate`, `Patient/$everything` and the terminology operations run from an entry; every other operation is refused with `501 not-supported` (see [Operation entries](#operation-entries))
 - **Prefer header** - `return=minimal` and `return=OperationOutcome` not honored
 - **Duplicate detection** - Same resource appearing twice in a transaction is not detected
 - **Transaction entry failures after dispatch** - a transaction entry that fails once the backend is executing it is still collapsed to `400 processing`, with the real status stringified into the message (`Entry failed with status 404`). The backends discard the entry result at their `status >= 400` guard and return `TransactionError::BundleError`, which carries neither. Tracked separately; the per-entry codes above are the `batch` arm and the transaction refusals raised *before* dispatch

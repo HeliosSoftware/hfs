@@ -93,6 +93,8 @@ pub struct PostgresTransaction {
     /// The `search_index` layout, so writes in this transaction take the same
     /// composite shape the read path will look for.
     index_layout: super::schema::IndexLayout,
+    /// The backend's composite row limit (`HFS_PG_MAX_COMPOSITE_ROWS`).
+    max_composite_rows: usize,
     /// The FHIR version writes in this transaction are stamped with.
     fhir_version: FhirVersion,
     /// Resource types whose resources were created or updated in this
@@ -540,6 +542,7 @@ impl PostgresTransaction {
                 .fhir_version
                 .unwrap_or(backend.config().fhir_version),
             index_layout: backend.index_layout(),
+            max_composite_rows: backend.max_composite_rows(),
             deferred_dirty: HashMap::new(),
             pending: Vec::new(),
             pending_index_rows: 0,
@@ -716,6 +719,7 @@ impl PostgresTransaction {
             resource_id,
             last_updated,
             self.index_layout,
+            self.max_composite_rows,
             values,
         );
         for contained in self.search_extractor.extract_contained(resource) {
@@ -1453,6 +1457,7 @@ impl Transaction for PostgresTransaction {
                     &id,
                     now,
                     self.index_layout,
+                    self.max_composite_rows,
                     values,
                 );
                 for contained in self.search_extractor.extract_contained(&data) {

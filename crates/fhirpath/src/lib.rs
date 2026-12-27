@@ -330,6 +330,7 @@ pub use work_budget::{
 /// Why [`evaluate_expression_typed`] failed. Its `Display` text is exactly the `String`
 /// [`evaluate_expression`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExpressionError {
     /// The expression did not parse; the message [`parse_expression`] returned.
     Parse(String),
@@ -460,24 +461,11 @@ pub fn evaluate_expression(
 /// feed untrusted text through here never approach it.
 pub const MAX_NESTING_DEPTH: usize = 100;
 
-/// Nesting depth parsed on the caller's thread rather than on a dedicated one.
-/// Real FHIRPath expressions nest at most two or three deep (measured across
-/// the bundled spec search parameters; the `dom-3` invariant of every
-/// DomainResource nests five), so this path covers all of them.
+/// Nesting depth safe to parse inline on any thread HFS runs on, including a
+/// 2 MB tokio worker in a debug build. Real FHIRPath expressions nest at most
+/// two or three deep (measured across the bundled spec search parameters), so
+/// the inline fast path covers all of them.
 const INLINE_PARSE_DEPTH: usize = 6;
-
-/// Stack one parse is given per nesting level, plus one level of margin: see
-/// [`inline_parse_stack_bytes`]. Measured on a bare thread in an unoptimized
-/// build, a parse needs about 80 KiB plus 240 KiB per level (320 KiB at depth
-/// 0, 1.5 MiB for `dom-3`, 1.75 MiB at depth 6), which alone does not fit what
-/// a request handler leaves of a 2 MiB thread.
-const INLINE_PARSE_BYTES_PER_LEVEL: usize = 320 * 1024;
-
-/// Stack an inline parse at `depth` must find free, and the size of the
-/// segment it is moved to when the caller has less left.
-fn inline_parse_stack_bytes(depth: usize) -> usize {
-    (depth + 2) * INLINE_PARSE_BYTES_PER_LEVEL
-}
 
 /// Stack for the off-thread parse of a deeply — but legally, within
 /// [`MAX_NESTING_DEPTH`] — nested expression. 32 MB parses depth 100 in a
@@ -854,18 +842,29 @@ fn check_chain_depth(depth: usize) -> Result<(), String> {
     }
 }
 
-/// Runs `parse` on the caller's thread when `depth` is shallow, moving it to a
-/// new stack segment when the caller has too little stack left, or on a
-/// dedicated large-stack thread when it is deeper, so no expression can
-/// overflow the caller's (possibly 2 MB) stack. Depth past [`MAX_NESTING_DEPTH`] is the
+/// Stack left below which a shallow parse moves to a new segment. In an
+/// unoptimized build one parser frame takes over 200 KiB and a short expression
+/// over 1 MiB, more than an async handler may have left on a 2 MiB worker. The
+/// parser's own check starts at 64 KiB left, which one such frame steps over.
+const INLINE_PARSE_RED_ZONE_BYTES: usize = 1536 * 1024;
+
+/// Size of that segment.
+const INLINE_PARSE_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Runs `parse` inline when `depth` is shallow, or on a dedicated large-stack
+/// thread when it is deeper, so a deeply nested expression cannot overflow the
+/// caller's (possibly 2 MB) stack. Depth past [`MAX_NESTING_DEPTH`] is the
 /// caller's to reject before calling this. The recursive-descent parser's
 /// stack use grows with nesting; before this guard a few-thousand-deep column
 /// path in a ViewDefinition overflowed the tokio worker and aborted the whole
 /// process, which a stack overflow gives no chance to unwind.
 fn run_parse<T: Send>(depth: usize, parse: impl FnOnce() -> T + Send) -> T {
     if depth <= INLINE_PARSE_DEPTH {
-        let stack_bytes = inline_parse_stack_bytes(depth);
-        return stacker::maybe_grow(stack_bytes, stack_bytes, parse);
+        return stacker::maybe_grow(
+            INLINE_PARSE_RED_ZONE_BYTES,
+            INLINE_PARSE_SEGMENT_BYTES,
+            parse,
+        );
     }
     std::thread::scope(|scope| {
         std::thread::Builder::new()

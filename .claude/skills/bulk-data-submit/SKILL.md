@@ -94,8 +94,10 @@ status-only kick-off (no `manifestUrl`) they have nothing to attach to and are i
 | `HFS_BULK_SUBMIT_INDEX_QUEUE` | `16` | Committed batches each index-during-ingest writer may hold queued. Measured: a queue of `32` on top of coalesce `16` made ingest a further 65 % slower |
 | `HFS_BULK_SUBMIT_INDEX_CONCURRENCY` | `4` | Index-during-ingest writer tasks. A resource always goes to the same writer, chosen by a hash of type and id, so its versions reach the secondary in order |
 | `HFS_BULK_SUBMIT_INDEX_COALESCE` | `4` | Queued batches one writer merges into a single write to the secondary. Measured: `16` made ingest 34 % slower |
-| `HFS_BULK_SUBMIT_INDEX_MAX_WAIT` | `30` | Seconds the ingest waits for room in a writer's queue. Past it the batch is marked unindexed and left to the deferred reindex, so a slow secondary never stalls the writer or starves the lease |
+| `HFS_BULK_SUBMIT_INDEX_MAX_WAIT` | `30` | Seconds the ingest waits for room in a writer's queue while the secondary accepts no write at all, and the longest one write may take. While writes keep completing the ingest waits (backpressure, #1640); past the limit the batch is marked unindexed and left to the deferred reindex |
 | `HFS_BULK_SUBMIT_INDEX_PAGE_BYTES` | `33554432` | Most bytes of resource content one write to the secondary carries; a larger page goes out in several writes, each within its own `INDEX_MAX_WAIT`. `0` = unbounded (#939) |
+| `HFS_BULK_SUBMIT_INDEX_QUEUE_BYTES` | `67108864` | Most bytes of resource content each index-during-ingest writer holds, queued and being written, before the ingest waits for it; it bounds memory where `HFS_BULK_SUBMIT_INDEX_QUEUE` only counts batches. `0` = unbounded (#1640) |
+| `HFS_BULK_SUBMIT_INDEX_IN_FLIGHT_BYTES` | `33554432` | Most bytes of resource content all writers together have in writes to the secondary at once; it also caps `HFS_BULK_SUBMIT_INDEX_PAGE_BYTES`. A write's `HFS_BULK_SUBMIT_INDEX_MAX_WAIT` starts when it has its share. `0` = unbounded (#1640) |
 | `HFS_BULK_SUBMIT_S3_INGEST_CONCURRENCY` | `64` | S3 only: entries one batch writes at once (serial when the batch repeats an id or `max_errors` > 0). Was `8`: 71,704 resources on single-node MinIO 87–91 s at `8`, 36–40 s at `64`. Raise it for AWS S3 (latency-bound) |
 | `HFS_MONGODB_BULK_INGEST_INDEX_CONCURRENCY` | `4` | MongoDB inline indexing only: concurrent `search_index` inserts per batch. 71,704 resources: 31.4 s before the parallel batch path, 13.3 s at `4`, 21.5 s at `1`, ~12 s at `8` |
 | `HFS_BULK_SUBMIT_DEFER_INDEXING` | `true`; `false` on `*-elasticsearch` modes | Default `false` on Elasticsearch composites since #1749 (index each committed batch during the ingest; the deferred reindex repairs only what the sink rejected). Where the primary owns search: bulk fast-load (#903): ingest without search-index/FTS writes, then rebuild with an automatic per-type reindex when each manifest finishes. Default since #946; honoured on MongoDB only since #1000, where it was silently inert. Read once at startup, not per submission. A restart before that rebuild lands leaves the data stored but unsearchable until startup re-fires it (#1125; SQLite, PostgreSQL and MongoDB job stores, not S3 — #1283); set `false` to close that window — see Ingest performance. On a composite with Elasticsearch, `false` selects index-during-ingest (#1127) through the `HFS_BULK_SUBMIT_INDEX_*` writers below; the former `HFS_BULK_SUBMIT_INDEX_DURING_INGEST` was folded into this switch (#1242) and a server started with it refuses to start, naming the replacement |
@@ -396,11 +398,16 @@ off, the job store wraps the primary in an indexing sink instead:
   bounded queues (`_INDEX_QUEUE`). Each resource is routed by a hash of its
   type and id, so a late duplicate cannot overwrite a newer version. A writer
   merges up to `_INDEX_COALESCE` queued batches into one `_bulk` write.
-- Handing a batch over waits at most `_INDEX_MAX_WAIT`. Past that, and for
-  anything the secondary rejects, the entries are marked unindexed
-  (`processing-error`, `incomplete`) and the ingest moves on. A slow or
-  saturated secondary degrades to unindexed entries; it never blocks the
-  writer, and so never starves the lease.
+- Memory and load are bounded in bytes too (#1640): each writer holds at most
+  `_INDEX_QUEUE_BYTES` of content, and all writers together have at most
+  `_INDEX_IN_FLIGHT_BYTES` in writes at once. A write's `_INDEX_MAX_WAIT`
+  starts only when it has its share of that budget.
+- Handing a batch over waits as long as the secondary keeps accepting writes,
+  so a slow secondary slows the ingest down. Once none completed for
+  `_INDEX_MAX_WAIT`, and for anything the secondary rejects, the entries are
+  marked unindexed (`processing-error`, `incomplete`) and the ingest moves on.
+  The wait holds no database transaction, and the lease is renewed by its own
+  task.
 - How those entries are reported depends on whether the worker has a
   deferred reindex hook (#1666). With one (the server's normal wiring), the
   OperationOutcome is a `warning` saying HFS starts a reindex that rebuilds

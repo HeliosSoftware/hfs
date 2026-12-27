@@ -80,6 +80,65 @@ fn lookup_cache_key(req: &LookupRequest) -> Option<String> {
     ))
 }
 
+/// The `abstract` / `inactive` flags of `codes` in the code system `system_url`.
+/// Codes with neither flag are absent from the map. One statement, whatever
+/// the number of codes.
+pub(super) async fn expansion_flags_for_codes(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    codes: &[String],
+) -> Result<std::collections::HashMap<String, ConceptExpansionFlags>, HtsError> {
+    if codes.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    // Per FHIR concept-properties IG, the standard `notSelectable` and
+    // `inactive` properties' local CodeSystem.property.code can be ANY
+    // local name (e.g. `not-selectable` with a hyphen in the
+    // tx-ecosystem `notSelectable/` fixtures). Resolve via property[].uri
+    // → local-code mapping when available; always fall back to the
+    // canonical name so a CS that never declares property[] still
+    // reports correctly. Mirrors sqlite/code_system.rs:980-1012.
+    let abstract_codes = cs_property_local_codes(client, system_url, "notSelectable").await;
+    let inactive_codes = cs_property_local_codes(client, system_url, "inactive").await;
+
+    let rows = client
+        .query(
+            "SELECT c.code, cp.property, cp.value
+             FROM concept_properties cp
+             JOIN concepts c ON c.id = cp.concept_id
+             JOIN code_systems s ON s.id = c.system_id
+             WHERE s.url = $1
+               AND c.code = ANY($2)
+               AND (
+                   (cp.property = ANY($3) AND cp.value = 'true')
+                OR (cp.property = ANY($4) AND cp.value = 'true')
+                OR (cp.property = 'status'
+                    AND cp.value IN ('retired', 'inactive'))
+               )",
+            &[&system_url, &codes, &abstract_codes, &inactive_codes],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+
+    let mut out: std::collections::HashMap<String, ConceptExpansionFlags> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let code: String = row.get(0);
+        let property: String = row.get(1);
+        // `deprecated` is intentionally excluded: per the FHIR
+        // concept-properties IG, deprecated codes are discouraged but
+        // still active (act-class expansion fixtures rely on this —
+        // deprecated codes survive `activeOnly=true` filtering).
+        let flags = out.entry(code).or_default();
+        if property == "status" || inactive_codes.iter().any(|c| c == &property) {
+            flags.inactive = true;
+        } else if abstract_codes.iter().any(|c| c == &property) {
+            flags.is_abstract = true;
+        }
+    }
+    Ok(out)
+}
+
 #[async_trait]
 impl CodeSystemOperations for PostgresTerminologyBackend {
     async fn lookup(
@@ -143,8 +202,21 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // Per FHIR spec, property="*" is the wildcard meaning "include
         // every property the concept has".
         let want_all = req.properties.is_empty() || req.properties.iter().any(|p| p == "*");
-        let synth_props =
+        let mut synth_props =
             fetch_synthesised_properties(&client, &system_id, &req.code, &stored_props).await?;
+        // The description of a parent or child is that code's display, so it
+        // follows `displayLanguage` as the display itself does.
+        // Not when `property` leaves both out, or the code has neither.
+        let wants_related =
+            want_all || req.properties.iter().any(|p| p == "parent" || p == "child");
+        if let Some(lang) = req.display_language.as_deref()
+            && wants_related
+            && synth_props.iter().any(crate::language::names_related_code)
+        {
+            let requested = crate::language::requested_languages(Some(lang));
+            let related = fetch_related_designations(&client, &system_id, &req.code).await?;
+            crate::language::localise_related_descriptions(&mut synth_props, &requested, &related);
+        }
         let properties = if want_all {
             let mut out = stored_props;
             out.extend(synth_props);
@@ -985,53 +1057,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .get()
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
-
-        // Per FHIR concept-properties IG, the standard `notSelectable` and
-        // `inactive` properties' local CodeSystem.property.code can be ANY
-        // local name (e.g. `not-selectable` with a hyphen in the
-        // tx-ecosystem `notSelectable/` fixtures). Resolve via property[].uri
-        // → local-code mapping when available; always fall back to the
-        // canonical name so a CS that never declares property[] still
-        // reports correctly. Mirrors sqlite/code_system.rs:980-1012.
-        let abstract_codes = cs_property_local_codes(&client, system_url, "notSelectable").await;
-        let inactive_codes = cs_property_local_codes(&client, system_url, "inactive").await;
-
-        let rows = client
-            .query(
-                "SELECT c.code, cp.property, cp.value
-                 FROM concept_properties cp
-                 JOIN concepts c ON c.id = cp.concept_id
-                 JOIN code_systems s ON s.id = c.system_id
-                 WHERE s.url = $1
-                   AND c.code = ANY($2)
-                   AND (
-                       (cp.property = ANY($3) AND cp.value = 'true')
-                    OR (cp.property = ANY($4) AND cp.value = 'true')
-                    OR (cp.property = 'status'
-                        AND cp.value IN ('retired', 'inactive'))
-                   )",
-                &[&system_url, &codes, &abstract_codes, &inactive_codes],
-            )
-            .await
-            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-        let mut out: std::collections::HashMap<String, ConceptExpansionFlags> =
-            std::collections::HashMap::new();
-        for row in rows {
-            let code: String = row.get(0);
-            let property: String = row.get(1);
-            // `deprecated` is intentionally excluded: per the FHIR
-            // concept-properties IG, deprecated codes are discouraged but
-            // still active (act-class expansion fixtures rely on this —
-            // deprecated codes survive `activeOnly=true` filtering).
-            let flags = out.entry(code).or_default();
-            if property == "status" || inactive_codes.iter().any(|c| c == &property) {
-                flags.inactive = true;
-            } else if abstract_codes.iter().any(|c| c == &property) {
-                flags.is_abstract = true;
-            }
-        }
-        Ok(out)
+        expansion_flags_for_codes(&client, system_url, codes).await
     }
 
     async fn count(
@@ -1214,6 +1240,35 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         Ok(out)
     }
 
+    async fn refused_resources(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<Arc<crate::modifiers::RefusedIndex>, HtsError> {
+        let pool = self.pool.clone();
+        self.refused_index
+            .get_or_load(move || async move {
+                let client = pool.get().await.map_err(|e| {
+                    HtsError::StorageError(format!("Pool error: {}", error_chain(&e)))
+                })?;
+                super::use_refusal::load(&client).await
+            })
+            .await
+    }
+
+    async fn value_set_references(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HtsError> {
+        self.refused_index.count_reference_statement();
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        super::use_refusal::value_set_references(&client, urls).await
+    }
+
     async fn supplement_target(
         &self,
         _ctx: &TenantContext,
@@ -1277,6 +1332,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             "SELECT url, version, resource_json->>'supplements' \
              FROM code_systems \
              WHERE content = 'supplement' \
+               AND (use_refusal IS NULL OR use_refusal = '') \
                AND resource_json @> jsonb_build_object('extension', jsonb_build_array( \
                        jsonb_build_object('url', $1::text, 'valueBoolean', true))) \
              ORDER BY url, {}",
@@ -1862,6 +1918,37 @@ async fn fetch_synthesised_properties(
     }
 
     Ok(out)
+}
+
+/// The language-tagged designations of the parents and children of `code`, as
+/// `(code, language, value)` in stored order.
+async fn fetch_related_designations(
+    client: &tokio_postgres::Client,
+    system_id: &str,
+    code: &str,
+) -> Result<Vec<(String, Option<String>, String)>, HtsError> {
+    let rows = client
+        .query(
+            "SELECT c.code, d.language, d.value
+             FROM concepts c
+             JOIN concept_designations d ON d.concept_id = c.id
+             WHERE c.system_id = $1
+               AND d.language IS NOT NULL
+               AND c.code IN (
+                   SELECT parent_code FROM concept_hierarchy
+                   WHERE system_id = $1 AND child_code = $2
+                   UNION
+                   SELECT child_code FROM concept_hierarchy
+                   WHERE system_id = $1 AND parent_code = $2)
+             ORDER BY d.id",
+            &[&system_id, &code],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect())
 }
 
 /// Fetch all designations for a concept.

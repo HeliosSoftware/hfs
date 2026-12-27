@@ -333,6 +333,16 @@ fn first_in_level(level: &[ExpansionContains]) -> Vec<bool> {
         .collect()
 }
 
+/// `true` when the value set says `compose.inactive: false` (FHIR R5): its
+/// expansion holds no inactive codes, whatever the request asks.
+fn compose_excludes_inactive(value_set: Option<&Value>) -> bool {
+    value_set
+        .and_then(|vs| vs.get("compose"))
+        .and_then(|c| c.get("inactive"))
+        .and_then(|i| i.as_bool())
+        == Some(false)
+}
+
 /// Resolve `is_abstract` / `inactive` flags on each expansion entry via a
 /// per-system batched lookup. Backends construct ExpansionContains entries
 /// with both flags as `None`; this fills them so $expand responses surface
@@ -454,6 +464,25 @@ fn set_designations(
             c.designations = ds.clone();
         }
         set_designations(&mut c.contains, map);
+    }
+}
+
+/// Give each designation that states no language the language of its code
+/// system. FHIR: "in the absence of a language, the resource language
+/// applies" (`CodeSystem.concept.designation.language`), so the expansion,
+/// which no longer carries the code system, says it on the designation.
+/// A designation of a code system without a language stays as it is.
+fn default_designation_language(
+    contains: &mut [ExpansionContains],
+    cs_lang_by_url: &HashMap<String, Option<String>>,
+) {
+    for c in contains.iter_mut() {
+        if let Some(Some(language)) = cs_lang_by_url.get(&c.system) {
+            for d in c.designations.iter_mut().filter(|d| d.language.is_none()) {
+                d.language = Some(language.clone());
+            }
+        }
+        default_designation_language(&mut c.contains, cs_lang_by_url);
     }
 }
 
@@ -1440,22 +1469,54 @@ fn swap_display_language(
     }
 }
 
-/// Keep the designations that match one of `filters`, `(system, code)` pairs.
-/// `urn:ietf:bcp:47` names a language; any other system names a use.
-fn filter_designations(contains: &mut [ExpansionContains], filters: &HashSet<(&str, &str)>) {
-    const LANGUAGE: &str = "urn:ietf:bcp:47";
+/// The `designation` parameters of a request, each a token.
+#[derive(Default)]
+struct DesignationFilters<'a> {
+    /// `system|code` tokens. `urn:ietf:bcp:47` names a language; any other
+    /// system names a use.
+    qualified: HashSet<(&'a str, &'a str)>,
+    /// Tokens with no `|`: a language, or a use code of any system.
+    bare: HashSet<&'a str>,
+}
+
+impl<'a> DesignationFilters<'a> {
+    fn new(tokens: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut filters = Self::default();
+        for token in tokens {
+            // An empty value names nothing and is not a filter.
+            if token.trim().is_empty() {
+                continue;
+            }
+            match token.split_once('|') {
+                Some(pair) => filters.qualified.insert(pair),
+                None => filters.bare.insert(token),
+            };
+        }
+        filters
+    }
+
+    fn is_empty(&self) -> bool {
+        self.qualified.is_empty() && self.bare.is_empty()
+    }
+
+    /// A language matches as written: `de` does not select `de-CH`.
+    fn matches(&self, d: &crate::types::ExpansionContainsDesignation) -> bool {
+        const LANGUAGE: &str = "urn:ietf:bcp:47";
+        d.language.as_deref().is_some_and(|language| {
+            self.bare.contains(language) || self.qualified.contains(&(LANGUAGE, language))
+        }) || d.use_code.as_deref().is_some_and(|code| {
+            self.bare.contains(code)
+                || d.use_system.as_deref().is_some_and(|system| {
+                    system != LANGUAGE && self.qualified.contains(&(system, code))
+                })
+        })
+    }
+}
+
+/// Keep the designations that match one of `filters`.
+fn filter_designations(contains: &mut [ExpansionContains], filters: &DesignationFilters) {
     for c in contains.iter_mut() {
-        c.designations.retain(|d| {
-            d.language
-                .as_deref()
-                .is_some_and(|language| filters.contains(&(LANGUAGE, language)))
-                || d.use_system
-                    .as_deref()
-                    .zip(d.use_code.as_deref())
-                    .is_some_and(|(system, code)| {
-                        system != LANGUAGE && filters.contains(&(system, code))
-                    })
-        });
+        c.designations.retain(|d| filters.matches(d));
         filter_designations(&mut c.contains, filters);
     }
 }
@@ -1970,6 +2031,7 @@ async fn process_expand_target<B: TerminologyBackend>(
     instance: Option<&InstanceValueSet>,
 ) -> Result<Bytes, HtsError> {
     super::params::ensure_value_set_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(state, &params).await?;
     // A VCL implicit-ValueSet `url` becomes an inline `valueSet` before any
     // cache key is computed, so the keys hash the translated body and the
     // `url|version` split / negative cache never see the VCL expression.
@@ -2239,6 +2301,11 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 .map(str::to_string)
         })
         .collect();
+    // A supplement that is not found fails the request, but only once it is
+    // known that the value set is expanded here: one answered from the
+    // expansion it carries is checked against the supplements that expansion
+    // was made with (see `stored_expansion`).
+    let mut missing_supplement: Option<HtsError> = None;
     if !supplement_inputs.is_empty() {
         let ctx = TenantContext::system();
         for raw in &supplement_inputs {
@@ -2246,9 +2313,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
             match state.backend().supplement_target(&ctx, bare).await? {
                 Some(info) => applied_supplements.push(info),
                 None => {
-                    return Err(HtsError::NotFound(format!(
-                        "Required supplement not found: {bare}"
-                    )));
+                    missing_supplement.get_or_insert_with(|| {
+                        HtsError::NotFound(format!("Required supplement not found: {bare}"))
+                    });
                 }
             }
         }
@@ -2416,6 +2483,40 @@ async fn process_expand_inner<B: TerminologyBackend>(
         }
     }
 
+    // ── Stored expansions ────────────────────────────────────────────────────
+    // A value set whose compose cannot be used is answered from the
+    // expansion it carries, and so is one that imports such a value set; see
+    // `stored_expansion`. Everything else is expanded below, as before.
+    {
+        let pinned_default = url
+            .as_deref()
+            .and_then(|u| collect_version_pins(&params, "default-valueset-version").remove(u));
+        let stored = super::stored_expansion::expand(
+            state.backend(),
+            super::stored_expansion::ExpandInput {
+                params: &params,
+                value_set: value_set
+                    .as_ref()
+                    .or_else(|| instance.map(|selected| &selected.resource)),
+                url: url.as_deref(),
+                version: want_version_for_shortcut
+                    .as_deref()
+                    .or(pinned_default.as_deref()),
+                tx_resources: &tx_resources,
+                count,
+                offset,
+                expansion_limit,
+            },
+        )
+        .await?;
+        if let Some(bytes) = stored {
+            return Ok(bytes);
+        }
+    }
+    if let Some(missing) = missing_supplement {
+        return Err(missing);
+    }
+
     // Preserve the URL before it moves into ExpandRequest so we can record it
     // in the negative cache if the backend returns NotFound. Also clone the
     // inline ValueSet body (when present) so we can echo its top-level
@@ -2489,6 +2590,24 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // Cloned for downstream `used-valueset` echo logic which needs to apply
     // the same default-version pins to refs lacking a `|version` suffix.
     let default_value_set_versions_for_echo = default_value_set_versions.clone();
+    // ── activeOnly / excludeNotForUI / compose.inactive=false ───────────────
+    // These leave codes out of the expansion itself, so the backend applies
+    // them before it counts and pages: `expansion.total` is the size of the
+    // expansion that was asked for and `count` / `offset` walk that list.
+    // Inactive codes go when the request passes `activeOnly=true` or the
+    // value set says `compose.inactive: false` (FHIR R5); abstract
+    // (`notSelectable`) codes go with `excludeNotForUI=true`.
+    let active_only_request = find_str_param(&params, "activeOnly").as_deref() == Some("true");
+    let exclude_not_for_ui = find_str_param(&params, "excludeNotForUI").as_deref() == Some("true");
+    // The value set is in hand for an inline body, a `tx-resource` and an
+    // instance-level call. One the backend resolves by URL is read after the
+    // expansion (below), and the expansion redone if it turns out to say
+    // `inactive: false`.
+    let known_value_set = value_set
+        .as_ref()
+        .or_else(|| instance.map(|selected| &selected.resource));
+    let active_only = active_only_request || compose_excludes_inactive(known_value_set);
+    let value_set_known = known_value_set.is_some();
     let req = ExpandRequest {
         url,
         value_set_version: effective_vs_version,
@@ -2497,6 +2616,8 @@ async fn process_expand_inner<B: TerminologyBackend>(
         filter: filter.clone(),
         count,
         offset,
+        active_only,
+        exclude_not_for_ui,
         max_expansion_size: Some(expansion_limit),
         persisted_expansion_limit: Some(state.max_expansion_size),
         date: find_str_param(&params, "date"),
@@ -2520,6 +2641,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
     let probe_has_inline = req.value_set.is_some();
     let probe_has_filter = req.filter.is_some();
     let probe_count = req.count;
+    let unrestricted_retry = (!value_set_known && !active_only).then(|| req.clone());
     let mut resp = match ValueSetOperations::expand(state.backend(), &ctx, req).await {
         Ok(r) => {
             let backend_ms = probe_t_backend.elapsed().as_micros() as f64 / 1000.0;
@@ -2691,6 +2813,17 @@ async fn process_expand_inner<B: TerminologyBackend>(
     } else {
         value_set_for_response.clone()
     };
+
+    // A stored value set that says `compose.inactive: false`, found only now:
+    // expand it again without its inactive codes, so the total and the page
+    // are those of the expansion it defines.
+    if let Some(mut retry) = unrestricted_retry {
+        if compose_excludes_inactive(source_vs.as_ref()) {
+            retry.active_only = true;
+            resp = ValueSetOperations::expand(state.backend(), &ctx, retry).await?;
+            populate_concept_flags(state.backend(), &ctx, &mut resp.contains).await;
+        }
+    }
 
     // Pull additional supplements pinned by the source VS via the
     // `valueset-supplement` extension (per HL7 IG `extensions/extensions-all`,
@@ -2887,6 +3020,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
         .unwrap_or(false);
     if include_designations {
         populate_designations(state.backend(), &ctx, &mut resp.contains).await;
+        default_designation_language(&mut resp.contains, &cs_lang_by_url);
         // After base designations are loaded, append any supplement-derived
         // entries so contains[].designation contains BOTH the base and
         // supplement values for each concept (matched by code).
@@ -2902,22 +3036,23 @@ async fn process_expand_inner<B: TerminologyBackend>(
         }
 
         // Apply the `designation` filter parameters when supplied. Each
-        // entry uses the FHIR token shape `<system>|<code>`. The
-        // `urn:ietf:bcp:47|<lang>` family pins a language; otherwise
-        // `<use-system>|<use-code>` pins designation.use. The IG fixtures
+        // entry is a FHIR token. The `urn:ietf:bcp:47|<lang>` family pins a
+        // language; otherwise `<use-system>|<use-code>` pins
+        // designation.use; a code with no system is a language or the use
+        // code of any system. The IG fixtures
         // (language/expand-echo-en-designation) expect codes whose
         // matching designations don't exist to ship with no designation
         // array at all.
-        let designation_filters: HashSet<(&str, &str)> = params
-            .iter()
-            .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("designation"))
-            .filter_map(|p| {
-                p.get("valueString")
-                    .or_else(|| p.get("valueCode"))
-                    .and_then(|v| v.as_str())
-            })
-            .filter_map(|s| s.split_once('|'))
-            .collect();
+        let designation_filters = DesignationFilters::new(
+            params
+                .iter()
+                .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("designation"))
+                .filter_map(|p| {
+                    p.get("valueString")
+                        .or_else(|| p.get("valueCode"))
+                        .and_then(|v| v.as_str())
+                }),
+        );
         if !designation_filters.is_empty() {
             filter_designations(&mut resp.contains, &designation_filters);
         }
@@ -3055,58 +3190,6 @@ async fn process_expand_inner<B: TerminologyBackend>(
             )
             .await;
             used_global_supplements.extend(sources);
-        }
-    }
-
-    // ── activeOnly / compose.inactive=false filter ──────────────────────────
-    // The IG fixtures drop inactive concepts when EITHER:
-    //   - the request passes `activeOnly=true`, OR
-    //   - the source VS has `compose.inactive: false` (FHIR R5)
-    // Post-filter using the freshly-populated inactive flag and adjust
-    // `total` to match.
-    let active_only_request = params
-        .iter()
-        .find(|p| p.get("name").and_then(|v| v.as_str()) == Some("activeOnly"))
-        .and_then(|p| p.get("valueBoolean").and_then(|v| v.as_bool()))
-        .unwrap_or(false);
-    let compose_inactive_false = source_vs
-        .as_ref()
-        .and_then(|vs| vs.get("compose"))
-        .and_then(|c| c.get("inactive"))
-        .and_then(|i| i.as_bool())
-        == Some(false);
-    if active_only_request || compose_inactive_false {
-        // Walk the tree splicing out inactive nodes and promoting their
-        // active descendants up to the parent's level. Mirrors the IG
-        // `parameters/parameters-expand-all-active` semantics: when an
-        // inactive code has active children, those children stay in the
-        // response as roots rather than being dropped with their parent.
-        // Returns the new top-level list and the count of inactive nodes
-        // that were spliced out (used to keep `total` aligned).
-        fn splice_inactive(
-            input: Vec<crate::types::ExpansionContains>,
-        ) -> (Vec<crate::types::ExpansionContains>, u32) {
-            let mut removed: u32 = 0;
-            let mut out: Vec<crate::types::ExpansionContains> = Vec::new();
-            for mut entry in input {
-                let (children, child_removed) =
-                    splice_inactive(std::mem::take(&mut entry.contains));
-                removed += child_removed;
-                if entry.inactive == Some(true) {
-                    removed += 1;
-                    out.extend(children);
-                } else {
-                    entry.contains = children;
-                    out.push(entry);
-                }
-            }
-            (out, removed)
-        }
-
-        let (filtered, removed) = splice_inactive(std::mem::take(&mut resp.contains));
-        resp.contains = filtered;
-        if let Some(t) = resp.total.as_mut() {
-            *t = t.saturating_sub(removed);
         }
     }
 
@@ -4466,7 +4549,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
 ///
 /// Existing extensions on the target object are preserved; the new entries
 /// are appended.
-fn downconvert_property_to_r4_extension(response: &mut Value) {
+pub(super) fn downconvert_property_to_r4_extension(response: &mut Value) {
     /// Find the `value[x]` field inside a serialized property entry and
     /// mirror it under the extension's `value` slot. Returns the inner
     /// extension object `{ "url": "value", "value<Type>": <v> }` when a
@@ -4682,7 +4765,7 @@ const VERSION_CHECK_ERR_PREFIX: &str = "__VALUESET_VERSION_CHECK__:";
 /// Returns true if `version` satisfies the wildcard `pattern`. Local copy of
 /// the helper in `backends/sqlite/value_set.rs` so $expand can verify the
 /// `check-system-version` pattern without crossing crate boundaries.
-fn expand_version_satisfies_wildcard(version: &str, pattern: &str) -> bool {
+pub(super) fn expand_version_satisfies_wildcard(version: &str, pattern: &str) -> bool {
     if pattern == "x" {
         return true;
     }
@@ -4919,9 +5002,7 @@ pub async fn expand_by_id_post<B: TerminologyBackend>(
         .resource_by_id("ValueSet", &id)?
         .ok_or_else(|| HtsError::NotFound(format!("ValueSet/{id}")))?;
 
-    let raw_params = body
-        .and_then(|Json(v)| extract_parameter_array(&v).ok())
-        .unwrap_or_default();
+    let raw_params = super::params::optional_parameter_array(body.as_ref().map(|Json(v)| v))?;
     let mut params = instance_expand_params(raw_params, &resource)?;
     let instance = InstanceValueSet { id, resource };
     inject_accept_language(&headers, &mut params);
@@ -6692,7 +6773,7 @@ mod tests {
         child.designations = parent.designations.clone();
         parent.contains = vec![child];
 
-        let filters = HashSet::from([("urn:ietf:bcp:47", "de"), ("u", "synonym"), ("de", "x")]);
+        let filters = DesignationFilters::new(["urn:ietf:bcp:47|de", "u|synonym", "de|x"]);
         let mut contains = [parent];
         filter_designations(&mut contains, &filters);
         assert_eq!(values(&contains[0]), ["german", "french synonym"]);
@@ -6700,6 +6781,43 @@ mod tests {
             values(&contains[0].contains[0]),
             ["german", "french synonym"]
         );
+    }
+
+    #[test]
+    fn designation_filter_without_a_system_is_a_language_or_any_use_code() {
+        let mut concept = ExpansionContains::for_test("s", "a");
+        concept.designations = vec![
+            designation(Some("de"), None, "german"),
+            designation(Some("de-CH"), None, "swiss german"),
+            designation(Some("fr"), Some(("u", "synonym")), "french synonym"),
+            designation(Some("fr"), Some(("v", "synonym")), "french synonym of v"),
+            designation(Some("fr"), Some(("u", "other")), "french other"),
+            designation(None, None, "bare"),
+        ];
+
+        // The language is matched as written: `de-CH` is not `de`.
+        let mut contains = [concept.clone()];
+        filter_designations(&mut contains, &DesignationFilters::new(["de-CH", "es"]));
+        assert_eq!(values(&contains[0]), ["swiss german"]);
+
+        let mut contains = [concept.clone()];
+        filter_designations(&mut contains, &DesignationFilters::new(["de", "synonym"]));
+        assert_eq!(
+            values(&contains[0]),
+            ["german", "french synonym", "french synonym of v"]
+        );
+
+        // The same language with and without its system, in one request.
+        let mut contains = [concept];
+        let filters = DesignationFilters::new(["de", "urn:ietf:bcp:47|de", "u|other"]);
+        assert!(!filters.is_empty());
+        filter_designations(&mut contains, &filters);
+        assert_eq!(values(&contains[0]), ["german", "french other"]);
+        assert!(DesignationFilters::new([]).is_empty());
+        // An empty value is not a filter that nothing matches.
+        assert!(DesignationFilters::new(["", " "]).is_empty());
+        let with_empty = DesignationFilters::new(["", "de"]);
+        assert_eq!(with_empty.bare, HashSet::from(["de"]));
     }
 
     fn compose_concepts<'a>(

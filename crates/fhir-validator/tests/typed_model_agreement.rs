@@ -95,7 +95,8 @@ fn an_inline_resource_without_a_resource_type_is_an_error() {
     assert_error(
         FhirVersion::R4,
         json!({"resourceType": "Patient", "contained": [{}]}),
-        required,
+        // Reported as empty, which covers the missing type (#3973).
+        "Patient.contained.0: object must have some content",
     );
     assert_error(
         FhirVersion::R4,

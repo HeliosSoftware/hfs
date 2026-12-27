@@ -31,7 +31,7 @@
 //! `helios_rest::validation::ValidationService::prepare_write`, which cleans
 //! before validation, except under `HFS_VALIDATION_MODE=enforce`, where the
 //! raw body is validated first, so a client that opted into strict checking
-//! still gets its `ele-1` errors, and is cleaned only once it passes.
+//! still gets its empty-element errors, and is cleaned only once it passes.
 //!
 //! Resources stored before this normalisation existed are not migrated: a
 //! resource already holding an empty element keeps it until its next write.
