@@ -58,6 +58,56 @@ async fn resolve_code_system_cached(
     }
 }
 
+impl PostgresTerminologyBackend {
+    /// Refuses a `$subsumes` request on a code system whose hierarchy does
+    /// not state subsumption
+    /// ([`crate::backends::hierarchy::ensure_hierarchy_means_subsumption`]).
+    ///
+    /// A request on a code system that was asked about before runs no
+    /// statement here: the code system and its `hierarchyMeaning` are both
+    /// remembered until the next write.
+    async fn ensure_subsumption_is_stated(
+        &self,
+        client: &tokio_postgres::Client,
+        req: &SubsumesRequest,
+    ) -> Result<(), HtsError> {
+        let (system_id, _, _) = resolve_code_system_cached(
+            &self.cs_resolved_meta_cache,
+            client,
+            &req.system,
+            req.version.as_deref(),
+            None,
+        )
+        .await?;
+        let remembered = self
+            .cs_hierarchy_meaning_cache
+            .read()
+            .ok()
+            .and_then(|read| read.get(&system_id).cloned());
+        let meaning = match remembered {
+            Some(meaning) => meaning,
+            None => {
+                let meaning: Option<String> = client
+                    .query_opt(
+                        "SELECT resource_json->>'hierarchyMeaning' FROM code_systems WHERE id = $1",
+                        &[&system_id],
+                    )
+                    .await
+                    .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+                    .and_then(|row| row.get(0));
+                if let Ok(mut write) = self.cs_hierarchy_meaning_cache.write() {
+                    write.insert(system_id, meaning.clone());
+                }
+                meaning
+            }
+        };
+        crate::backends::hierarchy::ensure_hierarchy_means_subsumption(
+            &req.system,
+            meaning.as_deref(),
+        )
+    }
+}
+
 /// The `abstract` / `inactive` flags of `codes` in the code system `system_url`.
 /// Codes with neither flag are absent from the map. One statement, whatever
 /// the number of codes.
@@ -749,6 +799,9 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .get()
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+
+        // Whatever the two codes are, and before they are looked at.
+        self.ensure_subsumption_is_stated(&client, &req).await?;
 
         let (system_id, _, _) = resolve_code_system_cached(
             &self.cs_resolved_meta_cache,
@@ -1966,8 +2019,14 @@ async fn fetch_synthesised_properties(
     }
 
     // Children, the first ones by code; see
-    // `RequestedProperties::bound_children`.
+    // `RequestedProperties::bound_children`. Not those the concept states in
+    // stored `child` properties, as for the parents above.
     if requested.wants("child") {
+        let stored_child_codes: std::collections::HashSet<&str> = stored
+            .iter()
+            .filter(|p| p.code == "child")
+            .map(|p| p.value.as_str())
+            .collect();
         let mut children: Vec<PropertyValue> = client
             .query(
                 "SELECT h.child_code, c.display
@@ -1992,6 +2051,7 @@ async fn fetch_synthesised_properties(
                 value: row.get(0),
                 description: row.get(1),
             })
+            .filter(|child| !stored_child_codes.contains(child.value.as_str()))
             .collect();
         requested.bound_children(&mut children)?;
         out.extend(children);

@@ -10,13 +10,21 @@
 //! - `"subsumed-by"` — codeA is a descendant of codeB
 //! - `"not-subsumed"` — no hierarchical relationship exists
 //!
+//! The hierarchy is the one the code system states by nesting concepts and by
+//! its parent and child properties, taken together
+//! ([`crate::import::hierarchy_edges`]). A code system whose
+//! `hierarchyMeaning` is not `is-a` is refused
+//! ([`crate::backends::hierarchy::ensure_hierarchy_means_subsumption`]), and a
+//! code the code system does not have is answered with a `code-invalid` issue
+//! that names the code, the code system and the parameter.
+//!
 //! Spec: <https://hl7.org/fhir/codesystem-operation-subsumes.html>
 
 use axum::{
     Json,
     extract::{RawQuery, State},
-    http::{HeaderMap, header},
-    response::Response,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use helios_persistence::tenant::TenantContext;
 use serde_json::{Value, json};
@@ -26,7 +34,7 @@ use crate::state::AppState;
 use crate::traits::{CodeSystemOperations, TerminologyBackend};
 use crate::types::{SubsumesRequest, SubsumptionOutcome};
 
-use super::format::{fhir_respond, negotiate_format};
+use super::format::{ResponseFormat, fhir_respond, negotiate_format};
 use super::params::{
     extract_coding, extract_parameter_array, find_str_param, parse_query_string,
     query_params_to_fhir_params,
@@ -51,14 +59,16 @@ use super::params::{
 ///
 /// | Condition | Error |
 /// |-----------|-------|
-/// | Missing `system` (bare form) | [`HtsError::InvalidRequest`] |
+/// | Missing `system` (either form) | [`HtsError::InvalidData`] |
 /// | Cross-system codings | [`HtsError::InvalidRequest`] |
 /// | Neither form detected | [`HtsError::InvalidRequest`] |
 /// | Unknown code system | [`HtsError::NotFound`] |
+/// | `hierarchyMeaning` other than `is-a` | [`HtsError::ParameterNotSupported`] |
+/// | Code the code system does not have | [`SubsumesError::UnknownCode`] |
 async fn process_subsumes<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
-) -> Result<Value, HtsError> {
+) -> Result<Value, SubsumesError> {
     super::params::ensure_scalar_params_within_limit(&params)?;
     crate::modifiers::ensure_request_usable(state, &params).await?;
     // ── Resolve (system, codeA, codeB) from one of two input forms ───────────
@@ -66,18 +76,31 @@ async fn process_subsumes<B: TerminologyBackend>(
     // Form 1: bare `codeA` + `codeB` + shared `system` parameter.
     // Form 2: `codingA` (valueCoding) + `codingB` (valueCoding) — system is
     //         embedded in each Coding and they MUST be the same code system.
-    let (system, code_a, code_b) = match (
+    let (system, code_a, code_b, form) = match (
         find_str_param(&params, "codeA"),
         find_str_param(&params, "codeB"),
     ) {
         (Some(code_a), Some(code_b)) => {
-            // Bare code form — explicit `system` parameter is required.
-            let system = find_str_param(&params, "system").ok_or_else(|| {
-                HtsError::InvalidRequest("Missing required parameter: system".into())
-            })?;
-            (system, code_a, code_b)
+            // Bare code form — explicit `system` parameter is required. The
+            // request is the problem, not a code system that cannot be found.
+            let system = find_str_param(&params, "system")
+                .filter(|system| !system.is_empty())
+                .ok_or_else(|| {
+                    HtsError::InvalidData(
+                        "$subsumes needs the code system of codeA and codeB: \
+                         the system parameter is missing"
+                            .into(),
+                    )
+                })?;
+            (system, code_a, code_b, InputForm::Codes)
         }
         _ => {
+            if let Some(name) = coding_without_system(&params) {
+                return Err(HtsError::InvalidData(format!(
+                    "$subsumes needs the code system of both codes: {name} has no system"
+                ))
+                .into());
+            }
             // Coding form — look for codingA and codingB valueCoding objects.
             match (
                 extract_coding(&params, "codingA"),
@@ -89,16 +112,18 @@ async fn process_subsumes<B: TerminologyBackend>(
                         return Err(HtsError::InvalidRequest(format!(
                             "codingA.system ({sys_a}) and codingB.system ({sys_b}) \
                              must be the same code system for $subsumes"
-                        )));
+                        ))
+                        .into());
                     }
-                    (sys_a, code_a, code_b)
+                    (sys_a, code_a, code_b, InputForm::Codings)
                 }
                 _ => {
                     return Err(HtsError::InvalidRequest(
                         "Must provide either (system + codeA + codeB) \
                          or (codingA + codingB) parameters"
                             .into(),
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -112,7 +137,18 @@ async fn process_subsumes<B: TerminologyBackend>(
     };
 
     let ctx = TenantContext::system();
-    let resp = CodeSystemOperations::subsumes(state.backend(), &ctx, req).await?;
+    let resp = match CodeSystemOperations::subsumes(state.backend(), &ctx, req.clone()).await {
+        Ok(resp) => resp,
+        Err(HtsError::NotFound(message)) => {
+            return Err(
+                match unknown_code(state.backend(), &ctx, &req, form).await? {
+                    Some(unknown) => SubsumesError::UnknownCode(unknown),
+                    None => HtsError::NotFound(message).into(),
+                },
+            );
+        }
+        Err(other) => return Err(other.into()),
+    };
 
     let outcome_str = match resp.outcome {
         SubsumptionOutcome::Equivalent => "equivalent",
@@ -129,6 +165,194 @@ async fn process_subsumes<B: TerminologyBackend>(
     }))
 }
 
+/// Which of the two input forms a request used; it decides the parameter an
+/// issue about one of the codes points at.
+#[derive(Clone, Copy)]
+enum InputForm {
+    Codes,
+    Codings,
+}
+
+impl InputForm {
+    fn parameter(self, first: bool) -> &'static str {
+        match (self, first) {
+            (InputForm::Codes, true) => "codeA",
+            (InputForm::Codes, false) => "codeB",
+            (InputForm::Codings, true) => "codingA",
+            (InputForm::Codings, false) => "codingB",
+        }
+    }
+}
+
+/// The name of a `codingA` / `codingB` parameter that carries a code and no
+/// system, if there is one.
+fn coding_without_system(params: &[Value]) -> Option<&'static str> {
+    ["codingA", "codingB"].into_iter().find(|name| {
+        params.iter().any(|param| {
+            param.get("name").and_then(Value::as_str) == Some(name)
+                && param.get("valueCoding").is_some_and(|coding| {
+                    coding.get("code").and_then(Value::as_str).is_some()
+                        && coding
+                            .get("system")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                })
+        })
+    })
+}
+
+/// A code of a `$subsumes` request that its code system does not have.
+#[derive(Debug)]
+struct UnknownCode {
+    code: String,
+    system: String,
+    /// The version of the code system that was asked, when it has one.
+    version: Option<String>,
+    /// The request parameter that carries the code.
+    parameter: &'static str,
+}
+
+impl UnknownCode {
+    /// The answer: an OperationOutcome whose one issue is `code-invalid`
+    /// with the `invalid-code` terminology issue type, names the code and
+    /// the code system, and points at the parameter.
+    fn operation_outcome(&self) -> Value {
+        let (message_id, text) = match &self.version {
+            Some(version) => (
+                "Unknown_Code_in_Version",
+                format!(
+                    "Unknown code '{}' in the CodeSystem '{}' version '{}'",
+                    self.code, self.system, version
+                ),
+            ),
+            None => (
+                "Unknown_Code_in",
+                format!(
+                    "Unknown code '{}' in the CodeSystem '{}'",
+                    self.code, self.system
+                ),
+            ),
+        };
+        json!({
+            "resourceType": "OperationOutcome",
+            "issue": [{
+                "extension": [{
+                    "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                    "valueString": message_id
+                }],
+                "severity": "error",
+                "code": "code-invalid",
+                "details": {
+                    "coding": [{
+                        "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                        "code": "invalid-code"
+                    }],
+                    "text": text
+                },
+                "diagnostics": text,
+                "expression": [self.parameter]
+            }]
+        })
+    }
+}
+
+/// Why a `$subsumes` request was not answered.
+#[derive(Debug)]
+enum SubsumesError {
+    /// Any failure the other operations share.
+    Hts(HtsError),
+    /// One of the two codes is not in the code system. This is a statement
+    /// about the code, not a resource that is missing, so it is answered
+    /// with 400 and `code-invalid`; a code system that is not stored stays
+    /// [`HtsError::NotFound`].
+    UnknownCode(UnknownCode),
+}
+
+impl From<HtsError> for SubsumesError {
+    fn from(error: HtsError) -> Self {
+        SubsumesError::Hts(error)
+    }
+}
+
+impl IntoResponse for SubsumesError {
+    fn into_response(self) -> Response {
+        match self {
+            SubsumesError::Hts(error) => error.into_response(),
+            SubsumesError::UnknownCode(unknown) => {
+                (StatusCode::BAD_REQUEST, Json(unknown.operation_outcome())).into_response()
+            }
+        }
+    }
+}
+
+/// Finds the code a backend meant when it answered `$subsumes` with
+/// [`HtsError::NotFound`], or `None` when the code system (at the version
+/// asked for) is what is missing.
+///
+/// Only a failed request gets here. One read says whether the code system
+/// is stored and which of the two codes it lists; the request failed, so a
+/// code it lists leaves the other one as the unknown code. Only when it
+/// lists neither is `codeA` tried against itself, which asks the backend "do
+/// you have this code" by the rule it answers `$subsumes` with: for a code
+/// system that is not case sensitive that is not the same as "is a concept
+/// stored under exactly this code". `codeA` is reported when both are
+/// unknown.
+async fn unknown_code<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    req: &SubsumesRequest,
+    form: InputForm,
+) -> Result<Option<UnknownCode>, HtsError> {
+    let listed = CodeSystemOperations::concept_codes_present(
+        backend,
+        ctx,
+        &req.system,
+        req.version.as_deref(),
+        &[req.code_a.clone(), req.code_b.clone()],
+    )
+    .await?;
+    if !listed.system_known {
+        return Ok(None);
+    }
+    let first = if listed.present.contains(&req.code_a) {
+        false
+    } else if listed.present.contains(&req.code_b) {
+        true
+    } else {
+        let alone = SubsumesRequest {
+            system: req.system.clone(),
+            version: req.version.clone(),
+            code_a: req.code_a.clone(),
+            code_b: req.code_a.clone(),
+        };
+        match CodeSystemOperations::subsumes(backend, ctx, alone).await {
+            Ok(_) => false,
+            Err(HtsError::NotFound(_)) => true,
+            Err(other) => return Err(other),
+        }
+    };
+    let version = match &req.version {
+        Some(version) => Some(version.clone()),
+        None => {
+            CodeSystemOperations::code_system_version_for_url(backend, ctx, &req.system).await?
+        }
+    };
+    Ok(Some(UnknownCode {
+        code: if first { &req.code_a } else { &req.code_b }.clone(),
+        system: req.system.clone(),
+        version,
+        parameter: form.parameter(first),
+    }))
+}
+
+/// Renders the answer of [`process_subsumes`] in the negotiated format.
+fn respond(result: Result<Value, SubsumesError>, format: ResponseFormat) -> Response {
+    match result {
+        Ok(body) => fhir_respond(body, format),
+        Err(error) => error.into_response(),
+    }
+}
+
 /// POST /CodeSystem/$subsumes
 pub async fn subsumes_handler<B: TerminologyBackend>(
     State(state): State<AppState<B>>,
@@ -139,10 +363,7 @@ pub async fn subsumes_handler<B: TerminologyBackend>(
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
     let params = extract_parameter_array(&body)?;
-    Ok(fhir_respond(
-        process_subsumes(&state, params).await?,
-        format,
-    ))
+    Ok(respond(process_subsumes(&state, params).await, format))
 }
 
 /// GET /CodeSystem/$subsumes?system=...&codeA=...&codeB=...
@@ -155,10 +376,7 @@ pub async fn get_subsumes_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let params = query_params_to_fhir_params(pairs);
-    Ok(fhir_respond(
-        process_subsumes(&state, params).await?,
-        format,
-    ))
+    Ok(respond(process_subsumes(&state, params).await, format))
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────

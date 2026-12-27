@@ -715,11 +715,15 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
     ) -> Result<SubsumesResponse, HtsError> {
         let pool = self.pool().clone();
         let resolved_cache = self.cs_resolved_meta_cache().clone();
+        let meaning_cache = self.cs_hierarchy_meaning_cache.clone();
 
         super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+
+            // Whatever the two codes are, and before they are looked at.
+            ensure_subsumption_is_stated(&conn, &resolved_cache, &meaning_cache, &req)?;
 
             let (system_id, _, _) = resolve_code_system(
                 &conn,
@@ -2318,6 +2322,69 @@ fn fetch_versions(
         .map_err(|e| HtsError::StorageError(e.to_string()))
 }
 
+/// Refuses a `$subsumes` request on a code system whose hierarchy does not
+/// state subsumption
+/// ([`crate::backends::hierarchy::ensure_hierarchy_means_subsumption`]).
+///
+/// A request on a code system that was asked about before runs no statement
+/// here: the code system and its `hierarchyMeaning` are both remembered.
+fn ensure_subsumption_is_stated(
+    conn: &rusqlite::Connection,
+    resolved_cache: &Arc<RwLock<ResolvedMetaMap>>,
+    meaning_cache: &Arc<RwLock<super::StringOptionMap>>,
+    req: &SubsumesRequest,
+) -> Result<(), HtsError> {
+    let (system_id, _, _) = resolve_code_system(
+        conn,
+        resolved_cache,
+        &req.system,
+        req.version.as_deref(),
+        None,
+    )?;
+    crate::backends::hierarchy::ensure_hierarchy_means_subsumption(
+        &req.system,
+        hierarchy_meaning(conn, meaning_cache, &system_id)?.as_deref(),
+    )
+}
+
+/// `CodeSystem.hierarchyMeaning` of the stored code system `system_id`.
+///
+/// Remembered per code system until the next write: `$subsumes` asks on
+/// every request, and reading it means parsing the stored resource.
+fn hierarchy_meaning(
+    conn: &rusqlite::Connection,
+    cache: &Arc<RwLock<super::StringOptionMap>>,
+    system_id: &str,
+) -> Result<Option<String>, HtsError> {
+    if let Ok(read) = cache.read() {
+        if let Some(meaning) = read.get(system_id) {
+            return Ok(meaning.clone());
+        }
+    }
+    let meaning: Option<String> = conn
+        .prepare_cached(
+            "SELECT json_extract(resource_json, '$.hierarchyMeaning') FROM code_systems \
+             WHERE id = ?1 AND json_valid(resource_json)",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row([system_id], |row| row.get::<_, Option<String>>(0))
+                .optional()
+        })
+        .map_err(|e| HtsError::StorageError(e.to_string()))?
+        .flatten();
+    if !super::request_scope::cancelled() {
+        if let Ok(mut write) = cache.write() {
+            super::bounded_cache_insert(
+                &mut *write,
+                system_id.to_string(),
+                meaning.clone(),
+                CS_URL_CACHE_MAX,
+            );
+        }
+    }
+    Ok(meaning)
+}
+
 /// Look up a concept row by `(system_id, code)`.
 ///
 /// Returns `(concept_id, display, definition)`.
@@ -2446,6 +2513,13 @@ fn fetch_synthesised_properties(
         .filter(|p| p.code == "parent")
         .map(|p| p.value.as_str())
         .collect();
+    // A code system that states its hierarchy in `child` properties has
+    // those stored too.
+    let stored_child_codes: std::collections::HashSet<&str> = stored
+        .iter()
+        .filter(|p| p.code == "child")
+        .map(|p| p.value.as_str())
+        .collect();
 
     // Encode kind as an integer sort key (1=parent, 2=child, 3=inactive) so a
     // single outer ORDER BY produces parent → child → inactive without needing
@@ -2522,6 +2596,9 @@ fn fetch_synthesised_properties(
             }
             "child" => {
                 if let Some(child_code) = value_code {
+                    if stored_child_codes.contains(child_code.as_str()) {
+                        continue;
+                    }
                     child_props.push(PropertyValue {
                         code: "child".into(),
                         value_type: "code".into(),

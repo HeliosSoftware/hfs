@@ -26,6 +26,7 @@ pub mod bundle_builder;
 pub mod bundle_parser;
 pub mod dicom;
 pub mod fhir_bundle;
+pub mod hierarchy_edges;
 pub mod hl7_v2_tables;
 pub mod icd10_cm;
 pub mod icd9_cm;
