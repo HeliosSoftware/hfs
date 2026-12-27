@@ -660,8 +660,8 @@ fn reindex_starts(sink: &CollectorSink) -> usize {
         .count()
 }
 
-/// A body that is not JSON, or is too large to read, must not start a reindex
-/// with the defaults.
+/// A body that is not JSON, is not a `Parameters` resource (#1918), or is too
+/// large to read, must not start a reindex with the defaults.
 #[tokio::test]
 async fn test_reindex_rejects_a_malformed_or_oversized_body() {
     let (server, backend, sink) = server_with_ops();
@@ -673,6 +673,11 @@ async fn test_reindex_rejects_a_malformed_or_oversized_body() {
     let cases = [
         (truncated, "invalid JSON in reindex request body"),
         (oversized.as_str(), "failed to read reindex request body"),
+        (r#"{"count":5}"#, "must be a Parameters resource"),
+        (
+            r#"{"resourceType":"Parameters","parameters":[]}"#,
+            "unknown field",
+        ),
     ];
     for path in ["/$reindex", "/Patient/$reindex"] {
         for (body, message) in cases {
@@ -720,7 +725,7 @@ fn reindex_parameters(parameter: Value) -> String {
 }
 
 /// Each invalid `idStart` / `idEnd` / `clearOnly` combination is 400 before a
-/// job starts (#1739).
+/// job starts (#1739), and so is an unknown or mistyped parameter (#1918).
 #[tokio::test]
 async fn test_reindex_rejects_invalid_id_range_and_clear_only_parameters() {
     let (server, backend, sink) = server_with_ops();
@@ -775,6 +780,21 @@ async fn test_reindex_rejects_invalid_id_range_and_clear_only_parameters() {
             "/Patient/$reindex",
             json!([{ "name": "clearOnly", "valueString": "true" }]),
             "clearOnly requires valueBoolean",
+        ),
+        (
+            "/$reindex",
+            json!([{ "name": "updateSince", "valueInstant": "2026-10-10T12:00:00Z" }]),
+            "unknown $reindex parameter",
+        ),
+        (
+            "/Patient/$reindex",
+            json!([{ "name": "idstart", "valueString": "4" }]),
+            "unknown $reindex parameter",
+        ),
+        (
+            "/Patient/$reindex",
+            json!([{ "name": "clearExisting", "valueString": "true" }]),
+            "clearExisting requires valueBoolean",
         ),
     ];
     for (path, parameter, message) in cases {
