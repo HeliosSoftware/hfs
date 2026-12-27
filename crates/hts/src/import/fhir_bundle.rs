@@ -80,8 +80,9 @@ pub(crate) fn import_parsed_sync(
     Ok(stats)
 }
 
-/// Rebuild `concept_closure` for the `code_systems` row at (`url`, `version`)
-/// when it has hierarchy edges. Must run outside any open transaction:
+/// Rebuild `concept_closure` for the `code_systems` row at (`url`, `version`),
+/// whether or not it has hierarchy edges: without them the closure is each
+/// concept as its own ancestor. Must run outside any open transaction:
 /// [`schema::build_concept_closure`] opens its own `BEGIN IMMEDIATE`.
 ///
 /// Failures are logged, not returned: the import itself has committed, and
@@ -98,17 +99,8 @@ fn rebuild_closure_for(conn: &Connection, url: &str, version: Option<&str>) {
         )
         .ok();
     let Some(sid) = system_id else { return };
-    let has_hierarchy: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM concept_hierarchy WHERE system_id = ?1 LIMIT 1)",
-            rusqlite::params![sid],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    if has_hierarchy {
-        if let Err(e) = schema::build_concept_closure(conn, &sid) {
-            tracing::warn!(system_id = %sid, error = %e, "Failed to build concept closure after import");
-        }
+    if let Err(e) = schema::build_concept_closure(conn, &sid) {
+        tracing::warn!(system_id = %sid, error = %e, "Failed to build concept closure after import");
     }
 }
 
@@ -390,10 +382,18 @@ fn write_code_system(
          (concept_id, language, use_system, use_code, value)
          VALUES (?1, ?2, ?3, ?4, ?5)";
 
-    // Codes whose old parent edges this write has already cleared. A bundle
-    // can list the same code more than once, and the second occurrence must
-    // not wipe the edges the first one just inserted.
-    let mut edges_cleared: HashSet<&str> = HashSet::new();
+    // Replace the edges of the concepts this write holds rather than adding
+    // to them, so a re-import that moves a concept to a new parent (or
+    // reverses an edge) does not leave the old edge behind, which can form a
+    // cycle (#2129). Done for every concept before any edge is written: an
+    // edge can be stated by its parent (a `child` property), and the parent
+    // may come before the child in the bundle. Skipped on a fresh load
+    // (nothing to delete).
+    let batch_codes = if skip_child_delete {
+        None
+    } else {
+        Some(clear_replaced_edges(conn, &system_id, cs)?)
+    };
 
     for concept in &cs.concepts {
         let concept_id: i64 = conn
@@ -406,23 +406,9 @@ fn write_code_system(
             })
             .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
-        // Replace this concept's parent edges rather than adding to them, so
-        // a re-import that moves a concept to a new parent (or reverses an
-        // edge) does not leave the old edge behind, which can form a cycle
-        // (#2129). Safe across chunked loads for the same reason as the
-        // property delete below: a concept and all its parents arrive in one
-        // batch. Skipped on a fresh load (nothing to delete).
-        if !skip_child_delete && edges_cleared.insert(concept.code.as_str()) {
-            conn.prepare_cached(
-                "DELETE FROM concept_hierarchy WHERE system_id = ?1 AND child_code = ?2",
-            )
-            .and_then(|mut s| s.execute(rusqlite::params![system_id, concept.code]))
-            .map_err(|e| HtsError::StorageError(e.to_string()))?;
-        }
-
-        // Hierarchy from nesting or "parent" property.
-        if let Some(ref parent) = concept.parent_code {
-            insert_hierarchy(conn, &system_id, parent, &concept.code)?;
+        // Hierarchy: nesting, `parent` properties and `child` properties.
+        for (parent, child) in concept.edges() {
+            insert_hierarchy(conn, &system_id, parent, child)?;
         }
 
         // Properties.
@@ -457,13 +443,6 @@ fn write_code_system(
                     ])
                 })
                 .map_err(|e| HtsError::StorageError(e.to_string()))?;
-
-            // Extra hierarchy edge from a "parent" property.
-            if prop.is_parent_edge {
-                if let Some(ref pv) = prop.parent_code_value {
-                    insert_hierarchy(conn, &system_id, pv, &concept.code)?;
-                }
-            }
         }
 
         // Designations — replace for the same reason. This is what makes a
@@ -493,6 +472,10 @@ fn write_code_system(
         }
 
         stats.concepts += 1;
+    }
+
+    if let Some(batch_codes) = &batch_codes {
+        restore_edges_stated_by_parents(conn, &system_id, cs, batch_codes)?;
     }
 
     // A plain write drops the closure; the caller rebuilds it as soon as the
@@ -557,6 +540,129 @@ fn write_code_system(
     stats.code_systems += 1;
     Ok(())
 }
+
+/// Remove the stored edges that a write of `cs` replaces, and return the
+/// codes it writes as a JSON array.
+///
+/// An edge belongs to the concept that states it. The child states the edges
+/// to the concept it is nested in and to its `parent` property values, so
+/// every edge *into* a concept of this write goes; the write then states
+/// them again. A parent states an edge with a `child` property: the ones a
+/// concept of this write stated before go too, unless the child is not part
+/// of the write and states the same edge itself.
+#[cfg(feature = "sqlite")]
+fn clear_replaced_edges(
+    conn: &Connection,
+    system_id: &str,
+    cs: &ParsedCodeSystem,
+) -> Result<String, HtsError> {
+    let db = |e: rusqlite::Error| HtsError::StorageError(e.to_string());
+    let mut codes: Vec<&str> = Vec::with_capacity(cs.concepts.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(cs.concepts.len());
+    for concept in &cs.concepts {
+        if seen.insert(concept.code.as_str()) {
+            codes.push(concept.code.as_str());
+        }
+    }
+    let batch_codes =
+        serde_json::to_string(&codes).map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let child_properties = serde_json::to_string(cs.hierarchy_properties.child_codes())
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let parent_properties = serde_json::to_string(cs.hierarchy_properties.parent_codes())
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+
+    // Before the incoming edges go: the edges these concepts stated with a
+    // `child` property the last time they were written.
+    let stated_before: Vec<(String, String)> = conn
+        .prepare_cached(
+            "SELECT c.code, p.value
+             FROM   json_each(?2) b
+             JOIN   concepts c ON c.system_id = ?1 AND c.code = b.value
+             JOIN   concept_properties p ON p.concept_id = c.id
+             WHERE  p.property IN (SELECT value FROM json_each(?3))
+               AND  p.value_type = 'code'",
+        )
+        .and_then(|mut s| {
+            s.query_map(
+                rusqlite::params![system_id, batch_codes, child_properties],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect()
+        })
+        .map_err(db)?;
+    for (parent, child) in &stated_before {
+        if seen.contains(child.as_str()) {
+            continue;
+        }
+        conn.prepare_cached(
+            "DELETE FROM concept_hierarchy
+             WHERE  system_id = ?1 AND parent_code = ?2 AND child_code = ?3
+               AND  NOT EXISTS (
+                        SELECT 1 FROM concepts c
+                        JOIN   concept_properties p ON p.concept_id = c.id
+                        WHERE  c.system_id = ?1 AND c.code = ?3
+                          AND  p.property IN (SELECT value FROM json_each(?4))
+                          AND  p.value_type = 'code' AND p.value = ?2)",
+        )
+        .and_then(|mut s| {
+            s.execute(rusqlite::params![
+                system_id,
+                parent,
+                child,
+                parent_properties
+            ])
+        })
+        .map_err(db)?;
+    }
+
+    let mut clear = conn
+        .prepare_cached("DELETE FROM concept_hierarchy WHERE system_id = ?1 AND child_code = ?2")
+        .map_err(db)?;
+    for code in &codes {
+        clear
+            .execute(rusqlite::params![system_id, code])
+            .map_err(db)?;
+    }
+    Ok(batch_codes)
+}
+
+/// Write again the edges into the concepts of this write that a concept
+/// stored earlier states with a `child` property: [`clear_replaced_edges`]
+/// removed them with the other edges into these concepts, and the concept
+/// that states them is not part of the write (it was in another part of a
+/// chunked load, say). The concepts of the write state their own edges.
+///
+/// The statement starts from the codes of the write and finds the properties
+/// that name them through the `(property, value)` index.
+#[cfg(feature = "sqlite")]
+fn restore_edges_stated_by_parents(
+    conn: &Connection,
+    system_id: &str,
+    cs: &ParsedCodeSystem,
+    batch_codes: &str,
+) -> Result<(), HtsError> {
+    let child_properties = serde_json::to_string(cs.hierarchy_properties.child_codes())
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    conn.prepare_cached(RESTORE_EDGES_STATED_BY_PARENTS_SQL)
+        .and_then(|mut s| s.execute(rusqlite::params![system_id, batch_codes, child_properties]))
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    Ok(())
+}
+
+/// See [`restore_edges_stated_by_parents`]. `CROSS JOIN` keeps the codes of
+/// the write on the outside whatever the statistics say.
+#[cfg(feature = "sqlite")]
+pub(crate) const RESTORE_EDGES_STATED_BY_PARENTS_SQL: &str = "
+    INSERT OR IGNORE INTO concept_hierarchy (system_id, parent_code, child_code)
+    SELECT ?1, c.code, p.value
+    FROM   json_each(?3) k
+    CROSS JOIN json_each(?2) b
+    CROSS JOIN concept_properties p INDEXED BY idx_concept_properties_value
+    CROSS JOIN concepts c
+    WHERE  p.property = k.value AND p.value = b.value AND p.value_type = 'code'
+      AND  c.id = p.concept_id AND c.system_id = ?1 AND c.code <> p.value
+      AND  c.code NOT IN (SELECT value FROM json_each(?2))
+";
 
 #[cfg(feature = "sqlite")]
 fn insert_hierarchy(

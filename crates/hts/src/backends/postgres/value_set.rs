@@ -1324,11 +1324,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Some(s) => cs_version_for_msg(&client, s).await,
                             None => None,
                         };
-                        let cs_is_fragment = match req.system.as_deref() {
-                            Some(s) => {
-                                cs_content_for_url(&client, s).await.as_deref() == Some("fragment")
-                            }
-                            None => false,
+                        let cs_content = match req.system.as_deref() {
+                            Some(s) => cs_content_for_url(&client, s).await,
+                            None => None,
                         };
                         let vs_version_owned = selected_vs_version.clone();
                         return finish_validate_code_response(
@@ -1346,7 +1344,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             cs_version.as_deref(),
                             req.version.as_deref(),
                             req.lenient_display_validation.unwrap_or(false),
-                            cs_is_fragment,
+                            cs_content.as_deref(),
                             None,
                             None,
                         );
@@ -1398,12 +1396,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 Some(s) => cs_version_for_msg(&client, s).await,
                                 None => None,
                             };
-                            let cs_is_fragment = match req.system.as_deref() {
-                                Some(s) => {
-                                    cs_content_for_url(&client, s).await.as_deref()
-                                        == Some("fragment")
-                                }
-                                None => false,
+                            let cs_content = match req.system.as_deref() {
+                                Some(s) => cs_content_for_url(&client, s).await,
+                                None => None,
                             };
                             let vs_version_owned = selected_vs_version.clone();
                             return finish_validate_code_response(
@@ -1421,7 +1416,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 cs_version.as_deref(),
                                 req.version.as_deref(),
                                 req.lenient_display_validation.unwrap_or(false),
-                                cs_is_fragment,
+                                cs_content.as_deref(),
                                 None,
                                 None,
                             );
@@ -1839,9 +1834,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             None => None,
         };
         let vs_version_owned = selected_vs_version.clone();
-        let cs_is_fragment = match system_for_msg.as_deref() {
-            Some(s) => cs_content_for_url(&client, s).await.as_deref() == Some("fragment"),
-            None => false,
+        let cs_content = match system_for_msg.as_deref() {
+            Some(s) => cs_content_for_url(&client, s).await,
+            None => None,
         };
         // Echo display lookup: when the caller didn't provide a display but
         // the code lives in the underlying CS, look it up from `concepts` so
@@ -1872,7 +1867,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             cs_version.as_deref(),
             req.version.as_deref(),
             req.lenient_display_validation.unwrap_or(false),
-            cs_is_fragment,
+            cs_content.as_deref(),
             cs_display_lookup.as_deref(),
             normalized_code.as_deref(),
         )?;
@@ -3156,6 +3151,9 @@ async fn apply_compose_filters_pg(
                 v
             }
             "child-of" => pg_filter_child_of(client, system_url, system_id, value).await?,
+            "descendent-leaf" if is_concept_prop => {
+                pg_filter_descendent_leaf(client, system_url, system_id, value).await?
+            }
             "regex" => pg_filter_regex(client, system_id, property, value).await?,
             // Single-value `not-in` reduces to `!=`; both return concepts
             // whose property is NOT this value (concepts without the
@@ -3555,6 +3553,46 @@ async fn pg_filter_generalizes(
                JOIN concepts c ON c.system_id = $1 AND c.code = cc.ancestor_code
               WHERE cc.system_id = $1 AND cc.descendant_code = $2",
             &[&system_id, &code],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
+        .collect())
+}
+
+/// `descendent-leaf`: the concepts below `root_code` (never `root_code`
+/// itself) that have no children. Mirrors SQLite's `query_leaf_descendants`.
+async fn pg_filter_descendent_leaf(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    system_id: &str,
+    root_code: &str,
+) -> Result<Vec<(String, Option<String>)>, HtsError> {
+    if root_code.is_empty() {
+        return Err(HtsError::VsInvalid(format!(
+            "The system {system_url} filter with property = concept, op = descendent-leaf \
+             has no value"
+        )));
+    }
+
+    let rows = client
+        .query(
+            "SELECT c.code, c.display
+               FROM concept_closure cc
+               JOIN concepts c ON c.system_id = $1 AND c.code = cc.descendant_code
+              WHERE cc.system_id = $1
+                AND cc.ancestor_code = $2
+                AND cc.descendant_code <> $2
+                AND NOT EXISTS (
+                    SELECT 1 FROM concept_hierarchy h
+                     WHERE h.system_id = $1
+                       AND h.parent_code = cc.descendant_code
+                       AND h.child_code <> cc.descendant_code
+                )",
+            &[&system_id, &root_code],
         )
         .await
         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
@@ -5352,10 +5390,14 @@ fn finish_validate_code_response(
     cs_version_for_msg: Option<&str>,
     req_version_hint: Option<&str>,
     lenient_display: bool,
-    cs_is_fragment: bool,
+    // `CodeSystem.content` of the code system the code was looked for in;
+    // `None` when that code system is not stored.
+    cs_content: Option<&str>,
     cs_display_lookup: Option<&str>,
     normalized_code: Option<&str>,
 ) -> Result<ValidateCodeResponse, HtsError> {
+    let cs_is_fragment = cs_content == Some("fragment");
+    let cs_is_stored = cs_content.is_some();
     let qualifier_version: Option<&str> = if found.is_none() {
         req_version_hint.filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
     } else {
@@ -5439,13 +5481,21 @@ fn finish_validate_code_response(
             });
             // Companion issue when the code is not in the underlying CS at all
             // but the CS itself is loaded.
-            if code_unknown_in_cs && cs_version_for_msg.is_some() {
+            // A code system stored without a version is as much loaded as
+            // one with: the issue then names no version (#4131).
+            if code_unknown_in_cs && (cs_version_for_msg.is_some() || cs_is_stored) {
                 if let Some(sys) = system_for_msg {
-                    let cs_text = match cs_version_for_msg {
-                        Some(v) => {
-                            format!("Unknown code '{code}' in the CodeSystem '{sys}' version '{v}'")
-                        }
-                        None => format!("Unknown code '{code}' in the CodeSystem '{sys}'"),
+                    let (cs_text, message_id) = match cs_version_for_msg {
+                        Some(v) => (
+                            format!(
+                                "Unknown code '{code}' in the CodeSystem '{sys}' version '{v}'"
+                            ),
+                            "Unknown_Code_in_Version",
+                        ),
+                        None => (
+                            format!("Unknown code '{code}' in the CodeSystem '{sys}'"),
+                            "Unknown_Code_in",
+                        ),
                     };
                     issues.push(crate::types::ValidationIssue {
                         severity: "error".into(),
@@ -5454,7 +5504,7 @@ fn finish_validate_code_response(
                         text: cs_text,
                         expression: Some("Coding.code".into()),
                         location: None,
-                        message_id: Some("Unknown_Code_in_Version".into()),
+                        message_id: Some(message_id.into()),
                     });
                 }
             }

@@ -316,6 +316,9 @@ pub struct PostgresTerminologyBackend {
     /// VC*, and SS01 — every CS-touching op begins by resolving the URL to
     /// an internal `(system_id, name, version)` triple.
     pub(super) cs_resolved_meta_cache: ResolvedMetaCache,
+    /// `code_systems.id` → `CodeSystem.hierarchyMeaning`, which `$subsumes`
+    /// asks for on every request it has no remembered answer for.
+    pub(super) cs_hierarchy_meaning_cache: Arc<RwLock<HashMap<String, Option<String>>>>,
     /// `$subsumes` response memo — SS01 hot path was at 17% of SQLite
     /// after iter 2 because find_concept + check_ancestor (recursive CTE)
     /// ran on every request.
@@ -370,6 +373,17 @@ impl PostgresTerminologyBackend {
             // closures aren't rebuilt. For a fresh CI database, this is a no-op
             // because `hts import` already triggered the build via
             // `migrate_concept_closure_pg` at the end of the import phase.
+            // First the edges stored code systems state in properties an
+            // earlier release did not read: the closure backfill then
+            // rebuilds the closures of the code systems that gain one.
+            schema::migrate_property_hierarchy_pg(&mut client)
+                .await
+                .map_err(|e| {
+                    HtsError::StorageError(format!(
+                        "Failed to apply property hierarchy migration: {}",
+                        error_chain(&e)
+                    ))
+                })?;
             schema::migrate_concept_closure_pg(&mut client)
                 .await
                 .map_err(|e| {
@@ -393,6 +407,7 @@ impl PostgresTerminologyBackend {
             inline_compose_cache: Arc::new(RwLock::new(HashMap::new())),
             lookup_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
+            cs_hierarchy_meaning_cache: Arc::new(RwLock::new(HashMap::new())),
             subsumes_response_cache: Arc::new(RwLock::new(HashMap::new())),
             translate_response_cache: Arc::new(RwLock::new(HashMap::new())),
             refused_index: Arc::default(),
@@ -454,7 +469,7 @@ impl PostgresTerminologyBackend {
     }
 
     /// Build (or rebuild) `concept_closure` for every system that has
-    /// hierarchy edges but no closure rows.
+    /// concepts but no closure rows, or a stale closure.
     ///
     /// Called once at the end of a CLI bulk import so the server's first
     /// request doesn't pay the build cost. For SNOMED CT (~20M closure pairs)
@@ -649,6 +664,7 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             inline_compose_cache,
             lookup_response_cache,
             cs_resolved_meta_cache,
+            cs_hierarchy_meaning_cache,
             subsumes_response_cache,
             translate_response_cache,
             refused_index,
@@ -673,6 +689,7 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             inline_compose_cache,
             lookup_response_cache,
             cs_resolved_meta_cache,
+            cs_hierarchy_meaning_cache,
             subsumes_response_cache,
             translate_response_cache,
             // Iter 7k+: process-global closure COUNT(*) memo (see
@@ -1309,22 +1326,14 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                 .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
             let Some(row) = row else { continue };
             let sid: String = row.get(0);
-            let has_hier: bool = client
-                .query_one(
-                    "SELECT EXISTS(SELECT 1 FROM concept_hierarchy WHERE system_id = $1 LIMIT 1)",
-                    &[&sid],
-                )
-                .await
-                .map(|r| r.get(0))
-                .unwrap_or(false);
-            if has_hier {
-                if let Err(e) = schema::build_concept_closure_pg(&mut client, &sid).await {
-                    tracing::warn!(
-                        system_id = %sid,
-                        error = %error_chain(&e),
-                        "Failed to build concept_closure after import"
-                    );
-                }
+            // With or without hierarchy edges: without them the closure is
+            // each concept as its own ancestor.
+            if let Err(e) = schema::build_concept_closure_pg(&mut client, &sid).await {
+                tracing::warn!(
+                    system_id = %sid,
+                    error = %error_chain(&e),
+                    "Failed to build concept_closure after import"
+                );
             }
         }
 
@@ -1722,10 +1731,18 @@ async fn write_code_system(
         })?
         .get(0);
 
-    // Codes whose old parent edges this write has already cleared. A bundle
-    // can list the same code more than once, and the second occurrence must
-    // not wipe the edges the first one just inserted.
-    let mut edges_cleared: HashSet<&str> = HashSet::new();
+    // Replace the edges of the concepts this write holds rather than adding
+    // to them, so a re-import that moves a concept to a new parent (or
+    // reverses an edge) does not leave the old edge behind, which can form a
+    // cycle (#2129). Done for every concept before any edge is written: an
+    // edge can be stated by its parent (a `child` property), and the parent
+    // may come before the child in the bundle. Skipped on a fresh load
+    // (nothing to delete). Mirrors import/fhir_bundle.rs (SQLite).
+    let batch_codes = if skip_child_delete {
+        None
+    } else {
+        Some(clear_replaced_edges(client, &system_id, cs).await?)
+    };
 
     for concept in &cs.concepts {
         let rows = client
@@ -1756,25 +1773,9 @@ async fn write_code_system(
 
         stats.concepts += 1;
 
-        // Replace this concept's parent edges rather than adding to them, so a
-        // re-import that moves a concept to a new parent (or reverses an edge)
-        // does not leave the old edge behind, which can form a cycle (#2129).
-        // A concept and all its parents arrive in one batch, so this is safe
-        // across chunked loads. Skipped on a fresh load (nothing to delete).
-        // Mirrors import/fhir_bundle.rs (SQLite).
-        if !skip_child_delete && edges_cleared.insert(concept.code.as_str()) {
-            client
-                .execute(
-                    "DELETE FROM concept_hierarchy WHERE system_id = $1 AND child_code = $2",
-                    &[&system_id, &concept.code],
-                )
-                .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-        }
-
-        // Hierarchy from nesting or "parent" property.
-        if let Some(ref parent) = concept.parent_code {
-            insert_hierarchy(client, &system_id, parent, &concept.code).await?;
+        // Hierarchy: nesting, `parent` properties and `child` properties.
+        for (parent, child) in concept.edges() {
+            insert_hierarchy(client, &system_id, parent, child).await?;
         }
 
         // Replace any prior child rows for this concept so a re-import fully
@@ -1815,13 +1816,6 @@ async fn write_code_system(
                 )
                 .await
                 .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-            // Extra hierarchy edge from a "parent" property.
-            if prop.is_parent_edge {
-                if let Some(ref pv) = prop.parent_code_value {
-                    insert_hierarchy(client, &system_id, pv, &concept.code).await?;
-                }
-            }
         }
 
         for desig in &concept.designations {
@@ -1841,6 +1835,30 @@ async fn write_code_system(
                 .await
                 .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
         }
+    }
+
+    if let Some(batch_codes) = &batch_codes {
+        // The edges into these concepts that a concept stored earlier states
+        // with a `child` property: removed above with the other edges into
+        // them, and their parent is not part of this write. Mirrors
+        // `restore_edges_stated_by_parents` in import/fhir_bundle.rs.
+        client
+            .execute(
+                "INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                 SELECT $1, c.code, p.value
+                 FROM   concept_properties p
+                 JOIN   concepts c ON c.id = p.concept_id
+                 WHERE  p.property = ANY($3) AND p.value = ANY($2) AND p.value_type = 'code'
+                   AND  c.system_id = $1 AND c.code <> p.value AND c.code <> ALL($2)
+                 ON CONFLICT DO NOTHING",
+                &[
+                    &system_id,
+                    batch_codes,
+                    &cs.hierarchy_properties.child_codes(),
+                ],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
     }
 
     // A plain write drops the closure; the caller rebuilds it once the
@@ -1869,6 +1887,61 @@ async fn write_code_system(
     invalidate_expansion_cache_for_system(client, &cs.url).await?;
     stats.code_systems += 1;
     Ok(())
+}
+
+/// Remove the stored edges that a write of `cs` replaces, and return the
+/// codes it writes. Mirrors `clear_replaced_edges` in import/fhir_bundle.rs,
+/// which says which edges those are.
+async fn clear_replaced_edges<'a>(
+    client: &impl GenericClient,
+    system_id: &str,
+    cs: &'a ParsedCodeSystem,
+) -> Result<Vec<&'a str>, HtsError> {
+    let db = |e: tokio_postgres::Error| HtsError::StorageError(error_chain(&e));
+    let mut codes: Vec<&str> = Vec::with_capacity(cs.concepts.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(cs.concepts.len());
+    for concept in &cs.concepts {
+        if seen.insert(concept.code.as_str()) {
+            codes.push(concept.code.as_str());
+        }
+    }
+
+    // Before the incoming edges go: the edges these concepts stated with a
+    // `child` property the last time they were written. One of them stays
+    // when its child is not part of this write and states the edge itself.
+    client
+        .execute(
+            "DELETE FROM concept_hierarchy h
+             USING  concepts c
+             JOIN   concept_properties p ON p.concept_id = c.id
+             WHERE  c.system_id = $1 AND c.code = ANY($2)
+               AND  p.property = ANY($3) AND p.value_type = 'code'
+               AND  h.system_id = $1 AND h.parent_code = c.code AND h.child_code = p.value
+               AND  p.value <> ALL($2)
+               AND  NOT EXISTS (
+                        SELECT 1 FROM concepts k
+                        JOIN   concept_properties kp ON kp.concept_id = k.id
+                        WHERE  k.system_id = $1 AND k.code = p.value
+                          AND  kp.property = ANY($4) AND kp.value_type = 'code'
+                          AND  kp.value = c.code)",
+            &[
+                &system_id,
+                &codes,
+                &cs.hierarchy_properties.child_codes(),
+                &cs.hierarchy_properties.parent_codes(),
+            ],
+        )
+        .await
+        .map_err(db)?;
+
+    client
+        .execute(
+            "DELETE FROM concept_hierarchy WHERE system_id = $1 AND child_code = ANY($2)",
+            &[&system_id, &codes],
+        )
+        .await
+        .map_err(db)?;
+    Ok(codes)
 }
 
 async fn insert_hierarchy(

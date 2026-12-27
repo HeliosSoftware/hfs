@@ -46,6 +46,62 @@ pub(crate) const MAX_CLOSURE_RESOURCE_BYTES: usize = 5 * 1024 * 1024;
 /// Longest closure table name, in characters.
 pub(crate) const MAX_CLOSURE_NAME_CHARS: usize = 64;
 
+/// The concepts of one code system that a closure build found to be their
+/// own descendants: the stored hierarchy has a cycle through each of them.
+///
+/// A cycle is bad data: a concept nested in one that names it as its
+/// `parent`, two concepts that each state the other as a parent. The edges
+/// are kept as the code system states them and the build ends anyway (it
+/// visits a concept once per ancestor), so every member of a cycle becomes an
+/// ancestor and a descendant of every other one. `$subsumes` then answers
+/// `subsumes` for two of them whichever way round they are asked, and each
+/// is in an `is-a` on the other. This type only makes the condition visible
+/// in the log, once per build.
+#[derive(Debug, Default)]
+pub(crate) struct HierarchyCycles {
+    count: usize,
+    /// The first few codes, for the log line.
+    sample: Vec<String>,
+    last: Option<String>,
+}
+
+impl HierarchyCycles {
+    const SAMPLE: usize = 10;
+
+    /// `code` is reachable from itself. Called once per edge that leads back
+    /// to it, so the same code can come several times in a row.
+    pub(crate) fn found(&mut self, code: &str) {
+        if self.last.as_deref() == Some(code) {
+            return;
+        }
+        self.last = Some(code.to_owned());
+        self.count += 1;
+        if self.sample.len() < Self::SAMPLE {
+            self.sample.push(code.to_owned());
+        }
+    }
+
+    /// The number of concepts found on a cycle.
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Logs a warning when the build found any.
+    pub(crate) fn report(&self, system_id: &str) {
+        if self.count > 0 {
+            tracing::warn!(
+                system_id,
+                concepts_on_a_cycle = self.count,
+                sample = ?self.sample,
+                "The hierarchy of this code system has a cycle: each of these concepts is its \
+                 own ancestor. Subsumption between the concepts of a cycle holds both ways \
+                 until the code system is corrected"
+            );
+        }
+    }
+}
+
 /// What one `$closure` request asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClosureCall {
@@ -174,8 +230,9 @@ fn is_code_system(resource: &Value) -> bool {
 /// The hierarchies of the `tx-resource` code systems kept with a closure
 /// table, by code system URL: for each code, its direct parents.
 ///
-/// The edges are the ones an import of the same resource stores: a concept
-/// nested in another, and a `parent` property with a code value.
+/// The edges are the ones an import of the same resource stores
+/// ([`crate::import::bundle_parser::ParsedConcept::edges`]): a concept nested
+/// in another, and what the `parent` and `child` properties state.
 #[derive(Debug, Default)]
 pub(crate) struct TxHierarchies {
     parents: HashMap<String, HashMap<String, Vec<String>>>,
@@ -200,20 +257,11 @@ impl TxHierarchies {
                 continue;
             }
             let mut edges: HashMap<String, Vec<String>> = HashMap::new();
-            for concept in &parsed.concepts {
-                let nested = concept.parent_code.iter();
-                let by_property = concept
-                    .properties
-                    .iter()
-                    .filter(|property| property.is_parent_edge)
-                    .filter_map(|property| property.parent_code_value.as_ref());
-                let mut above = nested.chain(by_property).peekable();
-                if above.peek().is_some() {
-                    edges
-                        .entry(concept.code.clone())
-                        .or_default()
-                        .extend(above.cloned());
-                }
+            for (parent, child) in parsed.concepts.iter().flat_map(|c| c.edges()) {
+                edges
+                    .entry(child.to_owned())
+                    .or_default()
+                    .push(parent.to_owned());
             }
             // A parent stated more than once counts once. Each list is
             // sorted and deduplicated once here, rather than searched for
@@ -474,6 +522,24 @@ mod tests {
     use super::*;
     use crate::types::CLOSURE_RELATION;
     use serde_json::json;
+
+    #[test]
+    fn a_concept_on_a_cycle_is_counted_once() {
+        let mut cycles = HierarchyCycles::default();
+        assert_eq!(cycles.count(), 0);
+        // One call per edge that leads back to the concept.
+        cycles.found("x");
+        cycles.found("x");
+        cycles.found("y");
+        assert_eq!(cycles.count(), 2);
+        assert_eq!(cycles.sample, ["x", "y"]);
+        // More than the log line names are still counted.
+        for n in 0..50 {
+            cycles.found(&format!("c{n}"));
+        }
+        assert_eq!(cycles.count(), 52);
+        assert_eq!(cycles.sample.len(), HierarchyCycles::SAMPLE);
+    }
 
     fn request(name: &str) -> ClosureRequest {
         ClosureRequest {

@@ -718,6 +718,7 @@ pub(crate) async fn build_concept_closure_in_transaction(
 
     let mut visit_gen: Vec<u32> = vec![0; concepts.len()];
     let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut cycles = crate::backends::closure::HierarchyCycles::default();
 
     for anc_idx in 0..concepts.len() {
         let g = (anc_idx as u32) + 1;
@@ -742,12 +743,15 @@ pub(crate) async fn build_concept_closure_in_transaction(
             }
 
             for &ci in &children[idx] {
-                if visit_gen[ci] != g {
+                if ci == anc_idx {
+                    cycles.found(&concepts[anc_idx]);
+                } else if visit_gen[ci] != g {
                     queue.push_back(ci);
                 }
             }
         }
     }
+    cycles.report(system_id);
 
     if !anc_batch.is_empty() {
         tx.execute(insert_sql, &[&system_id, &anc_batch, &des_batch])
@@ -757,8 +761,162 @@ pub(crate) async fn build_concept_closure_in_transaction(
     Ok(())
 }
 
-/// Populate `concept_closure` for every code system that has hierarchy edges
-/// but no closure rows yet. Mirrors `migrate_concept_closure` for SQLite.
+/// One-time backfill: write the hierarchy edges that the code systems stored
+/// by an earlier release state in properties that release did not read (see
+/// [`PropertyBackfill`](crate::import::hierarchy_edges::PropertyBackfill)).
+/// Mirrors `sqlite/schema.rs::migrate_property_hierarchy`, which says what is
+/// written and why an earlier release keeps working on the database.
+///
+/// One transaction that holds the schema advisory lock: of two servers that
+/// start on one database, the second waits for the first, finds the ledger
+/// row and does nothing. The ledger row is written in that transaction, so
+/// it exists only once the edges do. [`migrate_concept_closure_pg`], which
+/// runs next, rebuilds the closures of the code systems marked stale here.
+pub async fn migrate_property_hierarchy_pg(
+    client: &mut tokio_postgres::Client,
+) -> Result<(), tokio_postgres::Error> {
+    use crate::import::hierarchy_edges::{
+        CodeSpellings, PROPERTY_HIERARCHY_MARKER, PropertyBackfill, stated_edge,
+    };
+
+    const RAN: &str = "SELECT 1 FROM bootstrap_imports WHERE path = $1";
+    if client
+        .query_opt(RAN, &[&PROPERTY_HIERARCHY_MARKER])
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    let tx = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+        .start()
+        .await?;
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&HTS_SCHEMA_LOCK])
+        .await?;
+    if tx
+        .query_opt(RAN, &[&PROPERTY_HIERARCHY_MARKER])
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let mut backfill = PropertyBackfill::default();
+    for row in tx
+        .query(
+            "SELECT id, resource_json->'property', resource_json->>'caseSensitive'
+             FROM   code_systems
+             WHERE  jsonb_typeof(resource_json->'property') = 'array'",
+            &[],
+        )
+        .await?
+    {
+        let declared: Option<serde_json::Value> = row.get(1);
+        let case_sensitive = row
+            .get::<_, Option<String>>(2)
+            .and_then(|text| text.parse::<bool>().ok());
+        backfill.declare(row.get(0), declared.as_ref(), case_sensitive);
+    }
+
+    // (concept code, kind, value) of every stored property that states an
+    // edge, by code system.
+    let mut stated: std::collections::BTreeMap<String, Vec<(String, _, String)>> =
+        std::collections::BTreeMap::new();
+    for property in backfill.property_codes() {
+        for row in tx
+            .query(
+                "SELECT c.system_id, c.code, p.value
+                 FROM   concept_properties p
+                 JOIN   concepts c ON c.id = p.concept_id
+                 WHERE  p.property = $1 AND p.value_type = 'code'",
+                &[&property],
+            )
+            .await?
+        {
+            let system_id: String = row.get(0);
+            if let Some(kind) = backfill.kind(&system_id, &property) {
+                stated
+                    .entry(system_id)
+                    .or_default()
+                    .push((row.get(1), kind, row.get(2)));
+            }
+        }
+    }
+
+    let mut systems = 0usize;
+    let mut edges = 0u64;
+    for (system_id, rows) in &stated {
+        let case_sensitive = backfill.case_sensitive(system_id);
+        let codes: Vec<String> = if case_sensitive == Some(true) {
+            Vec::new()
+        } else {
+            tx.query(
+                "SELECT code FROM concepts WHERE system_id = $1",
+                &[system_id],
+            )
+            .await?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect()
+        };
+        let spellings = (case_sensitive != Some(true))
+            .then(|| CodeSpellings::new(codes.iter().map(String::as_str), case_sensitive));
+        let (parents, children): (Vec<String>, Vec<String>) = rows
+            .iter()
+            .filter_map(|(concept, kind, value)| {
+                stated_edge(*kind, concept, value, spellings.as_ref())
+            })
+            .unzip();
+        let mut added = 0u64;
+        const BATCH: usize = 50_000;
+        for (parents, children) in parents.chunks(BATCH).zip(children.chunks(BATCH)) {
+            added += tx
+                .execute(
+                    "INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                     SELECT $1, parent, child
+                     FROM UNNEST($2::text[], $3::text[]) AS t(parent, child)
+                     ON CONFLICT DO NOTHING",
+                    &[system_id, &parents, &children],
+                )
+                .await?;
+        }
+        if added > 0 {
+            tx.execute(
+                "INSERT INTO concept_closure_stale (system_id) VALUES ($1)
+                 ON CONFLICT DO NOTHING",
+                &[system_id],
+            )
+            .await?;
+            systems += 1;
+            edges += added;
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO bootstrap_imports (path, content_hash, size_bytes) VALUES ($1, '', 0)",
+        &[&PROPERTY_HIERARCHY_MARKER],
+    )
+    .await?;
+    tx.commit().await?;
+
+    if systems > 0 {
+        tracing::info!(
+            code_systems = systems,
+            edges,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Added the hierarchy edges that stored code systems state in parent/child \
+             properties under other codes than `parent`; their closures are rebuilt next"
+        );
+    }
+    Ok(())
+}
+
+/// Populate `concept_closure` for every code system that has concepts but no
+/// closure rows yet, and for those marked stale. Mirrors
+/// `migrate_concept_closure` for SQLite: a code system without hierarchy has
+/// a closure too, each concept as its own ancestor.
 ///
 /// Called once at server startup so existing databases (imported before the
 /// closure table was introduced) are migrated automatically, and at the end of
@@ -779,8 +937,8 @@ pub async fn migrate_concept_closure_pg(
         .query(
             "SELECT cs.id FROM code_systems cs
              WHERE (EXISTS (
-                       SELECT 1 FROM concept_hierarchy h
-                       WHERE  h.system_id = cs.id
+                       SELECT 1 FROM concepts k
+                       WHERE  k.system_id = cs.id
                        LIMIT  1
                    )
                AND NOT EXISTS (
@@ -799,20 +957,51 @@ pub async fn migrate_concept_closure_pg(
         .map(|r| r.get::<_, String>(0))
         .collect();
 
+    // Two servers that start together both find the same code systems here.
+    // One closure at a time per code system, and the second server looks
+    // again once it holds the lock: it then finds the closure the first one
+    // built and builds nothing.
+    let started = std::time::Instant::now();
+    let mut rebuilt = 0usize;
     for sid in &systems_needing_closure {
-        build_concept_closure_pg(client, sid).await?;
-        // Expansions answered from the stale closure were stored; drop them
-        // so the rebuilt closure is what the next `$expand` reads.
-        client
-            .execute(
-                "DELETE FROM value_set_expansions WHERE value_set_id IN (
-                     SELECT e.value_set_id FROM value_set_expansions e
-                     JOIN code_systems cs ON cs.url = e.system_url
-                     WHERE cs.id = $1
-                 )",
+        let tx = client.transaction().await?;
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&format!("hts-concept-closure:{sid}")],
+        )
+        .await?;
+        let still_needed: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM concept_closure_stale WHERE system_id = $1)
+                     OR NOT EXISTS (SELECT 1 FROM concept_closure WHERE system_id = $1)",
                 &[sid],
             )
-            .await?;
+            .await?
+            .get(0);
+        if !still_needed {
+            continue;
+        }
+        build_concept_closure_in_transaction(&tx, sid).await?;
+        // Expansions answered from the stale closure were stored; drop them
+        // so the rebuilt closure is what the next `$expand` reads.
+        tx.execute(
+            "DELETE FROM value_set_expansions WHERE value_set_id IN (
+                 SELECT e.value_set_id FROM value_set_expansions e
+                 JOIN code_systems cs ON cs.url = e.system_url
+                 WHERE cs.id = $1
+             )",
+            &[sid],
+        )
+        .await?;
+        tx.commit().await?;
+        rebuilt += 1;
     }
-    Ok(systems_needing_closure.len())
+    if rebuilt > 0 {
+        tracing::info!(
+            code_systems = rebuilt,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Built the concept closure of the code systems that had none or a stale one"
+        );
+    }
+    Ok(rebuilt)
 }

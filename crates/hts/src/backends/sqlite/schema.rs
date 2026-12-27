@@ -497,6 +497,7 @@ pub(crate) fn build_concept_closure_in_transaction(
     // distinct from all previous and future BFS generations.
     let mut visit_gen: Vec<u32> = vec![0; concepts.len()];
     let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut cycles = crate::backends::closure::HierarchyCycles::default();
 
     let mut insert_stmt = conn.prepare_cached(
         "INSERT INTO concept_closure (system_id, ancestor_code, descendant_code)
@@ -522,12 +523,15 @@ pub(crate) fn build_concept_closure_in_transaction(
             ])?;
 
             for &ci in &children[idx] {
-                if visit_gen[ci] != g {
+                if ci == anc_idx {
+                    cycles.found(&concepts[anc_idx]);
+                } else if visit_gen[ci] != g {
                     queue.push_back(ci);
                 }
             }
         }
     }
+    cycles.report(system_id);
     conn.execute(
         "DELETE FROM concept_closure_stale WHERE system_id = ?1",
         rusqlite::params![system_id],
@@ -535,8 +539,152 @@ pub(crate) fn build_concept_closure_in_transaction(
     Ok(())
 }
 
-/// Populate `concept_closure` for all code systems that have hierarchy edges
-/// but no closure rows yet.
+/// One-time backfill: write the hierarchy edges that the code systems stored
+/// by an earlier release state in properties that release did not read (see
+/// [`PropertyBackfill`](crate::import::hierarchy_edges::PropertyBackfill)).
+///
+/// The edges are added to `concept_hierarchy`; nothing is removed and no
+/// table changes shape, so an earlier release keeps working on the database.
+/// A code system that gains an edge is marked in `concept_closure_stale`, and
+/// [`migrate_concept_closure`], which runs next, rebuilds its closure and
+/// drops the expansions cached from the old one.
+///
+/// Everything, the ledger row that records the run included, is one
+/// transaction: a server that stops part-way leaves the database as it was
+/// and the next start does the whole of it. The closure rebuilds are their
+/// own transactions, and the stale marks make the next start take up the
+/// ones that are left.
+///
+/// Reads only the rows of the properties concerned, through the
+/// `(property, value)` index: a database with SNOMED CT and no code system
+/// of this kind reads nothing of SNOMED CT.
+pub fn migrate_property_hierarchy(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+    use crate::import::hierarchy_edges::{
+        CodeSpellings, PROPERTY_HIERARCHY_MARKER, PropertyBackfill, stated_edge,
+    };
+    use rusqlite::OptionalExtension;
+
+    let ran = |conn: &rusqlite::Connection| -> rusqlite::Result<bool> {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM bootstrap_imports WHERE path = ?1",
+                [PROPERTY_HIERARCHY_MARKER],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false))
+    };
+    if ran(conn)? {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if ran(&tx)? {
+        return Ok(());
+    }
+
+    let mut backfill = PropertyBackfill::default();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, json_extract(resource_json, '$.property'),
+                    json_extract(resource_json, '$.caseSensitive')
+             FROM   code_systems
+             WHERE  resource_json IS NOT NULL AND json_valid(resource_json)
+               AND  json_type(resource_json, '$.property') = 'array'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let declared: Option<serde_json::Value> = row
+                .get::<_, Option<String>>(1)?
+                .and_then(|text| serde_json::from_str(&text).ok());
+            // SQLite hands a JSON boolean back as 0 or 1.
+            let case_sensitive = row.get::<_, Option<i64>>(2).ok().flatten().map(|v| v != 0);
+            backfill.declare(row.get(0)?, declared.as_ref(), case_sensitive);
+        }
+    }
+
+    // (concept code, kind, value) of every stored property that states an
+    // edge, by code system.
+    let mut stated: std::collections::BTreeMap<String, Vec<(String, _, String)>> =
+        std::collections::BTreeMap::new();
+    for property in backfill.property_codes() {
+        let mut stmt = tx.prepare(
+            "SELECT c.system_id, c.code, p.value
+             FROM   concept_properties p INDEXED BY idx_concept_properties_value
+             CROSS JOIN concepts c
+             WHERE  p.property = ?1 AND p.value_type = 'code' AND c.id = p.concept_id",
+        )?;
+        let mut rows = stmt.query([&property])?;
+        while let Some(row) = rows.next()? {
+            let system_id: String = row.get(0)?;
+            if let Some(kind) = backfill.kind(&system_id, &property) {
+                stated
+                    .entry(system_id)
+                    .or_default()
+                    .push((row.get(1)?, kind, row.get(2)?));
+            }
+        }
+    }
+
+    let mut systems = 0usize;
+    let mut edges = 0usize;
+    for (system_id, rows) in &stated {
+        let case_sensitive = backfill.case_sensitive(system_id);
+        let codes: Vec<String> = if case_sensitive == Some(true) {
+            Vec::new()
+        } else {
+            tx.prepare("SELECT code FROM concepts WHERE system_id = ?1")?
+                .query_map([system_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let spellings = (case_sensitive != Some(true))
+            .then(|| CodeSpellings::new(codes.iter().map(String::as_str), case_sensitive));
+        let mut insert = tx.prepare_cached(
+            "INSERT OR IGNORE INTO concept_hierarchy (system_id, parent_code, child_code)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        let mut added = 0usize;
+        for (concept, kind, value) in rows {
+            if let Some((parent, child)) = stated_edge(*kind, concept, value, spellings.as_ref()) {
+                added += insert.execute(rusqlite::params![system_id, parent, child])?;
+            }
+        }
+        if added > 0 {
+            tx.execute(
+                "INSERT OR IGNORE INTO concept_closure_stale (system_id) VALUES (?1)",
+                [system_id],
+            )?;
+            systems += 1;
+            edges += added;
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO bootstrap_imports (path, content_hash, size_bytes) VALUES (?1, '', 0)",
+        [PROPERTY_HIERARCHY_MARKER],
+    )?;
+    tx.commit()?;
+
+    if systems > 0 {
+        tracing::info!(
+            code_systems = systems,
+            edges,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Added the hierarchy edges that stored code systems state in parent/child \
+             properties under other codes than `parent`; their closures are rebuilt next"
+        );
+    }
+    Ok(())
+}
+
+/// Populate `concept_closure` for all code systems that have concepts but no
+/// closure rows yet, and for those marked stale.
+///
+/// A code system without hierarchy has a closure too: one row per concept,
+/// the concept as its own ancestor. Every read of the hierarchy (`is-a`,
+/// `is-not-a`, `generalizes`, `$subsumes`) then finds a concept to be within
+/// itself whether or not its code system has edges, without a second rule
+/// for code systems that have none (#4131).
 ///
 /// Checks per-system rather than globally, so a database that already has
 /// closure for SNOMED but is missing it for a newly imported system is handled
@@ -550,14 +698,16 @@ pub(crate) fn build_concept_closure_in_transaction(
 /// Returns the number of systems rebuilt, so callers can log whether any work
 /// happened rather than guessing.
 pub fn migrate_concept_closure(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
-    // Find every system that has hierarchy edges but no closure rows at all.
+    // Find every system that has concepts but no closure rows at all: two
+    // index probes per code system, whatever the number of concepts.
     let systems_needing_closure: Vec<String> = {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT h.system_id
-             FROM   concept_hierarchy h
-             WHERE  NOT EXISTS (
+            "SELECT s.id
+             FROM   code_systems s
+             WHERE  EXISTS (SELECT 1 FROM concepts k WHERE k.system_id = s.id)
+               AND  NOT EXISTS (
                         SELECT 1 FROM concept_closure c
-                        WHERE  c.system_id = h.system_id
+                        WHERE  c.system_id = s.id
                         LIMIT  1
                     )
              UNION
@@ -567,6 +717,7 @@ pub fn migrate_concept_closure(conn: &rusqlite::Connection) -> rusqlite::Result<
             .collect::<rusqlite::Result<_>>()?
     };
 
+    let started = std::time::Instant::now();
     for sid in &systems_needing_closure {
         build_concept_closure(conn, sid)?;
         // Expansions answered from the stale closure were persisted; drop
@@ -585,6 +736,13 @@ pub fn migrate_concept_closure(conn: &rusqlite::Connection) -> rusqlite::Result<
         }
     }
 
+    if !systems_needing_closure.is_empty() {
+        tracing::info!(
+            code_systems = systems_needing_closure.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Built the concept closure of the code systems that had none or a stale one"
+        );
+    }
     Ok(systems_needing_closure.len())
 }
 
@@ -1734,5 +1892,226 @@ mod tests {
         migrate_icd9cm_reimport(&conn).unwrap();
 
         assert_eq!(ledger_paths(&conn), vec![ICD9CM_MARKER.to_string()]);
+    }
+
+    // ── migrate_property_hierarchy (#4131) ─────────────────────────────────
+
+    /// A database as a server before #4131 left it: the code system declares
+    /// `subsumedBy` as its parent property and `narrower` as a child
+    /// property, the concepts carry them, and no edge was written.
+    fn db_before_property_hierarchy() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+        let resource = serde_json::json!({
+            "resourceType": "CodeSystem", "url": "http://example.org/v3", "caseSensitive": true,
+            "property": [
+                {"code": "subsumedBy", "type": "code",
+                 "uri": "http://hl7.org/fhir/concept-properties#parent"},
+                {"code": "narrower", "type": "code",
+                 "uri": "http://hl7.org/fhir/concept-properties#child"},
+                {"code": "status", "type": "code",
+                 "uri": "http://hl7.org/fhir/concept-properties#status"}
+            ]
+        });
+        conn.execute(
+            "INSERT INTO code_systems (id, url, created_at, updated_at, resource_json)
+             VALUES ('v3', 'http://example.org/v3', 't', 't', ?1),
+                    ('plain', 'http://example.org/plain', 't', 't', '{}'),
+                    ('native', 'http://example.org/native', 't', 't', NULL)",
+            [resource.to_string()],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO concepts (id, system_id, code) VALUES
+                 (1, 'v3', 'ACT'), (2, 'v3', 'ENTRY'), (3, 'v3', 'GROUP'), (4, 'v3', 'LEAF'),
+                 (10, 'plain', 'a'), (11, 'plain', 'b'),
+                 (20, 'native', 'a'), (21, 'native', 'b');
+             INSERT INTO concept_properties (concept_id, property, value_type, value) VALUES
+                 (2, 'subsumedBy', 'code', 'ACT'),
+                 (3, 'subsumedBy', 'code', 'ACT'),
+                 (4, 'subsumedBy', 'code', 'ENTRY'),
+                 (4, 'subsumedBy', 'code', 'GROUP'),
+                 (4, 'subsumedBy', 'code', 'LEAF'),
+                 (4, 'subsumedBy', 'string', 'ACT'),
+                 (4, 'status', 'code', 'ACT'),
+                 (1, 'narrower', 'code', 'GROUP'),
+                 -- Not declared by its code system: states nothing.
+                 (11, 'subsumedBy', 'code', 'a'),
+                 (21, 'narrower', 'code', 'a');
+             -- The closure of a code system that had no edges: none.
+             INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                 VALUES ('native', 'a', 'b');
+             INSERT INTO concept_closure (system_id, ancestor_code, descendant_code)
+                 VALUES ('native', 'a', 'a'), ('native', 'b', 'b'), ('native', 'a', 'b');",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn edges(conn: &rusqlite::Connection, system_id: &str) -> Vec<(String, String)> {
+        conn.prepare(
+            "SELECT parent_code, child_code FROM concept_hierarchy
+             WHERE system_id = ?1 ORDER BY 1, 2",
+        )
+        .unwrap()
+        .query_map([system_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    fn stale(conn: &rusqlite::Connection) -> Vec<String> {
+        conn.prepare("SELECT system_id FROM concept_closure_stale ORDER BY 1")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn pair(parent: &str, child: &str) -> (String, String) {
+        (parent.to_string(), child.to_string())
+    }
+
+    #[test]
+    fn property_hierarchy_migration_adds_the_edges_stored_properties_state() {
+        use crate::import::hierarchy_edges::PROPERTY_HIERARCHY_MARKER;
+        let mut conn = db_before_property_hierarchy();
+
+        migrate_property_hierarchy(&mut conn).unwrap();
+
+        // Every parent and child property, both parents of LEAF, no self
+        // edge, nothing from a value that is not a code or from a property
+        // that is not a hierarchy property.
+        assert_eq!(
+            edges(&conn, "v3"),
+            vec![
+                pair("ACT", "ENTRY"),
+                pair("ACT", "GROUP"),
+                pair("ENTRY", "LEAF"),
+                pair("GROUP", "LEAF"),
+            ]
+        );
+        // A code system that does not declare the property is left alone,
+        // and so is one that has no stored resource.
+        assert!(edges(&conn, "plain").is_empty());
+        assert_eq!(edges(&conn, "native"), vec![pair("a", "b")]);
+        // Only the code system that gained edges has its closure rebuilt.
+        assert_eq!(stale(&conn), vec!["v3".to_string()]);
+        assert!(ledger_paths(&conn).contains(&PROPERTY_HIERARCHY_MARKER.to_string()));
+
+        // The closure migration that follows at startup does the rest: the
+        // code system that gained edges, and the one that has concepts and
+        // never had a closure because it has no edges.
+        assert_eq!(migrate_concept_closure(&conn).unwrap(), 2);
+        let plain: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM concept_closure
+                 WHERE system_id = 'plain' AND ancestor_code = descendant_code",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(plain, 2);
+        let below_act: Vec<String> = conn
+            .prepare(
+                "SELECT descendant_code FROM concept_closure
+                 WHERE system_id = 'v3' AND ancestor_code = 'ACT' ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(below_act, ["ACT", "ENTRY", "GROUP", "LEAF"]);
+        assert!(stale(&conn).is_empty());
+    }
+
+    #[test]
+    fn property_hierarchy_migration_runs_once() {
+        let mut conn = db_before_property_hierarchy();
+        migrate_property_hierarchy(&mut conn).unwrap();
+        migrate_concept_closure(&conn).unwrap();
+
+        // What an import did since is not second-guessed at the next start.
+        conn.execute(
+            "DELETE FROM concept_hierarchy WHERE system_id = 'v3' AND child_code = 'LEAF'",
+            [],
+        )
+        .unwrap();
+        migrate_property_hierarchy(&mut conn).unwrap();
+        assert_eq!(
+            edges(&conn, "v3"),
+            vec![pair("ACT", "ENTRY"), pair("ACT", "GROUP")]
+        );
+        assert!(stale(&conn).is_empty());
+    }
+
+    #[test]
+    fn property_hierarchy_migration_that_fails_leaves_nothing_behind() {
+        use crate::import::hierarchy_edges::PROPERTY_HIERARCHY_MARKER;
+        let mut conn = db_before_property_hierarchy();
+        // The step after the edges fails.
+        conn.execute_batch("DROP TABLE concept_closure_stale;")
+            .unwrap();
+
+        assert!(migrate_property_hierarchy(&mut conn).is_err());
+        assert!(edges(&conn, "v3").is_empty(), "edges without the marker");
+        assert!(!ledger_paths(&conn).contains(&PROPERTY_HIERARCHY_MARKER.to_string()));
+
+        // The next start does the whole of it.
+        conn.execute_batch("CREATE TABLE concept_closure_stale (system_id TEXT PRIMARY KEY);")
+            .unwrap();
+        migrate_property_hierarchy(&mut conn).unwrap();
+        assert_eq!(edges(&conn, "v3").len(), 4);
+        assert!(ledger_paths(&conn).contains(&PROPERTY_HIERARCHY_MARKER.to_string()));
+    }
+
+    #[test]
+    fn property_hierarchy_migration_names_the_stored_spelling() {
+        let mut conn = db_before_property_hierarchy();
+        conn.execute(
+            "UPDATE code_systems SET resource_json =
+                 json_set(resource_json, '$.caseSensitive', json('false')) WHERE id = 'v3'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE concept_properties SET value = 'act' WHERE value = 'ACT' AND concept_id = 2",
+            [],
+        )
+        .unwrap();
+
+        migrate_property_hierarchy(&mut conn).unwrap();
+        assert!(edges(&conn, "v3").contains(&pair("ACT", "ENTRY")));
+    }
+
+    #[test]
+    fn property_hierarchy_migration_reads_only_hierarchy_properties() {
+        // The rows are found through the (property, value) index: a database
+        // with millions of other properties is not scanned.
+        let conn = db_before_property_hierarchy();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT c.system_id, c.code, p.value
+                 FROM   concept_properties p INDEXED BY idx_concept_properties_value
+                 CROSS JOIN concepts c
+                 WHERE  p.property = ?1 AND p.value_type = 'code' AND c.id = p.concept_id",
+            )
+            .unwrap()
+            .query_map(["subsumedBy"], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_concept_properties_value (property=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN")),
+            "{plan:?}"
+        );
     }
 }

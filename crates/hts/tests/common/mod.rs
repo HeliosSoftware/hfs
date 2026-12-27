@@ -182,6 +182,15 @@ impl TestApp {
         }
     }
 
+    /// A `TestApp` around a router the test built itself, for a server on a
+    /// database file the test opens more than once.
+    pub fn from_router(router: Router) -> Self {
+        TestApp {
+            router,
+            _directory: None,
+        }
+    }
+
     /// The router, for the scenarios shared with the PostgreSQL tests.
     pub fn router(&self) -> &Router {
         &self.router

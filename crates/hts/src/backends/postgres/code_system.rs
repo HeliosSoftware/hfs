@@ -59,6 +59,56 @@ async fn resolve_code_system_cached(
     }
 }
 
+impl PostgresTerminologyBackend {
+    /// Refuses a `$subsumes` request on a code system whose hierarchy does
+    /// not state subsumption
+    /// ([`crate::backends::hierarchy::ensure_hierarchy_means_subsumption`]).
+    ///
+    /// A request on a code system that was asked about before runs no
+    /// statement here: the code system and its `hierarchyMeaning` are both
+    /// remembered until the next write.
+    async fn ensure_subsumption_is_stated(
+        &self,
+        client: &tokio_postgres::Client,
+        req: &SubsumesRequest,
+    ) -> Result<(), HtsError> {
+        let (system_id, _, _) = resolve_code_system_cached(
+            &self.cs_resolved_meta_cache,
+            client,
+            &req.system,
+            req.version.as_deref(),
+            None,
+        )
+        .await?;
+        let remembered = self
+            .cs_hierarchy_meaning_cache
+            .read()
+            .ok()
+            .and_then(|read| read.get(&system_id).cloned());
+        let meaning = match remembered {
+            Some(meaning) => meaning,
+            None => {
+                let meaning: Option<String> = client
+                    .query_opt(
+                        "SELECT resource_json->>'hierarchyMeaning' FROM code_systems WHERE id = $1",
+                        &[&system_id],
+                    )
+                    .await
+                    .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+                    .and_then(|row| row.get(0));
+                if let Ok(mut write) = self.cs_hierarchy_meaning_cache.write() {
+                    write.insert(system_id, meaning.clone());
+                }
+                meaning
+            }
+        };
+        crate::backends::hierarchy::ensure_hierarchy_means_subsumption(
+            &req.system,
+            meaning.as_deref(),
+        )
+    }
+}
+
 /// Build the `$lookup` response cache key. `None` signals "skip caching"
 /// (currently when `useSupplement` is set, since merged responses depend on
 /// per-request supplement resolution).
@@ -790,6 +840,9 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .get()
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+
+        // Whatever the two codes are, and before they are looked at.
+        self.ensure_subsumption_is_stated(&client, &req).await?;
 
         let (system_id, _, _) = resolve_code_system_cached(
             &self.cs_resolved_meta_cache,
@@ -1922,7 +1975,13 @@ async fn fetch_synthesised_properties(
         });
     }
 
-    // Children.
+    // Children, but for those the concept states in stored `child`
+    // properties, as for the parents above.
+    let stored_child_codes: std::collections::HashSet<&str> = stored
+        .iter()
+        .filter(|p| p.code == "child")
+        .map(|p| p.value.as_str())
+        .collect();
     let child_rows = client
         .query(
             "SELECT h.child_code, c.display
@@ -1936,10 +1995,14 @@ async fn fetch_synthesised_properties(
         .await
         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
     for row in child_rows {
+        let child_code: String = row.get(0);
+        if stored_child_codes.contains(child_code.as_str()) {
+            continue;
+        }
         out.push(PropertyValue {
             code: "child".into(),
             value_type: "code".into(),
-            value: row.get(0),
+            value: child_code,
             description: row.get(1),
         });
     }
