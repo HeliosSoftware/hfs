@@ -32,6 +32,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I does not add the script dir
 import host_changes  # noqa: E402
+import host_contention  # noqa: E402
 
 # Same thresholds as compare_legs.py
 IMPORT_TARGET = 1000
@@ -372,6 +373,7 @@ def load_leg(leg, d):
     out["containers"] = [" ".join(l.split()[:3]) for l in lines if "Status=" in l or "inspect-failed" in l]
     out["died"] = any(re.search(r"OOMKilled=true|Status=(exited|dead)|inspect-failed gone", l) for l in lines)
     out["host"] = host_points(d)
+    out["host_contended"] = host_contention.contended_suites(read_text(os.path.join(d, "host-contention.txt")))
     out["pg_ms"] = pg_ms(d)
     out["counts"] = []
     for l in (read_text(os.path.join(d, "search-counts.txt")) or "").splitlines()[1:]:
@@ -401,7 +403,8 @@ def markers(d):
                 m += "†"
         if v["err"] > ERR_PCT_HIGH or (v["fail"] or 0) > 0:
             m += "‡"
-        if d["died"] or (s == "crud" and d["leg"] == "postgres" and d["pg_ms"] is not None and d["pg_ms"] > PG_CONTENDED_MS):
+        if d["died"] or s in d["host_contended"] or (
+                s == "crud" and d["leg"] == "postgres" and d["pg_ms"] is not None and d["pg_ms"] > PG_CONTENDED_MS):
             m += "⚠"
         mk[s] = m
     b = d["bulk"]
@@ -411,7 +414,7 @@ def markers(d):
             m += "‡"
         if index_invalid(b.get("index_status")):
             m += "‡"  # a failed or cancelled rebuild is not a valid indexing time
-        if d["died"]:
+        if d["died"] or "bulk-import" in d["host_contended"]:
             m += "⚠"
         mk["bulk"] = m
     return mk
@@ -486,6 +489,8 @@ def leg_checks(d, cpus):
         # compare_legs.py applies the contention rule to the leg named `postgres` only
         if d["leg"] == "postgres" and d["pg_ms"] > PG_CONTENDED_MS:
             c["load"][0] = "bad"
+    if d["host_contended"]:
+        c["load"] = ["bad", "%s · contended (%s)" % (c["load"][1], host_contention.describe(d["host_contended"]))]
     d["peak"] = pk
     return c
 
@@ -549,14 +554,22 @@ def timing_view(t):
                          % hum(t["waiting_s"])) if warn else None}
 
 
+def contention_reason(d):
+    """Which suites of a leg with a `bad` load check were contended, and why."""
+    why = [host_contention.describe(d["host_contended"])] if d["host_contended"] else []
+    if d["leg"] == "postgres" and d["pg_ms"] is not None and d["pg_ms"] > PG_CONTENDED_MS:
+        why.append("crud: pg %.2f ms/call" % d["pg_ms"])
+    return "; ".join(why)
+
+
 def verdict_all(legs, order, cpus, missing, timing=None):
     """Verdict for the HTML: every leg is judged alike."""
     items = []
-    four = ("corpus", "err", "cont", "es")
-    valid = [l for l in order if all(legs[l]["checks"][k][0] != "bad" for k in four)
+    checks = ("corpus", "err", "cont", "es", "load")
+    valid = [l for l in order if all(legs[l]["checks"][k][0] != "bad" for k in checks)
              and legs[l]["checks"]["corpus"][0] == "ok" and legs[l]["checks"]["err"][0] != "na"]
     if valid:
-        items.append(["ok", "Valid (corpus, errors, containers, ES all fine): %s." % ", ".join(label(l) for l in valid)])
+        items.append(["ok", "Valid (corpus, errors, containers, ES, host contention all fine): %s." % ", ".join(label(l) for l in valid)])
     for key, what, why in (
             ("corpus", "incomplete corpus", "its crud and search ran over less data and are not compared"),
             ("err", "errors or failed checks", "see the full table"),
@@ -567,6 +580,11 @@ def verdict_all(legs, order, cpus, missing, timing=None):
             sev = "bad" if any(legs[l]["checks"][key][0] == "bad" for l in hit) else "warn"
             items.append([sev, "%s: %s (%s); %s." % (", ".join(label(l) for l in hit), what,
                                                      ", ".join(legs[l]["checks"][key][1] for l in hit), why)])
+    # `warn` is only a load above the CPU count, which the peak line below covers
+    hit = [l for l in order if legs[l]["checks"]["load"][0] == "bad"]
+    if hit:
+        items.append(["bad", "Docker host contended: %s; do not compare these suites." % ", ".join(
+            "%s (%s)" % (label(l), contention_reason(legs[l])) for l in hit)])
     peaks = [legs[l]["peak"] for l in order if legs[l].get("peak") is not None]
     if peaks and cpus:
         over = sum(1 for p in peaks if p > cpus)
@@ -933,7 +951,9 @@ def build_data(a):
             "palette": palette(order), "comparison": parse_comparison(find_comparison(a.run_dir)),
             "verdict_all": verdict_all(legs, order, docker_cpus, missing, timing),
             "thresholds": {"import_target": IMPORT_TARGET, "err_pct_high": ERR_PCT_HIGH,
-                           "pg_contended_ms": PG_CONTENDED_MS}}
+                           "pg_contended_ms": PG_CONTENDED_MS,
+                           "host_mem_low_mb": host_contention.HOST_MEM_LOW_MB,
+                           "host_containers_growth": host_contention.HOST_CONTAINERS_GROWTH}}
 
 
 LIGHT_TOKENS = (

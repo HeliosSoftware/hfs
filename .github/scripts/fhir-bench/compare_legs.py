@@ -74,6 +74,10 @@ import sys
 import zipfile
 import zlib
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I does not add the script dir
+from host_contention import (  # noqa: E402
+    HOST_CONTAINERS_GROWTH, HOST_MEM_LOW_MB, contended_suites, describe)
+
 # resolve-matrix.sh order: primary backends, then their ES composites.
 KNOWN_LEGS = [
     "sqlite",
@@ -112,15 +116,16 @@ LEGEND = (
     "run before it, or the ES index not drained); on Bulk Import and its search indexing, search "
     "did not return every resource it ingested · `‡` more than 1% errors or failed checks in "
     "that suite (on Bulk Import and its ingest, any resource not ingested; on its search "
-    "indexing, a rebuild that did not complete or reported errors) · `⚠` contended host (postgres crud above 3 ms/call) or a backend "
-    "container died · **bold** = best in its row, shown only when no leg in that row carries a "
+    "indexing, a rebuild that did not complete or reported errors) · `⚠` contended Docker host while that suite ran (less than "
+    "{:,} MB free at its start or end, {} or more containers added by other jobs during it, or "
+    "postgres crud above 3 ms/call; reasons in Leg health), or a backend container died · **bold** = best in its row, shown only when no leg in that row carries a "
     "marker or `(partial)` (on the Bulk Import ingest and search indexing rows, also only when "
     "every leg indexed the same way) · Bulk Import is resources/s through `$bulk-submit` into a "
     "fresh database, kick-off until the search index covers it, and its ingest and search "
     "indexing rows split that time (see the note below the tables); it is one asynchronous job, so "
     "its p95 is n/a · "
     "n/a = no result (reason in brackets)"
-)
+).format(HOST_MEM_LOW_MB, HOST_CONTAINERS_GROWTH)
 FOOTER = (
     "_Per-leg detail (leg configuration, p50/p99 and checks, the result-size cross-check, "
     "search latency by query shape) is in each `Benchmark (<leg>)` job summary; raw files are "
@@ -680,6 +685,7 @@ def _load_leg(leg, src, rows):
     ht = _text(src, "host-contention.txt")
     m = re.search(r"suite=crud phase=start host_loadavg=(\S+).*?host_containers=(\S+)", ht) if ht else None
     d["host"] = (m.group(1), m.group(2)) if m else None
+    d["host_contended"] = {s: why for s, why in contended_suites(ht).items() if s in rows}
 
     d["pg_ms"] = None
     if leg == "postgres":
@@ -735,7 +741,8 @@ def _markers(d, suite, rows):
         out += "†"
     if (s["err"] is not None and s["err"] > ERR_PCT_HIGH) or s["fails"] > 0:
         out += "‡"
-    if d["died"] or (d["leg"] == "postgres" and suite == "crud" and d["contended"]):
+    if d["died"] or suite in d["host_contended"] or (
+            d["leg"] == "postgres" and suite == "crud" and d["contended"]):
         out += "⚠"
     return out
 
@@ -913,13 +920,16 @@ def _drain_cell(d):
 
 def _host_cell(d):
     h = d["host"]
-    if h is None:
+    contended = d["host_contended"]
+    if h is None and not contended:
         return "n/a"
-    text = "load %s · %s containers" % (md_cell(h[0]), md_cell(h[1]))
+    text = "load %s · %s containers" % (md_cell(h[0]), md_cell(h[1])) if h else "n/a"
     if d["leg"] == "postgres" and d["pg_ms"] is not None:
         text += " · pg {:.2f} ms/call".format(d["pg_ms"])
         if d["contended"]:
             text += " ⚠ contended"
+    if contended:
+        text += " · ⚠ contended (%s)" % md_cell(describe(contended))
     return text
 
 
@@ -1004,6 +1014,8 @@ def _bulk_phase(d):
         return na, na
     s = d["suites"].get(BULK_SUITE) or {}
     kv = s.get("bulk")
+    # one pair of host readings covers the whole job, so it marks both phases
+    contended = d["died"] or BULK_SUITE in d["host_contended"]
     if kv is None:
         na = _phase_cell("n/a (%s)" % md_cell(s.get("reason") or "not run"))
         return na, na
@@ -1016,7 +1028,7 @@ def _bulk_phase(d):
         failed = _int(kv.get("resources_failed"))
         if failed is not None and failed > 0:
             mk += "‡"
-        if d["died"]:
+        if contended:
             mk += "⚠"
         ingest = _phase_cell(_fmt_rps(rate), " ({:,.0f} s)".format(secs), mk, rate)
     else:
@@ -1032,7 +1044,7 @@ def _bulk_phase(d):
     errors = _int(kv.get("index_errors"))
     if istatus in _BULK_INDEX_BAD or (errors is not None and errors > 0):
         mk += "‡"
-    if d["died"]:
+    if contended:
         mk += "⚠"
     secs = _fnum(kv.get("index_seconds"))
     comparable = (istatus == "completed" and not _bulk_inline(kv)
