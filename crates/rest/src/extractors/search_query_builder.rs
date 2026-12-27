@@ -947,6 +947,8 @@ fn split_qualifier(part: &str) -> (&str, Option<&str>) {
 /// Examples:
 /// - _has:Observation:patient:code=1234-5
 /// - Nested: _has:Observation:patient:_has:Provenance:target:agent=practitioner-id
+/// - The chain in the value: _has=Observation:patient:code:1234-5, which nests
+///   too: _has=Observation:patient:_has:Provenance:target:agent:practitioner-id
 #[cfg(test)]
 fn parse_has_parameter(
     name: &str,
@@ -965,7 +967,8 @@ fn parse_has_parameter_in(
 }
 
 /// One level of a `_has` key. `name` is this level (`_has:C:d:code` for the
-/// inner level of `_has:A:b:_has:C:d:code`); `key` is the whole key as the
+/// inner level of `_has:A:b:_has:C:d:code`), or a bare `_has` when `value`
+/// carries this level and the search value; `key` is the whole key as the
 /// client wrote it, which is what every error names. `depth` is this level's,
 /// 1 for the outermost: a level that would nest past [`max_has_depth`] is
 /// refused before it recurses, so the recursion is bounded (#4002).
@@ -1058,7 +1061,13 @@ fn parse_has_level(
             });
         }
         let inner = &chain_str[parts[0].len() + parts[1].len() + 2..];
-        let nested = parse_has_level(key, inner, value, types, depth + 1)?;
+        // In the `_has=Type:ref:param:value` form the inner level is carried in
+        // the value like the outer one, its last part being the search value.
+        let (inner_name, inner_value) = match inner.strip_prefix("_has:") {
+            Some(chain) if name == "_has" => ("_has", chain),
+            _ => (inner, value),
+        };
+        let nested = parse_has_level(key, inner_name, inner_value, types, depth + 1)?;
         if let Some(nested_chain) = nested {
             return Ok(Some(ReverseChainedParameter::nested(
                 source_type,
@@ -2091,6 +2100,42 @@ mod tests {
         assert!(inner.is_terminal());
     }
 
+    /// The `_has=Type:ref:param:value` form nests like the key form and builds
+    /// the same chain; its inner level used to read the value as a modifier.
+    #[test]
+    fn test_parse_nested_has_value_form() {
+        for value in ["prac-1", "http://loinc.org|8867-4", "Practitioner/p1"] {
+            let in_key = parse_has_parameter(
+                "_has:Observation:subject:_has:Provenance:target:agent",
+                value,
+            )
+            .unwrap()
+            .expect("key form parsed");
+            let in_value = parse_has_parameter(
+                "_has",
+                &format!("Observation:subject:_has:Provenance:target:agent:{value}"),
+            )
+            .unwrap()
+            .expect("value form parsed");
+            assert_eq!(in_value.depth(), 2);
+            assert_eq!(format!("{in_value:?}"), format!("{in_key:?}"), "{value}");
+        }
+
+        // A malformed inner level is still refused.
+        for value in [
+            "Observation:subject:_has",
+            "Observation:subject:_has:Provenance:target",
+            "Observation:subject:_has:Provenance:target:agent",
+            "Observation:subject:_has:Bogus:target:agent:prac-1",
+            "Observation:subject:_has:Observation:encounter:_in:List/l1",
+        ] {
+            match parse_has_parameter("_has", value) {
+                Err(RestError::InvalidParameter { param, .. }) => assert_eq!(param, "_has"),
+                other => panic!("{value}: expected InvalidParameter, got {other:?}"),
+            }
+        }
+    }
+
     /// `levels` levels of `_has:Observation:subject:` in front of `code`.
     fn nested_has_key(levels: usize) -> String {
         format!("{}code", "_has:Observation:subject:".repeat(levels))
@@ -2128,13 +2173,17 @@ mod tests {
         assert_too_deep(parse_has_parameter(&nested_has_key(max + 1), "x"));
 
         // The `_has=Type:ref:param:value` form counts its levels the same way.
-        // (Its inner levels read the value's tail as a modifier, so a nested
-        // value form does not parse at any depth; only the bound is checked.)
-        let value_form = format!(
-            "{}Observation:subject:code:x",
-            "Observation:subject:_has:".repeat(max)
-        );
-        assert_too_deep(parse_has_parameter("_has", &value_form));
+        let value_form = |levels: usize| {
+            format!(
+                "{}Observation:subject:code:x",
+                "Observation:subject:_has:".repeat(levels - 1)
+            )
+        };
+        let chain = parse_has_parameter("_has", &value_form(max))
+            .unwrap()
+            .expect("value form at the limit parses");
+        assert_eq!(chain.depth(), max);
+        assert_too_deep(parse_has_parameter("_has", &value_form(max + 1)));
     }
 
     /// #4002: a key nested tens of thousands of levels deep is refused with a
@@ -3222,6 +3271,10 @@ mod tests {
                 "x",
             ),
             ("_has", "Observation:patient:code:1234-5"),
+            (
+                "_has",
+                "Observation:patient:_has:Observation:subject:code:1234-5",
+            ),
         ] {
             assert!(unknown("Patient", k, v).is_empty(), "{k}={v}");
         }
@@ -3247,6 +3300,11 @@ mod tests {
             "Patient",
             "_has:Observation:patient:_has:Observation:subject:bogus",
             "x"
+        ));
+        assert!(is_unknown(
+            "Patient",
+            "_has",
+            "Observation:patient:_has:Observation:subject:bogus:x"
         ));
         // A chain that ends in `_has` (#2556).
         assert!(unknown("Observation", "patient._has:Observation:subject:code", "x").is_empty());
