@@ -444,6 +444,9 @@ pub struct SqliteTerminologyBackend {
     pub(crate) cs_version_for_msg_cache: Arc<RwLock<StringOptionMap>>,
     /// CodeSystem URL → `content` column value (e.g. `Some("fragment")`).
     pub(crate) cs_content_cache: Arc<RwLock<StringOptionMap>>,
+    /// `code_systems.id` → `CodeSystem.hierarchyMeaning`, read by `$subsumes`
+    /// on every request.
+    pub(crate) cs_hierarchy_meaning_cache: Arc<RwLock<StringOptionMap>>,
     /// ValueSet URL → highest stored version (used in error messages).
     pub(crate) vs_version_for_msg_cache: Arc<RwLock<StringOptionMap>>,
     /// `(url, version) → resolved meta` for `resolve_code_system`.
@@ -596,6 +599,11 @@ impl SqliteTerminologyBackend {
             schema::migrate_search_columns(&conn).map_err(|e| {
                 HtsError::StorageError(format!("Failed to apply search column migration: {e}"))
             })?;
+            // Before the closure migration, which rebuilds the closures of the
+            // code systems this gives new edges.
+            schema::migrate_property_hierarchy(&mut conn).map_err(|e| {
+                HtsError::StorageError(format!("Failed to apply property hierarchy migration: {e}"))
+            })?;
             schema::migrate_concept_closure(&conn).map_err(|e| {
                 HtsError::StorageError(format!("Failed to apply concept closure migration: {e}"))
             })?;
@@ -713,6 +721,7 @@ impl SqliteTerminologyBackend {
             cs_concept_inactive_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_msg_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_content_cache: Arc::new(RwLock::new(HashMap::new())),
+            cs_hierarchy_meaning_cache: Arc::new(RwLock::new(HashMap::new())),
             vs_version_for_msg_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
             lookup_response_cache: response_cache(code_system::LOOKUP_RESPONSE_CACHE_MAX),
@@ -743,8 +752,8 @@ impl SqliteTerminologyBackend {
     /// requests. It:
     ///
     /// 1. Rebuilds any concept closures that bootstrap re-imports invalidated.
-    ///    `migrate_concept_closure` only touches systems that have hierarchy
-    ///    edges but no closure rows, so unchanged systems cost nothing while a
+    ///    `migrate_concept_closure` only touches systems that have concepts
+    ///    but no closure rows, so unchanged systems cost nothing while a
     ///    re-imported SNOMED/LOINC system is rebuilt.
     /// 2. Incrementally builds the `concepts_fts` index for any system not yet
     ///    recorded in `concepts_fts_built` (missing or invalidated by a
@@ -885,6 +894,7 @@ impl SqliteTerminologyBackend {
             cs_concept_inactive_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_msg_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_content_cache: Arc::new(RwLock::new(HashMap::new())),
+            cs_hierarchy_meaning_cache: Arc::new(RwLock::new(HashMap::new())),
             vs_version_for_msg_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
             lookup_response_cache: response_cache(code_system::LOOKUP_RESPONSE_CACHE_MAX),
@@ -1133,6 +1143,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_concept_inactive_cache,
             cs_version_for_msg_cache,
             cs_content_cache,
+            cs_hierarchy_meaning_cache,
             vs_version_for_msg_cache,
             cs_resolved_meta_cache,
             lookup_response_cache,
@@ -1166,6 +1177,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_concept_inactive_cache,
             cs_version_for_msg_cache,
             cs_content_cache,
+            cs_hierarchy_meaning_cache,
             vs_version_for_msg_cache,
             cs_resolved_meta_cache,
             lookup_response_cache,

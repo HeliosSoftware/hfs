@@ -1696,11 +1696,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 .system
                                 .as_deref()
                                 .and_then(|s| cs_version_for_msg(&backend, &conn,s));
-                            let cs_is_fragment = req
+                            let cs_content = req
                                 .system
                                 .as_deref()
-                                .map(|s| cs_content_for_url(&backend, &conn,s).as_deref() == Some("fragment"))
-                                .unwrap_or(false);
+                                .and_then(|s| cs_content_for_url(&backend, &conn, s));
                             let vs_version_owned = selected_vs_version.clone();
                             return finish_validate_code_response(
                                 found,
@@ -1717,7 +1716,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 cs_version.as_deref(),
                                 req.version.as_deref(),
                                 req.lenient_display_validation.unwrap_or(false),
-                                cs_is_fragment,
+                                cs_content.as_deref(),
                                 None, // cs_display_lookup — only used by the URL path below
                                 None, // normalized_code — case-insensitive fallback only fires on the explicit-VS path
                             );
@@ -1759,11 +1758,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             .system
                             .as_deref()
                             .and_then(|s| cs_version_for_msg(&backend, &conn,s));
-                        let cs_is_fragment = req
+                        let cs_content = req
                             .system
                             .as_deref()
-                            .map(|s| cs_content_for_url(&backend, &conn,s).as_deref() == Some("fragment"))
-                            .unwrap_or(false);
+                            .and_then(|s| cs_content_for_url(&backend, &conn, s));
                         let vs_version_owned = selected_vs_version.clone();
                         return finish_validate_code_response(
                             found,
@@ -1780,7 +1778,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             cs_version.as_deref(),
                             req.version.as_deref(),
                             req.lenient_display_validation.unwrap_or(false),
-                            cs_is_fragment,
+                            cs_content.as_deref(),
                             None, // cs_display_lookup — only used by the URL path below
                             None, // normalized_code — case-insensitive fallback only fires on the explicit-VS path
                         );
@@ -2265,10 +2263,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     .or_else(|| cs_version_for_msg(&backend, &conn,s))
             });
             let vs_version_owned = selected_vs_version.clone();
-            let cs_is_fragment = system_for_msg
+            let cs_content = system_for_msg
                 .as_deref()
-                .map(|s| cs_content_for_url(&backend, &conn,s).as_deref() == Some("fragment"))
-                .unwrap_or(false);
+                .and_then(|s| cs_content_for_url(&backend, &conn, s));
             // When the caller didn't supply a display and we still need to
             // echo one (the code is in the underlying CS, just not in this
             // VS — the IG `overload/validate-bad-enum-code1` and
@@ -2290,6 +2287,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 (system_for_msg.as_deref(), cs_version.as_deref())
             {
                 lookup_display_at_version(&conn, sys, ver, &req.code)
+            } else if let Some(sys) = system_for_msg.as_deref() {
+                // A code system stored without a version has a display to
+                // echo too, as on PostgreSQL (`pg_lookup_cs_display`).
+                lookup_display_in_preferred_version(&conn, sys, &req.code)
             } else {
                 None
             };
@@ -2310,7 +2311,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 cs_version.as_deref(),
                 req.version.as_deref(),
                 req.lenient_display_validation.unwrap_or(false),
-                cs_is_fragment,
+                cs_content.as_deref(),
                 echo_display_lookup.as_deref(),
                 normalized_code.as_deref(),
             )?;
@@ -4520,6 +4521,27 @@ fn apply_compose_filters(
             continue;
         }
 
+        // `descendent-leaf`: the descendants of `value` that have no
+        // children. Like `child-of`, it has no ECL equivalent.
+        if is_concept_prop(property) && op == "descendent-leaf" {
+            if value.is_empty() {
+                return Err(HtsError::VsInvalid(
+                    "ValueSet compose filter with op='descendent-leaf' is missing a value"
+                        .to_string(),
+                ));
+            }
+            any_filter_seen = true;
+            let leaves = query_leaf_descendants(conn, system_url, system_id, value)?;
+            match result.as_mut() {
+                Some(prev) => {
+                    let keep: HashSet<&str> = leaves.iter().map(|c| c.code.as_str()).collect();
+                    prev.retain(|c| keep.contains(c.code.as_str()));
+                }
+                None => result = Some(leaves),
+            }
+            continue;
+        }
+
         // `is-not-a`: every concept of the system outside the closure of
         // `value` (the root itself is excluded too).
         if is_concept_prop(property) && op == "is-not-a" {
@@ -5593,6 +5615,31 @@ fn query_regex_match(
     }
 }
 
+/// The display of `code` in the stored version of `system_url` that a
+/// request without a version resolves to. For a code system stored without
+/// a version, which [`lookup_display_at_version`] cannot name.
+fn lookup_display_in_preferred_version(
+    conn: &Connection,
+    system_url: &str,
+    code: &str,
+) -> Option<String> {
+    let sql = format!(
+        "SELECT c.display FROM concepts c \
+         JOIN code_systems s ON s.id = c.system_id \
+         WHERE s.url = ?1 AND c.code = ?2 \
+         ORDER BY {} LIMIT 1",
+        crate::backends::cs_precedence_order_by("s")
+    );
+    conn.prepare_cached(&sql)
+        .and_then(|mut stmt| {
+            stmt.query_row(rusqlite::params![system_url, code], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+        })
+        .ok()
+        .flatten()
+}
+
 /// Evaluate a `child-of` compose filter — returns the **direct** children of
 /// `parent_code` in `system_id`.  Per FHIR R5 §4.9.5 `child-of` selects only
 /// concepts whose immediate parent (one level) is the supplied value, never
@@ -5615,6 +5662,54 @@ fn query_direct_children(
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
     let rows = stmt
         .query_map([system_id, parent_code], |r| {
+            Ok(ExpansionContains {
+                system: system_url.to_owned(),
+                version: None,
+                code: r.get(0)?,
+                display: r.get(1)?,
+                is_abstract: None,
+                inactive: None,
+                designations: vec![],
+                properties: vec![],
+                extensions: vec![],
+                contains: vec![],
+            })
+        })
+        .map_err(|e| HtsError::StorageError(e.to_string()))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    Ok(rows)
+}
+
+/// Evaluate a `descendent-leaf` compose filter: the concepts below
+/// `root_code` (never `root_code` itself) that have no children.
+///
+/// One range of the closure, and for each row in it one probe for a child.
+fn query_leaf_descendants(
+    conn: &Connection,
+    system_url: &str,
+    system_id: &str,
+    root_code: &str,
+) -> Result<Vec<ExpansionContains>, HtsError> {
+    ensure_closure_usable(conn, system_id)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT c.code, c.display
+             FROM   concept_closure cc
+             JOIN   concepts c ON c.system_id = ?1 AND c.code = cc.descendant_code
+             WHERE  cc.system_id = ?1
+               AND  cc.ancestor_code = ?2
+               AND  cc.descendant_code != ?2
+               AND  NOT EXISTS (
+                        SELECT 1 FROM concept_hierarchy h
+                        WHERE  h.system_id = ?1
+                          AND  h.parent_code = cc.descendant_code
+                          AND  h.child_code != cc.descendant_code
+                    )",
+        )
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let rows = stmt
+        .query_map([system_id, root_code], |r| {
             Ok(ExpansionContains {
                 system: system_url.to_owned(),
                 version: None,
@@ -5943,6 +6038,19 @@ fn apply_compose_filters_to_candidates(
                 let codes: Vec<String> = candidates.iter().map(|c| c.code.clone()).collect();
                 let closure = batch_descendants_in_set(conn, system_id, value, true, &codes)?;
                 candidates.retain(|c| !closure.contains(&c.code));
+            }
+            ("concept", "descendent-leaf") => {
+                if value.is_empty() {
+                    return Err(HtsError::VsInvalid(
+                        "ValueSet compose filter with op='descendent-leaf' is missing a value"
+                            .to_string(),
+                    ));
+                }
+                let leaves: HashSet<String> = query_leaf_descendants(conn, "", system_id, value)?
+                    .into_iter()
+                    .map(|c| c.code)
+                    .collect();
+                candidates.retain(|c| leaves.contains(&c.code));
             }
             (_, "=") => {
                 let codes: Vec<String> = candidates.iter().map(|c| c.code.clone()).collect();
@@ -8080,10 +8188,14 @@ fn finish_validate_code_response(
     cs_version_for_msg: Option<&str>,
     req_version_hint: Option<&str>,
     lenient_display: bool,
-    cs_is_fragment: bool,
+    // `CodeSystem.content` of the code system the code was looked for in;
+    // `None` when that code system is not stored.
+    cs_content: Option<&str>,
     cs_display_lookup: Option<&str>,
     normalized_code: Option<&str>,
 ) -> Result<ValidateCodeResponse, HtsError> {
+    let cs_is_fragment = cs_content == Some("fragment");
+    let cs_is_stored = cs_content.is_some();
     // When the caller pinned an exact version (req_version_hint) and the
     // code wasn't found, the IG fixtures qualify the code as
     // `system|version#code` so it's clear *which* version's view was checked.
@@ -8190,13 +8302,22 @@ fn finish_validate_code_response(
             // is itself unknown — the operations layer already adds a
             // `not-found` / `not-found` issue for that case, and double-emitting
             // would inflate the issue count.
-            if code_unknown_in_cs && cs_version_for_msg.is_some() {
+            //
+            // A code system stored without a version is as much loaded as
+            // one with: the issue then names no version (#4131).
+            if code_unknown_in_cs && (cs_version_for_msg.is_some() || cs_is_stored) {
                 if let Some(sys) = system_for_msg {
-                    let cs_text = match cs_version_for_msg {
-                        Some(v) => {
-                            format!("Unknown code '{code}' in the CodeSystem '{sys}' version '{v}'")
-                        }
-                        None => format!("Unknown code '{code}' in the CodeSystem '{sys}'"),
+                    let (cs_text, message_id) = match cs_version_for_msg {
+                        Some(v) => (
+                            format!(
+                                "Unknown code '{code}' in the CodeSystem '{sys}' version '{v}'"
+                            ),
+                            "Unknown_Code_in_Version",
+                        ),
+                        None => (
+                            format!("Unknown code '{code}' in the CodeSystem '{sys}'"),
+                            "Unknown_Code_in",
+                        ),
                     };
                     issues.push(crate::types::ValidationIssue {
                         severity: "error".into(),
@@ -8205,7 +8326,7 @@ fn finish_validate_code_response(
                         text: cs_text,
                         expression: Some("Coding.code".into()),
                         location: None,
-                        message_id: Some("Unknown_Code_in_Version".into()),
+                        message_id: Some(message_id.into()),
                     });
                 }
             }
