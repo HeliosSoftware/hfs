@@ -49,6 +49,28 @@ pub trait ConceptMapOperations: Send + Sync {
         req: TranslateRequest,
     ) -> Result<TranslateResponse, HtsError>;
 
+    /// Answer every request of `requests`, which are the codings of one
+    /// `$translate` call, in order.
+    ///
+    /// Implementations answer through
+    /// [`crate::translate_engine::translate_all`], so the codings share what
+    /// was read and the budgets of the engine, which are the call's.
+    async fn translate_all(
+        &self,
+        ctx: &TenantContext,
+        requests: Vec<TranslateRequest>,
+    ) -> Result<Vec<TranslateResponse>, HtsError>;
+
+    /// Those of `urls` (value set URLs without a version) under which a
+    /// value set is stored: one indexed statement. `$translate` asks this
+    /// when a concept meets many maps with a scope, so that the scopes that
+    /// are not stored need not be looked up one by one.
+    async fn value_sets_stored(
+        &self,
+        ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<Vec<String>, HtsError>;
+
     /// The stored maps `$translate` may use for `query`, with their groups,
     /// ordered by URL: one indexed statement. A map operations refuse to use
     /// (see [`crate::modifiers`]) is left out. A map named by URL comes back

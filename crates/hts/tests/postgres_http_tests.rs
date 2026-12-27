@@ -2081,6 +2081,16 @@ async fn translate_every_coding_of_a_codeable_concept_is_translated() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn translate_the_limits_are_those_of_the_request() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::the_limits_are_those_of_the_request(
+        app.router(),
+        "http://pg-translate.example/j",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn translate_value_sets_in_place_of_codes() {
     let app = TestAppPg::new_isolated().await;
     common::translate_scenarios::value_sets_in_place_of_codes(

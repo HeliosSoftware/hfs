@@ -20,6 +20,9 @@ use crate::types::{MapGroupQuery, StoredMap, StoredMapElement, StoredMapGroup};
 /// Maps indexed per transaction, so a writer waits for one batch at most.
 const INDEX_BATCH: usize = 50;
 
+/// Progress of the upgrade is logged every this many maps.
+const LOG_EVERY: usize = 500;
+
 fn storage_error(error: rusqlite::Error) -> HtsError {
     HtsError::StorageError(error.to_string())
 }
@@ -56,6 +59,20 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), HtsError> {
 /// comments, value sets, `unmapped`, the scopes). A map without one keeps
 /// its element rows and gets the groups they show.
 fn index_stored_maps(conn: &Connection) -> Result<(), HtsError> {
+    let pending: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM concept_maps WHERE groups_indexed IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    if pending > 0 {
+        tracing::info!(
+            maps = pending,
+            "Indexing stored ConceptMaps for $translate (once, after an upgrade); the server \
+             answers when this is done"
+        );
+    }
     let mut indexed = 0usize;
     loop {
         // Every map of a batch is marked, so the next batch starts after it.
@@ -116,11 +133,29 @@ fn index_stored_maps(conn: &Connection) -> Result<(), HtsError> {
         }
         transaction.commit().map_err(storage_error)?;
         indexed += batch.len();
+        if indexed % LOG_EVERY < batch.len() {
+            tracing::info!(
+                indexed,
+                of = pending,
+                "Indexing stored ConceptMaps for $translate"
+            );
+        }
     }
     if indexed > 0 {
         tracing::info!(maps = indexed, "Indexed stored ConceptMaps for $translate");
     }
     Ok(())
+}
+
+/// See [`crate::traits::ConceptMapOperations::value_sets_stored`]. `urls`
+/// is a JSON array of strings, bound as one value.
+pub(crate) fn value_sets_stored(conn: &Connection, urls: &str) -> Result<Vec<String>, HtsError> {
+    conn.prepare_cached(
+        "SELECT DISTINCT url FROM value_sets
+          WHERE url IN (SELECT value FROM json_each(?1))",
+    )
+    .and_then(|mut stmt| stmt.query_map([urls], |row| row.get(0))?.collect())
+    .map_err(storage_error)
 }
 
 /// See [`crate::traits::ConceptMapOperations::translate_maps`].

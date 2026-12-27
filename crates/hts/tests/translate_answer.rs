@@ -70,6 +70,94 @@ async fn a_batch_entry_gets_the_same_answer() {
     scenarios::a_batch_entry_gets_the_same_answer(app.router(), "http://t.example/i").await;
 }
 
+#[tokio::test]
+async fn the_limits_are_those_of_the_request() {
+    let app = TestApp::new();
+    scenarios::the_limits_are_those_of_the_request(app.router(), "http://t.example/j").await;
+}
+
+/// What the scenario above costs: that a value set cannot be evaluated is
+/// found out once a request, not once per target or per coding, and map
+/// scopes that are not stored value sets are looked up a bounded number of
+/// times however many maps have one.
+#[tokio::test]
+async fn a_value_set_that_cannot_be_evaluated_is_looked_up_once() {
+    use helios_hts::translate_engine::{MAX_FAILED_SCOPE_LOOKUPS, Reader, translate_with};
+    use helios_hts::types::TranslateRequest;
+    use helios_persistence::tenant::TenantContext;
+
+    let backend = SqliteTerminologyBackend::in_memory().unwrap();
+    let router =
+        helios_hts::server::create_app(&HtsConfig::default(), AppState::new(backend.clone()));
+    let names = scenarios::Names::new("http://t.example/k");
+    scenarios::import(&router, &scenarios::limit_resources(&names)).await;
+    let (source, many, nowhere) = scenarios::limit_names(&names);
+    let ctx = TenantContext::system();
+
+    // Twenty codings with three targets each, and a target scope that is
+    // not a stored value set: one lookup, where there were sixty.
+    let mut reader = Reader::new(&backend, &ctx);
+    for i in 0..20 {
+        let answer = translate_with(
+            &mut reader,
+            &TranslateRequest {
+                url: Some(many.clone()),
+                system: Some(source.clone()),
+                code: format!("c{i}"),
+                target: Some(nowhere.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(answer.result);
+        assert_eq!(answer.matches.len(), 3);
+    }
+    assert_eq!(reader.value_set_lookups(), 1);
+
+    // A source scope that is not stored: one more lookup for twenty codes.
+    let mut reader = Reader::new(&backend, &ctx);
+    for i in 0..20 {
+        translate_with(
+            &mut reader,
+            &TranslateRequest {
+                url: Some(many.clone()),
+                system: Some(source.clone()),
+                code: format!("c{i}"),
+                source: Some(format!("{nowhere}-too")),
+                target: Some(nowhere.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(reader.value_set_lookups(), 2);
+
+    // No map named, a code that fourteen maps with a scope translate, twelve
+    // of the scopes not stored: the two stored scopes are evaluated, and of
+    // the others no more than the budget are looked up in vain. The same
+    // concept again costs nothing, and neither does a code the scoped maps
+    // have nothing for.
+    let mut reader = Reader::new(&backend, &ctx);
+    let common = TranslateRequest {
+        system: Some(source.clone()),
+        code: "common".into(),
+        ..Default::default()
+    };
+    let answer = translate_with(&mut reader, &common).await.unwrap();
+    assert_eq!(answer.matches.len(), scenarios::UNSTORED_SCOPES + 1);
+    assert_eq!(reader.value_set_lookups(), 2 + MAX_FAILED_SCOPE_LOOKUPS);
+    let again = translate_with(&mut reader, &common).await.unwrap();
+    assert_eq!(again, answer);
+    let c0 = TranslateRequest {
+        code: "c0".into(),
+        ..common
+    };
+    translate_with(&mut reader, &c0).await.unwrap();
+    assert_eq!(reader.value_set_lookups(), 2 + MAX_FAILED_SCOPE_LOOKUPS);
+}
+
 /// A database written before `$translate` stored the groups of a map
 /// (`concept_map_groups`, `concept_map_elements.extra`,
 /// `concept_maps.groups_indexed`): opening it adds them from the stored

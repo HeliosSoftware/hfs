@@ -23,6 +23,9 @@ use crate::types::{MapGroupQuery, StoredMap, StoredMapElement, StoredMapGroup};
 /// Maps indexed per round trip of the migration.
 const INDEX_BATCH: i64 = 20;
 
+/// Progress of the upgrade is logged every this many maps.
+const LOG_EVERY: usize = 500;
+
 fn storage_error(error: tokio_postgres::Error) -> HtsError {
     HtsError::StorageError(error_chain(&error))
 }
@@ -142,6 +145,21 @@ async fn migrate_locked(client: &mut Client) -> Result<(), HtsError> {
 /// comments, value sets, `unmapped`, the scopes). A map without one keeps
 /// its element rows and gets the groups they show.
 async fn index_stored_maps(client: &mut Client) -> Result<(), HtsError> {
+    let pending: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM concept_maps WHERE groups_indexed IS NULL",
+            &[],
+        )
+        .await
+        .map_err(storage_error)?
+        .get(0);
+    if pending > 0 {
+        tracing::info!(
+            maps = pending,
+            "Indexing stored ConceptMaps for $translate (once, after an upgrade); the server \
+             answers when this is done"
+        );
+    }
     let mut indexed = 0usize;
     loop {
         // Every map of a batch is marked, so the next batch starts after it.
@@ -199,11 +217,35 @@ async fn index_stored_maps(client: &mut Client) -> Result<(), HtsError> {
             transaction.commit().await.map_err(storage_error)?;
         }
         indexed += batch.len();
+        if indexed % LOG_EVERY < batch.len() {
+            tracing::info!(
+                indexed,
+                of = pending,
+                "Indexing stored ConceptMaps for $translate"
+            );
+        }
     }
     if indexed > 0 {
         tracing::info!(maps = indexed, "Indexed stored ConceptMaps for $translate");
     }
     Ok(())
+}
+
+/// See [`crate::traits::ConceptMapOperations::value_sets_stored`].
+pub(crate) async fn value_sets_stored(
+    client: &Client,
+    urls: &[String],
+) -> Result<Vec<String>, HtsError> {
+    Ok(client
+        .query(
+            "SELECT DISTINCT url FROM value_sets WHERE url = ANY($1)",
+            &[&urls],
+        )
+        .await
+        .map_err(storage_error)?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect())
 }
 
 /// See [`crate::traits::ConceptMapOperations::translate_maps`].

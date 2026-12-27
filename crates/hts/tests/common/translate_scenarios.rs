@@ -1120,6 +1120,181 @@ pub async fn every_coding_of_a_codeable_concept_is_translated(router: &Router, n
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
+/// How many maps of [`limit_resources`] have a scope that is no stored
+/// value set.
+pub const UNSTORED_SCOPES: usize = 12;
+
+/// Resources for [`the_limits_are_those_of_the_request`]: `lim-many` maps
+/// each of c0..c19 to three codes; `lim-s0`..`lim-s11` map `common` and each
+/// has a scope of its own that is not a stored value set; `lim-in` and
+/// `lim-out` map `common` too and have stored scopes, with and without it.
+pub fn limit_resources(names: &Names) -> Vec<Value> {
+    let (source, target) = (names.vs("lim-src-cs"), names.vs("lim-tgt-cs"));
+    let mut source_codes: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
+    source_codes.push("common".into());
+    let target_codes: Vec<String> = (0..80).map(|i| format!("k{i}")).collect();
+    let refs = |codes: &[String]| -> Vec<Value> {
+        codes
+            .iter()
+            .map(|code| json!({"code": code, "display": format!("Display of {code}")}))
+            .collect()
+    };
+    let system = |url: &str, codes: &[String]| {
+        json!({"resourceType": "CodeSystem", "url": url, "version": "1.0.0", "status": "active",
+               "content": "complete", "caseSensitive": true, "concept": refs(codes)})
+    };
+    let map = |name: &str, scope: Option<String>, code: &str, to: &str| {
+        let mut map = json!({
+            "resourceType": "ConceptMap", "url": names.map(name), "version": "1.0",
+            "status": "active",
+            "group": [{"source": source, "target": target, "element": [
+                {"code": code, "target": [{"code": to, "relationship": "equivalent"}]}
+            ]}]
+        });
+        if let Some(scope) = scope {
+            map["sourceScopeUri"] = json!(scope);
+        }
+        map
+    };
+    let many: Vec<Value> = (0..20)
+        .map(|i| {
+            let target: Vec<Value> = (0..3)
+                .map(|j| json!({"code": format!("k{}", 3 * i + j), "relationship": "equivalent"}))
+                .collect();
+            json!({"code": format!("c{i}"), "target": target})
+        })
+        .collect();
+    let mut all = vec![
+        system(&source, &source_codes),
+        system(&target, &target_codes),
+        value_set(&names.vs("lim-in"), &source, &["common", "c0"]),
+        value_set(&names.vs("lim-out"), &source, &["c0"]),
+        json!({
+            "resourceType": "ConceptMap", "url": names.map("lim-many"), "version": "1.0",
+            "status": "active",
+            "group": [{"source": source, "target": target, "element": many}]
+        }),
+        map("lim-in", Some(names.vs("lim-in")), "common", "k70"),
+        map("lim-out", Some(names.vs("lim-out")), "common", "k71"),
+    ];
+    for i in 0..UNSTORED_SCOPES {
+        all.push(map(
+            &format!("lim-s{i:02}"),
+            Some(names.vs(&format!("lim-absent-{i}"))),
+            "common",
+            &format!("k{}", 60 + i % 10),
+        ));
+    }
+    all
+}
+
+/// The request of [`the_limits_are_those_of_the_request`] with a target
+/// scope that is no stored value set: `(system, codes, map, scope)`.
+pub fn limit_names(names: &Names) -> (String, String, String) {
+    (
+        names.vs("lim-src-cs"),
+        names.map("lim-many"),
+        names.vs("lim-nowhere"),
+    )
+}
+
+/// The limits of the engine are the request's, and a value set the server
+/// cannot evaluate is found out once: twenty codings with a target scope
+/// that is not stored are all translated, each target with the note that it
+/// was not checked; twenty times the same coding is one coding; and a code
+/// that many maps with unknown scopes translate keeps all its matches.
+pub async fn the_limits_are_those_of_the_request(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    import(router, &limit_resources(&names)).await;
+    let (source, many, nowhere) = limit_names(&names);
+    let concept = if R5 {
+        "sourceCodeableConcept"
+    } else {
+        "codeableConcept"
+    };
+    let ask = |codings: Vec<Value>, scoped: bool| {
+        let mut parameter = vec![
+            json!({"name": "url", "valueUri": many}),
+            json!({"name": concept, "valueCodeableConcept": {"coding": codings}}),
+        ];
+        if scoped {
+            parameter.push(json!({"name": if R5 { "targetScope" } else { "target" },
+                                  "valueUri": nowhere}));
+        }
+        json!({"resourceType": "Parameters", "parameter": parameter})
+    };
+
+    // Twenty codings, sixty targets, a target scope that is not stored.
+    let twenty: Vec<Value> = (0..20)
+        .map(|i| json!({"system": source, "code": format!("c{i}")}))
+        .collect();
+    let body = answer(router, &ask(twenty, true)).await;
+    assert!(result(&body), "{body}");
+    let found = all(&body, "match");
+    assert_eq!(found.len(), 60, "{body}");
+    for one in found {
+        let note = one["part"]
+            .as_array()
+            .and_then(|parts| parts.iter().find(|part| part["name"] == "note"))
+            .and_then(|part| part["valueString"].as_str())
+            .unwrap_or_default();
+        assert_names(note, &["could not be checked", &nowhere]);
+    }
+
+    // The same coding twenty times is the coding once.
+    let once = answer(
+        router,
+        &ask(vec![json!({"system": source, "code": "c3"})], false),
+    )
+    .await;
+    let repeated: Vec<Value> = (0..20)
+        .map(|_| json!({"system": source, "code": "c3"}))
+        .collect();
+    assert_eq!(answer(router, &ask(repeated, false)).await, once);
+    assert_eq!(all(&once, "match").len(), 3, "{once}");
+
+    // No map named: every map whose scope is not a stored value set
+    // applies, whatever their number, and so does the one whose stored
+    // scope has the code. The message says which were not looked up.
+    let body = answer(
+        router,
+        &parameters(&[
+            (
+                if R5 { "sourceSystem" } else { "system" },
+                "valueUri",
+                &source,
+            ),
+            (
+                if R5 { "sourceCode" } else { "code" },
+                "valueCode",
+                "common",
+            ),
+        ]),
+    )
+    .await;
+    assert!(result(&body), "{body}");
+    let origins: Vec<String> = all(&body, "match")
+        .iter()
+        .filter_map(|one| {
+            one["part"]
+                .as_array()?
+                .iter()
+                .find(|part| part["name"] == "originMap")?["valueCanonical"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    let mut wanted = vec![format!("{}|1.0", names.map("lim-in"))];
+    wanted.extend(
+        (0..UNSTORED_SCOPES).map(|i| format!("{}|1.0", names.map(&format!("lim-s{i:02}")))),
+    );
+    assert_eq!(origins, wanted, "{body}");
+    assert_names(
+        &strings(&body, "message").join(" "),
+        &["without a check of their scope"],
+    );
+}
+
 /// A map can name a value set where it would name a code: a target value
 /// set gives one match per code in it, so does an `unmapped` value set, and
 /// in reverse an element value set maps from every code in it.

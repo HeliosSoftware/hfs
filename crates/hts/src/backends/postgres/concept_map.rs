@@ -56,6 +56,58 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
         Ok(response)
     }
 
+    async fn translate_all(
+        &self,
+        ctx: &TenantContext,
+        requests: Vec<TranslateRequest>,
+    ) -> Result<Vec<TranslateResponse>, HtsError> {
+        if requests.len() == 1 {
+            let request = requests.into_iter().next().expect("one request");
+            return Ok(vec![self.translate(ctx, request).await?]);
+        }
+        // The codings of one call share the engine's budgets, so what one
+        // of them is answered can depend on the others: such an answer is
+        // not written to the cache. A cached answer was computed alone, with
+        // the whole budget, and may be used.
+        let mut answers: Vec<Option<TranslateResponse>> = Vec::with_capacity(requests.len());
+        if let Ok(read) = self.translate_response_cache.read() {
+            for request in &requests {
+                answers.push(
+                    read.get(&translate_cache_key(request))
+                        .map(|cached| (**cached).clone()),
+                );
+            }
+        } else {
+            answers.resize(requests.len(), None);
+        }
+        let pending: Vec<TranslateRequest> = requests
+            .into_iter()
+            .zip(&answers)
+            .filter(|(_, answer)| answer.is_none())
+            .map(|(request, _)| request)
+            .collect();
+        let mut computed = crate::translate_engine::translate_all(self, ctx, &pending)
+            .await?
+            .into_iter();
+        Ok(answers
+            .into_iter()
+            .map(|answer| answer.or_else(|| computed.next()).unwrap_or_default())
+            .collect())
+    }
+
+    async fn value_sets_stored(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<Vec<String>, HtsError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        super::translate_store::value_sets_stored(&client, urls).await
+    }
+
     async fn translate_maps(
         &self,
         _ctx: &TenantContext,

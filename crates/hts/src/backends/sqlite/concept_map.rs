@@ -31,6 +31,32 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
         crate::translate_engine::translate(self, ctx, &req).await
     }
 
+    async fn translate_all(
+        &self,
+        ctx: &TenantContext,
+        requests: Vec<TranslateRequest>,
+    ) -> Result<Vec<TranslateResponse>, HtsError> {
+        crate::translate_engine::translate_all(self, ctx, &requests).await
+    }
+
+    async fn value_sets_stored(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<Vec<String>, HtsError> {
+        let pool = self.pool().clone();
+        let urls = serde_json::to_string(urls)
+            .map_err(|e| HtsError::Internal(format!("value set URLs: {e}")))?;
+        super::request_blocking(move || {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            super::translate_store::value_sets_stored(&conn, &urls)
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
     async fn translate_maps(
         &self,
         _ctx: &TenantContext,

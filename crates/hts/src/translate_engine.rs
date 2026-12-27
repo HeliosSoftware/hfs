@@ -34,17 +34,24 @@
 //! Statements per translation do not grow with the number of matches: the
 //! maps and the elements are one statement each, a scope is checked once per
 //! value set, and the targets of one code system are checked together. The
-//! exceptions are bounded: at most [`MAX_TARGET_CONFIRMATIONS`] targets that
-//! their code system does not list are validated one by one, and with a
-//! target scope at most [`MAX_TARGET_SCOPE_CHECKS`] distinct targets are
-//! checked against it.
+//! exceptions are bounded, per request: at most [`MAX_TARGET_CONFIRMATIONS`]
+//! targets that their code system does not list are validated one by one,
+//! and with a target scope at most [`MAX_TARGET_SCOPE_CHECKS`] distinct
+//! targets are checked against it.
 //!
-//! What a request can make one translation read is bounded as well, since
-//! the operation is open to anyone who can reach the server: the scopes of
-//! at most [`MAX_SCOPE_CHECKS`] maps, the codes of at most
+//! What a request can make the server read is bounded as well, since the
+//! operation is open to anyone who can reach the server: the scopes of at
+//! most [`MAX_SCOPE_CHECKS`] maps, the codes of at most
 //! [`MAX_TARGET_SYSTEMS_CHECKED`] target code systems, at most
 //! [`MAX_EXPANSIONS`] value set expansions of [`MAX_VALUE_SET_CODES`] codes,
 //! and at most [`MAX_DELEGATIONS`] `other-map` references.
+//!
+//! Every one of these limits is the request's, not the coding's: the
+//! codings of a CodeableConcept are translated with one [`Reader`], which
+//! holds the counters and what was already read. That a value set cannot be
+//! evaluated (it is not stored, say) is found out once a request, whatever
+//! the number of codes that would have been looked up in it, and at most
+//! [`MAX_FAILED_SCOPE_LOOKUPS`] map scopes are looked up in vain.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -67,21 +74,35 @@ pub const MAX_OTHER_MAP_DEPTH: usize = 8;
 /// of a code (`target.valueSet`, `unmapped.valueSet`, `element.valueSet`).
 pub const MAX_VALUE_SET_CODES: u32 = 1000;
 
-/// The most targets, of those their code system does not list, that are
-/// validated one by one before one is reported as invalid.
+/// The most targets, of those their code system does not list, that one
+/// request validates one by one before one is reported as invalid.
 pub const MAX_TARGET_CONFIRMATIONS: usize = 20;
 
-/// The most distinct targets checked against a requested target scope.
+/// The most distinct targets one request checks against a requested target
+/// scope.
 pub const MAX_TARGET_SCOPE_CHECKS: usize = 50;
 
-/// The most value sets one translation checks the concept against to see
+/// The most value sets one request checks its concepts against to see
 /// which maps apply (their source scopes; in reverse their target scopes). A
+/// scope this server cannot evaluate limits no map and is not counted (see
+/// [`MAX_FAILED_SCOPE_LOOKUPS`]). A
 /// request that names no map can meet any number of maps from the concept's
 /// code system: the maps whose scope is not checked are left out, and the
 /// message says so.
 pub const MAX_SCOPE_CHECKS: usize = 50;
 
-/// The most value sets one translation expands where maps name a value set
+/// The most map scopes one request looks up in vain. A scope that names no
+/// value set this server can evaluate does not limit its map, and finding
+/// that out is the slow path of `$validate-code`. Once this many lookups
+/// have failed, a scope that is not a stored value set is taken not to be
+/// one this server can evaluate without asking (the message says so).
+pub const MAX_FAILED_SCOPE_LOOKUPS: usize = 4;
+
+/// How often one value set may fail to evaluate, for a reason that could be
+/// the code's, before it is taken as one this server cannot evaluate.
+const MAX_FAILURES_PER_VALUE_SET: usize = 3;
+
+/// The most value sets one request expands where maps name a value set
 /// in place of a code, and the most `other-map` delegations it follows over
 /// all the maps it consults.
 pub const MAX_EXPANSIONS: usize = 20;
@@ -89,7 +110,7 @@ pub const MAX_EXPANSIONS: usize = 20;
 pub const MAX_DELEGATIONS: usize = 20;
 
 /// The most target code systems (with their versions) whose codes one
-/// translation checks. The targets in any further code system carry a note
+/// request checks. The targets in any further code system carry a note
 /// that they were not validated.
 pub const MAX_TARGET_SYSTEMS_CHECKED: usize = 20;
 
@@ -291,8 +312,6 @@ struct Answer {
     matches: Vec<TranslationMatch>,
     used_concept_maps: Vec<String>,
     messages: Vec<String>,
-    /// How many `other-map` references were followed.
-    delegations: usize,
 }
 
 impl Answer {
@@ -309,33 +328,80 @@ type ExpandedCode = (String, String, Option<String>);
 /// A code system and the version of it a target is in.
 type SystemAndVersion = (String, Option<String>);
 
-/// The reads one translation makes, each answer kept for the rest of it.
-struct Reader<'a, B: TranslateStore> {
+/// The reads one request makes, each answer kept for the rest of it, and
+/// what the request has spent of its budgets.
+///
+/// One request translates one concept, or every coding of a
+/// CodeableConcept: all of them share one `Reader`, so the limits in this
+/// module hold for the request and a second coding does not pay again for
+/// what the first one found out.
+pub struct Reader<'a, B: TranslateStore> {
     backend: &'a B,
     ctx: &'a TenantContext,
     /// `(value set, system, version, code)` → member or not; `None` when the
     /// value set could not be evaluated.
     membership: HashMap<(String, String, String, String), Option<bool>>,
+    /// The value sets this server cannot evaluate (not stored, not
+    /// supported, too costly): no code is looked up in one of them again.
+    unevaluable: HashSet<String>,
+    /// Failed lookups per value set that did not settle the above.
+    failures: HashMap<String, usize>,
     /// Value set → its codes, `None` when it could not be expanded.
     expansions: HashMap<String, Option<Vec<ExpandedCode>>>,
-    /// The map scopes the concept was checked against.
+    /// The map scopes concepts were checked against.
     scopes_checked: HashSet<String>,
+    /// Map scope (without version) → whether a value set is stored under it.
+    scopes_stored: HashMap<String, bool>,
+    /// Map scopes that turned out not to be evaluable.
+    failed_scope_lookups: usize,
+    /// Map scopes taken as not evaluable without a lookup.
+    scopes_not_looked_up: HashSet<String>,
+    /// Targets looked up in a requested target scope.
+    target_scope_checks: usize,
+    /// The target code systems whose codes were checked.
+    target_systems: HashSet<SystemAndVersion>,
+    /// Targets validated one by one.
+    confirmations: usize,
+    /// `other-map` references followed.
+    delegations: usize,
+    /// Calls of `ValueSet/$validate-code` made.
+    value_set_lookups: usize,
 }
 
 impl<'a, B: TranslateStore> Reader<'a, B> {
-    fn new(backend: &'a B, ctx: &'a TenantContext) -> Self {
+    pub fn new(backend: &'a B, ctx: &'a TenantContext) -> Self {
         Self {
             backend,
             ctx,
             membership: HashMap::new(),
+            unevaluable: HashSet::new(),
+            failures: HashMap::new(),
             expansions: HashMap::new(),
             scopes_checked: HashSet::new(),
+            scopes_stored: HashMap::new(),
+            failed_scope_lookups: 0,
+            scopes_not_looked_up: HashSet::new(),
+            target_scope_checks: 0,
+            target_systems: HashSet::new(),
+            confirmations: 0,
+            delegations: 0,
+            value_set_lookups: 0,
         }
+    }
+
+    /// How often the request asked `ValueSet/$validate-code` whether a code
+    /// is in a value set: the costly read of a translation.
+    pub fn value_set_lookups(&self) -> usize {
+        self.value_set_lookups
     }
 
     /// Whether `system#code` is in the value set `canonical`. `None` when
     /// this server cannot tell (the value set is not stored, or cannot be
     /// evaluated): a server fault is still an error.
+    ///
+    /// That a value set cannot be evaluated is remembered for the request,
+    /// so it is found out once and not once per code. "This code is not in
+    /// it" is an answer about the code and is kept per code only.
     async fn in_value_set(
         &mut self,
         canonical: &str,
@@ -343,6 +409,9 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
         version: Option<&str>,
         code: &str,
     ) -> Result<Option<bool>, HtsError> {
+        if self.unevaluable.contains(canonical) {
+            return Ok(None);
+        }
         let key = (
             canonical.to_owned(),
             system.to_owned(),
@@ -361,33 +430,142 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
             version: version.map(str::to_owned),
             ..Default::default()
         };
+        self.value_set_lookups += 1;
         let member = match ValueSetOperations::validate_code(self.backend, self.ctx, request).await
         {
             Ok(response) => Some(response.result),
             Err(error) if error.is_server_fault() => return Err(error),
-            Err(_) => None,
+            Err(error) => {
+                // These say the value set is the reason, whatever the code.
+                // Any other refusal could be about this code: it is taken
+                // for the value set's after a few codes met it.
+                let about_the_value_set = matches!(
+                    error,
+                    HtsError::NotFound(_)
+                        | HtsError::Gone(_)
+                        | HtsError::NotSupported(_)
+                        | HtsError::VsInvalid(_)
+                        | HtsError::TooCostly(_)
+                        | HtsError::UnknownModifier(..)
+                        | HtsError::StoredExpansionRefused { .. }
+                );
+                let failures = self.failures.entry(canonical.to_owned()).or_default();
+                *failures += 1;
+                if about_the_value_set || *failures >= MAX_FAILURES_PER_VALUE_SET {
+                    self.unevaluable.insert(canonical.to_owned());
+                    return Ok(None);
+                }
+                None
+            }
         };
         self.membership.insert(key, member);
         Ok(member)
     }
 
+    /// Finds out in one statement which of `scopes` are stored value sets,
+    /// when there are more of them than this request may still look up in
+    /// vain. With fewer, each is simply looked up.
+    async fn learn_scopes(&mut self, scopes: &[&str]) -> Result<(), HtsError> {
+        let mut unknown: Vec<String> = Vec::new();
+        for scope in scopes {
+            let url = split_canonical(scope).0;
+            if !self.scopes_checked.contains(*scope)
+                && !self.unevaluable.contains(*scope)
+                && !self.scopes_stored.contains_key(url)
+                && !unknown.iter().any(|known| known == url)
+            {
+                unknown.push(url.to_owned());
+            }
+        }
+        if self.failed_scope_lookups + unknown.len() <= MAX_FAILED_SCOPE_LOOKUPS {
+            return Ok(());
+        }
+        let stored: HashSet<String> = self
+            .backend
+            .value_sets_stored(self.ctx, &unknown)
+            .await?
+            .into_iter()
+            .collect();
+        for url in unknown {
+            let is_stored = stored.contains(&url);
+            self.scopes_stored.insert(url, is_stored);
+        }
+        Ok(())
+    }
+
     /// Whether a map with the scope `scope` applies to the concept asked
-    /// for: [`Self::in_value_set`], within [`MAX_SCOPE_CHECKS`] value sets a
-    /// translation. `Err(())` when the budget is used up.
+    /// for: [`Self::in_value_set`], within [`MAX_SCOPE_CHECKS`] value sets
+    /// evaluated and [`MAX_FAILED_SCOPE_LOOKUPS`] that could not be.
+    /// `Err(())` when the budget is used up.
     async fn in_scope(
         &mut self,
         scope: &str,
         ask: &Ask,
     ) -> Result<Result<Option<bool>, ()>, HtsError> {
+        if self.unevaluable.contains(scope) {
+            return Ok(Ok(None));
+        }
+        let stored = self.scopes_stored.get(split_canonical(scope).0).copied();
         if !self.scopes_checked.contains(scope) {
+            if stored != Some(true) && self.failed_scope_lookups >= MAX_FAILED_SCOPE_LOOKUPS {
+                // An implicit value set (`?fhir_vs`, a code system's own) is
+                // not stored and can be evaluated; anything else that is
+                // not stored cannot.
+                if stored == Some(false) && !scope.contains("?fhir_vs") {
+                    self.unevaluable.insert(scope.to_owned());
+                    self.scopes_not_looked_up.insert(scope.to_owned());
+                    return Ok(Ok(None));
+                }
+                if stored.is_none() {
+                    return Ok(Err(()));
+                }
+            }
             if self.scopes_checked.len() >= MAX_SCOPE_CHECKS {
                 return Ok(Err(()));
             }
             self.scopes_checked.insert(scope.to_owned());
         }
-        self.in_value_set(scope, &ask.system, ask.version.as_deref(), &ask.code)
-            .await
-            .map(Ok)
+        let member = self
+            .in_value_set(scope, &ask.system, ask.version.as_deref(), &ask.code)
+            .await?;
+        if member.is_none() && self.unevaluable.contains(scope) && stored != Some(true) {
+            // A scope that limits nothing does not use up the budget of the
+            // scopes that do, as long as finding that out is within its own.
+            if self.failed_scope_lookups < MAX_FAILED_SCOPE_LOOKUPS {
+                self.scopes_checked.remove(scope);
+            }
+            self.failed_scope_lookups += 1;
+        }
+        Ok(Ok(member))
+    }
+
+    /// Whether a target is in the target scope the request names, within
+    /// [`MAX_TARGET_SCOPE_CHECKS`] lookups a request. `None` when it was not
+    /// or could not be checked.
+    async fn in_target_scope(
+        &mut self,
+        scope: &str,
+        system: &str,
+        version: Option<&str>,
+        code: &str,
+    ) -> Result<Option<bool>, HtsError> {
+        if self.unevaluable.contains(scope) {
+            return Ok(None);
+        }
+        let key = (
+            scope.to_owned(),
+            system.to_owned(),
+            version.unwrap_or_default().to_owned(),
+            code.to_owned(),
+        );
+        if let Some(known) = self.membership.get(&key) {
+            return Ok(*known);
+        }
+        if self.target_scope_checks >= MAX_TARGET_SCOPE_CHECKS {
+            return Ok(None);
+        }
+        self.target_scope_checks += 1;
+        self.in_value_set(scope, system, version, code).await
     }
 
     /// The codes of the value set `canonical`, as `(system, code, display)`;
@@ -498,8 +676,32 @@ pub async fn translate<B: TranslateStore>(
     ctx: &TenantContext,
     req: &TranslateRequest,
 ) -> Result<TranslateResponse, HtsError> {
-    let mut ask = Ask::from(req)?;
+    translate_with(&mut Reader::new(backend, ctx), req).await
+}
+
+/// Translate the concepts of one request (the codings of a
+/// CodeableConcept), one answer each, in order. They share one [`Reader`]:
+/// its caches, and the budgets of this module, which are the request's.
+pub async fn translate_all<B: TranslateStore>(
+    backend: &B,
+    ctx: &TenantContext,
+    requests: &[TranslateRequest],
+) -> Result<Vec<TranslateResponse>, HtsError> {
     let mut reader = Reader::new(backend, ctx);
+    let mut answers = Vec::with_capacity(requests.len());
+    for request in requests {
+        answers.push(translate_with(&mut reader, request).await?);
+    }
+    Ok(answers)
+}
+
+/// Translate one concept of a request with the request's `reader`.
+pub async fn translate_with<B: TranslateStore>(
+    reader: &mut Reader<'_, B>,
+    req: &TranslateRequest,
+) -> Result<TranslateResponse, HtsError> {
+    let (backend, ctx) = (reader.backend, reader.ctx);
+    let mut ask = Ask::from(req)?;
 
     let named = req.url.as_deref().filter(|url| !url.is_empty());
     let maps = backend
@@ -616,9 +818,9 @@ pub async fn translate<B: TranslateStore>(
     }
 
     if ask.reverse {
-        reverse(&mut reader, &ask, named.is_some(), &maps, &rows).await
+        reverse(reader, &ask, named.is_some(), &maps, &rows).await
     } else {
-        forward(&mut reader, &ask, named.is_some(), &maps, &rows).await
+        forward(reader, &ask, named.is_some(), &maps, &rows).await
     }
 }
 
@@ -735,7 +937,13 @@ async fn forward<B: TranslateStore>(
     let mut any_scoped_out = false;
     let mut unchecked = 0usize;
     let mut candidates: Vec<Candidate<'_>> = Vec::new();
+    let mut not_looked_up = 0usize;
 
+    let scopes: Vec<&str> = maps
+        .iter()
+        .filter_map(|map| map.source_scope.as_deref())
+        .collect();
+    reader.learn_scopes(&scopes).await?;
     for map in maps {
         let groups = groups_for(map, ask);
         let name = versioned(&map.url, map.version.as_deref());
@@ -774,6 +982,13 @@ async fn forward<B: TranslateStore>(
             unchecked += 1;
             continue;
         };
+        if map
+            .source_scope
+            .as_deref()
+            .is_some_and(|scope| reader.scopes_not_looked_up.contains(scope))
+        {
+            not_looked_up += 1;
+        }
         if let (Some(scope), Some(false)) = (map.source_scope.as_deref(), in_scope) {
             any_scoped_out = true;
             if named {
@@ -825,6 +1040,9 @@ async fn forward<B: TranslateStore>(
     let mut answer = Answer::default();
     if unchecked > 0 {
         answer.note(too_many_scopes(unchecked));
+    }
+    if not_looked_up > 0 {
+        answer.note(scopes_not_looked_up(not_looked_up));
     }
     for candidate in &candidates {
         let canonical = candidate.canonical();
@@ -931,6 +1149,14 @@ fn too_many_scopes(unchecked: usize) -> String {
     format!(
         "{unchecked} ConceptMap(s) were left out: more than {MAX_SCOPE_CHECKS} maps with a scope \
          of their own could apply. Name the map (url) or the target system to narrow the request"
+    )
+}
+
+fn scopes_not_looked_up(maps: usize) -> String {
+    format!(
+        "{maps} ConceptMap(s) were taken to apply without a check of their scope: it is not a \
+         value set stored on this server, and {MAX_FAILED_SCOPE_LOOKUPS} such scopes had been \
+         looked up in vain"
     )
 }
 
@@ -1042,7 +1268,7 @@ async fn value_set_targets<B: TranslateStore>(
             answer.note(format!(
                 "The value set '{value_set}' a ConceptMap maps with could not be expanded \
                  (not known, more than {MAX_VALUE_SET_CODES} codes, or more than \
-                 {MAX_EXPANSIONS} value sets in one translation), so its codes are left out"
+                 {MAX_EXPANSIONS} value sets in one request), so its codes are left out"
             ));
             Ok(Vec::new())
         }
@@ -1105,14 +1331,14 @@ async fn use_unmapped<B: TranslateStore>(
                 ));
                 return Ok(false);
             }
-            if answer.delegations >= MAX_DELEGATIONS {
+            if reader.delegations >= MAX_DELEGATIONS {
                 answer.note(format!(
                     "More than {MAX_DELEGATIONS} group.unmapped.otherMap references in one \
-                     translation: the one from the ConceptMap {origin} to {reference} was not followed"
+                     request: the one from the ConceptMap {origin} to {reference} was not followed"
                 ));
                 return Ok(false);
             }
-            answer.delegations += 1;
+            reader.delegations += 1;
             if chain.len() >= MAX_OTHER_MAP_DEPTH {
                 answer.note(format!(
                     "The chain of group.unmapped.otherMap references from the ConceptMap {origin} \
@@ -1195,10 +1421,12 @@ async fn check_targets<B: TranslateStore>(
     }
 
     let mut errors = Vec::new();
-    let mut confirmations = 0usize;
-    for (checked, ((system, version), codes)) in by_system.into_iter().enumerate() {
+    for ((system, version), codes) in by_system {
         let name = versioned(&system, version.as_deref());
-        if checked >= MAX_TARGET_SYSTEMS_CHECKED {
+        let key = (system.clone(), version.clone());
+        if !reader.target_systems.contains(&key)
+            && reader.target_systems.len() >= MAX_TARGET_SYSTEMS_CHECKED
+        {
             for found in matches.iter_mut().filter(|found| {
                 !found.no_map && found.concept_system == system && found.concept_version == version
             }) {
@@ -1210,6 +1438,7 @@ async fn check_targets<B: TranslateStore>(
             }
             continue;
         }
+        reader.target_systems.insert(key);
         let present = reader
             .backend
             .concept_codes_present(reader.ctx, &system, version.as_deref(), &codes)
@@ -1235,10 +1464,10 @@ async fn check_targets<B: TranslateStore>(
         for code in codes.iter().filter(|code| !present.present.contains(*code)) {
             // Not listed is not yet invalid: a code system can accept codes
             // it does not list (a grammar, another letter case).
-            if confirmations >= MAX_TARGET_CONFIRMATIONS {
+            if reader.confirmations >= MAX_TARGET_CONFIRMATIONS {
                 break;
             }
-            confirmations += 1;
+            reader.confirmations += 1;
             let request = ValidateCodeRequest {
                 system: Some(system.clone()),
                 code: code.clone(),
@@ -1284,13 +1513,9 @@ async fn hold_to_target_scope<B: TranslateStore>(
         if verdicts.contains_key(&key) {
             continue;
         }
-        let verdict = if verdicts.len() >= MAX_TARGET_SCOPE_CHECKS {
-            None
-        } else {
-            reader
-                .in_value_set(scope, &key.0, key.1.as_deref(), &key.2)
-                .await?
-        };
+        let verdict = reader
+            .in_target_scope(scope, &key.0, key.1.as_deref(), &key.2)
+            .await?;
         verdicts.insert(key, verdict);
     }
 
@@ -1332,6 +1557,12 @@ async fn reverse<B: TranslateStore>(
     let mut any_scoped_out = false;
     let mut unchecked = 0usize;
     let mut candidates: Vec<Candidate<'_>> = Vec::new();
+    let mut not_looked_up = 0usize;
+    let scopes: Vec<&str> = maps
+        .iter()
+        .filter_map(|map| map.target_scope.as_deref())
+        .collect();
+    reader.learn_scopes(&scopes).await?;
     for map in maps {
         let groups = groups_for(map, ask);
         let candidate = Candidate {
@@ -1359,6 +1590,13 @@ async fn reverse<B: TranslateStore>(
             }
             Ok(_) => {}
         }
+        if map
+            .target_scope
+            .as_deref()
+            .is_some_and(|scope| reader.scopes_not_looked_up.contains(scope))
+        {
+            not_looked_up += 1;
+        }
         candidates.push(candidate);
     }
     if !named {
@@ -1370,6 +1608,9 @@ async fn reverse<B: TranslateStore>(
     let mut answer = Answer::default();
     if unchecked > 0 {
         answer.note(too_many_scopes(unchecked));
+    }
+    if not_looked_up > 0 {
+        answer.note(scopes_not_looked_up(not_looked_up));
     }
     for candidate in &candidates {
         for row in &candidate.elements {

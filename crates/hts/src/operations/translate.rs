@@ -255,11 +255,19 @@ pub(crate) async fn process_translate<B: TerminologyBackend>(
         }
     };
 
-    let ctx = TenantContext::system();
-    let mut answers = Vec::with_capacity(requests.len());
+    // A coding that repeats an earlier one has the answer of the earlier
+    // one, so it is translated once.
+    let mut distinct: Vec<TranslateRequest> = Vec::with_capacity(requests.len());
     for request in requests {
-        answers.push(ConceptMapOperations::translate(state.backend(), &ctx, request).await?);
+        if !distinct.contains(&request) {
+            distinct.push(request);
+        }
     }
+
+    // One call for all the codings: they share what is read and the budgets
+    // of the engine (see `crate::translate_engine::Reader`).
+    let ctx = TenantContext::system();
+    let answers = ConceptMapOperations::translate_all(state.backend(), &ctx, distinct).await?;
     Ok(parameters_of(combine(answers)))
 }
 
@@ -276,6 +284,9 @@ fn combine(mut answers: Vec<TranslateResponse>) -> TranslateResponse {
         ..Default::default()
     };
     let mut messages: Vec<String> = Vec::new();
+    // What a later coding repeats of an earlier one's answer is left out.
+    // The matches can be many, so they are told apart by a set, in the
+    // order they came.
     fn add<T: PartialEq>(to: &mut Vec<T>, items: Vec<T>) {
         for item in items {
             if !to.contains(&item) {
@@ -283,8 +294,15 @@ fn combine(mut answers: Vec<TranslateResponse>) -> TranslateResponse {
             }
         }
     }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for answer in answers {
-        add(&mut combined.matches, answer.matches);
+        for found in answer.matches {
+            // A match that cannot be written as a key is kept.
+            let key = serde_json::to_string(&found).unwrap_or_default();
+            if key.is_empty() || seen.insert(key) {
+                combined.matches.push(found);
+            }
+        }
         add(&mut combined.errors, answer.errors);
         add(&mut combined.used_concept_maps, answer.used_concept_maps);
         if answer.result || !result {
