@@ -289,57 +289,60 @@ impl IntoResponse for SubsumesError {
 /// [`HtsError::NotFound`], or `None` when the code system (at the version
 /// asked for) is what is missing.
 ///
-/// Only a failed request gets here. Each code is tried against itself, which
-/// asks the backend the one question "do you have this code" by the rule it
-/// answers `$subsumes` with — for a code system that is not case sensitive
-/// that is not the same as "is a concept stored under exactly this code".
-/// `codeA` is reported when both are unknown.
+/// Only a failed request gets here. One read says whether the code system
+/// is stored and which of the two codes it lists; the request failed, so a
+/// code it lists leaves the other one as the unknown code. Only when it
+/// lists neither is `codeA` tried against itself, which asks the backend "do
+/// you have this code" by the rule it answers `$subsumes` with: for a code
+/// system that is not case sensitive that is not the same as "is a concept
+/// stored under exactly this code". `codeA` is reported when both are
+/// unknown.
 async fn unknown_code<B: TerminologyBackend>(
     backend: &B,
     ctx: &TenantContext,
     req: &SubsumesRequest,
     form: InputForm,
 ) -> Result<Option<UnknownCode>, HtsError> {
-    let system_known = CodeSystemOperations::concept_codes_present(
+    let listed = CodeSystemOperations::concept_codes_present(
         backend,
         ctx,
         &req.system,
         req.version.as_deref(),
-        &[],
+        &[req.code_a.clone(), req.code_b.clone()],
     )
-    .await?
-    .system_known;
-    if !system_known {
+    .await?;
+    if !listed.system_known {
         return Ok(None);
     }
-    for (code, first) in [(&req.code_a, true), (&req.code_b, false)] {
+    let first = if listed.present.contains(&req.code_a) {
+        false
+    } else if listed.present.contains(&req.code_b) {
+        true
+    } else {
         let alone = SubsumesRequest {
             system: req.system.clone(),
             version: req.version.clone(),
-            code_a: code.clone(),
-            code_b: code.clone(),
+            code_a: req.code_a.clone(),
+            code_b: req.code_a.clone(),
         };
         match CodeSystemOperations::subsumes(backend, ctx, alone).await {
-            Ok(_) => {}
-            Err(HtsError::NotFound(_)) => {
-                let version = match &req.version {
-                    Some(version) => Some(version.clone()),
-                    None => {
-                        CodeSystemOperations::code_system_version_for_url(backend, ctx, &req.system)
-                            .await?
-                    }
-                };
-                return Ok(Some(UnknownCode {
-                    code: code.clone(),
-                    system: req.system.clone(),
-                    version,
-                    parameter: form.parameter(first),
-                }));
-            }
+            Ok(_) => false,
+            Err(HtsError::NotFound(_)) => true,
             Err(other) => return Err(other),
         }
-    }
-    Ok(None)
+    };
+    let version = match &req.version {
+        Some(version) => Some(version.clone()),
+        None => {
+            CodeSystemOperations::code_system_version_for_url(backend, ctx, &req.system).await?
+        }
+    };
+    Ok(Some(UnknownCode {
+        code: if first { &req.code_a } else { &req.code_b }.clone(),
+        system: req.system.clone(),
+        version,
+        parameter: form.parameter(first),
+    }))
 }
 
 /// Renders the answer of [`process_subsumes`] in the negotiated format.

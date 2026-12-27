@@ -19,6 +19,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::backends::code_case;
+
 /// The uri of the standard `parent` property.
 pub(crate) const PARENT_PROPERTY_URI: &str = "http://hl7.org/fhir/concept-properties#parent";
 /// The uri of the standard `child` property.
@@ -46,14 +48,17 @@ pub enum EdgeKind {
 /// * its `CodeSystem.property` declaration has the uri
 ///   `http://hl7.org/fhir/concept-properties#parent` or `…#child`, whatever
 ///   its local code is (HL7 Terminology declares `subsumedBy` this way), or
-/// * its code is `parent` or `child`, the codes FHIR itself defines, unless
-///   the code system declares that code with the uri of the opposite
-///   property.
+/// * its code is `parent` or `child`, the codes FHIR itself defines, and
+///   the code system does not declare that code as something else.
 ///
-/// The standard codes count whatever else a declaration says about them:
-/// code systems in the wild declare `parent` with a uri of their own and
-/// still mean the hierarchy, and this is what every earlier release did for
-/// `parent`.
+/// "Something else" is not the same for the two codes. `child` declared
+/// with any uri but the standard one is another property that happens to
+/// have this code, as `known_properties` reads every built-in property
+/// (#4202). `parent` is the hierarchy unless it is declared with the uri of
+/// the child property: every earlier release read a `parent` property as
+/// the hierarchy whatever its declaration said, code systems in the wild
+/// declare it with a uri of their own and mean the hierarchy, and that is
+/// kept until one rule is decided for both codes (#4287).
 ///
 /// Only values of type `code` state an edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,17 +85,23 @@ impl HierarchyProperties {
         let mut parent: Vec<String> = Vec::new();
         let mut child: Vec<String> = Vec::new();
         let mut parent_code_is_child = false;
-        let mut child_code_is_parent = false;
+        // `child` declared as the parent property, or with a uri that is
+        // not the child property's: not the standard child property.
+        let mut child_code_is_other = false;
         for entry in declared.and_then(Value::as_array).into_iter().flatten() {
             let Some(code) = entry.get("code").and_then(Value::as_str) else {
                 continue;
             };
             let (list, other_code, flag) = match entry.get("uri").and_then(Value::as_str) {
                 Some(PARENT_PROPERTY_URI) => {
-                    (&mut parent, CHILD_PROPERTY, &mut child_code_is_parent)
+                    (&mut parent, CHILD_PROPERTY, &mut child_code_is_other)
                 }
                 Some(CHILD_PROPERTY_URI) => {
                     (&mut child, PARENT_PROPERTY, &mut parent_code_is_child)
+                }
+                Some(_) if code == CHILD_PROPERTY => {
+                    child_code_is_other = true;
+                    continue;
                 }
                 _ => continue,
             };
@@ -104,7 +115,7 @@ impl HierarchyProperties {
         if !parent_code_is_child && !parent.iter().any(|c| c == PARENT_PROPERTY) {
             parent.insert(0, PARENT_PROPERTY.to_string());
         }
-        if !child_code_is_parent && !child.iter().any(|c| c == CHILD_PROPERTY) {
+        if !child_code_is_other && !child.iter().any(|c| c == CHILD_PROPERTY) {
             child.insert(0, CHILD_PROPERTY.to_string());
         }
         // A code declared with both uris states nothing usable: it is taken
@@ -154,13 +165,14 @@ impl HierarchyProperties {
 ///
 /// A property value names the concept whose code it equals. In a code system
 /// that is not case sensitive (`caseSensitive` is not `true`) a value that
-/// equals no code names the concept whose code differs from it only in the
-/// case of ASCII letters; of several such codes, the first in byte order, so
-/// that every writer picks the same one. Nothing else is folded.
+/// equals no code names the one concept whose code differs from it only in
+/// the case of ASCII letters; when several codes do, there is no telling
+/// which is meant and the value names none of them — the rule every request
+/// follows ([`code_case::stored_spelling`]). Nothing else is folded.
 pub(crate) struct CodeSpellings<'a> {
-    /// Lower-cased code to the stored spelling it stands for, for the codes
-    /// of a code system that is not case sensitive. Empty otherwise.
-    folded: HashMap<String, &'a str>,
+    /// Folded code to the stored spellings it stands for, for the codes of a
+    /// code system that is not case sensitive. Empty otherwise.
+    folded: HashMap<String, Vec<&'a str>>,
     exact: std::collections::HashSet<&'a str>,
 }
 
@@ -171,19 +183,15 @@ impl<'a> CodeSpellings<'a> {
         case_sensitive: Option<bool>,
     ) -> Self {
         let mut exact = std::collections::HashSet::new();
-        let mut folded: HashMap<String, &'a str> = HashMap::new();
-        let fold = case_sensitive != Some(true);
+        let mut folded: HashMap<String, Vec<&'a str>> = HashMap::new();
+        let fold = code_case::is_case_insensitive(case_sensitive);
         for code in codes {
             exact.insert(code);
             if fold {
                 folded
-                    .entry(code.to_ascii_lowercase())
-                    .and_modify(|best| {
-                        if code < *best {
-                            *best = code;
-                        }
-                    })
-                    .or_insert(code);
+                    .entry(code_case::fold(code).into_owned())
+                    .or_default()
+                    .push(code);
             }
         }
         Self { folded, exact }
@@ -191,12 +199,13 @@ impl<'a> CodeSpellings<'a> {
 
     /// The stored spelling of the code `value` names, when it is not `value`
     /// itself: `None` for a value that is a code as written, and for one that
-    /// names no code at all.
+    /// names no code or more than one.
     pub(crate) fn respelled(&self, value: &str) -> Option<&'a str> {
         if self.exact.contains(value) {
             return None;
         }
-        self.folded.get(&value.to_ascii_lowercase()).copied()
+        let stored = self.folded.get(code_case::fold(value).as_ref())?;
+        code_case::stored_spelling(value, stored.iter().copied())
     }
 }
 
@@ -342,13 +351,33 @@ mod tests {
     }
 
     #[test]
-    fn a_standard_code_declared_with_another_uri_is_still_the_hierarchy() {
+    fn parent_declared_with_another_uri_is_still_the_hierarchy() {
+        // What every earlier release did for `parent`; see #4287.
         let properties = of(json!([
-            {"code": "parent", "uri": "http://loinc.org/property/parent", "type": "code"},
-            {"code": "child", "uri": "http://loinc.org/property/child", "type": "code"}
+            {"code": "parent", "uri": "http://loinc.org/property/parent", "type": "code"}
         ]));
         assert_eq!(properties.kind("parent", "code"), Some(EdgeKind::Parent));
+        // `child` is not declared at all: the standard code.
         assert_eq!(properties.kind("child", "code"), Some(EdgeKind::Child));
+    }
+
+    #[test]
+    fn child_declared_with_another_uri_is_another_property() {
+        let properties = of(json!([
+            {"code": "child", "uri": "http://loinc.org/property/child", "type": "code"}
+        ]));
+        assert_eq!(properties.kind("child", "code"), None);
+        assert_eq!(properties.kind("parent", "code"), Some(EdgeKind::Parent));
+        // Declared without a uri, it is the standard property.
+        let properties = of(json!([{"code": "child", "type": "code"}]));
+        assert_eq!(properties.kind("child", "code"), Some(EdgeKind::Child));
+        // The standard uri under another code does not bring `child` back.
+        let properties = of(json!([
+            {"code": "child", "uri": "http://example.org/other", "type": "code"},
+            {"code": "narrower", "uri": CHILD_PROPERTY_URI, "type": "code"}
+        ]));
+        assert_eq!(properties.kind("child", "code"), None);
+        assert_eq!(properties.kind("narrower", "code"), Some(EdgeKind::Child));
     }
 
     #[test]
@@ -445,10 +474,11 @@ mod tests {
     }
 
     #[test]
-    fn of_several_spellings_the_first_in_byte_order_is_taken() {
+    fn of_several_spellings_none_is_taken() {
         for codes in [["top", "Top", "tOP"], ["tOP", "top", "Top"]] {
             let spellings = CodeSpellings::new(codes, Some(false));
-            assert_eq!(spellings.respelled("TOP"), Some("Top"));
+            assert_eq!(spellings.respelled("TOP"), None);
+            assert_eq!(spellings.respelled("top"), None);
         }
     }
 }

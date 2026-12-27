@@ -1276,6 +1276,388 @@ async fn postgres_upgrade_adds_the_edges_once_from_two_servers() {
     assert_upgraded(&App::Postgres(third)).await;
 }
 
+// ── A closure over the row limit, of edges stated in properties ─────────────
+
+/// A chain: every concept below the one before it, stated by a parent
+/// property under a code of its own, which servers before #4131 did not
+/// read. Small as a resource, and its closure has
+/// `CHAIN_LEN * (CHAIN_LEN + 1) / 2` rows.
+const CHAIN_LEN: usize = 100;
+const CHAIN_CLOSURE: i64 = (CHAIN_LEN * (CHAIN_LEN + 1) / 2) as i64;
+/// Over the closure of every code system of [`bundle`], under the chain's.
+const LOW_LIMIT: usize = 4000;
+
+fn chain_system(name: &str, length: usize) -> Value {
+    let concepts: Vec<Value> = (0..length)
+        .map(|n| {
+            if n == 0 {
+                concept("k0", &[])
+            } else {
+                concept(&format!("k{n}"), &[("subsumedBy", &format!("k{}", n - 1))])
+            }
+        })
+        .collect();
+    code_system(
+        name,
+        json!({"property": [{"code": "subsumedBy", "uri": PARENT_URI, "type": "code"}]}),
+        Value::Array(concepts),
+    )
+}
+
+/// The text of a `too-costly` refusal.
+fn too_costly(status: StatusCode, outcome: &Value, what: &str) -> String {
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{what}: {outcome}"
+    );
+    assert_eq!(
+        outcome["issue"][0]["code"], "too-costly",
+        "{what}: {outcome}"
+    );
+    outcome["issue"][0]["details"]["text"]
+        .as_str()
+        .or(outcome["issue"][0]["diagnostics"].as_str())
+        .unwrap_or_else(|| panic!("{what}: {outcome}"))
+        .to_string()
+}
+
+fn chain_codes(range: std::ops::RangeInclusive<usize>) -> Vec<String> {
+    let mut codes: Vec<String> = range.map(|n| format!("k{n}")).collect();
+    codes.sort();
+    codes
+}
+
+/// A code system whose closure was refused for its size: a request that
+/// needs the hierarchy is refused by name, or answered rightly from the
+/// edges; never answered from the closure that is not there. What needs
+/// only the concepts and the edges is answered.
+async fn assert_hierarchy_is_refused_not_wrong(app: &App, name: &str) {
+    let refusal = |status: StatusCode, outcome: &Value, what: &str| {
+        let text = too_costly(status, outcome, what);
+        assert!(text.contains(&url(name)), "{what}: {text}");
+    };
+    let mut refused = 0;
+
+    let (status, outcome) = app
+        .post_status("/CodeSystem/$subsumes", subsumes_request(name, "k0", "k5"))
+        .await;
+    if status == StatusCode::OK {
+        assert!(outcome.to_string().contains("\"subsumes\""), "{outcome}");
+    } else {
+        refusal(status, &outcome, "$subsumes");
+        refused += 1;
+    }
+
+    let last = CHAIN_LEN - 1;
+    for (op, selected, has_k95) in [
+        ("is-a", chain_codes(90..=last), true),
+        ("descendent-of", chain_codes(91..=last), true),
+        ("is-not-a", chain_codes(0..=89), false),
+        ("generalizes", chain_codes(0..=90), false),
+        ("descendent-leaf", chain_codes(last..=last), false),
+    ] {
+        let expand = json!({"resourceType": "Parameters", "parameter": [
+            {"name": "valueSet", "resource": filtered(name, op, "k90")},
+            {"name": "excludeNested", "valueBoolean": true}
+        ]});
+        let (status, outcome) = app.post_status("/ValueSet/$expand", expand).await;
+        if status == StatusCode::OK {
+            assert_eq!(codes_of(&outcome), selected, "{op}: {outcome}");
+        } else {
+            refusal(status, &outcome, op);
+            refused += 1;
+        }
+
+        let validate = json!({"resourceType": "Parameters", "parameter": [
+            {"name": "valueSet", "resource": filtered(name, op, "k90")},
+            {"name": "system", "valueUri": url(name)},
+            {"name": "code", "valueCode": "k95"}
+        ]});
+        let (status, outcome) = app.post_status("/ValueSet/$validate-code", validate).await;
+        let what = format!("$validate-code {op}");
+        if status == StatusCode::OK {
+            let result = outcome["parameter"]
+                .as_array()
+                .and_then(|all| all.iter().find(|one| one["name"] == "result"))
+                .and_then(|one| one["valueBoolean"].as_bool());
+            assert_eq!(result, Some(has_k95), "{what}: {outcome}");
+        } else {
+            refusal(status, &outcome, &what);
+            refused += 1;
+        }
+    }
+
+    let implicit = format!("/ValueSet/$expand?url={}?fhir_vs=isa/k90", url(name));
+    let (status, outcome) = app.get_status(&implicit).await;
+    if status == StatusCode::OK {
+        assert_eq!(codes_of(&outcome), chain_codes(90..=last), "{outcome}");
+    } else {
+        refusal(status, &outcome, "?fhir_vs=isa/");
+        refused += 1;
+    }
+    assert!(refused > 0, "nothing reads the closure of {name}");
+
+    // The concepts and the edges are stored: what reads them answers.
+    let lookup = json!({"resourceType": "Parameters", "parameter": [
+        {"name": "system", "valueUri": url(name)},
+        {"name": "code", "valueCode": "k5"},
+        {"name": "property", "valueCode": "parent"}
+    ]});
+    let found = app.post("/CodeSystem/$lookup", lookup).await;
+    assert!(found.to_string().contains("k4"), "{found}");
+    assert_eq!(
+        select(app, name, "child-of", "k90").await,
+        strings(&["k91"])
+    );
+}
+
+async fn assert_chain_answers(app: &App, name: &str) {
+    assert_eq!(subsumes(app, name, "k0", "k5").await, "subsumes");
+    assert_eq!(subsumes(app, name, "k5", "k0").await, "subsumed-by");
+    assert_eq!(
+        select(app, name, "is-a", "k97").await,
+        strings(&["k97", "k98", "k99"])
+    );
+}
+
+/// The steps of an upgrade, with the closures built under a limit the chain
+/// is over: the edges its properties state are added, its closure is refused
+/// and it is named, every other closure is built, the next pass does not
+/// measure it again, and a start under the limit of a release builds it.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_upgrade_refuses_a_closure_over_the_limit_and_builds_the_rest() {
+    use helios_hts::backends::SqliteTerminologyBackend;
+    use helios_hts::backends::sqlite::schema;
+    use helios_hts::config::HtsConfig;
+    use helios_hts::error::HtsError;
+    use helios_hts::import::BundleImportBackend;
+    use helios_hts::state::AppState;
+
+    let name = "chain-upgrade-sqlite";
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("hts.db");
+    let open = || {
+        let backend = SqliteTerminologyBackend::new(path.to_str().unwrap()).unwrap();
+        let pool = backend.pool().clone();
+        let router =
+            helios_hts::server::create_app(&HtsConfig::default(), AppState::new(backend.clone()));
+        (
+            App::Sqlite(common::TestApp::from_router(router)),
+            pool,
+            backend,
+        )
+    };
+    let count = |pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>, sql: &str| -> i64 {
+        pool.get()
+            .unwrap()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
+    };
+    let closure = "SELECT COUNT(*) FROM concept_closure";
+    let refused = "SELECT COUNT(*) FROM concept_closure_refused";
+
+    // A database as a server before #4131 left it, with the chain in it.
+    let (app, pool, backend) = open();
+    load(&app).await;
+    let chain = json!({"resourceType": "Bundle", "type": "collection",
+        "entry": [chain_system(name, CHAIN_LEN)]});
+    let (status, imported) = app.post_status("/import", chain).await;
+    assert!(status.is_success(), "{status} {imported}");
+    assert_chain_answers(&app, name).await;
+    let closure_written = count(&pool, closure);
+    {
+        let conn = pool.get().unwrap();
+        for statement in downgrade_statements("?1") {
+            if statement.contains("?1") {
+                conn.execute(&statement, [MARKER]).unwrap();
+            } else {
+                conn.execute(&statement, []).unwrap();
+            }
+        }
+    }
+
+    // The upgrade, under a limit the chain is over.
+    schema::migrate_property_hierarchy(&mut pool.get().unwrap()).unwrap();
+    let limited = backend.clone().with_max_closure_rows(LOW_LIMIT);
+    let built = BundleImportBackend::rebuild_missing_closures(&limited).await;
+    let Err(HtsError::TooCostly(reason)) = built else {
+        panic!("{built:?}");
+    };
+    assert!(reason.contains(&format!("{}|1.0.0", url(name))), "{reason}");
+    assert_eq!(count(&pool, closure), closure_written - CHAIN_CLOSURE);
+    assert_eq!(count(&pool, refused), 1);
+    assert_upgraded(&app).await;
+    assert_hierarchy_is_refused_not_wrong(&app, name).await;
+
+    // The next pass under that limit does not build it, and is no error.
+    let again = BundleImportBackend::rebuild_missing_closures(&limited).await;
+    assert_eq!(again.unwrap(), 0);
+    assert_eq!(count(&pool, closure), closure_written - CHAIN_CLOSURE);
+    assert_hierarchy_is_refused_not_wrong(&app, name).await;
+    drop((app, pool, backend, limited));
+
+    // A start under a limit the chain fits in builds it.
+    let (app, pool, _backend) = open();
+    assert_eq!(count(&pool, closure), closure_written);
+    assert_eq!(count(&pool, refused), 0);
+    assert_chain_answers(&app, name).await;
+    assert_upgraded(&app).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_upgrade_refuses_a_closure_over_the_limit_and_builds_the_rest() {
+    use helios_hts::backends::postgres::schema;
+    use helios_hts::error::HtsError;
+    use helios_hts::import::BundleImportBackend;
+
+    let name = "chain-upgrade-postgres";
+    let database = common::TestAppPg::isolated_database_url().await;
+    let (app, limited) = common::TestAppPg::connect_with_closure_limit(&database, LOW_LIMIT).await;
+    let app = App::Postgres(app);
+    let (mut client, connection) = tokio_postgres::connect(&database, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    async fn count(client: &tokio_postgres::Client, sql: &str) -> i64 {
+        client.query_one(sql, &[]).await.unwrap().get::<_, i64>(0)
+    }
+    let closure = "SELECT COUNT(*) FROM concept_closure";
+    let refused = "SELECT COUNT(*) FROM concept_closure_refused";
+
+    // A database as a server before #4131 left it, with the chain in it,
+    // imported by a server with the limit of a release: this one would
+    // refuse it.
+    load(&app).await;
+    {
+        let unlimited = App::Postgres(common::TestAppPg::connect(&database).await);
+        let chain = json!({"resourceType": "Bundle", "type": "collection",
+            "entry": [chain_system(name, CHAIN_LEN)]});
+        let (status, imported) = unlimited.post_status("/import", chain).await;
+        assert!(status.is_success(), "{status} {imported}");
+        assert_chain_answers(&unlimited, name).await;
+    }
+    let before = count(&client, closure).await - CHAIN_CLOSURE;
+    for statement in downgrade_statements("$1") {
+        if statement.contains("$1") {
+            client.execute(&statement, &[&MARKER]).await.unwrap();
+        } else {
+            client.execute(&statement, &[]).await.unwrap();
+        }
+    }
+
+    // The upgrade, under a limit the chain is over.
+    schema::migrate_property_hierarchy_pg(&mut client)
+        .await
+        .unwrap();
+    let built = BundleImportBackend::rebuild_missing_closures(&limited).await;
+    let Err(HtsError::TooCostly(reason)) = built else {
+        panic!("{built:?}");
+    };
+    assert!(reason.contains(&format!("{}|1.0.0", url(name))), "{reason}");
+    assert_eq!(count(&client, closure).await, before);
+    assert_eq!(count(&client, refused).await, 1);
+    assert_upgraded(&app).await;
+    assert_hierarchy_is_refused_not_wrong(&app, name).await;
+
+    // The next pass under that limit does not build it, and is no error.
+    let again = BundleImportBackend::rebuild_missing_closures(&limited).await;
+    assert_eq!(again.unwrap(), 0);
+    assert_eq!(count(&client, closure).await, before);
+    drop(app);
+
+    // Two servers that start under a limit the chain fits in build it, once.
+    let (first, second) = tokio::join!(
+        common::TestAppPg::connect(&database),
+        common::TestAppPg::connect(&database)
+    );
+    assert_eq!(count(&client, closure).await, before + CHAIN_CLOSURE);
+    assert_eq!(count(&client, refused).await, 0);
+    for app in [App::Postgres(first), App::Postgres(second)] {
+        assert_chain_answers(&app, name).await;
+        assert_upgraded(&app).await;
+    }
+}
+
+/// A code system whose hierarchy is stated in properties under another code
+/// counts against the limit like any other when it is written: it is refused
+/// and nothing of it is stored, as a resource and in an import.
+async fn assert_writes_over_the_limit_are_refused(app: App, name: &str) {
+    async fn not_stored(app: &App, name: &str) {
+        let lookup = json!({"resourceType": "Parameters", "parameter": [
+            {"name": "system", "valueUri": url(name)},
+            {"name": "code", "valueCode": "k5"}
+        ]});
+        let (status, answer) = app.post_status("/CodeSystem/$lookup", lookup).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    }
+    let refused = |status: StatusCode, outcome: &Value, what: &str| {
+        let text = too_costly(status, outcome, what);
+        assert!(text.contains(&url(name)), "{what}: {text}");
+        assert!(text.contains(&LOW_LIMIT.to_string()), "{what}: {text}");
+    };
+    let resource = |length: usize| {
+        let mut resource = chain_system(name, length)["resource"].clone();
+        resource["id"] = json!(name);
+        resource
+    };
+
+    // As a resource.
+    let path = format!("/CodeSystem/{name}");
+    let (status, outcome) = app.put_status(&path, resource(CHAIN_LEN)).await;
+    refused(status, &outcome, "PUT");
+    let (status, read) = app.get_status(&path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{read}");
+    not_stored(&app, name).await;
+    let mut posted = resource(CHAIN_LEN);
+    posted.as_object_mut().unwrap().remove("id");
+    let (status, outcome) = app.post_status("/CodeSystem", posted).await;
+    refused(status, &outcome, "POST");
+    not_stored(&app, name).await;
+
+    // In an import.
+    let import = json!({"resourceType": "Bundle", "type": "collection",
+        "entry": [chain_system(name, CHAIN_LEN)]});
+    let (status, outcome) = app.post_status("/import", import).await;
+    refused(status, &outcome, "/import");
+    not_stored(&app, name).await;
+
+    // Within the limit it is stored and answers; replacing it with one over
+    // the limit is refused and keeps what was stored.
+    let short = 20;
+    let (status, created) = app.put_status(&path, resource(short)).await;
+    assert!(status.is_success(), "{status} {created}");
+    assert_eq!(subsumes(&app, name, "k0", "k19").await, "subsumes");
+    let (status, outcome) = app.put_status(&path, resource(CHAIN_LEN)).await;
+    refused(status, &outcome, "PUT over a stored one");
+    assert_eq!(subsumes(&app, name, "k0", "k19").await, "subsumes");
+    let lookup = json!({"resourceType": "Parameters", "parameter": [
+        {"name": "system", "valueUri": url(name)},
+        {"name": "code", "valueCode": "k50"}
+    ]});
+    let (status, answer) = app.post_status("/CodeSystem/$lookup", lookup).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_refuses_a_write_whose_property_hierarchy_is_over_the_limit() {
+    let app = App::Sqlite(common::TestApp::with_resource_store_and_closure_limit(
+        LOW_LIMIT,
+    ));
+    assert_writes_over_the_limit_are_refused(app, "chain-write-sqlite").await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_refuses_a_write_whose_property_hierarchy_is_over_the_limit() {
+    let database = common::TestAppPg::isolated_database_url().await;
+    let (app, _backend) = common::TestAppPg::connect_with_closure_limit(&database, LOW_LIMIT).await;
+    assert_writes_over_the_limit_are_refused(App::Postgres(app), "chain-write-postgres").await;
+}
+
 // ── The two stores give the same answers ────────────────────────────────────
 
 /// Every request of the contract, asked of both stores: the answers are the

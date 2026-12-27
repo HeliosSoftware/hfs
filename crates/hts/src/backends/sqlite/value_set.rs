@@ -5727,6 +5727,7 @@ fn query_leaf_descendants(
     system_id: &str,
     root_code: &str,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
+    ensure_closure_usable(conn, system_id)?;
     let mut stmt = conn
         .prepare_cached(
             "SELECT c.code, c.display

@@ -3902,6 +3902,7 @@ async fn pg_filter_descendent_leaf(
              has no value"
         )));
     }
+    ensure_closure_usable(client, system_id).await?;
 
     let rows = client
         .query(
