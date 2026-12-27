@@ -306,14 +306,9 @@ impl HtsError {
     /// and `diagnostics`. Nothing is logged here.
     pub fn operation_outcome(&self) -> serde_json::Value {
         if let HtsError::TooCostly(msg) = self {
-            // The IG `big/expand-no-limit-outcome` fixture expects:
-            //   - `extension` with `operationoutcome-message-id` =
-            //     `VALUESET_TOO_COSTLY` (optional for tx.fhir.org)
-            //   - `details.text` only (no `details.coding`)
-            //   - `diagnostics` carrying the same message (optional in fixture)
-            // Other servers (e.g. tx.fhir.org) don't emit the message-id
-            // extension, but the IG marks it `$optional$ : "!tx.fhir.org"` so
-            // including it is fine for everyone else.
+            // The tx-ecosystem IG asks for a `tx-issue-type` coding on
+            // every issue (`too-costly` here), and names the message
+            // `VALUESET_TOO_COSTLY`.
             return json!({
                 "resourceType": "OperationOutcome",
                 "issue": [{
@@ -324,6 +319,10 @@ impl HtsError {
                     "severity": "error",
                     "code": "too-costly",
                     "details": {
+                        "coding": [{
+                            "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                            "code": "too-costly",
+                        }],
                         "text": msg,
                     },
                     "diagnostics": msg,
@@ -456,6 +455,23 @@ impl IntoResponse for HtsError {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn too_costly_names_itself_in_the_tx_issue_type_as_well() {
+        let error = HtsError::TooCostly("more than 3500 codes".into());
+        assert_eq!(error.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+        let outcome = error.operation_outcome();
+        let issue = &outcome["issue"][0];
+        assert_eq!(issue["code"], "too-costly");
+        assert_eq!(
+            issue["details"]["coding"][0],
+            serde_json::json!({
+                "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                "code": "too-costly",
+            })
+        );
+        assert_eq!(issue["details"]["text"], "more than 3500 codes");
+    }
 
     #[tokio::test]
     async fn busy_is_a_503_with_retry_after_and_a_throttled_outcome() {
