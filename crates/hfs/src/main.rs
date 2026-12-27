@@ -3808,6 +3808,8 @@ fn composite_submit_jobs(
             coalesce: cfg.index_coalesce as usize,
             max_wait: std::time::Duration::from_secs(cfg.index_max_wait_secs),
             page_bytes: usize::try_from(cfg.index_page_bytes).unwrap_or(usize::MAX),
+            queue_bytes: usize::try_from(cfg.index_queue_bytes).unwrap_or(usize::MAX),
+            in_flight_bytes: usize::try_from(cfg.index_in_flight_bytes).unwrap_or(usize::MAX),
         };
         info!(
             queue = sink_config.queue,
@@ -3815,6 +3817,8 @@ fn composite_submit_jobs(
             coalesce = sink_config.coalesce,
             max_wait_secs = cfg.index_max_wait_secs,
             page_bytes = sink_config.page_bytes,
+            queue_bytes = sink_config.queue_bytes,
+            in_flight_bytes = sink_config.in_flight_bytes,
             "Bulk submit indexes into Elasticsearch during ingest (DEFER_INDEXING=false); \
              the deferred reindex runs only for types the search index rejected"
         );

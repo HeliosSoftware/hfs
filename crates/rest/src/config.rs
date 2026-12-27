@@ -1234,7 +1234,8 @@ pub struct BulkSubmitConfig {
     /// the secondary. Measured: raising it from 4 to 16 made ingest 34 %
     /// slower. Set with `HFS_BULK_SUBMIT_INDEX_COALESCE`.
     pub index_coalesce: u32,
-    /// Longest the ingest waits for room in an index-during-ingest queue, in
+    /// Longest the ingest waits for room in an index-during-ingest queue while
+    /// the secondary accepts no write, and longest one write may take, in
     /// seconds; past it the batch is marked unindexed and repaired by the
     /// deferred reindex instead of stalling the writer and the lease. Set with
     /// `HFS_BULK_SUBMIT_INDEX_MAX_WAIT`.
@@ -1244,6 +1245,15 @@ pub struct BulkSubmitConfig {
     /// each within its own `HFS_BULK_SUBMIT_INDEX_MAX_WAIT`. `0` = unbounded.
     /// Set with `HFS_BULK_SUBMIT_INDEX_PAGE_BYTES` (#939).
     pub index_page_bytes: u64,
+    /// Most bytes of resource content each index-during-ingest writer holds,
+    /// queued and being written, before the ingest waits for it. `0` =
+    /// unbounded. Set with `HFS_BULK_SUBMIT_INDEX_QUEUE_BYTES` (#1640).
+    pub index_queue_bytes: u64,
+    /// Most bytes of resource content all index-during-ingest writers
+    /// together have in writes to the secondary at once; caps
+    /// [`Self::index_page_bytes`]. `0` = unbounded. Set with
+    /// `HFS_BULK_SUBMIT_INDEX_IN_FLIGHT_BYTES` (#1640).
+    pub index_in_flight_bytes: u64,
     /// Initial lease length issued at manifest claim, in seconds.
     pub lease_duration_secs: u64,
     /// Worker heartbeat cadence, in seconds.
@@ -1406,6 +1416,8 @@ impl fmt::Debug for BulkSubmitConfig {
             index_coalesce,
             index_max_wait_secs,
             index_page_bytes,
+            index_queue_bytes,
+            index_in_flight_bytes,
             lease_duration_secs,
             heartbeat_interval_secs,
             cleanup_interval_secs,
@@ -1485,6 +1497,8 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("index_coalesce", index_coalesce)
             .field("index_max_wait_secs", index_max_wait_secs)
             .field("index_page_bytes", index_page_bytes)
+            .field("index_queue_bytes", index_queue_bytes)
+            .field("index_in_flight_bytes", index_in_flight_bytes)
             .field("lease_duration_secs", lease_duration_secs)
             .field("heartbeat_interval_secs", heartbeat_interval_secs)
             .field("cleanup_interval_secs", cleanup_interval_secs)
@@ -1567,6 +1581,8 @@ impl Default for BulkSubmitConfig {
             index_coalesce: 4,
             index_max_wait_secs: 30,
             index_page_bytes: 32 * 1024 * 1024,
+            index_queue_bytes: 64 * 1024 * 1024,
+            index_in_flight_bytes: 32 * 1024 * 1024,
             lease_duration_secs: 60,
             heartbeat_interval_secs: 20,
             cleanup_interval_secs: 300,
@@ -1830,6 +1846,11 @@ impl BulkSubmitConfig {
             index_coalesce: env.u32("HFS_BULK_SUBMIT_INDEX_COALESCE", d.index_coalesce),
             index_max_wait_secs: env.u64("HFS_BULK_SUBMIT_INDEX_MAX_WAIT", d.index_max_wait_secs),
             index_page_bytes: env.u64("HFS_BULK_SUBMIT_INDEX_PAGE_BYTES", d.index_page_bytes),
+            index_queue_bytes: env.u64("HFS_BULK_SUBMIT_INDEX_QUEUE_BYTES", d.index_queue_bytes),
+            index_in_flight_bytes: env.u64(
+                "HFS_BULK_SUBMIT_INDEX_IN_FLIGHT_BYTES",
+                d.index_in_flight_bytes,
+            ),
             lease_duration_secs: env.u64("HFS_BULK_SUBMIT_LEASE_DURATION", d.lease_duration_secs),
             heartbeat_interval_secs: env.u64(
                 "HFS_BULK_SUBMIT_HEARTBEAT_INTERVAL",
@@ -6158,6 +6179,14 @@ mod tests {
             (16, 4, 4)
         );
         assert_eq!(cfg.index_max_wait_secs, 30);
+        assert_eq!(
+            (
+                cfg.index_page_bytes,
+                cfg.index_queue_bytes,
+                cfg.index_in_flight_bytes
+            ),
+            (32 << 20, 64 << 20, 32 << 20)
+        );
         assert!(cfg.validate().is_ok());
     }
 
