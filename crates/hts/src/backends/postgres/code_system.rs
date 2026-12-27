@@ -1045,6 +1045,56 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         Ok(out)
     }
 
+    async fn concept_codes_present(
+        &self,
+        _ctx: &TenantContext,
+        system_url: &str,
+        version: Option<&str>,
+        codes: &[String],
+    ) -> Result<crate::types::CodesPresent, HtsError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        let system_id = match resolve_code_system_cached(
+            &self.cs_resolved_meta_cache,
+            &client,
+            system_url,
+            version,
+            None,
+        )
+        .await
+        {
+            Ok((id, _, _)) => id,
+            Err(HtsError::NotFound(_)) => return Ok(crate::types::CodesPresent::default()),
+            Err(e) => return Err(e),
+        };
+        let content: Option<String> = client
+            .query_opt(
+                "SELECT content FROM code_systems WHERE id = $1",
+                &[&system_id],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+            .and_then(|row| row.get(0));
+        let present = client
+            .query(
+                "SELECT code FROM concepts WHERE system_id = $1 AND code = ANY($2)",
+                &[&system_id, &codes],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        Ok(crate::types::CodesPresent {
+            system_known: true,
+            content,
+            present,
+        })
+    }
+
     async fn concept_expansion_flags(
         &self,
         _ctx: &TenantContext,

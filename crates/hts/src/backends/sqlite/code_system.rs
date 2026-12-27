@@ -1102,6 +1102,63 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
     }
 
+    async fn concept_codes_present(
+        &self,
+        _ctx: &TenantContext,
+        system_url: &str,
+        version: Option<&str>,
+        codes: &[String],
+    ) -> Result<crate::types::CodesPresent, HtsError> {
+        let pool = self.pool().clone();
+        let resolved_cache = self.cs_resolved_meta_cache().clone();
+        let system_url = system_url.to_string();
+        let version = version.map(str::to_owned);
+        let codes = serde_json::to_string(codes).map_err(|e| HtsError::Internal(e.to_string()))?;
+
+        super::request_blocking(move || {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            let system_id = match resolve_code_system(
+                &conn,
+                &resolved_cache,
+                &system_url,
+                version.as_deref(),
+                None,
+            ) {
+                Ok((id, _, _)) => id,
+                Err(HtsError::NotFound(_)) => return Ok(crate::types::CodesPresent::default()),
+                Err(e) => return Err(e),
+            };
+            let content: Option<String> = conn
+                .prepare_cached("SELECT content FROM code_systems WHERE id = ?1")
+                .and_then(|mut stmt| stmt.query_row([&system_id], |row| row.get(0)))
+                .optional()
+                .map_err(|e| HtsError::StorageError(e.to_string()))?
+                .flatten();
+            // The codes travel as one bound JSON array, so the statement is
+            // the same text for any number of them.
+            let present = conn
+                .prepare_cached(
+                    "SELECT code FROM concepts
+                      WHERE system_id = ?1
+                        AND code IN (SELECT value FROM json_each(?2))",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(rusqlite::params![system_id, codes], |row| row.get(0))?
+                        .collect::<rusqlite::Result<std::collections::HashSet<String>>>()
+                })
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            Ok(crate::types::CodesPresent {
+                system_known: true,
+                content,
+                present,
+            })
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
     async fn concept_expansion_flags(
         &self,
         _ctx: &TenantContext,
