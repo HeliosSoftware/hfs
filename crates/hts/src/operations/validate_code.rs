@@ -5988,13 +5988,25 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
     // therefore no `valueset-supplement` extension), so this enforcement
     // is a no-op for them — skip the search round-trip entirely (iter6
     // VC03 fast path).
+    // A bare `code` with no `system` has its system inferred, which needs
+    // the value set in hand (below). It is read once, here, and the read of
+    // the supplements it asks for uses the same copy.
+    let infers_system = find_str_param(&params, "code").is_some()
+        && find_str_param(&params, "system")
+            .filter(|s| !s.is_empty())
+            .is_none();
+    let inferred_from: Option<Value> = if infers_system && !url_is_implicit_fhir_vs {
+        load_source_value_set(instance, state.backend(), &ctx, &url, vs_version.as_deref()).await
+    } else {
+        None
+    };
     if !url_is_implicit_fhir_vs {
         let vs_ext_supplements = enforce_vs_supplement_extensions(
             state.backend(),
             &ctx,
             &url,
             vs_version.as_deref(),
-            instance,
+            inferred_from.as_ref().or(instance),
         )
         .await?;
         for s in vs_ext_supplements {
@@ -6209,15 +6221,8 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         let system = find_str_param(&params, "system").filter(|s| !s.is_empty());
         ensure_code_names_its_system(&params, system.as_deref())?;
         if system.is_none() {
-            ensure_system_can_be_inferred(
-                state.backend(),
-                &ctx,
-                &params,
-                instance,
-                &url,
-                vs_version.as_deref(),
-            )
-            .await?;
+            ensure_system_can_be_inferred(state.backend(), &ctx, &params, inferred_from, &url)
+                .await?;
         }
         let display = find_str_param(&params, "display");
         let original_version = find_str_param(&params, "version").or(system_version.clone());
@@ -7837,6 +7842,9 @@ const MAX_INFER_SYSTEMS: usize = 64;
 /// An include that lists its codes says what they are without the code
 /// system, and is not a reason to refuse.
 ///
+/// `value_set` is the value set the code is validated against, `url` its
+/// url; without one there is nothing to check.
+///
 /// The work is bounded: the resources sent with the request are indexed
 /// once, each code system is looked for once, without reading it, and a
 /// value set with more than [`MAX_INFER_SYSTEMS`] code systems to look for
@@ -7850,10 +7858,12 @@ async fn ensure_system_can_be_inferred<B: TerminologyBackend>(
     backend: &B,
     ctx: &TenantContext,
     params: &[Value],
-    instance: Option<&Value>,
+    value_set: Option<Value>,
     url: &str,
-    vs_version: Option<&str>,
 ) -> Result<(), HtsError> {
+    let Some(first) = value_set else {
+        return Ok(());
+    };
     // The resources sent with the request, indexed once: a value set by its
     // url (the first one sent wins), a code system by its url.
     let mut supplied_value_sets: HashMap<&str, &Value> = HashMap::new();
@@ -7876,9 +7886,6 @@ async fn ensure_system_can_be_inferred<B: TerminologyBackend>(
             _ => {}
         }
     }
-    let Some(first) = load_source_value_set(instance, backend, ctx, url, vs_version).await else {
-        return Ok(());
-    };
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert(url.to_string());
     // The code systems to look for, each once, in the order met. One that
