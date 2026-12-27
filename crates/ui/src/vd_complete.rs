@@ -54,6 +54,10 @@ use crate::RequestVersion;
 /// business holding it in memory just to answer "what goes here".
 const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
 
+/// The longest `pointer` this endpoint resolves. A pointer into a
+/// ViewDefinition is a few short segments per level of `select` nesting.
+const MAX_POINTER_BYTES: usize = 4 * 1024;
+
 /// FHIRPath functions [`resolve_segment`] treats as passing their input type
 /// straight through, matched by bare name against a chain segment's
 /// `name(args)` invocation. Every other function call (`resolve()`,
@@ -154,6 +158,12 @@ pub(crate) async fn complete(rv: RequestVersion, body: Bytes) -> Response {
         Ok(request) => request,
         Err(error) => return bad_request(format!("invalid request: {error}")),
     };
+
+    let (CompleteRequest::Key { pointer, .. } | CompleteRequest::Fhirpath { pointer, .. }) =
+        &request;
+    if pointer.len() > MAX_POINTER_BYTES {
+        return bad_request("pointer exceeds 4 KiB");
+    }
 
     let response = match request {
         CompleteRequest::Key { pointer, present } => complete_key(&pointer, &present),

@@ -60,6 +60,7 @@ async fn process_subsumes<B: TerminologyBackend>(
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
     super::params::ensure_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(state, &params).await?;
     // ── Resolve (system, codeA, codeB) from one of two input forms ───────────
     //
     // Form 1: bare `codeA` + `codeB` + shared `system` parameter.

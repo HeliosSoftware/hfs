@@ -60,8 +60,9 @@ use helios_persistence::tenant::TenantContext;
 use helios_sof::sqlquery::engine::ColumnSchema;
 use helios_sof::sqlquery::{
     BoundParam, DependencyKind, DependsOnView, InMemorySqlEngine, NativeDialect, QueryResult,
-    SqlQueryError, TableSchema, TerminologyKind, TerminologyRelation, project_view_definition,
-    push_down_view_definition, pushable_predicates_for_dialect, referenced_columns_by_table,
+    SqlQueryError, TableSchema, TerminologyKind, TerminologyRelation, duplicate_label_message,
+    project_view_definition, push_down_view_definition, pushable_predicates_for_dialect,
+    referenced_columns_by_table, unreadable_label_refusal,
 };
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -392,28 +393,34 @@ fn sqlview_parameter_error(identity: &str) -> RestError {
     }
 }
 
+/// The table name a label occupies in the flat namespace of the SQL engines:
+/// SQLite compares table names without case (of ASCII letters only), and the
+/// PostgreSQL composer also defines each label in lower case, so `Enc` and
+/// `enc` are one table.
+fn label_table_key(label: &str) -> String {
+    label.to_ascii_lowercase()
+}
+
 /// Registers `label` as resolving to `internal_name`. Returns `Some(error)`
-/// if `label` was already registered against a *different* target — the same
-/// label used for two different dependencies anywhere in the request, which
-/// the flat, single-namespace SQL engine cannot represent.
+/// if its table name ([`label_table_key`]) was already registered against a
+/// *different* target — the same label used for two different dependencies
+/// anywhere in the request, which the flat, single-namespace SQL engine cannot
+/// represent. `registry` maps the table name to the label that first used it
+/// and its target.
 fn register_label(
-    registry: &mut HashMap<String, String>,
+    registry: &mut HashMap<String, (String, String)>,
     label: &str,
     internal_name: &str,
 ) -> Option<RestError> {
-    match registry.get(label) {
-        Some(existing) if existing != internal_name => Some(RestError::BadRequest {
-            message: format!(
-                "label '{label}' is used for two different dependencies in this request; \
-                 each label must resolve to exactly one artifact"
-            ),
-        }),
-        Some(_) => None,
-        None => {
-            registry.insert(label.to_string(), internal_name.to_string());
-            None
-        }
+    let (first, target) = registry
+        .entry(label_table_key(label))
+        .or_insert_with(|| (label.to_string(), internal_name.to_string()));
+    if target == internal_name {
+        return None;
     }
+    Some(RestError::BadRequest {
+        message: duplicate_label_message(first, label),
+    })
 }
 
 /// Counts one more resolved dependency node; `Some` once the count passes
@@ -499,7 +506,7 @@ pub(crate) async fn build_plan_with_progress(
     let mut dependencies: Vec<DependencyOrigin> = Vec::new();
     let mut finished: HashMap<String, String> = HashMap::new();
     let mut failed: HashSet<String> = HashSet::new();
-    let mut label_registry: HashMap<String, String> = HashMap::new();
+    let mut label_registry: HashMap<String, (String, String)> = HashMap::new();
     let mut next_internal_id: usize = 0;
     // A leaf counts once fetched, a SQLView once its frame is pushed (before
     // its children are fetched); equals `nodes.len()` when the walk ends.
@@ -1037,7 +1044,7 @@ pub(crate) async fn execute_plan_counting(
         .iter()
         .any(|node| matches!(node, PlanNode::SqlView { .. }));
 
-    for node in &plan.nodes {
+    for (index, node) in plan.nodes.iter().enumerate() {
         match node {
             PlanNode::Leaf {
                 internal_name,
@@ -1091,16 +1098,23 @@ pub(crate) async fn execute_plan_counting(
                 // #2574: yield only the rows the subject's WHERE can keep, when
                 // the subject is one plain SELECT over this one dependency and
                 // reads it under one label; the SQL still runs its whole WHERE.
+                // Spellings that differ only in case are one label.
                 let pushed = subject_only
                     .then(|| labels_by_target.get(internal_name))
                     .flatten()
-                    .and_then(|labels| match labels.as_slice() {
-                        [label] => pushable_predicates_for_dialect(
-                            subject_sql,
-                            label,
-                            NativeDialect::Sqlite,
-                        ),
-                        _ => None,
+                    .filter(|labels| {
+                        labels
+                            .windows(2)
+                            .all(|pair| label_table_key(&pair[0]) == label_table_key(&pair[1]))
+                    })
+                    .and_then(|labels| {
+                        labels.iter().find_map(|label| {
+                            pushable_predicates_for_dialect(
+                                subject_sql,
+                                label,
+                                NativeDialect::Sqlite,
+                            )
+                        })
                     })
                     .and_then(|predicates| push_down_view_definition(view, &predicates));
                 let view = pushed.as_ref().unwrap_or(view);
@@ -1293,7 +1307,10 @@ pub(crate) async fn execute_plan_counting(
                     budget,
                     limits.timeout_secs,
                 )
-                .await?;
+                .await
+                .map_err(|e| {
+                    unreadable_label_error(e, name, sql, &plan.nodes[..index], &labels_by_target)
+                })?;
                 engine = returned_engine;
                 if result.rows.len() > limits.max_source_rows_per_vd {
                     materialized.fetch_add(result.rows.len(), Ordering::Relaxed);
@@ -1655,13 +1672,62 @@ fn dependency_label<'a>(
         .map_or(fallback, String::as_str)
 }
 
+/// The error for SQL View `view_name` on the embedded engine when `sql` reads
+/// a label it cannot: its own, or one materialized after it. It gets the
+/// refusal of the native engines; any other error is returned as it is.
+///
+/// SQLite reports "no such table" for such a label, but also for a qualifier
+/// that names nothing in the query (`SELECT enc.* FROM enc e`), so the table it
+/// names must be a declared label that no node of `materialized` (the nodes
+/// before this one) has, and one the SQL reads.
+fn unreadable_label_error(
+    error: SqlQueryError,
+    view_name: &str,
+    sql: &str,
+    materialized: &[PlanNode],
+    labels_by_target: &HashMap<String, Vec<String>>,
+) -> SqlQueryError {
+    let SqlQueryError::Sqlite(sqlite) = &error else {
+        return error;
+    };
+    let text = sqlite.to_string();
+    // The driver may add the SQL after the name; a label has no spaces.
+    let Some(table) = text
+        .strip_prefix("no such table: ")
+        .and_then(|rest| rest.split_whitespace().next())
+    else {
+        return error;
+    };
+    let is_table = |labels: &Vec<String>| {
+        labels
+            .iter()
+            .any(|label| label_table_key(label) == label_table_key(table))
+    };
+    let readable = materialized.iter().any(|node| match node {
+        PlanNode::Leaf { internal_name, .. }
+        | PlanNode::SqlView { internal_name, .. }
+        | PlanNode::Terminology { internal_name, .. } => {
+            labels_by_target.get(internal_name).is_some_and(is_table)
+        }
+    });
+    if readable || !labels_by_target.values().any(is_table) {
+        return error;
+    }
+    match unreadable_label_refusal(sql, table) {
+        Some(refusal) => SqlQueryError::Unsupported(format!("SQL View '{view_name}': {refusal}")),
+        None => error,
+    }
+}
+
 /// Groups every distinct label used anywhere in the plan by the internal
 /// table name it aliases. Phase 1's [`register_label`] guarantees a label
 /// never targets two different nodes, so each label appears under exactly
 /// one target — but the *same* label may legitimately be declared by more
 /// than one consumer for that target (e.g. two SQLView nodes each depending
 /// on a shared node under the same label name), so this dedupes per target
-/// to materialize each label table once.
+/// to materialize each label table once. Labels that differ only in case are
+/// all kept: on PostgreSQL a quoted name is found only as it was declared. The
+/// engines that compare names without case define their table once.
 fn labels_by_target(plan: &GraphPlan) -> HashMap<String, Vec<String>> {
     let mut by_target: HashMap<String, HashSet<String>> = HashMap::new();
     for node in &plan.nodes {
@@ -1691,7 +1757,8 @@ fn labels_by_target(plan: &GraphPlan) -> HashMap<String, Vec<String>> {
 /// internal name — finds it. Each label is a view over the internal table
 /// (`CREATE VIEW "<label>" AS SELECT * FROM "<internal>"`): no rows are
 /// copied, and the DDL runs on a blocking thread like every other SQLite
-/// statement in the plan. A node with no referencing label is a no-op
+/// statement in the plan. Labels that differ only in case are one view, since
+/// SQLite compares names without case. A node with no referencing label is a no-op
 /// (never happens in practice: every plan node exists only because some
 /// edge pointed at it).
 async fn materialize_labels(
@@ -1704,7 +1771,9 @@ async fn materialize_labels(
         return Ok(engine);
     };
     let internal_name = internal_name.to_string();
-    let labels = labels.clone();
+    let mut labels = labels.clone();
+    let mut seen = HashSet::new();
+    labels.retain(|label| seen.insert(label_table_key(label)));
     let cancel_flag = engine.cancel_flag();
     let interrupt = engine.interrupt_handle();
     let mut cancel_guard = EngineCancelGuard::new(move || {
@@ -2504,6 +2573,84 @@ mod tests {
                 |e| matches!(e, RestError::BadRequest { message } if message.contains("label"))
             )
         );
+    }
+
+    /// SQL table names are compared without case, so `Enc` and `enc` cannot
+    /// name two artifacts: SQL View `b`, labelled `enc`, would read `a`.
+    #[tokio::test]
+    async fn labels_differing_only_in_case_cannot_name_two_artifacts() {
+        let fetcher = MapFetcher(HashMap::from([
+            (
+                "http://example.org/a".to_string(),
+                view_definition("http://example.org/a"),
+            ),
+            (
+                "http://example.org/b".to_string(),
+                sql_view("http://example.org/b", "SELECT * FROM enc", &[]),
+            ),
+        ]));
+        let deps = [
+            depends_on("Enc", "http://example.org/a"),
+            depends_on("enc", "http://example.org/b"),
+        ];
+        let errors = build_plan(&fetcher, &[], subject_node(&deps))
+            .await
+            .expect_err("one table name for two artifacts must be rejected");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            matches!(
+                &errors[0],
+                RestError::BadRequest { message }
+                    if message == "labels 'Enc' and 'enc' are used for two different \
+                                   dependencies in this request; SQL table names are compared \
+                                   without case, so each label must resolve to exactly one \
+                                   artifact"
+            ),
+            "{errors:?}"
+        );
+    }
+
+    /// The same artifact under `Enc` in one Library and `ENC` in another is
+    /// one table, readable in any case, quoted or not. Every spelling reaches
+    /// the runner, which on PostgreSQL finds a quoted name only as declared.
+    #[tokio::test]
+    async fn one_artifact_under_labels_differing_only_in_case_runs_embedded() {
+        let fetcher = MapFetcher(HashMap::from([
+            (
+                "http://example.org/a".to_string(),
+                view_definition("http://example.org/a"),
+            ),
+            (
+                "http://example.org/b".to_string(),
+                sql_view(
+                    "http://example.org/b",
+                    "SELECT * FROM enc",
+                    &[("ENC", "http://example.org/a")],
+                ),
+            ),
+        ]));
+        let deps = [
+            depends_on("Enc", "http://example.org/a"),
+            depends_on("b", "http://example.org/b"),
+        ];
+        let plan = build_plan(&fetcher, &[], subject_node(&deps))
+            .await
+            .expect("one artifact, one table");
+        let mut labels = labels_by_target(&plan)
+            .into_values()
+            .find(|labels| labels.len() > 1)
+            .expect("the shared artifact keeps both labels");
+        labels.sort();
+        assert_eq!(labels, ["ENC", "Enc"]);
+        let (result, _) = run_plan(
+            3,
+            limits(100, 100),
+            &plan,
+            "SELECT x.id FROM \"Enc\" x JOIN \"ENC\" y ON y.id = x.id JOIN b ON b.id = x.id",
+        )
+        .await
+        .expect("the plan runs");
+        assert_eq!(result.rows.len(), 3);
     }
 
     #[tokio::test]
@@ -3476,6 +3623,24 @@ mod tests {
         );
     }
 
+    /// Labels that differ only in case are one table, so the filter is pushed
+    /// whichever of the spellings the SQL uses.
+    #[tokio::test]
+    async fn a_filter_is_pushed_into_a_dependency_with_two_spellings_of_one_label() {
+        for table in ["obs", "OBS", "\"Obs\"", "\"obs\""] {
+            let seen = view_seen_for(
+                vec![edge("Obs", "__sof_node_0"), edge("obs", "__sof_node_0")],
+                &format!("SELECT id FROM {table} WHERE status = 'final'"),
+            )
+            .await;
+            assert_eq!(
+                seen["where"],
+                json!([{"path": "(status) = 'final'"}]),
+                "{table}"
+            );
+        }
+    }
+
     /// A dependency read under two labels, or by a query that is not one
     /// plain SELECT over it, is run as declared: the filter stays in the SQL.
     #[tokio::test]
@@ -4059,6 +4224,142 @@ mod tests {
         assert_eq!(seen, [["gender"]]);
         assert_eq!(result.rows.len(), 2);
         assert_eq!(result.rows[0][0], Some(json!("gender0")));
+    }
+
+    /// On the embedded engine, a SQL View that names its own label or a later
+    /// artifact's is refused with the native engine's message; a table that
+    /// is no label at all keeps SQLite's.
+    #[tokio::test]
+    async fn embedded_sql_view_naming_a_label_it_cannot_read_is_told_so() {
+        let plan = |sql: &str| GraphPlan {
+            nodes: vec![
+                PlanNode::SqlView {
+                    internal_name: "__sof_node_0".to_string(),
+                    sql: sql.to_string(),
+                    edges: Vec::new(),
+                    name: "First View".to_string(),
+                },
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_1".to_string(),
+                    view: named_view_definition("later"),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("me", "__sof_node_0"), edge("later", "__sof_node_1")],
+        };
+        for (sql, table) in [
+            ("SELECT * FROM me", "me"),
+            ("SELECT * FROM \"Me\"", "\"Me\""),
+            ("SELECT * FROM later", "later"),
+            (
+                "SELECT 1 AS x WHERE EXISTS (SELECT 1 FROM later l)",
+                "later",
+            ),
+        ] {
+            let error = run_plan(1, limits(100, 100), &plan(sql), "SELECT * FROM me")
+                .await
+                .err()
+                .expect(sql);
+            let start = format!("SQL View 'First View': table '{table}' is a label declared");
+            assert!(
+                matches!(&error, SqlQueryError::Unsupported(m)
+                    if m.starts_with(&start) && m.contains("this SQL View cannot read it")),
+                "{sql}: {error:?}"
+            );
+        }
+        for sql in ["SELECT * FROM nowhere", "SELECT * FROM main.me"] {
+            let error = run_plan(1, limits(100, 100), &plan(sql), "SELECT * FROM me")
+                .await
+                .err()
+                .expect(sql);
+            assert!(
+                matches!(&error, SqlQueryError::Sqlite(e) if e.to_string().contains("no such table")),
+                "{sql}: {error:?}"
+            );
+        }
+        // A CTE with the label's name is the CTE.
+        run_plan(
+            1,
+            limits(100, 100),
+            &plan("WITH me AS (SELECT 1 AS id) SELECT * FROM me"),
+            "SELECT * FROM me",
+        )
+        .await
+        .expect("a CTE shadows the label");
+    }
+
+    /// SQLite also says "no such table" for a qualifier that names no table of
+    /// the query. That is a mistake in the SQL, not a label out of reach.
+    #[tokio::test]
+    async fn embedded_sql_view_with_a_bad_qualifier_keeps_the_engines_error() {
+        let plan = |sql: &str| GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: named_view_definition("enc"),
+                },
+                PlanNode::SqlView {
+                    internal_name: "__sof_node_1".to_string(),
+                    sql: sql.to_string(),
+                    edges: vec![edge("enc", "__sof_node_0")],
+                    name: "First View".to_string(),
+                },
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_2".to_string(),
+                    view: named_view_definition("later"),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("me", "__sof_node_1"), edge("later", "__sof_node_2")],
+        };
+        for sql in [
+            "SELECT enc.* FROM enc e",
+            "SELECT later.* FROM enc",
+            "SELECT me.* FROM enc",
+        ] {
+            let error = run_plan(1, limits(100, 100), &plan(sql), "SELECT * FROM me")
+                .await
+                .err()
+                .expect(sql);
+            assert!(
+                matches!(&error, SqlQueryError::Sqlite(e) if e.to_string().contains("no such table")),
+                "{sql}: {error:?}"
+            );
+        }
+        // With a table it cannot read in FROM, the refusal still says so,
+        // also after SQL that the native engines refuse for another reason.
+        for sql in [
+            "SELECT later.* FROM enc JOIN later ON later.id = enc.id",
+            "SELECT e.id FROM main.enc e JOIN later ON later.id = e.id",
+        ] {
+            let error = run_plan(1, limits(100, 100), &plan(sql), "SELECT * FROM me")
+                .await
+                .err()
+                .expect(sql);
+            assert!(
+                matches!(&error, SqlQueryError::Unsupported(m)
+                    if m.contains("table 'later' is a label")),
+                "{sql}: {error:?}"
+            );
+        }
+    }
+
+    /// SQLite folds only ASCII letters, so `Ä` and `ä` are two tables.
+    #[tokio::test]
+    async fn labels_are_folded_in_ascii_only_like_sqlite() {
+        let mut registry = HashMap::new();
+        assert!(register_label(&mut registry, "Ä", "__sof_node_0").is_none());
+        assert!(register_label(&mut registry, "ä", "__sof_node_1").is_none());
+
+        let plan = leaf_plan(vec![edge("Ä", "__sof_node_0"), edge("ä", "__sof_node_0")]);
+        run_plan(
+            1,
+            limits(100, 100),
+            &plan,
+            "SELECT x.* FROM \"Ä\" x JOIN \"ä\" y ON true",
+        )
+        .await
+        .expect("both labels are defined");
     }
 
     /// Zero-column constant `'1'` fallback must not overwrite the declared

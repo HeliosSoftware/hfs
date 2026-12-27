@@ -285,6 +285,109 @@ static FHIR_ROUTES: &[RouteDeclaration] = &[
         POST,
         OnPathType(Create, Refused("the $validate operation")),
     ),
+    // Terminology operations, forwarded to `HFS_TERMINOLOGY_SERVER` (#4230).
+    // The type-level ones answer from the terminology server's whole content,
+    // so they need a search grant on the type. `ValueSet/$lookup` is
+    // `CodeSystem/$lookup` under another name and needs that one's grant.
+    route(
+        "/CodeSystem/$lookup",
+        GET,
+        OnType("CodeSystem", Search, Refused("the $lookup operation")),
+    ),
+    route(
+        "/CodeSystem/$lookup",
+        POST,
+        OnType("CodeSystem", Search, Refused("the $lookup operation")),
+    ),
+    route(
+        "/CodeSystem/$validate-code",
+        GET,
+        OnType(
+            "CodeSystem",
+            Search,
+            Refused("the $validate-code operation"),
+        ),
+    ),
+    route(
+        "/CodeSystem/$validate-code",
+        POST,
+        OnType(
+            "CodeSystem",
+            Search,
+            Refused("the $validate-code operation"),
+        ),
+    ),
+    route(
+        "/CodeSystem/$subsumes",
+        GET,
+        OnType("CodeSystem", Search, Refused("the $subsumes operation")),
+    ),
+    route(
+        "/CodeSystem/$subsumes",
+        POST,
+        OnType("CodeSystem", Search, Refused("the $subsumes operation")),
+    ),
+    route(
+        "/ValueSet/$expand",
+        GET,
+        OnType("ValueSet", Search, Refused("the $expand operation")),
+    ),
+    route(
+        "/ValueSet/$expand",
+        POST,
+        OnType("ValueSet", Search, Refused("the $expand operation")),
+    ),
+    route(
+        "/ValueSet/$validate-code",
+        GET,
+        OnType("ValueSet", Search, Refused("the $validate-code operation")),
+    ),
+    route(
+        "/ValueSet/$validate-code",
+        POST,
+        OnType("ValueSet", Search, Refused("the $validate-code operation")),
+    ),
+    route(
+        "/ValueSet/$lookup",
+        GET,
+        OnType("CodeSystem", Search, Refused("the $lookup operation")),
+    ),
+    route(
+        "/ValueSet/$lookup",
+        POST,
+        OnType("CodeSystem", Search, Refused("the $lookup operation")),
+    ),
+    route(
+        "/ConceptMap/$translate",
+        GET,
+        OnType("ConceptMap", Search, Refused("the $translate operation")),
+    ),
+    route(
+        "/ConceptMap/$translate",
+        POST,
+        OnType("ConceptMap", Search, Refused("the $translate operation")),
+    ),
+    // These send the stored ValueSet.
+    route(
+        "/ValueSet/{id}/$expand",
+        GET,
+        OnType("ValueSet", Read, Refused("the $expand operation")),
+    ),
+    route(
+        "/ValueSet/{id}/$expand",
+        POST,
+        OnType("ValueSet", Read, Refused("the $expand operation")),
+    ),
+    route(
+        "/ValueSet/{id}/$validate-code",
+        GET,
+        OnType("ValueSet", Read, Refused("the $validate-code operation")),
+    ),
+    route(
+        "/ValueSet/{id}/$validate-code",
+        POST,
+        OnType("ValueSet", Read, Refused("the $validate-code operation")),
+    ),
     // `$meta`, `$meta-add`, `$meta-delete`.
     route("/$meta", GET, Handler),
     route("/$meta", POST, Handler),

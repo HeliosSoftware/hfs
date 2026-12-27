@@ -37,12 +37,12 @@ use crate::validation::validation_outcome;
 /// `Parameters` wrapper).
 #[derive(Debug, Default, Deserialize)]
 pub struct ValidateQuery {
-    mode: Option<String>,
-    profile: Option<String>,
+    pub(crate) mode: Option<String>,
+    pub(crate) profile: Option<String>,
 }
 
 /// The operation inputs after unwrapping body/query.
-struct ValidateInputs {
+pub(crate) struct ValidateInputs {
     resource: Option<Value>,
     mode: ValidateMode,
     profiles: Vec<String>,
@@ -77,7 +77,10 @@ impl ValidateMode {
 /// Unwrap the request body: either a raw resource, or a `Parameters`
 /// carrying `resource` / `mode` / `profile` parts. Query parameters fill in
 /// whatever the body did not provide.
-fn unwrap_inputs(body: Option<Value>, query: &ValidateQuery) -> Result<ValidateInputs, RestError> {
+pub(crate) fn unwrap_inputs(
+    body: Option<Value>,
+    query: &ValidateQuery,
+) -> Result<ValidateInputs, RestError> {
     let mut resource = None;
     let mut mode_raw: Option<String> = None;
     let mut profiles: Vec<String> = Vec::new();
@@ -142,6 +145,82 @@ fn unwrap_inputs(body: Option<Value>, query: &ValidateQuery) -> Result<ValidateI
     })
 }
 
+impl ValidateInputs {
+    /// The same inputs, for a resource read from storage.
+    pub(crate) fn with_resource(mut self, resource: Value) -> Self {
+        self.resource = Some(resource);
+        self
+    }
+
+    /// Refuses inputs that cannot be validated as a `resource_type`: no
+    /// resource, or one of another type. A delete validates no content.
+    pub(crate) fn admit(&self, resource_type: &str) -> RestResult<()> {
+        if self.mode == ValidateMode::Delete {
+            return Ok(());
+        }
+        let Some(resource) = &self.resource else {
+            return Err(RestError::BadRequest {
+                message:
+                    "$validate requires a resource (in the body or as the 'resource' parameter)"
+                        .to_string(),
+            });
+        };
+        // The resource must be of the addressed type.
+        if let Some(body_type) = resource.get("resourceType").and_then(Value::as_str)
+            && body_type != resource_type
+        {
+            return Err(RestError::BadRequest {
+                message: format!(
+                    "Resource type in body ({body_type}) does not match URL ({resource_type})"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Runs the validation and returns its OperationOutcome. Shared by the direct
+/// handlers and a Bundle entry (`bundle_operation`).
+pub(crate) async fn run_validation<S>(
+    state: &AppState<S>,
+    fhir_version: helios_fhir::FhirVersion,
+    inputs: ValidateInputs,
+    resource_type: &str,
+    tenant_id: &str,
+) -> RestResult<Value>
+where
+    S: ResourceStorage + Send + Sync,
+{
+    inputs.admit(resource_type)?;
+
+    // Delete validation: no content checks yet (no referential integrity).
+    // `admit` lets no other mode through without a resource.
+    let Some(resource) = inputs
+        .resource
+        .filter(|_| inputs.mode != ValidateMode::Delete)
+    else {
+        return Ok(OperationOutcomeBuilder::new()
+            .information(
+                IssueType::Informational,
+                "Delete validation not performed: no checks configured",
+            )
+            .build());
+    };
+
+    let issues = state
+        .validation()
+        .validate_resource(fhir_version, &resource, inputs.profiles, Some(tenant_id))
+        .await;
+
+    debug!(
+        resource_type = %resource_type,
+        issue_count = issues.len(),
+        "$validate completed"
+    );
+
+    Ok(validation_outcome(&issues))
+}
+
 /// Shared tail: run validation and shape the 200 OperationOutcome response.
 async fn respond<S>(
     state: &AppState<S>,
@@ -156,52 +235,7 @@ where
 {
     let negotiated = negotiate_format(req_headers, None);
 
-    // Delete validation: no content checks yet (no referential integrity).
-    if inputs.mode == ValidateMode::Delete {
-        let outcome = OperationOutcomeBuilder::new()
-            .information(
-                IssueType::Informational,
-                "Delete validation not performed: no checks configured",
-            )
-            .build();
-        return format_resource_response(
-            StatusCode::OK,
-            HeaderMap::new(),
-            &outcome,
-            negotiated.format,
-        );
-    }
-
-    let Some(resource) = inputs.resource else {
-        return Err(RestError::BadRequest {
-            message: "$validate requires a resource (in the body or as the 'resource' parameter)"
-                .to_string(),
-        });
-    };
-
-    // The resource must be of the addressed type.
-    if let Some(body_type) = resource.get("resourceType").and_then(Value::as_str)
-        && body_type != resource_type
-    {
-        return Err(RestError::BadRequest {
-            message: format!(
-                "Resource type in body ({body_type}) does not match URL ({resource_type})"
-            ),
-        });
-    }
-
-    let issues = state
-        .validation()
-        .validate_resource(fhir_version, &resource, inputs.profiles, Some(tenant_id))
-        .await;
-
-    debug!(
-        resource_type = %resource_type,
-        issue_count = issues.len(),
-        "$validate completed"
-    );
-
-    let outcome = validation_outcome(&issues);
+    let outcome = run_validation(state, fhir_version, inputs, resource_type, tenant_id).await?;
     format_resource_response(
         StatusCode::OK,
         HeaderMap::new(),
@@ -256,8 +290,7 @@ where
             id: id.clone(),
         })?;
 
-    let mut inputs = unwrap_inputs(None, &query)?;
-    inputs.resource = Some(stored.content().clone());
+    let inputs = unwrap_inputs(None, &query)?.with_resource(stored.content().clone());
     respond(
         &state,
         version.storage_version_or(state.config().default_fhir_version),

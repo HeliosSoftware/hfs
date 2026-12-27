@@ -61,7 +61,7 @@ fn item_equality(
 /// Hash key for the fast path over collections of plain primitives whose `=`
 /// semantics reduce to value equality on a canonical form.
 #[derive(Hash, PartialEq, Eq)]
-enum FastKey<'a> {
+pub(crate) enum FastKey<'a> {
     Bool(bool),
     // string, code, uri, id, ... all compare by their string value
     Str(&'a str),
@@ -69,7 +69,7 @@ enum FastKey<'a> {
     Num(Decimal),
 }
 
-fn fast_key(item: &EvaluationResult) -> Option<FastKey<'_>> {
+pub(crate) fn fast_key(item: &EvaluationResult) -> Option<FastKey<'_>> {
     match item {
         EvaluationResult::Boolean(b, _, _) => Some(FastKey::Bool(*b)),
         EvaluationResult::String(s, _, _) => Some(FastKey::Str(s.as_str())),

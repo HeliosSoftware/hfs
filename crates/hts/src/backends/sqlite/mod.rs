@@ -15,11 +15,14 @@
 
 pub mod schema;
 
+mod closure_table;
 mod code_system;
 pub(crate) mod concept_index_cache;
 mod concept_map;
 mod request_scope;
 pub(crate) mod resource_identity;
+pub(crate) mod translate_store;
+pub(crate) mod use_refusal;
 mod value_set;
 
 pub(crate) use code_system::invalidate_cs_language_cache;
@@ -48,6 +51,7 @@ pub(crate) type ResolvedMeta = (String, String, Option<String>);
 pub(crate) type ResolvedMetaMap = HashMap<(String, Option<String>), ResolvedMeta>;
 pub(crate) type StringOptionMap = HashMap<String, Option<String>>;
 pub(crate) type BoolMap = HashMap<String, bool>;
+pub(crate) use crate::traits::GlobalSupplements;
 pub(crate) type LookupResponseMap = HashMap<String, Arc<LookupResponse>>;
 pub(crate) type ValidateCodeResponseMap = HashMap<String, Arc<ValidateCodeResponse>>;
 
@@ -242,6 +246,12 @@ fn count_resources(
 }
 
 impl SqliteTerminologyBackend {
+    /// The cache of the refused-resource index ([`crate::modifiers`]), for
+    /// reading its statement counters.
+    pub fn refused_index_cache(&self) -> Arc<crate::modifiers::RefusedIndexCache> {
+        self.refused_index.clone()
+    }
+
     /// Async wrapper around [`count_resources`] for the per-type search traits.
     pub(super) async fn count_search_matches(
         &self,
@@ -465,6 +475,16 @@ pub struct SqliteTerminologyBackend {
     /// `resource_json` only to discard everything except `is_empty()`.
     /// Invalidated alongside the other per-instance caches on `import_bundle`.
     pub(crate) cs_exists_cache: Arc<RwLock<BoolMap>>,
+
+    /// The stored resources operations refuse to use (unknown modifier
+    /// extensions or implicit rules), read from the `use_refusal` columns.
+    /// See [`crate::modifiers`].
+    pub(crate) refused_index: Arc<crate::modifiers::RefusedIndexCache>,
+    /// The stored global CodeSystem supplements
+    /// (`CodeSystemOperations::global_supplements`). `$lookup`, `$expand` and
+    /// `$validate-code` all ask for the list on every request, and it only
+    /// changes when a CodeSystem is written.
+    pub(crate) global_supplements_cache: Arc<RwLock<Option<GlobalSupplements>>>,
 }
 
 impl SqliteTerminologyBackend {
@@ -618,6 +638,9 @@ impl SqliteTerminologyBackend {
                     "Failed to apply SNOMED CT edition version migration: {e}"
                 ))
             })?;
+            // After every migration that rebuilds a resource table.
+            use_refusal::migrate(&conn)?;
+            translate_store::migrate(&conn)?;
 
             // FTS prebuild + index pre-warm. Skipped when `prebuild_fts` is
             // false (server startup path): bootstrap re-imports run first and
@@ -687,6 +710,8 @@ impl SqliteTerminologyBackend {
             validate_code_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_url_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
+            refused_index: Arc::default(),
+            global_supplements_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -825,6 +850,9 @@ impl SqliteTerminologyBackend {
                     "Failed to apply SNOMED CT edition version migration: {e}"
                 ))
             })?;
+            // After every migration that rebuilds a resource table.
+            use_refusal::migrate(&conn)?;
+            translate_store::migrate(&conn)?;
         }
 
         Ok(Self {
@@ -847,6 +875,8 @@ impl SqliteTerminologyBackend {
             validate_code_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_version_for_url_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
+            refused_index: Arc::default(),
+            global_supplements_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -1082,6 +1112,8 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             validate_code_response_cache,
             cs_version_for_url_cache,
             cs_exists_cache,
+            refused_index,
+            global_supplements_cache,
         } = self;
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
@@ -1098,6 +1130,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         inline_compose_index.clear();
         property_result_cache.clear();
         plain_fts_cache.clear();
+        refused_index.clear();
 
         clear!(
             cs_abstract_prop_cache,
@@ -1113,6 +1146,10 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_version_for_url_cache,
             cs_exists_cache,
         );
+
+        if let Ok(mut guard) = global_supplements_cache.write() {
+            *guard = None;
+        }
 
         // Process-global caches shared by every backend instance in this
         // process. CodeSystem writes and deletes already drop these on the

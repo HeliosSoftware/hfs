@@ -1870,7 +1870,6 @@ hts-vs-expand-result-heading = Expansión
 hts-vs-expand-table-caption = Miembros de la expansión devueltos por el servidor de terminología.
 hts-vs-expand-tree-note = El modo árbol devuelve toda la jerarquía; el paginador solo existe en modo plano.
 hts-cm-translate-table-caption = Coincidencias de traducción devueltas por el servidor de terminología.
-hts-cm-translate-origin-reverse-note = En modo inverso HTS omite originMap, por lo que una coincidencia no puede atribuirse a un mapa de conceptos concreto. Cada celda de Origen queda como raya por diseño: no es un valor ausente.
 
 
 # Capability & Conformance page (HTS mirror of HFS's page). The shared

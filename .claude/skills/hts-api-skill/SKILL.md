@@ -2,7 +2,7 @@
 name: hts-api-skill
 description: >-
   Expert reference for building UI on top of the Helios Terminology Server
-  (HTS) HTTP API. Covers all 42 HTS routes ($lookup, $validate-code, $expand,
+  (HTS) HTTP API. Covers all 44 HTS routes ($lookup, $validate-code, $expand,
   $subsumes, $translate, $closure, $batch-validate-code,
   CodeSystem/ValueSet/ConceptMap CRUD, /import, /metadata, /health,
   /metrics); FHIR content
@@ -94,8 +94,9 @@ actually reads are in `crates/hts/src/operations/`.
 | ValueSet `$expand` | `GET/POST /ValueSet/$expand`, `/{id}/$expand` | Expansion browser with filter, flat/tree, pagination, language, designations, supplements, `tx-resource`; 422 `too-costly` needs an `X-TOO-COSTLY-THRESHOLD` escape hatch. `url=http://fhir.org/VCL?v1=<percent-encoded VCL>` expands a VCL expression (see `work-with-hts`); VCL is not advertised in `/metadata` and the UI has no VCL input yet |
 | ValueSet `$validate-code` | `GET/POST /ValueSet/$validate-code`, `/{id}/$validate-code` | Membership validator with `tx-resource`, version pins, language |
 | ValueSet `$batch-validate-code` | `POST /ValueSet/$batch-validate-code` | Bulk validation grid with inherited defaults + per-row overrides |
-| ConceptMap `$translate` | `GET/POST /ConceptMap/$translate`, `/{id}/$translate` | Forward/reverse translation with match grid, equivalence/relationship column. Without `url`, only the strongest-ranked matching maps answer (an owner-ranked map hides unattributed ones); show `originMap` per match |
-| ConceptMap `$closure` | `POST /ConceptMap/$closure` | Stateless hierarchy edge builder — must be labeled non-persistent |
+| CodeSystem `$batch-validate-code` | `POST /CodeSystem/$batch-validate-code` | The same grid against code systems: a shared `url`, or each row's own coding system |
+| ConceptMap `$translate` | `GET/POST /ConceptMap/$translate`, `/{id}/$translate` | Forward/reverse translation with match grid, equivalence/relationship column. Reverse is asked with `targetCode` + `targetSystem` (an R5 HTS refuses `reverse`); the answer of a reverse translation is in each match's `sourceConcept`. A map HTS does not hold is 200 `result=false` with an `issues` OperationOutcome, not 404. Without `url`, only the strongest-ranked matching maps answer (an owner-ranked map hides unattributed ones); show `originMap` per match |
+| `$closure` | `POST /$closure`, `POST /ConceptMap/$closure` | Closure-table workbench: initialise a named table, add Codings one call at a time, resync from a version, dispose. The table is kept by HTS |
 | Root batch | `POST /` | Bundle workbench limited to the three supported entry URLs (see §7 for design, §10 for behavior) |
 | Import | `POST /import` | JSON Bundle upload with counts + non-fatal error list (no XML) |
 | Metadata | `GET /metadata` | CapabilityStatement / TerminologyCapabilities switcher |
@@ -162,8 +163,15 @@ which returns the whole tree.
 | `Conflict` | 409 | `conflict` |
 | `PreconditionFailed` | 412 | `conflict` |
 | `TooCostly` | 422 | `too-costly` |
+| `UnknownModifier` | 422 | `business-rule` |
 | `Internal` | 500 | `exception` |
 | `StorageError` | 500 | `exception` |
+
+`UnknownModifier` means an operation would use a resource (stored, or sent in
+the request) that carries a `modifierExtension` or `implicitRules` HTS does not
+understand. `issue.expression` names the element and `details.text` the URL;
+CRUD read and search still return such a resource. See "Modifier extensions
+and implicit rules" in `crates/hts/README.md`.
 
 A `PUT` on package content (a CodeSystem, ValueSet or ConceptMap an owning
 package imported) is a 409 `Conflict` whose diagnostics say to publish a new
@@ -197,8 +205,9 @@ UI implications:
   `POST /import`) are unauthenticated at the server unless `HTS_API_TOKEN`
   is set; then they, and `POST /ui/hts/import`, answer `401` with
   `WWW-Authenticate: Bearer` and an OperationOutcome (code `login`) without
-  `Authorization: Bearer <token>`. Read routes, the read operations sent by
-  `POST` (`$closure` and the read-only `POST /` batch included) stay open.
+  `Authorization: Bearer <token>`; so does `$closure` on both its routes,
+  which maintains closure tables HTS keeps. Read routes and the read
+  operations sent by `POST` (the read-only `POST /` batch included) stay open.
   A server-side proxy that writes must send the token; `/ui/hts/import`
   passes the caller's `Authorization` header on to `POST /import`. Editor
   and admin pages **must** be gated by deployment-level auth before
@@ -207,9 +216,13 @@ UI implications:
   browser-to-HTS calls will succeed cross-origin but they leak the HTS URL.
   Prefer the server-side proxy pattern in §6.
 - When HTS is reached through HFS (via `HFS_TERMINOLOGY_SERVER` for search
-  modifier pre-processing or validation), only HFS routes carry auth. There
-  is no HFS FHIR route that transparently proxies HTS operations today
-  (confirmed by [HTS auth-gap review](22d3fbbc-ff61-4c26-a7ea-a4726aaba59e)).
+  modifier pre-processing or validation), only HFS routes carry auth.
+- HFS forwards `CodeSystem/$lookup|$validate-code|$subsumes`,
+  `ValueSet/$expand|$validate-code` (also on `ValueSet/[id]`) and
+  `ConceptMap/$translate` to HTS (#4230), under the caller's HFS scopes and
+  without the caller's credentials. `$closure`, `$batch-validate-code` and
+  imports are not forwarded. See `crates/rest/README.md`, "Terminology
+  Operations".
 
 ## 6. UI integration in `crates/ui`
 
@@ -238,7 +251,8 @@ Do not ship a browser-side HTS client. The workspace already has three
 in-process clients:
 
 - [helios_rest::terminology::TerminologyServiceClient](../../crates/rest/src/terminology.rs)
-  — `$expand` only (used for search `:in` / `:below` / `:above` modifiers)
+  — `$expand` for search `:in` / `:below` / `:above` modifiers, and the
+  forwarding of clients' terminology operations
 - [helios_fhirpath::TerminologyClient](../../crates/fhirpath/src/terminology_client.rs)
   — broadest coverage: `$expand`, `$lookup`, `$validate-code` (CS + VS),
   `$subsumes`, `$translate`
@@ -415,7 +429,8 @@ Before requesting review on any `/ui/hts/*` change:
       `system|code` uses GET
 - [ ] Expansion pagination uses `count`/`offset`; tree mode ignores paging;
       `X-TOO-COSTLY-THRESHOLD` surfaced when the user requests larger pages
-- [ ] `$closure` UI clearly labeled stateless / non-persistent
+- [ ] `$closure` UI shows the table name and version, and says that the table
+      is kept by HTS until it is disposed of
 - [ ] Root batch UI restricted to the three supported entry URLs; transaction
       bundles labeled non-atomic
 - [ ] `/import` UI JSON-only (no XML); errors surfaced from the non-FHIR
@@ -450,7 +465,8 @@ Any UI that surfaces these must reflect the reality, not the advertised metadata
 - `_sort`, `_include`, `_id`, `_elements`, chained params, modifiers, and
   accurate `_total` are not implemented.
 - Root `transaction` bundles are **not atomic**.
-- `$closure` is stateless — prior requests are not persisted or merged.
+- `$closure` answers `404` for a table that was not initialised; a
+  name-only request (re-)initialises and empties the table.
 - GET operation inputs are strings only.
 - POST operation query parameters are not merged with body Parameters.
 - Errors do not honor XML negotiation.
@@ -459,7 +475,7 @@ Any UI that surfaces these must reflect the reality, not the advertised metadata
 
 ## 11. References
 
-- [endpoints-quickref.md](endpoints-quickref.md) — grouped 42-route matrix
+- [endpoints-quickref.md](endpoints-quickref.md) — grouped 44-route matrix
 - [ui-design-map.md](ui-design-map.md) — per-operation UI surfaces
 - [crates/hts/src/server.rs](../../crates/hts/src/server.rs) — the route table
   reference (parameter matrices, error mapping, bundled data, source map)

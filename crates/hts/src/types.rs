@@ -90,6 +90,11 @@ pub struct LookupResponse {
     pub name: String,
     pub version: Option<String>,
     pub display: Option<String>,
+    /// The concept's own display, in the language of the code system. It
+    /// differs from `display` when a designation in the requested
+    /// `displayLanguage` was chosen as the display.
+    #[serde(default)]
+    pub default_display: Option<String>,
     /// Optional concept definition text — surfaced as a top-level
     /// `definition` parameter in the FHIR Parameters response.
     #[serde(default)]
@@ -207,6 +212,8 @@ pub struct ValidateCodeResponse {
     /// `Some(true)` when the matched concept is inactive (status in
     /// retired/deprecated/withdrawn/inactive). The IG fixtures expect this
     /// to surface as a top-level `inactive` parameter on the response.
+    /// `Some(false)` when the backend looked the flag up and the concept is
+    /// active; `None` when it did not look.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inactive: Option<bool>,
     /// Structured per-concern issues. The operations layer renders these as
@@ -397,6 +404,17 @@ pub struct ExpandRequest {
     pub count: Option<u32>,
     /// Zero-based offset for pagination.
     pub offset: Option<u32>,
+    /// Leave inactive codes out of the expansion (`activeOnly=true`, or a
+    /// compose with `inactive = false`). The codes are left out of the
+    /// expansion itself, so `total` does not count them and `count` / `offset`
+    /// page through what remains.
+    #[serde(default)]
+    pub active_only: bool,
+    /// Leave abstract (`notSelectable`) codes out of the expansion
+    /// (`excludeNotForUI=true`), with the same effect on `total` and paging
+    /// as [`Self::active_only`].
+    #[serde(default)]
+    pub exclude_not_for_ui: bool,
     /// Server-side ceiling: if the full (unfiltered) expansion exceeds this
     /// value the backend returns `HtsError::TooCostly`. `None` means no limit.
     #[serde(skip)]
@@ -474,44 +492,107 @@ pub struct ExpandResponse {
 // ─── $translate ───────────────────────────────────────────────────────────────
 
 /// A single translation match returned by `ConceptMap/$translate`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TranslationMatch {
-    /// FHIR equivalence code (e.g. "equivalent", "wider", "narrower").
+    /// The relationship the map states, in the vocabulary the map was written
+    /// in: an R4 `equivalence` code (`wider`, `relatedto`, …) or an R5
+    /// `relationship` code (`source-is-narrower-than-target`, …). Empty when
+    /// the map states none (a `noMap` match, an `unmapped` without one). The
+    /// response converts it to the vocabulary of the FHIR version served.
     pub equivalence: String,
+    /// The target side of the mapping. `concept_code` is empty in a `noMap`
+    /// match.
     pub concept_system: String,
     pub concept_code: String,
     pub concept_display: Option<String>,
-    /// Reference to the source of the mapping (ConceptMap URL).
+    /// The version of the target code system the map's group names, if any.
+    #[serde(default)]
+    pub concept_version: Option<String>,
+    /// URL of the ConceptMap the translation entered. With an
+    /// `unmapped.mode = other-map` delegation this is the delegating map.
     pub source: Option<String>,
     /// Optional ConceptMap version, used to build the `originMap` canonical
     /// reference (`url|version`) in the response.
     #[serde(default)]
     pub map_version: Option<String>,
-    /// The source-side Coding of this mapping. Populated for reverse
-    /// translations so the response can include a `source` part identifying
-    /// the original code that was reverse-mapped from.
+    /// The source side of the mapping: the concept that was translated, or
+    /// in a reverse translation the concept that maps to the one asked for.
     #[serde(default)]
     pub source_system: Option<String>,
     #[serde(default)]
     pub source_code: Option<String>,
+    /// The version of the source code system the map's group names, if any.
+    #[serde(default)]
+    pub source_version: Option<String>,
+    /// The map states that the source concept has no mapping (R5 `noMap`, an
+    /// R4 `unmatched` target). Such a match has no concept and is not a
+    /// translation.
+    #[serde(default)]
+    pub no_map: bool,
+    /// The map's comment on the source concept.
+    #[serde(default)]
+    pub source_comment: Option<String>,
+    /// The map's comment on this target.
+    #[serde(default)]
+    pub target_comment: Option<String>,
+    /// Set when the target could not be checked against its code system or
+    /// against the requested target scope.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// `target.dependsOn` entries, in the stored form (`attribute` and a
+    /// `value[x]`).
+    #[serde(default)]
+    pub depends_on: Vec<serde_json::Value>,
+    /// `target.product` entries, in the stored form.
+    #[serde(default)]
+    pub product: Vec<serde_json::Value>,
+    /// The maps (`url|version`) an `unmapped.mode = other-map` delegation
+    /// went through to reach this match, in order; empty when the map the
+    /// translation entered states it itself.
+    #[serde(default)]
+    pub via: Vec<String>,
 }
 
-/// Request for `ConceptMap/$translate`.
+impl TranslationMatch {
+    /// Whether this match counts towards `result = true`: it has a concept
+    /// and the map does not say the two are unrelated.
+    pub fn is_translation(&self) -> bool {
+        !self.no_map
+            && !matches!(
+                self.equivalence.as_str(),
+                "not-related-to" | "disjoint" | "unmatched"
+            )
+    }
+}
+
+/// Request for `ConceptMap/$translate`: one concept to translate.
 ///
-/// Supports both R4 parameter names (`code`, `system`) and R5 names
-/// (`sourceCode`, `sourceSystem`, `targetCode`, `targetSystem`).
+/// Forward: `system` + `code` name the source concept and `target_system`
+/// the code system wanted. Reverse, the R5 way: `target_code` +
+/// `target_system` name the target concept and `system` the code system the
+/// answers come from. Reverse, the R4 way: `reverse = true`, `system` + `code`
+/// name the target concept and `target_system` the code system the answers
+/// come from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TranslateRequest {
-    /// ConceptMap canonical URL (optional; if absent, all maps are searched).
+    /// ConceptMap canonical URL (optional; if absent, the maps that go from
+    /// the concept's code system are searched).
     pub url: Option<String>,
+    /// The version of the map named by `url` (`conceptMapVersion`).
+    #[serde(default)]
+    pub concept_map_version: Option<String>,
     /// Source code system URL (R4 `system` / R5 `sourceSystem`).
     pub system: Option<String>,
     /// Source code to translate (R4 `code` / R5 `sourceCode`).
     /// Empty string when reverse mode is driven by `target_code` instead.
     pub code: String,
-    /// Source value set URL.
+    /// The version of the code system of the concept that is named.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Value set the source concept has to be in (R4 `source`, R5
+    /// `sourceScope`).
     pub source: Option<String>,
-    /// Target value set URL.
+    /// Value set the targets have to be in (R4 `target`, R5 `targetScope`).
     pub target: Option<String>,
     /// Target code system URL.
     pub target_system: Option<String>,
@@ -527,13 +608,110 @@ pub struct TranslateRequest {
     pub date: Option<String>,
 }
 
-/// Response from `ConceptMap/$translate`.
+/// Why a ConceptMap gave no translation; one `issues` entry of the response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranslateIssue {
+    /// `TRANSLATE_CONCEPTMAP_*`, sent as the `operationoutcome-message-id`
+    /// extension.
+    pub message_id: String,
+    /// The FHIR issue type (`not-found`, `business-rule`).
+    pub code: String,
+    /// The `tx-issue-type` code (`not-found`, `not-in-vs`, `code-rule`).
+    pub tx_issue_type: String,
+    pub text: String,
+}
+
+/// Response from `ConceptMap/$translate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TranslateResponse {
-    /// `true` if at least one match was found.
+    /// `true` if at least one match is a translation
+    /// ([`TranslationMatch::is_translation`]).
     pub result: bool,
     pub message: Option<String>,
     pub matches: Vec<TranslationMatch>,
+    /// Why the map the request named gave no translation.
+    #[serde(default)]
+    pub issues: Vec<TranslateIssue>,
+    /// One entry for each target code that is not valid in its code system.
+    #[serde(default)]
+    pub errors: Vec<String>,
+    /// The maps (`url|version`) other than the one a match names as its
+    /// origin that a returned match came through (`unmapped.mode =
+    /// other-map`).
+    #[serde(default)]
+    pub used_concept_maps: Vec<String>,
+}
+
+/// What `$translate` reads from storage to find the maps that apply.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MapGroupQuery {
+    /// Only the map with this URL; then every group of it is returned.
+    pub url: Option<String>,
+    /// Without `url`: the code system of the concept to translate. Groups
+    /// with this source (forward) or target (reverse) system are returned.
+    pub system: Option<String>,
+    /// Without `url`: the code system on the other side, if the request
+    /// names one.
+    pub other_system: Option<String>,
+    /// Match `system` against the target side of the groups.
+    pub reverse: bool,
+    /// Only maps whose `date` is not after this.
+    pub date: Option<String>,
+}
+
+/// A stored ConceptMap as `$translate` sees it: what identifies it, its
+/// scopes and its groups, without the elements.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StoredMap {
+    /// The storage id (`concept_maps.id`).
+    pub id: String,
+    pub url: String,
+    pub version: Option<String>,
+    /// `sourceScope[x]` (R4 `source[x]`).
+    pub source_scope: Option<String>,
+    /// `targetScope[x]` (R4 `target[x]`).
+    pub target_scope: Option<String>,
+    pub authority_rank: Option<i32>,
+    /// The groups that matched the query.
+    pub groups: Vec<StoredMapGroup>,
+}
+
+/// One group of a [`StoredMap`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StoredMapGroup {
+    pub source_system: String,
+    pub target_system: String,
+    pub source_version: Option<String>,
+    pub target_version: Option<String>,
+    /// `group.unmapped` as the importer stored it (JSON text).
+    pub unmapped: Option<String>,
+}
+
+/// One row of `concept_map_elements`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StoredMapElement {
+    /// The row id: elements come back in the order the map lists them.
+    pub seq: i64,
+    pub map_id: String,
+    pub source_system: String,
+    pub source_code: String,
+    pub target_system: String,
+    pub target_code: String,
+    pub equivalence: String,
+    /// See [`crate::import::bundle_parser::ParsedMapElement::extra`].
+    pub extra: Option<String>,
+}
+
+/// Which of a list of codes a code system has. See
+/// [`crate::traits::CodeSystemOperations::concept_codes_present`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CodesPresent {
+    /// Whether the code system (at the version asked for) is stored.
+    pub system_known: bool,
+    /// `CodeSystem.content` of the row that answered.
+    pub content: Option<String>,
+    /// The codes, of those asked about, that the code system lists.
+    pub present: std::collections::HashSet<String>,
 }
 
 // ─── Search ───────────────────────────────────────────────────────────────────
@@ -576,7 +754,7 @@ pub struct ResourceSearchQuery {
 
 // ─── $closure ─────────────────────────────────────────────────────────────────
 
-/// A coded concept supplied to `ConceptMap/$closure`.
+/// A coded concept supplied to `$closure`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodingConcept {
     pub system: String,
@@ -584,44 +762,93 @@ pub struct CodingConcept {
     pub display: Option<String>,
 }
 
-/// Request for `ConceptMap/$closure`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Request for `$closure`: one call on a named closure table the server keeps.
+///
+/// - only `name` (or `reset`): initialise the table, emptying one that exists;
+/// - `concept`: add concepts to the table;
+/// - `version`: resynchronise, replaying every entry added after that version;
+/// - `dispose`: delete the table.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClosureRequest {
-    /// Name of the closure table to maintain.
+    /// Name of the closure table.
     pub name: String,
     /// Concepts to add to the closure table.
     #[serde(default)]
     pub concept: Vec<CodingConcept>,
+    /// The table version to resynchronise from.
     pub version: Option<String>,
+    /// Initialise the table even when concepts are sent with the request,
+    /// which are then added to the emptied table.
+    #[serde(default)]
+    pub reset: bool,
+    /// Delete the table: the client no longer wants it.
+    #[serde(default)]
+    pub dispose: bool,
+    /// `tx-resource` CodeSystems, accepted when the table is initialised and
+    /// kept with it: their hierarchy answers for their URL on every later
+    /// call, in place of what the server stores for it.
+    #[serde(default)]
+    pub tx_resources: Vec<serde_json::Value>,
 }
 
-/// Response from `ConceptMap/$closure`.
+/// Response from `$closure`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ClosureResponse {
     /// Name of the closure table.
     pub name: String,
-    pub version: Option<String>,
-    /// The ConceptMap representing the computed closure. It serializes as the
-    /// FHIR ConceptMap resource.
-    pub concept_map: Option<ClosureConceptMap>,
+    /// The table's version after the call, also the ConceptMap's `version`.
+    pub version: u64,
+    /// The ConceptMap holding the entries the call returns. It serializes as
+    /// the FHIR ConceptMap resource.
+    pub concept_map: ClosureConceptMap,
 }
 
-/// The ConceptMap answering a `ConceptMap/$closure` request.
+impl ClosureResponse {
+    /// The answer for table `name` at `version`, holding `group`.
+    pub fn new(name: &str, version: u64, group: Vec<ClosureGroup>) -> Self {
+        Self {
+            name: name.to_string(),
+            version,
+            concept_map: ClosureConceptMap::new(name, version, group),
+        }
+    }
+}
+
+/// How a `$closure` target relates to its source, as the element the FHIR
+/// version of this build names it by and its value: the source code is
+/// narrower than the target code. R4 reads `equivalence` from target to
+/// source (`subsumes`: the target subsumes the source); R5 renamed the
+/// element and reads it from source to target.
+#[cfg(any(feature = "R5", feature = "R6"))]
+pub const CLOSURE_RELATION: (&str, &str) = ("relationship", "source-is-narrower-than-target");
+/// How a `$closure` target relates to its source, as the element the FHIR
+/// version of this build names it by and its value: the source code is
+/// narrower than the target code. R4 reads `equivalence` from target to
+/// source (`subsumes`: the target subsumes the source); R5 renamed the
+/// element and reads it from source to target.
+#[cfg(not(any(feature = "R5", feature = "R6")))]
+pub const CLOSURE_RELATION: (&str, &str) = ("equivalence", "subsumes");
+
+/// The ConceptMap answering a `$closure` request.
 ///
-/// Serializes as the FHIR resource: `resourceType`, `name`, `status`
-/// (`active`) and one `group` per code system that has related input codes.
+/// Serializes as the FHIR resource: `resourceType`, `version` (the closure
+/// table's version), `name`, `status` (`active`) and one `group` per code
+/// system with entries; `group` is left out when there are none.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosureConceptMap {
     /// The closure table's name, as sent in the request.
     pub name: String,
+    /// The closure table's version after the call.
+    pub version: u64,
     pub group: Vec<ClosureGroup>,
 }
 
 impl ClosureConceptMap {
-    /// A ConceptMap named `name` with the given groups.
-    pub fn new(name: impl Into<String>, group: Vec<ClosureGroup>) -> Self {
+    /// A ConceptMap for table `name` at `version` with the given groups.
+    pub fn new(name: impl Into<String>, version: u64, group: Vec<ClosureGroup>) -> Self {
         Self {
             name: name.into(),
+            version,
             group,
         }
     }
@@ -660,12 +887,19 @@ impl Serialize for ClosureConceptMap {
         struct Resource<'a> {
             #[serde(rename = "resourceType")]
             resource_type: &'static str,
+            version: String,
             name: &'a str,
             status: &'static str,
+            #[serde(skip_serializing_if = "no_groups")]
             group: &'a [ClosureGroup],
+        }
+        // An empty array is not valid FHIR JSON.
+        fn no_groups(group: &&[ClosureGroup]) -> bool {
+            group.is_empty()
         }
         Resource {
             resource_type: "ConceptMap",
+            version: self.version.to_string(),
             name: &self.name,
             status: "active",
             group: &self.group,
@@ -674,35 +908,35 @@ impl Serialize for ClosureConceptMap {
     }
 }
 
-/// One `group` of a `$closure` ConceptMap: the subsumption pairs among the
-/// input codes of one code system.
+/// One `group` of a `$closure` ConceptMap: entries between codes of one code
+/// system.
 ///
-/// Each pair is held as two positions into the group's codes rather than as
+/// Each entry is held as two positions into the group's codes rather than as
 /// a copy of both codes. Serializes as the FHIR `ConceptMap.group`, with the
-/// system as both `source` and `target` and one `element` per code that
-/// subsumes another input code.
+/// system as both `source` and `target` and one `element` per code that is
+/// narrower than another, whose `target`s are the codes that subsume it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosureGroup {
     system: String,
     codes: Vec<String>,
-    descendants: Vec<Vec<u32>>,
+    broader: Vec<Vec<u32>>,
 }
 
 impl ClosureGroup {
-    /// A group over `codes` of code system `system`, in which `codes[i]`
-    /// subsumes the codes at the positions listed in `descendants[i]`.
+    /// A group over `codes` of code system `system`, in which `codes[i]` is
+    /// subsumed by the codes at the positions listed in `broader[i]`.
     ///
     /// Positions outside `codes` are dropped, and codes past the end of
-    /// `descendants` subsume nothing.
-    pub fn new(system: String, codes: Vec<String>, mut descendants: Vec<Vec<u32>>) -> Self {
-        descendants.truncate(codes.len());
-        for below in &mut descendants {
-            below.retain(|position| (*position as usize) < codes.len());
+    /// `broader` are subsumed by nothing.
+    pub fn new(system: String, codes: Vec<String>, mut broader: Vec<Vec<u32>>) -> Self {
+        broader.truncate(codes.len());
+        for above in &mut broader {
+            above.retain(|position| (*position as usize) < codes.len());
         }
         Self {
             system,
             codes,
-            descendants,
+            broader,
         }
     }
 
@@ -711,22 +945,23 @@ impl ClosureGroup {
         &self.system
     }
 
-    /// The codes that subsume another input code, in input order.
+    /// The codes that another code subsumes, in the order of the group's
+    /// codes.
     pub fn elements(&self) -> impl Iterator<Item = ClosureElement<'_>> {
         self.codes
             .iter()
-            .zip(&self.descendants)
-            .filter(|(_, below)| !below.is_empty())
-            .map(move |(code, below)| ClosureElement {
+            .zip(&self.broader)
+            .filter(|(_, above)| !above.is_empty())
+            .map(move |(code, above)| ClosureElement {
                 group: self,
                 code,
-                below,
+                above,
             })
     }
 
     /// How many `target` entries the group holds.
     pub fn target_count(&self) -> usize {
-        self.descendants.iter().map(Vec::len).sum()
+        self.broader.iter().map(Vec::len).sum()
     }
 }
 
@@ -755,25 +990,24 @@ impl Serialize for ClosureGroup {
     }
 }
 
-/// One `element` of a [`ClosureGroup`]: a code and the input codes it
-/// subsumes.
+/// One `element` of a [`ClosureGroup`]: a code and the codes that subsume it.
 #[derive(Debug, Clone, Copy)]
 pub struct ClosureElement<'a> {
     group: &'a ClosureGroup,
     code: &'a str,
-    below: &'a [u32],
+    above: &'a [u32],
 }
 
 impl<'a> ClosureElement<'a> {
-    /// The subsuming code.
+    /// The subsumed (narrower) code.
     pub fn code(&self) -> &'a str {
         self.code
     }
 
-    /// The codes it subsumes, in input order.
+    /// The codes that subsume it.
     pub fn targets(&self) -> impl Iterator<Item = &'a str> + use<'a> {
         let codes = &self.group.codes;
-        self.below
+        self.above
             .iter()
             .filter_map(move |position| codes.get(*position as usize).map(String::as_str))
     }
@@ -781,20 +1015,24 @@ impl<'a> ClosureElement<'a> {
 
 impl Serialize for ClosureElement<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Target<'a> {
-            code: &'a str,
-            equivalence: &'static str,
+        use serde::ser::SerializeMap;
+
+        struct Target<'a>(&'a str);
+
+        impl Serialize for Target<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("code", self.0)?;
+                map.serialize_entry(CLOSURE_RELATION.0, CLOSURE_RELATION.1)?;
+                map.end()
+            }
         }
 
         struct Targets<'a>(ClosureElement<'a>);
 
         impl Serialize for Targets<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_seq(self.0.targets().map(|code| Target {
-                    code,
-                    equivalence: "subsumes",
-                }))
+                serializer.collect_seq(self.0.targets().map(Target))
             }
         }
 

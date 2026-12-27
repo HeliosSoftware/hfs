@@ -43,7 +43,7 @@ Framework conventions (Askama layout, HxRequest, i18n) are in
 | Route | `POST /ui/hts/code-systems/{id}/lookup` (fragment) |
 | HTS calls | `POST /CodeSystem/{id}/$lookup` (default), `POST /CodeSystem/$lookup` when no id |
 | Inputs | `code`, `version`, `displayLanguage`, repeatable `property` (checkbox list plus `*`), `date`, repeatable `useSupplement` |
-| Output | `Parameters`: `name`, `version`, `display`, `definition`, repeatable `property`, repeatable `designation`, `used-supplement`, hierarchy via `property=parent` / `property=child` |
+| Output | `Parameters`: `name`, `version`, `display`, `definition`, repeatable `property`, repeatable `designation`, `used-supplement` (referenced supplements, and global ones that contributed), `warning` (when `displayLanguage` asks for a language no display exists in), hierarchy via `property=parent` / `property=child` |
 | Fragment | `partials/hts-cs-workbench-result.html` (shared across CS ops) — grouped panels for designations + properties |
 | Edge cases | `expression` param → 501 (do **not** expose in the form); no top-level `subsumedBy` — read hierarchy from `property=parent/child`; on 404 render neutral "unknown concept" state |
 
@@ -99,7 +99,7 @@ Framework conventions (Askama layout, HxRequest, i18n) are in
 | HTS calls | `POST /ValueSet/{id}/$expand` (Slice C — instance-only). `POST /ValueSet/$expand` with inline `valueSet` or canonical `url` defers to Slice E. |
 | Inputs (Slice C — 14 of 15 params) | `filter`, `count`, `offset`, `displayLanguage`, `activeOnly`, `includeDesignations` (boolean only — chip multi-select for `designation[]` defers to Slice E), `useSupplement[]`, `date`, `property[]`, `tx-resource[]`, `system-version[]`, `check-system-version[]`, `force-system-version[]`, `default-valueset-version`, and a per-request `threshold` hidden form field that maps to the `X-TOO-COSTLY-THRESHOLD` request header. Advanced fields sit inside a collapsed `<details>` panel; the always-visible controls are `filter`, `count`, `offset`, `displayLanguage`, `activeOnly`, `includeDesignations`, `useSupplement[]`, and the tree/flat toggle. |
 | Tree/flat mapping | `tree` ⇒ `hierarchical=true`; `flat` ⇒ `excludeNested=true`. No "auto" third state; Slice C never emits both parameters in the same request. |
-| Output | Expanded `ValueSet`: `expansion.identifier`, `timestamp`, `total`, `offset`, `contains[]`, `parameter[]`, warnings. |
+| Output | Expanded `ValueSet`: `expansion.identifier`, `timestamp`, `total`, `offset`, `contains[]`, `parameter[]`, warnings. With `property[]` (names or `*`) or `ValueSet.compose.property`: `contains[].property[]`, declared in `expansion.property[]` (only the properties actually returned). A code that is not active always carries a `status` property (`retired`, `inactive`, `deprecated`, …), asked for or not: render it as a badge next to `inactive`. |
 | Fragment | `partials/hts-vs-expand-result.html` (per-op partial mirroring Slice B's `hts-cs-workbench-result.html`; the abstract `hts-concept` renderer stays aspirational). Flat mode = table with per-row `code`, `display`, `system`, `designation` popover; tree mode = nested list with `role="tree"`. |
 | Pager rule | *Flat*: `expansion.total - expansion.offset - contains.len()` (hides `[Load more]` when `≤ 0` or when `expansion.total` missing → falls back to Slice B's terminal-page heuristic `rows.len() < requested`). *Tree*: pager hidden; metadata line renders `showing full tree {N}`. |
 | Threshold storage | Per-request hidden form field named `threshold`; the Advanced `<details>` numeric input and the too-costly banner's "Raise" action both write to the same field. No cookies, no session store. Values above the build-time `HTS_UI_MAX_EXPANSION_SIZE_HINT` ceiling render a warning and are NOT attached as the request header. |
@@ -151,21 +151,21 @@ Framework conventions (Askama layout, HxRequest, i18n) are in
 |---|---|
 | Route | `POST /ui/hts/concept-maps/{id}/translate` |
 | HTS calls | `POST /ConceptMap/{id}/$translate` or `POST /ConceptMap/$translate` |
-| Inputs | Map source (canonical / id), forward/reverse toggle, source input-mode (`code`+`system` / `Coding` / `CodeableConcept`), target constraints (`targetCode` for reverse, `targetSystem`, `source`, `target`), `date` |
-| Output | `Parameters`: repeatable `match` groups, each with `concept`, R4/R4B `equivalence` **or** R5/R6 `relationship`, `originMap` (forward) / `source` (reverse); trailing `result` |
+| Inputs | Map source (canonical / id), forward/reverse toggle, source input-mode (`code`+`system` / `Coding` / `CodeableConcept`), target constraints (`targetCode` for reverse, `targetSystem`, `source`, `target`), `date`. Reverse is sent as `targetCode` (+ `targetSystem`) and never as `reverse`, which an R5/R6 HTS refuses |
+| Output | `Parameters`: `result`, optional `message`, repeatable `match` groups, each with `concept` (or `noMap`), R4/R4B `equivalence` **or** R5/R6 `relationship`, `originMap` as `url\|version` (R4/R4B repeat it as `source`) and `sourceConcept`; then optional `error`, `used-conceptmap`, and `issues` (an OperationOutcome saying why the named map gives no translation). In a reverse translation `concept` is the target asked for and `sourceConcept` the answer |
 | Fragment | `partials/hts-translate-matches.html` — match grid with columns `code`, `system`, `display`, `equivalence`/`relationship`, `origin` |
-| Edge cases | Version-of-ConceptMap, dependency, and lowercase `targetsystem` are **not** accepted — do not add form fields; no matches returns HTTP 200 with `result=false`; equivalence vs. relationship column depends on compiled FHIR version — read from response, do not assume |
+| Edge cases | `dependency` is accepted and ignored — do not add a form field; no matches returns HTTP 200 with `result=false`, and so does a map HTS does not hold (reason in `issues`); equivalence vs. relationship column depends on compiled FHIR version — read from response, do not assume |
 
 ## 9. ConceptMap `$closure` — `/ui/hts/concept-maps/closure`
 
 | | |
 |---|---|
 | Route | `POST /ui/hts/concept-maps/closure` |
-| HTS calls | `POST /ConceptMap/$closure` |
-| Inputs | Closure `name`, repeatable Coding rows (`system` + `code`) |
-| Output | `Parameters` → `return.resource` = `ConceptMap` with `equivalence=subsumes` relationships |
+| HTS calls | `POST /ConceptMap/$closure` (the same handler as `POST /$closure`) |
+| Inputs | Closure `name`, repeatable Coding rows (`system` + `code`); `reset`, `version` (resync), `dispose` |
+| Output | A bare `ConceptMap` with `version` (the table's); each `element` is the narrower code and its `target`s the codes that subsume it, `equivalence=subsumes` (R4/R4B) or `relationship=source-is-narrower-than-target` (R5/R6); no `group` when there are no entries |
 | Fragment | `partials/hts-closure-graph.html` — simple edge list; optional SVG DAG |
-| Edge cases | Implementation is **stateless** — the UI must clearly label this "not a durable closure session"; the `version` parameter is accepted but never surfaced in the response — do not depend on it; initial name-only request returns an empty ConceptMap by design |
+| Edge cases | The table is **kept by HTS** under its name until it is disposed of: a name-only request (re-)initialises and empties it, and adding to a table that was not initialised is `404`. A stateless "edges over these Codings" view is one request with `reset=true` and the Codings, followed by `dispose=true`. Needs the bearer token when `HTS_API_TOKEN` is set |
 
 ## 10. Root batch workbench — `/ui/hts/batch` (v2 — **deferred**)
 

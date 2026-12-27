@@ -1,27 +1,21 @@
 //! SQLite implementation of [`ConceptMapOperations`].
 //!
-//! **`$translate`** queries `concept_map_elements` (and optionally filters by
-//! `concept_maps.url` and/or source/target system). Supports reverse mode
-//! (`reverse = true`) which swaps source↔target lookup direction. Without a
-//! `url`, only the maps of the strongest authority rank among the matches
-//! answer.
+//! **`$translate`** is answered by [`crate::translate_engine`], the same
+//! rules on every backend; this backend supplies its two reads, from
+//! `concept_map_groups` and `concept_map_elements`
+//! ([`super::translate_store`]).
 //!
-//! **`$closure`** takes a set of `CodingConcept` inputs, groups them by code
-//! system, and uses a recursive CTE over `concept_hierarchy` to find all
-//! ancestor-descendant pairs within the input set. Returns a FHIR ConceptMap
-//! (as [`ClosureConceptMap`]) representing those subsumption relationships.
-
-use async_trait::async_trait;
-use helios_persistence::tenant::TenantContext;
-use rusqlite::{Connection, OptionalExtension};
-use std::collections::HashMap;
+//! **`$closure`** maintains the closure tables clients keep on the server;
+//! see [`super::closure_table`].
 
 use crate::error::HtsError;
 use crate::traits::ConceptMapOperations;
 use crate::types::{
-    ClosureConceptMap, ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest,
-    TranslateResponse, TranslationMatch,
+    ClosureRequest, ClosureResponse, MapGroupQuery, ResourceSearchQuery, StoredMap,
+    StoredMapElement, TranslateRequest, TranslateResponse,
 };
+use async_trait::async_trait;
+use helios_persistence::tenant::TenantContext;
 
 use super::SqliteTerminologyBackend;
 
@@ -31,16 +25,73 @@ use super::SqliteTerminologyBackend;
 impl ConceptMapOperations for SqliteTerminologyBackend {
     async fn translate(
         &self,
-        _ctx: &TenantContext,
+        ctx: &TenantContext,
         req: TranslateRequest,
     ) -> Result<TranslateResponse, HtsError> {
-        let pool = self.pool().clone();
+        crate::translate_engine::translate(self, ctx, &req).await
+    }
 
+    async fn translate_all(
+        &self,
+        ctx: &TenantContext,
+        requests: Vec<TranslateRequest>,
+    ) -> Result<Vec<TranslateResponse>, HtsError> {
+        crate::translate_engine::translate_all(self, ctx, &requests).await
+    }
+
+    async fn value_sets_resolvable(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<Vec<String>, HtsError> {
+        let pool = self.pool().clone();
+        let urls = serde_json::to_string(urls)
+            .map_err(|e| HtsError::Internal(format!("value set URLs: {e}")))?;
         super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
-            translate_sync(&conn, &req)
+            super::translate_store::value_sets_resolvable(&conn, &urls)
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
+    async fn translate_maps(
+        &self,
+        _ctx: &TenantContext,
+        query: MapGroupQuery,
+    ) -> Result<Vec<StoredMap>, HtsError> {
+        let pool = self.pool().clone();
+        super::request_blocking(move || {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            super::translate_store::maps(&conn, &query)
+        })
+        .await
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
+    async fn translate_elements(
+        &self,
+        _ctx: &TenantContext,
+        system: &str,
+        code: &str,
+        reverse: bool,
+        map_id: Option<&str>,
+    ) -> Result<Vec<StoredMapElement>, HtsError> {
+        let pool = self.pool().clone();
+        let (system, code, map_id) = (
+            system.to_owned(),
+            code.to_owned(),
+            map_id.map(str::to_owned),
+        );
+        super::request_blocking(move || {
+            let conn = pool
+                .get()
+                .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
+            super::translate_store::elements(&conn, &system, &code, reverse, map_id.as_deref())
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
@@ -57,7 +108,7 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
-            closure_sync(&conn, &req)
+            super::closure_table::closure_sync(&conn, &req)
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
@@ -173,351 +224,17 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
     }
 }
 
-// ── $translate ─────────────────────────────────────────────────────────────────
-
-fn translate_sync(
-    conn: &Connection,
-    req: &TranslateRequest,
-) -> Result<TranslateResponse, HtsError> {
-    // When a specific ConceptMap URL is requested, verify it exists first.
-    // A missing URL → 404 (not supported / not loaded), distinct from "no match found".
-    // Using EXISTS short-circuits on the first matching row (faster than COUNT(*)).
-    if let Some(url) = req.url.as_deref() {
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM concept_maps WHERE url = ?1)",
-                [url],
-                |row| row.get(0),
-            )
-            .map_err(|e| HtsError::StorageError(e.to_string()))?;
-        if !exists {
-            return Err(HtsError::NotFound(format!("ConceptMap not found: {url}")));
-        }
-    }
-
-    // Reverse mode is set explicitly via `reverse=true`, *or* implicitly when
-    // the caller supplied `targetCode` instead of `sourceCode` (R5 form).
-    let reverse = req.reverse || req.target_code.is_some();
-
-    // Pick the lookup code: in reverse-via-targetCode mode use `target_code`;
-    // otherwise use `code`.
-    let lookup_code: &str = if req.target_code.is_some() {
-        req.target_code.as_deref().unwrap_or("")
-    } else {
-        req.code.as_str()
-    };
-
-    // Pick the system that goes with the lookup code, and the "other side"
-    // restriction that applies to the result.
-    //   - Forward (default): search `req.system` (sourceSystem); restrict
-    //     result side to `req.target_system`.
-    //   - Reverse via `reverse=true`: callers historically pass the
-    //     target-side system in `req.system`; restrict result (source side)
-    //     to `req.target_system`.
-    //   - Reverse via `targetCode` (R5): search `req.target_system`;
-    //     restrict result (source side) to `req.system` (sourceSystem of
-    //     the request).
-    let (search_sys, other_side_sys) = if req.target_code.is_some() {
-        (req.target_system.as_deref(), req.system.as_deref())
-    } else {
-        (req.system.as_deref(), req.target_system.as_deref())
-    };
-
-    let mut rows = query_translate_elements(
-        conn,
-        lookup_code,
-        search_sys,
-        other_side_sys,
-        req.url.as_deref(),
-        reverse,
-        req.date.as_deref(),
-    )?;
-
-    // Some terminology packages encode multiple source codes as a comma-separated
-    // string (e.g. "unconfirmed, provisional"). After import those are stored as
-    // individual rows, but clients may still send the original compound string.
-    // When no exact match is found and the code contains a comma, try each
-    // individual token so compound-code queries still resolve.
-    if rows.is_empty() && lookup_code.contains(',') {
-        for token in lookup_code.split(',') {
-            let token = token.trim();
-            if token.is_empty() {
-                continue;
-            }
-            let token_rows = query_translate_elements(
-                conn,
-                token,
-                search_sys,
-                other_side_sys,
-                req.url.as_deref(),
-                reverse,
-                req.date.as_deref(),
-            )?;
-            if !token_rows.is_empty() {
-                rows = token_rows;
-                break;
-            }
-        }
-    }
-
-    let matches: Vec<TranslationMatch> = rows
-        .into_iter()
-        .map(|r| TranslationMatch {
-            equivalence: r.equivalence,
-            concept_system: r.concept_system,
-            concept_code: r.concept_code,
-            concept_display: r.display,
-            source: Some(r.map_url),
-            map_version: r.map_version,
-            source_system: r.source_system,
-            source_code: r.source_code,
-        })
-        .collect();
-
-    let result = !matches.is_empty();
-
-    Ok(TranslateResponse {
-        result,
-        message: if result {
-            None
-        } else {
-            Some("No mapping found for the provided code".into())
-        },
-        matches,
-    })
-}
-
-/// Internal row type for translate queries.
-///
-/// `concept_*` always carries the *target side* of the matched ConceptMap
-/// element (becomes `match.concept` in the response). `source_*` always
-/// carries the *source side* (becomes `match.source` in reverse responses).
-/// This shape is independent of forward vs reverse direction — see
-/// [`query_translate_elements`] for why.
-struct TranslateRow {
-    concept_system: String,
-    concept_code: String,
-    equivalence: String,
-    map_url: String,
-    map_version: Option<String>,
-    /// Reserved for future use. Currently always `None` because the IG
-    /// fixtures expect bare {system,code} Codings without `display`.
-    display: Option<String>,
-    /// Source-side system (cme.source_system).
-    source_system: Option<String>,
-    /// Source-side code (cme.source_code).
-    source_code: Option<String>,
-    /// `concept_maps.authority_rank` of the element's map.
-    authority_rank: Option<i32>,
-}
-
-/// Query `concept_map_elements` for matching translations.
-///
-/// Uses NULL-safe parameter binding so a single prepared statement handles
-/// all combinations of optional system / target-system / map_url filters.
-///
-/// `reverse = false` (default): match by `source_code` = `code` and filter
-/// `source_system` by `system`. Result rows expose the *target* Coding as
-/// the "concept" output (`concept_system/code`) and the *source* Coding as
-/// the "source" output.
-///
-/// `reverse = true`: match by `target_code` = `code` and filter `target_system`
-/// by `system`. Output columns still come from the same sides — `concept`
-/// from the target column pair, `source` from the source column pair —
-/// because the FHIR `$translate` response always emits the ConceptMap
-/// element's *target* Coding as `concept` and (when reversed) the
-/// element's *source* Coding as `source`.
-///
-/// `other_side_sys` restricts the *opposite* side: in forward mode it
-/// filters `target_system` (so callers can say "translate from source-CS
-/// into target-CS"); in reverse mode it filters `source_system` (so
-/// callers can say "what code in source-CS maps to this target-CS code?").
-///
-/// Without `map_url`, only the rows of the strongest-ranked matching maps are
-/// returned (see [`crate::backends::retain_strongest_rank`]).
-fn query_translate_elements(
-    conn: &Connection,
-    code: &str,
-    system: Option<&str>,
-    other_side_sys: Option<&str>,
-    map_url: Option<&str>,
-    reverse: bool,
-    date: Option<&str>,
-) -> Result<Vec<TranslateRow>, HtsError> {
-    // The query matches against the *lookup* side (source for forward,
-    // target for reverse). The result columns are independent of direction:
-    // `concept` = always the target-side Coding of the ConceptMap element,
-    // `source` = always the source-side Coding. This matches the FHIR
-    // `$translate` semantics — see fhir-tx-ecosystem-ig translate-reverse
-    // fixture, which expects `concept` to carry the supplied `targetCode`
-    // (target side) and `source` to carry the resolved source code.
-    let (lookup_code_col, lookup_sys_col, other_sys_col) = if !reverse {
-        ("cme.source_code", "cme.source_system", "cme.target_system")
-    } else {
-        ("cme.target_code", "cme.target_system", "cme.source_system")
-    };
-
-    // Inline the column names into the query string (no user input touches this).
-    let sql = format!(
-        "SELECT cme.target_system, cme.target_code, cme.equivalence,
-                cm.url, cm.version, NULL,
-                cme.source_system, cme.source_code, cm.authority_rank
-         FROM concept_map_elements cme
-         JOIN concept_maps cm ON cm.id = cme.map_id
-         WHERE {lookup_code_col} = ?1
-           AND (?2 IS NULL OR {lookup_sys_col} = ?2)
-           AND (?3 IS NULL OR {other_sys_col} = ?3)
-           AND (?4 IS NULL OR cm.url = ?4)
-           AND (?5 IS NULL OR json_extract(cm.resource_json, '$.date') <= ?5)"
-    );
-
-    let mut stmt = conn
-        .prepare_cached(&sql)
-        .map_err(|e| HtsError::StorageError(format!("Prepare error: {e}")))?;
-
-    let mut rows = stmt
-        .query_map(
-            rusqlite::params![code, system, other_side_sys, map_url, date],
-            |row| {
-                Ok(TranslateRow {
-                    concept_system: row.get(0)?,
-                    concept_code: row.get(1)?,
-                    equivalence: row.get(2)?,
-                    map_url: row.get(3)?,
-                    map_version: row.get(4)?,
-                    display: row.get(5)?,
-                    source_system: row.get(6)?,
-                    source_code: row.get(7)?,
-                    authority_rank: row.get(8)?,
-                })
-            },
-        )
-        .map_err(|e| HtsError::StorageError(format!("Query error: {e}")))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| HtsError::StorageError(format!("Row error: {e}")))?;
-
-    if map_url.is_none() {
-        crate::backends::retain_strongest_rank(&mut rows, |row| row.authority_rank);
-    }
-    Ok(rows)
-}
-
-// ── $closure ───────────────────────────────────────────────────────────────────
-
-fn closure_sync(conn: &Connection, req: &ClosureRequest) -> Result<ClosureResponse, HtsError> {
-    use crate::backends::closure::{GroupPairs, InputCodes, TargetBudget};
-
-    // Group codes by code system URL.
-    let mut by_system: HashMap<&str, Vec<&str>> = HashMap::new();
-    for concept in &req.concept {
-        by_system
-            .entry(concept.system.as_str())
-            .or_default()
-            .push(concept.code.as_str());
-    }
-
-    let mut groups = Vec::new();
-    let mut budget = TargetBudget::default();
-
-    for (system_url, codes) in &by_system {
-        // Look up the internal code_system.id, picking the latest version when
-        // a URL has multiple stored revisions.
-        let sql = format!(
-            "SELECT id FROM code_systems WHERE url = ?1 ORDER BY {} LIMIT 1",
-            crate::backends::cs_precedence_order_by("code_systems")
-        );
-        let system_id_opt: Option<String> = conn
-            .query_row(&sql, rusqlite::params![system_url], |row| row.get(0))
-            .optional()
-            .map_err(|e| HtsError::StorageError(format!("DB error: {e}")))?;
-
-        let system_id = match system_id_opt {
-            Some(id) => id,
-            None => continue, // Unknown system; skip silently.
-        };
-
-        // One ancestor walk per distinct input code, each pair kept as two
-        // positions among the input codes.
-        let input = InputCodes::new(codes);
-        let mut pairs = GroupPairs::new(&input);
-        let mut above = Vec::new();
-        for (position, code) in input.codes().iter().enumerate() {
-            super::request_scope::check()?;
-            input_ancestors(conn, &system_id, code, &input, &mut above)?;
-            budget.charge(pairs.record(position as u32, &above))?;
-        }
-        groups.extend(pairs.into_group(system_url, &input));
-    }
-
-    Ok(ClosureResponse {
-        name: req.name.clone(),
-        version: req.version.clone(),
-        concept_map: Some(ClosureConceptMap::new(req.name.clone(), groups)),
-    })
-}
-
-/// The ancestor walk of [`input_ancestors`].
-///
-/// The join order and the index are spelled out because the planner's own
-/// choice depends on statistics a code system imported into a running server
-/// does not have: it then reads every hierarchy row of the system for each
-/// ancestor found. `CROSS JOIN` keeps the recursion row on the outside and
-/// `INDEXED BY` makes each step a lookup by child code; either alone leaves
-/// the scan.
-const INPUT_ANCESTORS_SQL: &str = "
-    WITH RECURSIVE ancestors(code) AS (
-        SELECT parent_code
-        FROM concept_hierarchy INDEXED BY idx_hierarchy_child
-        WHERE system_id = ?1 AND child_code = ?2
-        UNION
-        SELECT ch.parent_code
-        FROM ancestors a
-        CROSS JOIN concept_hierarchy ch INDEXED BY idx_hierarchy_child
-        WHERE ch.system_id = ?1 AND ch.child_code = a.code
-    )
-    SELECT code FROM ancestors
-";
-
-/// Fills `found` with the positions in `input` of the (possibly transitive)
-/// ancestors of `code` in the given code system, replacing what it held.
-///
-/// One recursive CTE walks *up* from `code`; `UNION` stops it at a cycle and
-/// yields each ancestor once.
-fn input_ancestors(
-    conn: &Connection,
-    system_id: &str,
-    code: &str,
-    input: &crate::backends::closure::InputCodes<'_>,
-    found: &mut Vec<u32>,
-) -> Result<(), HtsError> {
-    let sql = INPUT_ANCESTORS_SQL;
-    let db = |e: rusqlite::Error| HtsError::StorageError(format!("DB error: {e}"));
-    let mut stmt = conn.prepare_cached(sql).map_err(db)?;
-    let rows = stmt
-        .query_map(rusqlite::params![system_id, code], |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(db)?;
-    found.clear();
-    for row in rows {
-        let ancestor = row.map_err(db)?;
-        found.extend(input.position(&ancestor));
-    }
-    Ok(())
-}
-
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
-    use super::INPUT_ANCESTORS_SQL;
     use crate::backends::sqlite::SqliteTerminologyBackend;
     use crate::traits::ConceptMapOperations;
-    use crate::types::{ClosureRequest, CodingConcept, TranslateRequest};
+    use crate::types::TranslateRequest;
     use helios_persistence::tenant::TenantContext;
 
     /// Seed helper: creates a code system, concepts, hierarchy, a concept map,
-    /// and concept map elements for testing both $translate and $closure.
+    /// and concept map elements for testing $translate.
     fn seed_db(backend: &SqliteTerminologyBackend) {
         let conn = backend.pool().get().unwrap();
         conn.execute_batch(
@@ -655,15 +372,19 @@ mod tests {
         assert!(resp.result);
         assert_eq!(resp.matches[0].concept_code, "X");
 
-        // Filter by a non-existent map URL — should return NotFound.
+        // A map URL that is not stored is an answer with the reason, not an
+        // error (#4129; it was `NotFound`).
         let req_bad = TranslateRequest {
             url: Some("http://unknown.org/cm".into()),
             system: Some("http://example.org/src".into()),
             code: "A".into(),
             ..Default::default()
         };
-        let err = backend.translate(&ctx, req_bad).await.unwrap_err();
-        assert!(matches!(err, crate::error::HtsError::NotFound(_)));
+        let answer = backend.translate(&ctx, req_bad).await.unwrap();
+        assert!(!answer.result);
+        assert!(answer.matches.is_empty());
+        assert_eq!(answer.issues.len(), 1);
+        assert_eq!(answer.issues[0].message_id, "TRANSLATE_CONCEPTMAP_UNKNOWN");
     }
 
     #[tokio::test]
@@ -701,8 +422,10 @@ mod tests {
         seed_db(&backend);
 
         let ctx = TenantContext::system();
-        // No system filter — still finds mapping by code alone.
+        // A code without a code system: the map the request names says
+        // which code system it is in.
         let req = TranslateRequest {
+            url: Some("http://example.org/cm".into()),
             code: "A".into(),
             ..Default::default()
         };
@@ -710,6 +433,19 @@ mod tests {
         let resp = backend.translate(&ctx, req).await.unwrap();
         assert!(resp.result);
         assert_eq!(resp.matches[0].concept_code, "X");
+        assert_eq!(
+            resp.matches[0].source_system.as_deref(),
+            Some("http://example.org/src")
+        );
+
+        // Without a map either, the code names no concept (#4129; before,
+        // every map was searched for the code, whatever its code system).
+        let req = TranslateRequest {
+            code: "A".into(),
+            ..Default::default()
+        };
+        let err = backend.translate(&ctx, req).await.unwrap_err();
+        assert!(matches!(err, crate::error::HtsError::InvalidRequest(_)));
     }
 
     /// `target_system` filter restricts the result side, not just the request.
@@ -825,157 +561,6 @@ mod tests {
             translate(Some("http://example.org/cm-unknown")).await,
             ["U"]
         );
-    }
-
-    // ── $closure ───────────────────────────────────────────────────────────────
-
-    fn coding(system: &str, code: &str) -> CodingConcept {
-        CodingConcept {
-            system: system.into(),
-            code: code.into(),
-            display: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn closure_empty_concepts_returns_empty_map() {
-        let backend = SqliteTerminologyBackend::in_memory().unwrap();
-        let ctx = TenantContext::system();
-
-        let req = ClosureRequest {
-            name: "my-closure".into(),
-            concept: vec![],
-            version: None,
-        };
-
-        let resp = backend.closure(&ctx, req).await.unwrap();
-        assert_eq!(resp.name, "my-closure");
-        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
-        assert_eq!(cm["group"].as_array().unwrap().len(), 0);
-    }
-
-    /// Without planner statistics (a system imported since startup), both
-    /// steps of the ancestor walk still look hierarchy rows up by child code
-    /// rather than reading every row of the system.
-    #[test]
-    fn closure_ancestor_walk_seeks_by_child_code_without_statistics() {
-        let backend = SqliteTerminologyBackend::in_memory().unwrap();
-        seed_db(&backend);
-        let conn = backend.pool().get().unwrap();
-        let has_stats: bool = conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'sqlite_stat1')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(!has_stats, "the plan is checked without statistics");
-
-        let mut stmt = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {INPUT_ANCESTORS_SQL}"))
-            .unwrap();
-        let plan: Vec<String> = stmt
-            .query_map(rusqlite::params!["cs-src", "C"], |row| row.get(3))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let seeks = plan
-            .iter()
-            .filter(|step| {
-                step.contains("USING INDEX idx_hierarchy_child (system_id=? AND child_code=?)")
-            })
-            .count();
-        assert_eq!(seeks, 2, "{plan:#?}");
-    }
-
-    #[tokio::test]
-    async fn closure_three_level_hierarchy() {
-        let backend = SqliteTerminologyBackend::in_memory().unwrap();
-        seed_db(&backend);
-        let ctx = TenantContext::system();
-
-        // A→B→C: closure of {A, B, C} should include (A,B), (A,C), (B,C)
-        let req = ClosureRequest {
-            name: "test".into(),
-            concept: vec![
-                coding("http://example.org/src", "A"),
-                coding("http://example.org/src", "B"),
-                coding("http://example.org/src", "C"),
-            ],
-            version: None,
-        };
-
-        let resp = backend.closure(&ctx, req).await.unwrap();
-        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
-        let groups = cm["group"].as_array().unwrap();
-        assert_eq!(groups.len(), 1, "All codes are in the same system");
-
-        let elements = groups[0]["element"].as_array().unwrap();
-
-        // Collect all (ancestor_code, descendant_code) pairs from the ConceptMap.
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        for elem in elements {
-            let ancestor = elem["code"].as_str().unwrap().to_string();
-            for target in elem["target"].as_array().unwrap() {
-                pairs.push((
-                    ancestor.clone(),
-                    target["code"].as_str().unwrap().to_string(),
-                ));
-            }
-        }
-
-        // A subsumes B and C; B subsumes C.
-        assert!(pairs.contains(&("A".into(), "B".into())), "A subsumes B");
-        assert!(
-            pairs.contains(&("A".into(), "C".into())),
-            "A subsumes C (transitive)"
-        );
-        assert!(pairs.contains(&("B".into(), "C".into())), "B subsumes C");
-        // D is not in input, so no pair involving D.
-        assert!(!pairs.iter().any(|(_, d)| d == "D"));
-    }
-
-    #[tokio::test]
-    async fn closure_unrelated_codes_produce_no_pairs() {
-        let backend = SqliteTerminologyBackend::in_memory().unwrap();
-        seed_db(&backend);
-        let ctx = TenantContext::system();
-
-        // A and D have no hierarchical relationship.
-        let req = ClosureRequest {
-            name: "test".into(),
-            concept: vec![
-                coding("http://example.org/src", "A"),
-                coding("http://example.org/src", "D"),
-            ],
-            version: None,
-        };
-
-        let resp = backend.closure(&ctx, req).await.unwrap();
-        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
-        let groups = cm["group"].as_array().unwrap();
-        assert_eq!(groups.len(), 0, "No pairs for unrelated codes");
-    }
-
-    #[tokio::test]
-    async fn closure_unknown_system_skipped() {
-        let backend = SqliteTerminologyBackend::in_memory().unwrap();
-        seed_db(&backend);
-        let ctx = TenantContext::system();
-
-        let req = ClosureRequest {
-            name: "test".into(),
-            concept: vec![
-                coding("http://unknown.org/cs", "A"),
-                coding("http://unknown.org/cs", "B"),
-            ],
-            version: None,
-        };
-
-        let resp = backend.closure(&ctx, req).await.unwrap();
-        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
-        // Unknown system is silently skipped — no groups in output.
-        assert_eq!(cm["group"].as_array().unwrap().len(), 0);
     }
 
     // ── Integration: import Bundle → $translate end-to-end ────────────────────

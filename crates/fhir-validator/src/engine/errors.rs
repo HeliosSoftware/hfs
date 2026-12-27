@@ -73,6 +73,12 @@ pub enum ErrorKind {
     /// A reference names a resource type its element does not allow
     /// (`refers`, #3612).
     ReferenceTarget,
+    /// A JSON object has no properties. FHIR JSON objects are never empty
+    /// (#3973). The FHIR Schema reference validator has no matching kind.
+    EmptyObject,
+    /// A JSON array has no items. FHIR JSON arrays are never empty (#3973).
+    /// The FHIR Schema reference validator has no matching kind.
+    EmptyArray,
 }
 
 /// Issue severity. Internal only — deliberately not serialized, so the
@@ -249,6 +255,26 @@ pub(crate) fn msg_slice_open_at_end() -> String {
     "unmatched item must be at the end of the array (openAtEnd slicing)".to_string()
 }
 
+/// [helios] A `closed` or `openAtEnd` violation the engine cannot confirm:
+/// the item may belong to a slice it has no way to match (#3724). Reported
+/// as a warning, at the item's path.
+pub(crate) fn msg_slice_unmatched_unjudged(rule: &str, matchless: &[&str]) -> String {
+    let slices = matchless
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if matchless.len() == 1 {
+        "slice"
+    } else {
+        "slices"
+    };
+    format!(
+        "item does not match any slice the validator can evaluate ({rule} slicing); \
+         {noun} {slices} cannot be matched"
+    )
+}
+
 /// [helios] `ordered: true` violation, at the out-of-order item's path.
 pub(crate) fn msg_slice_order(slice: &str) -> String {
     format!("slice '{slice}' is out of order (ordered slicing)")
@@ -385,6 +411,16 @@ pub(crate) fn msg_reference_target(target: &str, allowed: &[String]) -> String {
     )
 }
 
+/// [helios] FHIR JSON: objects are never empty.
+pub(crate) fn msg_empty_object() -> String {
+    "object must have some content".to_string()
+}
+
+/// [helios] FHIR JSON: arrays are never empty.
+pub(crate) fn msg_empty_array() -> String {
+    "array must not be empty".to_string()
+}
+
 /// [helios] a profile reference could not be resolved.
 pub(crate) fn msg_unknown_profile(reference: &str) -> String {
     format!("could not resolve profile '{reference}'")
@@ -475,6 +511,16 @@ mod tests {
             "unmatched item must be at the end of the array (openAtEnd slicing)"
         );
         assert_eq!(
+            msg_slice_unmatched_unjudged("closed", &["range"]),
+            "item does not match any slice the validator can evaluate (closed slicing); \
+             slice 'range' cannot be matched"
+        );
+        assert_eq!(
+            msg_slice_unmatched_unjudged("openAtEnd", &["a", "b"]),
+            "item does not match any slice the validator can evaluate (openAtEnd slicing); \
+             slices 'a', 'b' cannot be matched"
+        );
+        assert_eq!(
             msg_slice_order("home"),
             "slice 'home' is out of order (ordered slicing)"
         );
@@ -548,6 +594,8 @@ mod tests {
             (ErrorKind::FhirpathConstraint, "fhirpath-constraint"),
             (ErrorKind::TerminologyBinding, "terminology-binding"),
             (ErrorKind::ReferenceTarget, "reference-target"),
+            (ErrorKind::EmptyObject, "empty-object"),
+            (ErrorKind::EmptyArray, "empty-array"),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), json!(s));
         }

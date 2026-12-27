@@ -29,10 +29,11 @@ All six standard [FHIR Terminology Service](http://hl7.org/fhir/terminology-serv
 | `$subsumes` | [CodeSystem/$subsumes](https://hl7.org/fhir/codesystem-operation-subsumes.html) | Test concept hierarchy (subsumes / subsumed-by / equivalent / not-subsumed) via recursive CTE - no runtime graph traversal |
 | `$expand` | [ValueSet/$expand](https://hl7.org/fhir/valueset-operation-expand.html) | Expand a ValueSet with lazy evaluation and materialized cache (computed once, cached across requests) |
 | `$translate` | [ConceptMap/$translate](https://hl7.org/fhir/conceptmap-operation-translate.html) | Translate a code using a ConceptMap |
-| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Compute transitive closure over a concept hierarchy and ConceptMap mappings; at most 1000 `concept` parameters per request and at most 50,000 `target` entries in the answer (more of either is 422 `too-costly`); at most 8 answers are built at once (see [`$closure` limits](#closure-limits)) |
+| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Maintain a client's [closure table](https://hl7.org/fhir/terminology-service.html#closure), kept by the server under a name: initialise it, add concepts one call at a time and get back the subsumption entries each one makes, resynchronise from a version, dispose of it. At most 1000 `concept` parameters per request and at most 50,000 `target` entries in an answer (more of either is 422 `too-costly`); at most 8 answers are built at once (see [`$closure`](#closure-limits)) |
 
 - [CRUD and search](https://hl7.org/fhir/http.html) for CodeSystem, ValueSet, and ConceptMap resources
 - [Batch](https://hl7.org/fhir/http.html#transaction) endpoint supporting `$validate-code` and `$translate` in a single request
+- `$batch-validate-code` on `ValueSet` and on `CodeSystem` (`POST /ValueSet/$batch-validate-code`, `POST /CodeSystem/$batch-validate-code`), as the [HL7 terminology ecosystem IG](https://build.fhir.org/ig/HL7/fhir-tx-ecosystem-ig/) describes it: the parameters given once at the top level (`url`, `lenient-display-validation`, `displayLanguage`, ...) apply to every `validation` entry, an entry's own parameter replaces the shared one, and each entry is answered, in order, with what `$validate-code` of that resource type answers for it: its `Parameters`, or its `OperationOutcome` when the entry cannot be validated, which does not fail the batch. On `CodeSystem`, an entry with no `url` is validated against the code system its `coding` names
 - Implicit ValueSet expansion: when a CodeSystem's `valueSet` URL is requested and no explicit ValueSet exists, all codes in that system are returned ([FHIR R5 §4.8.7](https://hl7.org/fhir/codesystem.html#implicit))
 - [Value Set Composition Language (VCL)](https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html) expressions as implicit ValueSets (`http://fhir.org/VCL?v1=<expr>`) in `$expand`, `$validate-code` and `$batch-validate-code`; see [Expand a VCL expression](#expand-a-vcl-expression)
 - Dual `/metadata` response modes: `CapabilityStatement` (default) and `TerminologyCapabilities`
@@ -208,7 +209,8 @@ cargo build --release -p helios-hts --features R4,R4B,R5,R6,sqlite
 
 Unless `HTS_API_TOKEN` is set, HTS authenticates no caller. Any peer that can
 reach the listener can read all of its content and change it: CodeSystem,
-ValueSet and ConceptMap writes, `POST /import` and the `/ui/hts/import` page.
+ValueSet and ConceptMap writes, `POST /import`, the `/ui/hts/import` page, and
+the closure tables of `$closure`.
 An HFS that uses the server (`HFS_TERMINOLOGY_SERVER`) trusts its answers for
 validation, `:in` searches and FHIRPath `memberOf()` / `subsumes()`, so changing
 them changes results for every tenant of that HFS.
@@ -229,6 +231,8 @@ request that changes content needs `Authorization: Bearer <token>`:
 - `PUT`, `DELETE` and `PATCH` on any path (resource update and delete);
 - `POST /CodeSystem`, `POST /ValueSet`, `POST /ConceptMap` (resource create);
 - `POST /import`;
+- `POST /$closure` and `POST /ConceptMap/$closure`: a closure table is kept by
+  the server, and the call can empty or delete it;
 - `POST /ui/hts/import`, the web UI's import. The UI passes the caller's
   `Authorization` header on to `POST /import`. A browser does not add the
   header to a form post, so the UI import works only through a proxy or client
@@ -238,8 +242,7 @@ Without it, or with a wrong one, the answer is `401` with
 `WWW-Authenticate: Bearer` and an OperationOutcome (issue code `login`).
 Everything else stays open, the read operations sent by `POST` included:
 `$lookup`, `$validate-code`, `$subsumes`, `$expand`, `$translate`,
-`$batch-validate-code`, `$closure` (HTS computes the closure on each call and
-stores nothing) and the `POST /` batch (which runs only read operations). Unset
+`$batch-validate-code` and the `POST /` batch (which runs only read operations). Unset
 or empty, every route is open as before. The token is compared in constant time
 and never logged; `hts run --help` does not print its value.
 
@@ -427,7 +430,7 @@ Options:
 |----------|---------|-------------|
 | `HTS_SERVER_PORT` | 8090 | Server port |
 | `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind. Any other address than loopback is logged as a warning at startup when `HTS_API_TOKEN` is not set: see [Network placement](#network-placement) |
-| `HTS_API_TOKEN` | (none) | Shared bearer token. When set, resource create, update and delete, `POST /import` and `POST /ui/hts/import` need `Authorization: Bearer <token>` and answer `401` without it; reads and read operations stay open. Unset or empty leaves every route open. See [API token](#api-token) |
+| `HTS_API_TOKEN` | (none) | Shared bearer token. When set, resource create, update and delete, `POST /import`, `$closure` and `POST /ui/hts/import` need `Authorization: Bearer <token>` and answer `401` without it; reads and read operations stay open. Unset or empty leaves every route open. See [API token](#api-token) |
 | `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. A request with more than one `Host` header is refused with `400`, whatever this is set to. Empty: checked only when `HTS_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included), and then only `localhost` and loopback addresses are allowed; any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HTS, list the public name here. |
 | `HTS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HTS_DATABASE_URL` | ./data/hts.db | SQLite database file path |
@@ -459,9 +462,35 @@ These operations also refuse with `400` a `valueInteger`, `valueBoolean` or
 `valueDecimal` that carries an array or an object. A JSON string there is read
 as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 
-<a id="closure-limits"></a>A `ConceptMap/$closure` request may carry at most 1000 `concept` parameters, and its answer may hold at most 50,000 `target` entries over all code systems; more of either is refused with `422` and an OperationOutcome with code `too-costly`. The answer is kept as positions among the input codes and written once into the response buffer, rather than built as a JSON tree first.
+<a id="closure-limits"></a>**`$closure`** is served at `POST /$closure` (where the specification defines it) and at `POST /ConceptMap/$closure`. Both work on the same closure tables, which are stored in the database and so outlive a restart and are shared by every server on one PostgreSQL database. A request is a `Parameters` resource with the table's `name` (1 to 64 characters, no whitespace) and:
 
-At most 8 answers are built at once, on either backend. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. A request refused for its size or for a malformed body does not take a slot. These limits are fixed.
+| Also sent | The call |
+|-----------|----------|
+| nothing | Initialises the table at version `0`, emptying one of that name. `tx-resource` CodeSystems sent with it are kept with the table: their hierarchy answers for their URL on every later call, in place of what the server stores for it |
+| `reset` = `true` | The same, and `concept`s sent with it are then added to the emptied table |
+| `concept` (one or more `valueCoding`, with `system` and `code`) | Adds the concepts. The answer holds the entries they make with the concepts already in the table. If at least one concept was new the table's version moves on by one; a concept that is already there changes nothing |
+| `version` | Resynchronises: every entry added after that version |
+| `dispose` = `true` | Deletes the table |
+
+The answer is a `ConceptMap`, returned as the resource itself and not wrapped in `Parameters`. Its `version` is the table's version after the call. Each entry is an `element` (the narrower code) with a `target` (a code that subsumes it), marked `equivalence` = `subsumes` in R4/R4B builds and `relationship` = `source-is-narrower-than-target` in R5/R6 builds; elements and targets are in code order, and `group` is left out when there are no entries. A code the code system does not have is kept in the table and relates to nothing.
+
+Adding to or resynchronising a table that was not initialised (or has been disposed of) is `404`; parameters that do not go together (`concept` with `version`, `dispose` with anything, `tx-resource` after initialisation, a `concept` without `system` and `code`, a `version` past the table's) are `400`. An entry reflects the hierarchy at the time its concepts were added: HTS does not ask a client to initialise a table again after an import changes a code system.
+
+```bash
+# Initialise, add two concepts, read everything back
+curl -s -X POST 'http://localhost:8090/$closure' -H 'Content-Type: application/fhir+json' \
+  -d '{"resourceType":"Parameters","parameter":[{"name":"name","valueString":"my-table"}]}'
+curl -s -X POST 'http://localhost:8090/$closure' -H 'Content-Type: application/fhir+json' \
+  -d '{"resourceType":"Parameters","parameter":[{"name":"name","valueString":"my-table"},
+       {"name":"concept","valueCoding":{"system":"http://snomed.info/sct","code":"22298006"}},
+       {"name":"concept","valueCoding":{"system":"http://snomed.info/sct","code":"128599005"}}]}'
+curl -s -X POST 'http://localhost:8090/$closure' -H 'Content-Type: application/fhir+json' \
+  -d '{"resourceType":"Parameters","parameter":[{"name":"name","valueString":"my-table"},{"name":"version","valueString":"0"}]}'
+```
+
+Limits, all fixed: a request may carry at most 1000 `concept` parameters, whose concepts may have at most 250,000 ancestors between them, and an answer may hold at most 50,000 `target` entries over all code systems; a table may hold at most 10,000 concepts and 250,000 entries, and HTS keeps at most 1,000,000 ancestors for the concepts of one table (each concept is stored with the ancestors it had when it was added); the `tx-resource` code systems kept with a table may take at most 5 MiB; and the server keeps at most 1000 tables. Past any of these the request is refused with `422` and an OperationOutcome with code `too-costly`, and changes nothing. Tables are not expired: a client that is done with one disposes of it. The answer is kept as positions among its codes and written once into the response buffer, rather than built as a JSON tree first.
+
+At most 8 answers are built at once, on either backend. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. A request refused for a malformed body does not take a slot.
 
 <a id="request-work-limits"></a>A small request can ask for far more work than its size suggests. Three more fixed limits bound that; past any of them the request is refused with `422` and an OperationOutcome with code `too-costly`:
 
@@ -577,7 +606,129 @@ The PostgreSQL pool holds 32 connections. A ValueSet expansion that no cache ans
 | $validate-code (ValueSet, instance) | GET/POST | `/ValueSet/{id}/$validate-code` |
 | $translate (type) | GET/POST | `/ConceptMap/$translate` |
 | $translate (instance) | GET/POST | `/ConceptMap/{id}/$translate` |
-| $closure | POST | `/ConceptMap/$closure` |
+| $closure | POST | `/$closure`, `/ConceptMap/$closure` |
+
+### Modifier extensions and implicit rules
+
+A `modifierExtension` changes the meaning of the element that carries it, and
+`implicitRules` may change the meaning of anything in a resource. HTS
+understands no modifier extension, and one set of implicit rules:
+`https://hl7.org/fhir/implicit-rules/omitted-mandatory-interversion-code`.
+A CodeSystem, ValueSet, ConceptMap or request `Parameters` that carries
+anything else of either kind is not used by an operation: the operation that
+names it is refused, and an operation that would have picked it on its own
+leaves it out. The cases this does not cover yet are listed at the end of
+this section.
+
+The operation is refused with **422 Unprocessable Entity** and an
+`OperationOutcome` whose issue has code `business-rule`, the path of the
+element in `expression` and `location` (`ValueSet.compose.include[0].filter[0]`,
+`CodeSystem.implicitRules`, `Parameters.parameter[2]`), the URL of the
+extension or of the rules in `details.text`, and a message id such as
+`VALUESET_MODIFIER_EXTENSION_UNKNOWN` or `CODESYSTEM_IMPLICIT_RULES_UNKNOWN`.
+A modifier extension in a ValueSet also carries the `vs-invalid` tx-issue-type.
+The first finding is reported: `implicitRules` before modifier extensions,
+then in document order.
+
+What counts as use:
+
+- The request's `Parameters` resource: its `implicitRules`, and a
+  `modifierExtension` on any parameter or part, whether or not the operation
+  defines that parameter.
+- A resource in a parameter other than `tx-resource` (`valueSet`,
+  `codeSystem`, …): always.
+- A `tx-resource`, or a stored resource, whose canonical URL the request
+  names: in a parameter that carries a canonical, in an instance route's own
+  resource, or in a resource that is itself used, for example the code
+  system and the value sets a `compose` includes.
+- What a stored ValueSet the request names references in turn: the systems
+  and value sets of its `compose`, and the canonicals of its root extensions,
+  such as the supplement a `valueset-supplement` extension requires. The
+  references are followed from ValueSet to ValueSet for 32 levels, far more
+  than an expansion follows imports. A request that reaches more than 10,000
+  stored value sets this way is refused with 422 `too-costly`, because it
+  could not be checked; the names a request sends do not count, only value
+  sets the store holds.
+
+A parameter carries a canonical when its value is a `valueUri`,
+`valueCanonical` or `valueUrl`, a `Coding` or `CodeableConcept` (its
+systems), or when it is one of the parameters that name a resource and
+arrives as a string, as it does in a query: `url`, `system`, `valueSet`,
+`useSupplement`, `conceptMap`, `source`, `target`, `sourceSystem`,
+`targetSystem` (and `targetsystem`), `context`, `system-version`,
+`check-system-version`, `force-system-version` and
+`default-valueset-version`. Other text is not a reference, so `filter=` or
+`display=` may equal the URL of a refused resource.
+
+A `$translate` that names no ConceptMap (`url`, or an instance route)
+searches the maps the server holds for the source and target. A refused map
+is left out of that search, in both directions, and the other maps answer as
+before: the request named no map, so there is none to refuse it for, and the
+answers of the usable maps do not depend on the one left out. Named by `url`
+or by id, the same map is refused with the 422 above.
+
+A global CodeSystem supplement is the other resource the server picks on its
+own (see "CodeSystem supplements"). A refused one is not applied, and the
+code system it supplements answers without it; named by `useSupplement` or
+by a `valueset-supplement` extension, it refuses the request.
+
+A `tx-resource` that travels with the request and is not named is ignored.
+A reference `url|version` selects that version; a reference without a version
+matches every stored version of the URL, so one refused version of a canonical
+refuses requests that do not pin another. HTS reads `tx-resource` ValueSets
+only, but it refuses a named `tx-resource` CodeSystem or ConceptMap all the
+same: answering from the stored copy would ignore what the client supplied.
+
+Storing is not use. `POST`, `PUT`, `POST /import`, `hts import` and the
+bootstrap sync accept these resources, and read, version read and search
+return them unchanged, so a server can hold content it cannot interpret. Each
+write records the verdict in the `use_refusal` column of `code_systems`,
+`value_sets` and `concept_maps`.
+
+Cost of the check. Operations consult an in-process index of the refused
+rows. A write drops it, and the next request reads it again with one
+statement over three partial indexes that hold only the refused rows;
+requests that arrive meanwhile wait for that one read, which is not
+abandoned if the request that started it times out. While nothing in the
+store is refused, a request runs no other statement for the check. Once
+something is, a request also asks what the stored ValueSets it names
+reference: one statement per level of ValueSets, whatever the number of
+refused resources or of ValueSets that depend on them. The answers are kept
+until the next write, so a repeated request runs none. What is kept is
+bounded at 8 MiB per server whatever requests send: a name longer than 2 KB
+is not kept, and the memo is emptied when it is full. It is only a cache;
+a request never depends on finding in it what it or another request put
+there. Like the other in-process caches, the index of one server does not see
+a write made through another process until that server writes or restarts.
+
+First start after the upgrade. A database from before the `use_refusal`
+column gets the column and two partial indexes per table, and every stored
+resource is assessed once, 500 rows at a time. A resource whose JSON
+mentions neither `modifierExtension` nor `implicitRules` is settled inside
+the database; the others are read one at a time and scanned as text without
+building the document. Reading such a resource and writing its row back
+still takes a few times the size of its JSON for a moment (about 330 MB
+above the normal start for a 74 MB CodeSystem on SQLite), so give the first
+start that much room when the store holds very large flagged resources. The
+start takes as long as one pass over the stored
+resource JSON (seconds for a typical store, longer with full SNOMED CT or
+LOINC resources kept as JSON); later starts find nothing to do through an
+index. On PostgreSQL, start one instance of the new version first and let it
+finish before the others: adding the column and the indexes takes a short
+exclusive lock on each table, waits at most 3 seconds at a time for it (so
+requests of running servers are not queued behind it for longer), retries
+for about a minute and a half, and then fails the start with an error that
+says which table was busy. Nothing is left half done; start it again.
+
+Not covered yet:
+
+- Not every path honors the version a request selects: one refused version
+  of a canonical can take its other versions out of use (#4189).
+- A CodeSystem reached through a VCL expression or through
+  `CodeSystem.valueSet` is used even when it is refused, and `implicitRules`
+  inside a `contained` resource is not checked (#4190).
+- A server from before this check that rewrites a resource (rollback, rolling
+  upgrade) leaves the earlier verdict in place; it is not reassessed (#4191).
 
 ### CRUD & Search
 
@@ -884,6 +1035,65 @@ curl -X POST http://localhost:8090/CodeSystem/\$validate-code \
 > definitions. The default (parameter absent or `false`) is the spec-mandated
 > behaviour across all versions: an invalid display fails validation.
 
+A display that matches a designation marked withdrawn or deprecated (the
+`structuredefinition-standards-status` extension on the designation) is no
+longer a correct display. It is reported as a `display-comment` issue that
+names the status and the correct display: an `error` with `result=false`, or
+a `warning` with `lenient-display-validation`.
+
+### CodeSystem supplements
+
+A supplement (a CodeSystem with `content=supplement`) adds designations,
+displays and properties to the concepts of the code system named in its
+`supplements` element. `$lookup`, `$expand` and `$validate-code` use a
+supplement in two cases:
+
+- **It is referenced**: by a `useSupplement` parameter of the request, or by
+  the `valueset-supplement` extension of the value set. A referenced supplement
+  that is not stored, or that supplements another code system, fails the
+  request with a 404 `not-found` OperationOutcome that names it.
+- **It is global**: it carries the
+  [`codesystem-supplement-global`](http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global)
+  extension with the value `true`. A global supplement is used with the code
+  system it supplements whether or not anything refers to it. Any other stored
+  supplement is used only when it is referenced.
+
+`supplements` is a canonical, so it may name a version
+(`http://example.org/cs|1.0.0`). Such a supplement applies to that version of
+the code system only: a global one is left out for other versions, and a
+referenced one fails the request, since a supplement that is required and
+does not apply cannot be honoured. A supplement whose `supplements` has no
+version applies to every version.
+
+What a supplement in use contributes:
+
+- `$lookup` lists its designations with a `source` part (`url|version` of the
+  supplement). A display the supplement gives a concept is listed the same
+  way, as a designation in the language of the supplement
+  (`CodeSystem.language`).
+- With `displayLanguage` (or `Accept-Language`), a designation of the
+  supplement in that language is the `display` in `$lookup` and `$expand`,
+  and in `$lookup` the description of the `parent` and `child` properties,
+  unless the code system has its own designation in that language, which
+  wins.
+- `$validate-code` accepts its displays and designations. A display or
+  designation without a language, in a supplement, is valid in any language;
+  one with a language is valid in that language.
+- `used-supplement` reports every referenced supplement, and a global one
+  when it contributed a display or a designation to the response.
+
+`$lookup` adds a `warning` parameter when `displayLanguage` asks for a language
+in which neither the code system nor a supplement in use has a display, so
+that the display returned is in the language of the code system. The warning
+is not added when the language only comes from the `Accept-Language` header.
+`displayLanguage` may be a list (`es,en`, with or without `;q=` weights): the
+warning is added only when none of the listed languages has a display, and
+never when the list holds the wildcard `*`.
+
+Not supported: supplements passed in `tx-resource`, compose filters on a
+property that only a supplement defines, and `extension-codes` supplements
+(codes in a code system's reserved code space).
+
 ### Expand a ValueSet
 
 ```bash
@@ -912,6 +1122,132 @@ curl -X POST http://localhost:8090/ValueSet/\$expand \
   }'
 ```
 
+#### Concept properties in an expansion
+
+`contains[].property` is filled when properties are asked for, with the
+repeatable `property` request parameter or with `ValueSet.compose.property`
+(in an R4 value set, the
+`http://hl7.org/fhir/5.0/StructureDefinition/extension-ValueSet.compose.property`
+extension on `compose`). Either takes property codes or `*` for every property
+the concepts have. Whatever is asked, a code that is not active carries a
+`status` property: the stated one, or `inactive` / `deprecated` when the code
+system only sets the `inactive` or `deprecated` flag. `expansion.property`
+declares each property the expansion returns, with the `uri` of the
+CodeSystem's declaration; a requested property the code system does not have
+is not declared, and an expansion that returns no property has no
+`expansion.property`.
+
+#### Filters on `notSelectable`, `status`, `inactive` and `deprecated`
+
+`compose.include.filter` on these four names follows the code system's
+declarations, on both storage backends:
+
+- A property the CodeSystem declares with the uri
+  `http://hl7.org/fhir/concept-properties#<name>` is the standard one whatever
+  code it has there (`notSelectable` declared as `abstract`, say). The whole
+  uri has to match: a property of another namespace whose uri merely ends in
+  `#status` or `#deprecated` (the `entityStatus` and `jiraDeprecated` of the
+  HL7 work group code systems) is not the standard one. The one exception is
+  `http://snomed.info/field/Concept.active`, the uri FHIR gives the `inactive`
+  property of SNOMED CT. The standard code counts as well when the CodeSystem
+  does not declare it. A property declared under the standard code with
+  another uri is a property of its own: the filter compares its stored values.
+  Such a `notSelectable` or `inactive` look-alike marks nothing `abstract` or
+  `inactive`; a `status` look-alike still does, because the `inactive` flag of
+  an expansion reads the property named `status` whatever its uri (#4217).
+- `inactive` is true for a concept whose `inactive` property is `true` or whose
+  `status` is `retired` or `inactive`. `deprecated` is true for a concept whose
+  `deprecated` property is `true` or whose `status` is `deprecated`; a retired
+  concept is not deprecated. Both always have a value, `true` or `false`.
+- `status` is the stated status, else `inactive` or `deprecated` when the flag
+  is set. `notSelectable` has a value only when stated.
+- Operators: `=`, `in`, `not-in` and `exists` (`value` `true` or `false`,
+  anything else is a `400`). A concept that has no value is selected only by
+  `not-in` and by `exists` = `false`. Values are compared case-sensitively:
+  `inactive = TRUE` selects nothing. An `in` or `not-in` list takes at most
+  5,000 different values; a longer one is a `400`.
+
+`exists` also works on any other property stored for the concepts.
+`ValueSet/$validate-code` applies the same rules. A deprecated code stays
+valid: the answer has a `DEPRECATED_CONCEPT_FOUND` warning and no `inactive`
+parameter, and `status` = `deprecated` when that is the concept's status as
+the expansion reports it (not when the concept states another status, or is
+inactive by its `inactive` flag as well).
+
+`activeOnly=true` and `excludeNotForUI=true` leave out the codes that
+`inactive = true` and `notSelectable = true` select (see "What an expansion
+counts" below), also from an include that has one of these filters: the
+filter is applied first, and `total`, `count` and `offset` refer to what
+remains.
+
+### ValueSets that carry an expansion
+
+A ValueSet can carry an expansion of its own (`ValueSet.expansion`), for example one a
+publisher shipped because the code system is not freely available. HTS follows the rule of
+the tx-ecosystem `stored-expansion` tests. It is the same for a ValueSet that was imported,
+created over REST, sent as the `valueSet` parameter or supplied as a `tx-resource`, and on
+both storage backends:
+
+- **The compose wins when it can be used.** The stored expansion is used only when there is
+  no `compose.include`, when a code system an include names is not on the server (no version
+  of it is loaded), or when a value set an include imports cannot be found. A compose that
+  can be expanded is expanded, and the stored expansion is ignored, even when it is stale.
+- **The stored expansion is an expansion made with the parameters it records** in
+  `expansion.parameter`. A parameter that is not recorded had its default.
+- **Applied to it:** `count`, `offset`, `filter` (on code, display and designations),
+  `activeOnly`, `excludeNotForUI` and `excludeNested`. A page (`count` / `offset`) is a flat
+  list of codes, and `expansion.total` counts every code after the filters: both count
+  codes, so an entry without a `code` (one that only groups the codes under it) is neither
+  counted nor part of a flat list. `HTS_MAX_EXPANSION_SIZE` applies as for any expansion:
+  a request without `count` that would return more codes is refused as `too-costly`, with
+  or without an `offset`.
+- **Has to match what it was made with:** `displayLanguage` (the recorded one, else
+  `ValueSet.language`, else `en`; `en-US` matches `en`; a request that names no language is
+  given the stored one), `includeDesignations`, `designation`, `property` (declared in
+  `expansion.property`; `property=*` never matches), `useSupplement` (a recorded
+  `used-supplement`), `excludePostCoordinated`, and `force-system-version` /
+  `check-system-version` / `system-version` against the recorded `used-codesystem`. A
+  version parameter for a code system the expansion has nothing from does not apply, and
+  `system-version` does not apply where the compose fixes the version. A SNOMED CT edition
+  URI matches every version of that edition.
+- **Part of an expansion is not the value set:** a stored expansion with an `offset`, with a
+  `total` above the number of its codes, with no `total` and as many codes as the `count` it
+  records, or made with `activeOnly`, `excludeNotForUI` or a `filter` the request does not
+  repeat.
+- **When it cannot answer, the request is refused** with HTTP 400 and an OperationOutcome:
+  issue code `not-supported`, `tx-issue-type` `vs-invalid`, and the message id
+  `VALUESET_STORED_EXPANSION_PARAMETER`, `_MISSING`, `_VERSION` or `_PARTIAL`. An expansion
+  made some other way is never returned in its place.
+
+`ValueSet/$validate-code` uses the same rule, and checks only what decides membership (not
+the language, designations, properties or supplements). The display and the inactive status
+come from the code system when the server has it, else from the stored expansion. A code
+system that the request supplies as a `tx-resource` is not reported as unknown.
+
+A ValueSet that imports such a value set (`compose.include[].valueSet`) is expanded from the
+imported stored expansions as a flat list, with `used-valueset` for each import: the codes
+that are in every import of one include, for all includes together. A compose that combines
+such an import with a code system, with an import that is expanded from its compose, or with
+an `exclude` is refused (`VALUESET_STORED_EXPANSION_IMPORT`). Only the imports of the value
+set itself are looked at (not imports of imports).
+
+What one request reads and holds for this is bounded:
+
+- Every distinct value set is resolved once for the request and shared, however often it is
+  referenced; a reference that repeats in an include, and an include that repeats another,
+  add nothing.
+- A compose that imports more than 256 different value sets is not looked into at all: it
+  is expanded from its compose as before, and neither its own stored expansion nor those of
+  its imports are used.
+- Deciding how a value set is answered spends at most 256 lookups in the store for one
+  request. A request that needs more is refused as `too-costly` (HTTP 422).
+- The stored expansions that the imports of one value set are answered from may hold
+  100,000 codes together, each import counted once. Above that the request is refused as
+  `too-costly`.
+
+A `CodeSystem` supplied as a `tx-resource` is not expanded from: a compose over a code system
+that is only supplied that way counts as one that cannot be used.
+
 ### Expand a VCL expression
 
 A [VCL](https://build.fhir.org/ig/FHIR/ig-guidance/vcl.html) expression is passed as the implicit ValueSet URL `http://fhir.org/VCL?v1=<percent-encoded expression>` in the `url` parameter. HTS translates it to a `ValueSet.compose` and evaluates it like an inline ValueSet, on SQLite and PostgreSQL. The expression below is `(http://snomed.info/sct)<<404684003 - (http://snomed.info/sct)<<64572001`:
@@ -930,6 +1266,33 @@ curl -G http://localhost:8090/ValueSet/\$expand \
 - Supported: `*`, `=`, `<<`, `~<<`, `<`, `<!`, `>>`, `/` (regex), `^{a,b}` / `~^{a,b}`, `^(valueSet)`, `;` `,` `-`, grouping. Parsed but answered with 501: `!!<`, `?`, `.` (of), `^{filter…}`, `prop^URI`.
 - Malformed VCL returns 400 with an `OperationOutcome` naming the 1-based position.
 - Limits: 64 KiB expression (measured after percent-decoding; the `url` value itself may be up to three times that), 32 nesting levels; `$validate-code` over very large sets returns 422 `too-costly`.
+
+#### What an expansion counts
+
+`expansion.total` is the number of codes in the expansion that was asked
+for, and `count` / `offset` page through that same list:
+
+- A code that two includes both bring in is listed, and counted, once.
+- An include that lists codes (`compose.include.concept`) contributes those
+  codes and no others: an abstract code does not bring its children with it.
+- `activeOnly=true` (or a value set with `compose.inactive: false`) leaves
+  the inactive codes out, and `excludeNotForUI=true` leaves the abstract
+  (`notSelectable`) codes out. They are left out before the expansion is
+  counted and paged, so `total` does not count them, a page is never shorter
+  than `count` because of them, and `count=0` returns the same total as the
+  full expansion. In a nested expansion the children of a code that was
+  left out stay, at the level where it stood.
+- A designation that states no language is returned with the language of its
+  code system (`CodeSystem.language`), when the code system has one.
+- `activeOnly` and `excludeNotForUI` are read from a GET query string as well
+  as from a POST `Parameters` body (`activeOnly=true` on a GET used to be
+  ignored).
+- A value set that names more than one version of a code system lists a code
+  once per version, paged or not.
+
+The first restricted request for a value set reads the flags of all its
+codes once; the restricted list is then kept in memory next to the
+unrestricted one, so later pages cost the same as unrestricted pages.
 
 ### Check Concept Hierarchy
 
@@ -964,7 +1327,65 @@ curl -X POST http://localhost:8090/ConceptMap/\$translate \
   }'
 ```
 
-With `url`, only that ConceptMap answers. Without `url`, HTS searches every stored ConceptMap, then keeps only the matches from the maps with the strongest authority rank among those that matched (see [ig-publisher-compatibility.md §2a](docs/ig-publisher-compatibility.md)). If a map from the package that owns its canonical URL matches, or one a native importer wrote from the publisher's own distribution (the SNOMED CT association-refset maps), maps of unknown provenance (`POST /import`, CRUD writes, CLI bundles) do not add targets to the answer. If only maps of unknown provenance match, they all answer. A map stored before ConceptMaps had a rank counts as unknown.
+The request is read in the R4 and in the R5 spelling, whichever FHIR version the server is built for:
+
+| | R4 | R5 |
+|---|---|---|
+| The concept to translate | `code` + `system`, `coding`, `codeableConcept` | `sourceCode` + `sourceSystem` (or `system`), `sourceCoding`, `sourceCodeableConcept` |
+| The code system wanted | `targetsystem` | `targetSystem` |
+| The value set the concept is in, and the one the targets have to be in | `source`, `target` | `sourceScope`, `targetScope` |
+| What maps *to* a concept | `reverse` = true, which makes the concept above a target concept | `targetCode` + `targetSystem`, `targetCoding`, `targetCodeableConcept` |
+| The map | `url` (may be `url\|version`), `conceptMapVersion` | the same |
+
+A server built for R5 refuses `reverse` with `400` and an OperationOutcome `not-supported`: R5 does not define it. Every coding of a CodeableConcept is translated (at most 20), and `result` is true when any of them was. A `code` needs its code system; only a request that names its map may leave it out, and the map's groups then say which code system the code is in. A request that names a source and a target concept is refused (`400`).
+
+The answer is a `Parameters` resource:
+
+| Parameter | |
+|---|---|
+| `result` | true when at least one match is a translation. A match that says "not related" (`not-related-to`; R4 `disjoint`) or "no mapping" is returned and is not one |
+| `message` | why there is no translation |
+| `match` | one per mapping, with the parts below |
+| `error` | one per target code that is not a code of its code system (the match is still returned as the map states it) |
+| `used-conceptmap` | each map (`url\|version`) a returned match came through by `unmapped.mode = other-map` |
+| `issues` | an OperationOutcome saying why the map the request named gives no translation (below) |
+
+| Part of `match` | |
+|---|---|
+| `concept` | the target Coding. `display` only where the map gives one (`unmapped.display`) |
+| `noMap` | `true`, in place of `concept`, where the map says the code has no mapping (R5 `noMap`, an R4 target with `unmatched`) |
+| `relationship` (R5) / `equivalence` (R4) | the map's relationship in the vocabulary of the version served, whichever the map was written in: an R5 `source-is-narrower-than-target` is `wider` on an R4 server, an R4 `subsumes` is `source-is-narrower-than-target` on an R5 server |
+| `originMap` | the map the translation entered, as `url\|version`. With `other-map` this is the map that deferred, not the one that supplied the code. An R4 server repeats it as `source` |
+| `sourceConcept` | the source Coding of the mapping: the concept translated, or in a reverse translation the concept that maps to the one asked for |
+| `sourceComment`, `targetComment` | the map's comments on the element and on the target |
+| `dependsOn`, `product` | as the map has them. R5: parts `attribute` and `value`; R4: parts `element` and `concept` |
+| `note` | the target could not be checked: its code system is not stored here |
+
+A reverse translation returns the mapping the same way round: `concept` is the target that was asked for and `sourceConcept` the answer.
+
+**Scope.** A map applies to a code only when the code is in its `sourceScope` (R4 `source[x]`), whether the server chose the map or the request named it; in reverse it is the `targetScope`. A scope value set this server cannot evaluate does not limit the map. A group that has no element for the code falls back to its `unmapped`: `fixed` (a code, or every code of a value set), `use-source-code` (R4 `provided`), or `other-map`, followed up to 8 maps deep. A target or an element may name a value set in place of a code; value sets of more than 1000 codes are not used.
+
+**A named map that gives no translation** is an answer, not an error: `200`, `result` false, and one `issues` entry with the reason. A map this server does not hold used to be a `404`.
+
+| `operationoutcome-message-id` | `tx-issue-type` | Reason |
+|---|---|---|
+| `TRANSLATE_CONCEPTMAP_UNKNOWN` | `not-found` | the map (at that version) is not stored |
+| `TRANSLATE_CONCEPTMAP_SOURCE_SCOPE` | `not-in-vs` | the code is not in the map's source scope |
+| `TRANSLATE_CONCEPTMAP_NO_GROUP` | `code-rule` | the map has no group from the code's system to the target asked for |
+| `TRANSLATE_CONCEPTMAP_TARGET_SCOPE` | `not-in-vs` | the map's targets for the code are outside the target scope asked for |
+| `TRANSLATE_CONCEPTMAP_NO_MAPPING` | `code-rule` | the groups that apply have no mapping for the code |
+
+Without `url` no `issues` are reported: which maps the server considers is its own business.
+
+**Maps and order.** With `url`, only that ConceptMap answers. Without `url`, HTS searches every stored ConceptMap, then keeps only the matches from the maps with the strongest authority rank among those that matched (see [ig-publisher-compatibility.md §2a](docs/ig-publisher-compatibility.md)). If a map from the package that owns its canonical URL matches, or one a native importer wrote from the publisher's own distribution (the SNOMED CT association-refset maps), maps of unknown provenance (`POST /import`, CRUD writes, CLI bundles) do not add targets to the answer. If only maps of unknown provenance match, they all answer. A map stored before ConceptMaps had a rank counts as unknown. Among the maps that apply, one that has an element for the code answers before any that only has an `unmapped` fallback, and a map that another one defers to is not asked a second time. Matches come in the order of the map URLs (bytewise), then of the elements in the map, on SQLite and PostgreSQL alike.
+
+**Storage.** `$translate` reads `concept_map_groups` (one row per group: systems, versions, `unmapped`) and `concept_map_elements`, whose `extra` column (JSON) holds what a row has besides its codes. A database written by an earlier HTS gets both when a server opens it: each stored ConceptMap is indexed again from its resource, once, and `concept_maps.groups_indexed` records it.
+
+**Limits** (fixed). They are the request's: the codings of a CodeableConcept share them, and a coding that repeats an earlier one is translated once. One request checks its concepts against the scopes of at most 50 maps, follows at most 20 `other-map` references, expands at most 20 value sets, checks at most 50 targets against a target scope and validates targets in at most 20 code systems; what is left out is said in `message` or in a `note`. That a value set cannot be evaluated (a `target` or a map scope that is not stored, say) is found out once a request, not once per code. A map scope that cannot be evaluated limits nothing and is not counted among the 50. When a concept meets more than 4 maps with a scope, one statement tells which of the scopes resolve to a value set at all (a stored value set, or the `valueSet` of a stored code system); a scope that does not is not looked up, because the lookup could only fail, so the answer does not depend on what the request looked up before.
+
+**Groups.** A ConceptMap may have several groups for the same two code systems that differ in the version of one of them (`group.source` / `group.target` with `|version`; R4 `sourceVersion` / `targetVersion`). Each is stored and used on its own: its elements, its `unmapped`, and the version a request has to ask for.
+
+**Upgrade.** The first start on a database written by an earlier HTS logs how many ConceptMaps it indexes, and its progress every 500 maps; the server answers when it is done. Memory during that start follows the largest stored ConceptMap, whose resource is parsed again (about twice the normal footprint with a 24 MB map). A start that is interrupted resumes where it stopped. If an earlier HTS binary runs against the upgraded database (a rollback), it works, but a ConceptMap it writes is not indexed again when the new binary returns: import such a map again.
 
 The rank is compared across every map that matches the request, whatever its target code system. For example, an inactive SNOMED CT code that an association refset maps to its replacement is answered by that refset alone, and a local map from the same code to another code system is left out. Pass `targetSystem` (or `url`) to get the local map's targets.
 
@@ -1009,8 +1430,9 @@ HFS propagates the URL to its embedded FHIRPath engine as `FHIRPATH_TERMINOLOGY_
 | FHIR search `:not-in` modifier | Not implemented: answered `501 Not Implemented` |
 | FHIRPath `memberOf()` | `POST /ValueSet/$validate-code` |
 | FHIRPath `subsumes()` | `POST /CodeSystem/$subsumes` |
+| `CodeSystem/$lookup`, `$validate-code`, `$subsumes`, `ValueSet/$expand`, `$validate-code`, `ConceptMap/$translate` on HFS | The same operation; the answer is passed back ([details](../rest/README.md#terminology-operations)) |
 
-Without `HFS_TERMINOLOGY_SERVER`, these features fail with a clear error naming the variable to set — the search modifiers return `501 Not Implemented`, and the FHIRPath functions raise an evaluation error. They deliberately do not fall back to a public terminology server or to a silent `false`, because both would send codes to a server the operator never chose, or quietly produce wrong answers.
+Without `HFS_TERMINOLOGY_SERVER`, these features fail with a clear error naming the variable to set — the search modifiers and the forwarded operations return `501 Not Implemented`, and the FHIRPath functions raise an evaluation error. They deliberately do not fall back to a public terminology server or to a silent `false`, because both would send codes to a server the operator never chose, or quietly produce wrong answers.
 
 When HTS is set but a search expansion fails, HFS answers according to the request's `Prefer: handling` (#3466); a search entry in a batch or transaction Bundle follows the Bundle request's. With `Prefer: handling=strict` the search fails with an OperationOutcome: `400` when HTS answers `404` (unknown ValueSet) or another `4xx`, `422` when it answers `422` (an expansion above `HTS_MAX_EXPANSION_SIZE`, default 3500, with issue code `too-costly`, or for example a circular ValueSet reference), `501` when it answers `501`, and `503` (with `Retry-After`) when HTS cannot be reached, answers `401`, `403`, `429` or another `5xx`, or answers something that is not an expansion. Under lenient handling (the default) the parameter is dropped and the first searchset page reports it in a `search.mode = outcome` warning entry; a `_summary=count` answer has no entries to carry it, so count with `handling=strict` when an over-count matters. An expansion with no codes is not a failure: the parameter then matches nothing. See [helios-rest](../rest/README.md) for the full search behavior, including chained and `_has` parameters.
 
@@ -1080,7 +1502,7 @@ Owned by [SNOMED International](https://www.snomed.org) and licensed under the [
 - **United States:** Register at [nlm.nih.gov/healthit/snomedct](https://www.nlm.nih.gov/healthit/snomedct/index.html)
 - **Other member countries:** Register via [MLDS](https://mlds.ihtsdotools.org/) or your [National Release Center](https://www.snomed.org/snomed-ct/get-snomed)
 
-Download the **Snapshot** ZIP (not Full or Delta) - it contains the current state of all concepts without historical versions. A ZIP that also contains Full files is fine: the Snapshot files are used. A ZIP with only Full files is refused, because retired relationships would be imported as current.
+Download the **Snapshot** ZIP (not Full or Delta) - it contains the current state of all concepts without historical versions. A ZIP that also contains Full or Delta files is fine: the Snapshot files are used. A ZIP without Snapshot files is refused: from Full files, retired relationships would be imported as current, and Delta files hold only what changed in the release.
 
 ```bash
 hts import ./SnomedCT_InternationalRF2_PRODUCTION_20250901T120000Z.zip --format snomed-rf2
@@ -1109,6 +1531,17 @@ request for `de-DE` (what a browser typically sends) finds designations
 tagged `de`, and a request for `fr` accepts `fr-CA`; when an exact `es-ES`
 designation exists it is preferred over `es`/`es-MX`.
 
+In a `$lookup` answer the language applies to `display` and to the
+`description` of each `parent` and `child` property, which is the display of
+the code it names. The code system's own display stays in the answer as a
+designation in the code system's language.
+
+The `designation` parameter of `$expand` limits the designations returned
+and is a token. `urn:ietf:bcp:47|es` and the bare `es` both select the
+designations in that language, which is matched as written here (`de` does
+not select `de-CH`). `<system>|<code>` selects a designation `use`, and a
+bare code also selects that use code in any system.
+
 To import only a subset of the available languages (cutting designation
 volume and import time), pass `--languages` (or set `HTS_IMPORT_LANGUAGES`
 for the server bootstrap), e.g. `--languages de,fr-FR`. Selection follows the
@@ -1135,7 +1568,7 @@ kept side by side, even when two editions share a release date.
 
 HTS reads the edition from the archive's Module Dependency reference set. The
 edition is the most dependent extension module, for example `83821000000107`
-for the UK Edition and `449081005` for the Spanish Edition. A module that only
+for the UK Edition and `11000274103` for the German Edition. A module that only
 accompanies a published edition, such as the ICD-10-CM map module of the US
 Edition, is not taken for the edition. If the reference set is missing, names
 no extension module or leaves several, the extension module that owns the most
@@ -1146,6 +1579,32 @@ editions. A release without extension content is the International Edition
 The published editions that HTS knows are listed in `src/snomed_edition.rs`.
 An edition that is not listed is detected too. Check it with `--dry-run` if its
 release carries further modules of the same publisher.
+
+Some publishers release only an extension, to be used together with an
+International release. The `SnomedCT_SpanishRelease-es` package is one: it has
+two concepts of its own, and its Spanish terms describe concepts that the
+archive does not hold. Name the archive of the base release with `--base`:
+
+```bash
+hts import ./SnomedCT_SpanishRelease-es_PRODUCTION_20261110T120000Z.zip \
+  --base ./SnomedCT_InternationalRF2_PRODUCTION_20261001T120000Z.zip \
+  --format snomed-rf2
+```
+
+The two are merged and stored as one complete edition, under the module and
+the release date of the extension; the Spanish one becomes
+`http://snomed.info/sct/449081005/version/20261110`. Of a component that both
+archives hold, the row with the later `effectiveTime` counts, so an extension
+can retire or change content of its base. HTS logs a warning when the base is
+not the International release that the extension names in its module
+dependencies. The merged edition is a full copy: the
+Spanish one takes about 3.9 GB in SQLite, and its import peaks at about 3.6 GB
+of memory.
+
+An extension imported without its base is stored with a warning, and holds only
+its own concepts. `--base` works for a single archive. The server's bootstrap
+directory and directory imports do not merge archives: leave the extension out
+of them, and import it with `hts import`.
 
 Run the import with `--dry-run` to see the version it would store. If the
 edition is wrong, give the module SCTID with `--edition`. For a directory, give

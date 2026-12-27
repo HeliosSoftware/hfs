@@ -1,6 +1,6 @@
 # HTS endpoints quick reference
 
-All 42 method/path pairs registered by the HTS binary, grouped by resource
+All 44 method/path pairs registered by the HTS binary, grouped by resource
 family. The registration itself is one function — `create_app` in
 [crates/hts/src/server.rs](../../crates/hts/src/server.rs) — and each handler's
 parameters are in `crates/hts/src/operations/`.
@@ -15,13 +15,13 @@ Legend:
   so the operation suffix is not captured as an id (visible in the order of
   the `.route(...)` calls in `create_app`)
 
-Route count: **42**
-(5 utility + 13 CodeSystem + 14 ValueSet + 10 ConceptMap; count them in
+Route count: **44**
+(6 utility + 14 CodeSystem + 14 ValueSet + 10 ConceptMap; count them in
 `create_app` if you need to confirm it after a change).
 
 ---
 
-## Utility, conformance, batch, import (5)
+## Utility, conformance, batch, import, closure (6)
 
 | Method | Path | Body | `Accept` | Purpose | Notes |
 |---|---|---|---|---|---|
@@ -30,6 +30,7 @@ Route count: **42**
 | GET | `/metrics` | – | text/plain | Prometheus text | 503 with plain-text body if recorder skipped |
 | POST | `/` | Bundle | +xml | Root batch/transaction | Accepts `batch` / `transaction`; **not atomic**; only three entry URLs supported (see below) |
 | POST | `/import` | Raw JSON Bundle | json-only | FHIR Bundle import | Returns non-FHIR JSON summary; 200 / 207 / 400 / 500 |
+| POST | `/$closure` | Params | +xml | Closure-table maintenance (system level) | Stateful: see the ConceptMap section; `/ConceptMap/$closure` is the same handler |
 
 Root batch entry `request.url` values recognized:
 `CodeSystem/$validate-code`, `ValueSet/$validate-code`,
@@ -37,7 +38,7 @@ Root batch entry `request.url` values recognized:
 
 ---
 
-## CodeSystem (13)
+## CodeSystem (14)
 
 ### Operations
 
@@ -47,6 +48,7 @@ Root batch entry `request.url` values recognized:
 | POST | `/CodeSystem/$lookup` | Params | Structured lookup (property=*, supplements, dates) |
 | GET | `/CodeSystem/$validate-code` | – | Scalar `url`/`system` + `code` validation |
 | POST | `/CodeSystem/$validate-code` | Params | Coding / CodeableConcept validation |
+| POST | `/CodeSystem/$batch-validate-code` | Params | Bulk validation — shared `url` and other parameters + repeated `validation`, each answered as `$validate-code` answers it |
 | GET | `/CodeSystem/$subsumes` | – | `system` + `codeA` + `codeB` |
 | POST | `/CodeSystem/$subsumes` | Params | Structured `codingA` / `codingB` |
 | GET | `/CodeSystem/{id}/$lookup` | – | Instance lookup (id overrides `system`) |
@@ -66,6 +68,8 @@ Read/update return XML when `_format=xml` or an XML `Accept` is sent
 (`application/fhir+xml; charset=utf-8`); search and delete are JSON-only.
 
 Notable: no CodeSystem instance-level `$validate-code` route.
+`POST /CodeSystem/$batch-validate-code` is not advertised in
+CapabilityStatement, like the ValueSet form.
 
 ---
 
@@ -79,7 +83,7 @@ Notable: no CodeSystem instance-level `$validate-code` route.
 | POST | `/ValueSet/$expand` | Params | Expand + inline `valueSet` and full param matrix |
 | GET | `/ValueSet/$validate-code` | – | Membership validation |
 | POST | `/ValueSet/$validate-code` | Params | Coding / CodeableConcept / inline ValueSet |
-| POST | `/ValueSet/$batch-validate-code` | Params | Bulk validation — principal `tx-resource` + repeated `validation` |
+| POST | `/ValueSet/$batch-validate-code` | Params | Bulk validation — principal `tx-resource` + repeated `validation`; an entry that cannot be validated is answered with the OperationOutcome of `$validate-code` |
 | GET | `/ValueSet/{id}/$expand` | – | Instance expansion |
 | POST | `/ValueSet/{id}/$expand` | Params | Instance expansion |
 | GET | `/ValueSet/{id}/$validate-code` | – | Instance validation |
@@ -110,9 +114,9 @@ CapabilityStatement.
 
 | Method | Path | Body | Purpose |
 |---|---|---|---|
-| GET | `/ConceptMap/$translate` | – | Scalar `code` / `system` / `targetCode` translation |
+| GET | `/ConceptMap/$translate` | – | Scalar translation: `code` + `system` (R5 `sourceCode` + `sourceSystem`), or `targetCode` + `targetSystem` for what maps to a code |
 | POST | `/ConceptMap/$translate` | Params | Coding / CodeableConcept translation, forward + reverse |
-| POST | `/ConceptMap/$closure` | Params | Stateless closure edges over supplied Codings |
+| POST | `/ConceptMap/$closure` | Params | Same handler and tables as `POST /$closure` |
 | GET | `/ConceptMap/{id}/$translate` | – | Instance translation |
 | POST | `/ConceptMap/{id}/$translate` | Params | Instance translation |
 
@@ -129,8 +133,13 @@ CRUD:
 Read/update return XML when `_format=xml` or an XML `Accept` is sent
 (`application/fhir+xml; charset=utf-8`); search and delete are JSON-only.
 
-Notable: `$closure` has no GET variant and is **stateless** — prior requests
-are not persisted or merged (see [SKILL.md §10](SKILL.md#10-gaps-and-known-drift-call-out-in-review)).
+Notable: `$closure` has no GET variant and is **stateful**: it maintains a
+named closure table stored by HTS. Only `name` (or `reset=true`) initialises
+the table at version 0; `concept` adds Codings and returns the new entries;
+`version` resynchronises; `dispose=true` deletes it. The answer is a bare
+`ConceptMap` (not `Parameters`) whose `version` is the table's; adding to a
+table that was not initialised is `404`. It needs the bearer token when
+`HTS_API_TOKEN` is set.
 
 ---
 
@@ -157,7 +166,7 @@ Standard `HtsError` → HTTP mapping applies to most 4xx/5xx responses.
 | 201 | Create returned resource + `Location` + ETag |
 | 204 | Delete success. Also: HFS-side `/ui/editor/expand` degrade path (no terminology server, upstream failure, or a caller who may not search `ValueSet`) |
 | 207 | `/import` only: 200 = clean, 207 = partial success (non-fatal errors in `errors[]`; an entry for a server fault names the resource and carries a fixed sentence, the detail is in the HTS log), 400 = bad JSON / non-Bundle root, 500 = backend failure |
-| 400 | `InvalidRequest`, `VsInvalid` |
+| 400 | `InvalidRequest`, `VsInvalid`, `StoredExpansionRefused` (a ValueSet answered from its `expansion` that was not made the way the request asks; issue code `not-supported`, message id `VALUESET_STORED_EXPANSION_*`) |
 | 401 | `HTS_API_TOKEN` is set and a write (create/update/delete, `/import`, `/ui/hts/import`) lacks `Authorization: Bearer <token>`; `WWW-Authenticate: Bearer`, OperationOutcome code `login` |
 | 404 | `NotFound` — unknown resource/concept/supplement |
 | 408 | Request timeout (30s middleware) |
@@ -204,10 +213,14 @@ Details, per handler, in `crates/hts/src/operations/`:
 - `$lookup` GET `useSupplement` — string-coerced ineffective
 - `$expand` `includeDefinition` — advertised in TerminologyCapabilities but
   not read by the handler
-- `$expand` `excludeNotForUI`, `excludePostCoordinated`, `contextDirection` —
+- `$expand` `excludeNotForUI` — implemented (abstract codes are left out
+  before `total` and paging, like `activeOnly`) but not advertised in
+  TerminologyCapabilities
+- `$expand` `excludePostCoordinated`, `contextDirection` —
   not advertised and not implemented
-- `$translate` dependency, `ConceptMap.version`, lowercase `targetsystem` —
-  not accepted
+- `$translate` `dependency` — accepted and ignored; `reverse` — R4/R4B
+  builds only, an R5/R6 build answers 400 `not-supported` (send `targetCode`
+  + `targetSystem`, which every build reads)
 - Search `_id`, `_sort`, chained params, modifiers, `_include`, `_elements`,
   accurate `_total`, pagination links — not implemented
 

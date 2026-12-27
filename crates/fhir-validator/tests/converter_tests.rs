@@ -2298,7 +2298,9 @@ fn a_type_the_engine_cannot_infer_from_json_stays_dormant() {
         );
     }
 
-    // The same guard applies below the slice root.
+    // Below the slice root the guard does not apply to a choice branch: the
+    // key names the type (`valuePeriod`), and the engine reads it from there
+    // (#3724).
     let sd = observation_profile(vec![
         json!({ "id": "Observation", "path": "Observation" }),
         json!({
@@ -2310,9 +2312,14 @@ fn a_type_the_engine_cannot_infer_from_json_stays_dormant() {
         json!({ "id": "Observation.component:a.value[x]",
                 "path": "Observation.component.value[x]", "type": [{ "code": "Period" }] }),
     ]);
-    let (slices, _) = component_slices(&sd);
-    assert!(slices["a"].get("match").is_none(), "{slices}");
-    assert!(slices["a"].get("min").is_none(), "{slices}");
+    let (slices, warnings) = component_slices(&sd);
+    assert_eq!(
+        slices["a"]["match"],
+        json!({ "type": "type", "value": { "valuePeriod": "Period" } }),
+        "{slices}"
+    );
+    assert_eq!(slices["a"]["min"], 1, "{slices}");
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 #[test]

@@ -19,13 +19,13 @@
     - Match table with columns code / system / display /
       equivalence|relationship / origin — the mapping column heading reads
       whichever field name HTS actually returned in the response
-    - Reverse-mode Origin footnote (see below)
     - Raw request + response echo (§7.5 wireframe)
 
-  ORIGIN COLUMN, REVERSE MODE: HTS suppresses `originMap` on a reverse
-  translate, so every Origin cell is an em-dash by design. The footnote
-  below the table says so explicitly — the value is NOT invented, and the
-  em-dash is not a decode failure.
+  REVERSE MODE: a match states the mapping as the map has it, so its
+  `concept` is the target the operator named. The row shows the source side
+  (`sourceConcept`), which is the answer; the swap is made in
+  `TranslateMatch::answering`. The Origin column is the match's map in both
+  directions.
 -#}
 <div id="hts-workbench-result" aria-live="polite">
   {% if let Some(reason) = view.degraded_reason %}
@@ -119,13 +119,6 @@
         </table>
       </div>
 
-      {% if view.direction == TranslateDirection::Reverse %}
-      <div class="panel">
-        <p class="notice notice--warn" style="margin-bottom:0">
-          {{ chrome.i18n.t("hts-cm-translate-origin-reverse-note") }}
-        </p>
-      </div>
-      {% endif %}
       {% else %}
       <div class="panel">
         <p id="translate-no-matches" class="query-empty" style="margin:0">

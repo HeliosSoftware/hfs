@@ -309,6 +309,17 @@ mod tests {
             .ok()
     }
 
+    /// A caller deep in an async handler has little of its thread's stack left.
+    #[test]
+    fn a_short_expression_parses_on_a_small_stack() {
+        on_stack(512 * 1024, || {
+            let expression = "name.where(use = 'official' and (given.exists() or family.exists()))";
+            assert!(parse_expression(expression).is_ok());
+            assert!(parse_expression_spanned(expression).is_ok());
+            assert!(parse_expression_diagnostics(expression).is_ok());
+        });
+    }
+
     fn null() -> Expression {
         Expression::Term(Term::Literal(Literal::Null))
     }

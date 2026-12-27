@@ -605,30 +605,31 @@ jobs:
 
           CLOSURE_NAME="hts-integ-closure-${FHIR_LABEL}"
 
-          # Test 39: initialize closure table → resourceType=Parameters
-          CLOSURE_INIT=$(hts_post 'ConceptMap/$closure' \
+          # Test 39: initialize closure table → ConceptMap at version 0
+          CLOSURE_INIT=$(hts_post '$closure' \
             '{"resourceType":"Parameters","parameter":[{"name":"name","valueString":"'"$CLOSURE_NAME"'"}]}') || {
-            fail "closure init returns Parameters" "Parameters" "HTS request failed"
+            fail "closure init returns ConceptMap version 0" "ConceptMap 0" "HTS request failed"
             CLOSURE_INIT="{}"
           }
-          CLOSURE_RT=$(printf '%s' "$CLOSURE_INIT" | jq -r '.resourceType' 2>/dev/null || echo "error")
-          if [ "$CLOSURE_RT" = "Parameters" ]; then
-            pass "closure init returns Parameters"
+          CLOSURE_RT=$(printf '%s' "$CLOSURE_INIT" | jq -r '"\(.resourceType) \(.version)"' 2>/dev/null || echo "error")
+          if [ "$CLOSURE_RT" = "ConceptMap 0" ]; then
+            pass "closure init returns ConceptMap version 0"
           else
-            fail "closure init returns Parameters" "Parameters" "$CLOSURE_RT"
+            fail "closure init returns ConceptMap version 0" "ConceptMap 0" "$CLOSURE_RT"
           fi
 
-          # Test 40: add concept M to closure → resourceType=Parameters
+          # Test 40: add concept M to closure → ConceptMap at version 1
+          # (through the ConceptMap route, which serves the same tables)
           CLOSURE_ADD=$(hts_post 'ConceptMap/$closure' \
             '{"resourceType":"Parameters","parameter":[{"name":"name","valueString":"'"$CLOSURE_NAME"'"},{"name":"concept","valueCoding":{"system":"'"$CS_GENDER"'","code":"M"}}]}') || {
-            fail "closure add M returns Parameters" "Parameters" "HTS request failed"
+            fail "closure add M returns ConceptMap version 1" "ConceptMap 1" "HTS request failed"
             CLOSURE_ADD="{}"
           }
-          CLOSURE_ADD_RT=$(printf '%s' "$CLOSURE_ADD" | jq -r '.resourceType' 2>/dev/null || echo "error")
-          if [ "$CLOSURE_ADD_RT" = "Parameters" ]; then
-            pass "closure add M to closure returns Parameters"
+          CLOSURE_ADD_RT=$(printf '%s' "$CLOSURE_ADD" | jq -r '"\(.resourceType) \(.version)"' 2>/dev/null || echo "error")
+          if [ "$CLOSURE_ADD_RT" = "ConceptMap 1" ]; then
+            pass "closure add M to closure returns ConceptMap version 1"
           else
-            fail "closure add M to closure returns Parameters" "Parameters" "$CLOSURE_ADD_RT"
+            fail "closure add M to closure returns ConceptMap version 1" "ConceptMap 1" "$CLOSURE_ADD_RT"
           fi
 
           # ═══════════════════════════════════════════════════════════════════

@@ -27,6 +27,8 @@ fn registry() -> SchemaRegistry {
     reg.insert_named(
         "Patient",
         serde_json::from_value::<FhirSchema>(json!({
+            "kind": "resource",
+            "type": "Patient",
             "constraints": {
                 "pat-x": {
                     "expression": "name.exists()",

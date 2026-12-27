@@ -493,7 +493,7 @@ pub fn sort_function(
         // Evaluate each sort expression for this item
         for (is_descending, sort_expr) in &sort_keys {
             // Set up context with $this as the current item
-            let mut sort_context = context.clone();
+            let mut sort_context = context.clone_for_evaluation();
             sort_context.set_this(item.clone());
 
             // Evaluate the sort expression

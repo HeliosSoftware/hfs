@@ -35,6 +35,8 @@
 //! - The choice-group *declarer* schema joins a branch element's set under
 //!   the key `{layer}.{group}` (the reference validator uses `{layer}.{key}`,
 //!   which silently overwrites the branch schema and loses its constraints).
+//! - Empty JSON objects and arrays are structural errors (#3973). FHIR JSON
+//!   forbids both; the FHIR Schema reference validator does not check them.
 
 use super::errors::{self, ErrorKind, Severity, ValidationError};
 use super::path::PathTracker;
@@ -122,7 +124,12 @@ impl WalkCtx<'_> {
         ));
     }
 
-    fn error_with_severity(&mut self, kind: ErrorKind, message: String, severity: Severity) {
+    pub(super) fn error_with_severity(
+        &mut self,
+        kind: ErrorKind,
+        message: String,
+        severity: Severity,
+    ) {
         self.errors.push(
             ValidationError::new(kind, self.path.render_dotted(), message).with_severity(severity),
         );
@@ -165,7 +172,7 @@ pub(super) fn validate(
     // caller-supplied profiles (the draft-algorithm order).
     let mut set = SchemaSet::new();
     if !resource_type.is_empty() {
-        match resolver.resolve(resource_type) {
+        match resource_type_schema(resolver, resource_type) {
             Some(schema) => add_schemas_to_set(&mut ctx, &mut set, schema, resource_type),
             None => ctx.error(
                 ErrorKind::UnknownSchema,
@@ -222,9 +229,12 @@ pub(super) fn conforms_to(
         side_walk: true,
     };
     let mut set = SchemaSet::new();
-    if let Some(resource_type) = resource_type
-        && let Some(base) = side.resolver.resolve(resource_type)
-    {
+    if let Some(resource_type) = resource_type {
+        // A side walk discards its findings, so an unknown type has to fail
+        // the conformance check here rather than as a reported error.
+        let Some(base) = resource_type_schema(side.resolver, resource_type) else {
+            return false;
+        };
         add_schemas_to_set(&mut side, &mut set, base, resource_type);
     }
     add_schemas_to_set(&mut side, &mut set, schema, profile);
@@ -233,6 +243,27 @@ pub(super) fn conforms_to(
         .errors
         .iter()
         .any(|error| error.severity == Severity::Error)
+}
+
+/// Schema for a `resourceType` value, or `None` when the string is not the
+/// name of a resource type the resolver knows (#3975).
+///
+/// An IG profile may take the type's own name (`pdex-provenance` is named
+/// `Provenance`). Overlay lookup then returns the constraint, which is not a
+/// resource type. The type itself is still at its core canonical.
+fn resource_type_schema(resolver: &dyn SchemaResolver, name: &str) -> Option<Arc<FhirSchema>> {
+    if super::references::is_known_resource_type(resolver, name) {
+        return resolver.resolve(name);
+    }
+    if !super::references::is_type_name(name) {
+        return None;
+    }
+    let url = format!("http://hl7.org/fhir/StructureDefinition/{name}");
+    resolver.resolve(&url).filter(|schema| {
+        schema.kind.as_deref() == Some(crate::schema::kind::RESOURCE)
+            && schema.type_.as_deref() == Some(name)
+            && schema.derivation.as_deref() != Some("constraint")
+    })
 }
 
 /// `meta.profile` entries, in document order.
@@ -326,8 +357,18 @@ fn add_schemas_at_depth(
         }
     }
 
+    // A type's own schema names itself in `type`, so that hop adds nothing.
+    // It is skipped, not followed: an overlay profile may carry the type's
+    // name (`pdex-provenance` is named `Provenance`), and the bare name then
+    // resolves to that profile. Following it would mark the profile as seen
+    // without keeping it in the set, and an instance that claims the profile
+    // would no longer be held to it.
+    let names_itself = schema.derivation.as_deref() != Some("constraint")
+        && schema.name.is_some()
+        && schema.name == schema.type_;
     if let Some(type_ref) = schema.type_.clone()
         && !schema.is_primitive()
+        && !names_itself
         && !set.contains_key(&type_ref)
     {
         match ctx.resolver.resolve(&type_ref) {
@@ -384,8 +425,29 @@ pub(crate) fn resolve_element_reference(
     Some(current)
 }
 
+/// Report `value` when it is an empty object or array, which FHIR JSON
+/// forbids (#3973). `true` means the caller stops there: any other finding
+/// on an empty container, `ele-1` included, only restates that it is empty.
+fn report_if_empty(ctx: &mut WalkCtx<'_>, value: &Value) -> bool {
+    match value {
+        Value::Object(members) if members.is_empty() => {
+            ctx.error(ErrorKind::EmptyObject, errors::msg_empty_object());
+            true
+        }
+        Value::Array(items) if items.is_empty() => {
+            ctx.error(ErrorKind::EmptyArray, errors::msg_empty_array());
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Validate one data node against a cooperative schema set.
 pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value) {
+    if report_if_empty(ctx, data) {
+        return;
+    }
+
     // Dynamic `Resource` resolution: an element typed `Resource` takes its
     // concrete schema from the nested `resourceType` at validation time
     // (Bundle.entry.resource, contained, Parameters.parameter.resource).
@@ -397,7 +459,7 @@ pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value
     {
         extended = set.clone();
         match data.get("resourceType") {
-            Some(Value::String(rt)) => match ctx.resolver.resolve(rt) {
+            Some(Value::String(rt)) => match resource_type_schema(ctx.resolver, rt) {
                 Some(schema) => add_schemas_to_set(ctx, &mut extended, schema, rt),
                 None => ctx.error(ErrorKind::UnknownSchema, errors::msg_unknown_schema(rt)),
             },
@@ -433,7 +495,7 @@ pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value
             && !base_key.is_empty()
         {
             let has_value = obj.contains_key(base_key);
-            handle_sidecar(ctx, set, key, base_key, value, has_value);
+            handle_sidecar(ctx, set, &mut multi_choice, key, base_key, value, has_value);
         } else {
             eval_element(ctx, set, &mut multi_choice, key, value, obj);
         }
@@ -572,8 +634,8 @@ fn choice_branch_satisfies(
 ///
 /// A complex element keeps extensions inside its object, so a `_key` next to
 /// one does not count: it is an unknown property, reported by
-/// [`handle_sidecar`]. An empty array, or an array of only `null`s, carries
-/// no element.
+/// [`handle_sidecar`]. A sidecar without content carries no element (see
+/// [`is_sidecar_element`]).
 fn primitive_sidecar_present(
     ctx: &WalkCtx<'_>,
     set: &SchemaSet,
@@ -589,12 +651,31 @@ fn primitive_sidecar_present(
     element_is_primitive(ctx, set, key)
 }
 
-/// A sidecar array counts one element per non-null item. Anything else that
-/// is not JSON `null` is the singular Element object.
+/// Whether a sidecar carries an element: a singular one is a single item, an
+/// array carries one when any of its items does.
 fn sidecar_has_element(side: &Value) -> bool {
     match side {
-        Value::Array(items) => items.iter().any(|item| !item.is_null()),
-        other => !other.is_null(),
+        Value::Array(items) => items.iter().any(is_sidecar_element),
+        other => is_sidecar_element(other),
+    }
+}
+
+/// Whether one sidecar item is an element: an object with content. `{}` and
+/// `{"extension": []}` say nothing about the primitive, so they neither
+/// satisfy `required` nor count toward `min`/`max` (#3973).
+fn is_sidecar_element(item: &Value) -> bool {
+    item.is_object() && has_content(item)
+}
+
+/// Whether anything is left of `value` once empty objects, arrays, strings
+/// and `null`s are removed.
+fn has_content(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => items.iter().any(has_content),
+        Value::Object(members) => members.values().any(has_content),
+        Value::Bool(_) | Value::Number(_) => true,
     }
 }
 
@@ -619,6 +700,32 @@ fn element_is_primitive(ctx: &WalkCtx<'_>, set: &SchemaSet, key: &str) -> bool {
                 .is_some_and(|resolved| resolved.is_primitive())
         })
     })
+}
+
+/// Element count of a primitive array.
+///
+/// Value-only arrays keep `values.len()`, including JSON `null` placeholders.
+/// Sidecar-only arrays count the items that are elements (see
+/// [`is_sidecar_element`]). When both arrays are present, a position counts
+/// when it has a non-null value or a sidecar item that is an element.
+fn primitive_array_count(values: Option<&[Value]>, sidecar: Option<&[Value]>) -> usize {
+    match (values, sidecar) {
+        (Some(values), None) => values.len(),
+        (None, Some(sidecar)) => sidecar
+            .iter()
+            .filter(|item| is_sidecar_element(item))
+            .count(),
+        (Some(values), Some(sidecar)) => {
+            let n = values.len().max(sidecar.len());
+            (0..n)
+                .filter(|&i| {
+                    values.get(i).is_some_and(|item| !item.is_null())
+                        || sidecar.get(i).is_some_and(is_sidecar_element)
+                })
+                .count()
+        }
+        (None, None) => 0,
+    }
 }
 
 /// Report `min`/`max` violations for a collection of `count` items against
@@ -684,6 +791,10 @@ fn eval_element(
         return;
     }
 
+    if report_if_empty(ctx, value) {
+        return;
+    }
+
     // Array-ness is cooperative: an element is an array if ANY layer says so.
     let expect_array = elset.schemas().any(|s| s.array == Some(true));
     match (expect_array, value.is_array()) {
@@ -703,14 +814,11 @@ fn eval_element(
         }
 
         // Whole-collection keywords, per schema: min then max.
-        check_cardinality(ctx, elset.schemas(), items.len());
-
-        // Slicing (mark/sweep). Items validated cooperatively with their
-        // matched slice schemas are consumed — the plain per-item pass below
-        // skips them so base-set errors are not emitted twice.
         // A primitive array's `id`/`extension` live in the parallel `_key`
-        // array; slice matchers that read them need it (#3974).
-        let sidecar = if elset.schemas().any(|s| s.is_primitive()) {
+        // array. Its extra positions are elements too, so the count is taken
+        // from both arrays; slice matchers that read them need it (#3974).
+        let is_primitive = elset.schemas().any(|s| s.is_primitive());
+        let sidecar = if is_primitive {
             parent
                 .get(&format!("_{key}"))
                 .and_then(Value::as_array)
@@ -718,6 +826,16 @@ fn eval_element(
         } else {
             None
         };
+        let count = if is_primitive {
+            primitive_array_count(Some(items), sidecar)
+        } else {
+            items.len()
+        };
+        check_cardinality(ctx, elset.schemas(), count);
+
+        // Slicing (mark/sweep). Items validated cooperatively with their
+        // matched slice schemas are consumed — the plain per-item pass below
+        // skips them so base-set errors are not emitted twice.
         let consumed = super::slicing::validate_slices(ctx, &elset, items, sidecar);
 
         for (index, item) in items.iter().enumerate() {
@@ -843,18 +961,24 @@ fn check_extension_context(ctx: &mut WalkCtx<'_>, items: &[Value]) {
 /// together with every layer's [`FhirSchema::element_part`] for `foo`.
 ///
 /// `has_value` says whether `foo` itself is in the data. When it is not, the
-/// sidecar is the whole element and an array's `min`/`max` count its non-null
-/// items, since the value array's own cardinality check never runs.
+/// sidecar is the whole element and an array's `min`/`max` use
+/// [`primitive_array_count`], since the value array's own cardinality check
+/// never runs. When the value is present, [`eval_element`] already counted
+/// both arrays.
+///
+/// A sidecar-only primitive choice branch is an occurrence of that branch.
+/// When the value key is also present, [`eval_element`] already recorded it.
 fn handle_sidecar(
     ctx: &mut WalkCtx<'_>,
     set: &SchemaSet,
+    multi_choice: &mut IndexMap<String, Vec<String>>,
     key: &str,
     base_key: &str,
     value: &Value,
     has_value: bool,
 ) {
-    // Collect the base element's sub-set; choice bookkeeping is discarded
-    // (a sidecar is not a branch occurrence).
+    // Collect the base element's sub-set. Choice bookkeeping goes into a
+    // scratch map first: a stray sidecar is not a branch occurrence.
     let mut scratch: IndexMap<String, Vec<String>> = IndexMap::new();
     let mut base_elset = SchemaSet::new();
     collect_schemas_for_element(ctx, set, &mut base_elset, &mut scratch, base_key);
@@ -863,6 +987,23 @@ fn handle_sidecar(
     if base_elset.is_empty() || !base_elset.schemas().any(|s| s.is_primitive()) {
         ctx.error(ErrorKind::UnknownElement, errors::msg_unknown_element(key));
         return;
+    }
+
+    if report_if_empty(ctx, value) {
+        return;
+    }
+
+    // The value key is absent and the sidecar carries an Element: this is
+    // the branch. Record it in `multi_choice` so a second branch is reported.
+    if !has_value && sidecar_has_element(value) {
+        for (group, branches) in scratch {
+            let entry = multi_choice.entry(group).or_default();
+            for branch in branches {
+                if !entry.iter().any(|seen| seen == &branch) {
+                    entry.push(branch);
+                }
+            }
+        }
     }
 
     // The sidecar mirrors the base element's shape.
@@ -876,7 +1017,7 @@ fn handle_sidecar(
     // A count of zero is left to `validate_required`. The error path names
     // the base element, as it does for a present value.
     if !has_value && let Value::Array(items) = value {
-        let count = items.iter().filter(|item| !item.is_null()).count();
+        let count = primitive_array_count(None, Some(items));
         if count > 0 {
             ctx.path.pop();
             ctx.path.push_key(base_key);
@@ -1151,6 +1292,71 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn primitive_array_count_uses_both_arrays_when_present() {
+        let values = json!(["a", "b", "c"]);
+        let sidecar = json!([null, null, null, {"id": "g4"}]);
+        assert_eq!(
+            primitive_array_count(
+                values.as_array().map(Vec::as_slice),
+                sidecar.as_array().map(Vec::as_slice)
+            ),
+            4
+        );
+
+        let short = json!(["a"]);
+        let filled = json!([null, {"id": "g2"}]);
+        assert_eq!(
+            primitive_array_count(
+                short.as_array().map(Vec::as_slice),
+                filled.as_array().map(Vec::as_slice)
+            ),
+            2
+        );
+
+        let value_only = json!(["a", null]);
+        assert_eq!(
+            primitive_array_count(value_only.as_array().map(Vec::as_slice), None),
+            2
+        );
+
+        let sidecar_only = json!([{"id": "g1"}, null, {"id": "g3"}]);
+        assert_eq!(
+            primitive_array_count(None, sidecar_only.as_array().map(Vec::as_slice)),
+            2
+        );
+    }
+
+    /// #3973: `required` and `min`/`max` share one rule for what a sidecar
+    /// item is.
+    #[test]
+    fn sidecar_items_without_content_are_not_elements() {
+        for empty in [
+            json!(null),
+            json!("x"),
+            json!({}),
+            json!({"id": ""}),
+            json!({"extension": []}),
+            json!({"extension": [{}]}),
+        ] {
+            assert!(!sidecar_has_element(&empty), "{empty}");
+            assert!(!sidecar_has_element(&json!([null, empty])), "{empty}");
+            let sidecar = [empty.clone(), json!({"id": "g2"})];
+            assert_eq!(primitive_array_count(None, Some(&sidecar)), 1, "{empty}");
+            assert_eq!(
+                primitive_array_count(Some(&[json!(null)]), Some(&sidecar)),
+                1,
+                "{empty}"
+            );
+        }
+        for element in [
+            json!({"id": "s1"}),
+            json!({"extension": [{"url": "http://example.org/x", "valueBoolean": false}]}),
+        ] {
+            assert!(sidecar_has_element(&element), "{element}");
+        }
+    }
+
     /// #615: a known extension outside its declared element context draws a
     /// warning; in context, or unknown, it stays silent.
     #[test]
@@ -1296,6 +1502,8 @@ mod tests {
 
         let primitive = json!({"kind": "primitive-type"});
         let schema: FhirSchema = serde_json::from_value(json!({
+            "kind": "resource",
+            "type": "Rec",
             "elements": {
                 "resourceType": { "type": "string" },
                 "value": { "choices": ["valueString", "valueQuantity"] },

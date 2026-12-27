@@ -68,6 +68,8 @@ With both wired together:
   `_has`. `:not-in` is not implemented (`501`).
 - FHIRPath `memberOf()` and `subsumes()` on HFS, delegated through
   `FHIRPATH_TERMINOLOGY_SERVER`.
+- The terminology operations on HFS (`CodeSystem/$lookup`, `ValueSet/$expand`,
+  `ConceptMap/$translate`, …), forwarded to HTS (#4230).
 - `crates/ui` terminology-proxy handlers (e.g. `/ui/editor/expand`), which
   read HTS through `WebState.terminology` rather than calling it directly
   from the browser.

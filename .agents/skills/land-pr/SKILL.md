@@ -51,6 +51,6 @@ and decides between them.
 
 ## Notes
 
-- One PR per invocation. For several PRs, land them one after another, never
-  as a batch.
+- One PR per invocation. For several PRs use `/land-pr-queue`, which runs this
+  skill once per PR, never as a batch.
 - A stacked PR lands only after the PR it depends on has merged.

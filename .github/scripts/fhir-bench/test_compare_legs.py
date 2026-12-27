@@ -45,12 +45,12 @@ def _audit(event, args):
 sys.addaudithook(_audit)  # cannot be removed, so it only acts while the flag is set
 
 
-def summary(rps, p95, err=0.0, fails=0, it_p95=None):
+def summary(rps, p95, err=0.0, fails=0, it_p95=None, passes=10):
     metrics = {
         "http_reqs": {"count": 1, "rate": rps},
         "http_req_duration": {"p(95)": p95},
         "http_req_failed": {"value": err},
-        "checks": {"passes": 10, "fails": fails}}
+        "checks": {"passes": passes, "fails": fails}}
     metrics["sql_run_rows"] = {"count": 100, "rate": 2500.0}
     if it_p95 is not None:
         metrics["iteration_duration"] = {"p(95)": it_p95}
@@ -64,7 +64,7 @@ def leg_files(leg, bundles=1000, run=RUN, **override):
         "import-completeness.txt": "bundles_ok=%d\niterations=1000\nentries=5000\nwall_seconds=60\n"
                                    "scenario_seconds=50.0\nsetup_seconds=10.0\n" % bundles,
         "host-contention.txt": "09:00:00Z suite=crud phase=start host_loadavg=1.50 2.00 3.00 "
-                               "host_containers=7 host_mem_avail_mb=1 host_mem_source=none\n",
+                               "host_containers=7 host_mem_avail_mb=9000 host_mem_source=none\n",
         "search-counts.txt": "query|total|http|seconds\nPatient?_summary=count|%d|200|0\n"
                              "Observation?_summary=count|5000|200|0\n" % bundles,
         "search-points.json": "not json {",
@@ -140,11 +140,12 @@ class CompareLegsTest(unittest.TestCase):
             {"crud.json": summary(500, 600)}, **postgres)))
 
     def test_formatting_and_crown(self):
-        self.two_legs(**{"import.json": summary(100.0, 10.0, err=0.0628, fails=126)})
+        self.two_legs(**{"import.json": summary(100.0, 10.0, err=0.0266, fails=52, passes=920)})
         md = render(self.root, ["sqlite", "postgres"])
         self.assertEqual(row(md, "Throughput", "crud"), "| crud | **1,211** | 500 |")
         self.assertEqual(row(md, "p95", "crud"), "| crud | **505.2** | 600.0 |")
-        self.assertIn("**6.3%** · **126 ✗**", row(md, "Errors", IMPORT))
+        # import: failed Bundles / Bundles (52 of 972), not http_req_failed's 2.7% (#1898)
+        self.assertIn("**5.3%** · **52 ✗**", row(md, "Errors", IMPORT))
         self.assertNotIn("**", row(md, "Throughput", IMPORT_ROW))  # a marked leg blocks the crown
         self.assertTrue(row(md, "Throughput", IMPORT_ROW).endswith(" ‡ |"))
 
@@ -208,6 +209,43 @@ class CompareLegsTest(unittest.TestCase):
         self.assertTrue(row(md, "Throughput", "search").endswith("100 † |"))  # ES leg, no es-drain.txt
         self.assertTrue(row(md, "Throughput", "prewarm").startswith("| prewarm | 100 ⚠ |"))
         self.assertIn("⚠ container died", md)
+
+    def contention(self, *lines):
+        return "".join("09:00:00Z suite=%s phase=%s host_loadavg=9.0 8.0 7.0 host_containers=%s "
+                       "host_mem_avail_mb=%s host_mem_source=docker-stats\n" % l for l in lines)
+
+    def test_contended_host_marks_only_its_suites(self):  # shape of run 37986575337 (#1953)
+        put_dir(self.root, "sqlite", leg_files("sqlite", **{"bulk-import.txt": bulk_txt()}))
+        put_dir(self.root, "postgres", leg_files("postgres", **{
+            "bulk-import.txt": bulk_txt(),
+            "host-contention.txt": self.contention(
+                ("prewarm", "start", 12, 6130), ("prewarm", "end", 12, 5000),
+                ("import", "start", 13, 4826), ("import", "end", 23, 1580),
+                ("crud", "start", 23, 1539), ("crud", "end", 25, 0),
+                ("search", "start", 25, 0), ("search", "end", 25, 0),
+                ("sql-run", "start", 40, 1024), ("sql-run", "end", 49, 1024),
+                ("bulk-import", "start", 26, 0), ("bulk-import", "end", 39, 1943))}))
+        md = render(self.root, ["sqlite", "postgres"])
+        for suite in (IMPORT_ROW, "crud", "search", BULK_ROW, INGEST_ROW, INDEX_ROW):
+            line = row(md, "Throughput", suite)
+            self.assertTrue(line.endswith(" ⚠ |"), line)
+            self.assertEqual(line.count("⚠"), 1, line)
+            self.assertNotIn("**", line)  # a contended leg blocks the crown
+        self.assertTrue(row(md, "p95", "crud").endswith(" ⚠ |"))
+        for suite in ("prewarm", SQL_ROW):  # at the memory threshold and one below the growth one
+            self.assertNotIn("⚠", row(md, "Throughput", suite))
+        self.assertIn("load 9.0 · 23 containers · ⚠ contended (import: +10 containers; "
+                      "crud, search: 0 MB free; bulk-import: 0 MB free, +13 containers) |", md)
+        self.assertIn("less than 1,024 MB free at its start or end, 10 or more containers", md)
+
+    def test_unknown_host_readings_never_mark(self):
+        put_dir(self.root, "sqlite", leg_files("sqlite", **{"host-contention.txt": self.contention(
+            ("crud", "start", 5, "unknown"), ("crud", "end", "unknown", "unknown"),
+            ("search", "start", "unknown", 9000)) + "nonsense\n"}))
+        put_dir(self.root, "postgres", leg_files("postgres", **{"host-contention.txt": None}))
+        md = render(self.root, ["sqlite", "postgres"])
+        self.assertNotIn("⚠", md.split("### Errors")[0])
+        self.assertNotIn("contended (", md.split("### Leg health")[1])
 
     def test_import_row_units(self):
         put_dir(self.root, "sqlite", leg_files("sqlite", **{

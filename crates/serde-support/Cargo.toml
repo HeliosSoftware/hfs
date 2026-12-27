@@ -24,3 +24,4 @@ serde_json = "1.0"
 # can route every FHIR type through a single, type-erased `Deserializer` /
 # `Serializer` without every downstream crate having to depend on it directly.
 erased-serde = "0.4"
+stacker = "0.1"

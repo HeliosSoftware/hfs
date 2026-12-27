@@ -3036,8 +3036,8 @@ impl ConceptMapSummary {
 }
 
 /// Direction the operator submitted on the Translate tab. Governs which
-/// FHIR parameters the wire body carries and whether `reverse=true` is
-/// attached (hts-details.md §`$translate`).
+/// FHIR parameters the wire body carries: the source concept forward, the
+/// target concept (`targetCode`) in reverse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TranslateDirection {
     #[default]
@@ -3121,8 +3121,8 @@ impl MappingKind {
 ///
 /// The `mapping_value` string is the concrete `equivalence` / `relationship`
 /// value HTS returned (e.g. `equivalent`, `wider`, `related-to`, ...) —
-/// the template renders it as a compact code chip. `origin` is the
-/// `originMap` URI in forward mode and the `source` URI in reverse mode.
+/// the template renders it as a compact code chip. `origin` is the map the
+/// match came from: `originMap`, or the R4 `source`.
 #[derive(Clone, Debug, Default)]
 pub struct TranslateMatch {
     pub code: String,
@@ -3130,6 +3130,27 @@ pub struct TranslateMatch {
     pub display: Option<String>,
     pub mapping_value: Option<String>,
     pub origin: Option<String>,
+    /// The match's `sourceConcept`: the source side of the mapping.
+    pub source_code: Option<String>,
+    pub source_system: Option<String>,
+}
+
+impl TranslateMatch {
+    /// The row to show for a translation asked in `direction`. A match
+    /// states a mapping the way the map has it, `concept` being its target
+    /// side. Asked in reverse, the operator named that target, and the
+    /// answer is the source side (`sourceConcept`): it takes the row's code
+    /// and system. A response without `sourceConcept` is shown as it came.
+    fn answering(mut self, direction: TranslateDirection) -> Self {
+        if direction == TranslateDirection::Reverse
+            && let Some(code) = self.source_code.clone()
+        {
+            self.code = code;
+            self.system = self.source_system.clone().unwrap_or_default();
+            self.display = None;
+        }
+        self
+    }
 }
 
 /// Parsed shape of the `Parameters` response (§7.5). `raw_body` is the
@@ -3228,8 +3249,9 @@ impl UpstreamClient {
     /// Parameter emission:
     /// - Forward: `code` (valueCode), `system` (valueUri), optional
     ///   `display` (valueString).
-    /// - Reverse: `targetCode` (valueCode) plus `reverse=true` (valueBoolean)
-    ///   per hts-details.md §`$translate` "Explicit reverse mode".
+    /// - Reverse: `targetCode` (valueCode), which is what asks HTS for the
+    ///   concepts that map to it. `reverse` is not sent: it is an R4
+    ///   parameter that an R5 HTS refuses.
     /// - Both: optional `targetSystem` (valueUri), `source` (valueUri —
     ///   source ValueSet), `target` (valueUri — target ValueSet), `date`
     ///   (valueDateTime).
@@ -3255,7 +3277,6 @@ impl UpstreamClient {
                 }
             }
             TranslateDirection::Reverse => {
-                parameters.push(json!({"name": "reverse", "valueBoolean": true}));
                 if let Some(v) = params.target_code.as_deref().and_then(non_empty_str) {
                     parameters.push(json!({"name": "targetCode", "valueCode": v}));
                 }
@@ -3306,7 +3327,7 @@ impl UpstreamClient {
                         if out.mapping_kind == MappingKind::Unknown {
                             out.mapping_kind = kind;
                         }
-                        out.matches.push(mat);
+                        out.matches.push(mat.answering(params.direction));
                     }
                 }
                 _ => {}
@@ -3343,7 +3364,6 @@ impl UpstreamClient {
                 }
             }
             TranslateDirection::Reverse => {
-                parameters.push(json!({"name": "reverse", "valueBoolean": true}));
                 if let Some(v) = params.target_code.as_deref().and_then(non_empty_str) {
                     parameters.push(json!({"name": "targetCode", "valueCode": v}));
                 }
@@ -3390,7 +3410,7 @@ impl UpstreamClient {
                         if out.mapping_kind == MappingKind::Unknown {
                             out.mapping_kind = kind;
                         }
-                        out.matches.push(mat);
+                        out.matches.push(mat.answering(params.direction));
                     }
                 }
                 _ => {}
@@ -3449,38 +3469,30 @@ fn parse_translate_match(param: &Value) -> Option<(TranslateMatch, MappingKind)>
                     mat.display = display;
                 }
             }
-            // Forward mode: HTS attaches an `originMap` part. The backend emits
-            // it as **valueCanonical** (`crates/hts/src/operations/translate.rs`
-            // builds `{"name":"originMap","valueCanonical": canonical}`); an
-            // earlier revision here read only `valueUri`, so the Origin column
-            // was silently always empty against a real server. Accept the
-            // canonical spelling first and keep `valueUri` as a tolerant
-            // fallback for non-HTS upstreams.
-            "originMap" => {
+            // The map the match came from: `originMap` (valueCanonical). An
+            // R4 server names it `source` as well; that is read only when
+            // there is no `originMap`. `valueUri` is accepted for upstreams
+            // that type it so.
+            "originMap" | "source" => {
                 let mut v = value_obj_str(part, "valueCanonical").to_owned();
                 if v.is_empty() {
                     v = value_obj_str(part, "valueUri").to_owned();
                 }
-                if !v.is_empty() {
+                if !v.is_empty() && (name == "originMap" || mat.origin.is_none()) {
                     mat.origin = Some(v);
                 }
             }
-            // Reverse mode: HTS attaches a `source` part. The backend emits a
-            // **valueCoding** (`{"system":…,"code":…}`), not a bare URI, so read
-            // the coding's system and fall back to `valueUri` for tolerance.
-            "source" => {
-                let mut v = value_obj_str(part, "valueUri").to_owned();
-                if v.is_empty() {
-                    if let Some(c) = part.get("valueCoding").and_then(|c| c.as_object()) {
-                        v = c
-                            .get("system")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .to_owned();
-                    }
-                }
-                if !v.is_empty() && mat.origin.is_none() {
-                    mat.origin = Some(v);
+            "sourceConcept" => {
+                if let Some(coding) = part.get("valueCoding") {
+                    let text = |key: &str| {
+                        coding
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned)
+                    };
+                    mat.source_code = text("code");
+                    mat.source_system = text("system");
                 }
             }
             _ => {}
@@ -3523,10 +3535,13 @@ pub const HTS_UI_BATCH_FANOUT_CONCURRENCY: usize = 8;
 
 /// Input to `POST /ConceptMap/$closure` (design doc §7.6 Closure op).
 ///
-/// HTS's `$closure` accepts a `name` (required) plus repeatable `concept`
-/// Coding entries. The empty-concept case (just a `name`) is a legal
-/// initial-state seed — HTS returns an empty ConceptMap that the UI
-/// renders as a neutral state, not an error (§7.6.1 F6/F7 decision).
+/// HTS's `$closure` maintains a closure table it keeps under `name`
+/// (required). [`UpstreamClient::cm_closure`] sends the repeatable
+/// `concept` Coding entries with `reset`, so each call starts the table
+/// over and answers with the edges among exactly these codings. The
+/// empty-concept case (just a `name`) is a legal initial-state seed — HTS
+/// returns an empty ConceptMap that the UI renders as a neutral state,
+/// not an error (§7.6.1 F6/F7 decision).
 #[derive(Clone, Debug, Default)]
 pub struct ClosureParams {
     pub name: String,
@@ -3675,12 +3690,17 @@ pub struct VsValidateResult {
 impl UpstreamClient {
     /// `POST /ConceptMap/$closure` (design doc §7.6, ui-design-map §9).
     ///
+    /// HTS keeps the closure table between calls and refuses to add to one
+    /// that was not initialised, so the request carries `reset`: the table
+    /// is started over and the codings are added to it in one call.
+    ///
     /// The empty-`concept` case is a legal seed — HTS returns an empty
     /// ConceptMap with no groups, which the workbench renders neutrally
     /// (`is_empty_graph = true`) rather than as an error.
     pub async fn cm_closure(&self, params: &ClosureParams) -> Result<ClosureResult, UpstreamError> {
         let mut parameters: Vec<Value> = Vec::new();
         parameters.push(json!({"name": "name", "valueString": params.name}));
+        parameters.push(json!({"name": "reset", "valueBoolean": true}));
         for concept in &params.concepts {
             let system = concept.system.trim();
             let code = concept.code.trim();
@@ -3706,9 +3726,8 @@ impl UpstreamClient {
         let url = format!("{}/ConceptMap/$closure", self.base_url);
         let (raw, parsed) = self.post_parameters("cm-closure", &url, &body).await?;
 
-        // HTS wraps the ConceptMap in the classical `return.resource`
-        // slot; some builds return the map at the top level, so we
-        // accept both shapes.
+        // HTS returns the ConceptMap itself; builds before #4121 wrapped
+        // it in a `return.resource` slot, so we accept both shapes.
         let resource = iter_parameters(&parsed)
             .find(|(name, _)| *name == "return")
             .and_then(|(_, value_obj)| value_obj.get("resource").cloned())

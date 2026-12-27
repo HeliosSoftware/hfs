@@ -32,6 +32,8 @@ use crate::error::HtsError;
 use crate::state::{AppState, CacheEpoch, ValidateCodeHandlerCache};
 use crate::traits::{CodeSystemOperations, SupplementInfo, TerminologyBackend, ValueSetOperations};
 use crate::tx_resources::TxValueSets;
+
+use super::stored_expansion::Plan as StoredPlan;
 use crate::types::{ExpansionContains, ValidateCodeRequest, ValidateCodeResponse, ValidationIssue};
 
 use super::format::{fhir_respond, negotiate_format};
@@ -224,6 +226,13 @@ fn build_validate_response_inner(
                         *field = None;
                     }
                 }
+            }
+            // An inactive code is reported on the `code` parameter that
+            // carried it.
+            if issue.message_id.as_deref() == Some("INACTIVE_CONCEPT_FOUND")
+                && issue.expression.is_none()
+            {
+                issue.expression = Some("code".to_string());
             }
         }
     }
@@ -560,6 +569,7 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     expected_display: Option<&str>,
     supplements: &[SupplementInfo],
     lenient_display_validation: bool,
+    version_in_use: Option<&str>,
     resp: &mut ValidateCodeResponse,
 ) {
     // CodeSystem.language is the language of the primary `display` field.
@@ -584,19 +594,21 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     // This is what lets `display="ectenoot"` validate against a base CS with
     // no Dutch designation when a supplement provides one (IG
     // `extensions/validate-coding-good-supplement` fixtures).
+    let supplements = super::supplements::supplements_in_use(
+        backend,
+        ctx,
+        supplements,
+        system_url,
+        version_in_use,
+    )
+    .await;
     let supplement_designations: Vec<crate::traits::ConceptDesignation> = if supplements.is_empty()
     {
         Vec::new()
     } else {
         let supp_urls: Vec<String> = supplements
             .iter()
-            .map(|s| {
-                s.supplement_canonical
-                    .split('|')
-                    .next()
-                    .unwrap_or(&s.supplement_canonical)
-                    .to_string()
-            })
+            .map(|s| s.supplement_url().to_string())
             .collect();
         backend
             .supplement_designations(ctx, &supp_urls, &[code.to_string()])
@@ -655,7 +667,13 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
                 .iter()
                 .any(|(v, _)| v.eq_ignore_ascii_case(&desig.value))
         {
-            displays_for_lang.push((desig.value.clone(), desig.language.clone()));
+            // A supplement display or designation that has no language is a
+            // correct display in any language, so in the one asked for.
+            let language = desig
+                .language
+                .clone()
+                .or_else(|| first_requested_language(display_language));
+            displays_for_lang.push((desig.value.clone(), language));
         }
     }
 
@@ -913,17 +931,87 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     }
 }
 
+/// The codings of a CodeableConcept, other than the validated one, whose
+/// code is inactive in its code system: `(index in the concept, code)`.
+/// One lookup per code system the other codings name; a coding that repeats
+/// the validated one is not reported twice.
+async fn inactive_other_codings<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    codings: &[(String, String)],
+    validated_idx: usize,
+    validated: (&str, &str),
+) -> Vec<(usize, String)> {
+    let mut by_system: indexmap::IndexMap<&str, Vec<(usize, &str)>> = indexmap::IndexMap::new();
+    for (idx, (system, code)) in codings.iter().enumerate() {
+        if idx == validated_idx || (system.as_str(), code.as_str()) == validated {
+            continue;
+        }
+        by_system
+            .entry(system.as_str())
+            .or_default()
+            .push((idx, code.as_str()));
+    }
+    let mut inactive = Vec::new();
+    for (system, entries) in by_system {
+        let codes: Vec<String> = entries.iter().map(|(_, code)| code.to_string()).collect();
+        let Ok(flags) = backend.concept_expansion_flags(ctx, system, &codes).await else {
+            continue;
+        };
+        for (idx, code) in entries {
+            if flags.get(code).is_some_and(|f| f.inactive) {
+                inactive.push((idx, code.to_string()));
+            }
+        }
+    }
+    inactive.sort();
+    inactive
+}
+
+/// What the built-in properties say about a stored `CodeSystem.concept`
+/// entry, under the codes `declared` (the `CodeSystem.property` array) gives
+/// those properties. The same reading as `$expand` and the filters use.
+fn concept_known_values(
+    entry: &Value,
+    declared: Option<&Value>,
+) -> Option<crate::backends::known_properties::KnownValues> {
+    let properties = entry.get("property").and_then(Value::as_array)?;
+    let pairs: Vec<(&str, String)> = properties
+        .iter()
+        .filter_map(|p| {
+            let code = p.get("code").and_then(Value::as_str)?;
+            let value = p.as_object()?.iter().find_map(|(key, value)| {
+                key.strip_prefix("value")
+                    .filter(|rest| !rest.is_empty())
+                    .and(match value {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Bool(b) => Some(b.to_string()),
+                        _ => None,
+                    })
+            })?;
+            Some((code, value))
+        })
+        .collect();
+    Some(
+        crate::backends::known_properties::KnownPropertyCodes::from_declarations(declared)
+            .values(pairs.iter().map(|(code, value)| (*code, value.as_str()))),
+    )
+}
+
 /// Inspect the concept's stored `extension[]` and `designation[].extension[]`
 /// arrays for `structuredefinition-standards-status` markers. When the concept
 /// itself is marked `deprecated`/`withdrawn`, emit a `DEPRECATED_CONCEPT_FOUND`
 /// warning and surface the status as `resp.concept_status` (rendered as the
 /// top-level `status` parameter).  When a designation matching the supplied
 /// `expected_display` is marked deprecated/withdrawn, emit an
-/// `INACTIVE_DISPLAY_FOUND` warning and replace `resp.display` with the
-/// concept's primary display so the response advertises the still-valid name.
+/// `INACTIVE_DISPLAY_FOUND` issue that names the designation's status - an
+/// error, or a warning with `lenient-display-validation` - and replace
+/// `resp.display` with the concept's primary display so the response
+/// advertises the still-valid name.
 ///
 /// Drives the IG `extensions/validate-code-inactive` and
 /// `extensions/validate-code-inactive-display` fixtures.
+#[allow(clippy::too_many_arguments)]
 async fn apply_concept_extension_status<B: TerminologyBackend>(
     backend: &B,
     ctx: &TenantContext,
@@ -931,6 +1019,8 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
     code: &str,
     request_path: RequestPath,
     expected_display: Option<&str>,
+    lenient_display_validation: bool,
+    declared_properties: Option<&Value>,
     resp: &mut ValidateCodeResponse,
 ) {
     let entry_map = match backend
@@ -996,6 +1086,33 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
         }
     }
 
+    // (a2) The `deprecated` built-in property: a `deprecated` flag, or a
+    // `status` of `deprecated`, stated under whatever code the code system
+    // gives those properties. A deprecated code stays valid (it is not
+    // inactive), so this is a warning whatever the outcome of the
+    // validation. The `status` parameter says `deprecated` when that is the
+    // concept's status as `$expand` reports it: not for a concept that states
+    // another status, nor for one that the `inactive` flag makes inactive.
+    let already_deprecated = resp
+        .issues
+        .iter()
+        .any(|i| i.message_id.as_deref() == Some("DEPRECATED_CONCEPT_FOUND"));
+    let known = concept_known_values(entry, declared_properties);
+    if let Some(known) = known.filter(|known| known.deprecated && !already_deprecated) {
+        if resp.concept_status.is_none() && known.status.iter().any(|s| s == "deprecated") {
+            resp.concept_status = Some("deprecated".to_string());
+        }
+        resp.issues.push(ValidationIssue {
+            severity: "warning".into(),
+            fhir_code: "business-rule".into(),
+            tx_code: "code-comment".into(),
+            text: format!("The concept '{code}' is deprecated and its use should be reviewed"),
+            expression: None,
+            location: None,
+            message_id: Some("DEPRECATED_CONCEPT_FOUND".into()),
+        });
+    }
+
     // (b) Designation-level standards-status: only fires when the caller
     // supplied a `display` that matches one of the concept's designations,
     // AND that designation carries a deprecated/withdrawn status. The IG
@@ -1043,7 +1160,7 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
                 }
             }
         }
-        let Some(_status_code) = desig_status else {
+        let Some(status_code) = desig_status else {
             continue;
         };
         // Replace the response display with the concept's primary display so
@@ -1055,14 +1172,11 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
         // matched a known designation, just an inactive one.
         resp.issues.retain(|i| i.tx_code != "invalid-display");
         let valid_str = match primary_display.as_deref() {
-            Some(d) => format!("\"{d}\""),
+            Some(d) => format!("'{d}'"),
             None => "(none)".to_string(),
         };
-        // The IG fixture wording uses "(status = deprecated)" regardless of
-        // whether the designation is marked deprecated or withdrawn — the
-        // concept of "inactive display" subsumes both per the IG.
         let text = format!(
-            "'{expected}' is no longer considered a correct display for code '{code}' (status = deprecated). The correct display is one of {valid_str}."
+            "'{expected}' is no longer considered a correct display for code '{code}' (status = {status_code}). The correct display is {valid_str}"
         );
         let already = resp
             .issues
@@ -1077,19 +1191,26 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
                 ),
                 _ => ("Coding.display".to_string(), "Coding.display".to_string()),
             };
+            // A display that is no longer correct is a wrong display: an
+            // error, unless the caller asked for lenient display validation,
+            // which makes it a warning.
+            let severity = if lenient_display_validation {
+                "warning"
+            } else {
+                "error"
+            };
             resp.issues.push(ValidationIssue {
-                severity: "warning".into(),
+                severity: severity.into(),
                 fhir_code: "invalid".into(),
                 tx_code: "display-comment".into(),
-                text,
+                text: text.clone(),
                 expression: Some(expr_path),
                 location: Some(loc_path),
                 message_id: Some("INACTIVE_DISPLAY_FOUND".into()),
             });
         }
-        // Mark result=true so the response is "validated with warnings".
-        resp.result = true;
-        resp.message = None;
+        resp.result = lenient_display_validation;
+        resp.message = Some(text);
         break;
     }
 }
@@ -1339,7 +1460,15 @@ async fn build_validate_response_async<B: TerminologyBackend>(
             } else {
                 false
             };
-        if sys_matches_vs_include {
+        // `CodeSystem/$validate-code` has already reported the unknown system
+        // (`finish_code_system_answer`).
+        let reported = value_set_url.is_none()
+            && resp.caused_by_unknown_system.as_deref() == effective_system
+            && resp
+                .issues
+                .iter()
+                .any(|i| i.message_id.as_deref() == Some("UNKNOWN_CODESYSTEM"));
+        if sys_matches_vs_include || reported {
             // Only set caused_by when nothing else has claimed it — version
             // mismatch detection (`detect_cs_version_mismatch`) sets this on
             // CSes that exist at *some* version but not the requested one,
@@ -1470,6 +1599,7 @@ async fn build_validate_response_async<B: TerminologyBackend>(
             expected_display,
             supplements,
             lenient_display_validation,
+            version.as_deref(),
             &mut resp,
         )
         .await;
@@ -1487,6 +1617,8 @@ async fn build_validate_response_async<B: TerminologyBackend>(
             cd,
             request_path,
             expected_display,
+            lenient_display_validation,
+            cs_resource.as_ref().and_then(|cs| cs.get("property")),
             &mut resp,
         )
         .await;
@@ -1764,6 +1896,16 @@ fn status_message_id(status: &str) -> &'static str {
     }
 }
 
+/// The first language of a `displayLanguage` value, which may be a
+/// comma-separated list.
+fn first_requested_language(display_language: Option<&str>) -> Option<String> {
+    display_language?
+        .split(',')
+        .map(str::trim)
+        .find(|part| !part.is_empty())
+        .map(str::to_string)
+}
+
 /// Resolve every `useSupplement` request param against the backend.
 ///
 /// For each supplement URL provided by the caller:
@@ -1804,7 +1946,7 @@ async fn resolve_supplements<B: TerminologyBackend>(
             }
         };
         if let Some(target) = expected_target {
-            if info.target_url != target {
+            if !info.targets(target) {
                 return Err(HtsError::NotFound(format!(
                     "Required supplement not found: {bare}"
                 )));
@@ -1833,13 +1975,7 @@ async fn display_matches_supplement<B: TerminologyBackend>(
     }
     let supp_urls: Vec<String> = supplements
         .iter()
-        .map(|s| {
-            s.supplement_canonical
-                .split('|')
-                .next()
-                .unwrap_or(&s.supplement_canonical)
-                .to_string()
-        })
+        .map(|s| s.supplement_url().to_string())
         .collect();
     let codes = vec![code.to_string()];
     let designs = match backend
@@ -1849,7 +1985,7 @@ async fn display_matches_supplement<B: TerminologyBackend>(
         Ok(d) => d,
         Err(_) => return false,
     };
-    let _ = system_url; // supplements are already filtered by their own URL list
+    let _ = system_url; // the caller passes the supplements in use for this system
     if let Some(list) = designs.get(code) {
         for d in list {
             if d.value.eq_ignore_ascii_case(expected) {
@@ -1886,12 +2022,25 @@ async fn rescue_via_supplements<B: TerminologyBackend>(
     expected_display: Option<&str>,
     resp: &mut ValidateCodeResponse,
 ) {
-    if supplements.is_empty() || resp.result {
+    if resp.result {
         return;
     }
     let Some(expected) = expected_display else {
         return;
     };
+    // The referenced supplements that apply to this code system, and the
+    // global ones, which apply without being referenced.
+    let supplements = &super::supplements::supplements_in_use(
+        backend,
+        ctx,
+        supplements,
+        system_url,
+        resp.cs_version.as_deref(),
+    )
+    .await;
+    if supplements.is_empty() {
+        return;
+    }
     // Heuristic: only "rescue" display-mismatch failures, not
     // code-not-in-VS or unknown-code rejections. The backend's display
     // mismatch message starts with one of:
@@ -2242,6 +2391,7 @@ pub(crate) async fn process_validate_code<B: TerminologyBackend>(
     mut params: Vec<Value>,
 ) -> Result<Value, HtsError> {
     super::params::ensure_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(state, &params).await?;
     // `url=X|V` (or the `system` alias) is validated as `X` + `version=V`
     // (#2122). Done before the cache key so both spellings share one entry.
     split_versioned_canonical(&mut params, "url", "version");
@@ -2379,6 +2529,11 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             default_value_set_versions: std::collections::HashMap::new(),
         };
         let mut resp = CodeSystemOperations::validate_code(state.backend(), &ctx, req).await?;
+        super::supplements::check_supplement_versions(
+            &supplements,
+            &system,
+            resp.cs_version.as_deref(),
+        )?;
         rescue_via_supplements(
             state.backend(),
             &ctx,
@@ -2386,6 +2541,15 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             &system,
             &code,
             display.as_deref(),
+            &mut resp,
+        )
+        .await;
+        finish_code_system_answer(
+            state.backend(),
+            &ctx,
+            &system,
+            &code,
+            RequestPath::BareCode,
             &mut resp,
         )
         .await;
@@ -2462,6 +2626,11 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             default_value_set_versions: std::collections::HashMap::new(),
         };
         let mut resp = CodeSystemOperations::validate_code(state.backend(), &ctx, req).await?;
+        super::supplements::check_supplement_versions(
+            &supplements,
+            &system,
+            resp.cs_version.as_deref(),
+        )?;
         rescue_via_supplements(
             state.backend(),
             &ctx,
@@ -2469,6 +2638,15 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             &system,
             &code,
             display.as_deref(),
+            &mut resp,
+        )
+        .await;
+        finish_code_system_answer(
+            state.backend(),
+            &ctx,
+            &system,
+            &code,
+            RequestPath::Coding,
             &mut resp,
         )
         .await;
@@ -2591,11 +2769,129 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
         ));
     }
 
-    Err(HtsError::InvalidRequest(
-        "Must provide one of: code, coding (valueCoding), or \
-         codeableConcept (valueCodeableConcept)"
-            .into(),
-    ))
+    Err(HtsError::InvalidData(NO_CODE_FOR_CODE_SYSTEM.into()))
+}
+
+/// What `CodeSystem/$validate-code` of one `code` or `coding` adds to the
+/// answer of the backend, whichever backend it is:
+///
+/// * a code system the server does not know is reported once, as
+///   `UNKNOWN_CODESYSTEM` on the element that names it, and the answer carries
+///   `x-caused-by-unknown-system`;
+/// * a concept that is inactive is reported as such (`inactive`, and the
+///   `INACTIVE_CONCEPT_FOUND` warning on the element that was validated), as
+///   `ValueSet/$validate-code` reports it.
+async fn finish_code_system_answer<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    system: &str,
+    code: &str,
+    path: RequestPath,
+    resp: &mut ValidateCodeResponse,
+) {
+    let is = |issue: &ValidationIssue, id: &str| issue.message_id.as_deref() == Some(id);
+
+    if !resp.result
+        && resp.caused_by_unknown_system.is_none()
+        && resp.issues.iter().any(|i| is(i, "UNKNOWN_CODESYSTEM"))
+        && !canonical_is_stored(backend, ctx, system).await
+    {
+        let element = match path {
+            RequestPath::BareCode => "system",
+            _ => "Coding.system",
+        };
+        resp.issues.retain(|i| !is(i, "UNKNOWN_CODESYSTEM"));
+        resp.issues.push(ValidationIssue {
+            severity: "error".into(),
+            fhir_code: "not-found".into(),
+            tx_code: "not-found".into(),
+            text: format!(
+                "A definition for CodeSystem '{system}' could not be found, so the code cannot be validated"
+            ),
+            expression: Some(element.into()),
+            location: Some(element.into()),
+            message_id: Some("UNKNOWN_CODESYSTEM".into()),
+        });
+        resp.caused_by_unknown_system = Some(system.to_string());
+        return;
+    }
+
+    // A code or a version the code system does not have matched no concept,
+    // so there is nothing to look up.
+    if resp.issues.iter().any(|i| {
+        i.severity == "error" && matches!(i.tx_code.as_str(), "invalid-code" | "not-found")
+    }) {
+        return;
+    }
+    // A backend that looked the flag up itself says so either way; the
+    // others are asked. The code the backend matched may differ from the one
+    // given by case.
+    let matched = resp
+        .normalized_code
+        .clone()
+        .unwrap_or_else(|| code.to_string());
+    let inactive = match resp.inactive {
+        Some(inactive) => inactive,
+        None => CodeSystemOperations::concept_expansion_flags(
+            backend,
+            ctx,
+            system,
+            std::slice::from_ref(&matched),
+        )
+        .await
+        .ok()
+        .and_then(|flags| flags.get(&matched).map(|f| f.inactive))
+        .unwrap_or(false),
+    };
+    if !inactive {
+        return;
+    }
+    resp.inactive = Some(true);
+    let element = match path {
+        RequestPath::BareCode => "code",
+        _ => "Coding",
+    };
+    match resp
+        .issues
+        .iter_mut()
+        .find(|i| is(i, "INACTIVE_CONCEPT_FOUND"))
+    {
+        Some(issue) => {
+            issue.expression = Some(element.into());
+            issue.location = Some(element.into());
+        }
+        None => resp.issues.push(ValidationIssue {
+            severity: "warning".into(),
+            fhir_code: "business-rule".into(),
+            tx_code: "code-comment".into(),
+            text: format!(
+                "The concept '{matched}' has a status of inactive and its use should be reviewed"
+            ),
+            expression: Some(element.into()),
+            location: Some(element.into()),
+            message_id: Some("INACTIVE_CONCEPT_FOUND".into()),
+        }),
+    }
+}
+
+/// Whether `url` is the canonical of a stored CodeSystem or ValueSet.
+async fn canonical_is_stored<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    url: &str,
+) -> bool {
+    let query = || crate::types::ResourceSearchQuery {
+        url: Some(url.to_string()),
+        count: Some(1),
+        ..Default::default()
+    };
+    let code_system = CodeSystemOperations::search(backend, ctx, query())
+        .await
+        .is_ok_and(|hits| !hits.is_empty());
+    code_system
+        || ValueSetOperations::search(backend, ctx, query())
+            .await
+            .is_ok_and(|hits| !hits.is_empty())
 }
 
 /// POST /CodeSystem/$validate-code
@@ -3690,6 +3986,11 @@ pub(crate) struct InlineValueSet {
     resource: Value,
     /// Set when the ValueSet is the BCP-13 one, which is not expanded.
     mimetypes_url: Option<String>,
+    /// The `tx-resource`s of the request, which the imports of the value set
+    /// may name. They decide whether its compose can be used.
+    tx_resources: Vec<Value>,
+    /// The `default-valueset-version` pins of the request.
+    default_value_set_versions: Vec<(String, String)>,
     expansion: tokio::sync::OnceCell<Result<InlineExpansion, HtsError>>,
 }
 
@@ -3699,9 +4000,19 @@ struct InlineExpansion {
     /// For each code, the systems that have it and the position in `contains`
     /// of the first entry of each, in order.
     by_code: HashMap<String, Vec<(String, usize)>>,
+    /// Set when the codes are those of stored expansions (`ValueSet.expansion`)
+    /// and not of the compose; see [`super::stored_expansion`].
+    stored: Option<StoredPlan>,
 }
 
 impl InlineExpansion {
+    /// The codes of the stored expansions `plan` answers from.
+    fn from_stored(plan: StoredPlan) -> Self {
+        let mut expansion = Self::new(plan.codes());
+        expansion.stored = Some(plan);
+        expansion
+    }
+
     fn new(contains: Vec<ExpansionContains>) -> Self {
         let mut by_code: HashMap<String, Vec<(String, usize)>> = HashMap::new();
         for (index, entry) in contains.iter().enumerate() {
@@ -3710,7 +4021,11 @@ impl InlineExpansion {
                 systems.push((entry.system.clone(), index));
             }
         }
-        Self { contains, by_code }
+        Self {
+            contains,
+            by_code,
+            stored: None,
+        }
     }
 
     /// The first entry with `code`, in `system` when one is given.
@@ -3735,8 +4050,34 @@ impl InlineValueSet {
         Self {
             resource,
             mimetypes_url,
+            tx_resources: Vec::new(),
+            default_value_set_versions: Vec::new(),
             expansion: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// The value set `resource` of the request `params`: what the request
+    /// supplies beside it (`tx-resource`, `default-valueset-version`) is
+    /// what `$expand` of the same body resolves its imports with.
+    pub(crate) fn for_request(resource: Value, params: &[Value]) -> Self {
+        Self {
+            tx_resources: super::params::collect_resource_params(params, "tx-resource"),
+            default_value_set_versions: collect_canonical_params(
+                params,
+                "default-valueset-version",
+            ),
+            ..Self::new(resource)
+        }
+    }
+
+    /// A value set that `plan` answers from stored expansions.
+    fn answered_from_stored(resource: Value, plan: StoredPlan) -> Self {
+        let value_set = Self::new(resource);
+        value_set
+            .expansion
+            .set(Ok(InlineExpansion::from_stored(plan)))
+            .unwrap_or_else(|_| unreachable!("the cell was just created"));
+        value_set
     }
 
     /// Name for messages. The inline VS is anonymous (no top-level `url`) in
@@ -3762,6 +4103,20 @@ impl InlineValueSet {
     ) -> Result<&InlineExpansion, HtsError> {
         self.expansion
             .get_or_try_init(|| async {
+                // A value set whose compose cannot be used is answered from
+                // the expansion it carries, not from an empty compose.
+                let scope = super::stored_expansion::Scope::with_pins(
+                    self.default_value_set_versions.clone(),
+                    &self.tx_resources,
+                );
+                match StoredPlan::of(state.backend(), &self.resource, &scope).await {
+                    Ok(Some(plan)) => return Ok(Ok(InlineExpansion::from_stored(plan))),
+                    Ok(None) => {}
+                    Err(
+                        e @ (HtsError::StorageError(_) | HtsError::Internal(_) | HtsError::Busy(_)),
+                    ) => return Err(e),
+                    Err(e) => return Ok(Err(e)),
+                }
                 let request = crate::types::ExpandRequest {
                     url: None,
                     value_set_version: None,
@@ -3770,6 +4125,8 @@ impl InlineValueSet {
                     filter: None,
                     count: None,
                     offset: None,
+                    active_only: false,
+                    exclude_not_for_ui: false,
                     max_expansion_size: Some(state.max_expansion_size),
                     persisted_expansion_limit: Some(state.max_expansion_size),
                     date: None,
@@ -3873,11 +4230,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 })
                 .collect()
         } else {
-            return Err(HtsError::InvalidRequest(
-                "Must provide one of: code, coding (valueCoding), or codeableConcept \
-                 (valueCodeableConcept)"
-                    .into(),
-            ));
+            return Err(HtsError::InvalidData(NO_CODE_FOR_VALUE_SET.into()));
         };
 
     // Determine the request path so issue locations / parameter echoes match
@@ -3973,8 +4326,21 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
         }
     }
 
-    let vs_label = value_set.label();
     let expansion = value_set.expansion(state, &ctx).await?;
+    // Codes of a stored expansion: it has to be one made the way this request
+    // asks, as far as that decides membership.
+    let answered_from_stored = expansion.stored.is_some();
+    if let Some(plan) = &expansion.stored {
+        plan.check_validation(params)?;
+    }
+    let stored_label =
+        answered_from_stored.then(|| super::stored_expansion::value_set_label(&value_set.resource));
+    let vs_label = stored_label.as_deref().unwrap_or_else(|| value_set.label());
+    let tx_resources = if answered_from_stored {
+        collect_resource_params(params, "tx-resource")
+    } else {
+        Vec::new()
+    };
 
     // Try each coding attempt (first-to-last for CodeableConcept) until one
     // is found in the inline VS expansion.
@@ -4013,13 +4379,28 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 lenient_display_validation: None,
                 default_value_set_versions: std::collections::HashMap::new(),
             };
-            let mut cs_resp = CodeSystemOperations::validate_code(state.backend(), &ctx, cs_req)
-                .await
-                .unwrap_or_else(|_| ValidateCodeResponse {
-                    result: true,
-                    display: concept.display.clone(),
-                    ..Default::default()
-                });
+            // A stored expansion can hold codes of a code system this server
+            // does not have: the code is in the value set all the same, and
+            // there is no code system to check its display against.
+            let code_system_known = !answered_from_stored
+                || CodeSystemOperations::code_system_exists(state.backend(), &ctx, &concept.system)
+                    .await
+                    .unwrap_or(false);
+            let from_entry = || ValidateCodeResponse {
+                result: true,
+                display: concept.display.clone(),
+                ..Default::default()
+            };
+            let mut cs_resp = if code_system_known {
+                CodeSystemOperations::validate_code(state.backend(), &ctx, cs_req)
+                    .await
+                    .unwrap_or_else(|_| from_entry())
+            } else {
+                from_entry()
+            };
+            if answered_from_stored && cs_resp.cs_version.is_none() {
+                cs_resp.cs_version = concept.version.clone();
+            }
             // Prefer the expansion-supplied display (already language-resolved
             // by the backend) when the CS lookup didn't return one.
             if cs_resp.display.is_none() {
@@ -4045,7 +4426,8 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             .await
             .ok()
             .unwrap_or_default();
-            let is_inactive = flags_map.get(&in_code).map(|f| f.inactive).unwrap_or(false);
+            let is_inactive = flags_map.get(&in_code).map(|f| f.inactive).unwrap_or(false)
+                || (answered_from_stored && concept.inactive == Some(true));
             if is_inactive {
                 cs_resp.inactive = Some(true);
                 // Generic INACTIVE_CONCEPT_FOUND warning. Mirrors the SQLite
@@ -4080,6 +4462,46 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             // surface as issues, not as a hard membership failure.
             let has_error = cs_resp.issues.iter().any(|i| i.severity == "error");
             cs_resp.result = !has_error;
+            if answered_from_stored {
+                // `activeOnly` is applied to a stored expansion: an inactive
+                // code of it is not in the value set then.
+                apply_active_only_inactive(
+                    find_str_param(params, "activeOnly").is_some_and(|v| v == "true"),
+                    &mut cs_resp,
+                    &in_code,
+                    &concept.system,
+                    value_set.label(),
+                    value_set.resource.get("version").and_then(|v| v.as_str()),
+                );
+            }
+            // A code system this server does not have, but the request
+            // supplies: it is not an unknown one.
+            let supplied = (!code_system_known)
+                .then(|| {
+                    super::stored_expansion::supplied_code_system(
+                        &tx_resources,
+                        &concept.system,
+                        concept.version.as_deref(),
+                    )
+                })
+                .flatten();
+            if let Some(code_system) = supplied {
+                if let Some(display) =
+                    super::stored_expansion::supplied_display(code_system, &in_code)
+                {
+                    cs_resp.display = Some(display);
+                }
+                let version = cs_resp.cs_version.clone();
+                return Ok(build_validate_response(
+                    cs_resp,
+                    Some(&in_code),
+                    resolved_system.as_deref(),
+                    version.as_deref(),
+                    cc_value.as_ref(),
+                    None,
+                    req_path,
+                ));
+            }
             let value = build_validate_response_async(
                 state.backend(),
                 &ctx,
@@ -4203,6 +4625,37 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
         }
     }
 
+    // The code is not in a stored expansion, and its code system is one the
+    // request supplies: the code system is not unknown, so the answer is only
+    // that the code is not in the value set.
+    if let (true, Some(system)) = (answered_from_stored, resolved_system.as_deref()) {
+        let known = CodeSystemOperations::code_system_exists(state.backend(), &ctx, system)
+            .await
+            .unwrap_or(false);
+        let supplied = (!known)
+            .then(|| super::stored_expansion::supplied_code_system(&tx_resources, system, None))
+            .flatten();
+        if let Some(code_system) = supplied {
+            let version = code_system.get("version").and_then(|v| v.as_str());
+            let resp = ValidateCodeResponse {
+                result: false,
+                display: super::stored_expansion::supplied_display(code_system, &in_code),
+                system: resolved_system.clone(),
+                issues,
+                ..Default::default()
+            };
+            return Ok(build_validate_response(
+                resp,
+                Some(&in_code),
+                Some(system),
+                version,
+                None,
+                None,
+                req_path,
+            ));
+        }
+    }
+
     let resp = ValidateCodeResponse {
         result: false,
         message: None,
@@ -4258,6 +4711,7 @@ async fn process_vs_validate_code_selected<B: TerminologyBackend>(
     instance: Option<&Value>,
 ) -> Result<Value, HtsError> {
     super::params::ensure_value_set_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(state, &params).await?;
     // ── Handler-level response cache (VS path) ───────────────────────────────
     // The VS validate-code handler is dominated by pre-call helpers that hit
     // the DB even when no work is needed:
@@ -4414,7 +4868,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                     return Ok(unresolved_import_response(&params, &unresolved));
                 }
             }
-            let value_set = InlineValueSet::new(vs_resource);
+            let value_set = InlineValueSet::for_request(vs_resource, &params);
             return process_inline_vs_validate_code(state, &params, &value_set).await;
         }
     }
@@ -4425,6 +4879,19 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
     })?;
 
     let ctx = TenantContext::system();
+
+    // A value set whose compose cannot be used is answered from the expansion
+    // it carries (and so is one that imports such a value set): its codes are
+    // those of the stored expansion, validated like an inline value set's.
+    if !is_implicit_fhir_vs_url(&url) {
+        let answered =
+            super::stored_expansion::for_validation(state.backend(), &params, &url, instance)
+                .await?;
+        if let Some((resource, plan)) = answered {
+            let value_set = InlineValueSet::answered_from_stored(resource, plan);
+            return process_inline_vs_validate_code(state, &params, &value_set).await;
+        }
+    }
 
     // tx-resource fallback for URL-based requests: when the backend has NO
     // stored ValueSet for this URL but the caller supplied one as a
@@ -4496,8 +4963,12 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 {
                     return Ok(unresolved_import_response(&params, &unresolved_vs_url));
                 }
-                return process_inline_vs_validate_code(state, &params, &InlineValueSet::new(vs))
-                    .await;
+                return process_inline_vs_validate_code(
+                    state,
+                    &params,
+                    &InlineValueSet::for_request(vs, &params),
+                )
+                .await;
             }
         }
     }
@@ -5834,6 +6305,42 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 }
                 let has_bad_codings = !accumulated_issues.is_empty();
                 let mut hybrid_resp = resp.clone();
+                // An inactive coding is reported on that coding: the one
+                // that was validated at its own index, and every other
+                // inactive coding of the concept at its index too (the IG
+                // `inactive-4-validate` / `inactive-5-validate` cases).
+                let coding_path = |index: usize| format!("CodeableConcept.coding[{index}]");
+                for issue in &mut hybrid_resp.issues {
+                    if issue.message_id.as_deref() == Some("INACTIVE_CONCEPT_FOUND")
+                        && issue.expression.as_deref() == Some("Coding")
+                    {
+                        issue.expression = Some(coding_path(success_idx));
+                        issue.location = Some(coding_path(success_idx));
+                    }
+                }
+                if codings.len() > 1 {
+                    let inactive_others = inactive_other_codings(
+                        state.backend(),
+                        &ctx,
+                        &codings,
+                        success_idx,
+                        (system.as_str(), code.as_str()),
+                    )
+                    .await;
+                    for (other_idx, other_code) in inactive_others {
+                        hybrid_resp.issues.push(ValidationIssue {
+                            severity: "warning".into(),
+                            fhir_code: "business-rule".into(),
+                            tx_code: "code-comment".into(),
+                            text: format!(
+                                "The concept '{other_code}' has a status of inactive and its use should be reviewed"
+                            ),
+                            expression: Some(coding_path(other_idx)),
+                            location: Some(coding_path(other_idx)),
+                            message_id: Some("INACTIVE_CONCEPT_FOUND".into()),
+                        });
+                    }
+                }
                 if has_bad_codings {
                     hybrid_resp.result = false;
                     hybrid_resp.issues.extend(accumulated_issues);
@@ -6234,12 +6741,20 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         return Ok(value);
     }
 
-    Err(HtsError::InvalidRequest(
-        "Must provide one of: code, coding (valueCoding), or \
-         codeableConcept (valueCodeableConcept)"
-            .into(),
-    ))
+    Err(HtsError::InvalidData(NO_CODE_FOR_VALUE_SET.into()))
 }
+
+/// What `CodeSystem/$validate-code` answers when the request names nothing to
+/// validate. The wording is the one the tx-ecosystem tests give for
+/// tx.fhir.org.
+const NO_CODE_FOR_CODE_SYSTEM: &str =
+    "Unable to find code to validate (looked for coding | codeableConcept | code in parameters)";
+
+/// What `ValueSet/$validate-code` answers when the request names nothing to
+/// validate. `batch/batch-validate-bad` of the tx-ecosystem tests compares
+/// this text.
+const NO_CODE_FOR_VALUE_SET: &str = "Unable to find code to validate \
+     (looked for coding | codeableConcept | code+system | code+inferSystem in parameters)";
 
 /// Sentinel marker prepended to a [`HtsError::VsInvalid`] when a
 /// validate-code request fails because `displayLanguage` is not a
@@ -6288,6 +6803,11 @@ fn is_well_formed_display_language(lang: &str) -> bool {
 /// language2 fixtures expect.  Returns `None` when `err` is unrelated.
 fn invalid_display_language_response(err: &HtsError) -> Option<Response> {
     use axum::response::IntoResponse;
+    invalid_display_language_outcome(err).map(|(status, body)| (status, Json(body)).into_response())
+}
+
+/// The status and body of [`invalid_display_language_response`].
+fn invalid_display_language_outcome(err: &HtsError) -> Option<(StatusCode, Value)> {
     let HtsError::VsInvalid(msg) = err else {
         return None;
     };
@@ -6310,7 +6830,22 @@ fn invalid_display_language_response(err: &HtsError) -> Option<Response> {
             }
         }]
     });
-    Some((StatusCode::BAD_REQUEST, Json(body)).into_response())
+    Some((StatusCode::BAD_REQUEST, body))
+}
+
+/// The OperationOutcome `CodeSystem/$validate-code` answers when it fails
+/// with `err`, and the status it answers it with.
+pub(crate) fn cs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
+    invalid_display_language_outcome(err)
+        .unwrap_or_else(|| (err.status_code(), err.operation_outcome()))
+}
+
+/// The OperationOutcome `ValueSet/$validate-code` answers when it fails with
+/// `err`, and the status it answers it with.
+pub(crate) fn vs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
+    invalid_display_language_outcome(err)
+        .or_else(|| vs_cyclic_validate_outcome(err))
+        .unwrap_or_else(|| (err.status_code(), err.operation_outcome()))
 }
 
 /// Build a `code: "processing"` cycle-detection OperationOutcome for
@@ -6321,6 +6856,11 @@ fn invalid_display_language_response(err: &HtsError) -> Option<Response> {
 /// [`IntoResponse`] path.
 fn vs_cyclic_validate_response(err: &HtsError) -> Option<Response> {
     use axum::response::IntoResponse;
+    vs_cyclic_validate_outcome(err).map(|(status, body)| (status, Json(body)).into_response())
+}
+
+/// The status and body of [`vs_cyclic_validate_response`].
+fn vs_cyclic_validate_outcome(err: &HtsError) -> Option<(StatusCode, Value)> {
     let HtsError::VsInvalid(msg) = err else {
         return None;
     };
@@ -6346,7 +6886,7 @@ fn vs_cyclic_validate_response(err: &HtsError) -> Option<Response> {
             "diagnostics": msg
         }]
     });
-    Some((StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response())
+    Some((StatusCode::UNPROCESSABLE_ENTITY, body))
 }
 
 /// POST /ValueSet/$validate-code
@@ -6441,9 +6981,7 @@ pub async fn vs_validate_by_id_post<B: TerminologyBackend>(
         .resource_by_id("ValueSet", &id)?
         .ok_or_else(|| HtsError::NotFound(format!("ValueSet/{id}")))?;
 
-    let raw_params = body
-        .and_then(|Json(v)| extract_parameter_array(&v).ok())
-        .unwrap_or_default();
+    let raw_params = super::params::optional_parameter_array(body.as_ref().map(|Json(v)| v))?;
     let mut params = instance_validate_params(raw_params, &instance)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(

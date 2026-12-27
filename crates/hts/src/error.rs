@@ -12,7 +12,9 @@
 //! | [`NotFound`] | 404 | `not-found` | `not-found` |
 //! | [`Gone`] | 410 | `deleted` | `not-found` |
 //! | [`NotSupported`] | 501 | `not-supported` | `not-supported` |
+//! | [`ParameterNotSupported`] | 400 | `not-supported` | `not-supported` |
 //! | [`InvalidRequest`] | 400 | `invalid` | `invalid` |
+//! | [`InvalidData`] | 400 | `invalid` | `invalid-data` |
 //! | [`VsInvalid`] | 400 | `invalid` | `vs-invalid` |
 //! | [`Internal`] | 500 | `exception` | `exception` |
 //! | [`StorageError`] | 500 | `exception` | `exception` |
@@ -20,11 +22,15 @@
 //! | [`PreconditionFailed`] | 412 | `conflict` | `conflict` |
 //! | [`TooCostly`] | 422 | `too-costly` | `too-costly` |
 //! | [`Busy`] | 503 | `throttled` | `throttled` |
+//! | [`UnknownModifier`] | 422 | `business-rule` | `vs-invalid` (ValueSet modifier extension) or none |
+//! | [`StoredExpansionRefused`] | 400 | `not-supported` | `vs-invalid` |
 //!
 //! [`NotFound`]: HtsError::NotFound
 //! [`Gone`]: HtsError::Gone
 //! [`NotSupported`]: HtsError::NotSupported
+//! [`ParameterNotSupported`]: HtsError::ParameterNotSupported
 //! [`InvalidRequest`]: HtsError::InvalidRequest
+//! [`InvalidData`]: HtsError::InvalidData
 //! [`VsInvalid`]: HtsError::VsInvalid
 //! [`Internal`]: HtsError::Internal
 //! [`StorageError`]: HtsError::StorageError
@@ -32,6 +38,8 @@
 //! [`PreconditionFailed`]: HtsError::PreconditionFailed
 //! [`TooCostly`]: HtsError::TooCostly
 //! [`Busy`]: HtsError::Busy
+//! [`UnknownModifier`]: HtsError::UnknownModifier
+//! [`StoredExpansionRefused`]: HtsError::StoredExpansionRefused
 
 use axum::{
     Json,
@@ -67,10 +75,25 @@ pub enum HtsError {
     #[error("Operation not supported: {0}")]
     NotSupported(String),
 
+    /// The request uses a parameter that the FHIR version this server speaks
+    /// does not define for the operation (`reverse` on an R5
+    /// `ConceptMap/$translate`). The request is at fault, not the server, so
+    /// unlike [`HtsError::NotSupported`] this maps to HTTP 400; the FHIR
+    /// issue code is `not-supported` all the same.
+    #[error("Parameter not supported: {0}")]
+    ParameterNotSupported(String),
+
     /// The request body or parameters are malformed, missing required fields,
     /// or violate FHIR operation constraints.  Maps to HTTP 400.
     #[error("Invalid request: {0}")]
     InvalidRequest(String),
+
+    /// The request is well formed but does not carry the data the operation
+    /// works on — for example a `$validate-code` with no `code`, `coding` or
+    /// `codeableConcept`.  Maps to HTTP 400 with FHIR issue code `invalid`
+    /// and a `tx-issue-type=invalid-data` coding.
+    #[error("Invalid data: {0}")]
+    InvalidData(String),
 
     /// A ValueSet definition is itself invalid — for example a compose filter
     /// that omits the required `value`, names an unknown operator, or supplies
@@ -111,6 +134,28 @@ pub enum HtsError {
     /// `Retry-After` header and FHIR issue code `throttled`.
     #[error("Server busy: {0}")]
     Busy(String),
+
+    /// The operation would use a resource that carries a modifier extension
+    /// or implicit rules this server does not understand (see
+    /// [`crate::modifiers`]). Carries the finding and its message. Maps to
+    /// HTTP 422 with FHIR issue code `business-rule`.
+    #[error("{1}")]
+    UnknownModifier(Box<crate::modifiers::Refusal>, String),
+
+    /// A ValueSet can only be answered from the expansion stored in it
+    /// (`ValueSet.expansion`), and that expansion was not made the way this
+    /// request asks: another display language, a property or designation it
+    /// does not have, another code system version, or only part of an
+    /// expansion. Maps to HTTP 400 with FHIR issue code `not-supported`, a
+    /// `tx-issue-type=vs-invalid` coding and `message_id` as the
+    /// `operationoutcome-message-id` extension.
+    #[error("{message}")]
+    StoredExpansionRefused {
+        /// One of the `VALUESET_STORED_EXPANSION_*` message ids.
+        message_id: &'static str,
+        /// The text of the issue.
+        message: String,
+    },
 }
 
 /// The text a response carries in place of the message of an
@@ -138,12 +183,16 @@ impl HtsError {
             HtsError::NotFound(msg)
             | HtsError::Gone(msg)
             | HtsError::NotSupported(msg)
+            | HtsError::ParameterNotSupported(msg)
             | HtsError::InvalidRequest(msg)
+            | HtsError::InvalidData(msg)
             | HtsError::VsInvalid(msg)
             | HtsError::Conflict(msg)
             | HtsError::PreconditionFailed(msg)
             | HtsError::TooCostly(msg)
-            | HtsError::Busy(msg) => msg,
+            | HtsError::Busy(msg)
+            | HtsError::UnknownModifier(_, msg) => msg,
+            HtsError::StoredExpansionRefused { message, .. } => message,
         }
     }
 
@@ -173,19 +222,70 @@ impl HtsError {
     }
 }
 
-/// Converts an [`HtsError`] into an Axum HTTP response.
-///
-/// The response body is always a FHIR `OperationOutcome` JSON object with a
-/// single issue entry whose `diagnostics` field carries
-/// [`HtsError::client_message`]. A server fault is logged here.
-/// [`HtsError::TooCostly`] is handled first because it has a distinct FHIR
-/// issue code (`too-costly`) and HTTP status (422) that differ from the
-/// generic 500 path.
-impl IntoResponse for HtsError {
-    fn into_response(self) -> Response {
-        // `TooCostly` has its own tuple so we can't borrow `self` for the
-        // diagnostics string in the same `match`; handle it separately.
-        if let HtsError::TooCostly(ref msg) = self {
+/// The OperationOutcome for [`HtsError::UnknownModifier`], in the shape the
+/// tx-ecosystem IG's `modifiers` and `implicit-rules` suites expect: issue
+/// code `business-rule`, the message id, the path of the element as
+/// `location` and `expression`, and a tx-issue-type coding only where
+/// [`crate::modifiers::Refusal::tx_issue_type`] has one.
+pub(crate) fn unknown_modifier_outcome(
+    refusal: &crate::modifiers::Refusal,
+    message: &str,
+) -> serde_json::Value {
+    let mut details = json!({ "text": message });
+    if let Some(code) = refusal.tx_issue_type() {
+        details["coding"] = json!([{
+            "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+            "code": code,
+        }]);
+    }
+    json!({
+        "resourceType": "OperationOutcome",
+        "issue": [{
+            "extension": [{
+                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                "valueString": refusal.message_id(),
+            }],
+            "severity": "error",
+            "code": "business-rule",
+            "details": details,
+            "diagnostics": message,
+            "location": [refusal.path],
+            "expression": [refusal.path],
+        }]
+    })
+}
+
+impl HtsError {
+    /// The HTTP status this error is answered with.
+    pub fn status_code(&self) -> StatusCode {
+        match self {
+            HtsError::NotFound(_) => StatusCode::NOT_FOUND,
+            HtsError::Gone(_) => StatusCode::GONE,
+            HtsError::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
+            HtsError::InvalidRequest(_)
+            | HtsError::ParameterNotSupported(_)
+            | HtsError::InvalidData(_)
+            | HtsError::VsInvalid(_)
+            | HtsError::StoredExpansionRefused { .. } => StatusCode::BAD_REQUEST,
+            HtsError::Internal(_) | HtsError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            HtsError::Conflict(_) => StatusCode::CONFLICT,
+            HtsError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
+            HtsError::TooCostly(_) | HtsError::UnknownModifier(..) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            HtsError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    /// The FHIR `OperationOutcome` this error is answered with: the body of
+    /// the HTTP response, and what an operation that answers several requests
+    /// in one response (`$batch-validate-code`) puts in the place of the one
+    /// that failed.
+    ///
+    /// The single issue carries [`HtsError::client_message`] in `details.text`
+    /// and `diagnostics`. Nothing is logged here.
+    pub fn operation_outcome(&self) -> serde_json::Value {
+        if let HtsError::TooCostly(msg) = self {
             // The IG `big/expand-no-limit-outcome` fixture expects:
             //   - `extension` with `operationoutcome-message-id` =
             //     `VALUESET_TOO_COSTLY` (optional for tx.fhir.org)
@@ -194,7 +294,7 @@ impl IntoResponse for HtsError {
             // Other servers (e.g. tx.fhir.org) don't emit the message-id
             // extension, but the IG marks it `$optional$ : "!tx.fhir.org"` so
             // including it is fine for everyone else.
-            let body = json!({
+            return json!({
                 "resourceType": "OperationOutcome",
                 "issue": [{
                     "extension": [{
@@ -209,45 +309,68 @@ impl IntoResponse for HtsError {
                     "diagnostics": msg,
                 }]
             });
-            return (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response();
+        }
+        if let HtsError::UnknownModifier(refusal, msg) = self {
+            return unknown_modifier_outcome(refusal, msg);
         }
 
-        self.log_server_fault();
-        let diagnostics = self.client_message();
-        let retry_after = matches!(self, HtsError::Busy(_));
+        if let HtsError::StoredExpansionRefused {
+            message_id,
+            message,
+        } = self
+        {
+            return json!({
+                "resourceType": "OperationOutcome",
+                "issue": [{
+                    "extension": [{
+                        "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                        "valueString": message_id,
+                    }],
+                    "severity": "error",
+                    "code": "not-supported",
+                    "details": {
+                        "coding": [{
+                            "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                            "code": "vs-invalid",
+                        }],
+                        "text": message,
+                    },
+                }]
+            });
+        }
 
-        // (status, FHIR-issue-code, tx-issue-type)
+        let diagnostics = self.client_message();
+
+        // (FHIR-issue-code, tx-issue-type)
         // The FHIR issue `code` and the `tx-issue-type` coding are usually
-        // identical, but VsInvalid splits them: FHIR code stays `invalid`
-        // (preserving the HTTP-level meaning) while tx-issue-type signals
-        // `vs-invalid` so the IG validator can route the failure to a
-        // ValueSet-definition diagnostic.
-        let (status, code, tx_issue_type) = match &self {
-            HtsError::NotFound(_) => (StatusCode::NOT_FOUND, "not-found", "not-found"),
-            HtsError::Gone(_) => (StatusCode::GONE, "deleted", "not-found"),
-            HtsError::NotSupported(_) => (
-                StatusCode::NOT_IMPLEMENTED,
-                "not-supported",
-                "not-supported",
-            ),
-            HtsError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid", "invalid"),
-            HtsError::VsInvalid(_) => (StatusCode::BAD_REQUEST, "invalid", "vs-invalid"),
-            HtsError::Internal(_) | HtsError::StorageError(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "exception", "exception")
+        // identical, but VsInvalid and InvalidData split them: FHIR code
+        // stays `invalid` (preserving the HTTP-level meaning) while
+        // tx-issue-type says what is invalid, so the IG validator can route
+        // the failure to the right diagnostic.
+        let (code, tx_issue_type) = match self {
+            HtsError::NotFound(_) => ("not-found", "not-found"),
+            HtsError::Gone(_) => ("deleted", "not-found"),
+            HtsError::NotSupported(_) | HtsError::ParameterNotSupported(_) => {
+                ("not-supported", "not-supported")
             }
-            HtsError::Conflict(_) => (StatusCode::CONFLICT, "conflict", "conflict"),
-            HtsError::PreconditionFailed(_) => {
-                (StatusCode::PRECONDITION_FAILED, "conflict", "conflict")
+            HtsError::InvalidRequest(_) => ("invalid", "invalid"),
+            HtsError::InvalidData(_) => ("invalid", "invalid-data"),
+            HtsError::VsInvalid(_) => ("invalid", "vs-invalid"),
+            HtsError::Internal(_) | HtsError::StorageError(_) => ("exception", "exception"),
+            HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => ("conflict", "conflict"),
+            HtsError::TooCostly(_)
+            | HtsError::UnknownModifier(..)
+            | HtsError::StoredExpansionRefused { .. } => {
+                unreachable!("handled above")
             }
-            HtsError::TooCostly(_) => unreachable!("handled above"),
-            HtsError::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "throttled", "throttled"),
+            HtsError::Busy(_) => ("throttled", "throttled"),
         };
 
         // The HL7 IG validator's TxTesterScrubbers strips OperationOutcome.issue
         // entries that have `diagnostics` but no `details` — every such issue
         // disappears from comparison. The IG fixtures additionally expect a
         // tx-issue-type coding inside details.
-        let body = json!({
+        json!({
             "resourceType": "OperationOutcome",
             "issue": [{
                 "severity": "error",
@@ -261,10 +384,20 @@ impl IntoResponse for HtsError {
                 },
                 "diagnostics": diagnostics,
             }]
-        });
+        })
+    }
+}
 
-        let mut response = (status, Json(body)).into_response();
-        if retry_after {
+/// Converts an [`HtsError`] into an Axum HTTP response.
+///
+/// The response body is [`HtsError::operation_outcome`] and the status is
+/// [`HtsError::status_code`]. A server fault is logged here, and
+/// [`HtsError::Busy`] is answered with a `Retry-After` header.
+impl IntoResponse for HtsError {
+    fn into_response(self) -> Response {
+        self.log_server_fault();
+        let mut response = (self.status_code(), Json(self.operation_outcome())).into_response();
+        if matches!(self, HtsError::Busy(_)) {
             response
                 .headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from(BUSY_RETRY_AFTER_SECS));

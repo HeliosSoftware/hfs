@@ -107,7 +107,7 @@ macro_rules! scenarios {
             use super::*;
 
             #[tokio::test(flavor = "multi_thread")]
-            async fn repeated_references_keep_order_and_duplicates() {
+            async fn repeated_references_keep_order_and_list_a_code_once() {
                 let app = $app;
                 app.import_bundle_ok(&bundle()).await;
                 let sets = || {
@@ -130,8 +130,9 @@ macro_rules! scenarios {
                 assert_eq!(codes(&first), ["blue", "green"]);
                 assert_eq!(codes(&second), ["blue", "green"]);
 
-                // Several clauses: each adds its codes, as it does for
-                // references that differ.
+                // Several clauses: each adds the codes the expansion does not
+                // hold yet, in order. A code that two clauses bring in is in
+                // the expansion once, as it is for references that differ.
                 let (_, clauses) = app
                     .post_fhir(
                         "/ValueSet/$expand",
@@ -153,7 +154,7 @@ macro_rules! scenarios {
                         ),
                     )
                     .await;
-                assert_eq!(codes(&clauses), ["blue", "blue", "red", "blue"]);
+                assert_eq!(codes(&clauses), ["blue", "red"]);
             }
 
             /// A repeated reference denies the same codes in every exclude that
@@ -415,14 +416,15 @@ macro_rules! scenarios {
 
                 let mut batch = vec![shared];
                 batch.resize(40_000, json!({"name": "validation"}));
-                assert_too_costly(
-                    app.post_fhir(
-                        "/ValueSet/$batch-validate-code",
-                        json!({"resourceType": "Parameters", "parameter": batch}).to_string(),
-                    )
-                    .await,
-                );
-
+                for form in ["ValueSet", "CodeSystem"] {
+                    assert_too_costly(
+                        app.post_fhir(
+                            &format!("/{form}/$batch-validate-code"),
+                            json!({"resourceType": "Parameters", "parameter": batch}).to_string(),
+                        )
+                        .await,
+                    );
+                }
             }
 
             /// A CodeableConcept is refused for its codings times the shared

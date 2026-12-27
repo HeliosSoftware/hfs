@@ -4645,6 +4645,23 @@ fn test_math_functions() {
         ("1.4.round()", EvaluationResult::integer(1)),
         ("(-1.5).round()", EvaluationResult::integer(-2)), // Traditional rounding
         ("(-1.4).round()", EvaluationResult::integer(-1)),
+        // Midpoints whose lower neighbour is even: traditional rounding goes up,
+        // banker's rounding (midpoint to even) would go down (#4112).
+        ("2.5.round()", EvaluationResult::integer(3)),
+        ("0.5.round()", EvaluationResult::integer(1)),
+        ("4.5.round()", EvaluationResult::integer(5)),
+        ("2.45.round(1)", EvaluationResult::decimal(dec!(2.5))),
+        ("2.65.round(1)", EvaluationResult::decimal(dec!(2.7))),
+        ("0.125.round(2)", EvaluationResult::decimal(dec!(0.13))),
+        // Midpoints whose lower neighbour is odd: both rules agree.
+        ("3.5.round()", EvaluationResult::integer(4)),
+        // Negative midpoints round away from zero, as CQL Round defines it
+        // ("less than or equal to -0.5 and greater than -1.0 will round to -1").
+        ("(-0.5).round()", EvaluationResult::integer(-1)),
+        ("(-2.5).round()", EvaluationResult::integer(-3)),
+        ("(-2.45).round(1)", EvaluationResult::decimal(dec!(-2.5))),
+        // Just below a midpoint still rounds down.
+        ("2.4999.round()", EvaluationResult::integer(2)),
         // Rounding with precision
         ("3.14159.round(2)", EvaluationResult::decimal(dec!(3.14))),
         ("3.14159.round(4)", EvaluationResult::decimal(dec!(3.1416))),
@@ -4653,6 +4670,14 @@ fn test_math_functions() {
         (
             "5.5 'mg'.round()",
             EvaluationResult::quantity(rust_decimal::Decimal::from(6), "mg".to_string()),
+        ),
+        (
+            "(2.5 'mg').round()",
+            EvaluationResult::quantity(rust_decimal::Decimal::from(3), "mg".to_string()),
+        ),
+        (
+            "2.45 'mg'.round(1)",
+            EvaluationResult::quantity(dec!(2.5), "mg".to_string()),
         ),
         (
             "5.5 'mg'.round(1)",

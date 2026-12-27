@@ -443,6 +443,68 @@ where
             "/$reindex-status/{job_id}",
             handlers::reindex_cancel_handler::<S>,
         )
+        // Terminology operations, forwarded to `HFS_TERMINOLOGY_SERVER`
+        // (#4230) — operation routes precede the parameterized ones.
+        .get(
+            "/CodeSystem/$lookup",
+            handlers::terminology_type_handler::<S>,
+        )
+        .post(
+            "/CodeSystem/$lookup",
+            handlers::terminology_type_handler::<S>,
+        )
+        .get(
+            "/CodeSystem/$validate-code",
+            handlers::terminology_type_handler::<S>,
+        )
+        .post(
+            "/CodeSystem/$validate-code",
+            handlers::terminology_type_handler::<S>,
+        )
+        .get(
+            "/CodeSystem/$subsumes",
+            handlers::terminology_type_handler::<S>,
+        )
+        .post(
+            "/CodeSystem/$subsumes",
+            handlers::terminology_type_handler::<S>,
+        )
+        .get("/ValueSet/$expand", handlers::terminology_type_handler::<S>)
+        .post("/ValueSet/$expand", handlers::terminology_type_handler::<S>)
+        .get(
+            "/ValueSet/$validate-code",
+            handlers::terminology_type_handler::<S>,
+        )
+        .post(
+            "/ValueSet/$validate-code",
+            handlers::terminology_type_handler::<S>,
+        )
+        .get("/ValueSet/$lookup", handlers::terminology_type_handler::<S>)
+        .post("/ValueSet/$lookup", handlers::terminology_type_handler::<S>)
+        .get(
+            "/ConceptMap/$translate",
+            handlers::terminology_type_handler::<S>,
+        )
+        .post(
+            "/ConceptMap/$translate",
+            handlers::terminology_type_handler::<S>,
+        )
+        .get(
+            "/ValueSet/{id}/$expand",
+            handlers::terminology_instance_handler::<S>,
+        )
+        .post(
+            "/ValueSet/{id}/$expand",
+            handlers::terminology_instance_handler::<S>,
+        )
+        .get(
+            "/ValueSet/{id}/$validate-code",
+            handlers::terminology_instance_handler::<S>,
+        )
+        .post(
+            "/ValueSet/{id}/$validate-code",
+            handlers::terminology_instance_handler::<S>,
+        )
         // Resource validation ($validate) — operation routes precede the
         // catch-all (matchit gives static segments priority over {id}).
         .post(

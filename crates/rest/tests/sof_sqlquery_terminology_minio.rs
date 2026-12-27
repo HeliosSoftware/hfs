@@ -15,6 +15,9 @@ mod container_cleanup;
 #[path = "common/sof_terminology_e2e.rs"]
 mod sof_terminology_e2e;
 
+#[path = "common/sof_graph_labels_e2e.rs"]
+mod sof_graph_labels_e2e;
+
 #[path = "common/sof_peek_library.rs"]
 mod sof_peek_library;
 
@@ -154,9 +157,11 @@ async fn s3(terminology: Option<String>) -> Option<Harness> {
 
 sof_terminology_e2e_suite!(s3);
 
+sof_graph_labels_e2e_suite!(s3);
+
 #[tokio::test]
 async fn s3_minio_inline_library_prefix_peek() {
-    let Some(harness) = s3(None).await else {
+    let Some(harness) = sof_terminology_e2e::harness_or_skip(s3(None).await) else {
         return;
     };
     sof_peek_library::seed_patients_and_observations(harness.storage.as_ref(), &harness.tenant, 8)

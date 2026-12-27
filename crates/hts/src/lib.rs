@@ -15,7 +15,7 @@
 //! | `$subsumes` | `POST /CodeSystem/$subsumes` |
 //! | `$expand` | `POST /ValueSet/$expand` |
 //! | `$translate` | `POST /ConceptMap/$translate` |
-//! | `$closure` | `POST /ConceptMap/$closure` |
+//! | `$closure` | `POST /$closure`, `POST /ConceptMap/$closure` |
 //! | Bundle import | `POST /import` |
 //! | CRUD | `GET/POST/PUT/DELETE /CodeSystem`, `/ValueSet`, `/ConceptMap` |
 //!
@@ -46,12 +46,14 @@ pub mod ecl;
 pub mod error;
 pub mod import;
 pub(crate) mod language;
+pub mod modifiers;
 pub mod operations;
 pub mod server;
 pub mod snomed_edition;
 pub mod state;
 pub mod string_search;
 pub mod traits;
+pub mod translate_engine;
 pub(crate) mod tx_resources;
 pub mod types;
 pub(crate) mod ucum_validate;

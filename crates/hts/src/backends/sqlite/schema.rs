@@ -52,7 +52,12 @@ CREATE TABLE IF NOT EXISTS code_systems (
     -- database behaves exactly as it did before. Had this defaulted to 0 the
     -- upsert below could not distinguish 'asserted authoritative' from 'never
     -- asserted', and a re-imported copy could not demote itself.
-    authority_rank INTEGER
+    authority_rank INTEGER,
+    -- Whether operations may use the resource: NULL = not assessed yet, '' =
+    -- usable, otherwise the reason it is refused (an unknown modifier
+    -- extension or unknown implicit rules). See `crate::modifiers` and
+    -- `super::use_refusal`.
+    use_refusal    TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_code_systems_url_version
     ON code_systems(url, COALESCE(version, ''));
@@ -136,7 +141,9 @@ CREATE TABLE IF NOT EXISTS value_sets (
     updated_at    TEXT NOT NULL,
     resource_json TEXT,
     -- See code_systems.authority_rank.
-    authority_rank INTEGER
+    authority_rank INTEGER,
+    -- See code_systems.use_refusal.
+    use_refusal    TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_value_sets_url_version
     ON value_sets(url, COALESCE(version, ''));
@@ -195,10 +202,19 @@ CREATE TABLE IF NOT EXISTS concept_maps (
     status      TEXT NOT NULL DEFAULT 'active',
     created_at  TEXT NOT NULL,
     -- See code_systems.authority_rank.
-    authority_rank INTEGER
+    authority_rank INTEGER,
+    -- See code_systems.use_refusal.
+    use_refusal    TEXT,
+    -- 1 once the map's groups are in concept_map_groups; see
+    -- `super::translate_store`.
+    groups_indexed INTEGER
 );
 
 -- ── Concept Map Elements ───────────────────────────────────────────────────────
+-- One row per source code and target. `source_code` is empty for an element
+-- that names a value set, `target_code` for a target that does and for the
+-- statement that a code has no mapping; `extra` (JSON) says which, and holds
+-- the comments and the dependsOn / product of the target.
 CREATE TABLE IF NOT EXISTS concept_map_elements (
     id            INTEGER PRIMARY KEY,
     map_id        TEXT NOT NULL REFERENCES concept_maps(id) ON DELETE CASCADE,
@@ -206,8 +222,13 @@ CREATE TABLE IF NOT EXISTS concept_map_elements (
     source_code   TEXT NOT NULL,
     target_system TEXT NOT NULL,
     target_code   TEXT NOT NULL,
-    equivalence   TEXT NOT NULL DEFAULT 'equivalent'
+    equivalence   TEXT NOT NULL DEFAULT 'equivalent',
+    extra         TEXT
 );
+
+-- `concept_map_groups` (ConceptMap.group without its elements) is created
+-- by `super::translate_store::migrate`, which also replaces an earlier form
+-- of the table.
 CREATE INDEX IF NOT EXISTS idx_map_source
     ON concept_map_elements(map_id, source_system, source_code);
 -- Forward and reverse lookup by code (without knowing map_id first).
@@ -294,6 +315,59 @@ CREATE INDEX IF NOT EXISTS idx_closure_descendant
 CREATE TABLE IF NOT EXISTS concept_closure_stale (
     system_id TEXT PRIMARY KEY
 );
+
+-- ── $closure tables ───────────────────────────────────────────────────────────
+-- The closure tables clients keep on the server with `$closure`: the concepts
+-- a client has sent, each with the ancestors it had when it was added, and
+-- the entries (narrower code, broader code) between them, each stamped with
+-- the table version that added it. A table that is initialised again gets a
+-- new id (AUTOINCREMENT never reuses one), so its rows are never taken for
+-- those of the table it replaced. Mirrored in backends/postgres/schema.rs.
+CREATE TABLE IF NOT EXISTS closure_tables (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    name           TEXT    NOT NULL UNIQUE,
+    version        INTEGER NOT NULL DEFAULT 0,
+    concept_count  INTEGER NOT NULL DEFAULT 0,
+    ancestor_count INTEGER NOT NULL DEFAULT 0,
+    entry_count    INTEGER NOT NULL DEFAULT 0,
+    updated_at     TEXT    NOT NULL
+);
+-- The `tx-resource` code systems a table was initialised with.
+CREATE TABLE IF NOT EXISTS closure_table_resources (
+    table_id      INTEGER NOT NULL,
+    seq           INTEGER NOT NULL,
+    resource_json TEXT    NOT NULL,
+    PRIMARY KEY (table_id, seq)
+);
+CREATE TABLE IF NOT EXISTS closure_table_concepts (
+    table_id   INTEGER NOT NULL,
+    system_url TEXT    NOT NULL,
+    code       TEXT    NOT NULL,
+    version    INTEGER NOT NULL,
+    PRIMARY KEY (table_id, system_url, code)
+);
+CREATE INDEX IF NOT EXISTS idx_closure_table_concepts_version
+    ON closure_table_concepts(table_id, version);
+CREATE TABLE IF NOT EXISTS closure_table_ancestors (
+    table_id   INTEGER NOT NULL,
+    system_url TEXT    NOT NULL,
+    code       TEXT    NOT NULL,
+    ancestor   TEXT    NOT NULL,
+    PRIMARY KEY (table_id, system_url, code, ancestor)
+);
+-- Reverse lookup: the concepts of a table that have a given ancestor.
+CREATE INDEX IF NOT EXISTS idx_closure_table_ancestors_ancestor
+    ON closure_table_ancestors(table_id, system_url, ancestor);
+CREATE TABLE IF NOT EXISTS closure_table_entries (
+    table_id    INTEGER NOT NULL,
+    system_url  TEXT    NOT NULL,
+    source_code TEXT    NOT NULL,
+    target_code TEXT    NOT NULL,
+    version     INTEGER NOT NULL,
+    PRIMARY KEY (table_id, system_url, source_code, target_code)
+);
+CREATE INDEX IF NOT EXISTS idx_closure_table_entries_version
+    ON closure_table_entries(table_id, version);
 
 -- ── Bootstrap import ledger ───────────────────────────────────────────────────
 -- Records which files in HTS_BOOTSTRAP_DIR have already been imported, keyed on

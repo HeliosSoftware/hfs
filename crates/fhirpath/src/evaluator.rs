@@ -75,15 +75,15 @@
 
 use crate::parser::{Expression, Invocation, Literal, Term, TypeSpecifier};
 use crate::terminology_functions::TerminologySession;
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Duration, Local, Months, NaiveDate, NaiveDateTime, Timelike};
 use helios_fhir::{FhirResource, FhirVersion};
 use helios_fhirpath_support::{
     EvaluationError, EvaluationResult, IntoEvaluationResult, PrimitiveElement, TypeInfoResult,
 };
 use parking_lot::Mutex;
 use regex::RegexBuilder;
-use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use rust_decimal::{Decimal, RoundingStrategy};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -800,7 +800,7 @@ impl EvaluationContext {
             unresolved_identifier_policy: self.unresolved_identifier_policy,
             current_aggregate_total: self.current_aggregate_total.clone(),
             current_index: self.current_index, // Inherit current index from parent
-            trace_outputs: Arc::new(Mutex::new(Vec::new())), // New trace outputs for child
+            trace_outputs: Arc::clone(&self.trace_outputs), // Share trace outputs with child
             // The parent link exists for `lookup_variable`, which walks only
             // `variables` up the chain — so it carries the variable chain and
             // not a second deep copy of `this`. A child is created for every
@@ -815,6 +815,16 @@ impl EvaluationContext {
             root_record: self.root_record.clone(),
             resolution_full_urls: Arc::clone(&self.resolution_full_urls),
             local_base_url: self.local_base_url.clone(),
+        }
+    }
+
+    /// A copy of this context for a step of the same evaluation: what `trace()`
+    /// records in it reaches this context too. `Clone` gives the copy a list of
+    /// its own instead, for a caller that evaluates separately on each copy.
+    pub(crate) fn clone_for_evaluation(&self) -> EvaluationContext {
+        EvaluationContext {
+            trace_outputs: Arc::clone(&self.trace_outputs),
+            ..self.clone()
         }
     }
 
@@ -1006,6 +1016,54 @@ fn dec_mul(l: Decimal, r: Decimal) -> Result<Decimal, EvaluationError> {
 fn shift_date(date: NaiveDate, delta: Option<Duration>) -> Result<NaiveDate, EvaluationError> {
     delta
         .and_then(|delta| date.checked_add_signed(delta))
+        .ok_or(EvaluationError::ArithmeticOverflow)
+}
+
+/// A calendar shift of `amount` years (`months_per_unit` 12) or months
+/// (`months_per_unit` 1) as a month count and a direction, or `None` when the
+/// count does not fit chrono's `Months`.
+fn calendar_months(amount: i64, months_per_unit: i64) -> Option<(Months, bool)> {
+    let months = amount.checked_mul(months_per_unit)?;
+    let count = u32::try_from(months.unsigned_abs()).ok()?;
+    Some((Months::new(count), months < 0))
+}
+
+/// `date` moved by `amount` calendar years or months, per FHIRPath Date/Time
+/// Arithmetic: the year and month components move, and a day that does not
+/// exist in the resulting month becomes that month's last day (Feb 29 + 1
+/// year = Feb 28). `ArithmeticOverflow` when the result is outside chrono's
+/// range.
+fn shift_date_months(
+    date: NaiveDate,
+    amount: i64,
+    months_per_unit: i64,
+) -> Result<NaiveDate, EvaluationError> {
+    calendar_months(amount, months_per_unit)
+        .and_then(|(months, backwards)| {
+            if backwards {
+                date.checked_sub_months(months)
+            } else {
+                date.checked_add_months(months)
+            }
+        })
+        .ok_or(EvaluationError::ArithmeticOverflow)
+}
+
+/// `dt` moved by `amount` calendar years or months, with the same
+/// last-day-of-month rule as [`shift_date_months`]; the time of day is kept.
+fn shift_datetime_months(
+    dt: NaiveDateTime,
+    amount: i64,
+    months_per_unit: i64,
+) -> Result<NaiveDateTime, EvaluationError> {
+    calendar_months(amount, months_per_unit)
+        .and_then(|(months, backwards)| {
+            if backwards {
+                dt.checked_sub_months(months)
+            } else {
+                dt.checked_add_months(months)
+            }
+        })
         .ok_or(EvaluationError::ArithmeticOverflow)
 }
 
@@ -1203,12 +1261,15 @@ fn evaluate_unbudgeted(
                 // If no current_item and we have resources, pass the resource as current_item
                 if current_item.is_none() && !context.resources.is_empty() {
                     let resource = context.root_resource_value();
-                    let (result, _updated_context) =
-                        evaluate_with_context(expr, context.clone(), Some(resource.as_ref()))?;
+                    let (result, _updated_context) = evaluate_with_context(
+                        expr,
+                        context.clone_for_evaluation(),
+                        Some(resource.as_ref()),
+                    )?;
                     return Ok(result);
                 } else {
                     let (result, _updated_context) =
-                        evaluate_with_context(expr, context.clone(), current_item)?;
+                        evaluate_with_context(expr, context.clone_for_evaluation(), current_item)?;
                     return Ok(result);
                 }
             }
@@ -1370,7 +1431,7 @@ fn evaluate_unbudgeted(
         Expression::Union(left, right) => {
             let left_result = evaluate(left, context, current_item)?;
             let right_result = evaluate(right, context, current_item)?;
-            union_collections(&left_result, &right_result)
+            union_collections(&left_result, &right_result, context)
         }
         Expression::Inequality(left, op, right) => {
             let left_result = evaluate(left, context, current_item)?;
@@ -1722,12 +1783,14 @@ fn evaluate_unbudgeted(
                 let value = evaluate(field_expr, context, current_item)?;
                 map.insert(field_name.clone(), value);
             }
-            Ok(EvaluationResult::Object {
+            let instance = EvaluationResult::Object {
                 map,
                 type_info: Some(helios_fhirpath_support::TypeInfoResult::new(
                     "FHIR", type_name,
                 )),
-            })
+            };
+            crate::work_budget::check_nesting(&instance)?;
+            Ok(instance)
         }
     };
 
@@ -3381,8 +3444,11 @@ fn evaluate_where_with_context(
         child_context.current_index = Some(index);
 
         // Evaluate criteria with child context
-        let (criteria_result, _updated_child) =
-            evaluate_with_context(criteria_expr, child_context.clone(), Some(item))?;
+        let (criteria_result, _updated_child) = evaluate_with_context(
+            criteria_expr,
+            child_context.clone_for_evaluation(),
+            Some(item),
+        )?;
         crate::work_budget::release_to(held);
         // Note: For now we don't merge contexts from each iteration
         // This is a limitation but matches the current where() behavior
@@ -3538,8 +3604,11 @@ fn evaluate_select_with_context(
     } else {
         for item in items_to_project {
             // Evaluate projection with child context
-            let (projection_result, _updated_child) =
-                evaluate_with_context(projection_expr, child_context.clone(), Some(&item))?;
+            let (projection_result, _updated_child) = evaluate_with_context(
+                projection_expr,
+                child_context.clone_for_evaluation(),
+                Some(&item),
+            )?;
             // Note: For now we don't merge contexts from each iteration
             // This is a limitation but matches the current select() behavior
             if let EvaluationResult::Collection {
@@ -4129,7 +4198,7 @@ fn call_function_unchecked(
             let other_collection = &args[0];
 
             // Delegate to the dedicated function in subset_functions.rs
-            crate::subset_functions::subset_of_function(invocation_base, other_collection)
+            crate::subset_functions::subset_of_function(invocation_base, other_collection, context)
         }
         "supersetOf" => {
             // Checks if the invocation collection is a superset of the argument collection
@@ -4141,7 +4210,11 @@ fn call_function_unchecked(
             let other_collection = &args[0];
 
             // Delegate to the dedicated function in subset_functions.rs
-            crate::subset_functions::superset_of_function(invocation_base, other_collection)
+            crate::subset_functions::superset_of_function(
+                invocation_base,
+                other_collection,
+                context,
+            )
         }
         "toDecimal" => {
             // Delegate to the dedicated function in conversion_functions.rs
@@ -7428,38 +7501,10 @@ fn add_duration_to_date(
 
     // Calculate new date based on unit
     let new_date = match ucum_unit.as_str() {
-        "a" => {
-            // Add years by adjusting year component
-            let new_year = date.year() + amount as i32;
-            NaiveDate::from_ymd_opt(new_year, date.month(), date.day()).unwrap_or(date)
-        }
-        "mo" => {
-            // Add months by adjusting month component
-            let mut year = date.year();
-            let mut month = date.month() as i32 + amount as i32;
-            while month > 12 {
-                month -= 12;
-                year += 1;
-            }
-            while month < 1 {
-                month += 12;
-                year -= 1;
-            }
-            // Handle day overflow (e.g., Jan 31 + 1 month = Feb 28/29)
-            let max_day = if month == 2 {
-                if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
-                    29
-                } else {
-                    28
-                }
-            } else if month == 4 || month == 6 || month == 9 || month == 11 {
-                30
-            } else {
-                31
-            };
-            let day = date.day().min(max_day);
-            NaiveDate::from_ymd_opt(year, month as u32, day).unwrap_or(date)
-        }
+        // Calendar years and months; the day is clamped to the last day of
+        // the resulting month.
+        "a" => shift_date_months(date, amount, 12)?,
+        "mo" => shift_date_months(date, amount, 1)?,
         "wk" => shift_date(date, Duration::try_weeks(amount))?,
         "d" => shift_date(date, Duration::try_days(amount))?,
         "h" => shift_date(date, Duration::try_hours(amount))?,
@@ -7520,6 +7565,15 @@ fn add_duration_to_datetime(
     )
     .map_err(|e| EvaluationError::TypeError(format!("Invalid datetime format: {}", e)))?;
 
+    // The UCUM definite durations 'a' and 'mo' are not calendar years and
+    // months, and the spec makes date/time arithmetic with them an error.
+    if unit == "mo" || unit == "a" {
+        return Err(EvaluationError::TypeError(format!(
+            "Cannot add UCUM unit '{}' to a DateTime. Use word units 'month' or 'year' instead",
+            unit
+        )));
+    }
+
     // Convert to UCUM unit for consistent handling
     let ucum_unit = crate::ucum::calendar_to_ucum_unit(unit);
 
@@ -7548,9 +7602,10 @@ fn add_duration_to_datetime(
 
         // Calculate new datetime based on unit
         match ucum_unit.as_str() {
-            // Approximate a year as 365 days and a month as 30.
-            "a" => shift_datetime(dt, amount.checked_mul(365).and_then(Duration::try_days))?,
-            "mo" => shift_datetime(dt, amount.checked_mul(30).and_then(Duration::try_days))?,
+            // Calendar years and months: the date part moves with the
+            // last-day-of-month rule, the time of day and offset are kept.
+            "a" => shift_datetime_months(dt, amount, 12)?,
+            "mo" => shift_datetime_months(dt, amount, 1)?,
             "wk" => shift_datetime(dt, Duration::try_weeks(amount))?,
             "d" => shift_datetime(dt, Duration::try_days(amount))?,
             "h" => shift_datetime(dt, Duration::try_hours(amount))?,
@@ -7674,12 +7729,21 @@ fn add_duration_to_time(
     Ok(EvaluationResult::time(result))
 }
 
-/// Rounds a decimal value to the specified number of decimal places
+/// Rounds a decimal value to the specified number of decimal places.
+///
+/// FHIRPath `round()` is a "traditional round (i.e. 0.5 or higher will round
+/// to 1)", so a midpoint rounds away from zero: `2.5` → `3`, `2.45` at
+/// precision 1 → `2.5`. The spec text only speaks of positive values; for
+/// negative ones this follows CQL `Round`, which FHIRPath shares its numeric
+/// semantics with: "a decimal value less than or equal to -0.5 and greater than
+/// -1.0 will round to -1", so `-2.5` → `-3` (#4112). `round_dp` alone is not
+/// enough: rust_decimal defaults to banker's rounding (midpoint to even).
+///
+/// Rounding with `round_dp_with_strategy` instead of `(value * 10^p).round() /
+/// 10^p` avoids building 10^p, which overflowed (and panicked) once 10^p or
+/// value * 10^p passed Decimal::MAX, e.g. any precision above 28.
 fn round_to_precision(value: Decimal, precision: u32) -> Decimal {
-    // Same midpoint rule as the former `(value * 10^p).round() / 10^p`, without
-    // building 10^p: that overflowed (and panicked) once 10^p or value * 10^p
-    // passed Decimal::MAX, e.g. any precision above 28.
-    value.round_dp(precision)
+    value.round_dp_with_strategy(precision, RoundingStrategy::MidpointAwayFromZero)
 }
 
 /// Computes the square root of a Decimal value using the Newton-Raphson method
@@ -8913,10 +8977,12 @@ fn apply_type_operation(
     }
 }
 
-/// Combines two collections into a union
+/// Combines two collections into a union, dropping items equal ('=') to one
+/// already added, as `union()` does
 fn union_collections(
     left: &EvaluationResult,
     right: &EvaluationResult,
+    context: &EvaluationContext,
 ) -> Result<EvaluationResult, EvaluationError> {
     let left_items = match left {
         EvaluationResult::Collection { items, .. } => items.clone(),
@@ -8930,25 +8996,38 @@ fn union_collections(
         _ => vec![right.clone()],
     };
 
-    // Removed unused `result` variable assignment
+    let items: Vec<EvaluationResult> = left_items.into_iter().chain(right_items).collect();
     let mut union_items = Vec::new();
-    // Use HashSet to track items already added to ensure uniqueness based on FHIRPath equality
-    let mut added_items_set = HashSet::new();
 
-    // Add items from the left collection if they haven't been added
-    // Now iterates over `left_items` directly, which hasn't been moved
-    for item in left_items {
-        if added_items_set.insert(item.clone()) {
-            refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
-            union_items.push(item); // Push the original item, not a clone from `result`
+    // Fast path: booleans, strings, integers and decimals hash on a canonical key.
+    let keep = items
+        .iter()
+        .map(crate::distinct_functions::fast_key)
+        .collect::<Option<Vec<_>>>()
+        .map(|keys| {
+            let mut seen = HashSet::with_capacity(keys.len());
+            keys.into_iter()
+                .map(|key| seen.insert(key))
+                .collect::<Vec<_>>()
+        });
+
+    match keep {
+        Some(keep) => {
+            for (item, keep) in items.into_iter().zip(keep) {
+                if keep {
+                    refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
+                    union_items.push(item);
+                }
+            }
         }
-    }
-
-    // Add items from the right collection if they haven't been added
-    for item in right_items {
-        if added_items_set.insert(item.clone()) {
-            refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
-            union_items.push(item);
+        // General path: pairwise '=' (complex types, quantities, dates and times).
+        None => {
+            for item in items {
+                if !crate::set_operations::holds_equal(&union_items, &item, context)? {
+                    refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
+                    union_items.push(item);
+                }
+            }
         }
     }
 

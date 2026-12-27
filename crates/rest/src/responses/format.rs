@@ -104,9 +104,12 @@ pub fn xml_to_value(xml: &str) -> Result<Value, String> {
     // Default to R4 for incoming XML (the specific version can be overridden)
     #[cfg(feature = "R4")]
     {
-        let resource: helios_fhir::r4::Resource = helios_serde::xml::from_xml_str(xml)
-            .map_err(|e| format!("Failed to parse XML: {}", e))?;
-        serde_json::to_value(&resource).map_err(|e| format!("Failed to convert to JSON: {}", e))
+        helios_serde::xml::xml_str_to_json_value::<helios_fhir::r4::Resource>(xml).map_err(|e| {
+            match e {
+                helios_serde::SerdeError::Json(e) => format!("Failed to convert to JSON: {}", e),
+                e => format!("Failed to parse XML: {}", e),
+            }
+        })
     }
     #[cfg(not(feature = "R4"))]
     {

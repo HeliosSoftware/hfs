@@ -339,7 +339,8 @@ fn write_code_system(
            content        = ?4,
            resource_json  = ?5,
            updated_at     = ?6,
-           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9)
+           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9),
+           use_refusal    = ?10
          WHERE url = ?7 AND COALESCE(version, '') = COALESCE(?8, '')",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
     );
@@ -355,6 +356,7 @@ fn write_code_system(
             cs.url,
             cs.version,
             cs.authority_rank,
+            crate::modifiers::column_value(&cs.resource_json),
         ],
     )
     .map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -691,7 +693,8 @@ fn write_value_set(
            compose_json   = ?4,
            resource_json  = ?5,
            updated_at     = ?6,
-           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9)
+           authority_rank = MIN(COALESCE(authority_rank, {unclaimed}), ?9),
+           use_refusal    = ?10
          WHERE url = ?7 AND COALESCE(version, '') = COALESCE(?8, '')",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
     );
@@ -707,6 +710,7 @@ fn write_value_set(
             vs.url,
             vs.version,
             vs.authority_rank,
+            crate::modifiers::column_value(&vs.resource_json),
         ],
     )
     .map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -779,8 +783,8 @@ fn write_concept_map(
     let upsert = format!(
         "INSERT INTO concept_maps
          (id, url, version, name, title, source_uri, target_uri, status, resource_json, created_at,
-          authority_rank)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+          authority_rank, use_refusal)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET
            version        = excluded.version,
            name           = excluded.name,
@@ -789,6 +793,7 @@ fn write_concept_map(
            target_uri     = excluded.target_uri,
            status         = excluded.status,
            resource_json  = excluded.resource_json,
+           use_refusal    = excluded.use_refusal,
            authority_rank = MIN(COALESCE(concept_maps.authority_rank, {unclaimed}),
                                 excluded.authority_rank)",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
@@ -806,17 +811,60 @@ fn write_concept_map(
                 cm.status,
                 resource_json,
                 now,
-                cm.authority_rank
+                cm.authority_rank,
+                crate::modifiers::column_value(&cm.resource_json)
             ])
         })
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    write_concept_map_content(conn, &map_id, cm)?;
+
+    stats.concept_maps += 1;
+    Ok(())
+}
+
+/// Replace the groups and elements stored for the map `map_id` with those of
+/// `cm`, and mark the map as indexed for `$translate`
+/// (`concept_maps.groups_indexed`).
+///
+/// Used by the import and by the migration that indexes the maps of a
+/// database written before `concept_map_groups` existed
+/// ([`crate::backends::sqlite::translate_store`]).
+#[cfg(feature = "sqlite")]
+pub(crate) fn write_concept_map_content(
+    conn: &Connection,
+    map_id: &str,
+    cm: &ParsedConceptMap,
+) -> Result<(), HtsError> {
+    let storage = |e: rusqlite::Error| HtsError::StorageError(e.to_string());
     conn.prepare_cached("DELETE FROM concept_map_elements WHERE map_id = ?1")
-        .and_then(|mut s| s.execute([&map_id]))
-        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+        .and_then(|mut s| s.execute([map_id]))
+        .map_err(storage)?;
+    conn.prepare_cached("DELETE FROM concept_map_groups WHERE map_id = ?1")
+        .and_then(|mut s| s.execute([map_id]))
+        .map_err(storage)?;
+
+    for group in &cm.groups {
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO concept_map_groups
+             (map_id, source_system, target_system, source_version, target_version, unmapped)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .and_then(|mut s| {
+            s.execute(rusqlite::params![
+                map_id,
+                group.source_system,
+                group.target_system,
+                group.source_version,
+                group.target_version,
+                group.unmapped
+            ])
+        })
+        .map_err(storage)?;
+    }
 
     const INSERT_ELEMENT_SQL: &str = "INSERT OR IGNORE INTO concept_map_elements
-         (map_id, source_system, source_code, target_system, target_code, equivalence)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+         (map_id, source_system, source_code, target_system, target_code, equivalence, extra)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
     for el in &cm.elements {
         conn.prepare_cached(INSERT_ELEMENT_SQL)
             .and_then(|mut s| {
@@ -826,13 +874,15 @@ fn write_concept_map(
                     el.source_code,
                     el.target_system,
                     el.target_code,
-                    el.equivalence
+                    el.equivalence,
+                    el.extra
                 ])
             })
-            .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            .map_err(storage)?;
     }
-
-    stats.concept_maps += 1;
+    conn.prepare_cached("UPDATE concept_maps SET groups_indexed = 1 WHERE id = ?1")
+        .and_then(|mut s| s.execute([map_id]))
+        .map_err(storage)?;
     Ok(())
 }
 
@@ -864,9 +914,9 @@ fn release_concept_map_id(
     }
 }
 
-/// Move a stored map, with its elements, from `old_id` to the unused `new_id`.
-/// `concept_map_elements.map_id` has no `ON UPDATE CASCADE`, so the elements
-/// wait on a placeholder row while the map's primary key changes.
+/// Move a stored map, with its groups and elements, from `old_id` to the
+/// unused `new_id`. Their `map_id` has no `ON UPDATE CASCADE`, so they wait on
+/// a placeholder row while the map's primary key changes.
 #[cfg(feature = "sqlite")]
 fn rekey_concept_map(conn: &Connection, old_id: &str, new_id: &str) -> Result<(), HtsError> {
     let parked = format!("urn:uuid:{}", uuid::Uuid::new_v4());
@@ -883,6 +933,10 @@ fn rekey_concept_map(conn: &Connection, old_id: &str, new_id: &str) -> Result<()
         &[&parked, &old_id],
     )?;
     run(
+        "UPDATE concept_map_groups SET map_id = ?1 WHERE map_id = ?2",
+        &[&parked, &old_id],
+    )?;
+    run(
         "UPDATE concept_maps SET id = ?1,
            resource_json = CASE WHEN resource_json IS NULL THEN NULL
                                 ELSE json_set(resource_json, '$.id', ?1) END
@@ -891,6 +945,10 @@ fn rekey_concept_map(conn: &Connection, old_id: &str, new_id: &str) -> Result<()
     )?;
     run(
         "UPDATE concept_map_elements SET map_id = ?1 WHERE map_id = ?2",
+        &[&new_id, &parked],
+    )?;
+    run(
+        "UPDATE concept_map_groups SET map_id = ?1 WHERE map_id = ?2",
         &[&new_id, &parked],
     )?;
     run("DELETE FROM concept_maps WHERE id = ?1", &[&parked])?;

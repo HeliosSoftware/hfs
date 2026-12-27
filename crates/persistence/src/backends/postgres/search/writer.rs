@@ -1049,10 +1049,17 @@ impl IndexRow {
 /// deliberate: Postgres is the wall on both write suites and the HFS process is
 /// not. The rows removed here are mostly `token` and `string` — 9.8 and 14.4 us
 /// respectively, the expensive half of the table.
+///
+/// ## Hashing
+///
+/// The set uses the standard library's randomly keyed hasher. The keys are
+/// values taken from the resource a client sent, so with a hash that client
+/// can compute, such as an unkeyed FxHash, it can make every row land in one
+/// bucket and each insert compare against all the rows before it.
 fn dedup_rows<'a>(
     rows: impl IntoIterator<Item = (&'a str, &'a str, &'a IndexRow)>,
 ) -> Vec<(&'a str, &'a str, &'a IndexRow)> {
-    let mut seen: HashSet<RowKey<'a>, BuildFxHasher> = HashSet::default();
+    let mut seen: HashSet<RowKey<'a>> = HashSet::new();
     let mut kept = Vec::new();
     for (resource_type, resource_id, row) in rows {
         if seen.insert(row.key(resource_type, resource_id)) {
@@ -1060,85 +1067,6 @@ fn dedup_rows<'a>(
         }
     }
     kept
-}
-
-/// The hasher [`dedup_rows`] uses, in place of the standard library's SipHash.
-///
-/// A [`RowKey`] is 29 fields — most of them `Option<&String>` — so hashing one
-/// feeds a few hundred bytes through the hasher, once per index row. SipHash is
-/// a keyed MAC chosen for resistance to collision attacks on hash maps whose
-/// keys an attacker controls; nothing here is a durable map, the keys live for
-/// one resource's write and are discarded, and a collision costs one extra
-/// `RowKey` equality comparison rather than anything an attacker could exploit.
-/// The set is still keyed on full equality, so **no row can be dropped by a
-/// hash collision** — only the bucket distribution changes.
-///
-/// This is the FxHash mix (one multiply and a rotate per 8 bytes) rustc uses
-/// for its own interned tables. On the benchmark's import replay `dedup_rows`
-/// was 8.3% of the server's CPU profile, essentially all of it hashing.
-#[derive(Default, Clone, Copy)]
-struct BuildFxHasher;
-
-impl std::hash::BuildHasher for BuildFxHasher {
-    type Hasher = FxHasher;
-    fn build_hasher(&self) -> FxHasher {
-        FxHasher { hash: 0 }
-    }
-}
-
-struct FxHasher {
-    hash: u64,
-}
-
-impl FxHasher {
-    const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-
-    #[inline]
-    fn add(&mut self, word: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::SEED);
-    }
-}
-
-impl std::hash::Hasher for FxHasher {
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            self.add(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            self.add(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64);
-            bytes = &bytes[4..];
-        }
-        for &b in bytes {
-            self.add(b as u64);
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.add(i as u64);
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.add(i as u64);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.add(i);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.add(i as u64);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash
-    }
 }
 
 /// PostgreSQL implementation of SearchIndexWriter.
@@ -1153,6 +1081,10 @@ impl PostgresSearchIndexWriter {
     /// a grouped aggregate over one row per component.
     ///
     /// Returns the number of rows written.
+    ///
+    /// Composite values are folded at the default row limit of one resource
+    /// (65,536), not at a backend's `HFS_PG_MAX_COMPOSITE_ROWS`.
+    ///
     /// This low-level API accepts arbitrary extracted values and a raw client.
     /// Callers must provide their own transaction, tenant/resource advisory
     /// locks, current-row freshness check, and atomic replacement of stale
@@ -1167,7 +1099,14 @@ impl PostgresSearchIndexWriter {
         layout: IndexLayout,
         values: Vec<ExtractedValue>,
     ) -> StorageResult<usize> {
-        let rows = Self::build_rows(resource_type, resource_id, last_updated, layout, values);
+        let rows = Self::build_rows(
+            resource_type,
+            resource_id,
+            last_updated,
+            layout,
+            super::composite_rows::DEFAULT_MAX_COMPOSITE_ROWS,
+            values,
+        );
         Self::insert_rows(client, tenant_id, resource_type, resource_id, &rows).await?;
         Ok(rows.len())
     }
@@ -1182,12 +1121,16 @@ impl PostgresSearchIndexWriter {
         resource_id: &str,
         last_updated: DateTime<Utc>,
         layout: IndexLayout,
+        max_composite_rows: usize,
         values: Vec<ExtractedValue>,
     ) -> Vec<IndexRow> {
         // `drop_resources_backed` first: `_id`/`_lastUpdated` restate columns on
         // `resources` and are answered from there, so they never become rows.
-        let (plain, composites) =
-            Self::split_for_layout(Self::drop_resources_backed(values), layout);
+        let (plain, composites) = Self::split_for_layout(
+            Self::drop_resources_backed(values),
+            layout,
+            max_composite_rows,
+        );
 
         let mut rows: Vec<IndexRow> = Vec::with_capacity(plain.len() + composites.len());
         for value in &plain {
@@ -1290,12 +1233,15 @@ impl PostgresSearchIndexWriter {
     fn split_for_layout(
         values: Vec<ExtractedValue>,
         layout: IndexLayout,
+        max_composite_rows: usize,
     ) -> (
         Vec<ExtractedValue>,
         Vec<super::composite_rows::CompositeRow>,
     ) {
         match layout {
-            IndexLayout::Denormalized => super::composite_rows::fold_composites(values),
+            IndexLayout::Denormalized => {
+                super::composite_rows::fold_composites(values, max_composite_rows)
+            }
             IndexLayout::Legacy => (values, Vec::new()),
         }
     }
@@ -2067,8 +2013,11 @@ mod tests {
         };
         let values = vec![component("8480-6", 1), component("8462-4", 2)];
 
-        let (plain, folded) =
-            PostgresSearchIndexWriter::split_for_layout(values.clone(), IndexLayout::Denormalized);
+        let (plain, folded) = PostgresSearchIndexWriter::split_for_layout(
+            values.clone(),
+            IndexLayout::Denormalized,
+            super::super::composite_rows::DEFAULT_MAX_COMPOSITE_ROWS,
+        );
         assert_eq!(folded.len(), 1, "the pair folds into one row");
         assert_eq!(
             IndexRow::from_composite(&folded[0], None).composite_slot,
@@ -2076,8 +2025,11 @@ mod tests {
         );
         assert!(plain.is_empty(), "nothing is left unfolded");
 
-        let (plain, folded) =
-            PostgresSearchIndexWriter::split_for_layout(values, IndexLayout::Legacy);
+        let (plain, folded) = PostgresSearchIndexWriter::split_for_layout(
+            values,
+            IndexLayout::Legacy,
+            super::super::composite_rows::DEFAULT_MAX_COMPOSITE_ROWS,
+        );
         assert_eq!(plain.len(), 2, "one row per component");
         assert!(folded.is_empty(), "nothing is folded on a legacy layout");
     }
