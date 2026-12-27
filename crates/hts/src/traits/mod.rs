@@ -17,6 +17,7 @@ mod caches;
 mod code_system;
 mod concept_map;
 mod metadata;
+mod reserved_code_space;
 mod value_set;
 
 pub use caches::TerminologyCaches;
@@ -26,6 +27,10 @@ pub use code_system::{
 };
 pub use concept_map::ConceptMapOperations;
 pub use metadata::TerminologyMetadata;
+pub use reserved_code_space::{
+    DEFAULT_RESERVED_CODE_DISPLAY, MAX_RESERVED_CODE_SPACES, RESERVED_CODE_SPACE_EXTENSION_URL,
+    ReservedCodeSpace, ReservedCodeSpaces,
+};
 pub use value_set::ValueSetOperations;
 
 /// Combined supertrait that all HTS storage backends must implement.

@@ -490,6 +490,10 @@ pub struct SqliteTerminologyBackend {
     /// `$validate-code` all ask for the list on every request, and it only
     /// changes when a CodeSystem is written.
     pub(crate) global_supplements_cache: Arc<RwLock<Option<GlobalSupplements>>>,
+    /// The reserved code spaces of the stored code systems
+    /// (`CodeSystemOperations::reserved_code_spaces`), per version.
+    pub(crate) reserved_code_spaces_cache:
+        Arc<crate::backends::reserved_code_spaces::ReservedCodeSpaceCache>,
 }
 
 impl SqliteTerminologyBackend {
@@ -721,6 +725,7 @@ impl SqliteTerminologyBackend {
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            reserved_code_spaces_cache: Arc::default(),
         })
     }
 
@@ -893,6 +898,7 @@ impl SqliteTerminologyBackend {
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            reserved_code_spaces_cache: Arc::default(),
         })
     }
 
@@ -1141,6 +1147,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_exists_cache,
             refused_index,
             global_supplements_cache,
+            reserved_code_spaces_cache,
         } = self;
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
@@ -1177,6 +1184,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         if let Ok(mut guard) = global_supplements_cache.write() {
             *guard = None;
         }
+        reserved_code_spaces_cache.clear();
 
         // Process-global caches shared by every backend instance in this
         // process. CodeSystem writes and deletes already drop these on the
