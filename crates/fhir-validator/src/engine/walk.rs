@@ -122,7 +122,12 @@ impl WalkCtx<'_> {
         ));
     }
 
-    fn error_with_severity(&mut self, kind: ErrorKind, message: String, severity: Severity) {
+    pub(super) fn error_with_severity(
+        &mut self,
+        kind: ErrorKind,
+        message: String,
+        severity: Severity,
+    ) {
         self.errors.push(
             ValidationError::new(kind, self.path.render_dotted(), message).with_severity(severity),
         );
