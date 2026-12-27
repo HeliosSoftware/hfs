@@ -443,9 +443,62 @@ pub(super) async fn supplement_spellings(
         if !is_case_insensitive(client, Some(flags), &system_id).await {
             continue;
         }
-        for stored in stored_codes_like(client, &system_id, &asked, false).await? {
-            out.note(&asked, &stored);
+        let stored = stored_codes_like(client, &system_id, &asked, false).await?;
+        // The usual supplement writes its codes as the code system does.
+        if !stored.iter().any(|s| !asked.contains(&s.as_str())) {
+            continue;
         }
+        // Which concept each of these spellings is about is for the code
+        // system to say.
+        let Some(base_id) = supplemented_system_id(client, &system_id).await else {
+            continue;
+        };
+        let mut codes: Vec<&str> = asked.clone();
+        codes.extend(stored.iter().map(String::as_str));
+        let base_codes = stored_codes_like(client, &base_id, &codes, true).await?;
+        out.note(&asked, &stored, &base_codes);
     }
     Ok(out)
+}
+
+/// The storage id of the code system the stored supplement `supplement_id`
+/// supplements, as [`supplemented_case_sensitive`] resolves it.
+async fn supplemented_system_id(
+    client: &tokio_postgres::Client,
+    supplement_id: &str,
+) -> Option<String> {
+    let supplements: String = client
+        .query_opt(
+            "SELECT resource_json->>'supplements' FROM code_systems WHERE id = $1",
+            &[&supplement_id],
+        )
+        .await
+        .ok()
+        .flatten()?
+        .get::<_, Option<String>>(0)?;
+    let (url, version) = match supplements.split_once('|') {
+        Some((url, version)) if !version.is_empty() => (url, Some(version)),
+        Some((url, _)) => (url, None),
+        None => (supplements.as_str(), None),
+    };
+    let sql = format!(
+        "SELECT id FROM code_systems \
+         WHERE url = $1 AND content <> 'supplement' \
+           AND ($2::text IS NULL OR version = $2) \
+         ORDER BY {} LIMIT 1",
+        crate::backends::cs_precedence_order_by("code_systems")
+    );
+    let read = async |version: Option<&str>| {
+        client
+            .query_opt(&sql, &[&url, &version])
+            .await
+            .ok()
+            .flatten()
+            .map(|row| row.get::<_, String>(0))
+    };
+    match read(version).await {
+        Some(found) => Some(found),
+        None if version.is_some() => read(None).await,
+        None => None,
+    }
 }

@@ -397,11 +397,49 @@ pub(super) fn supplement_spellings(
         return Ok(out);
     }
     for system_id in case_insensitive_supplements(conn, supplement_urls)? {
-        for stored in stored_codes_like(conn, &system_id, &asked, false)? {
-            out.note(&asked, &stored);
+        let stored = stored_codes_like(conn, &system_id, &asked, false)?;
+        // The usual supplement writes its codes as the code system does.
+        if !stored.iter().any(|s| !asked.contains(&s.as_str())) {
+            continue;
         }
+        // Which concept each of these spellings is about is for the code
+        // system to say.
+        let Some(base_id) = supplemented_system_id(conn, &system_id) else {
+            continue;
+        };
+        let mut codes: Vec<&str> = asked.clone();
+        codes.extend(stored.iter().map(String::as_str));
+        let base_codes = stored_codes_like(conn, &base_id, &codes, true)?;
+        out.note(&asked, &stored, &base_codes);
     }
     Ok(out)
+}
+
+/// The storage id of the code system the stored supplement `supplement_id`
+/// supplements, as [`supplemented_case_sensitive`] resolves it.
+fn supplemented_system_id(conn: &Connection, supplement_id: &str) -> Option<String> {
+    let (_, _, supplements) = case_row(conn, supplement_id)?;
+    let supplements = supplements?;
+    let (url, version) = match supplements.split_once('|') {
+        Some((url, version)) if !version.is_empty() => (url, Some(version)),
+        Some((url, _)) => (url, None),
+        None => (supplements.as_str(), None),
+    };
+    let sql = format!(
+        "SELECT id FROM code_systems \
+         WHERE url = ?1 AND content <> 'supplement' AND (?2 IS NULL OR version = ?2) \
+         ORDER BY {} LIMIT 1",
+        crate::backends::cs_precedence_order_by("code_systems")
+    );
+    let read = |version: Option<&str>| {
+        conn.query_row(&sql, rusqlite::params![url, version], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()
+        .ok()
+        .flatten()
+    };
+    read(version).or_else(|| version.and_then(|_| read(None)))
 }
 
 #[cfg(test)]

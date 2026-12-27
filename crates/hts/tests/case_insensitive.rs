@@ -818,6 +818,133 @@ async fn assert_colliding_codes_contract(app: App) {
         }
         let response = validate_in_value_set(&app, &all, &system, "M").await;
         assert_eq!(value(&response, "display"), "mega", "{name}: {response}");
+
+        // A supplement entry is about the concept its code means in the code
+        // system: `M` says nothing about `m`, `ph` nothing about `pH` or
+        // `PH`, and `ALPHA` is `Alpha`.
+        let supp = names.url(&format!("{name}-supp"));
+        app.import(bundle(vec![json!({
+            "resourceType": "CodeSystem", "url": supp, "version": "0.1.0",
+            "status": "active", "content": "supplement", "supplements": system,
+            "property": [{"code": "band", "type": "code"}],
+            "concept": [
+                {"code": "M", "display": "Mega (supplement)",
+                 "designation": [{"language": "nl", "value": "mega-nl"}],
+                 "property": [{"code": "band", "valueCode": "big"}]},
+                {"code": "ph", "display": "Ph (supplement)",
+                 "designation": [{"language": "nl", "value": "ph-nl"}],
+                 "property": [{"code": "band", "valueCode": "unclear"}]},
+                {"code": "ALPHA",
+                 "designation": [{"language": "nl", "value": "alfa"}],
+                 "property": [{"code": "band", "valueCode": "first"}]}
+            ]
+        })]))
+        .await;
+        for (code, designation, band) in [
+            ("m", None, None),
+            ("M", Some("mega-nl"), Some("big")),
+            ("pH", None, None),
+            ("PH", None, None),
+            ("Alpha", Some("alfa"), Some("first")),
+            ("alpha", Some("alfa"), Some("first")),
+        ] {
+            let (status, response) = app
+                .post(
+                    "/CodeSystem/$lookup",
+                    parameters(json!([
+                        {"name": "system", "valueUri": system},
+                        {"name": "code", "valueCode": code},
+                        {"name": "useSupplement", "valueCanonical": supp}
+                    ])),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{name} {code}: {response}");
+            let text = response.to_string();
+            for (other, _) in [("mega-nl", ()), ("ph-nl", ()), ("alfa", ())] {
+                assert_eq!(
+                    text.contains(other),
+                    designation == Some(other),
+                    "{name} {code} {other}: {response}"
+                );
+            }
+            for other in ["big", "unclear", "first"] {
+                assert_eq!(
+                    text.contains(&format!("\"valueCode\":\"{other}\"")),
+                    band == Some(other),
+                    "{name} {code} {other}: {response}"
+                );
+            }
+        }
+        // The display the supplement gives `M` is not a display of `m`.
+        for (code, valid) in [("M", true), ("m", false)] {
+            let response = app
+                .post_ok(
+                    "/CodeSystem/$validate-code",
+                    parameters(json!([
+                        {"name": "url", "valueUri": system},
+                        {"name": "code", "valueCode": code},
+                        {"name": "display", "valueString": "Mega (supplement)"},
+                        {"name": "useSupplement", "valueCanonical": supp}
+                    ])),
+                )
+                .await;
+            assert_eq!(
+                value(&response, "result"),
+                valid,
+                "{name} {code}: {response}"
+            );
+        }
+        for (code, display) in [("pH", "Ph (supplement)"), ("PH", "Ph (supplement)")] {
+            let response = app
+                .post_ok(
+                    "/CodeSystem/$validate-code",
+                    parameters(json!([
+                        {"name": "url", "valueUri": system},
+                        {"name": "code", "valueCode": code},
+                        {"name": "display", "valueString": display},
+                        {"name": "useSupplement", "valueCanonical": supp}
+                    ])),
+                )
+                .await;
+            assert_eq!(
+                value(&response, "result"),
+                false,
+                "{name} {code}: {response}"
+            );
+        }
+        // The same in an expansion with the supplement's designations and
+        // properties.
+        let response = app
+            .post_ok(
+                "/ValueSet/$expand",
+                parameters(json!([
+                    {"name": "url", "valueUri": all},
+                    {"name": "useSupplement", "valueCanonical": supp},
+                    {"name": "includeDesignations", "valueBoolean": true},
+                    {"name": "property", "valueString": "band"}
+                ])),
+            )
+            .await;
+        let entries = response["expansion"]["contains"].as_array().unwrap();
+        assert_eq!(entries.len(), 5, "{response}");
+        for entry in entries {
+            let code = entry["code"].as_str().unwrap();
+            let text = entry.to_string();
+            for (owner, said) in [
+                ("M", "mega-nl"),
+                ("M", "big"),
+                ("Alpha", "alfa"),
+                ("Alpha", "first"),
+                ("", "ph-nl"),
+                ("", "unclear"),
+            ] {
+                assert_eq!(
+                    text.contains(&format!("\"{said}\"")),
+                    code == owner,
+                    "{name} {code} {said}: {response}"
+                );
+            }
+        }
     }
 }
 

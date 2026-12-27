@@ -422,14 +422,33 @@ pub(crate) struct SupplementSpellings {
 }
 
 impl SupplementSpellings {
-    /// Record that a supplement stores `stored`, for each of the `asked`
-    /// codes it is another spelling of.
-    pub(crate) fn note(&mut self, asked: &[&str], stored: &str) {
-        for code in asked {
-            if *code != stored && same_code(code, stored) {
-                let list = self.by_stored.entry(stored.to_owned()).or_default();
-                if !list.iter().any(|c| c == code) {
-                    list.push((*code).to_owned());
+    /// Record which of the `asked` codes each of the spellings
+    /// `supplement_codes` of a supplement stands for. `base_codes` are the
+    /// codes the supplemented code system stores for all of them.
+    ///
+    /// A supplement entry is about one concept of the code system, the one
+    /// [`stored_spelling`] gives for its code there: itself when the code
+    /// system has it as written, else its one other spelling, else none. It
+    /// is filed under an asked code only when that code means the same
+    /// concept, so `M` in a supplement says nothing about `m` when the code
+    /// system has both, and `ph` nothing about either of `pH` and `PH`.
+    pub(crate) fn note(
+        &mut self,
+        asked: &[&str],
+        supplement_codes: &[String],
+        base_codes: &[String],
+    ) {
+        let concept = |code: &str| stored_spelling(code, base_codes.iter().map(String::as_str));
+        for stored in supplement_codes {
+            let Some(meant) = concept(stored) else {
+                continue;
+            };
+            for code in asked {
+                if *code != stored && concept(code) == Some(meant) {
+                    let list = self.by_stored.entry(stored.clone()).or_default();
+                    if !list.iter().any(|c| c == code) {
+                        list.push((*code).to_owned());
+                    }
                 }
             }
         }
@@ -486,6 +505,34 @@ impl SupplementSpellings {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_supplement_entry_is_filed_under_the_concept_it_is_about() {
+        let owned = |codes: &[&str]| codes.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let base = owned(&["m", "M", "pH", "PH", "Beta"]);
+        let mut spellings = SupplementSpellings::default();
+        spellings.note(
+            &["m", "pH", "PH", "Beta", "beta"],
+            &owned(&["M", "ph", "BETA"]),
+            &base,
+        );
+        // `M` is a code of its own, `ph` is neither `pH` nor `PH`.
+        let asked = owned(&["m", "pH", "PH", "Beta", "beta"]);
+        let mut found: HashMap<String, Vec<u8>> = HashMap::new();
+        found.insert("M".into(), vec![1]);
+        found.insert("ph".into(), vec![2]);
+        found.insert("BETA".into(), vec![3]);
+        let out = spellings.under_asked(found, &asked);
+        assert_eq!(out.get("Beta"), Some(&vec![3]));
+        assert_eq!(out.get("beta"), Some(&vec![3]));
+        for code in ["m", "pH", "PH"] {
+            assert_eq!(out.get(code), None, "{code}");
+        }
+        assert_eq!(
+            spellings.with_stored(&asked).last().map(String::as_str),
+            Some("BETA")
+        );
+    }
 
     #[test]
     fn only_ascii_letters_are_folded() {
