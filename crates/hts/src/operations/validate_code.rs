@@ -7740,6 +7740,11 @@ async fn keep_version_of_unknown_system<B: TerminologyBackend>(
 /// Most value sets followed to find out whether a system can be inferred.
 const MAX_INFER_VALUE_SETS: usize = 64;
 
+/// Most code systems looked up to find out whether a system can be
+/// inferred. Each costs one existence check, and a caller can name as many
+/// as fit in a request with `tx-resource` value sets.
+const MAX_INFER_SYSTEMS: usize = 64;
+
 /// The system of a code cannot be inferred from a value set that includes
 /// all of a code system the server does not have: the code may be one of
 /// that system's, and nothing here can tell. Value sets the value set
@@ -7748,9 +7753,15 @@ const MAX_INFER_VALUE_SETS: usize = 64;
 /// An include that lists its codes says what they are without the code
 /// system, and is not a reason to refuse.
 ///
+/// The work is bounded: the resources sent with the request are indexed
+/// once, each code system is looked for once, without reading it, and a
+/// value set with more than [`MAX_INFER_SYSTEMS`] code systems to look for
+/// is refused.
+///
 /// ## Errors
 ///
-/// Returns [`HtsError::NotFound`] (HTTP 404) naming the code system.
+/// Returns [`HtsError::NotFound`] (HTTP 404) naming the code system, and
+/// [`HtsError::TooCostly`] (HTTP 422) past [`MAX_INFER_SYSTEMS`].
 async fn ensure_system_can_be_inferred<B: TerminologyBackend>(
     backend: &B,
     ctx: &TenantContext,
@@ -7759,19 +7770,38 @@ async fn ensure_system_can_be_inferred<B: TerminologyBackend>(
     url: &str,
     vs_version: Option<&str>,
 ) -> Result<(), HtsError> {
-    let tx_resources = collect_resource_params(params, "tx-resource");
-    let supplied = |resource_type: &str, canonical: &str| {
-        tx_resources.iter().find(|r| {
-            r.get("resourceType").and_then(Value::as_str) == Some(resource_type)
-                && r.get("url").and_then(Value::as_str) == Some(canonical)
-        })
-    };
+    // The resources sent with the request, indexed once: a value set by its
+    // url (the first one sent wins), a code system by its url.
+    let mut supplied_value_sets: HashMap<&str, &Value> = HashMap::new();
+    let mut supplied_code_systems: HashSet<&str> = HashSet::new();
+    for resource in params
+        .iter()
+        .filter(|p| p.get("name").and_then(Value::as_str) == Some("tx-resource"))
+        .filter_map(|p| p.get("resource"))
+    {
+        let Some(canonical) = resource.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        match resource.get("resourceType").and_then(Value::as_str) {
+            Some("ValueSet") => {
+                supplied_value_sets.entry(canonical).or_insert(resource);
+            }
+            Some("CodeSystem") => {
+                supplied_code_systems.insert(canonical);
+            }
+            _ => {}
+        }
+    }
     let Some(first) = load_source_value_set(instance, backend, ctx, url, vs_version).await else {
         return Ok(());
     };
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
     seen.insert(url.to_string());
+    // The code systems to look for, each once, in the order met. One that
+    // was sent with the request, or that the server knows without a
+    // resource, is not looked for.
     let mut systems: Vec<String> = Vec::new();
+    let mut met: HashSet<String> = HashSet::new();
     let mut pending = vec![first];
     while let Some(value_set) = pending.pop() {
         let includes = value_set
@@ -7785,7 +7815,17 @@ async fn ensure_system_can_be_inferred<B: TerminologyBackend>(
                 .and_then(Value::as_array)
                 .is_some_and(|concepts| !concepts.is_empty());
             if let Some(system) = include.get("system").and_then(Value::as_str) {
-                if !lists_codes && !systems.iter().any(|known| known == system) {
+                if !lists_codes
+                    && system != crate::bcp13::BCP13_SYSTEM
+                    && !supplied_code_systems.contains(system)
+                    && !met.contains(system)
+                {
+                    if systems.len() >= MAX_INFER_SYSTEMS {
+                        return Err(HtsError::TooCostly(format!(
+                            "The system of the code cannot be inferred: the value set '{url}'                              includes more than {MAX_INFER_SYSTEMS} code systems that would                              have to be looked up; give the system of the code"
+                        )));
+                    }
+                    met.insert(system.to_string());
                     systems.push(system.to_string());
                 }
             }
@@ -7806,8 +7846,8 @@ async fn ensure_system_can_be_inferred<B: TerminologyBackend>(
                 {
                     continue;
                 }
-                let found = match supplied("ValueSet", imported) {
-                    Some(resource) => Some(resource.clone()),
+                let found = match supplied_value_sets.get(imported) {
+                    Some(resource) => Some((*resource).clone()),
                     None => load_source_value_set(None, backend, ctx, imported, version).await,
                 };
                 pending.extend(found);
@@ -7815,21 +7855,8 @@ async fn ensure_system_can_be_inferred<B: TerminologyBackend>(
         }
     }
     for system in systems {
-        // Sent with the request, or one the server knows without a resource.
-        if supplied("CodeSystem", &system).is_some() || system == crate::bcp13::BCP13_SYSTEM {
-            continue;
-        }
-        let stored = CodeSystemOperations::search(
-            backend,
-            ctx,
-            crate::types::ResourceSearchQuery {
-                url: Some(system.clone()),
-                count: Some(1),
-                ..Default::default()
-            },
-        )
-        .await?;
-        if stored.is_empty() {
+        // Whether it is there, without reading it.
+        if !CodeSystemOperations::code_system_exists(backend, ctx, &system).await? {
             return Err(HtsError::NotFound(format!(
                 "The system of the code cannot be inferred: the value set '{url}' includes \
                  the code system '{system}', which this server has no definition of, and \

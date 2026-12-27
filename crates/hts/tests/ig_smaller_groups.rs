@@ -865,6 +865,72 @@ async fn assert_unknown_system_is_not_guessed_around(app: App) {
     );
 }
 
+/// What `inferSystem` looks up is bounded: a value set that names more code
+/// systems to look for than the limit is refused, whatever the request
+/// supplies, and a code system named many times counts once.
+async fn assert_infer_system_lookups_are_bounded(app: App) {
+    let known = "http://example.org/4132/bound/cs";
+    let importing = "http://example.org/4132/bound/importing";
+    let supplied = "http://example.org/4132/bound/supplied";
+    app.import(bundle(&[
+        code_system(known, "1", json!([{"code": "a", "display": "A"}])),
+        json!({"resourceType": "ValueSet", "url": importing, "version": "1.0.0",
+               "status": "active",
+               "compose": {"include": [{"system": known}, {"valueSet": [supplied]}]}}),
+        json!({"resourceType": "ValueSet", "url": supplied, "version": "1.0.0",
+               "status": "active", "compose": {"include": [{"system": known}]}}),
+    ]))
+    .await;
+    // The request sends its own copy of the imported value set, which is
+    // the one that is looked at, and names `systems` in it.
+    let infer = |systems: Vec<String>| {
+        let include: Vec<Value> = systems.iter().map(|s| json!({"system": s})).collect();
+        parameters(json!([
+            {"name": "url", "valueUri": importing},
+            {"name": "code", "valueCode": "a"},
+            {"name": "inferSystem", "valueBoolean": true},
+            {"name": "tx-resource", "resource": {
+                "resourceType": "ValueSet", "url": supplied, "status": "active",
+                "compose": {"include": include}}}
+        ]))
+    };
+    let unknown = |n: usize| format!("http://example.org/4132/bound/unknown-{n}");
+
+    // More code systems than are looked up: refused as too costly.
+    let (status, outcome) = app
+        .post(
+            "/ValueSet/$validate-code",
+            infer((0..200).map(unknown).collect()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{outcome}");
+    let found = issues(&outcome);
+    assert_eq!(found.len(), 1, "{outcome}");
+    assert_eq!(
+        (found[0].2.as_str(), found[0].3.as_str()),
+        ("too-costly", "too-costly"),
+        "{outcome}"
+    );
+    assert!(found[0].4.contains("give the system"), "{outcome}");
+
+    // Within the limit they are looked up, and the first unknown one named.
+    let (status, outcome) = app
+        .post(
+            "/ValueSet/$validate-code",
+            infer((0..20).map(unknown).collect()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{outcome}");
+    assert!(issues(&outcome)[0].4.contains(&unknown(0)), "{outcome}");
+
+    // One code system named many times is one code system.
+    let (status, outcome) = app
+        .post("/ValueSet/$validate-code", infer(vec![unknown(7); 500]))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{outcome}");
+    assert!(issues(&outcome)[0].4.contains(&unknown(7)), "{outcome}");
+}
+
 macro_rules! on_both_stores {
     ($($contract:ident => $sqlite:ident, $postgres:ident;)*) => {$(
         #[cfg(feature = "sqlite")]
@@ -890,4 +956,5 @@ on_both_stores! {
     assert_no_known_display_is_reported => no_known_display_is_reported_sqlite, no_known_display_is_reported_postgres;
     assert_draft_is_relative_to_the_value_set => draft_is_relative_to_the_value_set_sqlite, draft_is_relative_to_the_value_set_postgres;
     assert_unknown_system_is_not_guessed_around => unknown_system_is_not_guessed_around_sqlite, unknown_system_is_not_guessed_around_postgres;
+    assert_infer_system_lookups_are_bounded => infer_system_lookups_are_bounded_sqlite, infer_system_lookups_are_bounded_postgres;
 }

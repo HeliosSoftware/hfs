@@ -1117,7 +1117,10 @@ it imports) cannot be used to infer the system of a code: the code may be one
 of that system's. `ValueSet/$validate-code` with `inferSystem=true` and no
 `system` is then refused with **404** and an OperationOutcome (`not-found`)
 that names the code system, instead of answering from the systems it does
-have. With a `system`, the request is answered as before. A `coding` of such
+have. With a `system`, the request is answered as before. At most 64 code
+systems are looked up for this (one existence check each; a code system sent
+as `tx-resource` is not looked up): a value set that names more is refused
+with **422** (`too-costly`), and the caller has to give the `system`. A `coding` of such
 a system is reported as of an unknown code system only (not also as an
 unknown code), and the answer keeps the `version` the coding came with.
 
