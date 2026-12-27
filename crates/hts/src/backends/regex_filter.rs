@@ -53,7 +53,7 @@ pub(crate) fn compile(pattern: &str) -> Result<Regex, HtsError> {
                  ASCII classes such as [A-Za-z0-9] in place of \\w or \\d"
             )),
             other => HtsError::VsInvalid(format!(
-                "ValueSet compose filter has an invalid regular expression '{pattern}': {other}"
+                "The regex '{pattern}' is not valid in a ValueSet compose filter: {other}"
             )),
         })
 }
