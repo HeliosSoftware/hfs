@@ -49,7 +49,7 @@ Root batch entry `request.url` values recognized:
 | GET | `/CodeSystem/$validate-code` | – | Scalar `url`/`system` + `code` validation |
 | POST | `/CodeSystem/$validate-code` | Params | Coding / CodeableConcept validation |
 | POST | `/CodeSystem/$batch-validate-code` | Params | Bulk validation — shared `url` and other parameters + repeated `validation`, each answered as `$validate-code` answers it |
-| GET | `/CodeSystem/$subsumes` | – | `system` + `codeA` + `codeB` |
+| GET | `/CodeSystem/$subsumes` | – | `system` + `codeA` + `codeB`; unknown code → 400 `code-invalid`, `hierarchyMeaning` not `is-a` → 400 `not-supported` |
 | POST | `/CodeSystem/$subsumes` | Params | Structured `codingA` / `codingB` |
 | GET | `/CodeSystem/{id}/$lookup` | – | Instance lookup (id overrides `system`) |
 | POST | `/CodeSystem/{id}/$lookup` | Params | Instance lookup |

@@ -543,7 +543,8 @@ hts run --database-url :memory:
 ```
 code_systems          - canonical CodeSystem metadata
 concepts              - individual codes with display and definition
-concept_hierarchy     - pre-materialized parent→child links (used by $subsumes)
+concept_hierarchy     - direct parent→child links, one row per stated edge
+concept_closure       - every (ancestor, descendant) pair, each concept with itself
 concept_properties    - arbitrary FHIR properties per concept
 concept_designations  - alternate names and translations per concept
 value_sets            - canonical ValueSet metadata and compose rules
@@ -1311,6 +1312,71 @@ curl -X POST http://localhost:8090/CodeSystem/\$subsumes \
 ```
 
 Returns one of: `equivalent`, `subsumes`, `subsumed-by`, or `not-subsumed`.
+
+`$subsumes` does not answer from every code system:
+
+| Request | Answer |
+|---|---|
+| A code the code system does not have | `400`, issue `code-invalid` with the `invalid-code` terminology issue type. The text names the code and the code system, `expression` names the parameter (`codeA`, `codeB`, `codingA` or `codingB`; `codeA` when both are unknown) |
+| A code system whose `hierarchyMeaning` is `part-of`, `grouped-by` or `classified-with` | `400`, issue `not-supported`, whatever the two codes are. Only an `is-a` hierarchy states subsumption; a code system that states no meaning is taken as `is-a` |
+| No `system`, or a `codingA` / `codingB` without one | `400`, issue `invalid` with the `invalid-data` issue type |
+| A code system (or a version of it) that is not stored | `404`, issue `not-found` |
+
+### Concept Hierarchy
+
+A code system states which concept is above which in three ways, and HTS
+reads them as one hierarchy:
+
+- concepts nested in a concept (`CodeSystem.concept.concept`);
+- a **parent property** on the child, with the code of the parent as its value;
+- a **child property** on the parent, with the code of the child as its value.
+
+A property is a parent or child property when the code system declares it
+(`CodeSystem.property`) with the uri
+`http://hl7.org/fhir/concept-properties#parent` or `…#child`, under whatever
+code: the HL7 v3 code systems name theirs `subsumedBy`. A property whose code
+is literally `parent` or `child` counts too, declared or not, unless the code
+system declares that code with the uri of the other one. Only values of type
+`code` state an edge.
+
+- A concept may have several parents, by any mix of the three ways. Everything
+  that reads the hierarchy follows every parent.
+- A cycle (two concepts that each name the other as parent) is kept as stated.
+  Its members are ancestors and descendants of each other, so `$subsumes`
+  answers `subsumes` for them either way round. The server logs a warning with
+  the code system and some of the codes when it builds the closure. A concept
+  is never its own `descendent-of`.
+- In a code system that is not case sensitive (`caseSensitive` absent or
+  `false`), a property value that is no code as written names the concept
+  whose code is the same ignoring case.
+- A concept of a code system without any hierarchy is within itself: `is-a X`
+  selects `X`, `is-not-a X` everything else.
+
+`$subsumes`, `$closure`, `$lookup` (`parent` and `child` properties, each
+concept once), the implicit value sets (`?fhir_vs=isa/<code>`), nested
+`$expand` output and these `ValueSet.compose` filter operators on `concept`
+all read that one hierarchy, with the same answers on SQLite and PostgreSQL:
+
+| Operator | Selects |
+|---|---|
+| `is-a` | the concept and everything below it |
+| `descendent-of` | everything below it, not the concept |
+| `is-not-a` | everything that `is-a` does not select |
+| `child-of` | its direct children |
+| `descendent-leaf` | what is below it and has no children itself |
+| `generalizes` | the concept and everything above it |
+| `in` / `not-in` | the listed codes / all others |
+
+The edges are written when a code system is imported or written, and the
+transitive closure is stored with them, for every code system that has
+concepts. A database written by an earlier release is brought up to date at
+the first start: the edges of parent and child properties under other codes
+than `parent` are added once, read through the property index, so a code
+system that has no such property (SNOMED CT, LOINC, RxNorm) is not read; and
+a closure is built for each code system that has none. Both steps are
+transactions that leave nothing behind when interrupted, each is logged with
+the time it took, and on PostgreSQL servers starting together do them one
+after the other: the second finds the work done.
 
 ### Translate a Code
 
