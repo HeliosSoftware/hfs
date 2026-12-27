@@ -3808,6 +3808,10 @@ impl UpstreamClient {
                 }
                 if !params.system.is_empty() {
                     parameters.push(json!({"name": "system", "valueUri": params.system.clone()}));
+                } else if !params.code.is_empty() {
+                    // A code with no system is refused (400) unless the
+                    // server is asked to take the system from the value set.
+                    parameters.push(json!({"name": "inferSystem", "valueBoolean": true}));
                 }
                 if let Some(v) = trim_opt(params.system_version.clone()) {
                     parameters.push(json!({"name": "systemVersion", "valueString": v}));
