@@ -788,6 +788,9 @@ fn parse_concept_map(cm: &Value) -> Option<ParsedConceptMap> {
     let empty = vec![];
     let groups = cm["group"].as_array().unwrap_or(&empty);
 
+    // Two groups are one only when they agree in both systems and both
+    // versions: a map may hold a group per version of a code system (#4262).
+
     for group in groups {
         let (source_system, source_in_canonical) =
             split_canonical(group["source"].as_str().unwrap_or(""));
@@ -798,10 +801,12 @@ fn parse_concept_map(cm: &Value) -> Option<ParsedConceptMap> {
         let target_version =
             target_in_canonical.or_else(|| first_str(group, &["targetVersion"]).map(str::to_owned));
         let unmapped = normalise_unmapped(&group["unmapped"]);
-        match parsed_groups
-            .iter_mut()
-            .find(|g| g.source_system == source_system && g.target_system == target_system)
-        {
+        match parsed_groups.iter_mut().find(|g| {
+            g.source_system == source_system
+                && g.target_system == target_system
+                && g.source_version == source_version
+                && g.target_version == target_version
+        }) {
             Some(known) => {
                 if known.unmapped.is_none() {
                     known.unmapped = unmapped;

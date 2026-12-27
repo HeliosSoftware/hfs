@@ -51,7 +51,9 @@
 //! holds the counters and what was already read. That a value set cannot be
 //! evaluated (it is not stored, say) is found out once a request, whatever
 //! the number of codes that would have been looked up in it, and at most
-//! [`MAX_FAILED_SCOPE_LOOKUPS`] map scopes are looked up in vain.
+//! [`MAX_FAILED_SCOPE_LOOKUPS`] map scopes are looked up in vain: with more
+//! scopes than that, those that resolve to no value set are told apart in
+//! one statement and not looked up.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -93,9 +95,11 @@ pub const MAX_SCOPE_CHECKS: usize = 50;
 
 /// The most map scopes one request looks up in vain. A scope that names no
 /// value set this server can evaluate does not limit its map, and finding
-/// that out is the slow path of `$validate-code`. Once this many lookups
-/// have failed, a scope that is not a stored value set is taken not to be
-/// one this server can evaluate without asking (the message says so).
+/// that out is the slow path of `$validate-code`. A request that could
+/// meet more such scopes first asks, in one statement, which of its scopes
+/// resolve to a value set at all (`value_sets_resolvable`); one that does
+/// not is not looked up, since the lookup could only fail. The answer is
+/// the same either way.
 pub const MAX_FAILED_SCOPE_LOOKUPS: usize = 4;
 
 /// How often one value set may fail to evaluate, for a reason that could be
@@ -350,12 +354,11 @@ pub struct Reader<'a, B: TranslateStore> {
     expansions: HashMap<String, Option<Vec<ExpandedCode>>>,
     /// The map scopes concepts were checked against.
     scopes_checked: HashSet<String>,
-    /// Map scope (without version) → whether a value set is stored under it.
-    scopes_stored: HashMap<String, bool>,
+    /// Map scope (without version) → whether it resolves to a value set
+    /// from what is stored (`value_sets_resolvable`).
+    scopes_resolvable: HashMap<String, bool>,
     /// Map scopes that turned out not to be evaluable.
     failed_scope_lookups: usize,
-    /// Map scopes taken as not evaluable without a lookup.
-    scopes_not_looked_up: HashSet<String>,
     /// Targets looked up in a requested target scope.
     target_scope_checks: usize,
     /// The target code systems whose codes were checked.
@@ -378,9 +381,8 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
             failures: HashMap::new(),
             expansions: HashMap::new(),
             scopes_checked: HashSet::new(),
-            scopes_stored: HashMap::new(),
+            scopes_resolvable: HashMap::new(),
             failed_scope_lookups: 0,
-            scopes_not_looked_up: HashSet::new(),
             target_scope_checks: 0,
             target_systems: HashSet::new(),
             confirmations: 0,
@@ -462,16 +464,17 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
         Ok(member)
     }
 
-    /// Finds out in one statement which of `scopes` are stored value sets,
-    /// when there are more of them than this request may still look up in
-    /// vain. With fewer, each is simply looked up.
+    /// Finds out in one statement which of `scopes` can be resolved to a
+    /// value set at all, when there are more of them than this request may
+    /// still look up in vain. With fewer, each is simply looked up.
     async fn learn_scopes(&mut self, scopes: &[&str]) -> Result<(), HtsError> {
         let mut unknown: Vec<String> = Vec::new();
         for scope in scopes {
             let url = split_canonical(scope).0;
             if !self.scopes_checked.contains(*scope)
                 && !self.unevaluable.contains(*scope)
-                && !self.scopes_stored.contains_key(url)
+                && !self.scopes_resolvable.contains_key(url)
+                && !needs_no_stored_row(url)
                 && !unknown.iter().any(|known| known == url)
             {
                 unknown.push(url.to_owned());
@@ -480,23 +483,26 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
         if self.failed_scope_lookups + unknown.len() <= MAX_FAILED_SCOPE_LOOKUPS {
             return Ok(());
         }
-        let stored: HashSet<String> = self
+        let resolvable: HashSet<String> = self
             .backend
-            .value_sets_stored(self.ctx, &unknown)
+            .value_sets_resolvable(self.ctx, &unknown)
             .await?
             .into_iter()
             .collect();
         for url in unknown {
-            let is_stored = stored.contains(&url);
-            self.scopes_stored.insert(url, is_stored);
+            let is_resolvable = resolvable.contains(&url);
+            self.scopes_resolvable.insert(url, is_resolvable);
         }
         Ok(())
     }
 
     /// Whether a map with the scope `scope` applies to the concept asked
     /// for: [`Self::in_value_set`], within [`MAX_SCOPE_CHECKS`] value sets
-    /// evaluated and [`MAX_FAILED_SCOPE_LOOKUPS`] that could not be.
-    /// `Err(())` when the budget is used up.
+    /// evaluated. `Err(())` when the budget is used up.
+    ///
+    /// A scope that [`Self::learn_scopes`] found not to resolve to a value
+    /// set is not looked up: the lookup could only fail, so the answer is
+    /// the one it would have given, whatever was looked up before.
     async fn in_scope(
         &mut self,
         scope: &str,
@@ -505,20 +511,12 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
         if self.unevaluable.contains(scope) {
             return Ok(Ok(None));
         }
-        let stored = self.scopes_stored.get(split_canonical(scope).0).copied();
+        let url = split_canonical(scope).0;
+        let resolvable = self.scopes_resolvable.get(url).copied();
         if !self.scopes_checked.contains(scope) {
-            if stored != Some(true) && self.failed_scope_lookups >= MAX_FAILED_SCOPE_LOOKUPS {
-                // An implicit value set (`?fhir_vs`, a code system's own) is
-                // not stored and can be evaluated; anything else that is
-                // not stored cannot.
-                if stored == Some(false) && !scope.contains("?fhir_vs") {
-                    self.unevaluable.insert(scope.to_owned());
-                    self.scopes_not_looked_up.insert(scope.to_owned());
-                    return Ok(Ok(None));
-                }
-                if stored.is_none() {
-                    return Ok(Err(()));
-                }
+            if resolvable == Some(false) && !needs_no_stored_row(url) {
+                self.unevaluable.insert(scope.to_owned());
+                return Ok(Ok(None));
             }
             if self.scopes_checked.len() >= MAX_SCOPE_CHECKS {
                 return Ok(Err(()));
@@ -528,7 +526,7 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
         let member = self
             .in_value_set(scope, &ask.system, ask.version.as_deref(), &ask.code)
             .await?;
-        if member.is_none() && self.unevaluable.contains(scope) && stored != Some(true) {
+        if member.is_none() && self.unevaluable.contains(scope) && resolvable != Some(true) {
             // A scope that limits nothing does not use up the budget of the
             // scopes that do, as long as finding that out is within its own.
             if self.failed_scope_lookups < MAX_FAILED_SCOPE_LOOKUPS {
@@ -654,19 +652,24 @@ fn groups_for<'m>(map: &'m StoredMap, ask: &Ask) -> Vec<&'m StoredMapGroup> {
         .collect()
 }
 
+/// Whether the element row `row` is of the group `group`: the same systems,
+/// in the same versions. One map may hold a group per version of a code
+/// system, and each has its own elements and `unmapped`.
+fn row_in_group(row: &StoredMapElement, group: &StoredMapGroup) -> bool {
+    if group.source_system != row.source_system || group.target_system != row.target_system {
+        return false;
+    }
+    let extra = ElementExtra::of(row);
+    extra.source_version == group.source_version && extra.target_version == group.target_version
+}
+
 fn elements_for<'m>(
     map: &StoredMap,
     groups: &[&StoredMapGroup],
     rows: &'m [StoredMapElement],
 ) -> Vec<&'m StoredMapElement> {
     rows.iter()
-        .filter(|row| {
-            row.map_id == map.id
-                && groups.iter().any(|group| {
-                    group.source_system == row.source_system
-                        && group.target_system == row.target_system
-                })
-        })
+        .filter(|row| row.map_id == map.id && groups.iter().any(|group| row_in_group(row, group)))
         .collect()
 }
 
@@ -937,7 +940,6 @@ async fn forward<B: TranslateStore>(
     let mut any_scoped_out = false;
     let mut unchecked = 0usize;
     let mut candidates: Vec<Candidate<'_>> = Vec::new();
-    let mut not_looked_up = 0usize;
 
     let scopes: Vec<&str> = maps
         .iter()
@@ -982,13 +984,6 @@ async fn forward<B: TranslateStore>(
             unchecked += 1;
             continue;
         };
-        if map
-            .source_scope
-            .as_deref()
-            .is_some_and(|scope| reader.scopes_not_looked_up.contains(scope))
-        {
-            not_looked_up += 1;
-        }
         if let (Some(scope), Some(false)) = (map.source_scope.as_deref(), in_scope) {
             any_scoped_out = true;
             if named {
@@ -1040,9 +1035,6 @@ async fn forward<B: TranslateStore>(
     let mut answer = Answer::default();
     if unchecked > 0 {
         answer.note(too_many_scopes(unchecked));
-    }
-    if not_looked_up > 0 {
-        answer.note(scopes_not_looked_up(not_looked_up));
     }
     for candidate in &candidates {
         let canonical = candidate.canonical();
@@ -1152,12 +1144,11 @@ fn too_many_scopes(unchecked: usize) -> String {
     )
 }
 
-fn scopes_not_looked_up(maps: usize) -> String {
-    format!(
-        "{maps} ConceptMap(s) were taken to apply without a check of their scope: it is not a \
-         value set stored on this server, and {MAX_FAILED_SCOPE_LOOKUPS} such scopes had been \
-         looked up in vain"
-    )
+/// Whether `$validate-code` evaluates the value set `url` without a stored
+/// row to resolve it from: the implicit value sets of a code system
+/// (`<system>?fhir_vs…`) and the mimetypes value set.
+fn needs_no_stored_row(url: &str) -> bool {
+    url.contains("?fhir_vs") || crate::bcp13::is_mimetypes_valueset_url(url)
 }
 
 fn origin_of(found: &TranslationMatch) -> String {
@@ -1204,9 +1195,11 @@ fn consult<'f, B: TranslateStore>(
                 ..Default::default()
             };
             let mut group_said = false;
-            for row in candidate.elements.iter().filter(|row| {
-                row.source_system == group.source_system && row.target_system == group.target_system
-            }) {
+            for row in candidate
+                .elements
+                .iter()
+                .filter(|row| row_in_group(row, group))
+            {
                 let extra = ElementExtra::of(row);
                 let stated = TranslationMatch {
                     source_comment: extra.source_comment.clone(),
@@ -1557,7 +1550,6 @@ async fn reverse<B: TranslateStore>(
     let mut any_scoped_out = false;
     let mut unchecked = 0usize;
     let mut candidates: Vec<Candidate<'_>> = Vec::new();
-    let mut not_looked_up = 0usize;
     let scopes: Vec<&str> = maps
         .iter()
         .filter_map(|map| map.target_scope.as_deref())
@@ -1590,13 +1582,6 @@ async fn reverse<B: TranslateStore>(
             }
             Ok(_) => {}
         }
-        if map
-            .target_scope
-            .as_deref()
-            .is_some_and(|scope| reader.scopes_not_looked_up.contains(scope))
-        {
-            not_looked_up += 1;
-        }
         candidates.push(candidate);
     }
     if !named {
@@ -1608,9 +1593,6 @@ async fn reverse<B: TranslateStore>(
     let mut answer = Answer::default();
     if unchecked > 0 {
         answer.note(too_many_scopes(unchecked));
-    }
-    if not_looked_up > 0 {
-        answer.note(scopes_not_looked_up(not_looked_up));
     }
     for candidate in &candidates {
         for row in &candidate.elements {

@@ -61,11 +61,18 @@ pub trait ConceptMapOperations: Send + Sync {
         requests: Vec<TranslateRequest>,
     ) -> Result<Vec<TranslateResponse>, HtsError>;
 
-    /// Those of `urls` (value set URLs without a version) under which a
-    /// value set is stored: one indexed statement. `$translate` asks this
-    /// when a concept meets many maps with a scope, so that the scopes that
-    /// are not stored need not be looked up one by one.
-    async fn value_sets_stored(
+    /// Those of `urls` (value set URLs without a version) that
+    /// `ValueSet/$validate-code` can resolve from what is stored: the URL of
+    /// a stored value set, or the `valueSet` of a stored code system (its
+    /// implicit value set of all codes). One statement.
+    ///
+    /// `$translate` asks this when a concept meets many maps with a scope,
+    /// so that a scope whose lookup can only fail is not looked up. It has
+    /// to cover every value set the backend's `validate_code` resolves
+    /// from a stored row: a URL it leaves out is taken as not evaluable.
+    /// The forms that need no stored row (`?fhir_vs`, the mimetypes value
+    /// set) are not asked about; the engine always looks those up.
+    async fn value_sets_resolvable(
         &self,
         ctx: &TenantContext,
         urls: &[String],

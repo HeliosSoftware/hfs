@@ -68,6 +68,13 @@ impl Names {
     pub fn old(&self) -> String {
         format!("{}/cs/old", self.ns)
     }
+    /// A code system this server holds in two versions.
+    pub fn versioned(&self) -> String {
+        format!("{}/cs/versioned", self.ns)
+    }
+    pub fn versioned_target(&self) -> String {
+        format!("{}/cs/versioned-target", self.ns)
+    }
     pub fn vs(&self, name: &str) -> String {
         format!("{}/vs/{name}", self.ns)
     }
@@ -111,6 +118,7 @@ fn value_set(url: &str, system: &str, codes: &[&str]) -> Value {
 /// | `defer` 2.0 | scope `vs/source`. s7 = t3; anything else: ask `last` |
 /// | `last` 3.0 | scope `vs/source`. s8 = t3; anything else is related to `gone` |
 /// | `sets` 1.0 | from the target system back to the source system, value sets in place of codes: t1 maps to every code of `vs/s12`; every code of `vs/t23` maps to s3; anything else maps to every code of `vs/s45` |
+/// | `versions` 1.0 | two groups from `cs/versioned` to `cs/versioned-target` that differ in the version of the source: from version 1, a1 = v-old; from version 2, a1 = v-new and anything else is related to v-other |
 /// | `old` 1.0 | an R4 map from `cs/old`: o1 is `wider` than t1; o2 is `unmatched`; o3 = t2 when the site is left (`dependsOn`), and the product says the units; o4 = a code of a code system this server does not hold; any other code maps to the same code of the target system (`unmapped`, R4 `provided`) |
 pub fn resources(names: &Names) -> Vec<Value> {
     let source = names.source();
@@ -233,7 +241,47 @@ pub fn resources(names: &Names) -> Vec<Value> {
                 }
             ]
         }),
+        versioned(&names.versioned(), "1"),
+        versioned(&names.versioned(), "2"),
+        code_system(&names.versioned_target(), &["v-old", "v-new", "v-other"]),
+        json!({
+            "resourceType": "ConceptMap",
+            "url": names.map("versions"),
+            "version": "1.0",
+            "status": "active",
+            "group": [
+                {
+                    "source": format!("{}|1", names.versioned()),
+                    "target": names.versioned_target(),
+                    "element": [
+                        {"code": "a1", "target": [{"code": "v-old", "relationship": "equivalent"}]}
+                    ]
+                },
+                {
+                    "source": format!("{}|2", names.versioned()),
+                    "target": names.versioned_target(),
+                    "element": [
+                        {"code": "a1", "target": [{"code": "v-new", "relationship": "equivalent"}]}
+                    ],
+                    "unmapped": {"mode": "fixed", "code": "v-other",
+                                 "relationship": "related-to"}
+                }
+            ]
+        }),
     ]
+}
+
+/// One version of the code system `url`, with the codes a1 and a2.
+fn versioned(url: &str, version: &str) -> Value {
+    json!({
+        "resourceType": "CodeSystem",
+        "url": url,
+        "version": version,
+        "status": "active",
+        "content": "complete",
+        "caseSensitive": true,
+        "concept": [{"code": "a1", "display": "A one"}, {"code": "a2", "display": "A two"}],
+    })
 }
 
 pub async fn import(router: &Router, resources: &[Value]) {
@@ -1255,7 +1303,7 @@ pub async fn the_limits_are_those_of_the_request(router: &Router, ns: &str) {
 
     // No map named: every map whose scope is not a stored value set
     // applies, whatever their number, and so does the one whose stored
-    // scope has the code. The message says which were not looked up.
+    // scope has the code.
     let body = answer(
         router,
         &parameters(&[
@@ -1289,10 +1337,7 @@ pub async fn the_limits_are_those_of_the_request(router: &Router, ns: &str) {
         (0..UNSTORED_SCOPES).map(|i| format!("{}|1.0", names.map(&format!("lim-s{i:02}")))),
     );
     assert_eq!(origins, wanted, "{body}");
-    assert_names(
-        &strings(&body, "message").join(" "),
-        &["without a check of their scope"],
-    );
+    assert!(all(&body, "message").is_empty(), "{body}");
 }
 
 /// A map can name a value set where it would name a code: a target value
@@ -1541,5 +1586,206 @@ pub async fn answers(router: &Router, names: &Names) -> Vec<Value> {
         )
         .await,
     );
+    for (version, code) in [("1", "a1"), ("2", "a1"), ("1", "a2"), ("2", "a2")] {
+        answers.push(
+            answer(
+                router,
+                &parameters(&[
+                    ("url", "valueUri", &names.map("versions")),
+                    ("system", "valueUri", &names.versioned()),
+                    ("version", "valueString", version),
+                    ("code", "valueCode", code),
+                ]),
+            )
+            .await,
+        );
+    }
     answers
+}
+
+/// The codes of the target concepts of the matches, in order.
+fn target_codes(body: &Value) -> Vec<String> {
+    all(body, "match")
+        .iter()
+        .filter_map(|one| {
+            one["part"]
+                .as_array()?
+                .iter()
+                .find(|part| part["name"] == "concept")?["valueCoding"]["code"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Groups of one map that differ in the version of a code system are groups
+/// of their own (#4262): each has its elements and its `unmapped`, and the
+/// version the request names decides which one answers. A Coding says the
+/// version in `version`; its `display` is not one.
+pub async fn groups_per_version_and_the_version_of_a_coding(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    import(router, &resources(&names)).await;
+    let (system, target, map) = (
+        names.versioned(),
+        names.versioned_target(),
+        names.map("versions"),
+    );
+    let with_code = |version: Option<&str>, code: &str| {
+        let mut entries = vec![
+            ("url", "valueUri", map.as_str()),
+            ("system", "valueUri", system.as_str()),
+            ("code", "valueCode", code),
+        ];
+        if let Some(version) = version {
+            entries.push(("version", "valueString", version));
+        }
+        parameters(&entries)
+    };
+    let with_coding = |name: &str, coding: Value| {
+        json!({"resourceType": "Parameters", "parameter": [
+            {"name": "url", "valueUri": map},
+            {"name": name, "valueCoding": coding}
+        ]})
+    };
+
+    // Each version has its group: its element, and its `unmapped` or none.
+    let body = answer(router, &with_code(Some("1"), "a1")).await;
+    assert_eq!(target_codes(&body), ["v-old"], "{body}");
+    let body = answer(router, &with_code(Some("2"), "a1")).await;
+    assert_eq!(target_codes(&body), ["v-new"], "{body}");
+    let body = answer(router, &with_code(Some("2"), "a2")).await;
+    assert_eq!(target_codes(&body), ["v-other"], "{body}");
+    let body = answer(router, &with_code(Some("1"), "a2")).await;
+    assert!(!result(&body), "{body}");
+    assert!(target_codes(&body).is_empty(), "{body}");
+
+    // A Coding names its version in `version`, in both spellings of the
+    // parameter, and its display changes nothing.
+    for name in ["coding", "sourceCoding"] {
+        for (version, code) in [("1", "a1"), ("2", "a1"), ("2", "a2"), ("1", "a2")] {
+            let wanted = answer(router, &with_code(Some(version), code)).await;
+            for coding in [
+                json!({"system": system, "version": version, "code": code}),
+                json!({"system": system, "version": version, "code": code, "display": "A one"}),
+            ] {
+                let request = with_coding(name, coding);
+                assert_eq!(answer(router, &request).await, wanted, "{request}");
+            }
+        }
+        let wanted = answer(router, &with_code(None, "a1")).await;
+        assert!(result(&wanted), "{wanted}");
+        let request = with_coding(
+            name,
+            json!({"system": system, "code": "a1", "display": "A one"}),
+        );
+        assert_eq!(answer(router, &request).await, wanted, "{request}");
+    }
+
+    // The same for the concept a reverse translation names.
+    let reverse = |version: Option<&str>| {
+        let mut entries = vec![
+            ("url", "valueUri", map.as_str()),
+            ("targetCode", "valueCode", "v-new"),
+            ("targetSystem", "valueUri", target.as_str()),
+        ];
+        if let Some(version) = version {
+            entries.push(("version", "valueString", version));
+        }
+        parameters(&entries)
+    };
+    let wanted = answer(router, &reverse(None)).await;
+    assert!(result(&wanted), "{wanted}");
+    let request = with_coding(
+        "targetCoding",
+        json!({"system": target, "code": "v-new", "display": "V new"}),
+    );
+    assert_eq!(answer(router, &request).await, wanted, "{request}");
+    let wanted = answer(router, &reverse(Some("1.0.0"))).await;
+    let request = with_coding(
+        "targetCoding",
+        json!({"system": target, "version": "1.0.0", "code": "v-new", "display": "V new"}),
+    );
+    assert_eq!(answer(router, &request).await, wanted, "{request}");
+}
+
+/// A map scope is skipped without a lookup only when the lookup could not
+/// succeed, so the answer does not depend on what the request looked up
+/// before. Six maps from the system A have scopes that are no value set at
+/// all; six maps from B have one too, and a seventh is scoped to the value
+/// set of all codes of B, which is the `valueSet` of the code system and no
+/// stored ValueSet. `ghost` is not a code of B, so that map does not apply
+/// to it, in whichever order the codings come.
+pub async fn a_scope_is_skipped_only_when_it_cannot_be_evaluated(router: &Router, ns: &str) {
+    let names = Names::new(ns);
+    let (a, b, target) = (names.vs("ord-a"), names.vs("ord-b"), names.vs("ord-t"));
+    let all_of_b = names.vs("ord-all-of-b");
+    let map = |name: &str, from: &str, scope: &str, group: Value| {
+        let mut group = group;
+        group["source"] = json!(from);
+        group["target"] = json!(target);
+        json!({"resourceType": "ConceptMap", "url": names.map(name), "version": "1.0",
+               "status": "active", "sourceScopeUri": scope, "group": [group]})
+    };
+    let mut all_resources = vec![
+        code_system(&a, &["a1"]),
+        code_system(&target, &["ta", "tb", "tghost"]),
+        json!({"resourceType": "CodeSystem", "url": b, "version": "1.0.0", "status": "active",
+               "content": "complete", "caseSensitive": true, "valueSet": all_of_b,
+               "concept": [{"code": "b1"}]}),
+        map(
+            "ord-b-all",
+            &b,
+            &all_of_b,
+            json!({"element": [{"code": "b1", "target": [{"code": "tb", "relationship": "equivalent"}]}],
+                   "unmapped": {"mode": "fixed", "code": "tghost", "relationship": "related-to"}}),
+        ),
+    ];
+    for i in 0..6 {
+        for (letter, from, code) in [("a", &a, "a1"), ("b", &b, "b1")] {
+            all_resources.push(map(
+                &format!("ord-{letter}{i}"),
+                from,
+                &names.vs(&format!("ord-absent-{letter}{i}")),
+                json!({"element": [{"code": code,
+                                    "target": [{"code": "ta", "relationship": "equivalent"}]}]}),
+            ));
+        }
+    }
+    import(router, &all_resources).await;
+
+    let concept = if R5 {
+        "sourceCodeableConcept"
+    } else {
+        "codeableConcept"
+    };
+    let ask = |codings: Value| {
+        json!({"resourceType": "Parameters", "parameter": [
+            {"name": concept, "valueCodeableConcept": {"coding": codings}}
+        ]})
+    };
+    let a1 = json!({"system": a, "code": "a1"});
+    let ghost = json!({"system": b, "code": "ghost"});
+
+    let first = answer(router, &ask(json!([a1, ghost]))).await;
+    let alone = answer(router, &ask(json!([ghost]))).await;
+    let second = answer(router, &ask(json!([ghost, a1]))).await;
+    // Once more, now that a backend with a response cache has the answer
+    // for `ghost` alone.
+    let again = answer(router, &ask(json!([a1, ghost]))).await;
+
+    assert!(!result(&alone), "{alone}");
+    assert!(target_codes(&alone).is_empty(), "{alone}");
+    for body in [&first, &second, &again] {
+        assert!(result(body), "{body}");
+        assert_eq!(target_codes(body), vec!["ta"; 6], "{body}");
+    }
+    assert_eq!(first, again);
+    assert_eq!(matches(&first), matches(&second));
+
+    // b1 is a code of B: the map scoped to all of B applies, with the six
+    // whose scope limits nothing.
+    let body = answer(router, &ask(json!([{"system": b, "code": "b1"}]))).await;
+    let mut codes = target_codes(&body);
+    codes.sort();
+    assert_eq!(codes, ["ta", "ta", "ta", "ta", "ta", "ta", "tb"], "{body}");
 }

@@ -58,6 +58,22 @@ async fn relation_exists(client: &Client, name: &str) -> Result<bool, HtsError> 
 }
 
 async fn migrate_locked(client: &mut Client) -> Result<(), HtsError> {
+    // A group is told apart by its systems and their versions: one map may
+    // hold a group per version of a code system (#4262). A build that keyed
+    // the table by the systems alone merged such groups; its table is
+    // dropped here and every map indexed again.
+    let earlier_form = client
+        .query_opt(
+            "SELECT 1 FROM pg_constraint
+              WHERE conrelid = to_regclass('concept_map_groups') AND contype = 'p'",
+            &[],
+        )
+        .await
+        .map_err(storage_error)?
+        .is_some();
+    if earlier_form {
+        run_ddl(client, "concept_maps", "DROP TABLE concept_map_groups").await?;
+    }
     if !relation_exists(client, "concept_map_groups").await? {
         run_ddl(
             client,
@@ -68,9 +84,18 @@ async fn migrate_locked(client: &mut Client) -> Result<(), HtsError> {
                  target_system  TEXT NOT NULL,
                  source_version TEXT,
                  target_version TEXT,
-                 unmapped       TEXT,
-                 PRIMARY KEY (map_id, source_system, target_system)
+                 unmapped       TEXT
              )",
+        )
+        .await?;
+    }
+    if !relation_exists(client, "idx_map_groups_key").await? {
+        run_ddl(
+            client,
+            "concept_map_groups",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_map_groups_key
+                 ON concept_map_groups(map_id, source_system, target_system,
+                                       COALESCE(source_version, ''), COALESCE(target_version, ''))",
         )
         .await?;
     }
@@ -124,6 +149,13 @@ async fn migrate_locked(client: &mut Client) -> Result<(), HtsError> {
             "concept_maps",
             "concept_maps(id) WHERE groups_indexed IS NULL",
         ),
+        // `value_sets_resolvable` looks code systems up by the value set of
+        // all their codes; without this it reads every CodeSystem resource.
+        (
+            "idx_code_systems_value_set",
+            "code_systems",
+            "code_systems((resource_json->>'valueSet'))",
+        ),
     ] {
         if !relation_exists(client, index).await? {
             run_ddl(
@@ -133,6 +165,12 @@ async fn migrate_locked(client: &mut Client) -> Result<(), HtsError> {
             )
             .await?;
         }
+    }
+    if earlier_form {
+        client
+            .execute("UPDATE concept_maps SET groups_indexed = NULL", &[])
+            .await
+            .map_err(storage_error)?;
     }
     index_stored_maps(client).await
 }
@@ -231,14 +269,20 @@ async fn index_stored_maps(client: &mut Client) -> Result<(), HtsError> {
     Ok(())
 }
 
-/// See [`crate::traits::ConceptMapOperations::value_sets_stored`].
-pub(crate) async fn value_sets_stored(
+/// See [`crate::traits::ConceptMapOperations::value_sets_resolvable`].
+pub(crate) async fn value_sets_resolvable(
     client: &Client,
     urls: &[String],
 ) -> Result<Vec<String>, HtsError> {
     Ok(client
         .query(
-            "SELECT DISTINCT url FROM value_sets WHERE url = ANY($1)",
+            // One index probe per URL and table. Written as `= ANY($1)` the
+            // planner reads every CodeSystem resource instead, once the
+            // array has a few dozen URLs.
+            "SELECT u FROM unnest($1::text[]) AS u
+              WHERE (SELECT 1 FROM value_sets v WHERE v.url = u LIMIT 1) IS NOT NULL
+                 OR (SELECT 1 FROM code_systems c
+                      WHERE (c.resource_json->>'valueSet') = u LIMIT 1) IS NOT NULL",
             &[&urls],
         )
         .await
@@ -265,7 +309,9 @@ pub(crate) async fn maps(
     // The order is bytewise, as SQLite's is, so both backends consult the
     // maps in the same order.
     const ORDER: &str = "ORDER BY m.url COLLATE \"C\", m.source_system COLLATE \"C\" NULLS FIRST,
-                                  m.target_system COLLATE \"C\"";
+                                  m.target_system COLLATE \"C\",
+                                  m.source_version COLLATE \"C\" NULLS FIRST,
+                                  m.target_version COLLATE \"C\" NULLS FIRST";
     // Each statement has two halves: the maps whose groups are indexed, and
     // the maps that are not (none, after `migrate`), whose groups are read
     // off their element rows through the partial index. The column names are
@@ -342,16 +388,21 @@ pub(crate) async fn maps(
         let target_system: Option<String> = row.get(7);
         if let (Some(source_system), Some(target_system)) = (source_system, target_system) {
             let groups = &mut maps.last_mut().expect("pushed above").groups;
-            if !groups.iter().any(|group| {
-                group.source_system == source_system && group.target_system == target_system
+            let group = StoredMapGroup {
+                source_system,
+                target_system,
+                source_version: row.get(8),
+                target_version: row.get(9),
+                unmapped: row.get(10),
+            };
+            // Groups that differ in a version are groups of their own.
+            if !groups.iter().any(|known| {
+                known.source_system == group.source_system
+                    && known.target_system == group.target_system
+                    && known.source_version == group.source_version
+                    && known.target_version == group.target_version
             }) {
-                groups.push(StoredMapGroup {
-                    source_system,
-                    target_system,
-                    source_version: row.get(8),
-                    target_version: row.get(9),
-                    unmapped: row.get(10),
-                });
+                groups.push(group);
             }
         }
     }

@@ -2081,6 +2081,26 @@ async fn translate_every_coding_of_a_codeable_concept_is_translated() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn translate_groups_per_version_and_the_version_of_a_coding() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::groups_per_version_and_the_version_of_a_coding(
+        app.router(),
+        "http://pg-translate.example/l",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn translate_a_scope_is_skipped_only_when_it_cannot_be_evaluated() {
+    let app = TestAppPg::new_isolated().await;
+    common::translate_scenarios::a_scope_is_skipped_only_when_it_cannot_be_evaluated(
+        app.router(),
+        "http://pg-translate.example/m",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn translate_the_limits_are_those_of_the_request() {
     let app = TestAppPg::new_isolated().await;
     common::translate_scenarios::the_limits_are_those_of_the_request(
@@ -2204,4 +2224,24 @@ async fn translate_a_database_from_before_the_groups_were_stored_is_indexed_on_o
         ),
         (0, 1, 3)
     );
+    drop(reopened);
+
+    // A table keyed by the two systems alone, as a build before #4262 made
+    // it, held one row for groups that differ in version: it is replaced
+    // and every map indexed again.
+    client
+        .batch_execute(
+            "DROP TABLE concept_map_groups;
+             CREATE TABLE concept_map_groups (
+                 map_id TEXT NOT NULL, source_system TEXT NOT NULL, target_system TEXT NOT NULL,
+                 source_version TEXT, target_version TEXT, unmapped TEXT,
+                 PRIMARY KEY (map_id, source_system, target_system));",
+        )
+        .await
+        .expect("put the earlier form of the table back");
+    let reopened = TestAppPg::connect(&url).await;
+    let again = scenarios::answers(reopened.router(), &names).await;
+    for (before, again) in before.iter().zip(&again) {
+        assert_eq!(before, again);
+    }
 }

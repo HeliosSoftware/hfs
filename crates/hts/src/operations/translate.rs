@@ -103,7 +103,7 @@ fn named_concepts(
         )]));
     }
     for name in coding_names {
-        if let Some((coding_system, code, coding_version, _display)) =
+        if let Some((coding_system, code, _display, coding_version)) =
             extract_coding_full(params, name)
         {
             return Ok(Some(vec![(

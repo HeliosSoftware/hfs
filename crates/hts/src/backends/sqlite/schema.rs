@@ -226,23 +226,9 @@ CREATE TABLE IF NOT EXISTS concept_map_elements (
     extra         TEXT
 );
 
--- ── Concept Map Groups ─────────────────────────────────────────────────────────
--- ConceptMap.group without its elements: how $translate finds the maps that
--- go from a code system, and what a group does with a code it has no element
--- for (`unmapped`, JSON).
-CREATE TABLE IF NOT EXISTS concept_map_groups (
-    map_id         TEXT NOT NULL REFERENCES concept_maps(id) ON DELETE CASCADE,
-    source_system  TEXT NOT NULL,
-    target_system  TEXT NOT NULL,
-    source_version TEXT,
-    target_version TEXT,
-    unmapped       TEXT,
-    PRIMARY KEY (map_id, source_system, target_system)
-);
-CREATE INDEX IF NOT EXISTS idx_map_groups_source
-    ON concept_map_groups(source_system, target_system);
-CREATE INDEX IF NOT EXISTS idx_map_groups_target
-    ON concept_map_groups(target_system, source_system);
+-- `concept_map_groups` (ConceptMap.group without its elements) is created
+-- by `super::translate_store::migrate`, which also replaces an earlier form
+-- of the table.
 CREATE INDEX IF NOT EXISTS idx_map_source
     ON concept_map_elements(map_id, source_system, source_code);
 -- Forward and reverse lookup by code (without knowing map_id first).

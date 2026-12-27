@@ -23,6 +23,32 @@ const INDEX_BATCH: usize = 50;
 /// Progress of the upgrade is logged every this many maps.
 const LOG_EVERY: usize = 500;
 
+/// `ConceptMap.group` without its elements: how `$translate` finds the maps
+/// that go from a code system, and what a group does with a code it has no
+/// element for (`unmapped`, JSON). One row per group; two groups of a map
+/// may differ in the versions of their systems only.
+const GROUPS_DDL: &str = "
+CREATE TABLE IF NOT EXISTS concept_map_groups (
+    map_id         TEXT NOT NULL REFERENCES concept_maps(id) ON DELETE CASCADE,
+    source_system  TEXT NOT NULL,
+    target_system  TEXT NOT NULL,
+    source_version TEXT,
+    target_version TEXT,
+    unmapped       TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_map_groups_key
+    ON concept_map_groups(map_id, source_system, target_system,
+                          COALESCE(source_version, ''), COALESCE(target_version, ''));
+CREATE INDEX IF NOT EXISTS idx_map_groups_source
+    ON concept_map_groups(source_system, target_system);
+CREATE INDEX IF NOT EXISTS idx_map_groups_target
+    ON concept_map_groups(target_system, source_system);
+-- `value_sets_resolvable` looks code systems up by the value set of all
+-- their codes; without this it reads every stored CodeSystem resource.
+CREATE INDEX IF NOT EXISTS idx_code_systems_value_set
+    ON code_systems(json_extract(resource_json, '$.valueSet'));
+";
+
 fn storage_error(error: rusqlite::Error) -> HtsError {
     HtsError::StorageError(error.to_string())
 }
@@ -33,6 +59,24 @@ fn storage_error(error: rusqlite::Error) -> HtsError {
 /// Idempotent. After the first run the indexing finds nothing through
 /// `idx_concept_maps_unindexed` and costs one index probe.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), HtsError> {
+    // A group is told apart by its systems and their versions: one map may
+    // hold a group per version of a code system (#4262). A build that keyed
+    // the table by the systems alone merged such groups; its table is
+    // dropped here and every map indexed again.
+    let earlier_form: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                            WHERE type = 'table' AND name = 'concept_map_groups'
+                              AND sql LIKE '%PRIMARY KEY%')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    if earlier_form {
+        conn.execute_batch("DROP TABLE concept_map_groups;")
+            .map_err(storage_error)?;
+    }
+    conn.execute_batch(GROUPS_DDL).map_err(storage_error)?;
     for sql in [
         "ALTER TABLE concept_map_elements ADD COLUMN extra TEXT",
         "ALTER TABLE concept_maps ADD COLUMN groups_indexed INTEGER",
@@ -48,6 +92,10 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), HtsError> {
            WHERE groups_indexed IS NULL;",
     )
     .map_err(storage_error)?;
+    if earlier_form {
+        conn.execute_batch("UPDATE concept_maps SET groups_indexed = NULL;")
+            .map_err(storage_error)?;
+    }
     index_stored_maps(conn)
 }
 
@@ -147,12 +195,19 @@ fn index_stored_maps(conn: &Connection) -> Result<(), HtsError> {
     Ok(())
 }
 
-/// See [`crate::traits::ConceptMapOperations::value_sets_stored`]. `urls`
-/// is a JSON array of strings, bound as one value.
-pub(crate) fn value_sets_stored(conn: &Connection, urls: &str) -> Result<Vec<String>, HtsError> {
+/// See [`crate::traits::ConceptMapOperations::value_sets_resolvable`].
+/// `urls` is a JSON array of strings, bound as one value.
+pub(crate) fn value_sets_resolvable(
+    conn: &Connection,
+    urls: &str,
+) -> Result<Vec<String>, HtsError> {
     conn.prepare_cached(
-        "SELECT DISTINCT url FROM value_sets
-          WHERE url IN (SELECT value FROM json_each(?1))",
+        "SELECT url FROM value_sets
+          WHERE url IN (SELECT value FROM json_each(?1))
+         UNION
+         SELECT json_extract(resource_json, '$.valueSet') FROM code_systems
+          WHERE json_extract(resource_json, '$.valueSet')
+                IN (SELECT value FROM json_each(?1))",
     )
     .and_then(|mut stmt| stmt.query_map([urls], |row| row.get(0))?.collect())
     .map_err(storage_error)
@@ -187,7 +242,7 @@ pub(crate) fn maps(conn: &Connection, query: &MapGroupQuery) -> Result<Vec<Store
                    FROM concept_maps cm
                    JOIN concept_map_elements e ON e.map_id = cm.id
                   WHERE cm.url = ?1 AND cm.groups_indexed IS NULL AND {usable}
-                  ORDER BY 2, 7, 8"
+                  ORDER BY 2, 7, 8, 9, 10"
             ),
             vec![url, &query.date],
         )
@@ -211,7 +266,7 @@ pub(crate) fn maps(conn: &Connection, query: &MapGroupQuery) -> Result<Vec<Store
                    JOIN concept_map_elements e ON e.map_id = cm.id
                   WHERE cm.groups_indexed IS NULL
                     AND e.{near} = ?1 AND (?2 IS NULL OR e.{far} = ?2) AND {usable}
-                  ORDER BY 2, 7, 8"
+                  ORDER BY 2, 7, 8, 9, 10"
             ),
             vec![&query.system, &query.other_system, &query.date],
         )
@@ -237,16 +292,21 @@ pub(crate) fn maps(conn: &Connection, query: &MapGroupQuery) -> Result<Vec<Store
         let target_system: Option<String> = row.get(7).map_err(storage_error)?;
         if let (Some(source_system), Some(target_system)) = (source_system, target_system) {
             let groups = &mut maps.last_mut().expect("pushed above").groups;
-            if !groups.iter().any(|group| {
-                group.source_system == source_system && group.target_system == target_system
+            let group = StoredMapGroup {
+                source_system,
+                target_system,
+                source_version: row.get(8).map_err(storage_error)?,
+                target_version: row.get(9).map_err(storage_error)?,
+                unmapped: row.get(10).map_err(storage_error)?,
+            };
+            // Groups that differ in a version are groups of their own.
+            if !groups.iter().any(|known| {
+                known.source_system == group.source_system
+                    && known.target_system == group.target_system
+                    && known.source_version == group.source_version
+                    && known.target_version == group.target_version
             }) {
-                groups.push(StoredMapGroup {
-                    source_system,
-                    target_system,
-                    source_version: row.get(8).map_err(storage_error)?,
-                    target_version: row.get(9).map_err(storage_error)?,
-                    unmapped: row.get(10).map_err(storage_error)?,
-                });
+                groups.push(group);
             }
         }
     }

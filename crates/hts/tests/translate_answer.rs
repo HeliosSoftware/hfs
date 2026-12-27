@@ -71,6 +71,23 @@ async fn a_batch_entry_gets_the_same_answer() {
 }
 
 #[tokio::test]
+async fn groups_per_version_and_the_version_of_a_coding() {
+    let app = TestApp::new();
+    scenarios::groups_per_version_and_the_version_of_a_coding(app.router(), "http://t.example/l")
+        .await;
+}
+
+#[tokio::test]
+async fn a_scope_is_skipped_only_when_it_cannot_be_evaluated() {
+    let app = TestApp::new();
+    scenarios::a_scope_is_skipped_only_when_it_cannot_be_evaluated(
+        app.router(),
+        "http://t.example/m",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn the_limits_are_those_of_the_request() {
     let app = TestApp::new();
     scenarios::the_limits_are_those_of_the_request(app.router(), "http://t.example/j").await;
@@ -82,7 +99,7 @@ async fn the_limits_are_those_of_the_request() {
 /// times however many maps have one.
 #[tokio::test]
 async fn a_value_set_that_cannot_be_evaluated_is_looked_up_once() {
-    use helios_hts::translate_engine::{MAX_FAILED_SCOPE_LOOKUPS, Reader, translate_with};
+    use helios_hts::translate_engine::{Reader, translate_with};
     use helios_hts::types::TranslateRequest;
     use helios_persistence::tenant::TenantContext;
 
@@ -135,8 +152,8 @@ async fn a_value_set_that_cannot_be_evaluated_is_looked_up_once() {
     assert_eq!(reader.value_set_lookups(), 2);
 
     // No map named, a code that fourteen maps with a scope translate, twelve
-    // of the scopes not stored: the two stored scopes are evaluated, and of
-    // the others no more than the budget are looked up in vain. The same
+    // of the scopes not stored: the two stored scopes are evaluated, and
+    // the others, whose lookup could only fail, are not looked up. The same
     // concept again costs nothing, and neither does a code the scoped maps
     // have nothing for.
     let mut reader = Reader::new(&backend, &ctx);
@@ -147,7 +164,7 @@ async fn a_value_set_that_cannot_be_evaluated_is_looked_up_once() {
     };
     let answer = translate_with(&mut reader, &common).await.unwrap();
     assert_eq!(answer.matches.len(), scenarios::UNSTORED_SCOPES + 1);
-    assert_eq!(reader.value_set_lookups(), 2 + MAX_FAILED_SCOPE_LOOKUPS);
+    assert_eq!(reader.value_set_lookups(), 2);
     let again = translate_with(&mut reader, &common).await.unwrap();
     assert_eq!(again, answer);
     let c0 = TranslateRequest {
@@ -155,7 +172,7 @@ async fn a_value_set_that_cannot_be_evaluated_is_looked_up_once() {
         ..common
     };
     translate_with(&mut reader, &c0).await.unwrap();
-    assert_eq!(reader.value_set_lookups(), 2 + MAX_FAILED_SCOPE_LOOKUPS);
+    assert_eq!(reader.value_set_lookups(), 2);
 }
 
 /// A database written before `$translate` stored the groups of a map
@@ -239,4 +256,25 @@ async fn a_database_from_before_the_groups_were_stored_is_indexed_on_open() {
         )
         .unwrap();
     assert_eq!(groups, 1);
+    drop(conn);
+
+    // A table keyed by the two systems alone, as a build before #4262 made
+    // it, held one row for groups that differ in version: it is replaced
+    // and every map indexed again.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE concept_map_groups;
+             CREATE TABLE concept_map_groups (
+                 map_id TEXT NOT NULL, source_system TEXT NOT NULL, target_system TEXT NOT NULL,
+                 source_version TEXT, target_version TEXT, unmapped TEXT,
+                 PRIMARY KEY (map_id, source_system, target_system));",
+        )
+        .unwrap();
+    }
+    let router = open();
+    let again = scenarios::answers(&router, &names).await;
+    for (before, again) in before.iter().zip(&again) {
+        assert_eq!(before, again);
+    }
 }

@@ -95,7 +95,7 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
             .collect())
     }
 
-    async fn value_sets_stored(
+    async fn value_sets_resolvable(
         &self,
         _ctx: &TenantContext,
         urls: &[String],
@@ -105,7 +105,7 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
             .get()
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
-        super::translate_store::value_sets_stored(&client, urls).await
+        super::translate_store::value_sets_resolvable(&client, urls).await
     }
 
     async fn translate_maps(

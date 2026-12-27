@@ -39,7 +39,7 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
         crate::translate_engine::translate_all(self, ctx, &requests).await
     }
 
-    async fn value_sets_stored(
+    async fn value_sets_resolvable(
         &self,
         _ctx: &TenantContext,
         urls: &[String],
@@ -51,7 +51,7 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
-            super::translate_store::value_sets_stored(&conn, &urls)
+            super::translate_store::value_sets_resolvable(&conn, &urls)
         })
         .await
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
