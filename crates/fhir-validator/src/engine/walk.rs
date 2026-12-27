@@ -467,7 +467,7 @@ pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value
             && !base_key.is_empty()
         {
             let has_value = obj.contains_key(base_key);
-            handle_sidecar(ctx, set, key, base_key, value, has_value);
+            handle_sidecar(ctx, set, &mut multi_choice, key, base_key, value, has_value);
         } else {
             eval_element(ctx, set, &mut multi_choice, key, value, obj);
         }
@@ -917,16 +917,20 @@ fn check_extension_context(ctx: &mut WalkCtx<'_>, items: &[Value]) {
 /// [`primitive_array_count`], since the value array's own cardinality check
 /// never runs. When the value is present, [`eval_element`] already counted
 /// both arrays.
+///
+/// A sidecar-only primitive choice branch is an occurrence of that branch.
+/// When the value key is also present, [`eval_element`] already recorded it.
 fn handle_sidecar(
     ctx: &mut WalkCtx<'_>,
     set: &SchemaSet,
+    multi_choice: &mut IndexMap<String, Vec<String>>,
     key: &str,
     base_key: &str,
     value: &Value,
     has_value: bool,
 ) {
-    // Collect the base element's sub-set; choice bookkeeping is discarded
-    // (a sidecar is not a branch occurrence).
+    // Collect the base element's sub-set. Choice bookkeeping goes into a
+    // scratch map first: a stray sidecar is not a branch occurrence.
     let mut scratch: IndexMap<String, Vec<String>> = IndexMap::new();
     let mut base_elset = SchemaSet::new();
     collect_schemas_for_element(ctx, set, &mut base_elset, &mut scratch, base_key);
@@ -935,6 +939,19 @@ fn handle_sidecar(
     if base_elset.is_empty() || !base_elset.schemas().any(|s| s.is_primitive()) {
         ctx.error(ErrorKind::UnknownElement, errors::msg_unknown_element(key));
         return;
+    }
+
+    // The value key is absent and the sidecar carries an Element: this is
+    // the branch. Record it in `multi_choice` so a second branch is reported.
+    if !has_value && sidecar_has_element(value) {
+        for (group, branches) in scratch {
+            let entry = multi_choice.entry(group).or_default();
+            for branch in branches {
+                if !entry.iter().any(|seen| seen == &branch) {
+                    entry.push(branch);
+                }
+            }
+        }
     }
 
     // The sidecar mirrors the base element's shape.
