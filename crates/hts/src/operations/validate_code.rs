@@ -922,12 +922,14 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
                     _ => format!("'{value}'"),
                 })
                 .collect::<Vec<_>>();
+            // A concept with no display and no designation has nothing to name.
             let only = match names.as_slice() {
-                [one] => format!("only the designation {one}"),
-                many => format!("only {} designations: {}", many.len(), many.join(" or ")),
+                [] => String::new(),
+                [one] => format!(", only the designation {one}"),
+                many => format!(", only {} designations: {}", many.len(), many.join(" or ")),
             };
             let txt = format!(
-                "Wrong Display Name '{expected}' for {system_url}#{code}. There is no known display for this code, {only} (for the language(s) '{lang_tail}')"
+                "Wrong Display Name '{expected}' for {system_url}#{code}. There is no known display for this code{only} (for the language(s) '{lang_tail}')"
             );
             (txt, "NO_KNOWN_DISPLAY".to_string())
         } else if !has_display_in_lang && cs_language.is_some() && display_language.is_some() {
