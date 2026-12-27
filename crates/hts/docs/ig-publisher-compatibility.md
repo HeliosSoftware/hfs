@@ -340,6 +340,10 @@ IG Publisher validates Library `contentType` bindings by POSTing to
 `ValueSet/$validate-code` with:
 
 - **`code`** (bare code, no `system`) — e.g. `text/cql`, `application/elm+json`
+  together with `inferSystem=true`, which the HL7 validator sends for a
+  `code` element. A bare `code` with neither `system` nor `inferSystem=true`
+  is refused with 400, as the terminology ecosystem IG requires (#4128): the
+  server cannot tell what code system the code is from.
 - **`valueSet`** — inline copy of the core `mimetypes` ValueSet from the FHIR
   package (compose: `include[{ system: urn:ietf:bcp:13 }]`)
 - **No top-level `url` parameter** — triggers the inline ValueSet path

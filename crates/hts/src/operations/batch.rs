@@ -46,7 +46,8 @@ fn error_status(e: &HtsError) -> &'static str {
         HtsError::InvalidRequest(_)
         | HtsError::InvalidData(_)
         | HtsError::VsInvalid(_)
-        | HtsError::StoredExpansionRefused { .. } => "400",
+        | HtsError::StoredExpansionRefused { .. }
+        | HtsError::VersionError { .. } => "400",
         HtsError::Internal(_) | HtsError::StorageError(_) => "500",
         HtsError::Conflict(_) => "409",
         HtsError::PreconditionFailed(_) => "412",
@@ -77,7 +78,9 @@ fn error_to_outcome(e: &HtsError) -> Value {
         HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => {
             "invalid"
         }
-        HtsError::Internal(_) | HtsError::StorageError(_) => "exception",
+        HtsError::Internal(_) | HtsError::StorageError(_) | HtsError::VersionError { .. } => {
+            "exception"
+        }
         HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => "conflict",
         HtsError::TooCostly(_) => "too-costly",
         HtsError::Busy(_) => "throttled",
@@ -319,7 +322,8 @@ mod tests {
                         "resourceType": "Parameters",
                         "parameter": [
                             {"name": "url", "valueUri": "http://example.org/vs"},
-                            {"name": "code", "valueCode": "A"}
+                            {"name": "code", "valueCode": "A"},
+                            {"name": "inferSystem", "valueBoolean": true}
                         ]
                     },
                     "request": {"method": "POST", "url": "ValueSet/$validate-code"}
@@ -383,7 +387,8 @@ mod tests {
                         "resourceType": "Parameters",
                         "parameter": [
                             {"name": "url", "valueUri": "http://example.org/vs"},
-                            {"name": "code", "valueCode": "A"}
+                            {"name": "code", "valueCode": "A"},
+                            {"name": "inferSystem", "valueBoolean": true}
                         ]
                     },
                     "request": {"method": "POST", "url": "ValueSet/$validate-code"}

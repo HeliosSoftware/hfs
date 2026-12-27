@@ -351,7 +351,10 @@ macro_rules! scenarios {
                     validation(json!([coding("blue"), own])),
                     validation(json!([coding("red"), stored])),
                     validation(json!([coding("white"), stored])),
-                    validation(json!([{"name": "code", "valueCode": "green"}])),
+                    validation(json!([
+                        {"name": "code", "valueCode": "green"},
+                        {"name": "inferSystem", "valueBoolean": true}
+                    ])),
                     validation(json!([]))
                 ]});
                 let (status, answer) = app

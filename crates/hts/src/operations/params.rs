@@ -374,6 +374,21 @@ pub fn extract_coding_full(
     })
 }
 
+/// The Coding of the `coding` parameter (or its IG Publisher alias
+/// `valueCoding`) as the client sent it, whatever it lacks: a Coding with no
+/// `system` or no `code` is still a Coding that was supplied.
+pub fn find_coding_param(params: &[Value]) -> Option<Value> {
+    ["coding", "valueCoding"].into_iter().find_map(|name| {
+        let param = params
+            .iter()
+            .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(name))?;
+        if let Some(coding) = param.get("valueCoding").filter(|v| v.is_object()) {
+            return Some(coding.clone());
+        }
+        coding_value_from_parameter(param)
+    })
+}
+
 /// Resolve a Coding payload from a single Parameters entry.
 ///
 /// Accepts `valueCoding`, a nested `part` array (IG Publisher / Java HAPI

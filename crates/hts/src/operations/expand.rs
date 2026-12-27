@@ -2669,27 +2669,23 @@ async fn process_expand_inner<B: TerminologyBackend>(
         }
         out
     }
+    // Two different versions of one code system as its default, or as its
+    // override, is the client's error; the same version twice is the same as
+    // once.
+    super::validate_input::ensure_version_params_agree(&params)?;
     let force_system_versions = collect_version_pins(&params, "force-system-version");
-    let mut system_version_defaults = collect_version_pins(&params, "system-version");
+    let system_version_defaults = collect_version_pins(&params, "system-version");
     // `default-valueset-version` request param (FHIR R5 §$expand): per-VS
     // version pins applied when a `compose.include[].valueSet[]` reference
     // lacks a `|version` suffix. Same `<url>|<version>` shape as the
     // `*-system-version` pins; collected via the same helper.
     let default_value_set_versions = collect_version_pins(&params, "default-valueset-version");
-    // `check-system-version` acts as both a DEFAULT (same shape as
-    // `system-version` — applied only when no other version pin wins) AND
-    // a post-expansion verifier.  When the resolved CS version doesn't
-    // satisfy the pattern, the IG fixtures expect a 4xx OperationOutcome
-    // with `version-error` / VALUESET_VERSION_CHECK
-    // (`version/vs-expand-v-w-check`, `vs-expand-all-v-check`).
+    // `check-system-version` never chooses the version: the version is chosen
+    // as if the parameter was not there, and then checked. When the version
+    // that was used doesn't satisfy the pattern, the answer is a 4xx
+    // OperationOutcome with `version-error` / VALUESET_VERSION_CHECK
+    // (`version/vs-expand-v-w-check`, `vs-expand-v-n-check-request`).
     let check_system_versions = collect_version_pins(&params, "check-system-version");
-    for (sys, pat) in &check_system_versions {
-        // `system-version` (DEFAULT) wins over `check-system-version` when
-        // both pins target the same system.
-        system_version_defaults
-            .entry(sys.clone())
-            .or_insert_with(|| pat.clone());
-    }
 
     // ── Cache miss: compute ───────────────────────────────────────────────────
     // Resolve the effective `valueSetVersion` for the top-level url:
@@ -3466,17 +3462,20 @@ async fn process_expand_inner<B: TerminologyBackend>(
             ) {
                 return false;
             }
-            // `system-version` and `check-system-version` are instruction
-            // knobs (default / verify-only semantics).
+            // `check-system-version` only checks: it decides nothing about
+            // the expansion, and is not one of its parameters.
+            if name == "check-system-version" {
+                return false;
+            }
+            // `system-version` is a default.
             //
-            // Echo them ONLY when the source VS's compose includes a
+            // Echo it ONLY when the source VS's compose includes a
             // VERSIONLESS reference for the system pinned by the param —
-            // i.e. when the param actually defaulted/checked the version
-            // resolution (`version/vs-expand-v-n-default`,
-            // `vs-expand-v-n-check`).  When the include already pins a
-            // version, the param is irrelevant and the IG fixtures do
-            // NOT echo it (`vs-expand-v1-default`, `vs-expand-v1-check`).
-            if matches!(name, "system-version" | "check-system-version") {
+            // i.e. when the param actually defaulted the version
+            // resolution (`version/vs-expand-v-n-default`).  When the
+            // include already pins a version, the param is irrelevant and
+            // the IG fixtures do NOT echo it (`vs-expand-v1-default`).
+            if name == "system-version" {
                 let pin_sys = ["valueCanonical", "valueUri", "valueString", "valueUrl"]
                     .iter()
                     .find_map(|k| p.get(*k).and_then(|v| v.as_str()))
@@ -3512,6 +3511,24 @@ async fn process_expand_inner<B: TerminologyBackend>(
         })
         .cloned()
         .collect();
+
+    // The same version of a code system given twice is the same as giving it
+    // once, so it is one parameter of the expansion.
+    {
+        let mut seen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        emitted_params.retain(|p| {
+            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(name, "system-version" | "force-system-version") {
+                return true;
+            }
+            let value = ["valueCanonical", "valueUri", "valueString", "valueUrl"]
+                .iter()
+                .find_map(|k| p.get(*k).and_then(|v| v.as_str()))
+                .unwrap_or("");
+            seen.insert((name.to_string(), value.to_string()))
+        });
+    }
 
     // Emit `filter` as a normalised valueString (the IG fixtures expect that
     // form regardless of whether the request used valueString or valueUri).
@@ -4281,6 +4298,23 @@ async fn process_expand_inner<B: TerminologyBackend>(
                     });
                     hits.into_iter().next()
                 }
+            });
+            // A value set the store does not have may be one the request
+            // supplies (`tx-resource`): that is the one that was expanded,
+            // and its version is the one that was used.
+            let referenced_vs = referenced_vs.or_else(|| {
+                params
+                    .iter()
+                    .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("tx-resource"))
+                    .filter_map(|p| p.get("resource"))
+                    .find(|r| {
+                        r.get("resourceType").and_then(|v| v.as_str()) == Some("ValueSet")
+                            && r.get("url").and_then(|v| v.as_str()) == Some(bare_url.as_str())
+                            && pinned_version.as_deref().is_none_or(|want| {
+                                r.get("version").and_then(|v| v.as_str()) == Some(want)
+                            })
+                    })
+                    .cloned()
             });
             let resolved_version = referenced_vs
                 .as_ref()
