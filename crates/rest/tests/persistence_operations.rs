@@ -720,7 +720,7 @@ fn reindex_parameters(parameter: Value) -> String {
 }
 
 /// Each invalid `idStart` / `idEnd` / `clearOnly` combination is 400 before a
-/// job starts (#1739).
+/// job starts (#1739), and so is an unknown or mistyped parameter (#1918).
 #[tokio::test]
 async fn test_reindex_rejects_invalid_id_range_and_clear_only_parameters() {
     let (server, backend, sink) = server_with_ops();
@@ -775,6 +775,21 @@ async fn test_reindex_rejects_invalid_id_range_and_clear_only_parameters() {
             "/Patient/$reindex",
             json!([{ "name": "clearOnly", "valueString": "true" }]),
             "clearOnly requires valueBoolean",
+        ),
+        (
+            "/$reindex",
+            json!([{ "name": "updateSince", "valueInstant": "2026-10-10T12:00:00Z" }]),
+            "unknown $reindex parameter",
+        ),
+        (
+            "/Patient/$reindex",
+            json!([{ "name": "idstart", "valueString": "4" }]),
+            "unknown $reindex parameter",
+        ),
+        (
+            "/Patient/$reindex",
+            json!([{ "name": "clearExisting", "valueString": "true" }]),
+            "clearExisting requires valueBoolean",
         ),
     ];
     for (path, parameter, message) in cases {

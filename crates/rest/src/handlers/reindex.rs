@@ -29,6 +29,10 @@
 //! | `idEnd` | `valueString` | Id where the run stops (not included); `POST /{type}/$reindex` only |
 //! | `updatedSince` | `valueInstant` | Rebuild only resources stored or updated at or after this instant (#945 L3) |
 //!
+//! Any other parameter name, or one of these with a value of another type, is
+//! `400` before a job starts: ignoring it would run a wider job than the one
+//! asked for (#1918).
+//!
 //! `updatedSince` is what the automatic rebuild after a `$bulk-submit`
 //! manifest uses to cover what the manifest wrote instead of its whole types;
 //! an operator can use it the same way after a load whose automatic rebuild
@@ -109,6 +113,19 @@ fn reindex_unavailable() -> RestError {
             .to_string(),
     }
 }
+
+/// Every parameter the kick-off accepts. The published `OperationDefinition`
+/// declares the same set.
+pub(crate) const REINDEX_PARAMETERS: [&str; 8] = [
+    "clearExisting",
+    "clearOnly",
+    "metadataOnly",
+    "skipExistingMetadata",
+    "batchSize",
+    "idStart",
+    "idEnd",
+    "updatedSince",
+];
 
 /// Upper bound on `batchSize`. `HFS_REINDEX_BATCH_BYTES` caps a page's memory
 /// footprint, but only after a storage backend has already sized its page
@@ -231,7 +248,9 @@ fn parse_reindex_request(
                 request.clear_existing = param
                     .get("valueBoolean")
                     .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
+                    .ok_or_else(|| {
+                        bad_request("clearExisting requires valueBoolean".to_string())
+                    })?;
             }
             Some("clearOnly") => {
                 request.clear_only = param
@@ -263,12 +282,13 @@ fn parse_reindex_request(
                 }
             }
             Some("batchSize") => {
-                if let Some(size) = param
+                let size = param
                     .get("valueInteger")
                     .and_then(serde_json::Value::as_u64)
-                {
-                    request.batch_size = batch_size_param(size);
-                }
+                    .ok_or_else(|| {
+                        bad_request("batchSize requires a non-negative valueInteger".to_string())
+                    })?;
+                request.batch_size = batch_size_param(size);
             }
             Some("updatedSince") => {
                 let since = param
@@ -287,7 +307,19 @@ fn parse_reindex_request(
                     .with_timezone(&chrono::Utc);
                 request.updated_since = Some(since);
             }
-            _ => {}
+            // Ignoring a misspelled `idStart` or `updatedSince` would reindex
+            // the whole type or tenant instead of the slice asked for (#1918).
+            Some(name) => {
+                return Err(bad_request(format!(
+                    "unknown $reindex parameter {name:?}; accepted parameters: {}",
+                    REINDEX_PARAMETERS.join(", ")
+                )));
+            }
+            None => {
+                return Err(bad_request(
+                    "every $reindex parameter requires a name".to_string(),
+                ));
+            }
         }
     }
 
@@ -660,6 +692,63 @@ mod tests {
                 "{body}: {error:?}"
             );
             assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn unknown_and_mistyped_parameters_are_rejected() {
+        let cases = [
+            (
+                json!({ "name": "idstart", "valueString": "4" }),
+                "unknown $reindex parameter \"idstart\"",
+            ),
+            (
+                json!({ "name": "count", "valueInteger": 10 }),
+                "unknown $reindex parameter \"count\"",
+            ),
+            (json!({ "valueInteger": 10 }), "requires a name"),
+            (
+                json!({ "name": "clearExisting", "valueString": "true" }),
+                "clearExisting requires valueBoolean",
+            ),
+            (
+                json!({ "name": "clearExisting" }),
+                "clearExisting requires valueBoolean",
+            ),
+            (
+                json!({ "name": "batchSize", "valueString": "50" }),
+                "batchSize requires a non-negative valueInteger",
+            ),
+            (
+                json!({ "name": "batchSize", "valueInteger": -1 }),
+                "batchSize requires a non-negative valueInteger",
+            ),
+        ];
+        for (parameter, expected) in cases {
+            // After a valid parameter, so the whole list is checked.
+            let body = parameters(json!([
+                { "name": "clearExisting", "valueBoolean": false },
+                parameter
+            ]));
+            let error = parse_reindex_request(patient(), Some(&body)).unwrap_err();
+            assert!(
+                matches!(&error, RestError::BadRequest { message } if message.contains(expected)),
+                "{body}: {error:?}"
+            );
+        }
+    }
+
+    /// The list named in the error is the list the parser accepts.
+    #[test]
+    fn every_listed_parameter_is_known_to_the_parser() {
+        for name in REINDEX_PARAMETERS {
+            let body = parameters(json!([{ "name": name }]));
+            let error = parse_reindex_request(patient(), Some(&body)).unwrap_err();
+            assert!(
+                matches!(&error, RestError::BadRequest { message }
+                    if message.starts_with(&format!("{name} requires"))),
+                "{name}: {error:?}"
+            );
         }
     }
 
