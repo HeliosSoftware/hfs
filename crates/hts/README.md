@@ -486,7 +486,7 @@ as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 | Matches | 1000 per request | `ConceptMap/$translate`, after the maps of weaker authority are left out and before the target scope is applied. Pass `url` or `targetSystem` to narrow the request; a target scope does not |
 | Mappings read | 50,000 per code | `ConceptMap/$translate`, before the maps of weaker authority are left out. Pass `url` to narrow the request; `targetSystem` does not |
 | Content of the matches (`dependsOn`, `product` and so on) | 8 MiB per request | `ConceptMap/$translate` |
-| ConceptMap groups read | 10,000 per request | `ConceptMap/$translate` |
+| ConceptMap groups read | 10,000 per lookup of the maps | `ConceptMap/$translate` |
 | `child` properties | 10,000 | `CodeSystem/$lookup` that names `child`; without a `property` list, or with `*`, the first 10,000 by code are listed |
 | Codes gathered to compute an expansion | 3,000,000; on PostgreSQL 100 times `HTS_MAX_EXPANSION_SIZE` if that is more. The `X-TOO-COSTLY-THRESHOLD` header does not raise it | `ValueSet/$expand`, `ValueSet/$validate-code`, also when `count` asks for one page. See [below](#request-work-limits) for what counts |
 | Hierarchy terms of one compose | 1024 | the same |
