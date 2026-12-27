@@ -173,7 +173,7 @@ Standard `HtsError` → HTTP mapping applies to most 4xx/5xx responses.
 | 412 | `PreconditionFailed` — `If-Match` mismatch |
 | 413 | Body over `HTS_MAX_BODY_SIZE` (post-decompression) |
 | 415 | Unsupported request encoding or media type |
-| 422 | `ExpansionTooCostly`, `TooCostly` (batch / `$batch-validate-code` / `$closure` / `$translate` / `$lookup` children / repeated parameter / inline compose limits; a code system hierarchy too large to index, on create, update, `/import` and requests that need its closure), `CyclicValueSet`, `UnknownModifier` |
+| 422 | `ExpansionTooCostly`, `TooCostly` (batch / `$batch-validate-code` / `$closure` / `$translate` / `$lookup` children / repeated parameter / inline compose limits; more than 64 code systems to look up for `inferSystem`; a code system hierarchy too large to index, on create, update, `/import` and requests that need its closure), `CyclicValueSet` (value sets that import each other), `UnknownModifier` (incl. a supplement with the URL of its code system) |
 | 500 | `Internal` / `StorageError` |
 | 501 | `NotSupported` (e.g. `$lookup` with `expression`) |
 | 503 | `Busy` — `$closure`, batch or PostgreSQL expansion slots all taken for 5 s, or at once when 4 x `HTS_BATCH_SLOTS` batches already wait; `Retry-After: 5`, OperationOutcome code `throttled` |

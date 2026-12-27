@@ -288,6 +288,10 @@ async fn assert_coding_contract(app: PropertyApp) {
         } else {
             let mut expected = lookup_expected.clone();
             expected.extend(supplement_lookup.clone());
+            if filter == Some("*") {
+                // Asked for everything, a selectable concept says that it is.
+                expected.push(json!({"code": "notSelectable", "valueBoolean": false}));
+            }
             expected
         };
         let response = app

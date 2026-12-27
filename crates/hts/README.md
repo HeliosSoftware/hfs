@@ -483,6 +483,7 @@ as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 | `property` parameters | 256 | every terminology operation (`$lookup` and `$expand` use them) |
 | `include` and `exclude` entries of an inline ValueSet, its contained ValueSets included | 1000 | `valueSet` and `tx-resource` parameters, VCL expressions |
 | `valueSet[]` references of one such entry | 64 | the same |
+| Code systems looked up to infer the system of a code | 64 | `ValueSet/$validate-code` with `inferSystem=true` and no `system`, over the value set and the value sets it imports, stored ones included. Code systems the request supplies are not counted |
 | Size of the expansion written | 64 MiB | `ValueSet/$expand`, whether it is computed or taken from the expansion a ValueSet carries. Measured as compact JSON |
 | Matches | 1000 per request | `ConceptMap/$translate`, after the maps of weaker authority are left out and before the target scope is applied. Pass `url` or `targetSystem` to narrow the request; a target scope does not |
 | Mappings read | 50,000 per code | `ConceptMap/$translate`, before the maps of weaker authority are left out. Pass `url` to narrow the request; `targetSystem` does not |
@@ -709,6 +710,24 @@ is left out of that search, in both directions, and the other maps answer as
 before: the request named no map, so there is none to refuse it for, and the
 answers of the usable maps do not depend on the one left out. Named by `url`
 or by id, the same map is refused with the 422 above.
+
+A CodeSystem supplement that has the URL of the code system it supplements
+(`content` = `supplement`, and `supplements` naming its own `url`) is refused
+the same way, and more widely: with the code system's URL, its `url|version`
+claims to be a version of the code system, so every operation that would use
+any version of that URL answers **422** with issue code `invalid`,
+tx-issue-type `version-error`, message id `CODESYSTEM_CS_SUPP_SAME_URL` and
+the `url|version` of the supplement in `details.text` (no `expression`: the
+finding is about two elements together). Give the supplement a URL of its
+own, or delete it, to use the code system again. Reads and searches still
+return both resources.
+
+Value sets that import or exclude each other in a circle (stored, sent with
+the request, or contained) cannot be expanded or validated against: `$expand`
+and `ValueSet/$validate-code` answer **422** with issue code `processing`,
+tx-issue-type `vs-invalid`, message id `VALUESET_CIRCULAR_REFERENCE` and the
+references in the order they were followed in `details.text`
+(`Cyclic reference detected between ValueSets: [a, b, a]`), on both backends.
 
 A global CodeSystem supplement is the other resource the server picks on its
 own (see "CodeSystem supplements"). A refused one is not applied, and the
@@ -1035,6 +1054,15 @@ curl -X POST http://localhost:8090/CodeSystem/\$lookup \
   }'
 ```
 
+`property` selects what comes back besides `name`, `version`, `display` and
+`code`: with none (or `*`) everything, otherwise the properties named, where
+`definition` and `designation` are names like any other, so a request for one
+property gets neither. A designation that states no language is in the
+language of the code system (`CodeSystem.language`). A concept that is not
+selectable (`notSelectable` = true) always comes back with `abstract` = true
+and its `notSelectable` property; a selectable concept states `abstract` =
+false only when `abstract`, `notSelectable` or `*` is asked for.
+
 ### Validate a Code
 
 ```bash
@@ -1062,6 +1090,17 @@ description type — notably SNOMED CT synonyms/FSNs, whose designation
 echoes that term back as `display`. Designations whose `use` marks them as an
 alternative-purpose label (e.g. the FHIR designation-usage `consumer-name`)
 are not treated as displays.
+
+A code can have no display at all: no `display`, and no designation without a
+`use` or with the `display` use, only others (synonyms). Those are accepted
+as its display, and a display that is none of them is an `invalid-display`
+error with the message id `NO_KNOWN_DISPLAY`, which says that there is no
+known display for the code and names the designations it has. This holds for
+`code`, `coding` and `codeableConcept`, on `CodeSystem/$validate-code` and
+`ValueSet/$validate-code`, and for a code that is not in the value set (the
+response then has both errors). The `display` of the response is never the
+display that was found wrong. `CodeSystem/$validate-code` checks the display
+of a `codeableConcept` coding as it checks the display of a `coding`.
 
 By default a display that matches none of these is an `error` and flips
 `result` to `false` (FHIR `invalid-display`). The `lenient-display-validation`
@@ -1125,6 +1164,19 @@ reported, at the `system` of its coding (`CodeableConcept.coding[n].system`):
   anyway (a coding of a known system was not valid, or the value set does not
   include the unknown system), it is returned as `x-unknown-system`. Both
   parameters repeat, once for each system.
+
+A value set that includes all of a code system the server does not have
+(an include with a `system` and no list of codes, in the value set or in one
+it imports) cannot be used to infer the system of a code: the code may be one
+of that system's. `ValueSet/$validate-code` with `inferSystem=true` and no
+`system` is then refused with **404** and an OperationOutcome (`not-found`)
+that names the code system, instead of answering from the systems it does
+have. With a `system`, the request is answered as before. At most 64 code
+systems are looked up for this (one existence check each; a code system sent
+as `tx-resource` is not looked up): a value set that names more is refused
+with **422** (`too-costly`), and the caller has to give the `system`. A `coding` of such
+a system is reported as of an unknown code system only (not also as an
+unknown code), and the answer keeps the `version` the coding came with.
 
 Against code systems, a CodeableConcept is valid when one of its codings is
 valid in its own code system; the code, system and display of the answer are

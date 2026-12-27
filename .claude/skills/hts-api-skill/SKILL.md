@@ -201,9 +201,9 @@ number wait; any beyond that get the 503 at once.
 | `InvalidDisplayLanguage` | 400 | `processing` |
 | `CyclicValueSet` | 422 | `processing` |
 | `ExpansionTooCostly` (message id `VALUESET_TOO_COSTLY`) | 422 | `too-costly` |
-| `TooCostly` (request limits: batch, `$closure`, `$translate`, repeated parameters, inline compose, hierarchy too large to index) | 422 | `too-costly` |
+| `TooCostly` (request limits: batch, `$closure`, `$translate`, repeated parameters, inline compose, hierarchy too large to index, too many code systems to look up for `inferSystem`) | 422 | `too-costly` |
 | `Busy` | 503 | `throttled` |
-| `UnknownModifier` | 422 | `business-rule` |
+| `UnknownModifier` | 422 | `business-rule` (`invalid` for a supplement with the URL of its code system) |
 | `Internal` | 500 | `exception` |
 | `StorageError` | 500 | `exception` |
 
@@ -217,6 +217,20 @@ A `PUT` on package content (a CodeSystem, ValueSet or ConceptMap an owning
 package imported) is a 409 `Conflict` whose diagnostics say to publish a new
 package version; an editor should show it as "read-only package content", not
 as a transient failure. `DELETE` of package content is allowed.
+
+A CodeSystem supplement whose `supplements` is its own `url` makes every
+operation on that URL a 422 with code `invalid`, tx-issue-type `version-error`
+and message id `CODESYSTEM_CS_SUPP_SAME_URL`; `details.text` names the
+supplement to correct or delete. A UI should show it on the code system, not
+as a failed request to retry.
+
+Cyclic ValueSet reference → 422 `processing` with tx-issue-type `vs-invalid`,
+message id `VALUESET_CIRCULAR_REFERENCE` and the chain of references in
+`details.text`, from `$expand` and `ValueSet/$validate-code` on both backends
+(`CyclicValueSet`). An `ExpansionTooCostly` 422 carries a `too-costly`
+tx-issue-type coding in `details.coding` as well; a request-limit `TooCostly`
+does not. An invalid `regex` filter is a 400 `vs-invalid` whose text starts
+`The regex '<pattern>' is not valid`.
 
 The same variant gives the same status and OperationOutcome on a direct
 endpoint, on its `/{id}/` form and in a root batch entry. ValueSet-version

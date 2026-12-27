@@ -291,6 +291,11 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                     }
                 }
             }
+            // Read before `property` narrows what is returned: a concept that
+            // is not selectable is always reported as such.
+            let not_selectable = properties
+                .iter()
+                .any(|p| p.code == "notSelectable" && p.value == "true");
             properties.retain(|p| requested.wants(&p.code));
             properties.extend(synthesised);
 
@@ -363,6 +368,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
                 definition,
                 properties,
                 designations,
+                not_selectable,
             };
             // Populate the response cache. Bounded to avoid unbounded growth
             // when a fuzzed client probes many distinct codes. We clone once

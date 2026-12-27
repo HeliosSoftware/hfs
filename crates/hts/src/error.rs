@@ -22,10 +22,10 @@
 //! | [`PreconditionFailed`] | 412 | `conflict` | `conflict` |
 //! | [`InvalidDisplayLanguage`] | 400 | `processing` | `invalid-display` |
 //! | [`CyclicValueSet`] | 422 | `processing` | `vs-invalid` |
-//! | [`ExpansionTooCostly`] | 422 | `too-costly` | (none) |
+//! | [`ExpansionTooCostly`] | 422 | `too-costly` | `too-costly` |
 //! | [`TooCostly`] | 422 | `too-costly` | (none) |
 //! | [`Busy`] | 503 | `throttled` | `throttled` |
-//! | [`UnknownModifier`] | 422 | `business-rule` | `vs-invalid` (ValueSet modifier extension) or none |
+//! | [`UnknownModifier`] | 422 | `business-rule`, or what the refusal names | `vs-invalid` (ValueSet modifier extension), what the refusal names, or none |
 //! | [`StoredExpansionRefused`] | 400 | `not-supported` | `vs-invalid` |
 //! | [`VersionError`] | 400 | `exception` | `version-error` |
 //!
@@ -290,7 +290,7 @@ impl HtsError {
             HtsError::InvalidDisplayLanguage(_) | HtsError::CyclicValueSet(_) => "processing",
             HtsError::ExpansionTooCostly(_) | HtsError::TooCostly(_) => "too-costly",
             HtsError::Busy(_) => "throttled",
-            HtsError::UnknownModifier(..) => "business-rule",
+            HtsError::UnknownModifier(refusal, _) => refusal.issue_code(),
         }
     }
 
@@ -310,7 +310,10 @@ impl HtsError {
             HtsError::UnknownModifier(refusal, _) => refusal.tx_issue_type(),
             HtsError::InvalidDisplayLanguage(_) => Some("invalid-display"),
             HtsError::VersionError { .. } => Some("version-error"),
-            HtsError::ExpansionTooCostly(_) | HtsError::TooCostly(_) => None,
+            // The tx-ecosystem IG asks for the coding on an expansion that
+            // is too costly (`big/big-echo-no-limit`).
+            HtsError::ExpansionTooCostly(_) => Some("too-costly"),
+            HtsError::TooCostly(_) => None,
             _ => Some(self.issue_code()),
         }
     }
@@ -374,7 +377,10 @@ impl HtsError {
         }
         // The IG's `modifiers` and `implicit-rules` suites expect the path of
         // the element that is not understood.
-        if let HtsError::UnknownModifier(refusal, _) = self {
+        // A finding about the resource as a whole has no element to point at.
+        if let HtsError::UnknownModifier(refusal, _) = self
+            && !refusal.path.is_empty()
+        {
             issue.insert("location".into(), json!([refusal.path]));
             issue.insert("expression".into(), json!([refusal.path]));
         }
@@ -382,6 +388,17 @@ impl HtsError {
             "resourceType": "OperationOutcome",
             "issue": [issue],
         })
+    }
+
+    /// The error for value set references that come back to one of
+    /// themselves. `chain` is the references in the order they were followed,
+    /// ending with the one that was met a second time.
+    pub fn circular_reference<S: AsRef<str>>(chain: &[S]) -> Self {
+        let chain: Vec<&str> = chain.iter().map(AsRef::as_ref).collect();
+        HtsError::CyclicValueSet(format!(
+            "Cyclic reference detected between ValueSets: [{}]",
+            chain.join(", ")
+        ))
     }
 
     /// The error for a `displayLanguage` that is not a well-formed language
@@ -595,7 +612,15 @@ mod tests {
                 body["issue"][0]["extension"][0]["valueString"], "VALUESET_TOO_COSTLY",
                 "{body}"
             );
-            assert!(body["issue"][0]["details"].get("coding").is_none());
+            // The tx-ecosystem IG asks for the coding as well.
+            assert_eq!(
+                body["issue"][0]["details"]["coding"][0],
+                json!({
+                    "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                    "code": "too-costly",
+                }),
+                "{body}"
+            );
         }
 
         let (_, body) = outcome(HtsError::TooCostly("too many entries".into())).await;
