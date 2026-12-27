@@ -1122,6 +1122,64 @@ curl -X POST http://localhost:8090/ValueSet/\$expand \
   }'
 ```
 
+#### Concept properties in an expansion
+
+`contains[].property` is filled when properties are asked for, with the
+repeatable `property` request parameter or with `ValueSet.compose.property`
+(in an R4 value set, the
+`http://hl7.org/fhir/5.0/StructureDefinition/extension-ValueSet.compose.property`
+extension on `compose`). Either takes property codes or `*` for every property
+the concepts have. Whatever is asked, a code that is not active carries a
+`status` property: the stated one, or `inactive` / `deprecated` when the code
+system only sets the `inactive` or `deprecated` flag. `expansion.property`
+declares each property the expansion returns, with the `uri` of the
+CodeSystem's declaration; a requested property the code system does not have
+is not declared, and an expansion that returns no property has no
+`expansion.property`.
+
+#### Filters on `notSelectable`, `status`, `inactive` and `deprecated`
+
+`compose.include.filter` on these four names follows the code system's
+declarations, on both storage backends:
+
+- A property the CodeSystem declares with the uri
+  `http://hl7.org/fhir/concept-properties#<name>` is the standard one whatever
+  code it has there (`notSelectable` declared as `abstract`, say). The whole
+  uri has to match: a property of another namespace whose uri merely ends in
+  `#status` or `#deprecated` (the `entityStatus` and `jiraDeprecated` of the
+  HL7 work group code systems) is not the standard one. The one exception is
+  `http://snomed.info/field/Concept.active`, the uri FHIR gives the `inactive`
+  property of SNOMED CT. The standard code counts as well when the CodeSystem
+  does not declare it. A property declared under the standard code with
+  another uri is a property of its own: the filter compares its stored values.
+  Such a `notSelectable` or `inactive` look-alike marks nothing `abstract` or
+  `inactive`; a `status` look-alike still does, because the `inactive` flag of
+  an expansion reads the property named `status` whatever its uri (#4217).
+- `inactive` is true for a concept whose `inactive` property is `true` or whose
+  `status` is `retired` or `inactive`. `deprecated` is true for a concept whose
+  `deprecated` property is `true` or whose `status` is `deprecated`; a retired
+  concept is not deprecated. Both always have a value, `true` or `false`.
+- `status` is the stated status, else `inactive` or `deprecated` when the flag
+  is set. `notSelectable` has a value only when stated.
+- Operators: `=`, `in`, `not-in` and `exists` (`value` `true` or `false`,
+  anything else is a `400`). A concept that has no value is selected only by
+  `not-in` and by `exists` = `false`. Values are compared case-sensitively:
+  `inactive = TRUE` selects nothing. An `in` or `not-in` list takes at most
+  5,000 different values; a longer one is a `400`.
+
+`exists` also works on any other property stored for the concepts.
+`ValueSet/$validate-code` applies the same rules. A deprecated code stays
+valid: the answer has a `DEPRECATED_CONCEPT_FOUND` warning and no `inactive`
+parameter, and `status` = `deprecated` when that is the concept's status as
+the expansion reports it (not when the concept states another status, or is
+inactive by its `inactive` flag as well).
+
+`activeOnly=true` and `excludeNotForUI=true` leave out the codes that
+`inactive = true` and `notSelectable = true` select (see "What an expansion
+counts" below), also from an include that has one of these filters: the
+filter is applied first, and `total`, `count` and `offset` refer to what
+remains.
+
 ### ValueSets that carry an expansion
 
 A ValueSet can carry an expansion of its own (`ValueSet.expansion`), for example one a
