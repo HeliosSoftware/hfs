@@ -357,6 +357,102 @@ async fn assert_lookup_returns_what_is_asked_for(app: App) {
     assert_eq!(value(&asked, "abstract"), Some(&json!(false)), "{asked}");
 }
 
+// ── a supplement with the url of its code system ─────────────────────────────
+
+/// A supplement that has the url of the code system it supplements makes
+/// every use of that url an error that names the supplement, whatever
+/// version is asked for.
+async fn assert_supplement_with_code_system_url_is_refused(app: App) {
+    let system = "http://example.org/4132/supplement-url/cs";
+    let v1 = "http://example.org/4132/supplement-url/v1";
+    let v2 = "http://example.org/4132/supplement-url/v2";
+    let pinned = |url: &str, version: &str| {
+        let mut vs = enumerating(url, system, &["a"]);
+        vs["compose"]["include"][0]["version"] = json!(version);
+        vs
+    };
+    let base = code_system(system, "1.0.0", json!([{"code": "a", "display": "A"}]));
+    app.import(bundle(&[base, pinned(v1, "1.0.0"), pinned(v2, "2.0.0")]))
+        .await;
+
+    // Usable until the supplement is there.
+    app.post_ok(
+        "/ValueSet/$expand",
+        parameters(json!([{"name": "url", "valueUri": v1}])),
+    )
+    .await;
+
+    app.import(bundle(&[json!({
+        "resourceType": "CodeSystem",
+        "url": system,
+        "version": "2.0.0",
+        "status": "active",
+        "content": "supplement",
+        "supplements": system,
+        "concept": [{"code": "a", "designation": [{"language": "da", "value": "Aa"}]}],
+    })]))
+    .await;
+
+    let coding = |version: &str| json!({"name": "coding", "valueCoding": {"system": system, "version": version, "code": "a"}});
+    let requests = [
+        (
+            "/ValueSet/$expand",
+            json!([{"name": "url", "valueUri": v1}]),
+        ),
+        (
+            "/ValueSet/$expand",
+            json!([{"name": "url", "valueUri": v2}]),
+        ),
+        (
+            "/ValueSet/$expand",
+            json!([{"name": "url", "valueUri": v1},
+                   {"name": "useSupplement", "valueCanonical": format!("{system}|2.0.0")}]),
+        ),
+        (
+            "/ValueSet/$validate-code",
+            json!([{"name": "url", "valueUri": v1}, coding("1.0.0")]),
+        ),
+        (
+            "/ValueSet/$validate-code",
+            json!([{"name": "url", "valueUri": v2}, coding("2.0.0")]),
+        ),
+        (
+            "/CodeSystem/$validate-code",
+            json!([{"name": "url", "valueUri": system}, {"name": "version", "valueString": "1.0.0"},
+                   {"name": "code", "valueCode": "a"}]),
+        ),
+        (
+            "/CodeSystem/$lookup",
+            json!([{"name": "system", "valueUri": system}, {"name": "code", "valueCode": "a"}]),
+        ),
+    ];
+    for (path, entries) in requests {
+        let (status, outcome) = app.post(path, parameters(entries.clone())).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path} {entries}: {outcome}"
+        );
+        let found = issues(&outcome);
+        assert_eq!(found.len(), 1, "{path}: {outcome}");
+        let (id, severity, code, tx, text) = &found[0];
+        assert_eq!(
+            (id.as_str(), severity.as_str(), code.as_str(), tx.as_str()),
+            (
+                "CODESYSTEM_CS_SUPP_SAME_URL",
+                "error",
+                "invalid",
+                "version-error"
+            ),
+            "{path}: {outcome}"
+        );
+        assert!(
+            text.contains(&format!("{system}|2.0.0")),
+            "{path}: {outcome}"
+        );
+    }
+}
+
 // ── draft content, and codings outside the value set ─────────────────────────
 
 /// A draft code system used from an active value set is reported with the
@@ -450,5 +546,6 @@ on_both_stores! {
     assert_invalid_regex_is_named => invalid_regex_is_named_sqlite, invalid_regex_is_named_postgres;
     assert_circular_references_are_refused => circular_references_are_refused_sqlite, circular_references_are_refused_postgres;
     assert_lookup_returns_what_is_asked_for => lookup_returns_what_is_asked_for_sqlite, lookup_returns_what_is_asked_for_postgres;
+    assert_supplement_with_code_system_url_is_refused => supplement_with_code_system_url_is_refused_sqlite, supplement_with_code_system_url_is_refused_postgres;
     assert_draft_is_relative_to_the_value_set => draft_is_relative_to_the_value_set_sqlite, draft_is_relative_to_the_value_set_postgres;
 }

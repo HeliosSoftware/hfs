@@ -120,6 +120,12 @@ pub enum RefusalKind {
     ModifierExtension,
     /// An `implicitRules` value that is not in [`UNDERSTOOD_IMPLICIT_RULES`].
     ImplicitRules,
+    /// A CodeSystem supplement that has the URL of the code system it
+    /// supplements. A supplement needs a canonical URL of its own: with the
+    /// code system's, its `url|version` claims to be a version of the code
+    /// system, so nothing at that URL can be used, whatever version is asked
+    /// for.
+    SupplementUrl,
 }
 
 /// The first reason found for not using a resource.
@@ -142,15 +148,50 @@ impl Refusal {
     /// tx-ecosystem IG uses (`VALUESET_MODIFIER_EXTENSION_UNKNOWN`).
     pub fn message_id(&self) -> String {
         let kind = match self.kind {
+            RefusalKind::SupplementUrl => return "CODESYSTEM_CS_SUPP_SAME_URL".to_string(),
             RefusalKind::ModifierExtension => "MODIFIER_EXTENSION",
             RefusalKind::ImplicitRules => "IMPLICIT_RULES",
         };
         format!("{}_{kind}_UNKNOWN", self.resource_type.to_ascii_uppercase())
     }
 
-    /// The tx-issue-type code of the issue, if it has one. Only an unknown
-    /// modifier extension in a ValueSet has: `vs-invalid`.
+    /// The issue code: `invalid` for content that is wrong in itself,
+    /// `business-rule` for content this server may not interpret.
+    pub fn issue_code(&self) -> &'static str {
+        match self.kind {
+            RefusalKind::SupplementUrl => "invalid",
+            RefusalKind::ModifierExtension | RefusalKind::ImplicitRules => "business-rule",
+        }
+    }
+
+    /// Whether the refusal holds for every version of the URL: a request for
+    /// another version of the code system is refused as well.
+    pub fn any_version(&self) -> bool {
+        self.kind == RefusalKind::SupplementUrl
+    }
+
+    /// The refusal for a supplement at `url` (and `version`) that supplements
+    /// the code system at the same URL.
+    pub fn supplement_url(url: &str, version: Option<&str>) -> Self {
+        Self {
+            resource_type: "CodeSystem".to_string(),
+            kind: RefusalKind::SupplementUrl,
+            url: match version {
+                Some(version) => format!("{url}|{version}"),
+                None => url.to_string(),
+            },
+            // Not one element: the url and what it supplements together.
+            path: String::new(),
+        }
+    }
+
+    /// The tx-issue-type code of the issue, if it has one: `vs-invalid` for
+    /// an unknown modifier extension in a ValueSet, `version-error` for a
+    /// supplement with the URL of its code system.
     pub fn tx_issue_type(&self) -> Option<&'static str> {
+        if self.kind == RefusalKind::SupplementUrl {
+            return Some("version-error");
+        }
         (self.resource_type == "ValueSet" && self.kind == RefusalKind::ModifierExtension)
             .then_some("vs-invalid")
     }
@@ -194,6 +235,12 @@ impl fmt::Display for Refusal {
                 "The {resource_type} cannot be used: {path} is '{url}', a set of rules this \
                  server does not understand"
             ),
+            RefusalKind::SupplementUrl => write!(
+                f,
+                "The {resource_type} supplement '{url}' has the same URL as the code system \
+                 it supplements. A supplement needs a URL of its own, so the code system \
+                 cannot be used until the supplement is corrected or removed"
+            ),
         }
     }
 }
@@ -222,10 +269,28 @@ pub fn find_refusal(resource: &Value) -> Option<Refusal> {
     }
     // Nearly every resource has no modifier extension at all; find that out
     // without building a path for each element.
-    if !mentions_modifier_extension(resource, false) {
+    if mentions_modifier_extension(resource, false) {
+        if let Some(refusal) = first_modifier_extension(resource, resource_type, false) {
+            return Some(refusal);
+        }
+    }
+    supplement_url_refusal(resource)
+}
+
+/// The refusal for a CodeSystem supplement whose `supplements` names its own
+/// `url` (with or without a version).
+///
+/// Stored resources are not found through the `use_refusal` column for this:
+/// the backends select them when they load the [`RefusedIndex`], so that rows
+/// assessed before the rule existed are covered too.
+pub fn supplement_url_refusal(resource: &Value) -> Option<Refusal> {
+    let text = |name: &str| resource.get(name).and_then(Value::as_str);
+    if text("resourceType") != Some("CodeSystem") || text("content") != Some("supplement") {
         return None;
     }
-    first_modifier_extension(resource, resource_type, false)
+    let url = text("url")?;
+    let (supplemented, _) = split_reference(text("supplements")?);
+    (supplemented == url).then(|| Refusal::supplement_url(url, text("version")))
 }
 
 /// [`find_refusal`] for a request's `Parameters` resource: its
@@ -620,6 +685,7 @@ impl RefusedIndex {
         self.get(base)?.iter().find(|entry| {
             entry.resource_type != "ConceptMap"
                 && (version.is_none()
+                    || entry.refusal.any_version()
                     || entry.version.is_none()
                     || entry.version.as_deref() == version)
         })
@@ -1136,7 +1202,12 @@ pub fn scan_request(params: &[Value], stored: &RefusedIndex) -> RequestScan {
             let Some(url) = resource_url(resource) else {
                 continue;
             };
-            let version = resource.get("version").and_then(Value::as_str);
+            // A supplement with the URL of its code system is in the way of
+            // every version of it.
+            let version = resource
+                .get("version")
+                .and_then(Value::as_str)
+                .filter(|_| supplement_url_refusal(resource).is_none());
             if !references.names(url, version) {
                 continue;
             }
@@ -1174,8 +1245,11 @@ pub fn scan_request(params: &[Value], stored: &RefusedIndex) -> RequestScan {
     let direct = named.iter().find_map(|url| {
         stored.get(url)?.iter().find_map(|entry| {
             let is_shadowed = entry.resource_type == "ValueSet" && shadowed.contains(url);
-            (!is_shadowed && references.names(url, entry.version.as_deref()))
-                .then(|| (*entry.refusal).clone())
+            let version = entry
+                .version
+                .as_deref()
+                .filter(|_| !entry.refusal.any_version());
+            (!is_shadowed && references.names(url, version)).then(|| (*entry.refusal).clone())
         })
     });
     RequestScan {

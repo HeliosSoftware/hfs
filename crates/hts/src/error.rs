@@ -280,21 +280,22 @@ pub(crate) fn unknown_modifier_outcome(
             "code": code,
         }]);
     }
-    json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "extension": [{
-                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
-                "valueString": refusal.message_id(),
-            }],
-            "severity": "error",
-            "code": "business-rule",
-            "details": details,
-            "diagnostics": message,
-            "location": [refusal.path],
-            "expression": [refusal.path],
-        }]
-    })
+    let mut issue = json!({
+        "extension": [{
+            "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+            "valueString": refusal.message_id(),
+        }],
+        "severity": "error",
+        "code": refusal.issue_code(),
+        "details": details,
+        "diagnostics": message,
+    });
+    // A finding about the resource as a whole has no element to point at.
+    if !refusal.path.is_empty() {
+        issue["location"] = json!([refusal.path]);
+        issue["expression"] = json!([refusal.path]);
+    }
+    json!({ "resourceType": "OperationOutcome", "issue": [issue] })
 }
 
 impl HtsError {
