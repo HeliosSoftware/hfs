@@ -23,7 +23,33 @@ pub(crate) mod concept_closure;
 pub(crate) mod expansion_budget;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod expansion_restriction;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod hierarchy;
+
+pub(crate) mod known_properties;
+
+/// Take the "valid but is not active" rule violation out of a
+/// `ValueSet/$validate-code` answer.
+///
+/// That issue says the value set would hold the code if the code were
+/// active. A code that is inactive in its code system and that the value set
+/// does not select at all is just not in the value set: the answer keeps the
+/// `not-in-vs` error and the warning that the concept is inactive.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn forget_not_active_rule(response: &mut crate::types::ValidateCodeResponse) {
+    let before = response.issues.len();
+    response
+        .issues
+        .retain(|issue| issue.message_id.as_deref() != Some("STATUS_CODE_WARNING_CODE"));
+    if response.issues.len() == before {
+        return;
+    }
+    let mut texts: Vec<&str> = response.issues.iter().map(|i| i.text.as_str()).collect();
+    texts.sort_unstable();
+    response.message = Some(texts.join("; "));
+}
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod regex_filter;
@@ -190,6 +216,22 @@ pub(crate) fn keep_first_of_each_code(codes: &mut Vec<crate::types::ExpansionCon
         .collect();
     let mut first = first.into_iter();
     codes.retain(|_| first.next().unwrap_or(true));
+}
+
+/// Whether `codes` lists one code of a code system more than once, which it
+/// only does when the entries differ in code system version.
+///
+/// `compose_has_multi_version_pins` sees the versions a compose names itself;
+/// the versions can also come from the value sets it imports, and then only
+/// the result shows them. The caches keyed on `(system, code)` cannot hold
+/// such a result, so it is not written to them.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn holds_a_code_in_two_versions(codes: &[crate::types::ExpansionContains]) -> bool {
+    let mut seen: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::with_capacity(codes.len());
+    codes
+        .iter()
+        .any(|c| !seen.insert((c.system.as_str(), c.code.as_str())))
 }
 
 /// Hex SHA-256 of `data`, for a cache key that stands for a request body or a

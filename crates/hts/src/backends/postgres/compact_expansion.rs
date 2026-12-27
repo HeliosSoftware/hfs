@@ -176,7 +176,7 @@ impl CompactExpansion {
         contains
     }
 
-    fn to_vec(&self) -> Vec<ExpansionContains> {
+    pub(super) fn to_vec(&self) -> Vec<ExpansionContains> {
         (0..self.len()).map(|index| self.get(index)).collect()
     }
 

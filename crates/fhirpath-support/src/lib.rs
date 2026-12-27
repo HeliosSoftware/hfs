@@ -480,6 +480,7 @@ pub enum EvaluationResult {
 /// println!("{}", error); // "Type Error: Cannot add String and Integer"
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EvaluationError {
     /// Type mismatch or incompatible type operation.
     ///

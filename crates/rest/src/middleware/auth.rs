@@ -23,7 +23,7 @@ use axum::{
 use helios_audit::{AuditAction, AuditEventBuilder, AuditSink, DenialRecorded, ExclusionFilter};
 
 use crate::audit::AttributeToPrincipal;
-use crate::error::ForbiddenReason;
+use crate::error::{ForbiddenReason, RestError};
 use crate::extractors::{TrustedProxies, client_addr};
 use helios_auth::{
     AccessScope, AuthConfig, AuthError, AuthProvider, FhirOperation, Principal, SmartPermissions,
@@ -1002,6 +1002,38 @@ fn patient_scope_refusal(what: &str) -> String {
     format!(
         "{what} is not available under a patient/ scope: it cannot be confined to the launch patient's compartment"
     )
+}
+
+/// Authorizes one operation a Bundle entry invokes as this layer authorizes
+/// the direct request, from what the operation's route declares (#868).
+///
+/// `path` is the path the FHIR router would be handed. The error is the `403`
+/// the direct request gets, with `context` naming the entry. A route that runs
+/// no scope check here is authorized by its handler, which a Bundle entry does
+/// not go through, so it is refused.
+pub(crate) fn authorize_entry_operation(
+    principal: &Principal,
+    method: &str,
+    path: &str,
+    context: &str,
+) -> Result<(), RestError> {
+    let forbidden = |message: String| RestError::Forbidden {
+        message: format!("{message} ({context})"),
+    };
+    let Classified::Operation(resource_type, operation) = classify(None, path, path, method) else {
+        return Err(forbidden(format!(
+            "{method} {path} is not available in a Bundle entry"
+        )));
+    };
+    match SmartScopePolicy::check(principal, &resource_type, operation) {
+        Ok(AccessScope::Unrestricted) => Ok(()),
+        Ok(AccessScope::PatientCompartment { patient_id }) => {
+            patient_compartment_check(None, path, path, method, &patient_id).map_err(forbidden)
+        }
+        Err(_) => Err(forbidden(format!(
+            "Insufficient scope for {operation} on {resource_type}"
+        ))),
+    }
 }
 
 /// Whether a compartment-confined grant may proceed with a request (#1618):
@@ -2261,10 +2293,31 @@ mod tests {
             .join("/")
     }
 
+    /// What a forwarded terminology operation asks for (#4230): a type-level one
+    /// a search of the type whose content it answers from, an instance-level one
+    /// a read of the ValueSet it sends.
+    fn terminology_requirement(pattern: &str) -> Option<Classified> {
+        Some(match pattern {
+            "/CodeSystem/$lookup"
+            | "/CodeSystem/$validate-code"
+            | "/CodeSystem/$subsumes"
+            | "/ValueSet/$lookup" => operation("CodeSystem", FhirOperation::Search),
+            "/ValueSet/$expand" | "/ValueSet/$validate-code" => {
+                operation("ValueSet", FhirOperation::Search)
+            }
+            "/ConceptMap/$translate" => operation("ConceptMap", FhirOperation::Search),
+            "/ValueSet/{id}/$expand" | "/ValueSet/{id}/$validate-code" => {
+                operation("ValueSet", FhirOperation::Read)
+            }
+            _ => return None,
+        })
+    }
+
     /// Every declared route asks for what the path-shape rules gave a request
     /// with ordinary ids, so declaring the requirements changed no request
     /// that was classified correctly. The public discovery documents are the
-    /// exception: their shape was a read of a type named `.well-known`.
+    /// exception: their shape was a read of a type named `.well-known`. So are
+    /// the terminology operations (#4230), which no route served before.
     #[test]
     fn a_declared_route_requires_what_its_path_shape_did() {
         for declaration in requirements::declarations() {
@@ -2277,6 +2330,8 @@ mod tests {
                 let classified = classify(None, &path, &path, method);
                 if declaration.requirement == RouteRequirement::Public {
                     assert_eq!(classified, unclassified(true), "{method} {path}");
+                } else if let Some(expected) = terminology_requirement(declaration.pattern) {
+                    assert_eq!(classified, expected, "{method} {path}");
                 } else {
                     assert_eq!(classified, by_path_shape(&path, method), "{method} {path}");
                 }

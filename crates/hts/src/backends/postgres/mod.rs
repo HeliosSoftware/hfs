@@ -11,6 +11,7 @@ mod compact_expansion;
 mod concept_map;
 mod expansion_cache;
 pub(crate) mod resource_identity;
+pub(crate) mod use_refusal;
 mod value_set;
 
 use async_trait::async_trait;
@@ -93,6 +94,12 @@ where
 }
 
 impl PostgresTerminologyBackend {
+    /// The cache of the refused-resource index ([`crate::modifiers`]), for
+    /// reading its statement counters.
+    pub fn refused_index_cache(&self) -> Arc<crate::modifiers::RefusedIndexCache> {
+        self.refused_index.clone()
+    }
+
     /// Pooled wrapper around [`count_resources`] for the per-type search traits.
     pub(super) async fn count_search_matches(
         &self,
@@ -276,6 +283,10 @@ pub struct PostgresTerminologyBackend {
     /// `$translate` response memo — CM01/CM02 hot paths repeat the same
     /// (system, code, target) tuples across pool entries.
     pub(super) translate_response_cache: ResponseCache<TranslateResponse>,
+    /// The stored resources operations refuse to use (unknown modifier
+    /// extensions or implicit rules), read from the `use_refusal` columns.
+    /// See [`crate::modifiers`].
+    pub(super) refused_index: Arc<crate::modifiers::RefusedIndexCache>,
     /// The stored global CodeSystem supplements
     /// (`CodeSystemOperations::global_supplements`), asked for on every
     /// `$lookup`, `$expand` and `$validate-code`.
@@ -311,6 +322,7 @@ impl PostgresTerminologyBackend {
             })?;
 
             resource_identity::migrate(&mut client).await?;
+            use_refusal::migrate(&client).await?;
 
             // Backfill `concept_closure` for any system that has hierarchy edges
             // but no closure rows yet. Idempotent and per-system, so existing
@@ -348,6 +360,7 @@ impl PostgresTerminologyBackend {
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
             subsumes_response_cache: response_cache(RESPONSE_CACHE_MAX),
             translate_response_cache: response_cache(RESPONSE_CACHE_MAX),
+            refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
         })
     }
@@ -642,8 +655,10 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             cs_resolved_meta_cache,
             subsumes_response_cache,
             translate_response_cache,
+            refused_index,
             global_supplements_cache,
         } = self;
+        refused_index.clear();
 
         if let Ok(mut guard) = global_supplements_cache.write() {
             *guard = None;
@@ -1610,7 +1625,8 @@ async fn write_code_system(
            content        = $4,
            resource_json  = $5,
            updated_at     = $6,
-           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9)
+           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9),
+           use_refusal    = $10
          WHERE url = $7 AND COALESCE(version, '') = COALESCE($8, '')
          RETURNING id",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
@@ -1628,6 +1644,7 @@ async fn write_code_system(
                 &cs.url,
                 &cs.version,
                 &cs.authority_rank,
+                &crate::modifiers::column_value(&cs.resource_json),
             ],
         )
         .await
@@ -1928,7 +1945,8 @@ async fn write_value_set(
            compose_json   = $4,
            resource_json  = $5,
            updated_at     = $6,
-           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9)
+           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9),
+           use_refusal    = $10
          WHERE url = $7 AND COALESCE(version, '') = COALESCE($8, '')",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
     );
@@ -1945,6 +1963,7 @@ async fn write_value_set(
                 &vs.url,
                 &vs.version,
                 &vs.authority_rank,
+                &crate::modifiers::column_value(&vs.resource_json),
             ],
         )
         .await
@@ -2106,7 +2125,8 @@ async fn write_concept_map(
            target_uri     = $5,
            status         = $6,
            resource_json  = $7,
-           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9)
+           authority_rank = LEAST(COALESCE(authority_rank, {unclaimed}), $9),
+           use_refusal    = $10
          WHERE url = $8
          RETURNING id",
         unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
@@ -2124,6 +2144,7 @@ async fn write_concept_map(
                 &resource_json,
                 &cm.url,
                 &cm.authority_rank,
+                &crate::modifiers::column_value(&cm.resource_json),
             ],
         )
         .await

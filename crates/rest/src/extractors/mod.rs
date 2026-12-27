@@ -9,7 +9,7 @@
 //! - [`Pagination`] - Extract pagination parameters
 //! - [`search_query_builder`] - Convert REST params to persistence SearchQuery
 
-mod fhir_resource;
+pub(crate) mod fhir_resource;
 mod fhir_version;
 mod pagination;
 mod peer;

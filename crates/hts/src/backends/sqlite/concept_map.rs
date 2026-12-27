@@ -367,6 +367,8 @@ fn query_translate_elements(
            AND (?3 IS NULL OR {other_sys_col} = ?3)
            AND (?4 IS NULL OR cm.url = ?4)
            AND (?5 IS NULL OR json_extract(cm.resource_json, '$.date') <= ?5)
+           -- A map this server must not use (crate::modifiers) is no candidate.
+           AND (cm.use_refusal IS NULL OR cm.use_refusal = '')
          LIMIT {row_limit}",
         row_limit = crate::backends::MAX_TRANSLATE_ROWS + 1,
     );

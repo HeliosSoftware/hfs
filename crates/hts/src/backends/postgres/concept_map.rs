@@ -288,6 +288,8 @@ async fn query_translate_elements(
            AND ($3::text IS NULL OR {other_sys_col} = $3)
            AND ($4::text IS NULL OR cm.url = $4)
            AND ($5::text IS NULL OR (cm.resource_json->>'date') <= $5)
+           -- A map this server must not use (crate::modifiers) is no candidate.
+           AND (cm.use_refusal IS NULL OR cm.use_refusal = '')
          LIMIT {row_limit}",
         row_limit = crate::backends::MAX_TRANSLATE_ROWS + 1,
     );

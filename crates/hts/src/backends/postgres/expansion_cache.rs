@@ -95,6 +95,29 @@ impl ExpansionCache {
         Ok(codes)
     }
 
+    /// The expansion for `key`, computed by `derive` from `base`, the one for
+    /// `base_key`. It is not kept when `base` is no longer the kept expansion:
+    /// the content may have changed since `base` was computed.
+    pub(super) async fn get_or_derive(
+        &self,
+        key: &str,
+        (base_key, base): (&str, &Codes),
+        derive: impl Future<Output = Result<Vec<ExpansionContains>, HtsError>>,
+    ) -> Result<Codes, HtsError> {
+        self.get_or_compute(key, async {
+            // The cell for `key` is in flight by now, so a `clear` after this
+            // check drops it.
+            if !self
+                .get(base_key)
+                .is_some_and(|kept| Arc::ptr_eq(&kept, base))
+            {
+                self.in_flight().remove(key);
+            }
+            derive.await
+        })
+        .await
+    }
+
     /// Keeps `codes`, computed in `cell`, and returns what made room for it.
     fn keep(&self, key: &str, cell: &Cell, codes: &Codes, bytes: usize) -> Vec<(String, Codes)> {
         // A cell `clear` has dropped was computed from content that has
@@ -170,6 +193,23 @@ mod tests {
                 contains: vec![],
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn an_expansion_derived_from_a_dropped_one_is_not_kept() {
+        let cache = ExpansionCache::new();
+        let base = cache.get_or_compute("k", async { Ok(codes(3)) }).await;
+        let base = base.unwrap();
+        let derive = || cache.get_or_derive("k active", ("k", &base), async { Ok(codes(2)) });
+        cache.clear();
+        assert_eq!(derive().await.unwrap().len(), 2);
+        assert!(cache.get("k active").is_none());
+
+        let base = cache.get_or_compute("k", async { Ok(codes(3)) }).await;
+        let base = base.unwrap();
+        let derived = cache.get_or_derive("k active", ("k", &base), async { Ok(codes(2)) });
+        assert_eq!(derived.await.unwrap().len(), 2);
+        assert!(cache.get("k active").is_some());
     }
 
     #[tokio::test]

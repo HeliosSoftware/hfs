@@ -24,6 +24,8 @@
 //! | [`ExpansionTooCostly`] | 422 | `too-costly` | (none) |
 //! | [`TooCostly`] | 422 | `too-costly` | (none) |
 //! | [`Busy`] | 503 | `throttled` | `throttled` |
+//! | [`UnknownModifier`] | 422 | `business-rule` | `vs-invalid` (ValueSet modifier extension) or none |
+//! | [`StoredExpansionRefused`] | 400 | `not-supported` | `vs-invalid` |
 //!
 //! [`NotFound`]: HtsError::NotFound
 //! [`Gone`]: HtsError::Gone
@@ -40,6 +42,8 @@
 //! [`ExpansionTooCostly`]: HtsError::ExpansionTooCostly
 //! [`TooCostly`]: HtsError::TooCostly
 //! [`Busy`]: HtsError::Busy
+//! [`UnknownModifier`]: HtsError::UnknownModifier
+//! [`StoredExpansionRefused`]: HtsError::StoredExpansionRefused
 
 use axum::{
     Json,
@@ -47,6 +51,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use thiserror::Error;
 
 /// All errors that the HTS service can produce.
@@ -149,6 +154,28 @@ pub enum HtsError {
     /// `Retry-After` header and FHIR issue code `throttled`.
     #[error("Server busy: {0}")]
     Busy(String),
+
+    /// The operation would use a resource that carries a modifier extension
+    /// or implicit rules this server does not understand (see
+    /// [`crate::modifiers`]). Carries the finding and its message. Maps to
+    /// HTTP 422 with FHIR issue code `business-rule`.
+    #[error("{1}")]
+    UnknownModifier(Box<crate::modifiers::Refusal>, String),
+
+    /// A ValueSet can only be answered from the expansion stored in it
+    /// (`ValueSet.expansion`), and that expansion was not made the way this
+    /// request asks: another display language, a property or designation it
+    /// does not have, another code system version, or only part of an
+    /// expansion. Maps to HTTP 400 with FHIR issue code `not-supported`, a
+    /// `tx-issue-type=vs-invalid` coding and `message_id` as the
+    /// `operationoutcome-message-id` extension.
+    #[error("{message}")]
+    StoredExpansionRefused {
+        /// One of the `VALUESET_STORED_EXPANSION_*` message ids.
+        message_id: &'static str,
+        /// The text of the issue.
+        message: String,
+    },
 }
 
 /// The text a response carries in place of the message of an
@@ -185,7 +212,9 @@ impl HtsError {
             | HtsError::CyclicValueSet(msg)
             | HtsError::ExpansionTooCostly(msg)
             | HtsError::TooCostly(msg)
-            | HtsError::Busy(msg) => msg,
+            | HtsError::Busy(msg)
+            | HtsError::UnknownModifier(_, msg) => msg,
+            HtsError::StoredExpansionRefused { message, .. } => message,
         }
     }
 
@@ -198,13 +227,15 @@ impl HtsError {
             HtsError::InvalidRequest(_)
             | HtsError::InvalidData(_)
             | HtsError::VsInvalid(_)
-            | HtsError::InvalidDisplayLanguage(_) => StatusCode::BAD_REQUEST,
+            | HtsError::InvalidDisplayLanguage(_)
+            | HtsError::StoredExpansionRefused { .. } => StatusCode::BAD_REQUEST,
             HtsError::Internal(_) | HtsError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             HtsError::Conflict(_) => StatusCode::CONFLICT,
             HtsError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             HtsError::CyclicValueSet(_)
             | HtsError::ExpansionTooCostly(_)
-            | HtsError::TooCostly(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            | HtsError::TooCostly(_)
+            | HtsError::UnknownModifier(..) => StatusCode::UNPROCESSABLE_ENTITY,
             HtsError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -214,7 +245,7 @@ impl HtsError {
         match self {
             HtsError::NotFound(_) => "not-found",
             HtsError::Gone(_) => "deleted",
-            HtsError::NotSupported(_) => "not-supported",
+            HtsError::NotSupported(_) | HtsError::StoredExpansionRefused { .. } => "not-supported",
             HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => {
                 "invalid"
             }
@@ -223,6 +254,7 @@ impl HtsError {
             HtsError::InvalidDisplayLanguage(_) | HtsError::CyclicValueSet(_) => "processing",
             HtsError::ExpansionTooCostly(_) | HtsError::TooCostly(_) => "too-costly",
             HtsError::Busy(_) => "throttled",
+            HtsError::UnknownModifier(..) => "business-rule",
         }
     }
 
@@ -236,7 +268,10 @@ impl HtsError {
         match self {
             HtsError::Gone(_) => Some("not-found"),
             HtsError::InvalidData(_) => Some("invalid-data"),
-            HtsError::VsInvalid(_) | HtsError::CyclicValueSet(_) => Some("vs-invalid"),
+            HtsError::VsInvalid(_)
+            | HtsError::CyclicValueSet(_)
+            | HtsError::StoredExpansionRefused { .. } => Some("vs-invalid"),
+            HtsError::UnknownModifier(refusal, _) => refusal.tx_issue_type(),
             HtsError::InvalidDisplayLanguage(_) => Some("invalid-display"),
             HtsError::ExpansionTooCostly(_) | HtsError::TooCostly(_) => None,
             _ => Some(self.issue_code()),
@@ -244,11 +279,13 @@ impl HtsError {
     }
 
     /// The `operationoutcome-message-id` the IG fixtures give this error.
-    fn message_id(&self) -> Option<&'static str> {
+    fn message_id(&self) -> Option<Cow<'static, str>> {
         match self {
-            HtsError::InvalidDisplayLanguage(_) => Some("INVALID_DISPLAY_NAME"),
-            HtsError::CyclicValueSet(_) => Some("VALUESET_CIRCULAR_REFERENCE"),
-            HtsError::ExpansionTooCostly(_) => Some("VALUESET_TOO_COSTLY"),
+            HtsError::InvalidDisplayLanguage(_) => Some("INVALID_DISPLAY_NAME".into()),
+            HtsError::CyclicValueSet(_) => Some("VALUESET_CIRCULAR_REFERENCE".into()),
+            HtsError::ExpansionTooCostly(_) => Some("VALUESET_TOO_COSTLY".into()),
+            HtsError::UnknownModifier(refusal, _) => Some(refusal.message_id().into()),
+            HtsError::StoredExpansionRefused { message_id, .. } => Some((*message_id).into()),
             _ => None,
         }
     }
@@ -287,9 +324,19 @@ impl HtsError {
         }
         details.insert("text".into(), json!(text));
         issue.insert("details".into(), Value::Object(details));
-        // The IG fixture for a malformed displayLanguage has no `diagnostics`.
-        if !matches!(self, HtsError::InvalidDisplayLanguage(_)) {
+        // The IG fixtures for a malformed displayLanguage and for a refused
+        // stored expansion have no `diagnostics`.
+        if !matches!(
+            self,
+            HtsError::InvalidDisplayLanguage(_) | HtsError::StoredExpansionRefused { .. }
+        ) {
             issue.insert("diagnostics".into(), json!(text));
+        }
+        // The IG's `modifiers` and `implicit-rules` suites expect the path of
+        // the element that is not understood.
+        if let HtsError::UnknownModifier(refusal, _) = self {
+            issue.insert("location".into(), json!([refusal.path]));
+            issue.insert("expression".into(), json!([refusal.path]));
         }
         json!({
             "resourceType": "OperationOutcome",

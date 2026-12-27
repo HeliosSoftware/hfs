@@ -126,7 +126,7 @@ macro_rules! scenarios {
             use super::*;
 
             #[tokio::test(flavor = "multi_thread")]
-            async fn repeated_references_keep_order() {
+            async fn repeated_references_keep_order_and_list_a_code_once() {
                 let app = $app;
                 app.import_bundle_ok(&bundle()).await;
                 let sets = || {
@@ -149,7 +149,9 @@ macro_rules! scenarios {
                 assert_eq!(codes(&first), ["blue", "green"]);
                 assert_eq!(codes(&second), ["blue", "green"]);
 
-                // Several clauses: each adds the codes no clause before it has.
+                // Several clauses: each adds the codes the expansion does not
+                // hold yet, in order. A code that two clauses bring in is in
+                // the expansion once, as it is for references that differ.
                 let (_, clauses) = app
                     .post_fhir(
                         "/ValueSet/$expand",
@@ -585,9 +587,10 @@ macro_rules! scenarios {
             async fn a_compose_that_gathers_too_many_codes_is_refused() {
                 let app = $app;
                 app.import_bundle_ok(&bundle()).await;
-                // Ten times all of `MANY`, so that few entries pass the limit.
+                // Ten times all of `MANY`. A reference holds each code once, so
+                // two of them in a clause keep the entries within their limit.
                 let ten = json!({"include": vec![json!({"system": MANY}); 10]});
-                let clauses = 3_000_000 / (10 * MANY_CODES) + 1;
+                let clauses = 3_000_000 / (2 * MANY_CODES) + 1;
                 let (status, body) = app
                     .post_fhir(
                         "/ValueSet/$expand",
@@ -595,7 +598,7 @@ macro_rules! scenarios {
                             vec![contained("ten", ten)],
                             json!({
                                 "include": [{"system": COLOURS}],
-                                "exclude": vec![json!({"valueSet": ["#ten"]}); clauses]
+                                "exclude": vec![json!({"valueSet": ["#ten", MANY_VS]}); clauses]
                             }),
                         ),
                     )

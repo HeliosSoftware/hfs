@@ -58,6 +58,65 @@ async fn resolve_code_system_cached(
     }
 }
 
+/// The `abstract` / `inactive` flags of `codes` in the code system `system_url`.
+/// Codes with neither flag are absent from the map. One statement, whatever
+/// the number of codes.
+pub(super) async fn expansion_flags_for_codes(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    codes: &[String],
+) -> Result<std::collections::HashMap<String, ConceptExpansionFlags>, HtsError> {
+    if codes.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    // Per FHIR concept-properties IG, the standard `notSelectable` and
+    // `inactive` properties' local CodeSystem.property.code can be ANY
+    // local name (e.g. `not-selectable` with a hyphen in the
+    // tx-ecosystem `notSelectable/` fixtures). Resolve via property[].uri
+    // → local-code mapping when available; always fall back to the
+    // canonical name so a CS that never declares property[] still
+    // reports correctly. Mirrors sqlite/code_system.rs:980-1012.
+    let abstract_codes = cs_property_local_codes(client, system_url, "notSelectable").await;
+    let inactive_codes = cs_property_local_codes(client, system_url, "inactive").await;
+
+    let rows = client
+        .query(
+            "SELECT c.code, cp.property, cp.value
+             FROM concept_properties cp
+             JOIN concepts c ON c.id = cp.concept_id
+             JOIN code_systems s ON s.id = c.system_id
+             WHERE s.url = $1
+               AND c.code = ANY($2)
+               AND (
+                   (cp.property = ANY($3) AND cp.value = 'true')
+                OR (cp.property = ANY($4) AND cp.value = 'true')
+                OR (cp.property = 'status'
+                    AND cp.value IN ('retired', 'inactive'))
+               )",
+            &[&system_url, &codes, &abstract_codes, &inactive_codes],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+
+    let mut out: std::collections::HashMap<String, ConceptExpansionFlags> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let code: String = row.get(0);
+        let property: String = row.get(1);
+        // `deprecated` is intentionally excluded: per the FHIR
+        // concept-properties IG, deprecated codes are discouraged but
+        // still active (act-class expansion fixtures rely on this —
+        // deprecated codes survive `activeOnly=true` filtering).
+        let flags = out.entry(code).or_default();
+        if property == "status" || inactive_codes.iter().any(|c| c == &property) {
+            flags.inactive = true;
+        } else if abstract_codes.iter().any(|c| c == &property) {
+            flags.is_abstract = true;
+        }
+    }
+    Ok(out)
+}
+
 #[async_trait]
 impl CodeSystemOperations for PostgresTerminologyBackend {
     async fn lookup(
@@ -872,6 +931,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .get()
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        // `*` asks for every property the concepts have.
+        let every_property = properties.iter().any(|p| p == "*");
         let rows = client
             .query(
                 "SELECT c.code, cp.property, cp.value, cp.value_type
@@ -880,8 +941,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                  JOIN code_systems s ON s.id = c.system_id
                  WHERE s.url = $1
                    AND c.code = ANY($2)
-                   AND cp.property = ANY($3)",
-                &[&system_url, &codes, &properties],
+                   AND ($4 OR cp.property = ANY($3))",
+                &[&system_url, &codes, &properties, &every_property],
             )
             .await
             .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
@@ -948,53 +1009,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .get()
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
-
-        // Per FHIR concept-properties IG, the standard `notSelectable` and
-        // `inactive` properties' local CodeSystem.property.code can be ANY
-        // local name (e.g. `not-selectable` with a hyphen in the
-        // tx-ecosystem `notSelectable/` fixtures). Resolve via property[].uri
-        // → local-code mapping when available; always fall back to the
-        // canonical name so a CS that never declares property[] still
-        // reports correctly. Mirrors sqlite/code_system.rs:980-1012.
-        let abstract_codes = cs_property_local_codes(&client, system_url, "notSelectable").await;
-        let inactive_codes = cs_property_local_codes(&client, system_url, "inactive").await;
-
-        let rows = client
-            .query(
-                "SELECT c.code, cp.property, cp.value
-                 FROM concept_properties cp
-                 JOIN concepts c ON c.id = cp.concept_id
-                 JOIN code_systems s ON s.id = c.system_id
-                 WHERE s.url = $1
-                   AND c.code = ANY($2)
-                   AND (
-                       (cp.property = ANY($3) AND cp.value = 'true')
-                    OR (cp.property = ANY($4) AND cp.value = 'true')
-                    OR (cp.property = 'status'
-                        AND cp.value IN ('retired', 'inactive'))
-                   )",
-                &[&system_url, &codes, &abstract_codes, &inactive_codes],
-            )
-            .await
-            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-        let mut out: std::collections::HashMap<String, ConceptExpansionFlags> =
-            std::collections::HashMap::new();
-        for row in rows {
-            let code: String = row.get(0);
-            let property: String = row.get(1);
-            // `deprecated` is intentionally excluded: per the FHIR
-            // concept-properties IG, deprecated codes are discouraged but
-            // still active (act-class expansion fixtures rely on this —
-            // deprecated codes survive `activeOnly=true` filtering).
-            let flags = out.entry(code).or_default();
-            if property == "status" || inactive_codes.iter().any(|c| c == &property) {
-                flags.inactive = true;
-            } else if abstract_codes.iter().any(|c| c == &property) {
-                flags.is_abstract = true;
-            }
-        }
-        Ok(out)
+        expansion_flags_for_codes(&client, system_url, codes).await
     }
 
     async fn count(
@@ -1177,6 +1192,35 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         Ok(out)
     }
 
+    async fn refused_resources(
+        &self,
+        _ctx: &TenantContext,
+    ) -> Result<Arc<crate::modifiers::RefusedIndex>, HtsError> {
+        let pool = self.pool.clone();
+        self.refused_index
+            .get_or_load(move || async move {
+                let client = pool.get().await.map_err(|e| {
+                    HtsError::StorageError(format!("Pool error: {}", error_chain(&e)))
+                })?;
+                super::use_refusal::load(&client).await
+            })
+            .await
+    }
+
+    async fn value_set_references(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HtsError> {
+        self.refused_index.count_reference_statement();
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        super::use_refusal::value_set_references(&client, urls).await
+    }
+
     async fn supplement_target(
         &self,
         _ctx: &TenantContext,
@@ -1240,6 +1284,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             "SELECT url, version, resource_json->>'supplements' \
              FROM code_systems \
              WHERE content = 'supplement' \
+               AND (use_refusal IS NULL OR use_refusal = '') \
                AND resource_json @> jsonb_build_object('extension', jsonb_build_array( \
                        jsonb_build_object('url', $1::text, 'valueBoolean', true))) \
              ORDER BY url, {}",

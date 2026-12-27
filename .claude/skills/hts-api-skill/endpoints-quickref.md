@@ -166,14 +166,14 @@ Standard `HtsError` → HTTP mapping applies to most 4xx/5xx responses.
 | 201 | Create returned resource + `Location` + ETag |
 | 204 | Delete success. Also: HFS-side `/ui/editor/expand` degrade path (no terminology server, upstream failure, or a caller who may not search `ValueSet`) |
 | 207 | `/import` only: 200 = clean, 207 = partial success (non-fatal errors in `errors[]`; an entry for a server fault names the resource and carries a fixed sentence, the detail is in the HTS log), 400 = bad JSON / non-Bundle root, 500 = backend failure |
-| 400 | `InvalidRequest`, `VsInvalid`, `InvalidDisplayLanguage` |
+| 400 | `InvalidRequest`, `VsInvalid`, `InvalidDisplayLanguage`, `StoredExpansionRefused` (a ValueSet answered from its `expansion` that was not made the way the request asks; issue code `not-supported`, message id `VALUESET_STORED_EXPANSION_*`) |
 | 401 | `HTS_API_TOKEN` is set and a write (create/update/delete, `/import`, `/ui/hts/import`) lacks `Authorization: Bearer <token>`; `WWW-Authenticate: Bearer`, OperationOutcome code `login` |
 | 404 | `NotFound` — unknown resource/concept/supplement |
 | 408 | Request timeout (30s middleware) |
 | 412 | `PreconditionFailed` — `If-Match` mismatch |
 | 413 | Body over `HTS_MAX_BODY_SIZE` (post-decompression) |
 | 415 | Unsupported request encoding or media type |
-| 422 | `ExpansionTooCostly`, `TooCostly` (batch / `$batch-validate-code` / `$closure` / `$translate` / `$lookup` children / repeated parameter / inline compose limits), `CyclicValueSet` |
+| 422 | `ExpansionTooCostly`, `TooCostly` (batch / `$batch-validate-code` / `$closure` / `$translate` / `$lookup` children / repeated parameter / inline compose limits), `CyclicValueSet`, `UnknownModifier` |
 | 500 | `Internal` / `StorageError` |
 | 501 | `NotSupported` (e.g. `$lookup` with `expression`) |
 | 503 | `Busy` — `$closure`, batch or PostgreSQL expansion slots all taken for 5 s; `Retry-After: 5`, OperationOutcome code `throttled` |
@@ -214,7 +214,10 @@ Details, per handler, in `crates/hts/src/operations/`:
 - `$lookup` GET `useSupplement` — string-coerced ineffective
 - `$expand` `includeDefinition` — advertised in TerminologyCapabilities but
   not read by the handler
-- `$expand` `excludeNotForUI`, `excludePostCoordinated`, `contextDirection` —
+- `$expand` `excludeNotForUI` — implemented (abstract codes are left out
+  before `total` and paging, like `activeOnly`) but not advertised in
+  TerminologyCapabilities
+- `$expand` `excludePostCoordinated`, `contextDirection` —
   not advertised and not implemented
 - `$translate` dependency, `ConceptMap.version`, lowercase `targetsystem` —
   not accepted

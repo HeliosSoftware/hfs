@@ -24,6 +24,7 @@ use crate::handlers::dashboard_counts::DashboardCountsObserver;
 use crate::middleware::allowed_hosts::AllowedHosts;
 use crate::middleware::auth::AuthMiddlewareState;
 use crate::public_url::PublicUrl;
+use crate::terminology::TerminologyServiceClient;
 
 /// The post-commit write observer the server's write paths report to, and the
 /// dashboard live counters it feeds (#1078).
@@ -89,6 +90,11 @@ pub struct AppState<S> {
 
     /// Server configuration.
     config: Arc<ServerConfig>,
+
+    /// Forwards clients' terminology operations (#4230); `None` when
+    /// `HFS_TERMINOLOGY_SERVER` is unset. Shared rather than held: the state is
+    /// copied into every handler's frame.
+    terminology_forwarder: Option<Arc<TerminologyServiceClient>>,
 
     /// Admission gate for large Bundle requests (#2020); `None` when
     /// `HFS_LARGE_BUNDLE_CONCURRENCY` is 0 (unlimited).
@@ -186,6 +192,7 @@ impl<S> Clone for AppState<S> {
         Self {
             storage: Arc::clone(&self.storage),
             config: Arc::clone(&self.config),
+            terminology_forwarder: self.terminology_forwarder.clone(),
             large_bundle_gate: self.large_bundle_gate.clone(),
             public_url: self.public_url.clone(),
             link_hosts: self.link_hosts.clone(),
@@ -247,6 +254,10 @@ impl<S: ResourceStorage> AppState<S> {
             config.default_fhir_version,
         ));
         let gate = large_bundle_gate(&config);
+        let terminology_forwarder = config
+            .terminology_server
+            .clone()
+            .map(|url| Arc::new(TerminologyServiceClient::for_forwarding(url)));
         let link_hosts = link_hosts_for(&config);
         Self {
             storage,
@@ -275,6 +286,7 @@ impl<S: ResourceStorage> AppState<S> {
             bulk_submit_config,
             validation,
             large_bundle_gate: gate,
+            terminology_forwarder,
             write_observability: WriteObservability::new(),
         }
     }
@@ -309,6 +321,10 @@ impl<S: ResourceStorage> AppState<S> {
             config.default_fhir_version,
         ));
         let gate = large_bundle_gate(&config);
+        let terminology_forwarder = config
+            .terminology_server
+            .clone()
+            .map(|url| Arc::new(TerminologyServiceClient::for_forwarding(url)));
         let link_hosts = link_hosts_for(&config);
         Self {
             storage,
@@ -337,6 +353,7 @@ impl<S: ResourceStorage> AppState<S> {
             bulk_submit_config,
             validation,
             large_bundle_gate: gate,
+            terminology_forwarder,
             write_observability: WriteObservability::new(),
         }
     }
@@ -694,6 +711,12 @@ impl<S: ResourceStorage> AppState<S> {
     /// for the `:in` search modifier and token `:below` / `:above`.
     pub fn terminology_server_url(&self) -> Option<&str> {
         self.config.terminology_server.as_deref()
+    }
+
+    /// The client that forwards terminology operations, when a terminology
+    /// server is configured.
+    pub(crate) fn terminology_forwarder(&self) -> Option<&TerminologyServiceClient> {
+        self.terminology_forwarder.as_deref()
     }
 
     /// Returns the audit sink for handler-level audit emission, if configured.
