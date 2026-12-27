@@ -114,7 +114,7 @@ CapabilityStatement.
 
 | Method | Path | Body | Purpose |
 |---|---|---|---|
-| GET | `/ConceptMap/$translate` | – | Scalar `code` / `system` / `targetCode` translation |
+| GET | `/ConceptMap/$translate` | – | Scalar translation: `code` + `system` (R5 `sourceCode` + `sourceSystem`), or `targetCode` + `targetSystem` for what maps to a code |
 | POST | `/ConceptMap/$translate` | Params | Coding / CodeableConcept translation, forward + reverse |
 | POST | `/ConceptMap/$closure` | Params | Same handler and tables as `POST /$closure` |
 | GET | `/ConceptMap/{id}/$translate` | – | Instance translation |
@@ -219,8 +219,9 @@ Details, per handler, in `crates/hts/src/operations/`:
   TerminologyCapabilities
 - `$expand` `excludePostCoordinated`, `contextDirection` —
   not advertised and not implemented
-- `$translate` dependency, `ConceptMap.version`, lowercase `targetsystem` —
-  not accepted
+- `$translate` `dependency` — accepted and ignored; `reverse` — R4/R4B
+  builds only, an R5/R6 build answers 400 `not-supported` (send `targetCode`
+  + `targetSystem`, which every build reads)
 - Search `_id`, `_sort`, chained params, modifiers, `_include`, `_elements`,
   accurate `_total`, pagination links — not implemented
 

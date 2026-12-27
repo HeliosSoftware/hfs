@@ -12,6 +12,7 @@
 //! | [`NotFound`] | 404 | `not-found` | `not-found` |
 //! | [`Gone`] | 410 | `deleted` | `not-found` |
 //! | [`NotSupported`] | 501 | `not-supported` | `not-supported` |
+//! | [`ParameterNotSupported`] | 400 | `not-supported` | `not-supported` |
 //! | [`InvalidRequest`] | 400 | `invalid` | `invalid` |
 //! | [`InvalidData`] | 400 | `invalid` | `invalid-data` |
 //! | [`VsInvalid`] | 400 | `invalid` | `vs-invalid` |
@@ -30,6 +31,7 @@
 //! [`NotFound`]: HtsError::NotFound
 //! [`Gone`]: HtsError::Gone
 //! [`NotSupported`]: HtsError::NotSupported
+//! [`ParameterNotSupported`]: HtsError::ParameterNotSupported
 //! [`InvalidRequest`]: HtsError::InvalidRequest
 //! [`InvalidData`]: HtsError::InvalidData
 //! [`VsInvalid`]: HtsError::VsInvalid
@@ -79,6 +81,14 @@ pub enum HtsError {
     /// server (e.g., SNOMED post-coordination expressions).  Maps to HTTP 501.
     #[error("Operation not supported: {0}")]
     NotSupported(String),
+
+    /// The request uses a parameter that the FHIR version this server speaks
+    /// does not define for the operation (`reverse` on an R5
+    /// `ConceptMap/$translate`). The request is at fault, not the server, so
+    /// unlike [`HtsError::NotSupported`] this maps to HTTP 400; the FHIR
+    /// issue code is `not-supported` all the same.
+    #[error("Parameter not supported: {0}")]
+    ParameterNotSupported(String),
 
     /// The request body or parameters are malformed, missing required fields,
     /// or violate FHIR operation constraints.  Maps to HTTP 400.
@@ -203,6 +213,7 @@ impl HtsError {
             HtsError::NotFound(msg)
             | HtsError::Gone(msg)
             | HtsError::NotSupported(msg)
+            | HtsError::ParameterNotSupported(msg)
             | HtsError::InvalidRequest(msg)
             | HtsError::InvalidData(msg)
             | HtsError::VsInvalid(msg)
@@ -225,6 +236,7 @@ impl HtsError {
             HtsError::Gone(_) => StatusCode::GONE,
             HtsError::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
             HtsError::InvalidRequest(_)
+            | HtsError::ParameterNotSupported(_)
             | HtsError::InvalidData(_)
             | HtsError::VsInvalid(_)
             | HtsError::InvalidDisplayLanguage(_)
@@ -245,7 +257,9 @@ impl HtsError {
         match self {
             HtsError::NotFound(_) => "not-found",
             HtsError::Gone(_) => "deleted",
-            HtsError::NotSupported(_) | HtsError::StoredExpansionRefused { .. } => "not-supported",
+            HtsError::NotSupported(_)
+            | HtsError::ParameterNotSupported(_)
+            | HtsError::StoredExpansionRefused { .. } => "not-supported",
             HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => {
                 "invalid"
             }

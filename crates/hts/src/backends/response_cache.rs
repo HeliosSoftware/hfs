@@ -110,18 +110,51 @@ impl CacheCost for LookupResponse {
 #[cfg(feature = "postgres")]
 impl CacheCost for TranslateResponse {
     fn cache_cost(&self) -> usize {
+        let strings = |values: &[String]| {
+            values
+                .iter()
+                .map(|value| size_of_val(value) + value.len())
+                .sum::<usize>()
+        };
+        // `dependsOn` and `product` are free-form JSON: their text stands for
+        // their size.
+        let json = |values: &[serde_json::Value]| {
+            values
+                .iter()
+                .map(|value| size_of_val(value) + value.to_string().len())
+                .sum::<usize>()
+        };
         let matches = self.matches.iter().map(|m| {
             size_of_val(m)
                 + m.equivalence.len()
                 + m.concept_system.len()
                 + m.concept_code.len()
                 + text(&m.concept_display)
+                + text(&m.concept_version)
                 + text(&m.source)
                 + text(&m.map_version)
                 + text(&m.source_system)
                 + text(&m.source_code)
+                + text(&m.source_version)
+                + text(&m.source_comment)
+                + text(&m.target_comment)
+                + json(&m.depends_on)
+                + json(&m.product)
+                + strings(&m.via)
         });
-        size_of::<Self>() + text(&self.message) + matches.sum::<usize>()
+        let issues = self.issues.iter().map(|i| {
+            size_of_val(i)
+                + i.message_id.len()
+                + i.code.len()
+                + i.tx_issue_type.len()
+                + i.text.len()
+        });
+        size_of::<Self>()
+            + text(&self.message)
+            + matches.sum::<usize>()
+            + issues.sum::<usize>()
+            + strings(&self.errors)
+            + strings(&self.used_concept_maps)
     }
 }
 

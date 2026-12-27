@@ -719,8 +719,10 @@ async fn translate_forward_posts_code_and_system_parameters() {
 
 #[tokio::test]
 async fn translate_reverse_posts_target_code_parameter() {
-    // Reverse direction sends `targetCode` (valueCode) + `reverse=true`
-    // (valueBoolean). Source-side `code`/`system` do not appear.
+    // Reverse direction sends `targetCode` (valueCode), which is what asks
+    // for the concepts that map to it. `reverse` is an R4-only parameter
+    // that an R5 HTS refuses (400), so it is not sent. Source-side
+    // `code`/`system` do not appear.
     let (base, state) = start_mock().await;
     state
         .set_canned(CannedResponse::ok_translate_equivalence())
@@ -752,8 +754,8 @@ async fn translate_reverse_posts_target_code_parameter() {
         "reverse mode must emit `targetCode` (names seen: {names:?})",
     );
     assert!(
-        names.contains(&"reverse".to_owned()),
-        "reverse mode must emit `reverse=true` (names seen: {names:?})",
+        !names.contains(&"reverse".to_owned()),
+        "reverse mode must NOT emit `reverse`: an R5 HTS refuses it (names seen: {names:?})",
     );
     assert!(
         !names.contains(&"code".to_owned()),
@@ -1377,14 +1379,32 @@ fn cm_detail_folds_never_reintroduce_the_markerless_field_label_summary() {
     }
 }
 
-/// Reverse-mode `$translate` responses carry no `originMap`, so the Origin
-/// column is an em-dash by design. The result partial must SAY so rather
-/// than leaving the operator to guess whether the value was lost.
+/// A match states the mapping as the map has it: `concept` is the target
+/// side, `sourceConcept` the source side, and `originMap` (R4: `source` too)
+/// the map, in both directions. Asked in reverse, the operator named the
+/// target, so the row shows the source concept, with the map as its origin.
 #[tokio::test]
-async fn translate_reverse_result_footnotes_the_suppressed_origin_map() {
+async fn translate_reverse_result_shows_the_source_concept_and_its_map() {
     let (base, state) = start_mock().await;
     state
-        .set_canned(CannedResponse::ok_translate_equivalence())
+        .set_canned(CannedResponse {
+            status: StatusCode::OK,
+            body: json!({
+                "resourceType": "Parameters",
+                "parameter": [
+                    {"name": "result", "valueBoolean": true},
+                    {"name": "match", "part": [
+                        {"name": "concept", "valueCoding": {
+                            "system": "http://example.org/target-cs", "code": "B"}},
+                        {"name": "equivalence", "valueCode": "equivalent"},
+                        {"name": "originMap", "valueCanonical": "http://example.org/cm/rev|1.0"},
+                        {"name": "source", "valueCanonical": "http://example.org/cm/rev|1.0"},
+                        {"name": "sourceConcept", "valueCoding": {
+                            "system": "http://example.org/source-cs", "code": "SRC-9"}}
+                    ]}
+                ]
+            }),
+        })
         .await;
 
     let response = app_pointing_at(&base)
@@ -1401,9 +1421,23 @@ async fn translate_reverse_result_footnotes_the_suppressed_origin_map() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let html = body_text(response).await;
+    let table = html
+        .split("<tbody>")
+        .nth(1)
+        .and_then(|rest| rest.split("</tbody>").next())
+        .unwrap_or_else(|| panic!("a match table; got:\n{html}"));
     assert!(
-        html.contains("In reverse mode HTS omits originMap"),
-        "reverse-mode matches must carry the suppressed-originMap footnote; got:\n{html}",
+        table.contains(r#"<code class="code">SRC-9</code>"#)
+            && table.contains(r#"<code class="url">http://example.org/source-cs</code>"#),
+        "the row shows the source concept; got:\n{table}",
+    );
+    assert!(
+        table.contains(r#"<code class="url">http://example.org/cm/rev|1.0</code>"#),
+        "the Origin cell names the map; got:\n{table}",
+    );
+    assert!(
+        !table.contains(r#"<code class="code">B</code>"#),
+        "the target the operator typed is not the answer; got:\n{table}",
     );
 }
 

@@ -54,6 +54,7 @@ pub mod snomed_edition;
 pub mod state;
 pub mod string_search;
 pub mod traits;
+pub mod translate_engine;
 pub(crate) mod tx_resources;
 pub mod types;
 pub(crate) mod ucum_validate;

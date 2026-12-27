@@ -66,7 +66,7 @@ pub(crate) async fn migrate(client: &Client) -> Result<(), HtsError> {
 /// open transaction of a running instance, and every other statement on the
 /// table would queue behind it for as long. Each attempt gives up after
 /// [`DDL_LOCK_TIMEOUT`] and lets the queue drain before the next.
-async fn run_ddl(client: &Client, table: &str, statement: &str) -> Result<(), HtsError> {
+pub(super) async fn run_ddl(client: &Client, table: &str, statement: &str) -> Result<(), HtsError> {
     let batch = format!(
         "BEGIN; SET LOCAL lock_timeout = '{}ms'; {statement}; COMMIT",
         DDL_LOCK_TIMEOUT.as_millis()
@@ -83,7 +83,7 @@ async fn run_ddl(client: &Client, table: &str, statement: &str) -> Result<(), Ht
                     table,
                     attempt,
                     attempts = DDL_ATTEMPTS,
-                    "waiting for a lock on the table to add the use_refusal column or index; \
+                    "waiting for a lock on the table to change its schema; \
                      another session is using it"
                 );
                 tokio::time::sleep(DDL_RETRY_PAUSE).await;
@@ -91,7 +91,7 @@ async fn run_ddl(client: &Client, table: &str, statement: &str) -> Result<(), Ht
         }
     }
     Err(HtsError::StorageError(format!(
-        "Could not lock {table} to add the use_refusal column or its index: another session \
+        "Could not lock {table} to change its schema ({statement}): another session \
          held the table through {DDL_ATTEMPTS} attempts of {} s each. End the long-running \
          statement or transaction on this database and start the server again; nothing was \
          left half done.",

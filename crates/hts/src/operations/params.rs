@@ -536,7 +536,7 @@ fn assemble_coding_from_parts(parts: &[Value]) -> Option<Value> {
 }
 
 /// Resolve a CodeableConcept payload from a single Parameters entry.
-fn codeable_concept_from_parameter(param: &Value) -> Option<Value> {
+pub(crate) fn codeable_concept_from_parameter(param: &Value) -> Option<Value> {
     if let Some(v) = param.get("valueCodeableConcept") {
         return Some(v.clone());
     }

@@ -406,45 +406,32 @@ pub(crate) fn retain_strongest_rank<T>(rows: &mut Vec<T>, rank_of: impl Fn(&T) -
 }
 
 /// Most matches one `$translate` answer may hold.
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) const MAX_TRANSLATE_MATCHES: usize = 1000;
 
-/// Most ConceptMap elements `$translate` reads to answer one request, before
-/// the weaker maps are dropped. The query asks for one more, so that
-/// [`strongest_matches`] can tell a full answer from a cut one.
+/// Most ConceptMap elements `$translate` reads for one code. The query asks
+/// for one more, so that a full answer can be told from a cut one.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) const MAX_TRANSLATE_ROWS: usize = closure::MAX_CLOSURE_TARGETS;
 
-/// The rows a `$translate` answer is built from: those of the strongest maps
-/// (see [`retain_strongest_rank`]) unless the request named one map
-/// (`by_url`), and then at most [`MAX_TRANSLATE_MATCHES`].
+/// Refuses a `$translate` that found more than `limit` `what`. It is refused
+/// rather than cut: an answer missing some targets would read as a complete
+/// mapping.
 ///
-/// Too many rows or matches are refused with [`HtsError::TooCostly`] rather
-/// than cut: an answer missing some targets would read as a complete mapping.
+/// # Errors
 ///
-/// [`HtsError::TooCostly`]: crate::error::HtsError::TooCostly
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(crate) fn strongest_matches<T>(
-    mut rows: Vec<T>,
-    by_url: bool,
-    rank_of: impl Fn(&T) -> Option<i32>,
-) -> Result<Vec<T>, crate::error::HtsError> {
-    let refuse = |limit: usize, what: &str| {
-        crate::error::HtsError::TooCostly(format!(
+/// [`HtsError::TooCostly`](crate::error::HtsError::TooCostly).
+pub(crate) fn ensure_translate_within(
+    count: usize,
+    limit: usize,
+    what: &str,
+) -> Result<(), crate::error::HtsError> {
+    if count > limit {
+        return Err(crate::error::HtsError::TooCostly(format!(
             "$translate found more than {limit} {what} for this code; \
              name the ConceptMap (url) or the systems to narrow it"
-        ))
-    };
-    if rows.len() > MAX_TRANSLATE_ROWS {
-        return Err(refuse(MAX_TRANSLATE_ROWS, "mappings"));
+        )));
     }
-    if !by_url {
-        retain_strongest_rank(&mut rows, rank_of);
-    }
-    if rows.len() > MAX_TRANSLATE_MATCHES {
-        return Err(refuse(MAX_TRANSLATE_MATCHES, "matches"));
-    }
-    Ok(rows)
+    Ok(())
 }
 
 /// Most `child` properties one `$lookup` answer lists.
@@ -563,25 +550,14 @@ mod precedence_tests {
         assert!(ranked(&[]).is_empty());
     }
 
-    #[cfg(any(feature = "sqlite", feature = "postgres"))]
     #[test]
-    fn translate_matches_are_counted_after_the_weaker_maps_are_dropped() {
-        let rows = |strong: usize, weak: usize| {
-            let mut rows = vec![Some(0); strong];
-            rows.resize(strong + weak, Some(1));
-            rows
-        };
-        let kept = |rows: Vec<Option<i32>>, by_url| {
-            strongest_matches(rows, by_url, |rank| *rank).map(|rows| rows.len())
-        };
-        let costly = |result: Result<usize, crate::error::HtsError>| {
-            matches!(result, Err(crate::error::HtsError::TooCostly(_)))
-        };
+    fn translate_is_refused_only_past_the_limit() {
         let limit = MAX_TRANSLATE_MATCHES;
-        assert_eq!(kept(rows(limit, limit), false).unwrap(), limit);
-        assert!(costly(kept(rows(limit + 1, 0), false)));
-        assert!(costly(kept(rows(limit, 1), true)));
-        assert!(costly(kept(rows(1, MAX_TRANSLATE_ROWS), false)));
+        assert!(ensure_translate_within(limit, limit, "matches").is_ok());
+        assert!(matches!(
+            ensure_translate_within(limit + 1, limit, "matches"),
+            Err(crate::error::HtsError::TooCostly(_))
+        ));
     }
 
     // Locks the exact ORDER BY text. The precedence order is the single arbiter
