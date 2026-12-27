@@ -11,6 +11,7 @@ pub type FhirPathResult<T> = Result<T, FhirPathError>;
 
 /// Error types for FHIRPath operations
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum FhirPathError {
     /// Parse error with message
     ParseError(String),
