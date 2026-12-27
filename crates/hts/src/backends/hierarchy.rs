@@ -9,6 +9,32 @@ use std::collections::{HashMap, HashSet};
 use crate::error::HtsError;
 use crate::types::ExpansionContains;
 
+/// Refuses `$subsumes` on a code system whose hierarchy does not mean
+/// subsumption.
+///
+/// `CodeSystem.hierarchyMeaning` says what it means that one concept is
+/// above another. Only `is-a` is subsumption; a code system that states no
+/// meaning is taken to mean it. In a `part-of`, `grouped-by` or
+/// `classified-with` hierarchy (or one with a meaning this server does not
+/// know) a concept is not a kind of the concept above it, so whether one
+/// subsumes the other cannot be answered from the hierarchy and the request
+/// is refused, whatever the two codes are. Hierarchy filters of a value set
+/// (`is-a`, `descendent-of`, …) are not affected: they select by position in
+/// the hierarchy the code system defines, as FHIR words them.
+pub(crate) fn ensure_hierarchy_means_subsumption(
+    system_url: &str,
+    meaning: Option<&str>,
+) -> Result<(), HtsError> {
+    match meaning {
+        None | Some("is-a") => Ok(()),
+        Some(meaning) => Err(HtsError::ParameterNotSupported(format!(
+            "Subsumption cannot be tested in the code system '{system_url}': its \
+             hierarchyMeaning is '{meaning}', and only an is-a hierarchy states that one \
+             concept subsumes another"
+        ))),
+    }
+}
+
 /// Deepest tree [`nest_expansion`] builds, in levels below a root.
 ///
 /// The builder, the walkers over `contains` and the serializer all recurse
@@ -339,6 +365,20 @@ mod tests {
             at = child;
         }
         levels
+    }
+
+    #[test]
+    fn only_an_is_a_hierarchy_tests_subsumption() {
+        for meaning in [None, Some("is-a")] {
+            assert!(ensure_hierarchy_means_subsumption(SYS, meaning).is_ok());
+        }
+        for meaning in ["part-of", "grouped-by", "classified-with", "other"] {
+            let err = ensure_hierarchy_means_subsumption(SYS, Some(meaning)).unwrap_err();
+            let HtsError::ParameterNotSupported(text) = err else {
+                panic!("{err:?}");
+            };
+            assert!(text.contains(SYS) && text.contains(meaning), "{text}");
+        }
     }
 
     #[test]

@@ -175,6 +175,8 @@ pub(crate) struct Walk<'a> {
     seen: Vec<usize>,
     queue: VecDeque<usize>,
     reached: Vec<usize>,
+    /// Whether the last walk came back to the concept it started from.
+    in_cycle: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -184,6 +186,7 @@ impl<'a> Walk<'a> {
             seen: vec![0; hierarchy.children.len()],
             queue: VecDeque::new(),
             reached: Vec::new(),
+            in_cycle: false,
         }
     }
 
@@ -191,19 +194,28 @@ impl<'a> Walk<'a> {
     /// each one once, also in a cyclic hierarchy. Walk each ancestor once.
     pub(crate) fn descendants(&mut self, ancestor: usize) -> &[usize] {
         let generation = ancestor + 1;
+        self.in_cycle = false;
         self.reached.clear();
         self.seen[ancestor] = generation;
         self.queue.push_back(ancestor);
         while let Some(concept) = self.queue.pop_front() {
             self.reached.push(concept);
             for &child in &self.children[concept] {
-                if self.seen[child] != generation {
+                if child == ancestor {
+                    self.in_cycle = true;
+                } else if self.seen[child] != generation {
                     self.seen[child] = generation;
                     self.queue.push_back(child);
                 }
             }
         }
         &self.reached
+    }
+
+    /// Whether the concept the last walk started from is below itself: an
+    /// edge led back to it, so it is a member of a cycle (#4131).
+    pub(crate) fn started_in_a_cycle(&self) -> bool {
+        self.in_cycle
     }
 }
 
@@ -228,6 +240,9 @@ mod tests {
         assert_eq!(walk.descendants(1), [1, 3]);
         assert_eq!(walk.descendants(2), [2, 3, 1]);
         assert_eq!(walk.descendants(3), [3, 1]);
+        assert!(walk.started_in_a_cycle());
+        walk.descendants(0);
+        assert!(!walk.started_in_a_cycle());
     }
 
     #[test]
