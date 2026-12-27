@@ -699,7 +699,10 @@ macro_rules! scenarios {
                     validation(json!([coding("blue"), own])),
                     validation(json!([coding("red"), stored])),
                     validation(json!([coding("white"), stored])),
-                    validation(json!([{"name": "code", "valueCode": "green"}])),
+                    validation(json!([
+                        {"name": "code", "valueCode": "green"},
+                        {"name": "inferSystem", "valueBoolean": true}
+                    ])),
                     validation(json!([]))
                 ]});
                 let (status, answer) = app
@@ -778,19 +781,22 @@ macro_rules! scenarios {
 
             /// A CodeableConcept is refused for its codings times the shared
             /// parameters, and the same shared parameters pass with one coding.
+            /// A CodeableConcept carries at most 100 codings, so it takes a
+            /// few megabytes of shared parameters to get there.
             #[tokio::test(flavor = "multi_thread")]
             async fn a_codeable_concept_past_the_fan_out_limit_is_refused() {
                 let app = $app;
                 app.import_bundle_ok(&bundle()).await;
                 let body = |url: &str, codings: usize| {
                     let coding = json!({"system": COLOURS, "code": "white"});
-                    let shared = json!({"name": "shared", "valueString": "x".repeat(8000)});
-                    let mut parameter = vec![shared; 340];
-                    parameter.push(json!({"name": "url", "valueUri": url}));
-                    parameter.push(json!({
-                        "name": "codeableConcept",
-                        "valueCodeableConcept": {"coding": vec![coding; codings]}
-                    }));
+                    let mut parameter = vec![
+                        json!({"name": "url", "valueUri": url}),
+                        json!({"name": "codeableConcept",
+                            "valueCodeableConcept": {"coding": vec![coding; codings]}}),
+                    ];
+                    parameter.extend(
+                        (0..400).map(|_| json!({"name": "shared", "valueString": "x".repeat(8000)})),
+                    );
                     json!({"resourceType": "Parameters", "parameter": parameter}).to_string()
                 };
                 for (path, url) in [

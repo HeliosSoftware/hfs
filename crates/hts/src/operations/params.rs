@@ -50,6 +50,28 @@ pub fn extract_parameter_array(body: &Value) -> Result<Vec<Value>, HtsError> {
     Ok(arr)
 }
 
+/// [`extract_parameter_array`] for a body the caller owns: the `parameter`
+/// array is moved out and not copied.
+pub fn take_parameter_array(mut body: Value) -> Result<Vec<Value>, HtsError> {
+    match body.get("resourceType").and_then(|v| v.as_str()) {
+        Some("Parameters") => {}
+        _ => {
+            return Err(HtsError::InvalidRequest(
+                "Request body must be a FHIR Parameters resource \
+                 (\"resourceType\": \"Parameters\")"
+                    .into(),
+            ));
+        }
+    }
+    if let Some(refusal) = crate::modifiers::find_parameters_refusal(&body) {
+        return Err(refusal.into());
+    }
+    Ok(match body.get_mut("parameter").map(Value::take) {
+        Some(Value::Array(parameters)) => parameters,
+        _ => Vec::new(),
+    })
+}
+
 /// The `parameter` array of the optional body of an instance-level operation.
 ///
 /// A body that is absent or is not a `Parameters` resource contributes no
@@ -79,8 +101,12 @@ pub const MAX_SCALAR_PARAM_BYTES: usize = 8 * 1024;
 /// times as long, plus the base URL and `?v1=`.
 pub const MAX_VCL_URL_BYTES: usize = 3 * crate::vcl::MAX_EXPRESSION_LEN + 64;
 
-/// Most `coding` entries one CodeableConcept parameter may carry. Each of them
-/// is validated on its own.
+/// Most `coding` entries one CodeableConcept parameter may carry.
+///
+/// Every coding is validated and reported on its own (issues, unknown
+/// systems), so the work and the size of the answer grow with the number of
+/// codings, far faster than the request does. A CodeableConcept in a FHIR
+/// resource carries a handful of codings.
 pub const MAX_CODEABLE_CONCEPT_CODINGS: usize = 100;
 
 /// Most `useSupplement` parameters one request may carry. Each one is looked
@@ -488,6 +514,21 @@ pub fn extract_coding_full(
     })
 }
 
+/// The Coding of the `coding` parameter (or its IG Publisher alias
+/// `valueCoding`) as the client sent it, whatever it lacks: a Coding with no
+/// `system` or no `code` is still a Coding that was supplied.
+pub fn find_coding_param(params: &[Value]) -> Option<Value> {
+    ["coding", "valueCoding"].into_iter().find_map(|name| {
+        let param = params
+            .iter()
+            .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(name))?;
+        if let Some(coding) = param.get("valueCoding").filter(|v| v.is_object()) {
+            return Some(coding.clone());
+        }
+        coding_value_from_parameter(param)
+    })
+}
+
 /// Resolve a Coding payload from a single Parameters entry.
 ///
 /// Accepts `valueCoding`, a nested `part` array (IG Publisher / Java HAPI
@@ -623,6 +664,109 @@ pub fn ensure_fan_out_within_limit(items: usize, shared_bytes: usize) -> Result<
         )));
     }
     Ok(())
+}
+
+/// Refuse a `$validate-code` parameter list with a `codeableConcept` of more
+/// than [`MAX_CODEABLE_CONCEPT_CODINGS`] codings.
+///
+/// Reads the parameters in place and copies nothing, so it can run before
+/// anything else looks at the request. Every spelling of the parameter that
+/// `find_codeable_concept_param` accepts is counted.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::TooCostly`].
+pub fn ensure_codeable_concept_within_limit(params: &[Value]) -> Result<(), HtsError> {
+    for param in params {
+        let name = param.get("name").and_then(Value::as_str);
+        if !matches!(name, Some("codeableConcept" | "valueCodeableConcept")) {
+            continue;
+        }
+        let codings = codeable_concept_coding_count(param);
+        if codings > MAX_CODEABLE_CONCEPT_CODINGS {
+            return Err(HtsError::TooCostly(format!(
+                "The CodeableConcept has {codings} codings, which exceeds the maximum of \
+                 {MAX_CODEABLE_CONCEPT_CODINGS} for one $validate-code; split the request"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Most codings the CodeableConcepts of one request may carry between them:
+/// over all the `validation` entries of a `$batch-validate-code`, or all the
+/// `$validate-code` entries of a batch Bundle.
+///
+/// [`MAX_CODEABLE_CONCEPT_CODINGS`] bounds one CodeableConcept; this bounds a
+/// request that spreads its codings over many entries. It leaves room for
+/// 1,000 entries of five codings each, or 50 CodeableConcepts of the most
+/// codings one may carry. Entries that carry a `code` or a `coding` do not
+/// count: each is answered in about the size it was asked in.
+pub const MAX_REQUEST_CODEABLE_CONCEPT_CODINGS: usize = 5_000;
+
+/// The codings of the CodeableConcepts in `params`, counted in place.
+pub fn codeable_concept_codings_in(params: &[Value]) -> usize {
+    params
+        .iter()
+        .filter(|param| {
+            matches!(
+                param.get("name").and_then(Value::as_str),
+                Some("codeableConcept" | "valueCodeableConcept")
+            )
+        })
+        .map(codeable_concept_coding_count)
+        .sum()
+}
+
+/// Refuse a request whose entries carry more than
+/// [`MAX_REQUEST_CODEABLE_CONCEPT_CODINGS`] codings in CodeableConcepts.
+/// `entries` yields the parameters of each entry; nothing is copied. Call it
+/// before the first entry is processed.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::TooCostly`].
+pub fn ensure_request_codings_within_limit<'a>(
+    entries: impl IntoIterator<Item = &'a [Value]>,
+) -> Result<(), HtsError> {
+    let mut codings = 0usize;
+    for entry in entries {
+        codings = codings.saturating_add(codeable_concept_codings_in(entry));
+        if codings > MAX_REQUEST_CODEABLE_CONCEPT_CODINGS {
+            return Err(HtsError::TooCostly(format!(
+                "The CodeableConcepts of the request carry more than \
+                 {MAX_REQUEST_CODEABLE_CONCEPT_CODINGS} codings between them, the maximum for \
+                 one request; split the request"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// How many codings the CodeableConcept of `param` carries, without copying
+/// it: `valueCodeableConcept`, a `resource` of type CodeableConcept, or
+/// `part`s named `coding`.
+fn codeable_concept_coding_count(param: &Value) -> usize {
+    let in_concept = |cc: &Value| match cc.get("coding") {
+        Some(Value::Array(codings)) => codings.len(),
+        Some(Value::Object(_)) => 1,
+        _ => 0,
+    };
+    if let Some(cc) = param.get("valueCodeableConcept") {
+        return in_concept(cc);
+    }
+    if let Some(cc) = param.get("resource") {
+        return in_concept(cc);
+    }
+    param
+        .get("part")
+        .and_then(Value::as_array)
+        .map_or(0, |parts| {
+            parts
+                .iter()
+                .filter(|part| part.get("name").and_then(Value::as_str) == Some("coding"))
+                .count()
+        })
 }
 
 /// JSON length of the parameters every item reads again. Resources and the

@@ -49,10 +49,11 @@ use super::batch::{BatchBody, ResponseEntries};
 use super::expand::inject_accept_language;
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
-    coding_entries_from_codeable_concept, ensure_fan_out_within_limit,
+    coding_entries_from_codeable_concept, ensure_codeable_concept_within_limit,
+    ensure_fan_out_within_limit, ensure_request_codings_within_limit,
     ensure_scalar_params_within_limit, ensure_value_set_scalar_params_within_limit,
-    extract_coding_full, extract_parameter_array, find_codeable_concept_param, find_str_param,
-    shared_param_bytes,
+    extract_coding_full, find_codeable_concept_param, find_str_param, shared_param_bytes,
+    take_parameter_array,
 };
 use super::validate_code::{
     InlineValueSet, process_validate_code, process_vs_validate_code,
@@ -220,6 +221,8 @@ async fn validate_entry<B: TerminologyBackend>(
     inherited: &[Value],
     principal: Option<&InlineValueSet>,
 ) -> Result<Value, HtsError> {
+    // Before the entry is copied.
+    ensure_codeable_concept_within_limit(v_params)?;
     let names_value_set =
         find_str_param(v_params, "url").is_some() || has_param(v_params, "valueSet");
     let params = [v_params, inherited].concat();
@@ -236,8 +239,10 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
-    ensure_value_set_scalar_params_within_limit(&params)?;
+    // First, and for the whole request: no entry has been read yet.
     let validations = validation_entries(&params)?;
+    ensure_request_codings_within_limit(validations.iter().copied().map(entry_params))?;
+    ensure_value_set_scalar_params_within_limit(&params)?;
     crate::modifiers::ensure_request_usable(state, &params).await?;
     // A batch-level VCL `url` is translated once into the principal ValueSet
     // that every item validates against.
@@ -319,8 +324,10 @@ pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
-    ensure_scalar_params_within_limit(&params)?;
+    // First, and for the whole request: no entry has been read yet.
     let validations = validation_entries(&params)?;
+    ensure_request_codings_within_limit(validations.iter().copied().map(entry_params))?;
+    ensure_scalar_params_within_limit(&params)?;
     let inherited = inherited_params(&params, CS_BATCH_INHERITED_KEYS);
     ensure_fan_out_within_limit(validations.len(), shared_param_bytes(&inherited))?;
     let shared_url = find_str_param(&params, "url");
@@ -330,6 +337,12 @@ pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
         // As in `POST /`: lets the request timeout end the loop.
         tokio::task::yield_now().await;
         let v_params = entry_params(v);
+        // Before the entry is read or copied: an entry over the limit is
+        // answered as `$validate-code` answers it.
+        if let Err(err) = ensure_codeable_concept_within_limit(v_params) {
+            push_answer(&mut answers, Err(err))?;
+            continue;
+        }
         let names_code_system = names_own_code_system(v_params, shared_url.as_deref());
         let shared = inherited.iter().filter(|p| {
             let name = p.get("name").and_then(|v| v.as_str());
@@ -365,7 +378,7 @@ pub async fn vs_batch_validate_handler<B: TerminologyBackend>(
 ) -> Result<Response, HtsError> {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
-    let mut params = extract_parameter_array(&body)?;
+    let mut params = take_parameter_array(body)?;
     inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
         process_vs_batch_validate(&state, params).await?,
@@ -385,7 +398,7 @@ pub async fn cs_batch_validate_handler<B: TerminologyBackend>(
 ) -> Result<Response, HtsError> {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
-    let mut params = extract_parameter_array(&body)?;
+    let mut params = take_parameter_array(body)?;
     inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
         process_cs_batch_validate(&state, params).await?,

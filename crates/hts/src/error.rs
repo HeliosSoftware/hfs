@@ -27,6 +27,7 @@
 //! | [`Busy`] | 503 | `throttled` | `throttled` |
 //! | [`UnknownModifier`] | 422 | `business-rule` | `vs-invalid` (ValueSet modifier extension) or none |
 //! | [`StoredExpansionRefused`] | 400 | `not-supported` | `vs-invalid` |
+//! | [`VersionError`] | 400 | `exception` | `version-error` |
 //!
 //! [`NotFound`]: HtsError::NotFound
 //! [`Gone`]: HtsError::Gone
@@ -46,6 +47,7 @@
 //! [`Busy`]: HtsError::Busy
 //! [`UnknownModifier`]: HtsError::UnknownModifier
 //! [`StoredExpansionRefused`]: HtsError::StoredExpansionRefused
+//! [`VersionError`]: HtsError::VersionError
 
 use axum::{
     Json,
@@ -186,6 +188,22 @@ pub enum HtsError {
         /// The text of the issue.
         message: String,
     },
+
+    /// The code system versions the request asks for cannot be honoured: two
+    /// different versions of one code system named as its default
+    /// (`system-version`) or as its override (`force-system-version`), or an
+    /// expansion made from a version that `check-system-version` does not
+    /// allow. Maps to HTTP 400 with FHIR issue code `exception`, a
+    /// `tx-issue-type=version-error` coding and `message_id` as the
+    /// `operationoutcome-message-id` extension.
+    #[error("{message}")]
+    VersionError {
+        /// The message id of the tx-ecosystem IG (`SYSTEM_VERSION_MULTIPLE_*`,
+        /// `VALUESET_VERSION_CHECK`).
+        message_id: &'static str,
+        /// The text of the issue.
+        message: String,
+    },
 }
 
 /// The text a response carries in place of the message of an
@@ -225,7 +243,8 @@ impl HtsError {
             | HtsError::TooCostly(msg)
             | HtsError::Busy(msg)
             | HtsError::UnknownModifier(_, msg) => msg,
-            HtsError::StoredExpansionRefused { message, .. } => message,
+            HtsError::StoredExpansionRefused { message, .. }
+            | HtsError::VersionError { message, .. } => message,
         }
     }
 
@@ -240,7 +259,8 @@ impl HtsError {
             | HtsError::InvalidData(_)
             | HtsError::VsInvalid(_)
             | HtsError::InvalidDisplayLanguage(_)
-            | HtsError::StoredExpansionRefused { .. } => StatusCode::BAD_REQUEST,
+            | HtsError::StoredExpansionRefused { .. }
+            | HtsError::VersionError { .. } => StatusCode::BAD_REQUEST,
             HtsError::Internal(_) | HtsError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             HtsError::Conflict(_) => StatusCode::CONFLICT,
             HtsError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
@@ -263,7 +283,9 @@ impl HtsError {
             HtsError::InvalidRequest(_) | HtsError::InvalidData(_) | HtsError::VsInvalid(_) => {
                 "invalid"
             }
-            HtsError::Internal(_) | HtsError::StorageError(_) => "exception",
+            HtsError::Internal(_) | HtsError::StorageError(_) | HtsError::VersionError { .. } => {
+                "exception"
+            }
             HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => "conflict",
             HtsError::InvalidDisplayLanguage(_) | HtsError::CyclicValueSet(_) => "processing",
             HtsError::ExpansionTooCostly(_) | HtsError::TooCostly(_) => "too-costly",
@@ -287,6 +309,7 @@ impl HtsError {
             | HtsError::StoredExpansionRefused { .. } => Some("vs-invalid"),
             HtsError::UnknownModifier(refusal, _) => refusal.tx_issue_type(),
             HtsError::InvalidDisplayLanguage(_) => Some("invalid-display"),
+            HtsError::VersionError { .. } => Some("version-error"),
             HtsError::ExpansionTooCostly(_) | HtsError::TooCostly(_) => None,
             _ => Some(self.issue_code()),
         }
@@ -299,7 +322,8 @@ impl HtsError {
             HtsError::CyclicValueSet(_) => Some("VALUESET_CIRCULAR_REFERENCE".into()),
             HtsError::ExpansionTooCostly(_) => Some("VALUESET_TOO_COSTLY".into()),
             HtsError::UnknownModifier(refusal, _) => Some(refusal.message_id().into()),
-            HtsError::StoredExpansionRefused { message_id, .. } => Some((*message_id).into()),
+            HtsError::StoredExpansionRefused { message_id, .. }
+            | HtsError::VersionError { message_id, .. } => Some((*message_id).into()),
             _ => None,
         }
     }
@@ -338,11 +362,13 @@ impl HtsError {
         }
         details.insert("text".into(), json!(text));
         issue.insert("details".into(), Value::Object(details));
-        // The IG fixtures for a malformed displayLanguage and for a refused
-        // stored expansion have no `diagnostics`.
+        // The IG fixtures for a malformed displayLanguage, for a refused
+        // stored expansion and for a version error have no `diagnostics`.
         if !matches!(
             self,
-            HtsError::InvalidDisplayLanguage(_) | HtsError::StoredExpansionRefused { .. }
+            HtsError::InvalidDisplayLanguage(_)
+                | HtsError::StoredExpansionRefused { .. }
+                | HtsError::VersionError { .. }
         ) {
             issue.insert("diagnostics".into(), json!(text));
         }

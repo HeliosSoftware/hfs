@@ -1534,6 +1534,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     req.date.as_deref(),
                 )
             };
+            // `system|version` of the clauses that pin a code system version
+            // nobody has loaded.
+            let mut unknown_cs_versions: Vec<String> = Vec::new();
             let (all_codes, compose_json_for_version): (Vec<ExpansionContains>, Option<String>) =
                 match resolution {
                     Ok((vs_id, compose_json)) => {
@@ -1586,29 +1589,30 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             // handler (which renders the 4xx
                             // `UNKNOWN_CODESYSTEM_VERSION_EXP` shape that the
                             // IG `version/vs-expand-v-wb` fixtures expect).
-                            let codes = match compute_expansion_with_versions(
+                            let (codes, unknown) = match compute_expansion_for_validation(
                                 &backend,
                                 &conn,
                                 compose_json.as_deref(),
-                                &mut vec![],
-                                &std::collections::HashMap::new(),
-                                &std::collections::HashMap::new(),
                                 &req.default_value_set_versions,
                             ) {
-                                Ok(c) => c,
+                                Ok(found) => found,
                                 Err(HtsError::NotFound(msg))
                                     if msg.starts_with("__UNKNOWN_CS_VERSION_EXP__:") =>
                                 {
-                                    Vec::new()
+                                    (Vec::new(), Vec::new())
                                 }
                                 Err(e) => return Err(e),
                             };
+                            // A set with a clause that could not be read is
+                            // not the whole set: it is not kept.
                             if !has_vs_pin
                                 && !multi_version
+                                && unknown.is_empty()
                                 && !holds_a_code_in_two_versions(&codes)
                             {
                                 populate_cache(&conn, &vs_id, &codes)?;
                             }
+                            unknown_cs_versions = unknown;
                             codes
                         } else {
                             cached
@@ -1935,6 +1939,18 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     .copied();
                 if let Some(c) = exact {
                     Some(c.clone())
+                } else if candidates.len() == 1
+                    && include_pins_version(
+                        compose_json_for_version.as_deref(),
+                        &candidates[0].system,
+                        req_v,
+                    )
+                {
+                    // The value set includes this very version and does not
+                    // have the code in it (an exclude that names the version
+                    // took it out): the same code in another version is
+                    // another member.
+                    None
                 } else if candidates.len() == 1 {
                     // Only fall back to the lone candidate when the code
                     // actually exists at the requested version. When the
@@ -2045,7 +2061,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 detect_vs_pin_unknown(
                     &conn,
                     system,
+                    &req.code,
                     compose_json_for_version.as_deref(),
+                    &unknown_cs_versions,
+                    found.is_some(),
                     system_loc,
                 )
             } else {
@@ -2146,11 +2165,25 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             // version even if it exists at another version. The IG fixtures
             // (validate-bad-v1code4, validate-bad-v2code3) require the
             // Unknown_Code_in_Version issue in this case.
+            //
+            // A caller that names no version is asked about the version the
+            // value set takes its codes of that system from, when that is
+            // one version (a value set that only imports one pinned to it,
+            // say).
+            let implied_version: Option<String> = match (req.system.as_deref(), &req.version) {
+                (Some(s), None) if found.is_none() => {
+                    crate::backends::single_version_in_value_set(&all_codes, s)
+                }
+                _ => None,
+            };
             let code_unknown_in_cs_at_version = found.is_none()
                 && match (req.system.as_deref(), req.version.as_deref()) {
                     (Some(s), Some(v)) if !v.contains(".x") && v != "x" => {
                         !is_code_in_cs_at_version(&conn, s, v, &req.code)
                     }
+                    (Some(s), None) => implied_version
+                        .as_deref()
+                        .is_some_and(|v| !is_code_in_cs_at_version(&conn, s, v, &req.code)),
                     _ => false,
                 };
             // The "version-only-unknown" sub-case: code IS in CS somewhere
@@ -2193,6 +2226,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 from_req
                     .or(from_found)
                     .or(from_compose)
+                    .or_else(|| implied_version.clone())
                     .or_else(|| cs_version_for_msg(&backend, &conn,s))
             });
             let vs_version_owned = selected_vs_version.clone();
@@ -3167,6 +3201,12 @@ struct InlineResolutionContext<'a> {
     /// `VALUESET_CIRCULAR_REFERENCE` outcome instead of swallowing it
     /// as a warning.  `None` outside any exclude path.
     exclude_chain: Option<(Rc<str>, Vec<Rc<str>>)>,
+    /// `Some` while a code is being validated: a clause that pins a code
+    /// system version nobody has loaded then contributes no codes and adds
+    /// its `system|version` here, instead of failing the whole walk as it
+    /// does for `$expand`. The clauses of a compose are a union, so the
+    /// other clauses can still answer.
+    unknown_cs_versions: Option<Rc<RefCell<Vec<String>>>>,
 }
 
 impl<'a> InlineResolutionContext<'a> {
@@ -3280,6 +3320,25 @@ fn compute_expansion_with_versions(
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let ctx = InlineResolutionContext::new(None, &[], force, defaults, default_vs_versions);
     compute_expansion_with_ctx(backend, conn, compose_json, warnings, &ctx)
+}
+
+/// The codes a stored compose selects, for validating a code against it, and
+/// the `system|version` of every clause whose pinned code system version
+/// nobody has loaded. Such a clause selects nothing here; see
+/// [`InlineResolutionContext::unknown_cs_versions`].
+fn compute_expansion_for_validation(
+    backend: &SqliteTerminologyBackend,
+    conn: &Connection,
+    compose_json: Option<&str>,
+    default_vs_versions: &std::collections::HashMap<String, String>,
+) -> Result<(Vec<ExpansionContains>, Vec<String>), HtsError> {
+    let none = std::collections::HashMap::new();
+    let unknown = Rc::new(RefCell::new(Vec::new()));
+    let mut ctx = InlineResolutionContext::new(None, &[], &none, &none, default_vs_versions);
+    ctx.unknown_cs_versions = Some(Rc::clone(&unknown));
+    let codes = compute_expansion_with_ctx(backend, conn, compose_json, &mut vec![], &ctx)?;
+    let unknown = unknown.take();
+    Ok((codes, unknown))
 }
 
 /// Variant of [`compute_expansion`] that threads an inline-resolution context
@@ -3769,7 +3828,26 @@ fn expand_local_clause(
     system_id_cache: &mut HashMap<String, (String, Option<String>)>,
     ctx: &InlineResolutionContext<'_>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
-    let codes = expand_single_include_local(conn, clause, warnings, system_id_cache)?;
+    let codes = match expand_single_include_local(conn, clause, warnings, system_id_cache) {
+        Err(HtsError::NotFound(message))
+            if ctx.unknown_cs_versions.is_some()
+                && message.starts_with("__UNKNOWN_CS_VERSION_EXP__:") =>
+        {
+            let canonical = format!(
+                "{}|{}",
+                clause["system"].as_str().unwrap_or_default(),
+                clause["version"].as_str().unwrap_or_default()
+            );
+            if let Some(unknown) = ctx.unknown_cs_versions.as_ref() {
+                let mut unknown = unknown.borrow_mut();
+                if !unknown.contains(&canonical) {
+                    unknown.push(canonical);
+                }
+            }
+            Vec::new()
+        }
+        other => other?,
+    };
     ctx.budget.borrow_mut().charge_codes(codes.len())?;
     Ok(codes)
 }
@@ -7274,6 +7352,13 @@ fn vs_pinned_include_version(compose_json: &str, system_url: &str) -> Option<Opt
     None
 }
 
+/// `true` when a `compose.include[]` of `system_url` pins exactly `version`.
+fn include_pins_version(compose_json: Option<&str>, system_url: &str, version: &str) -> bool {
+    compose_json
+        .and_then(|compose| vs_all_pinned_include_versions(compose, system_url))
+        .is_some_and(|pins| pins.iter().any(|pin| pin.as_deref() == Some(version)))
+}
+
 /// Returns *all* `compose.include[].version` entries that target `system_url`.
 /// Used to detect the "overload" pattern where one VS includes multiple
 /// versions of the same CodeSystem — in that case a request whose version
@@ -7435,7 +7520,7 @@ fn lookup_display_at_version(
 /// - echo_version: the CS version to echo in the response `version` parameter.
 ///
 /// Returns `None` when there is no mismatch (caller should proceed normally).
-fn detect_cs_version_mismatch(
+pub(super) fn detect_cs_version_mismatch(
     conn: &Connection,
     system_url: &str,
     req_ver: &str,
@@ -7705,25 +7790,49 @@ fn detect_cs_version_mismatch(
     None // No mismatch detected
 }
 
-/// When the caller provides **no** version, check whether the VS include pins
-/// a version that doesn't exist in the DB.  Emits `UNKNOWN_CODESYSTEM_VERSION`
-/// (with `x-caused-by-unknown-system`) when the pin can't be resolved.
+/// When the caller provides **no** version, check whether the value set
+/// pins a version of `system_url` that nobody has loaded.
 ///
-/// Returns `None` when there is no issue (versionless include, pin resolves
-/// OK, or no VS compose context).
+/// The clauses of a compose are a union, so a code another clause selects
+/// (`found`) is in the value set whatever the unreadable clause would have
+/// said, and there is nothing to report. Otherwise whether the code is in the
+/// value set cannot be said: `UNKNOWN_CODESYSTEM_VERSION`, once for each
+/// version and not once for each clause, with the first as
+/// `x-caused-by-unknown-system`. A code the code system does not have at all
+/// is reported too (`Unknown_Code_in_Version`).
+///
+/// `unknown_pins` are the `system|version` pairs the walk over the compose
+/// met, imports included. When the walk did not run, the first clause of the
+/// compose that names the system is checked instead.
+///
+/// Returns `None` when there is no issue.
 fn detect_vs_pin_unknown(
     conn: &Connection,
     system_url: &str,
+    code: &str,
     compose_json: Option<&str>,
+    unknown_pins: &[String],
+    found: bool,
     system_loc: &str,
 ) -> Option<(
     Vec<crate::types::ValidationIssue>,
     Option<String>,
     Option<String>,
 )> {
-    let inc_ver = compose_json
-        .and_then(|cj| vs_pinned_include_version(cj, system_url))
-        .and_then(|pin| pin)?; // only when the include has an explicit version
+    let mut versions: Vec<String> = unknown_pins
+        .iter()
+        .filter_map(|canonical| canonical.rsplit_once('|'))
+        .filter(|(system, _)| *system == system_url)
+        .map(|(_, version)| version.to_string())
+        .collect();
+    if versions.is_empty() {
+        let inc_ver = compose_json
+            .and_then(|cj| vs_pinned_include_version(cj, system_url))
+            .and_then(|pin| pin)?; // only when the include has an explicit version
+        versions.push(inc_ver);
+    } else if found {
+        return None;
+    }
 
     // Build candidates for resolution
     let sql = format!(
@@ -7743,30 +7852,41 @@ fn detect_vs_pin_unknown(
         return None;
     }
 
-    // If the pin resolves to a stored version, there is no issue.
-    if resolve_ver_against_candidates(&candidates, &inc_ver).is_some() {
-        return None;
-    }
+    // A pin that resolves to a stored version is no issue.
+    versions.retain(|version| resolve_ver_against_candidates(&candidates, version).is_none());
+    let first = versions.first()?.clone();
 
-    // Pin doesn't exist → report it as unknown.
     let all_versions = cs_all_stored_versions(conn, system_url);
     let valid_str = format_valid_versions_msg(&all_versions);
-    let error_text = format!(
-        "A definition for CodeSystem '{system_url}' version '{inc_ver}' could not be found, \
-         so the code cannot be validated. Valid versions: {valid_str}"
-    );
-    let issues = vec![crate::types::ValidationIssue {
-        severity: "error".into(),
-        fhir_code: "not-found".into(),
-        tx_code: "not-found".into(),
-        text: error_text,
-        expression: Some(system_loc.into()),
-        location: Some(system_loc.into()),
-        message_id: Some("UNKNOWN_CODESYSTEM_VERSION".into()),
-    }];
-    let caused_by = Some(format!("{system_url}|{inc_ver}"));
-    // Echo the highest stored version when pin doesn't exist.
+    let mut issues: Vec<crate::types::ValidationIssue> = versions
+        .iter()
+        .map(|version| crate::types::ValidationIssue {
+            severity: "error".into(),
+            fhir_code: "not-found".into(),
+            tx_code: "not-found".into(),
+            text: format!(
+                "A definition for CodeSystem '{system_url}' version '{version}' could not be \
+                 found, so the code cannot be validated. Valid versions: {valid_str}"
+            ),
+            expression: Some(system_loc.into()),
+            location: Some(system_loc.into()),
+            message_id: Some("UNKNOWN_CODESYSTEM_VERSION".into()),
+        })
+        .collect();
+    // The version shown when the pin doesn't exist: the default one.
     let echo_version = candidates.iter().find_map(|(_, v)| v.clone());
+    if !found && !is_code_in_cs(conn, system_url, code) {
+        issues.insert(
+            0,
+            crate::backends::unknown_code_issue(
+                system_url,
+                code,
+                echo_version.as_deref(),
+                system_loc,
+            ),
+        );
+    }
+    let caused_by = Some(format!("{system_url}|{first}"));
     Some((issues, caused_by, echo_version))
 }
 
