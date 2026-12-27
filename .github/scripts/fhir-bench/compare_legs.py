@@ -557,6 +557,12 @@ def _load_suite(src, suite, names):
     checks = m.get("checks") if isinstance(m.get("checks"), dict) else {}
     # http_req_failed is a k6 Rate metric: the fraction is `value`, not `rate`.
     err = _num(_field(m, "http_req_failed", "value"))
+    if suite == "import":
+        # Failed Bundles / Bundles: http_req_failed also counts the corpus GET
+        # beside every Bundle POST, so it reads about half (#1898).
+        ok, bad = _count(checks.get("passes")), _count(checks.get("fails"))
+        if ok + bad:
+            err = float(bad) / (ok + bad)
     return {
         "reason": None,
         "rps": _num(_field(m, "http_reqs", "rate")),

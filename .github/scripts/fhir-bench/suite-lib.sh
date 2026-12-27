@@ -72,8 +72,6 @@
 #                                     scenario's and setup()'s seconds
 #                                     from import.log, via
 #   k6_progress_seconds PREFIX LOG   the last k6 progress clock in LOG.
-#   write_mongo_txn_errors SUITE     import-mongo-txn-errors.txt (mongo*
-#                                     legs, import suite only).
 #   write_search_counts              search-counts.txt cross-check, run
 #                                     after the suite loop, or inside it
 #                                     just before `insert` (which keeps
@@ -413,25 +411,6 @@ write_import_completeness() {
     printf 'bundles_ok=0\niterations=0\nentries=0\nwall_seconds=%s\nnote=no-k6-summary\n' \
       "$SUITE_WALL" > "$RESULTS_DIR/import-completeness.txt"
     echo "::warning::import produced no k6 summary (import.json missing — k6 died or was killed) — crud/search on this leg are not comparable to any leg that completed an import."
-  fi
-}
-
-# ── Mongo transaction-abort count (F8), mongo legs, after import ──
-# A bundle is one multi-document transaction over sequential
-# entries with no whole-transaction retry (mongodb/storage.rs) —
-# any abort fails the bundle. 20 concurrent transactions against a
-# capped WiredTiger cache can plausibly hit these.
-write_mongo_txn_errors() {
-  local suite="$1"
-  if [ "$suite" = import ]; then
-    case "$BACKEND" in
-      mongodb*)
-        local MONGO_TXN_ERR
-        MONGO_TXN_ERR=$(grep -ciE 'WriteConflict|TransientTransactionError|TransactionTooLargeForCache|NoSuchTransaction|Commit failed' \
-            "/tmp/hfs-bench-$BACKEND.log" 2>/dev/null) || MONGO_TXN_ERR=0
-        echo "$MONGO_TXN_ERR" > "$RESULTS_DIR/import-mongo-txn-errors.txt"
-        ;;
-    esac
   fi
 }
 

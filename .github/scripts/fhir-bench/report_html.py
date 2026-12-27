@@ -197,6 +197,11 @@ def load_suite(d, suite, ic):
         s["p50"], s["p95"] = rnd(fnum(g("iteration_duration", "med"))), rnd(fnum(g("iteration_duration", "p(95)")))
         s["p99"], s["max"] = rnd(fnum(g("iteration_duration", "p(99)"))), rnd(fnum(g("iteration_duration", "max")))
         s["unit"] = "resources/s"
+        # failed Bundles / Bundles: http_req_failed also counts the corpus GET beside
+        # every Bundle POST, so it reads about half (#1898)
+        ok, bad = fnum(g("checks", "passes")) or 0, fnum(g("checks", "fails")) or 0
+        if ok + bad:
+            s["err"] = rnd(100 * bad / (ok + bad), 3)
     if suite == "sql-run":
         s["rows_rps"] = rnd(fnum(g("sql_run_rows", "rate")), 1)
         s["rows"] = inum(g("sql_run_rows", "count"))
