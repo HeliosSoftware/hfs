@@ -565,23 +565,24 @@ pub async fn translate_without_a_url_leaves_refused_maps_out(router: &Router, ns
 
     // Reverse: the target only the refused map knows finds nothing; the one
     // of the usable map is found.
+    // The target concept is named (`targetCode`), which an R4 and an R5
+    // server both read; R4's `reverse` is refused by an R5 server.
     let reverse = |code: &str| {
         json!({"resourceType": "Parameters", "parameter": [
-            {"name": "system", "valueUri": tgt},
-            {"name": "code", "valueCode": code},
-            {"name": "reverse", "valueBoolean": true}
+            {"name": "targetSystem", "valueUri": tgt},
+            {"name": "targetCode", "valueCode": code}
         ]})
     };
     let (status, body) = post(router, "/ConceptMap/$translate", &reverse("b")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(matched_codes(&body), [] as [&str; 0], "{body}");
-    let query = format!("/ConceptMap/$translate?system={tgt}&code=b&reverse=true");
+    let query = format!("/ConceptMap/$translate?targetSystem={tgt}&targetCode=b");
     let (status, body) = call(router, "GET", &query, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(matched_codes(&body), [] as [&str; 0], "{body}");
     let (status, body) = post(router, "/ConceptMap/$translate", &reverse("a1")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(matched(&body, "source"), ["a"], "{body}");
+    assert_eq!(matched(&body, "sourceConcept"), ["a"], "{body}");
 
     // Named, the refused map is refused.
     let named = parameters(&[

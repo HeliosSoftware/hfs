@@ -2151,8 +2151,29 @@ async fn translate_code_only_no_system() {
     let base = base_url!("tr-nosys");
     seed_concept_map(&backend, &base).await;
 
-    // No system filter — should still find the mapping
+    // A code without a code system: the map the request names says which
+    // code system it is in.
     let resp = ConceptMapOperations::translate(
+        &backend,
+        &ctx(),
+        TranslateRequest {
+            url: Some(format!("{base}cm")),
+            code: "100".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(resp.result, "the named map settles the code system");
+    assert_eq!(
+        resp.matches[0].source_system.as_deref(),
+        Some(format!("{base}src").as_str())
+    );
+
+    // Without a map either, the code names no concept (#4129; before, every
+    // map was searched for the code, whatever its code system).
+    let err = ConceptMapOperations::translate(
         &backend,
         &ctx(),
         TranslateRequest {
@@ -2161,13 +2182,11 @@ async fn translate_code_only_no_system() {
         },
     )
     .await
-    .unwrap();
-
-    assert!(
-        resp.result,
-        "Code-only lookup should find first matching mapping"
-    );
-    assert!(!resp.matches.is_empty());
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        helios_hts::error::HtsError::InvalidRequest(_)
+    ));
 }
 
 /// The entries of a `$closure` answer as (version, [(narrower, [broader…])…]).

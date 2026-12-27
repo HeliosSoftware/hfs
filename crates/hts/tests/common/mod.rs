@@ -3,6 +3,7 @@
 
 pub mod bundles;
 pub mod modifier_scenarios;
+pub mod translate_scenarios;
 
 #[cfg(feature = "sqlite")]
 use helios_hts::{backends::SqliteTerminologyBackend, config::HtsConfig, state::AppState};
@@ -210,6 +211,11 @@ impl TestApp {
             router,
             _directory: Some(directory),
         }
+    }
+
+    /// The router, for the scenarios shared with the PostgreSQL tests.
+    pub fn router(&self) -> &Router {
+        &self.router
     }
 
     /// POST a FHIR JSON body to `path`, returning `(status, response_body)`.

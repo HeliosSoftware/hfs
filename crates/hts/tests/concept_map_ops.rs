@@ -158,12 +158,14 @@ async fn translate_r6_leg_returns_snomed_code() {
 
 // ── Unknown ConceptMap URL returns 404 ───────────────────────────────────────
 //
-// When a specific ConceptMap URL is requested but not found, return 404 so that
-// the TX benchmark preflight treats the test as "skip" rather than "fail".
+// A ConceptMap URL the server does not hold is an answer, not an error: the
+// client asked about a code, and the answer is that it cannot be translated
+// and why (tx-ecosystem IG `translate-map-unknown`, #4129). Before, this was
+// a 404.
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
-async fn translate_unknown_concept_map_returns_404() {
+async fn translate_unknown_concept_map_is_answered_with_the_reason() {
     let app = TestApp::new();
     app.import_bundle_ok(bundles::r4_bundle()).await;
 
@@ -172,9 +174,25 @@ async fn translate_unknown_concept_map_returns_404() {
         ("system", "valueUri", bundles::ANATOMY_CS_URL),
         ("code", "valueCode", "arm"),
     ]);
-    let (status, _body) = app.post_fhir("/ConceptMap/$translate", req).await;
+    let (status, body) = app.post_fhir("/ConceptMap/$translate", req).await;
 
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parameter = |name: &str| {
+        body["parameter"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("no {name}: {body}"))
+            .clone()
+    };
+    assert_eq!(parameter("result")["valueBoolean"], false);
+    let issue = &parameter("issues")["resource"]["issue"][0];
+    assert_eq!(issue["code"], "not-found");
+    assert_eq!(
+        issue["extension"][0]["valueString"],
+        "TRANSLATE_CONCEPTMAP_UNKNOWN"
+    );
 }
 
 // ── GET /ConceptMap (search) ──────────────────────────────────────────────────
