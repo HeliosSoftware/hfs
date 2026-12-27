@@ -660,8 +660,8 @@ fn reindex_starts(sink: &CollectorSink) -> usize {
         .count()
 }
 
-/// A body that is not JSON, or is too large to read, must not start a reindex
-/// with the defaults.
+/// A body that is not JSON, is not a `Parameters` resource (#1918), or is too
+/// large to read, must not start a reindex with the defaults.
 #[tokio::test]
 async fn test_reindex_rejects_a_malformed_or_oversized_body() {
     let (server, backend, sink) = server_with_ops();
@@ -673,6 +673,11 @@ async fn test_reindex_rejects_a_malformed_or_oversized_body() {
     let cases = [
         (truncated, "invalid JSON in reindex request body"),
         (oversized.as_str(), "failed to read reindex request body"),
+        (r#"{"count":5}"#, "must be a Parameters resource"),
+        (
+            r#"{"resourceType":"Parameters","parameters":[]}"#,
+            "unknown field",
+        ),
     ];
     for path in ["/$reindex", "/Patient/$reindex"] {
         for (body, message) in cases {

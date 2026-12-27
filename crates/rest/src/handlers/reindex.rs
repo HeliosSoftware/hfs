@@ -31,7 +31,9 @@
 //!
 //! Any other parameter name, or one of these with a value of another type, is
 //! `400` before a job starts: ignoring it would run a wider job than the one
-//! asked for (#1918).
+//! asked for (#1918). So is a body that is not a `Parameters` resource, or one
+//! with a field that resource does not have. No body, or a `Parameters` without
+//! `parameter`, runs with the defaults.
 //!
 //! `updatedSince` is what the automatic rebuild after a `$bulk-submit`
 //! manifest uses to cover what the manifest wrote instead of its whole types;
@@ -126,6 +128,43 @@ pub(crate) const REINDEX_PARAMETERS: [&str; 8] = [
     "idEnd",
     "updatedSince",
 ];
+
+/// The `parameter` entries of a kick-off body, or why the body is not a
+/// `Parameters` resource. A body such as `{"batchSize": 50}`, or a misspelled
+/// `parameters` list, would otherwise start a run with the defaults (#1918).
+fn parameter_list(body: &serde_json::Value) -> Result<&[serde_json::Value], String> {
+    let fields = body
+        .as_object()
+        .filter(|fields| fields.get("resourceType").and_then(|t| t.as_str()) == Some("Parameters"))
+        .ok_or("the $reindex request body must be a Parameters resource")?;
+    // `Parameters` is a plain `Resource`: these and `parameter` are all it has.
+    // `_name` carries the extensions of a primitive field.
+    if let Some(unknown) = fields.keys().find(|name| {
+        !matches!(
+            name.as_str(),
+            "resourceType"
+                | "parameter"
+                | "id"
+                | "_id"
+                | "meta"
+                | "implicitRules"
+                | "_implicitRules"
+                | "language"
+                | "_language"
+        )
+    }) {
+        return Err(format!(
+            "unknown field {unknown:?} in the $reindex request body; parameters go in \"parameter\""
+        ));
+    }
+    match fields.get("parameter") {
+        None => Ok(&[]),
+        Some(list) => list
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| "parameter in the $reindex request body must be an array".to_string()),
+    }
+}
 
 /// Upper bound on `batchSize`. `HFS_REINDEX_BATCH_BYTES` caps a page's memory
 /// footprint, but only after a storage backend has already sized its page
@@ -237,12 +276,11 @@ fn parse_reindex_request(
     request.resource_types = resource_types;
 
     let bad_request = |message: String| RestError::BadRequest { message };
-    for param in body
-        .and_then(|params| params.get("parameter"))
-        .and_then(|p| p.as_array())
-        .into_iter()
-        .flatten()
-    {
+    let params = match body {
+        Some(body) => parameter_list(body).map_err(bad_request)?,
+        None => &[],
+    };
+    for param in params {
         match param.get("name").and_then(|n| n.as_str()) {
             Some("clearExisting") => {
                 request.clear_existing = param
@@ -734,6 +772,55 @@ mod tests {
             assert!(
                 matches!(&error, RestError::BadRequest { message } if message.contains(expected)),
                 "{body}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_that_is_not_a_parameters_resource_is_rejected() {
+        let not_parameters = "must be a Parameters resource";
+        let cases = [
+            (json!({ "count": 5 }), not_parameters),
+            (json!({}), not_parameters),
+            (json!(null), not_parameters),
+            (
+                json!([{ "name": "batchSize", "valueInteger": 5 }]),
+                not_parameters,
+            ),
+            (json!({ "resourceType": "Patient" }), not_parameters),
+            (
+                json!({ "parameter": [{ "name": "batchSize", "valueInteger": 5 }] }),
+                not_parameters,
+            ),
+            (
+                json!({ "resourceType": "Parameters", "batchSize": 5 }),
+                "unknown field \"batchSize\"",
+            ),
+            (
+                json!({ "resourceType": "Parameters", "parameters": [] }),
+                "unknown field \"parameters\"",
+            ),
+            (
+                parameters(json!({ "name": "batchSize", "valueInteger": 5 })),
+                "must be an array",
+            ),
+            (parameters(json!(null)), "must be an array"),
+        ];
+        for (body, expected) in cases {
+            let error = parse_reindex_request(patient(), Some(&body)).unwrap_err();
+            assert!(
+                matches!(&error, RestError::BadRequest { message } if message.contains(expected)),
+                "{body}: {error:?}"
+            );
+        }
+
+        for body in [
+            json!({ "resourceType": "Parameters" }),
+            json!({ "resourceType": "Parameters", "id": "r1", "meta": {}, "parameter": [] }),
+        ] {
+            assert!(
+                parse_reindex_request(patient(), Some(&body)).is_ok(),
+                "{body}"
             );
         }
     }
