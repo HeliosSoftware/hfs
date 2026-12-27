@@ -160,7 +160,8 @@ fn load_ancestors(
     let mut concepts = Vec::new();
     for (system, code) in closure::distinct_concepts(&req.concept) {
         super::request_scope::check()?;
-        let ancestors = match kept.ancestors(system, code) {
+        let mut code = code.to_string();
+        let ancestors = match kept.ancestors(system, &code) {
             Some(ancestors) => ancestors,
             None => {
                 let system_id = match system_ids.get(system) {
@@ -172,7 +173,23 @@ fn load_ancestors(
                     }
                 };
                 match system_id {
-                    Some(system_id) => stored_ancestors(conn, &system_id, code)?,
+                    Some(system_id) => {
+                        let mut ancestors = stored_ancestors(conn, &system_id, &code)?;
+                        // A code without ancestors may be one the code system
+                        // writes in another case, when it is not case
+                        // sensitive: the table then holds the code as the
+                        // code system writes it, which is what the ancestors
+                        // of other concepts name (#4130).
+                        if ancestors.is_empty()
+                            && let Some(stored) =
+                                super::code_case::spelling_of(conn, &system_id, &code)?
+                            && stored != code
+                        {
+                            ancestors = stored_ancestors(conn, &system_id, &stored)?;
+                            code = stored;
+                        }
+                        ancestors
+                    }
                     None => Vec::new(),
                 }
             }
@@ -180,7 +197,7 @@ fn load_ancestors(
         budget.charge(ancestors.len())?;
         concepts.push(ConceptAncestors {
             system: system.to_string(),
-            code: code.to_string(),
+            code,
             ancestors,
         });
     }

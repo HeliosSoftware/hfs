@@ -967,8 +967,9 @@ pub async fn names_in_the_request_do_not_weaken_the_check(
             RULES,
         );
     }
-    // The same in an inline ValueSet that imports the stored one.
-    let mut include: Vec<Value> = (0..9_999)
+    // The same in an inline ValueSet that imports the stored one, with as many
+    // entries as one may have.
+    let mut include: Vec<Value> = (0..999)
         .map(|n| json!({"system": format!("http://i.example/{n}"), "concept": [{"code": "z"}]}))
         .collect();
     include.push(json!({"valueSet": [level(2)]}));

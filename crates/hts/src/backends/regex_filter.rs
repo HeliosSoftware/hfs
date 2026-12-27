@@ -61,11 +61,11 @@ pub(crate) fn compile(pattern: &str) -> Result<Regex, HtsError> {
 /// Whether `value` fully matches `regex`.
 ///
 /// A value longer than [`MAX_REGEX_MATCH_LEN`] is not matched: the request
-/// fails with [`HtsError::TooCostly`], because leaving the concept out would
+/// fails with [`HtsError::ExpansionTooCostly`], because leaving the concept out would
 /// give an expansion that looks complete and is not.
 pub(crate) fn is_match(regex: &Regex, value: &str) -> Result<bool, HtsError> {
     if value.len() > MAX_REGEX_MATCH_LEN {
-        return Err(HtsError::TooCostly(format!(
+        return Err(HtsError::ExpansionTooCostly(format!(
             "a regex filter met a value of {} bytes; values longer than \
              {MAX_REGEX_MATCH_LEN} bytes are not matched",
             value.len()
@@ -111,7 +111,7 @@ mod tests {
         assert!(!is_match(&regex, "ab").unwrap());
         assert!(matches!(
             is_match(&regex, &"a".repeat(MAX_REGEX_MATCH_LEN + 1)),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
     }
 }

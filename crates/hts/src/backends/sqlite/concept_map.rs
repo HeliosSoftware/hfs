@@ -229,6 +229,7 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
 #[cfg(test)]
 mod tests {
     use crate::backends::sqlite::SqliteTerminologyBackend;
+    use crate::error::HtsError;
     use crate::traits::ConceptMapOperations;
     use crate::types::TranslateRequest;
     use helios_persistence::tenant::TenantContext;
@@ -285,6 +286,152 @@ mod tests {
     }
 
     // ── $translate ─────────────────────────────────────────────────────────────
+
+    /// A code mapped to more targets than an answer may hold is refused, and
+    /// one mapped to exactly as many is answered in full.
+    #[tokio::test]
+    async fn translate_refuses_more_matches_than_the_limit() {
+        use crate::backends::MAX_TRANSLATE_MATCHES;
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        seed_db(&backend);
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= ?1)
+                 INSERT INTO concept_map_elements
+                     (map_id, source_system, source_code, target_system, target_code, equivalence)
+                 SELECT 'cm1', 'http://example.org/src', 'FULL', 'http://example.org/tgt',
+                        'T' || i, 'equivalent' FROM n WHERE i <= ?1
+                 UNION ALL
+                 SELECT 'cm1', 'http://example.org/src', 'OVER', 'http://example.org/tgt',
+                        'T' || i, 'equivalent' FROM n",
+                [MAX_TRANSLATE_MATCHES],
+            )
+            .unwrap();
+        for url in [None, Some("http://example.org/cm".to_string())] {
+            let translate = |code: &str| {
+                let req = TranslateRequest {
+                    system: Some("http://example.org/src".into()),
+                    code: code.into(),
+                    url: url.clone(),
+                    ..Default::default()
+                };
+                let backend = &backend;
+                async move { backend.translate(&TenantContext::system(), req).await }
+            };
+            let full = translate("FULL").await.unwrap();
+            assert_eq!(full.matches.len(), MAX_TRANSLATE_MATCHES);
+            let over = translate("OVER").await;
+            assert!(matches!(over, Err(HtsError::TooCostly(_))), "{over:?}");
+        }
+    }
+
+    /// The groups read to find the maps are bounded, for a named map and for
+    /// maps the server finds, and as many as the limit are read in full.
+    #[tokio::test]
+    async fn translate_refuses_more_groups_than_the_limit() {
+        use crate::backends::MAX_TRANSLATE_GROUPS;
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let add_groups = |from: usize, to: usize| {
+            backend
+                .pool()
+                .get()
+                .unwrap()
+                .execute(
+                    "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                     INSERT INTO concept_map_groups (map_id, source_system, target_system)
+                     SELECT 'wide', 'http://example.org/wide', 'http://example.org/t' || i FROM n",
+                    [from, to],
+                )
+                .unwrap();
+        };
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO concept_maps (id, url, version, status, created_at, groups_indexed)
+                 VALUES ('wide', 'http://example.org/cm-wide', '1.0', 'active', '2024-01-01', 1);
+                 INSERT INTO concept_map_elements
+                     (map_id, source_system, source_code, target_system, target_code, equivalence)
+                 VALUES ('wide', 'http://example.org/wide', 'A', 'http://example.org/t7', 'X',
+                         'equivalent');",
+            )
+            .unwrap();
+        let translate = |url: Option<&str>| {
+            let req = TranslateRequest {
+                system: Some("http://example.org/wide".into()),
+                code: "A".into(),
+                url: url.map(str::to_owned),
+                ..Default::default()
+            };
+            let backend = &backend;
+            async move { backend.translate(&TenantContext::system(), req).await }
+        };
+        let urls = [None, Some("http://example.org/cm-wide")];
+        add_groups(1, MAX_TRANSLATE_GROUPS);
+        for url in urls {
+            assert_eq!(translate(url).await.unwrap().matches.len(), 1);
+        }
+        add_groups(MAX_TRANSLATE_GROUPS + 1, MAX_TRANSLATE_GROUPS + 1);
+        for url in urls {
+            match translate(url).await {
+                Err(HtsError::TooCostly(text)) => assert!(text.contains("groups"), "{text}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// The element rows read for one code are bounded, also when none but
+    /// one of them is of a group that applies and gives a match.
+    #[tokio::test]
+    async fn translate_refuses_more_mappings_than_the_limit() {
+        use crate::backends::MAX_TRANSLATE_ROWS;
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO concept_maps (id, url, version, status, created_at, groups_indexed)
+                 VALUES ('deep', 'http://example.org/cm-deep', '1.0', 'active', '2024-01-01', 1);
+                 INSERT INTO concept_map_groups (map_id, source_system, target_system)
+                 VALUES ('deep', 'http://example.org/src', 'http://example.org/tgt');
+                 INSERT INTO concept_map_elements
+                     (map_id, source_system, source_code, target_system, target_code, equivalence)
+                 VALUES ('deep', 'http://example.org/src', 'FULL', 'http://example.org/tgt', 'X',
+                         'equivalent');
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n
+                                          WHERE i <= {MAX_TRANSLATE_ROWS})
+                 INSERT INTO concept_map_elements
+                     (map_id, source_system, source_code, target_system, target_code, equivalence)
+                 SELECT 'deep', 'http://example.org/src', 'FULL', 'http://example.org/no-group',
+                        'T' || i, 'equivalent' FROM n WHERE i < {MAX_TRANSLATE_ROWS}
+                 UNION ALL
+                 SELECT 'deep', 'http://example.org/src', 'OVER', 'http://example.org/no-group',
+                        'T' || i, 'equivalent' FROM n;"
+            ))
+            .unwrap();
+        for url in [None, Some("http://example.org/cm-deep".to_string())] {
+            let translate = |code: &str| {
+                let req = TranslateRequest {
+                    system: Some("http://example.org/src".into()),
+                    code: code.into(),
+                    url: url.clone(),
+                    ..Default::default()
+                };
+                let backend = &backend;
+                async move { backend.translate(&TenantContext::system(), req).await }
+            };
+            assert_eq!(translate("FULL").await.unwrap().matches.len(), 1);
+            match translate("OVER").await {
+                Err(HtsError::TooCostly(text)) => assert!(text.contains("mappings"), "{text}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
 
     #[tokio::test]
     async fn translate_direct_mapping_returns_result() {

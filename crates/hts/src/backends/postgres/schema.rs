@@ -10,7 +10,11 @@
 //! - `name TEXT` is included in `concept_maps` from the start
 //! - Trigram GIN index on `concepts.display` for fast substring search
 
-use std::collections::{HashMap, VecDeque};
+use super::error_chain;
+use crate::backends::concept_closure::{
+    ClosureRebuild, Hierarchy, MAX_CLOSURE_ROWS, Walk, refused_closure,
+};
+use crate::error::HtsError;
 
 /// Full PostgreSQL DDL for the HTS normalized schema.
 pub const SCHEMA: &str = "
@@ -181,11 +185,16 @@ CREATE TABLE IF NOT EXISTS value_set_expansions (
     code         TEXT NOT NULL,
     display      TEXT,
     version      TEXT,
+    ord          INTEGER,
     PRIMARY KEY (value_set_id, system_url, code)
 );
 -- Legacy installs may have a value_set_expansions table without the `version`
 -- column; add it idempotently so upgrades round-trip.
 ALTER TABLE value_set_expansions ADD COLUMN IF NOT EXISTS version TEXT;
+-- Place of the code in the computed expansion, so that a stored expansion is
+-- paged in the order it was computed in. Rows from before the column have no
+-- place; their expansion is computed and stored again when it is next read.
+ALTER TABLE value_set_expansions ADD COLUMN IF NOT EXISTS ord INTEGER;
 
 -- ── Concept Maps ───────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS concept_maps (
@@ -235,6 +244,13 @@ CREATE INDEX IF NOT EXISTS idx_closure_descendant
 -- longer covers every concept; rebuilt at the next finalize or startup.
 CREATE TABLE IF NOT EXISTS concept_closure_stale (
     system_id TEXT PRIMARY KEY REFERENCES code_systems(id) ON DELETE CASCADE
+);
+-- Systems whose closure was not built because of its size. Reads that need it
+-- are refused instead of answering from an absent or outdated closure. It is
+-- not measured again under `row_limit` or less until the system is written.
+CREATE TABLE IF NOT EXISTS concept_closure_refused (
+    system_id TEXT PRIMARY KEY REFERENCES code_systems(id) ON DELETE CASCADE,
+    row_limit BIGINT NOT NULL
 );
 
 -- ── $closure tables ───────────────────────────────────────────────────────────
@@ -594,6 +610,128 @@ pub async fn apply(client: &tokio_postgres::Client) -> Result<(), tokio_postgres
     result
 }
 
+/// The name of the index [`ensure_code_case_index`] creates.
+pub const CODE_CASE_INDEX: &str = "idx_concepts_code_fold";
+
+/// The statement that finds the stored spellings of codes written in another
+/// case (`backends/postgres/code_case.rs`): `$1` the code system, `$2` the
+/// codes to find as written (their lower-case forms among them), `$3` the
+/// codes folded to lower case. The first branch is a lookup in the unique
+/// `(system_id, code)` index, the second in [`CODE_CASE_INDEX`], whose
+/// expression and predicate it repeats. Public so that a test can read its
+/// plan.
+pub const CODE_CASE_PROBE_SQL: &str = "SELECT code FROM concepts \
+      WHERE system_id = $1 AND code = ANY($2::text[]) \
+     UNION \
+     SELECT code FROM concepts \
+      WHERE system_id = $1 \
+        AND code COLLATE \"C\" <> lower(code COLLATE \"C\") \
+        AND lower(code COLLATE \"C\") = ANY($3::text[])";
+
+/// Create the index that finds a code written in another case than it is
+/// stored in, for code systems that are not case sensitive (#4130).
+///
+/// It is a partial index: only concepts whose code has an upper-case ASCII
+/// letter are in it, keyed by `(system_id, lower(code COLLATE "C"))`. A code
+/// without one is its own lower-case form and is found through the unique
+/// `(system_id, code)` index, so numeric code systems (SNOMED CT, RxNorm,
+/// NDC) add no entry. `lower()` under the C collation folds the ASCII letters
+/// only, whatever the locale of the database. See
+/// [`crate::backends::code_case`].
+///
+/// On a database from before the index existed this reads `concepts` once
+/// (and blocks writes to it meanwhile, as any plain `CREATE INDEX` does) and
+/// empties `value_set_expansions`, in one transaction. That is a one-off,
+/// logged with its duration; later starts find the index and do nothing. An older `hts` binary keeps working on the database
+/// afterwards: PostgreSQL maintains the index for its writes too.
+///
+/// Concurrent callers are serialized by the schema advisory lock.
+pub async fn ensure_code_case_index(
+    client: &tokio_postgres::Client,
+) -> Result<(), tokio_postgres::Error> {
+    let name = CODE_CASE_INDEX;
+    let exists = async || {
+        client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_indexes \
+                 WHERE schemaname = current_schema() AND indexname = $1)",
+                &[&name],
+            )
+            .await
+            .map(|row| row.get::<_, bool>(0))
+    };
+    if exists().await? {
+        return Ok(());
+    }
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&HTS_SCHEMA_LOCK])
+        .await?;
+    let result = async {
+        // Another instance may have built it while this one waited.
+        if exists().await? {
+            return Ok(());
+        }
+        let has_concepts: bool = client
+            .query_one("SELECT EXISTS(SELECT 1 FROM concepts)", &[])
+            .await?
+            .get(0);
+        if has_concepts {
+            tracing::info!(
+                index = name,
+                "Building the index for codes written in another case; this reads every concept once"
+            );
+        }
+        let started = std::time::Instant::now();
+        // One transaction: the index is what says "done" to the next start,
+        // so it must not exist unless the stored expansions are gone. A
+        // start that is interrupted here leaves neither change behind and
+        // the next start does both again.
+        //
+        // The expansions go because a release that compared every code
+        // exactly stored them, and they may lack codes this one finds. They
+        // are a cache: the next `$expand` of each value set computes it
+        // again.
+        client.batch_execute("BEGIN").await?;
+        let step = async {
+            let dropped = client
+                .execute("DELETE FROM value_set_expansions", &[])
+                .await?;
+            client
+                .batch_execute(&format!(
+                    "CREATE INDEX IF NOT EXISTS {name} \
+                         ON concepts (system_id, lower(code COLLATE \"C\")) \
+                      WHERE code COLLATE \"C\" <> lower(code COLLATE \"C\")"
+                ))
+                .await?;
+            client.batch_execute("COMMIT").await?;
+            Ok::<u64, tokio_postgres::Error>(dropped)
+        }
+        .await;
+        let dropped = match step {
+            Ok(dropped) => dropped,
+            Err(error) => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                return Err(error);
+            }
+        };
+        if has_concepts || dropped > 0 {
+            tracing::info!(
+                index = name,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                stored_expansion_rows_dropped = dropped,
+                "Built the index for codes written in another case"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    // Always release the lock, even when the build failed.
+    let _ = client
+        .execute("SELECT pg_advisory_unlock($1)", &[&HTS_SCHEMA_LOCK])
+        .await;
+    result
+}
+
 /// Build (or rebuild) the transitive ancestor closure for one code system.
 ///
 /// Deletes any existing closure rows for `system_id`, then recomputes the
@@ -602,9 +740,11 @@ pub async fn apply(client: &tokio_postgres::Client) -> Result<(), tokio_postgres
 ///
 /// Uses a Rust-based BFS rather than a recursive SQL CTE. The CTE approach
 /// requires Postgres to maintain a working-table that grows to O(closure_size)
-/// rows — for SNOMED CT (~20M pairs) the CTE alone takes minutes. The BFS
-/// processes each concept once using an integer generation counter for O(1)
-/// visited-reset, completing the same work in tens of seconds.
+/// rows — for SNOMED CT (~20M pairs) the CTE alone takes minutes. The BFS (see
+/// [`Walk`]) completes the same work in tens of seconds.
+///
+/// A hierarchy whose closure would take more than [`MAX_CLOSURE_ROWS`] rows is
+/// refused with [`HtsError::TooCostly`], before anything is written.
 ///
 /// Inserts are batched via UNNEST (parallel arrays) to amortise per-statement
 /// roundtrip cost. All inserts share a single transaction so the ~20M rows for
@@ -614,17 +754,79 @@ pub async fn apply(client: &tokio_postgres::Client) -> Result<(), tokio_postgres
 pub async fn build_concept_closure_pg(
     client: &mut tokio_postgres::Client,
     system_id: &str,
-) -> Result<(), tokio_postgres::Error> {
-    let tx = client.transaction().await?;
-    build_concept_closure_in_transaction(&tx, system_id).await?;
-    tx.commit().await
+) -> Result<(), HtsError> {
+    build_concept_closure_within(client, system_id, MAX_CLOSURE_ROWS).await
 }
 
-/// Build closure within a resource transaction, before any replacement is visible.
-pub(crate) async fn build_concept_closure_in_transaction(
+/// [`build_concept_closure_pg`] with another limit than [`MAX_CLOSURE_ROWS`].
+pub async fn build_concept_closure_within(
+    client: &mut tokio_postgres::Client,
+    system_id: &str,
+    max_rows: usize,
+) -> Result<(), HtsError> {
+    let tx = client.transaction().await.map_err(db)?;
+    write_concept_closure(&tx, system_id, max_rows).await?;
+    tx.commit().await.map_err(db)
+}
+
+fn db(error: tokio_postgres::Error) -> HtsError {
+    HtsError::StorageError(error_chain(&error))
+}
+
+/// Refuses `system_id` with [`HtsError::TooCostly`] when its closure would
+/// take more than `max_rows` rows. Builds nothing.
+pub(crate) async fn ensure_closure_within(
     tx: &impl tokio_postgres::GenericClient,
     system_id: &str,
-) -> Result<(), tokio_postgres::Error> {
+    max_rows: usize,
+) -> Result<(), HtsError> {
+    let concepts = concept_codes(tx, system_id).await?;
+    load_hierarchy(tx, system_id, &concepts)
+        .await?
+        .ensure_closure_within(max_rows)
+}
+
+async fn concept_codes(
+    tx: &impl tokio_postgres::GenericClient,
+    system_id: &str,
+) -> Result<Vec<String>, HtsError> {
+    let rows = tx
+        .query(
+            "SELECT code FROM concepts WHERE system_id = $1",
+            &[&system_id],
+        )
+        .await
+        .map_err(db)?;
+    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+}
+
+async fn load_hierarchy<'a>(
+    tx: &impl tokio_postgres::GenericClient,
+    system_id: &str,
+    concepts: &'a [String],
+) -> Result<Hierarchy<'a>, HtsError> {
+    let mut hierarchy = Hierarchy::new(concepts);
+    let rows = tx
+        .query(
+            "SELECT parent_code, child_code FROM concept_hierarchy WHERE system_id = $1",
+            &[&system_id],
+        )
+        .await
+        .map_err(db)?;
+    for row in &rows {
+        hierarchy.add_edge(row.get(0), row.get(1));
+    }
+    Ok(hierarchy)
+}
+
+/// Builds the closure within the caller's transaction, including uncommitted
+/// concepts. One of more than `max_rows` rows is refused with
+/// [`HtsError::TooCostly`], before anything is written.
+pub(crate) async fn write_concept_closure(
+    tx: &impl tokio_postgres::GenericClient,
+    system_id: &str,
+    max_rows: usize,
+) -> Result<(), HtsError> {
     // Do the whole build in ONE transaction that first pins the parent
     // `code_systems` row with `FOR SHARE`. A concurrent `DELETE FROM
     // code_systems` (e.g. `delete_normalized` removing a CodeSystem, which
@@ -638,61 +840,17 @@ pub(crate) async fn build_concept_closure_in_transaction(
             "SELECT 1 FROM code_systems WHERE id = $1 FOR SHARE",
             &[&system_id],
         )
-        .await?
+        .await
+        .map_err(db)?
         .is_none()
     {
         return Ok(());
     }
 
     // Load all concept codes for this system (within the locked snapshot).
-    let concepts: Vec<String> = tx
-        .query(
-            "SELECT code FROM concepts WHERE system_id = $1",
-            &[&system_id],
-        )
-        .await?
-        .into_iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect();
-
-    if concepts.is_empty() {
-        tx.execute(
-            "DELETE FROM concept_closure WHERE system_id = $1",
-            &[&system_id],
-        )
-        .await?;
-        tx.execute(
-            "DELETE FROM concept_closure_stale WHERE system_id = $1",
-            &[&system_id],
-        )
-        .await?;
-        return Ok(());
-    }
-
-    // Map code string → index so we work with usize everywhere (no string
-    // clones inside the hot BFS loop).
-    let code_to_idx: HashMap<&str, usize> = concepts
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.as_str(), i))
-        .collect();
-
-    // Build per-node children lists (index-based).
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); concepts.len()];
-    let rows = tx
-        .query(
-            "SELECT parent_code, child_code FROM concept_hierarchy WHERE system_id = $1",
-            &[&system_id],
-        )
-        .await?;
-    for row in &rows {
-        let parent: &str = row.get(0);
-        let child: &str = row.get(1);
-        if let (Some(&pi), Some(&ci)) = (code_to_idx.get(parent), code_to_idx.get(child)) {
-            children[pi].push(ci);
-        }
-    }
-    drop(rows);
+    let concepts = concept_codes(tx, system_id).await?;
+    let hierarchy = load_hierarchy(tx, system_id, &concepts).await?;
+    hierarchy.ensure_closure_within(max_rows)?;
 
     // BFS from every concept to enumerate descendants. Batch the resulting
     // pairs in chunks of `BATCH` before flushing to PG via UNNEST.
@@ -704,58 +862,50 @@ pub(crate) async fn build_concept_closure_in_transaction(
         "DELETE FROM concept_closure WHERE system_id = $1",
         &[&system_id],
     )
-    .await?;
+    .await
+    .map_err(db)?;
     tx.execute(
         "DELETE FROM concept_closure_stale WHERE system_id = $1",
         &[&system_id],
     )
-    .await?;
+    .await
+    .map_err(db)?;
+    tx.execute(
+        "DELETE FROM concept_closure_refused WHERE system_id = $1",
+        &[&system_id],
+    )
+    .await
+    .map_err(db)?;
 
     let insert_sql = "INSERT INTO concept_closure (system_id, ancestor_code, descendant_code)
          SELECT $1, anc, des
          FROM UNNEST($2::text[], $3::text[]) AS t(anc, des)
          ON CONFLICT DO NOTHING";
 
-    let mut visit_gen: Vec<u32> = vec![0; concepts.len()];
-    let mut queue: VecDeque<usize> = VecDeque::new();
     let mut cycles = crate::backends::closure::HierarchyCycles::default();
-
-    for anc_idx in 0..concepts.len() {
-        let g = (anc_idx as u32) + 1;
-
-        queue.clear();
-        queue.push_back(anc_idx);
-
-        while let Some(idx) = queue.pop_front() {
-            if visit_gen[idx] == g {
-                continue;
-            }
-            visit_gen[idx] = g;
-
-            anc_batch.push(concepts[anc_idx].as_str());
-            des_batch.push(concepts[idx].as_str());
-
+    let mut walk = Walk::new(&hierarchy);
+    for (position, ancestor) in concepts.iter().enumerate() {
+        for &descendant in walk.descendants(position) {
+            anc_batch.push(ancestor);
+            des_batch.push(&concepts[descendant]);
             if anc_batch.len() >= BATCH {
                 tx.execute(insert_sql, &[&system_id, &anc_batch, &des_batch])
-                    .await?;
+                    .await
+                    .map_err(db)?;
                 anc_batch.clear();
                 des_batch.clear();
             }
-
-            for &ci in &children[idx] {
-                if ci == anc_idx {
-                    cycles.found(&concepts[anc_idx]);
-                } else if visit_gen[ci] != g {
-                    queue.push_back(ci);
-                }
-            }
+        }
+        if walk.started_in_a_cycle() {
+            cycles.found(ancestor);
         }
     }
     cycles.report(system_id);
 
     if !anc_batch.is_empty() {
         tx.execute(insert_sql, &[&system_id, &anc_batch, &des_batch])
-            .await?;
+            .await
+            .map_err(db)?;
     }
 
     Ok(())
@@ -913,6 +1063,124 @@ pub async fn migrate_property_hierarchy_pg(
     Ok(())
 }
 
+/// Refuses a read that needs the closure of `system_id` when that closure was
+/// not built because of its size. Every query on `concept_closure` that
+/// answers a request comes after this check, one round trip for a primary-key
+/// lookup.
+///
+/// # Errors
+///
+/// [`HtsError::TooCostly`] naming the code system.
+pub(crate) async fn ensure_closure_usable(
+    client: &tokio_postgres::Client,
+    system_id: &str,
+) -> Result<(), HtsError> {
+    let refused = client
+        .query_typed_opt(
+            "SELECT cs.url || COALESCE('|' || cs.version, '')
+             FROM   concept_closure_refused r
+             JOIN   code_systems cs ON cs.id = r.system_id
+             WHERE  r.system_id = $1",
+            &[(&system_id, tokio_postgres::types::Type::TEXT)],
+        )
+        .await
+        .map_err(db)?;
+    refused.map_or(Ok(()), |row| Err(refused_closure(row.get(0))))
+}
+
+/// Records that the closure of `system_id` takes more than `max_rows` rows, in
+/// the transaction that measured it, so that a write in between stays marked
+/// as stale. The first time, the stored expansions go too: any of them may have been answered from the
+/// closure the system had, or as if it had no hierarchy. An expansion that
+/// excludes by hierarchy may hold no concept of the system, so it cannot be
+/// told from the others.
+async fn mark_closure_refused(
+    tx: &impl tokio_postgres::GenericClient,
+    system_id: &str,
+    max_rows: usize,
+) -> Result<(), HtsError> {
+    let row_limit = row_limit(max_rows);
+    let known = tx
+        .execute(
+            "UPDATE concept_closure_refused SET row_limit = $2 WHERE system_id = $1",
+            &[&system_id, &row_limit],
+        )
+        .await
+        .map_err(db)?;
+    if known == 0 {
+        tx.execute(
+            "INSERT INTO concept_closure_refused (system_id, row_limit) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+            &[&system_id, &row_limit],
+        )
+        .await
+        .map_err(db)?;
+        tx.execute("DELETE FROM value_set_expansions", &[])
+            .await
+            .map_err(db)?;
+    }
+    tx.execute(
+        "DELETE FROM concept_closure_stale WHERE system_id = $1",
+        &[&system_id],
+    )
+    .await
+    .map(drop)
+    .map_err(db)
+}
+
+/// `max_rows` as stored in `concept_closure_refused.row_limit`.
+fn row_limit(max_rows: usize) -> i64 {
+    i64::try_from(max_rows).unwrap_or(i64::MAX)
+}
+
+/// [`build_concept_closure_within`] that also records a refusal. Returns
+/// whether it built the closure: `false` when another server did so first.
+///
+/// Two servers that start together both find the same code systems to
+/// build. One closure at a time per code system, and the second server looks
+/// again once it holds the lock: it then finds the closure the first one
+/// built, or its refusal, and builds nothing.
+async fn build_or_refuse_closure(
+    client: &mut tokio_postgres::Client,
+    system_id: &str,
+    canonical: &str,
+    max_rows: usize,
+) -> Result<bool, HtsError> {
+    let tx = client.transaction().await.map_err(db)?;
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&format!("hts-concept-closure:{system_id}")],
+    )
+    .await
+    .map_err(db)?;
+    let state = tx
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM concept_closure_stale WHERE system_id = $1),
+                    EXISTS (SELECT 1 FROM concept_closure WHERE system_id = $1),
+                    EXISTS (SELECT 1 FROM concept_closure_refused
+                            WHERE system_id = $1 AND row_limit >= $2)",
+            &[&system_id, &row_limit(max_rows)],
+        )
+        .await
+        .map_err(db)?;
+    let (stale, built, refused): (bool, bool, bool) = (state.get(0), state.get(1), state.get(2));
+    if !stale && refused {
+        return Err(refused_closure(canonical));
+    }
+    if !stale && built {
+        return Ok(false);
+    }
+    let built = write_concept_closure(&tx, system_id, max_rows).await;
+    match &built {
+        // Refused before anything was written.
+        Err(HtsError::TooCostly(_)) => mark_closure_refused(&tx, system_id, max_rows).await?,
+        Err(_) => return built.map(|()| true),
+        Ok(()) => {}
+    }
+    tx.commit().await.map_err(db)?;
+    built.map(|()| true)
+}
+
 /// Populate `concept_closure` for every code system that has concepts but no
 /// closure rows yet, and for those marked stale. Mirrors
 /// `migrate_concept_closure` for SQLite: a code system without hierarchy has
@@ -928,14 +1196,31 @@ pub async fn migrate_property_hierarchy_pg(
 /// a parallel sequential scan of the 1.2M-row SNOMED hierarchy and exhausted
 /// the dynamic-shared-memory segment on CI containers with a 64 MB `/dev/shm`
 /// — even when no closure work was actually needed.
-/// Returns the number of systems rebuilt, so callers can log whether any work
-/// happened rather than guessing.
+///
+/// A system refused for the size of its closure is logged and marked, so that
+/// [`ensure_closure_usable`] refuses the reads that need it: it cannot keep the
+/// server from starting, and the callers that finish an import turn it into an
+/// error. One that was refused before, under this limit or a higher one, and
+/// has not been written since is not measured again, only logged and reported
+/// apart. Every deferred write marks the system as stale, which is how one
+/// written again is told from it.
 pub async fn migrate_concept_closure_pg(
     client: &mut tokio_postgres::Client,
-) -> Result<usize, tokio_postgres::Error> {
-    let systems_needing_closure: Vec<String> = client
+) -> Result<ClosureRebuild, HtsError> {
+    migrate_concept_closure_within(client, MAX_CLOSURE_ROWS).await
+}
+
+pub(crate) async fn migrate_concept_closure_within(
+    client: &mut tokio_postgres::Client,
+    max_rows: usize,
+) -> Result<ClosureRebuild, HtsError> {
+    let systems_needing_closure: Vec<(String, String, bool)> = client
         .query(
-            "SELECT cs.id FROM code_systems cs
+            "SELECT cs.id, cs.url || COALESCE('|' || cs.version, ''),
+                    r.row_limit IS NOT NULL AND r.row_limit >= $1 AND s.system_id IS NULL
+             FROM code_systems cs
+             LEFT JOIN concept_closure_refused r ON r.system_id = cs.id
+             LEFT JOIN concept_closure_stale s ON s.system_id = cs.id
              WHERE (EXISTS (
                        SELECT 1 FROM concepts k
                        WHERE  k.system_id = cs.id
@@ -946,62 +1231,63 @@ pub async fn migrate_concept_closure_pg(
                        WHERE  c.system_id = cs.id
                        LIMIT  1
                    ))
-                OR EXISTS (
-                       SELECT 1 FROM concept_closure_stale s
-                       WHERE  s.system_id = cs.id
-                   )",
-            &[],
+                OR s.system_id IS NOT NULL
+                OR r.system_id IS NOT NULL",
+            &[&row_limit(max_rows)],
         )
-        .await?
+        .await
+        .map_err(db)?
         .into_iter()
-        .map(|r| r.get::<_, String>(0))
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
         .collect();
 
-    // Two servers that start together both find the same code systems here.
-    // One closure at a time per code system, and the second server looks
-    // again once it holds the lock: it then finds the closure the first one
-    // built and builds nothing.
     let started = std::time::Instant::now();
-    let mut rebuilt = 0usize;
-    for sid in &systems_needing_closure {
-        let tx = client.transaction().await?;
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-            &[&format!("hts-concept-closure:{sid}")],
-        )
-        .await?;
-        let still_needed: bool = tx
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM concept_closure_stale WHERE system_id = $1)
-                     OR NOT EXISTS (SELECT 1 FROM concept_closure WHERE system_id = $1)",
-                &[sid],
+    let mut outcome = ClosureRebuild::default();
+    for (sid, canonical, still_refused) in &systems_needing_closure {
+        let (built, refused) = if *still_refused {
+            (Err(refused_closure(canonical)), &mut outcome.still_refused)
+        } else {
+            (
+                build_or_refuse_closure(client, sid, canonical, max_rows).await,
+                &mut outcome.refused,
             )
-            .await?
-            .get(0);
-        if !still_needed {
-            continue;
+        };
+        match built {
+            Err(HtsError::TooCostly(reason)) => {
+                tracing::error!(
+                    code_system = %canonical, reason,
+                    "Skipping the concept closure; requests that need this code system's \
+                     hierarchy index are refused"
+                );
+                refused.push(canonical.clone());
+                continue;
+            }
+            // Built by another server since the query above.
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(error) => return Err(error),
         }
-        build_concept_closure_in_transaction(&tx, sid).await?;
+        outcome.rebuilt += 1;
         // Expansions answered from the stale closure were stored; drop them
         // so the rebuilt closure is what the next `$expand` reads.
-        tx.execute(
-            "DELETE FROM value_set_expansions WHERE value_set_id IN (
-                 SELECT e.value_set_id FROM value_set_expansions e
-                 JOIN code_systems cs ON cs.url = e.system_url
-                 WHERE cs.id = $1
-             )",
-            &[sid],
-        )
-        .await?;
-        tx.commit().await?;
-        rebuilt += 1;
+        client
+            .execute(
+                "DELETE FROM value_set_expansions WHERE value_set_id IN (
+                     SELECT e.value_set_id FROM value_set_expansions e
+                     JOIN code_systems cs ON cs.url = e.system_url
+                     WHERE cs.id = $1
+                 )",
+                &[sid],
+            )
+            .await
+            .map_err(db)?;
     }
-    if rebuilt > 0 {
+    if outcome.rebuilt > 0 {
         tracing::info!(
-            code_systems = rebuilt,
+            code_systems = outcome.rebuilt,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "Built the concept closure of the code systems that had none or a stale one"
         );
     }
-    Ok(rebuilt)
+    Ok(outcome)
 }

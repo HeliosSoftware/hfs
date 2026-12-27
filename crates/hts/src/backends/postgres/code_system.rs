@@ -6,6 +6,8 @@ use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 use std::sync::Arc;
 
+use crate::backends::RequestedProperties;
+use crate::backends::response_cache::{cache_key, lookup_cache_key, recall, remember};
 use crate::error::HtsError;
 use crate::traits::{
     CodeSystemOperations, ConceptDesignation, ConceptExpansionFlags, SupplementInfo,
@@ -17,13 +19,10 @@ use crate::types::{
 };
 
 use super::value_set::{
-    cs_content_for_url, cs_is_case_insensitive, cs_property_local_codes, cs_version_for_msg,
-    detect_cs_version_mismatch, is_concept_abstract, is_concept_inactive,
+    cs_content_for_url, cs_property_local_codes, cs_version_for_msg, detect_cs_version_mismatch,
+    is_concept_abstract, is_concept_inactive,
 };
-use super::{
-    PG_LOOKUP_RESPONSE_CACHE_MAX, PG_SUBSUMES_RESPONSE_CACHE_MAX, PostgresTerminologyBackend,
-    ResolvedMetaCache, error_chain,
-};
+use super::{PostgresTerminologyBackend, ResolvedMetaCache, error_chain};
 
 /// Cache wrapper around [`resolve_code_system`]. The free function is
 /// preserved for tests and ad-hoc callers; impl blocks on
@@ -109,27 +108,6 @@ impl PostgresTerminologyBackend {
     }
 }
 
-/// Build the `$lookup` response cache key. `None` signals "skip caching"
-/// (currently when `useSupplement` is set, since merged responses depend on
-/// per-request supplement resolution).
-fn lookup_cache_key(req: &LookupRequest) -> Option<String> {
-    if !req.use_supplements.is_empty() {
-        return None;
-    }
-    let mut props = req.properties.clone();
-    props.sort();
-    Some(format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        req.selected_code_system_id.as_deref().unwrap_or(""),
-        req.system,
-        req.code,
-        req.version.as_deref().unwrap_or(""),
-        req.display_language.as_deref().unwrap_or(""),
-        req.date.as_deref().unwrap_or(""),
-        props.join(","),
-    ))
-}
-
 /// The `abstract` / `inactive` flags of `codes` in the code system `system_url`.
 /// Codes with neither flag are absent from the map. One statement, whatever
 /// the number of codes.
@@ -207,12 +185,10 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // lang)` tuple is replayed across 50 VUs for a 30s run; the warm-hit
         // path skips the connection acquire and 4 DB roundtrips entirely.
         let cache_key = lookup_cache_key(&req);
-        if let Some(ref k) = cache_key {
-            if let Ok(read) = self.lookup_response_cache.read() {
-                if let Some(arc) = read.get(k) {
-                    return Ok((**arc).clone());
-                }
-            }
+        if let Some(ref k) = cache_key
+            && let Some(answer) = recall(&self.lookup_response_cache, k)
+        {
+            return Ok((*answer).clone());
         }
 
         let client = self
@@ -245,44 +221,37 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 .await?
             };
 
-        let (concept_id, display, definition) =
-            find_concept(&client, &system_id, &req.code).await?;
+        // The code as the code system stores it: `req.code` unless the code
+        // system is not case sensitive and writes it in another case.
+        let (concept_id, display, definition, stored_code) =
+            find_concept_any_case(&client, &self.code_case_flags, &system_id, &req.code).await?;
+        let code: &str = stored_code.as_deref().unwrap_or(&req.code);
 
-        let stored_props = fetch_properties(&client, concept_id).await?;
-        // Per FHIR spec, property="*" is the wildcard meaning "include
-        // every property the concept has".
-        let want_all = req.properties.is_empty() || req.properties.iter().any(|p| p == "*");
-        let mut synth_props =
-            fetch_synthesised_properties(&client, &system_id, &req.code, &stored_props).await?;
+        let requested = RequestedProperties::new(&req.properties);
+        let mut properties = fetch_properties(&client, concept_id).await?;
+        let mut synthesised =
+            fetch_synthesised_properties(&client, &system_id, code, &properties, &requested)
+                .await?;
         // The description of a parent or child is that code's display, so it
-        // follows `displayLanguage` as the display itself does.
-        // Not when `property` leaves both out, or the code has neither.
-        let wants_related =
-            want_all || req.properties.iter().any(|p| p == "parent" || p == "child");
+        // follows `displayLanguage` as the display itself does. Only the ones
+        // asked for are here, so the rest costs nothing.
         if let Some(lang) = req.display_language.as_deref()
-            && wants_related
-            && synth_props.iter().any(crate::language::names_related_code)
+            && synthesised.iter().any(crate::language::names_related_code)
         {
-            let requested = crate::language::requested_languages(Some(lang));
-            let related = fetch_related_designations(&client, &system_id, &req.code).await?;
-            crate::language::localise_related_descriptions(&mut synth_props, &requested, &related);
+            let languages = crate::language::requested_languages(Some(lang));
+            let related = fetch_related_designations(&client, &system_id, code).await?;
+            for property in &mut synthesised {
+                if let Some(rows) = related.get(&property.value) {
+                    crate::language::localise_related_descriptions(
+                        std::slice::from_mut(property),
+                        &languages,
+                        rows,
+                    );
+                }
+            }
         }
-        let properties = if want_all {
-            let mut out = stored_props;
-            out.extend(synth_props);
-            out
-        } else {
-            let mut out: Vec<PropertyValue> = stored_props
-                .into_iter()
-                .filter(|p| req.properties.contains(&p.code))
-                .collect();
-            out.extend(
-                synth_props
-                    .into_iter()
-                    .filter(|p| req.properties.contains(&p.code)),
-            );
-            out
-        };
+        properties.retain(|p| requested.wants(&p.code));
+        properties.extend(synthesised);
 
         let mut all_designations = fetch_designations(&client, concept_id).await?;
 
@@ -304,14 +273,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 })
             {
                 all_designations.extend(
-                    fetch_designations_cross_version(
-                        &client,
-                        &req.system,
-                        &req.code,
-                        &system_id,
-                        lang,
-                    )
-                    .await?,
+                    fetch_designations_cross_version(&client, &req.system, code, &system_id, lang)
+                        .await?,
                 );
             }
         }
@@ -356,13 +319,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         };
         // Populate the response cache so the warm path can return it directly.
         if let Some(k) = cache_key {
-            if let Ok(mut w) = self.lookup_response_cache.write() {
-                if crate::backends::cache_key_fits(&k)
-                    && (w.len() < PG_LOOKUP_RESPONSE_CACHE_MAX || w.contains_key(&k))
-                {
-                    w.insert(k, Arc::new(response.clone()));
-                }
-            }
+            remember(&self.lookup_response_cache, k, Arc::new(response.clone()));
         }
         Ok(response)
     }
@@ -531,10 +488,10 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
 
         // ─── Find the concept. ────────────────────────────────────────────────
         //
-        // Try the literal code first. When the CS is case-insensitive and
-        // there's no literal hit, fall back to a case-insensitive scan and
-        // record the canonical (correct-case) `normalized_code` for the IG
-        // `case/case-coding-insensitive-*` fixtures.
+        // Try the literal code first. When the code system is not case
+        // sensitive and there is no literal hit, look for the spelling it
+        // stores the code under (two index probes, see
+        // `backends::code_case`) and record it as `normalized_code`.
         //
         // Scope to the resolved CS row's `system_id` when available so a
         // request pinned to version 1.0.0 doesn't accidentally pick up a
@@ -547,19 +504,25 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         let concept_lookup = if let Some(sid) = resolved_system_id.as_deref() {
             match find_concept_by_system_id(&client, sid, &req.code).await {
                 Some(c) => Some(c),
+                // Not there as written: under its stored spelling, when the
+                // code system is not case sensitive.
                 None => {
-                    if cs_is_case_insensitive(&client, &system).await {
-                        if let Some(c) = find_concept_by_system_id_ci(&client, sid, &req.code).await
-                        {
-                            if c.code != req.code {
-                                normalized_code = Some(c.code.clone());
+                    match super::code_case::stored_spelling(
+                        &client,
+                        Some(&self.code_case_flags),
+                        sid,
+                        &req.code,
+                    )
+                    .await?
+                    {
+                        Some(stored) => {
+                            let found = find_concept_by_system_id(&client, sid, &stored).await;
+                            if found.is_some() {
+                                normalized_code = Some(stored);
                             }
-                            Some(c)
-                        } else {
-                            None
+                            found
                         }
-                    } else {
-                        None
+                        None => None,
                     }
                 }
             }
@@ -570,17 +533,17 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             match find_concept_by_url(&client, &system, &req.code).await {
                 Some(c) => Some(c),
                 None => {
-                    if cs_is_case_insensitive(&client, &system).await {
-                        if let Some(c) = find_concept_by_url_ci(&client, &system, &req.code).await {
-                            if c.code != req.code {
-                                normalized_code = Some(c.code.clone());
+                    match super::code_case::stored_spelling_in_url(&client, &system, &req.code)
+                        .await
+                    {
+                        Some(stored) => {
+                            let found = find_concept_by_url(&client, &system, &stored).await;
+                            if found.is_some() {
+                                normalized_code = Some(stored);
                             }
-                            Some(c)
-                        } else {
-                            None
+                            found
                         }
-                    } else {
-                        None
+                        None => None,
                     }
                 }
             }
@@ -716,15 +679,13 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // Case-insensitive normalisation note. The IG `case/case-coding-
         // insensitive-*` fixtures expect a CODE_CASE_DIFFERENCE informational
         // issue identifying the canonical code.
-        // TODO: parity — SQLite CS validate_code doesn't currently emit this.
         if let Some(canonical) = normalized_code.as_deref() {
-            let cs_qualifier = match cs_version_for_msg(&client, &system).await {
-                Some(v) => format!("{system}|{v}"),
-                None => system.clone(),
-            };
-            let text = format!(
-                "The code '{}' differs from the correct code '{canonical}' by case. Although the code system '{cs_qualifier}' is case insensitive, implementers are strongly encouraged to use the correct case anyway",
-                req.code
+            let text = crate::backends::code_case::case_difference_text(
+                &req.code,
+                canonical,
+                &system,
+                // The version that was validated, as SQLite names it.
+                resolved_cs_version.as_deref(),
             );
             issues.push(crate::types::ValidationIssue {
                 severity: "information".into(),
@@ -822,17 +783,9 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // SS01 hot-path memo. Both ancestor-check directions are folded into
         // the cached outcome; the key includes version so different versions
         // of the same system don't collide.
-        let cache_key = format!(
-            "{}|{}|{}|{}",
-            req.system,
-            req.version.as_deref().unwrap_or(""),
-            req.code_a,
-            req.code_b,
-        );
-        if let Ok(read) = self.subsumes_response_cache.read() {
-            if let Some(arc) = read.get(&cache_key) {
-                return Ok((**arc).clone());
-            }
+        let cache_key = cache_key(&(&req.system, &req.version, &req.code_a, &req.code_b));
+        if let Some(answer) = recall(&self.subsumes_response_cache, &cache_key) {
+            return Ok((*answer).clone());
         }
 
         let client = self
@@ -853,27 +806,33 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         )
         .await?;
 
-        find_concept(&client, &system_id, &req.code_a).await?;
-        find_concept(&client, &system_id, &req.code_b).await?;
+        // Both codes must exist in this system. From here on they are
+        // compared the way the code system writes them, so that a code
+        // system that is not case sensitive takes them in any case.
+        let flags = &self.code_case_flags;
+        let (_, _, _, stored_a) =
+            find_concept_any_case(&client, flags, &system_id, &req.code_a).await?;
+        let (_, _, _, stored_b) =
+            find_concept_any_case(&client, flags, &system_id, &req.code_b).await?;
+        let code_a: &str = stored_a.as_deref().unwrap_or(&req.code_a);
+        let code_b: &str = stored_b.as_deref().unwrap_or(&req.code_b);
 
-        let outcome = if req.code_a == req.code_b {
+        let outcome = if code_a == code_b {
             SubsumptionOutcome::Equivalent
-        } else if check_ancestor(&client, &system_id, &req.code_a, &req.code_b).await? {
+        } else if check_ancestor(&client, &system_id, code_a, code_b).await? {
             SubsumptionOutcome::Subsumes
-        } else if check_ancestor(&client, &system_id, &req.code_b, &req.code_a).await? {
+        } else if check_ancestor(&client, &system_id, code_b, code_a).await? {
             SubsumptionOutcome::SubsumedBy
         } else {
             SubsumptionOutcome::NotSubsumed
         };
 
         let response = SubsumesResponse { outcome };
-        if let Ok(mut w) = self.subsumes_response_cache.write() {
-            if crate::backends::cache_key_fits(&cache_key)
-                && (w.len() < PG_SUBSUMES_RESPONSE_CACHE_MAX || w.contains_key(&cache_key))
-            {
-                w.insert(cache_key, Arc::new(response.clone()));
-            }
-        }
+        remember(
+            &self.subsumes_response_cache,
+            cache_key,
+            Arc::new(response.clone()),
+        );
         Ok(response)
     }
 
@@ -1319,6 +1278,19 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
 
         // Mirrors sqlite/code_system.rs:1477-1532.
+        // A supplement of a code system that is not case sensitive may
+        // write a code in another case than the caller does: such spellings
+        // are queried too, and what they bring is returned under the code
+        // the caller asked about.
+        let spellings = super::code_case::supplement_spellings(
+            &client,
+            &self.code_case_flags,
+            supplement_urls,
+            codes,
+        )
+        .await?;
+        let asked = codes;
+        let codes = &spellings.with_stored(asked);
         let rows = client
             .query(
                 "SELECT resource_json FROM code_systems
@@ -1342,7 +1314,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 out.entry(code).or_default().push(entry);
             }
         }
-        Ok(out)
+        Ok(spellings.under_asked(out, asked))
     }
 
     async fn refused_resources(
@@ -1389,7 +1361,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
 
         let sql = format!(
-            "SELECT content, version, resource_json->>'supplements' \
+            "SELECT content, version, resource_json->>'supplements', \
+                    resource_json->>'caseSensitive' \
              FROM code_systems \
              WHERE url = $1 \
              ORDER BY {} LIMIT 1",
@@ -1409,11 +1382,16 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         let Some(target) = target else {
             return Ok(None);
         };
-        Ok(Some(SupplementInfo::from_canonical(
-            &target,
-            supplement_url,
-            version.as_deref(),
-        )))
+        Ok(Some(
+            supplement_info(
+                &client,
+                &target,
+                supplement_url,
+                version.as_deref(),
+                r.get::<_, Option<String>>(3).as_deref(),
+            )
+            .await,
+        ))
     }
 
     async fn global_supplements(
@@ -1434,7 +1412,8 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // `codesystem-supplement-global` extension with the value `true`,
         // rows of one URL in the server's order of preference.
         let sql = format!(
-            "SELECT url, version, resource_json->>'supplements' \
+            "SELECT url, version, resource_json->>'supplements', \
+                    resource_json->>'caseSensitive' \
              FROM code_systems \
              WHERE content = 'supplement' \
                AND (use_refusal IS NULL OR use_refusal = '') \
@@ -1456,11 +1435,16 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             if out.last().is_some_and(|prev| prev.supplement_url() == url) {
                 continue;
             }
-            out.push(SupplementInfo::from_canonical(
-                &target,
-                &url,
-                version.as_deref(),
-            ));
+            out.push(
+                supplement_info(
+                    &client,
+                    &target,
+                    &url,
+                    version.as_deref(),
+                    row.get::<_, Option<String>>(3).as_deref(),
+                )
+                .await,
+            );
         }
         let found = std::sync::Arc::new(out);
         if let Ok(mut w) = self.global_supplements_cache.write() {
@@ -1485,6 +1469,19 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
 
         // Mirrors sqlite/code_system.rs:1261-1345.
+        // A supplement of a code system that is not case sensitive may
+        // write a code in another case than the caller does: such spellings
+        // are queried too, and what they bring is returned under the code
+        // the caller asked about.
+        let spellings = super::code_case::supplement_spellings(
+            &client,
+            &self.code_case_flags,
+            supplement_urls,
+            codes,
+        )
+        .await?;
+        let asked = codes;
+        let codes = &spellings.with_stored(asked);
         let rows = client
             .query(
                 "SELECT c.code, cd.language, cd.use_system, cd.use_code, cd.value,
@@ -1561,7 +1558,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 },
             );
         }
-        Ok(out)
+        Ok(spellings.under_asked(out, asked))
     }
 
     async fn supplement_property_values(
@@ -1582,6 +1579,19 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
 
         // Empty `properties` slice = "every property" (lookup wildcard mode).
         // Mirrors sqlite/code_system.rs:1347-1434.
+        // A supplement of a code system that is not case sensitive may
+        // write a code in another case than the caller does: such spellings
+        // are queried too, and what they bring is returned under the code
+        // the caller asked about.
+        let spellings = super::code_case::supplement_spellings(
+            &client,
+            &self.code_case_flags,
+            supplement_urls,
+            codes,
+        )
+        .await?;
+        let asked = codes;
+        let codes = &spellings.with_stored(asked);
         let want_all_props = properties.is_empty();
         let rows = if want_all_props {
             client
@@ -1625,7 +1635,31 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
                 description: None,
             });
         }
-        Ok(out)
+        Ok(spellings.under_asked(out, asked))
+    }
+}
+
+/// The [`SupplementInfo`] of a stored supplement. `case_sensitive` is what
+/// the supplement states (`resource_json->>'caseSensitive'`). Only when it
+/// states something is the code system it supplements read, to tell whether
+/// the two agree ([`SupplementInfo::with_case_sensitivity`]); a supplement
+/// whose code system is not stored has nothing to disagree with.
+async fn supplement_info(
+    client: &tokio_postgres::Client,
+    supplements: &str,
+    supplement_url: &str,
+    supplement_version: Option<&str>,
+    case_sensitive: Option<&str>,
+) -> SupplementInfo {
+    let info = SupplementInfo::from_canonical(supplements, supplement_url, supplement_version);
+    let case_sensitive = match case_sensitive {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => return info,
+    };
+    match super::code_case::supplemented_case_sensitive(client, supplements).await {
+        Some(code_system_states) => info.with_case_sensitivity(case_sensitive, code_system_states),
+        None => info,
     }
 }
 
@@ -1803,28 +1837,6 @@ async fn find_concept_by_system_id(
     })
 }
 
-/// Case-insensitive variant of [`find_concept_by_system_id`]. Only called when
-/// the CodeSystem has `caseSensitive: false`.
-async fn find_concept_by_system_id_ci(
-    client: &tokio_postgres::Client,
-    system_id: &str,
-    code: &str,
-) -> Option<ValidateConcept> {
-    let row = client
-        .query_opt(
-            "SELECT code, display FROM concepts
-             WHERE system_id = $1 AND LOWER(code) = LOWER($2) LIMIT 1",
-            &[&system_id, &code],
-        )
-        .await
-        .ok()
-        .flatten()?;
-    Some(ValidateConcept {
-        code: row.get(0),
-        display: row.get(1),
-    })
-}
-
 /// Look up a concept by CodeSystem URL + literal code. Walks all CS rows that
 /// share `system_url` (handles URLs with multiple stored versions), preferring
 /// the row whose `version` sorts highest.
@@ -1837,33 +1849,6 @@ async fn find_concept_by_url(
         "SELECT c.code, c.display FROM concepts c \
          JOIN code_systems s ON s.id = c.system_id \
          WHERE s.url = $1 AND c.code = $2 \
-         ORDER BY {} LIMIT 1",
-        crate::backends::cs_precedence_order_by("s")
-    );
-    let row = client
-        .query_opt(&sql, &[&system_url, &code])
-        .await
-        .ok()
-        .flatten()?;
-    Some(ValidateConcept {
-        code: row.get(0),
-        display: row.get(1),
-    })
-}
-
-/// Case-insensitive variant of [`find_concept_by_url`]. Only called when the
-/// CodeSystem has `caseSensitive: false` — returns the canonical (stored)
-/// code so the caller can populate `normalized_code` when it differs from
-/// the request.
-async fn find_concept_by_url_ci(
-    client: &tokio_postgres::Client,
-    system_url: &str,
-    code: &str,
-) -> Option<ValidateConcept> {
-    let sql = format!(
-        "SELECT c.code, c.display FROM concepts c \
-         JOIN code_systems s ON s.id = c.system_id \
-         WHERE s.url = $1 AND LOWER(c.code) = LOWER($2) \
          ORDER BY {} LIMIT 1",
         crate::backends::cs_precedence_order_by("s")
     );
@@ -1903,6 +1888,36 @@ async fn find_concept(
     Ok((row.get(0), row.get(1), row.get(2)))
 }
 
+/// [`find_concept`] for a code that may be written in another case than the
+/// code system stores it in.
+///
+/// The code is looked for as written first. Only when that finds nothing and
+/// the code system is not case sensitive is its stored spelling looked up
+/// ([`super::code_case::stored_spelling`]). The last field is that spelling,
+/// `None` when the code is stored as written.
+#[allow(clippy::type_complexity)]
+async fn find_concept_any_case(
+    client: &tokio_postgres::Client,
+    flags: &super::code_case::CaseFlags,
+    system_id: &str,
+    code: &str,
+) -> Result<(i64, Option<String>, Option<String>, Option<String>), HtsError> {
+    match find_concept(client, system_id, code).await {
+        Ok((id, display, definition)) => Ok((id, display, definition, None)),
+        Err(HtsError::NotFound(not_found)) => {
+            match super::code_case::stored_spelling(client, Some(flags), system_id, code).await? {
+                Some(stored) => {
+                    let (id, display, definition) =
+                        find_concept(client, system_id, &stored).await?;
+                    Ok((id, display, definition, Some(stored)))
+                }
+                None => Err(HtsError::NotFound(not_found)),
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
 /// Fetch all properties for a concept.
 async fn fetch_properties(
     client: &tokio_postgres::Client,
@@ -1938,6 +1953,7 @@ async fn fetch_synthesised_properties(
     system_id: &str,
     code: &str,
     stored: &[PropertyValue],
+    requested: &RequestedProperties<'_>,
 ) -> Result<Vec<PropertyValue>, HtsError> {
     let mut out = Vec::new();
 
@@ -1950,18 +1966,22 @@ async fn fetch_synthesised_properties(
         .filter(|p| p.code == "parent")
         .map(|p| p.value.as_str())
         .collect();
-    let parent_rows = client
-        .query(
-            "SELECT h.parent_code, c.display
+    let parent_rows = if !requested.wants("parent") {
+        Vec::new()
+    } else {
+        client
+            .query(
+                "SELECT h.parent_code, c.display
              FROM concept_hierarchy h
              LEFT JOIN concepts c
                     ON c.system_id = h.system_id AND c.code = h.parent_code
              WHERE h.system_id = $1 AND h.child_code = $2
              ORDER BY h.parent_code",
-            &[&system_id, &code],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+                &[&system_id, &code],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+    };
     for row in parent_rows {
         let parent_code: String = row.get(0);
         if stored_parent_codes.contains(parent_code.as_str()) {
@@ -1975,40 +1995,47 @@ async fn fetch_synthesised_properties(
         });
     }
 
-    // Children, but for those the concept states in stored `child`
-    // properties, as for the parents above.
-    let stored_child_codes: std::collections::HashSet<&str> = stored
-        .iter()
-        .filter(|p| p.code == "child")
-        .map(|p| p.value.as_str())
-        .collect();
-    let child_rows = client
-        .query(
-            "SELECT h.child_code, c.display
-             FROM concept_hierarchy h
-             LEFT JOIN concepts c
-                    ON c.system_id = h.system_id AND c.code = h.child_code
-             WHERE h.system_id = $1 AND h.parent_code = $2
-             ORDER BY h.child_code",
-            &[&system_id, &code],
-        )
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-    for row in child_rows {
-        let child_code: String = row.get(0);
-        if stored_child_codes.contains(child_code.as_str()) {
-            continue;
-        }
-        out.push(PropertyValue {
-            code: "child".into(),
-            value_type: "code".into(),
-            value: child_code,
-            description: row.get(1),
-        });
+    // Children, the first ones by code; see
+    // `RequestedProperties::bound_children`. Not those the concept states in
+    // stored `child` properties, as for the parents above.
+    if requested.wants("child") {
+        let stored_child_codes: std::collections::HashSet<&str> = stored
+            .iter()
+            .filter(|p| p.code == "child")
+            .map(|p| p.value.as_str())
+            .collect();
+        let mut children: Vec<PropertyValue> = client
+            .query(
+                "SELECT h.child_code, c.display
+                 FROM concept_hierarchy h
+                 LEFT JOIN concepts c
+                        ON c.system_id = h.system_id AND c.code = h.child_code
+                 WHERE h.system_id = $1 AND h.parent_code = $2
+                 ORDER BY h.child_code
+                 LIMIT $3",
+                &[
+                    &system_id,
+                    &code,
+                    &(crate::backends::MAX_LOOKUP_CHILDREN as i64 + 1),
+                ],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+            .into_iter()
+            .map(|row| PropertyValue {
+                code: "child".into(),
+                value_type: "code".into(),
+                value: row.get(0),
+                description: row.get(1),
+            })
+            .filter(|child| !stored_child_codes.contains(child.value.as_str()))
+            .collect();
+        requested.bound_children(&mut children)?;
+        out.extend(children);
     }
 
     // Inactive flag (only when not already stored explicitly).
-    if !stored.iter().any(|p| p.code == "inactive") {
+    if requested.wants("inactive") && !stored.iter().any(|p| p.code == "inactive") {
         let row = client
             .query_one(
                 "SELECT EXISTS (
@@ -2035,13 +2062,18 @@ async fn fetch_synthesised_properties(
     Ok(out)
 }
 
+/// `(code, language, value)` rows of the parents and children of a concept, by
+/// code.
+type RelatedDesignations = std::collections::HashMap<String, Vec<(String, Option<String>, String)>>;
+
 /// The language-tagged designations of the parents and children of `code`, as
-/// `(code, language, value)` in stored order.
+/// `(code, language, value)` in stored order. Of the children, only the ones a
+/// `$lookup` lists; see `RequestedProperties::bound_children`.
 async fn fetch_related_designations(
     client: &tokio_postgres::Client,
     system_id: &str,
     code: &str,
-) -> Result<Vec<(String, Option<String>, String)>, HtsError> {
+) -> Result<RelatedDesignations, HtsError> {
     let rows = client
         .query(
             "SELECT c.code, d.language, d.value
@@ -2053,17 +2085,29 @@ async fn fetch_related_designations(
                    SELECT parent_code FROM concept_hierarchy
                    WHERE system_id = $1 AND child_code = $2
                    UNION
-                   SELECT child_code FROM concept_hierarchy
-                   WHERE system_id = $1 AND parent_code = $2)
+                   SELECT child_code FROM (
+                       SELECT child_code FROM concept_hierarchy
+                       WHERE system_id = $1 AND parent_code = $2
+                       ORDER BY child_code
+                       LIMIT $3) AS listed)
              ORDER BY d.id",
-            &[&system_id, &code],
+            &[
+                &system_id,
+                &code,
+                &(crate::backends::MAX_LOOKUP_CHILDREN as i64),
+            ],
         )
         .await
         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.get(0), row.get(1), row.get(2)))
-        .collect())
+    let mut by_code = RelatedDesignations::new();
+    for row in rows {
+        let code: String = row.get(0);
+        by_code
+            .entry(code.clone())
+            .or_default()
+            .push((code, row.get(1), row.get(2)));
+    }
+    Ok(by_code)
 }
 
 /// Fetch all designations for a concept.

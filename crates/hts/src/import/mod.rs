@@ -62,9 +62,46 @@ pub(crate) const NATIVE_OWNED_SYSTEMS: [(&str, &str); 11] = [
     (dicom::DICOM_URL, dicom::DICOM_ID),
 ];
 
+/// `CodeSystem.caseSensitive` of the code systems the native importers load,
+/// where their publisher or the reference terminology server states one.
+///
+/// The importers write it into the CodeSystem they create
+/// ([`bundle_builder::build_code_system_resource`]). A row an earlier release
+/// imported has no `caseSensitive`; for it this is the value read (see
+/// `backends::code_case`), so that such a database does not start treating
+/// UCUM, DICOM or the HL7 v2 tables as not case sensitive, which is how a
+/// code system that says nothing is read.
+///
+/// * UCUM: the specification's case sensitive (`c/s`) codes are the FHIR
+///   codes; `mm` and `Mm` are different units.
+/// * DICOM and the HL7 v2 tables: their published CodeSystem resources state
+///   `true`.
+/// * SNOMED CT, LOINC, ICD-10-CM, ICD-9-CM and the NUCC provider taxonomy:
+///   their CodeSystem resources (LOINC's own, and tx.fhir.org's for the
+///   others) state `false`.
+///
+/// RxNorm, NDC, MeSH and the NCI Thesaurus are not listed: no statement was
+/// found for them, and they are read as any code system that states nothing.
+pub(crate) fn known_case_sensitivity(url: &str) -> Option<bool> {
+    const V2_TABLES: &str = "http://terminology.hl7.org/CodeSystem/v2-";
+    if url == ucum::UCUM_URL || url == dicom::DICOM_URL || url.starts_with(V2_TABLES) {
+        return Some(true);
+    }
+    [
+        snomed_rf2::SNOMED_URL,
+        loinc_csv::LOINC_URL,
+        icd10_cm::ICD10CM_URL,
+        icd9_cm::ICD9CM_URL,
+        nucc::NUCC_URL,
+    ]
+    .contains(&url)
+    .then_some(false)
+}
+
 use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 
+pub use crate::backends::concept_closure::ClosureRebuild;
 use crate::error::HtsError;
 
 /// Restricts which translation languages multilingual importers ingest.
@@ -513,7 +550,7 @@ pub trait BundleImportBackend: Send + Sync {
     }
 
     /// Build `concept_closure` for every system that has hierarchy edges but no
-    /// closure rows or a stale one, and return the number of systems rebuilt.
+    /// closure rows or a stale one, and return what came of it.
     ///
     /// A deferred batch ([`Self::import_bundle_deferred`], or a parsed bundle
     /// with [`bundle_parser::ParsedBundle::defer_closure`]) keeps the closure
@@ -531,10 +568,34 @@ pub trait BundleImportBackend: Send + Sync {
     /// and only touches systems whose closure is missing or stale, so a call
     /// on an up-to-date database costs one query.
     ///
-    /// The default returns `Ok(0)`: a backend with no closure table has nothing
+    /// A system refused for the size of its closure does not stop the others.
+    /// Its content is stored, but requests that need its closure are refused
+    /// with [`HtsError::TooCostly`] until it is built or the system is
+    /// replaced. The result tells the systems refused in this call from those
+    /// refused before and not written since.
+    ///
+    /// The default does nothing: a backend with no closure table has nothing
     /// to rebuild.
+    async fn rebuild_closures(&self) -> Result<ClosureRebuild, HtsError> {
+        Ok(ClosureRebuild::default())
+    }
+
+    /// [`Self::rebuild_closures`], returning the number of systems rebuilt.
+    ///
+    /// # Errors
+    ///
+    /// [`HtsError::TooCostly`], after every other system is done, when one was
+    /// refused in this call for the size of its closure.
     async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
-        Ok(0)
+        self.rebuild_closures().await?.into_result()
+    }
+
+    /// Most `concept_closure` rows one code system may take. A write that
+    /// needs more, through import or REST, is refused with
+    /// [`HtsError::TooCostly`]; a REST write has a lower limit of its own on
+    /// top. The default is no limit, for a backend with no closure table.
+    fn max_closure_rows(&self) -> usize {
+        usize::MAX
     }
 
     /// Remove all HTS normalized rows for the resource identified by `resource_url`.

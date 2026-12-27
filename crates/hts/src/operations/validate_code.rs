@@ -19,7 +19,7 @@
 use axum::{
     Json,
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, header},
     response::Response,
 };
 use helios_persistence::tenant::TenantContext;
@@ -1360,7 +1360,10 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
     if resp.inactive == Some(true) {
         let inferred_system = resp.system.clone();
         let lookup_system: Option<&str> = system.or(inferred_system.as_deref());
-        if let (Some(sys), Some(cd)) = (lookup_system, code) {
+        // The code as the code system stores it, when the request wrote it
+        // in another case (#4130).
+        let stored_code = resp.normalized_code.clone();
+        if let (Some(sys), Some(cd)) = (lookup_system, stored_code.as_deref().or(code)) {
             if let Some(specific_status) = lookup_concept_status(backend, ctx, sys, cd).await {
                 // Surface as top-level `status` parameter (e.g. "retired",
                 // "deprecated", "withdrawn"). The IG `batch/batch-validate`
@@ -1661,7 +1664,12 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
     // This runs only when we have a stored CodeSystem (so we can read
     // `CodeSystem.language` and `concept.designation[].language`) and an
     // `expected_display` was supplied (otherwise there is nothing to validate).
-    if let (Some(sys), Some(cs), Some(cd)) = (effective_system, cs_resource.as_ref(), code) {
+    // Designations and concept extensions are read under the code as the
+    // code system stores it, which is not the request's spelling when the
+    // code system is not case sensitive (#4130).
+    let stored_code = resp.normalized_code.clone();
+    let stored_code = stored_code.as_deref().or(code);
+    if let (Some(sys), Some(cs), Some(cd)) = (effective_system, cs_resource.as_ref(), stored_code) {
         apply_language_display_validation(
             backend,
             ctx,
@@ -1682,7 +1690,7 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
     // `structuredefinition-standards-status: deprecated/withdrawn` on the
     // concept itself or on any of its designations, and emit the IG
     // `extensions/validate-code-inactive` warnings.
-    if let (Some(sys), Some(cd)) = (effective_system, code) {
+    if let (Some(sys), Some(cd)) = (effective_system, stored_code) {
         apply_concept_extension_status(
             backend,
             ctx,
@@ -2030,6 +2038,7 @@ async fn resolve_supplements<B: TerminologyBackend>(
                 )));
             }
         }
+        info.usable()?;
         out.push(info);
     }
     Ok(out)
@@ -2137,12 +2146,13 @@ async fn rescue_via_supplements<B: TerminologyBackend>(
     if display_matches_supplement(backend, ctx, supplements, system_url, code, expected).await {
         resp.result = true;
         resp.message = None;
-        // Drop the structured issues too — the backend emitted an
-        // `invalid-display` error that is no longer applicable now that the
-        // supplement has supplied a matching designation. Without this the
-        // build_validate_response final_result computation would still see
-        // an error-severity issue and force result=false.
-        resp.issues.clear();
+        // Drop the backend's `invalid-display` error too: it no longer
+        // applies now that the supplement has supplied a matching
+        // designation, and build_validate_response would still see an
+        // error-severity issue and force result=false. What else the
+        // backend said about the code (that it was written in another case,
+        // #4130) stays.
+        resp.issues.retain(|i| i.tx_code != "invalid-display");
     }
 }
 
@@ -2542,14 +2552,10 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
     // Reject malformed BCP-47 `displayLanguage` early — IG
     // `display/validation-wrong-de-en-bad` and the language2 group expect a
     // 4xx OperationOutcome with `code=processing` and the
-    // INVALID_DISPLAY_NAME message-id.  We use a sentinel-prefixed
-    // `VsInvalid` error so the handler can render the correct shape.
+    // INVALID_DISPLAY_NAME message-id.
     if let Some(ref lang) = display_language {
         if !is_well_formed_display_language(lang) {
-            return Err(HtsError::VsInvalid(format!(
-                "{}{lang}",
-                INVALID_DISPLAY_LANGUAGE_PREFIX
-            )));
+            return Err(HtsError::invalid_display_language(lang));
         }
     }
     // ── Path 1: bare `code` parameter (requires CodeSystem URL as `url` or IG
@@ -3291,13 +3297,10 @@ pub async fn validate_code_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = super::params::take_parameter_array(body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => match invalid_display_language_response(&e) {
-            Some(resp) => Ok(resp),
-            None => Err(e),
-        },
-    }
+    Ok(fhir_respond(
+        process_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 /// GET /CodeSystem/$validate-code?url=...&code=...
@@ -3311,13 +3314,10 @@ pub async fn get_validate_code_handler<B: TerminologyBackend>(
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let mut params = query_params_to_fhir_params(pairs);
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => match invalid_display_language_response(&e) {
-            Some(resp) => Ok(resp),
-            None => Err(e),
-        },
-    }
+    Ok(fhir_respond(
+        process_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 // ── ValueSet/$validate-code ────────────────────────────────────────────────────
@@ -4559,7 +4559,10 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
         };
         let bare = raw.split('|').next().unwrap_or(raw);
         match backend.supplement_target(ctx, bare).await? {
-            Some(info) => out.push(info),
+            Some(info) => {
+                info.usable()?;
+                out.push(info)
+            }
             None => {
                 return Err(HtsError::NotFound(format!(
                     "Required supplement not found: {bare}"
@@ -4625,6 +4628,29 @@ impl InlineExpansion {
             .iter()
             .find(|(s, _)| system.is_none_or(|system| s == system))
             .map(|&(_, index)| &self.contains[index])
+    }
+
+    /// The entries whose code is `code` in another case (ASCII letters
+    /// only), in `system` when one is given, one per code system and
+    /// spelling. Only looked at for a code that [`Self::find`] did not find:
+    /// it reads the whole expansion.
+    fn other_spellings(&self, system: Option<&str>, code: &str) -> Vec<&ExpansionContains> {
+        if !code.bytes().any(|b| b.is_ascii_alphabetic()) {
+            return Vec::new();
+        }
+        let mut found: Vec<&ExpansionContains> = Vec::new();
+        for entry in &self.contains {
+            if entry.code != code
+                && entry.code.eq_ignore_ascii_case(code)
+                && system.is_none_or(|system| entry.system == system)
+                && !found
+                    .iter()
+                    .any(|f| f.system == entry.system && f.code == entry.code)
+            {
+                found.push(entry);
+            }
+        }
+        found
     }
 }
 
@@ -4732,7 +4758,7 @@ impl InlineValueSet {
                     Err(
                         e @ (HtsError::StorageError(_) | HtsError::Internal(_) | HtsError::Busy(_)),
                     ) => Err(e),
-                    Err(e) => Ok(Err(e)),
+                    Err(e) => Ok(Err(super::expand::without_unknown_version_marker(e))),
                 }
             })
             .await?
@@ -4973,7 +4999,50 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
     {
         // Membership check: match by (system, code) when system is supplied,
         // else by code alone (and infer the system from the matched entry).
-        let matched = expansion.find(in_system.as_deref(), &in_code);
+        let mut matched = expansion.find(in_system.as_deref(), &in_code);
+        if matched.is_none() {
+            // A code system that is not case sensitive has the code in any
+            // case (#4130): an entry that is the code in another spelling
+            // counts when its code system says the two are one code. That is
+            // the code system's answer for the code as the request writes it.
+            // One question per code system, whatever the number of
+            // spellings the value set lists.
+            let candidates = expansion.other_spellings(in_system.as_deref(), &in_code);
+            let mut asked_systems: Vec<&str> = Vec::new();
+            for candidate in &candidates {
+                if asked_systems.contains(&candidate.system.as_str()) {
+                    continue;
+                }
+                asked_systems.push(&candidate.system);
+                let asked = ValidateCodeRequest {
+                    selected_value_set_id: None,
+                    url: None,
+                    value_set_version: None,
+                    system: Some(candidate.system.clone()),
+                    code: in_code.clone(),
+                    version: None,
+                    display: None,
+                    date: None,
+                    include_abstract: None,
+                    input_form: None,
+                    lenient_display_validation: None,
+                    default_value_set_versions: std::collections::HashMap::new(),
+                };
+                let stored = CodeSystemOperations::validate_code(state.backend(), &ctx, asked)
+                    .await
+                    .ok()
+                    .and_then(|found| found.normalized_code);
+                matched = stored.and_then(|stored| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|c| c.system == candidate.system && c.code == stored)
+                });
+                if matched.is_some() {
+                    break;
+                }
+            }
+        }
 
         let resolved_system: Option<String> = matched
             .map(|c| c.system.clone())
@@ -5044,12 +5113,15 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 state.backend(),
                 &ctx,
                 &concept.system,
-                std::slice::from_ref(&in_code),
+                std::slice::from_ref(&concept.code),
             )
             .await
             .ok()
             .unwrap_or_default();
-            let is_inactive = flags_map.get(&in_code).map(|f| f.inactive).unwrap_or(false)
+            let is_inactive = flags_map
+                .get(&concept.code)
+                .map(|f| f.inactive)
+                .unwrap_or(false)
                 || (answered_from_stored && concept.inactive == Some(true));
             if is_inactive {
                 cs_resp.inactive = Some(true);
@@ -5608,10 +5680,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
     // `display/validation-wrong-de-en-bad` expects 4xx + INVALID_DISPLAY_NAME.
     if let Some(ref lang) = display_language {
         if !is_well_formed_display_language(lang) {
-            return Err(HtsError::VsInvalid(format!(
-                "{}{lang}",
-                INVALID_DISPLAY_LANGUAGE_PREFIX
-            )));
+            return Err(HtsError::invalid_display_language(lang));
         }
     }
     // VS-implied displayLanguage: the IG `validation/simple-coding-bad-language-vs`
@@ -7473,13 +7542,6 @@ const NO_CODE_SYSTEM_FOR_CODE: &str = "Unable to find the code system to validat
 const NO_CODE_FOR_VALUE_SET: &str = "Unable to find code to validate \
      (looked for coding | codeableConcept | code+system | code+inferSystem in parameters)";
 
-/// Sentinel marker prepended to a [`HtsError::VsInvalid`] when a
-/// validate-code request fails because `displayLanguage` is not a
-/// well-formed BCP-47 language tag. Picked up by
-/// [`invalid_display_language_response`] to format the IG-spec
-/// OperationOutcome shape (`code=processing`, `INVALID_DISPLAY_NAME`).
-const INVALID_DISPLAY_LANGUAGE_PREFIX: &str = "__INVALID_DISPLAY_LANGUAGE__:";
-
 /// Returns `true` when `lang` is a syntactically plausible BCP-47 tag, OR a
 /// comma-separated list of such tags (e.g. `de,it,zh` or `en, en-AU`).
 ///
@@ -7515,97 +7577,6 @@ fn is_well_formed_display_language(lang: &str) -> bool {
     is_single_tag_well_formed(lang)
 }
 
-/// If `err` carries the `__INVALID_DISPLAY_LANGUAGE__` sentinel, format the
-/// 4xx OperationOutcome the IG `display/validation-wrong-de-en-bad` and
-/// language2 fixtures expect.  Returns `None` when `err` is unrelated.
-fn invalid_display_language_response(err: &HtsError) -> Option<Response> {
-    use axum::response::IntoResponse;
-    invalid_display_language_outcome(err).map(|(status, body)| (status, Json(body)).into_response())
-}
-
-/// The status and body of [`invalid_display_language_response`].
-fn invalid_display_language_outcome(err: &HtsError) -> Option<(StatusCode, Value)> {
-    let HtsError::VsInvalid(msg) = err else {
-        return None;
-    };
-    let lang = msg.strip_prefix(INVALID_DISPLAY_LANGUAGE_PREFIX)?;
-    let body = json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "extension": [{
-                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
-                "valueString": "INVALID_DISPLAY_NAME"
-            }],
-            "severity": "error",
-            "code": "processing",
-            "details": {
-                "coding": [{
-                    "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
-                    "code": "invalid-display"
-                }],
-                "text": format!("Invalid displayLanguage: '{lang}'"),
-            }
-        }]
-    });
-    Some((StatusCode::BAD_REQUEST, body))
-}
-
-/// The OperationOutcome `CodeSystem/$validate-code` answers when it fails
-/// with `err`, and the status it answers it with.
-pub(crate) fn cs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
-    invalid_display_language_outcome(err)
-        .unwrap_or_else(|| (err.status_code(), err.operation_outcome()))
-}
-
-/// The OperationOutcome `ValueSet/$validate-code` answers when it fails with
-/// `err`, and the status it answers it with.
-pub(crate) fn vs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
-    invalid_display_language_outcome(err)
-        .or_else(|| vs_cyclic_validate_outcome(err))
-        .unwrap_or_else(|| (err.status_code(), err.operation_outcome()))
-}
-
-/// Build a `code: "processing"` cycle-detection OperationOutcome for
-/// validate-code paths so they match the IG `big/big-circle-validate` shape
-/// (the same fixture used by `$expand`'s cyclic_reference_response, but
-/// reachable via VS-validate-code as well).  Returns `None` when `err` is
-/// not a cycle so the caller falls through to the generic [`HtsError`]
-/// [`IntoResponse`] path.
-fn vs_cyclic_validate_response(err: &HtsError) -> Option<Response> {
-    use axum::response::IntoResponse;
-    vs_cyclic_validate_outcome(err).map(|(status, body)| (status, Json(body)).into_response())
-}
-
-/// The status and body of [`vs_cyclic_validate_response`].
-fn vs_cyclic_validate_outcome(err: &HtsError) -> Option<(StatusCode, Value)> {
-    let HtsError::VsInvalid(msg) = err else {
-        return None;
-    };
-    if !msg.starts_with("Cyclic reference detected when excluding ") {
-        return None;
-    }
-    let body = json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "extension": [{
-                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
-                "valueString": "VALUESET_CIRCULAR_REFERENCE"
-            }],
-            "severity": "error",
-            "code": "processing",
-            "details": {
-                "coding": [{
-                    "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
-                    "code": "vs-invalid"
-                }],
-                "text": msg
-            },
-            "diagnostics": msg
-        }]
-    });
-    Some((StatusCode::UNPROCESSABLE_ENTITY, body))
-}
-
 /// POST /ValueSet/$validate-code
 pub async fn vs_validate_code_handler<B: TerminologyBackend>(
     State(state): State<AppState<B>>,
@@ -7617,18 +7588,10 @@ pub async fn vs_validate_code_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = super::params::take_parameter_array(body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_vs_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => {
-            if let Some(resp) = invalid_display_language_response(&e) {
-                return Ok(resp);
-            }
-            match vs_cyclic_validate_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
-        }
-    }
+    Ok(fhir_respond(
+        process_vs_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 /// GET /ValueSet/$validate-code?url=...&code=...
@@ -7642,18 +7605,10 @@ pub async fn get_vs_validate_code_handler<B: TerminologyBackend>(
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let mut params = query_params_to_fhir_params(pairs);
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_vs_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => {
-            if let Some(resp) = invalid_display_language_response(&e) {
-                return Ok(resp);
-            }
-            match vs_cyclic_validate_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
-        }
-    }
+    Ok(fhir_respond(
+        process_vs_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 // ── Instance-level: /ValueSet/{id}/$validate-code ─────────────────────────────
