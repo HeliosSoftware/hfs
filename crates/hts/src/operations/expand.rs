@@ -2789,6 +2789,17 @@ async fn process_expand_inner<B: TerminologyBackend>(
     let probe_has_filter = req.filter.is_some();
     let probe_count = req.count;
     let unrestricted_retry = (!value_set_known && !active_only).then(|| req.clone());
+    // A text filter with languages asked for may have to be searched in
+    // another language than the code system's own (below). Not where the
+    // caller asked for a tree: the matches are returned as a list.
+    let tree_asked_for = hierarchical_param == Some(true) || exclude_nested == Some(false);
+    let asked_languages: Vec<String> = if req.filter.is_some() && !tree_asked_for {
+        crate::language::requested_languages(find_str_param(&params, "displayLanguage").as_deref())
+            .tags
+    } else {
+        Vec::new()
+    };
+    let language_search = (!asked_languages.is_empty()).then(|| req.clone());
     // A value set the backend resolves by URL may declare `system-version`
     // defaults on its compose, which is only seen once it is read (below).
     let declared_versions_retry = (!value_set_known).then(|| req.clone());
@@ -3160,6 +3171,37 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 .map(|s| s.supplement_url().to_string()),
         )
         .collect();
+
+    // ── Text filter in the language asked for ────────────────────────────────
+    // The backend matched the filter against the code and the display of
+    // the code system. Where the request asks for a language that the codes
+    // have and that is not the code system's own, the designations in that
+    // language are what is searched: the value set is expanded without the
+    // filter and searched here, and that answer replaces the backend's.
+    if let (Some(mut all), Some(needle)) = (language_search, filter.as_deref()) {
+        if !super::language_search::own_language_is_asked_for(&asked_languages, &cs_lang_by_url) {
+            if let Some(vs) = source_vs.as_ref() {
+                all.active_only = all.active_only || compose_excludes_inactive(Some(vs));
+                add_system_version_defaults(declared_system_versions(vs), &mut all);
+            }
+            let found = super::language_search::search(
+                state.backend(),
+                &ctx,
+                all,
+                needle,
+                &asked_languages,
+                &cs_lang_by_url,
+                &bare_supplement_urls,
+            )
+            .await;
+            if let Some(found) = found {
+                resp.contains = found.contains;
+                resp.total = Some(found.total);
+                populate_concept_flags(state.backend(), &ctx, &mut resp.contains).await;
+                used_global_supplements.extend(found.supplements);
+            }
+        }
+    }
 
     // ── Populate designations (only if explicitly requested) ─────────────────
     let include_designations = params

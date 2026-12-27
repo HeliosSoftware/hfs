@@ -486,6 +486,7 @@ as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 | Code systems looked up to infer the system of a code | 64 | `ValueSet/$validate-code` with `inferSystem=true` and no `system`, over the value set and the value sets it imports, stored ones included. Code systems the request supplies are not counted |
 | Codes of a value set definition that are checked against their code system | 5,000, in 16 code system versions; 10 are reported | `ValueSet/$expand`, `ValueSet/$validate-code`. Not a refusal: the rest is not checked, so an unknown code beyond it is not reported. A code system with more than 16 reserved code spaces is not checked |
 | `valueset-expansion-parameter` extensions of one compose, and supplements one value set asks for | 64, and 32 | `ValueSet/$expand`, `ValueSet/$validate-code`. Not a refusal: the rest are ignored |
+| Codes whose designations are read for a text `filter` in a language that is not the code system's own | 10,000, or `HTS_MAX_EXPANSION_SIZE` if that is less | `ValueSet/$expand`. Not a refusal: a larger value set is searched in the code system's own language |
 | Size of the expansion written | 64 MiB | `ValueSet/$expand`, whether it is computed or taken from the expansion a ValueSet carries. Measured as compact JSON |
 | Matches | 1000 per request | `ConceptMap/$translate`, after the maps of weaker authority are left out and before the target scope is applied. Pass `url` or `targetSystem` to narrow the request; a target scope does not |
 | Mappings read | 50,000 per code | `ConceptMap/$translate`, before the maps of weaker authority are left out. Pass `url` to narrow the request; `targetSystem` does not |
@@ -1462,6 +1463,23 @@ caller did not give:
   `ValueSet/$validate-code`.
 
 At most 64 such extensions of one compose are read.
+
+#### Text `filter` in the language asked for
+
+A text `filter` is matched against the code and the display of the code
+system. When the request asks for a language (`displayLanguage` or
+`Accept-Language`) that the codes of the value set have designations in, and
+that is not the code system's own language, the filter is matched against the
+designations in that language instead, those of the supplements in use
+included; a supplement that made a match is reported as `used-supplement`.
+The first language of the request that the codes have is the one searched.
+
+The matches are then returned as a flat list, and `expansion.total` counts
+them. A request that asks for a tree (`hierarchical=true` or
+`excludeNested=false`) is matched in the
+code system's own language, as is a value set with more codes than
+`HTS_MAX_EXPANSION_SIZE` or 10,000, whichever is less: searching another
+language reads the whole value set and the designations of its codes.
 
 #### Filters on `notSelectable`, `status`, `inactive` and `deprecated`
 

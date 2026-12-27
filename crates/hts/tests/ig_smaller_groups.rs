@@ -1122,6 +1122,8 @@ async fn assert_unknown_codes_in_a_definition_are_reported(app: App) {
     );
 }
 
+// ── text filter, in the language asked for ───────────────────────────────────
+
 fn expansion_parameters<'a>(response: &'a Value, name: &str) -> Vec<&'a Value> {
     response["expansion"]["parameter"]
         .as_array()
@@ -1135,6 +1137,124 @@ fn expansion_parameters<'a>(response: &'a Value, name: &str) -> Vec<&'a Value> {
                 .map(|(_, value)| value)
         })
         .collect()
+}
+
+/// A text filter is matched against the designations in the language the
+/// request asks for, where the codes have that language, and against the
+/// designations of the supplements in use; with no language asked for, in
+/// the code system's own language.
+async fn assert_text_filter_searches_the_language_asked_for(app: App) {
+    let system = "http://example.org/4132/search/cs";
+    let all = "http://example.org/4132/search/all";
+    let listed = "http://example.org/4132/search/listed";
+    let below = "http://example.org/4132/search/below";
+    let french = "http://example.org/4132/search/fr";
+    let mut concepts = code_system(
+        system,
+        "1",
+        json!([
+            {"code": "sum", "display": "Summary",
+             "designation": [{"language": "de", "value": "Zusammenfassung"}]},
+            {"code": "exch", "display": "Data Exchange",
+             "designation": [{"language": "de", "value": "Datenaustausch"}],
+             "concept": [{"code": "exch1", "display": "Data Exchange One"}]},
+            {"code": "list", "display": "Subject List"}
+        ]),
+    );
+    concepts["language"] = json!("en");
+    concepts["hierarchyMeaning"] = json!("is-a");
+    app.import(bundle(&[
+        concepts,
+        json!({"resourceType": "CodeSystem", "url": french, "version": "1",
+               "status": "active", "content": "supplement", "supplements": system,
+               "concept": [{"code": "sum",
+                            "designation": [{"language": "fr", "value": "Sommaire"}]}]}),
+        json!({"resourceType": "ValueSet", "url": all, "version": "1", "status": "active",
+               "compose": {"include": [{"system": system}]}}),
+        enumerating(listed, system, &["sum", "exch"]),
+        json!({"resourceType": "ValueSet", "url": below, "version": "1", "status": "active",
+               "compose": {"include": [{"system": system, "filter": [
+                   {"property": "concept", "op": "is-a", "value": "exch"}]}]}}),
+    ]))
+    .await;
+    let search = |url: &'static str, text: &'static str, extra: Value| {
+        let mut entries = vec![
+            json!({"name": "url", "valueUri": url}),
+            json!({"name": "filter", "valueString": text}),
+        ];
+        entries.extend(extra.as_array().expect("array").iter().cloned());
+        app.post_ok("/ValueSet/$expand", parameters(Value::Array(entries)))
+    };
+    let german = || json!([{"name": "displayLanguage", "valueCode": "de"}]);
+
+    // The German designation matches when German is asked for, in a value
+    // set of the whole code system, one that lists the code and one with a
+    // filter; the display shown is the German one.
+    for (url, text, code, display) in [
+        (all, "zusammenfassung", "sum", "Zusammenfassung"),
+        (listed, "datenaustausch", "exch", "Datenaustausch"),
+        (below, "datenaustausch", "exch", "Datenaustausch"),
+    ] {
+        let response = search(url, text, german()).await;
+        assert_eq!(expanded_codes(&response), [code], "{url}: {response}");
+        assert_eq!(
+            response["expansion"]["contains"][0]["display"], display,
+            "{url}: {response}"
+        );
+        assert_eq!(response["expansion"]["total"], 1, "{url}: {response}");
+    }
+    // Not when no language is asked for, nor when English is.
+    for extra in [
+        json!([]),
+        json!([{"name": "displayLanguage", "valueCode": "en"}]),
+    ] {
+        let response = search(all, "zusammenfassung", extra).await;
+        assert!(expanded_codes(&response).is_empty(), "{response}");
+    }
+    // German is searched, so the English display is not.
+    let response = search(all, "subject", german()).await;
+    assert!(expanded_codes(&response).is_empty(), "{response}");
+    let response = search(all, "subject", json!([])).await;
+    assert_eq!(expanded_codes(&response), ["list"], "{response}");
+    // A language no code has: the code system's own is searched.
+    let dutch = json!([{"name": "displayLanguage", "valueCode": "nl"}]);
+    let response = search(all, "subject", dutch).await;
+    assert_eq!(expanded_codes(&response), ["list"], "{response}");
+
+    // The designations of a supplement in use are searched in its language.
+    let with_supplement = |language: Option<&str>| {
+        let mut extra = vec![json!({"name": "useSupplement", "valueCanonical": french})];
+        extra.extend(language.map(|l| json!({"name": "displayLanguage", "valueCode": l})));
+        Value::Array(extra)
+    };
+    let response = search(all, "sommaire", with_supplement(Some("fr"))).await;
+    assert_eq!(expanded_codes(&response), ["sum"], "{response}");
+    assert_eq!(
+        expansion_parameters(&response, "used-supplement"),
+        [&json!(format!("{french}|1"))],
+        "{response}"
+    );
+    let response = search(all, "sommaire", with_supplement(None)).await;
+    assert!(expanded_codes(&response).is_empty(), "{response}");
+    // Without the supplement there is no French to search.
+    let response = search(
+        all,
+        "sommaire",
+        json!([{"name": "displayLanguage", "valueCode": "fr"}]),
+    )
+    .await;
+    assert!(expanded_codes(&response).is_empty(), "{response}");
+
+    // The matches are counted and paged as an expansion is.
+    let response = search(
+        all,
+        "a",
+        json!([{"name": "displayLanguage", "valueCode": "de"},
+               {"name": "count", "valueInteger": 1}, {"name": "offset", "valueInteger": 1}]),
+    )
+    .await;
+    assert_eq!(expanded_codes(&response), ["exch"], "{response}");
+    assert_eq!(response["expansion"]["total"], 2, "{response}");
 }
 
 // ── expansion parameters a value set declares on its compose ────────────────
@@ -1316,5 +1436,6 @@ on_both_stores! {
     assert_unknown_system_is_not_guessed_around => unknown_system_is_not_guessed_around_sqlite, unknown_system_is_not_guessed_around_postgres;
     assert_infer_system_lookups_are_bounded => infer_system_lookups_are_bounded_sqlite, infer_system_lookups_are_bounded_postgres;
     assert_unknown_codes_in_a_definition_are_reported => unknown_codes_in_a_definition_are_reported_sqlite, unknown_codes_in_a_definition_are_reported_postgres;
+    assert_text_filter_searches_the_language_asked_for => text_filter_searches_the_language_asked_for_sqlite, text_filter_searches_the_language_asked_for_postgres;
     assert_compose_expansion_parameters_apply => compose_expansion_parameters_apply_sqlite, compose_expansion_parameters_apply_postgres;
 }
