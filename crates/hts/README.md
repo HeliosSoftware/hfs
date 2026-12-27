@@ -1200,7 +1200,7 @@ What a client sees, on a code system that is not case sensitive:
 | `$expand` | a `compose` may write enumerated concepts, `exclude` concepts and the value of a `concept` filter (`is-a`, `descendent-of`, `is-not-a`, `generalizes`, `child-of`, `descendent-leaf`, `=`, `!=`, `in`, `not-in`) in any case. The expansion has the code as the code system writes it, once, however often and in however many spellings the compose lists it |
 | implicit value sets | `<code system>?fhir_vs=isa/<code>` is one value set whatever the case of `<code>`, for `$expand` and `$validate-code` |
 | `$closure` | a concept that has no ancestors under the spelling sent is looked up in its other spellings; the table and the answer then hold the code as the code system writes it |
-| supplements | a supplement may write a code in another case than the code system and than the request; its designations and properties are found either way |
+| supplements | a supplement may write a code in another case than the code system and than the request; its designations and properties are found either way. An entry belongs to the one concept its code means in the code system (the rule above), so where the code system stores `m` and `M`, an entry written `M` is about `M` only, and where it stores `pH` and `PH`, an entry written `ph` is about neither |
 
 The values of other properties stay case sensitive (`inactive = TRUE` selects
 nothing, see below), and so do codes of a case sensitive code system: a value
