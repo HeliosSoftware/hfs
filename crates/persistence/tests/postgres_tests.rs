@@ -15227,6 +15227,100 @@ mod postgres_integration {
         isolated_reindex_backend_with_max_connections(5).await
     }
 
+    /// #4163: the composite row limit of one resource is the backend's setting
+    /// (`HFS_PG_MAX_COMPOSITE_ROWS`), on the direct write and inside a
+    /// transaction. On a database of its own with the schema initialised, so
+    /// the rows are the denormalized ones production writes.
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn postgres_4163_composite_row_limit_is_the_backends_setting() {
+        use helios_persistence::core::{BundleEntry, BundleMethod, BundleProvider};
+
+        fn observation(codings: usize) -> serde_json::Value {
+            let concept = |prefix: &str| {
+                json!({"coding": (0..codings)
+                    .map(|n| json!({"system": "http://example.org/4163", "code": format!("{prefix}{n}")}))
+                    .collect::<Vec<_>>()})
+            };
+            json!({
+                "resourceType": "Observation",
+                "status": "final",
+                "code": concept("c"),
+                "valueCodeableConcept": concept("v"),
+            })
+        }
+        async fn composite_rows(backend: &PostgresBackend, tenant: &TenantContext) -> i64 {
+            backend
+                .get_client()
+                .await
+                .unwrap()
+                .query_one(
+                    "SELECT count(*) FROM search_index
+                     WHERE tenant_id = $1 AND param_name LIKE '%code-value-concept'",
+                    &[&tenant.tenant_id().as_str()],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        }
+
+        // 40 x 40 codings are 1,600 rows for each of `code-value-concept` and
+        // `combo-code-value-concept`: under the default limit, over 1,024.
+        let default_backend = hfs1407_backend(false).await;
+        let tenant = create_tenant("composite-limit-4163");
+        default_backend
+            .create(&tenant, "Observation", observation(40), FhirVersion::R4)
+            .await
+            .unwrap();
+        assert_eq!(composite_rows(&default_backend, &tenant).await, 3_200);
+
+        let limited = hfs1407_backend(false)
+            .await
+            .with_max_composite_rows(1_024)
+            .unwrap();
+        limited
+            .create(&tenant, "Observation", observation(40), FhirVersion::R4)
+            .await
+            .unwrap();
+        assert_eq!(
+            composite_rows(&limited, &tenant).await,
+            0,
+            "a group past the backend's limit is not written by create"
+        );
+        limited
+            .process_transaction(
+                &tenant,
+                vec![BundleEntry {
+                    method: BundleMethod::Post,
+                    url: "Observation".to_string(),
+                    resource: Some(observation(40)),
+                    ..Default::default()
+                }],
+                FhirVersion::R4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            composite_rows(&limited, &tenant).await,
+            0,
+            "nor by a transaction"
+        );
+        // 32 x 32 is 1,024 rows: one of the two parameters fits the limit.
+        limited
+            .create(&tenant, "Observation", observation(32), FhirVersion::R4)
+            .await
+            .unwrap();
+        assert_eq!(composite_rows(&limited, &tenant).await, 1_024);
+
+        assert!(
+            hfs1407_backend(false)
+                .await
+                .with_max_composite_rows(1_023)
+                .is_err(),
+            "a limit under the floor is refused"
+        );
+    }
+
     /// UUID databases keep layout marker changes out of the shared backend's
     /// OnceLock. A fresh handle reads Legacy after the marker is written.
     pub(super) async fn hfs1407_backend(legacy: bool) -> PostgresBackend {

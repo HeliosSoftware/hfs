@@ -1327,7 +1327,7 @@ jobs:
           # above and are read back here as plain environment variables.
           set -uo pipefail
           # es_drain_gate, capture_backend_stats, write_import_completeness,
-          # write_mongo_txn_errors, write_search_counts,
+          # write_search_counts,
           # write_containers_state, inspect_running and
           # check_leg_containers_alive (issue #1475's ES/Mongo/composite
           # per-suite instrumentation) live in suite-lib.sh, sourced here so
@@ -1693,11 +1693,9 @@ jobs:
             SUITE_WALL=$(( $(date +%s) - SUITE_START ))
             probe_host end "$SUITE"
 
-            # write_import_completeness() and write_mongo_txn_errors() (F1a /
-            # F8) moved to .github/scripts/fhir-bench/suite-lib.sh, sourced
-            # above.
+            # write_import_completeness() (F1a) moved to
+            # .github/scripts/fhir-bench/suite-lib.sh, sourced above.
             write_import_completeness "$SUITE"
-            write_mongo_txn_errors "$SUITE"
 
             # Attribute this suite's time. `wall` is the suite's own elapsed
             # seconds; `pg_exec_total_s` is everything Postgres executed during
@@ -2165,8 +2163,14 @@ jobs:
               # http_req_failed is a k6 Rate metric: the fraction lives in `value`,
               # NOT `rate` (which only exists on Counter metrics like http_reqs).
               err = m.get('http_req_failed', {}).get('value', 0) * 100
-              err_fmt = f"**{err:.1f}%**" if err > 1 else f"{err:.1f}%"
               chk = m.get('checks', {})
+              if suite == "import":
+                  # Failed Bundles / Bundles: http_req_failed also counts the corpus GET
+                  # beside every Bundle POST, so it reads about half (#1898).
+                  n = chk.get('passes', 0) + chk.get('fails', 0)
+                  if n:
+                      err = 100.0 * chk.get('fails', 0) / n
+              err_fmt = f"**{err:.1f}%**" if err > 1 else f"{err:.1f}%"
               chk_fmt = f"{chk.get('passes', 0):,}/{chk.get('fails', 0):,}"
               if chk.get('fails', 0) > 0:
                   chk_fmt = f"**{chk_fmt}**"
