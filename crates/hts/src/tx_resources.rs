@@ -58,3 +58,30 @@ impl<'a> TxValueSets<'a> {
         .copied()
     }
 }
+
+/// The `tx-resource` ValueSet that a reference to `url` resolves to, read
+/// straight from the request parameters: the one [`TxValueSets::get`] picks.
+/// With a `version`, the first ValueSet of exactly that version; without
+/// one, the highest version, and the first on a tie.
+pub(crate) fn tx_value_set_in_params<'a>(
+    params: &'a [Value],
+    url: &str,
+    version: Option<&str>,
+) -> Option<&'a Value> {
+    let mut candidates = params
+        .iter()
+        .filter(|p| p["name"].as_str() == Some("tx-resource"))
+        .filter_map(|p| p.get("resource"))
+        .filter(|r| {
+            r["resourceType"].as_str() == Some("ValueSet") && r["url"].as_str() == Some(url)
+        });
+    match version {
+        Some(version) => candidates.find(|r| r["version"].as_str() == Some(version)),
+        None => candidates.reduce(|best, r| {
+            let higher = r["version"]
+                .as_str()
+                .is_some_and(|v| v > best["version"].as_str().unwrap_or(""));
+            if higher { r } else { best }
+        }),
+    }
+}

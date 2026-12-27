@@ -162,6 +162,7 @@ subtrees (`is-a`, `descendent-of`, `<< X`, `< X`).
 | `NotFound` | 404 | `not-found` |
 | `NotSupported` | 501 | `not-supported` |
 | `InvalidRequest` | 400 | `invalid` |
+| `VersionError` | 400 | `exception` |
 | `VsInvalid` | 400 | `invalid` |
 | `Conflict` | 409 | `conflict` |
 | `PreconditionFailed` | 412 | `conflict` |
@@ -194,6 +195,22 @@ render both.
 Critical UI rule: for `$validate-code` and `$translate`, "not valid /
 no match" is **HTTP 200** with `result=false`; only surface it as an error
 when transport status is 4xx/5xx.
+
+For `$validate-code`, content that cannot be validated is an outcome too, not
+a transport error: a `coding` with no code and a `codeableConcept` with no
+usable coding answer **200** with `result=false` and a `warning` issue. A
+request that cannot be acted on is **400**: a bare `code` against a value set
+needs `system` or `inferSystem=true`, and a bare `code` against code systems
+needs `url` or `system`. `VersionError` is two different versions of one code
+system in `system-version` or `force-system-version` (`$validate-code` and
+`$expand`). An answer with `result=false` may carry `x-caused-by-unknown-system`
+(the code could not be checked: show "could not be validated", not "invalid")
+or `x-unknown-system`; both can repeat. A `codeableConcept` may carry at
+most 100 codings: more is **422** `too-costly` (`TooCostly`), for a batch
+entry on that entry alone. The CodeableConcepts of one `$batch-validate-code`
+or batch Bundle may carry 5,000 codings between them: more refuses the whole
+request with **422**, so a UI that fans out should send smaller batches. See "What cannot be validated, and
+unknown code systems" in `crates/hts/README.md`.
 
 ## 5. Auth gaps the UI must handle
 

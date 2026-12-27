@@ -21,6 +21,7 @@ use crate::backends::hierarchy::ConceptKey;
 use crate::ecl;
 use crate::error::HtsError;
 use crate::traits::ValueSetOperations;
+use crate::tx_resources::TxValueSets;
 use crate::types::{
     ExpandRequest, ExpandResponse, ExpansionContains, ResourceSearchQuery, ValidateCodeRequest,
     ValidateCodeResponse,
@@ -916,6 +917,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 sysv,
                                 defvs,
                                 contained_ref,
+                                &[],
                                 budget,
                             )
                             .await?;
@@ -942,6 +944,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             &req.system_version_defaults,
                             &req.default_value_set_versions,
                             &contained_vec,
+                            &req.tx_resources,
                             budget,
                         )
                         .await?,
@@ -1120,6 +1123,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             .await
         };
 
+        // `system|version` of the clauses that pin a code system version
+        // nobody has loaded.
+        let mut unknown_cs_versions: Vec<String> = Vec::new();
         let (all_codes, compose_json_for_version): (Arc<Vec<ExpansionContains>>, Option<String>) =
             match resolution {
                 Ok((vs_id, compose_json)) => {
@@ -1206,35 +1212,39 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                     slot
                                 }
                             };
-                            let empty: HashMap<String, String> = HashMap::new();
-                            let codes = match compute_expansion(
+                            let (codes, unknown) = match compute_expansion_for_validation(
                                 &client,
                                 compose_json.as_deref(),
-                                &empty,
-                                &empty,
                                 &req.default_value_set_versions,
                                 budget,
                             )
                             .await
                             {
-                                Ok(c) => c,
+                                Ok(found) => found,
                                 Err(HtsError::NotFound(msg))
                                     if msg.starts_with("__UNKNOWN_CS_VERSION_EXP__:") =>
                                 {
-                                    Vec::new()
+                                    (Vec::new(), Vec::new())
                                 }
                                 Err(e) => return Err(e),
                             };
-                            if !multi_version && !has_vs_pin {
+                            // A set with a clause that could not be read is
+                            // not the whole set: it is not kept.
+                            if !multi_version && !has_vs_pin && unknown.is_empty() {
                                 populate_cache(&mut client, &vs_id, &codes).await?;
                             }
+                            unknown_cs_versions = unknown;
                             codes
                         } else {
                             budget.charge_request(cached.len())?;
                             cached
                         };
                         let codes = Arc::new(codes);
-                        budget.keep_stored(stored_key, &codes);
+                        // Nor for the other items of the request: each of them has
+                        // to report the versions that are missing.
+                        if unknown_cs_versions.is_empty() {
+                            budget.keep_stored(stored_key, &codes);
+                        }
                         codes
                     };
                     (codes, saved)
@@ -1412,103 +1422,6 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 Err(e) => return Err(e),
             };
 
-        // Version mismatch detection: verify the caller's version (when
-        // supplied) against stored CS versions and the VS include pin. Also
-        // fires when the caller supplies no version but the VS pins a version
-        // that doesn't exist in the DB. Skipped on the `?fhir_vs` short-circuit
-        // paths above (those already `return`ed).
-        //
-        // Location strings depend on which FHIR input form was used (mirrors
-        // `sqlite/value_set.rs:1747-1754`). Tx-ecosystem fixtures pin the
-        // location/expression to "system" / "version" for bare `code` input,
-        // "CodeableConcept.coding[0].*" for CodeableConcept, and "Coding.*"
-        // otherwise.
-        let (version_loc, system_loc) = match req.input_form.as_deref() {
-            Some("code") => ("version", "system"),
-            Some("codeableConcept") => (
-                "CodeableConcept.coding[0].version",
-                "CodeableConcept.coding[0].system",
-            ),
-            _ => ("Coding.version", "Coding.system"),
-        };
-        let vs_version_for_mismatch = selected_vs_version.clone();
-        let mismatch = if let Some(system) = req.system.as_deref() {
-            // Short-circuit when the system itself isn't loaded — caller-facing
-            // unknown-system messaging is handled elsewhere.
-            if !code_system_exists_inline(&client, system).await {
-                None
-            } else if let Some(req_ver) = req
-                .version
-                .as_deref()
-                .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
-            {
-                detect_cs_version_mismatch(
-                    &client,
-                    system,
-                    req_ver,
-                    compose_json_for_version.as_deref(),
-                    vs_version_for_mismatch.as_deref(),
-                    version_loc,
-                    system_loc,
-                )
-                .await
-            } else if req.version.is_none() {
-                // Caller supplied no version → check whether the VS include
-                // pins a version that doesn't exist in the DB.
-                detect_vs_pin_unknown(
-                    &client,
-                    system,
-                    compose_json_for_version.as_deref(),
-                    system_loc,
-                )
-                .await
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if let Some((issues, caused_by, echo_version)) = mismatch {
-            let mut texts: Vec<&str> = issues
-                .iter()
-                .filter(|i| i.severity == "error")
-                .map(|i| i.text.as_str())
-                .collect();
-            texts.sort_unstable();
-            let message = texts.join("; ");
-            // Echo the code's display from the underlying CS even when the
-            // requested version is wrong — tx-ecosystem fixtures expect the
-            // \`display\` parameter on mismatch responses (the concept itself
-            // is still discoverable, only the version is unknown).
-            let system_unwrapped = req.system.clone().unwrap();
-            let sql = format!(
-                "SELECT c.display FROM concepts c \
-                 JOIN code_systems s ON s.id = c.system_id \
-                 WHERE s.url = $1 AND c.code = $2 \
-                 ORDER BY {} LIMIT 1",
-                crate::backends::cs_precedence_order_by("s")
-            );
-            let display = client
-                .query_opt(&sql, &[&system_unwrapped, &req.code])
-                .await
-                .ok()
-                .flatten()
-                .and_then(|r| r.get::<_, Option<String>>(0));
-            return Ok(ValidateCodeResponse {
-                result: false,
-                message: Some(message),
-                display,
-                system: Some(system_unwrapped),
-                cs_version: echo_version,
-                inactive: None,
-                issues,
-                caused_by_unknown_system: caused_by,
-                concept_status: None,
-                normalized_code: None,
-            });
-        }
-
         // Search the expansion for the requested code.
         // TODO: parity — overload pattern (same (system, code) at multiple
         // pinned versions), version-pin candidate selection, inferSystem
@@ -1654,6 +1567,17 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 .map(|c| (*c).clone());
             if let Some(c) = exact_clone {
                 Some(c)
+            } else if candidates.len() == 1
+                && include_pins_version(
+                    compose_json_for_version.as_deref(),
+                    &candidates[0].system,
+                    req_v,
+                )
+            {
+                // The value set includes this very version and does not have
+                // the code in it (an exclude that names the version took it
+                // out): the same code in another version is another member.
+                None
             } else if candidates.len() == 1 {
                 let single = candidates.into_iter().next().cloned();
                 let code_at_req = if let Some(c) = single.as_ref() {
@@ -1704,6 +1628,136 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             }
         };
 
+        // Version mismatch detection: verify the caller's version (when
+        // supplied) against stored CS versions and the VS include pin. Also
+        // fires when the caller supplies no version but the VS pins a version
+        // that doesn't exist in the DB. Skipped on the `?fhir_vs` short-circuit
+        // paths above (those already `return`ed).
+        //
+        // Location strings depend on which FHIR input form was used (mirrors
+        // `sqlite/value_set.rs:1747-1754`). Tx-ecosystem fixtures pin the
+        // location/expression to "system" / "version" for bare `code` input,
+        // "CodeableConcept.coding[0].*" for CodeableConcept, and "Coding.*"
+        // otherwise.
+        let (version_loc, system_loc) = match req.input_form.as_deref() {
+            Some("code") => ("version", "system"),
+            Some("codeableConcept") => (
+                "CodeableConcept.coding[0].version",
+                "CodeableConcept.coding[0].system",
+            ),
+            _ => ("Coding.version", "Coding.system"),
+        };
+        let vs_version_for_mismatch = selected_vs_version.clone();
+        let mismatch = if let Some(system) = req.system.as_deref() {
+            // Short-circuit when the system itself isn't loaded — caller-facing
+            // unknown-system messaging is handled elsewhere.
+            if !code_system_exists_inline(&client, system).await {
+                None
+            } else if let Some(req_ver) = req
+                .version
+                .as_deref()
+                .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
+            {
+                detect_cs_version_mismatch(
+                    &client,
+                    system,
+                    req_ver,
+                    compose_json_for_version.as_deref(),
+                    vs_version_for_mismatch.as_deref(),
+                    version_loc,
+                    system_loc,
+                )
+                .await
+            } else if req.version.is_none() {
+                // Caller supplied no version → check whether the VS include
+                // pins a version that doesn't exist in the DB.
+                detect_vs_pin_unknown(
+                    &client,
+                    system,
+                    &req.code,
+                    compose_json_for_version.as_deref(),
+                    &unknown_cs_versions,
+                    found.is_some(),
+                    system_loc,
+                )
+                .await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((issues, caused_by, echo_version)) = mismatch {
+            let mut texts: Vec<&str> = issues
+                .iter()
+                .filter(|i| i.severity == "error")
+                .map(|i| i.text.as_str())
+                .collect();
+            texts.sort_unstable();
+            let message = texts.join("; ");
+            // Echo the code's display from the underlying CS even when the
+            // requested version is wrong — tx-ecosystem fixtures expect the
+            // `display` parameter on mismatch responses (the concept itself
+            // is still discoverable, only the version is unknown).
+            let system_unwrapped = req.system.clone().unwrap();
+            let sql = format!(
+                "SELECT c.display FROM concepts c \
+                 JOIN code_systems s ON s.id = c.system_id \
+                 WHERE s.url = $1 AND c.code = $2 \
+                 ORDER BY {} LIMIT 1",
+                crate::backends::cs_precedence_order_by("s")
+            );
+            // The display of the code as the value set has it comes first:
+            // it is the one of the version the value set uses.
+            // Then the one of the version the caller names, then the one of
+            // the default version. A caller that names no version gets here
+            // only when the value set pins a version nobody has loaded: no
+            // version was used, so there is no display to show.
+            let display = match (
+                found.as_ref().and_then(|c| c.display.clone()),
+                req_ver_exact,
+            ) {
+                (Some(display), _) => Some(display),
+                (None, _) if req.version.is_none() => None,
+                (None, exact) => {
+                    let at_version = match exact {
+                        Some(version) => {
+                            pg_lookup_cs_display(
+                                &client,
+                                &system_unwrapped,
+                                Some(version),
+                                &req.code,
+                            )
+                            .await
+                        }
+                        None => None,
+                    };
+                    match at_version {
+                        Some(display) => Some(display),
+                        None => client
+                            .query_opt(&sql, &[&system_unwrapped, &req.code])
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|r| r.get::<_, Option<String>>(0)),
+                    }
+                }
+            };
+            return Ok(ValidateCodeResponse {
+                result: false,
+                message: Some(message),
+                display,
+                system: Some(system_unwrapped),
+                cs_version: echo_version,
+                inactive: None,
+                issues,
+                caused_by_unknown_system: caused_by,
+                concept_status: None,
+                normalized_code: None,
+            });
+        }
+
         // When compose.inactive=false the VS excludes inactive concepts.
         // The expansion may have been computed without applying this filter
         // (the cache path doesn't honour it), so apply it here: when the
@@ -1736,6 +1790,23 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // is inactive.
         let left_out_as_inactive = in_value_set_definition && found.is_none();
 
+        // When the caller names an exact version, the display is the one of
+        // that version of the code system: the expansion may have been made
+        // from another one (a wildcard include resolved to the latest).
+        // Mirrors the SQLite backend.
+        let found = match (found, req_ver_exact) {
+            (Some(mut concept), Some(ver)) => {
+                let system = req.system.as_deref().unwrap_or(concept.system.as_str());
+                if let Some(display) =
+                    pg_lookup_cs_display(&client, system, Some(ver), &req.code).await
+                {
+                    concept.display = Some(display);
+                }
+                Some(concept)
+            }
+            (found, _) => found,
+        };
+
         let system_for_msg: Option<String> = req
             .system
             .clone()
@@ -1765,11 +1836,24 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         } else {
             false
         };
+        // A caller that names no version is asked about the version the
+        // value set takes its codes of that system from, when that is one
+        // version (a value set that only imports one pinned to it, say).
+        let implied_version: Option<String> = match (req.system.as_deref(), &req.version) {
+            (Some(s), None) if found.is_none() => {
+                crate::backends::single_version_in_value_set(&all_codes, s)
+            }
+            _ => None,
+        };
         let code_unknown_in_cs_at_version = if found.is_none() {
             match (req.system.as_deref(), req.version.as_deref()) {
                 (Some(s), Some(v)) if !v.contains(".x") && v != "x" => {
                     !is_code_in_cs_at_version(&client, s, v, &req.code).await
                 }
+                (Some(s), None) => match implied_version.as_deref() {
+                    Some(v) => !is_code_in_cs_at_version(&client, s, v, &req.code).await,
+                    None => false,
+                },
                 _ => false,
             }
         } else {
@@ -1800,7 +1884,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         .filter(|v| !v.contains(".x") && *v != "x")
                         .map(str::to_string);
                     let from_found = found.as_ref().and_then(|c| c.version.clone());
-                    match from_req.or(from_found) {
+                    match from_req.or(from_found).or_else(|| implied_version.clone()) {
                         Some(v) => Some(v),
                         None => cs_version_for_msg(&client, s).await,
                     }
@@ -2159,6 +2243,7 @@ async fn compute_expansion(
         system_version_defaults,
         default_value_set_versions,
         &[],
+        &[],
         budget,
     )
     .await
@@ -2170,6 +2255,7 @@ async fn compute_expansion(
 /// have the full inline VS body in hand (the `expand` inline-VS branch and
 /// the `validate_code` inline-VS branch when forwarding to the inline
 /// validator). Mirrors the SQLite `InlineResolutionContext` / Cluster 5c.
+#[allow(clippy::too_many_arguments)]
 async fn compute_expansion_with_contained(
     client: &tokio_postgres::Client,
     compose_json: Option<&str>,
@@ -2177,6 +2263,7 @@ async fn compute_expansion_with_contained(
     system_version_defaults: &HashMap<String, String>,
     default_value_set_versions: &HashMap<String, String>,
     contained: &[serde_json::Value],
+    tx_resources: &[serde_json::Value],
     budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     budget.ensure_request_rows_left()?;
@@ -2185,6 +2272,32 @@ async fn compute_expansion_with_contained(
     for (id, value_set) in contained_value_sets(contained) {
         if value_set.get("compose").is_some() {
             contained_by_id.entry(id).or_insert(value_set);
+        }
+    }
+    // The `tx-resource` ValueSets go into the same index under their
+    // canonical: `url|version`, and `url` for the highest version (as
+    // `TxValueSets` picks it). An id is never a canonical, so the two do not
+    // collide. A reference is looked up here before the store, as on SQLite.
+    let tx_value_sets = TxValueSets::new(tx_resources);
+    let versioned: Vec<(String, &serde_json::Value)> = tx_resources
+        .iter()
+        .filter(|r| r["resourceType"].as_str() == Some("ValueSet"))
+        .filter_map(|r| {
+            let (url, version) = (r["url"].as_str()?, r["version"].as_str()?);
+            let value_set = tx_value_sets.get(url, Some(version))?;
+            Some((format!("{url}|{version}"), value_set))
+        })
+        .collect();
+    for (canonical, value_set) in &versioned {
+        contained_by_id
+            .entry(canonical.as_str())
+            .or_insert(*value_set);
+    }
+    for r in tx_resources {
+        if let Some(url) = r["url"].as_str() {
+            if let Some(value_set) = tx_value_sets.get(url, None) {
+                contained_by_id.entry(url).or_insert(value_set);
+            }
         }
     }
     compute_expansion_inner(
@@ -2201,6 +2314,37 @@ async fn compute_expansion_with_contained(
     .await
 }
 
+/// The codes a stored compose selects, for validating a code against it, and
+/// the `system|version` of every clause whose pinned code system version
+/// nobody has loaded. Such a clause selects nothing here; see
+/// [`ExpansionWalk::unknown_cs_versions`].
+async fn compute_expansion_for_validation(
+    client: &tokio_postgres::Client,
+    compose_json: Option<&str>,
+    default_value_set_versions: &HashMap<String, String>,
+    budget: &RowBudget,
+) -> Result<(Vec<ExpansionContains>, Vec<String>), HtsError> {
+    budget.ensure_request_rows_left()?;
+    let none: HashMap<String, String> = HashMap::new();
+    let mut walk = ExpansionWalk {
+        unknown_cs_versions: Some(Vec::new()),
+        ..Default::default()
+    };
+    let codes = compute_expansion_inner(
+        client,
+        compose_json,
+        &none,
+        &none,
+        default_value_set_versions,
+        &HashMap::new(),
+        0,
+        &mut walk,
+        budget,
+    )
+    .await?;
+    Ok((codes, walk.unknown_cs_versions.unwrap_or_default()))
+}
+
 /// State of one walk down the `valueSet[]` references of a compose.
 #[derive(Default)]
 struct ExpansionWalk {
@@ -2209,6 +2353,12 @@ struct ExpansionWalk {
     /// Codes gathered so far, reused ones included. The rows read are counted
     /// apart, by the [`RowBudget`] of the evaluation.
     work: ExpansionBudget,
+    /// `Some` while a code is being validated: a clause that pins a code
+    /// system version nobody has loaded then contributes no codes and adds
+    /// its `system|version` here, instead of failing the whole walk as it
+    /// does for `$expand`. The clauses of a compose are a union, so the
+    /// other clauses can still answer.
+    unknown_cs_versions: Option<Vec<String>>,
 }
 
 /// Recursive worker for `compute_expansion`. `depth` and `walk` thread
@@ -2446,6 +2596,14 @@ async fn compute_expansion_inner_body(
                         .map(|r| r.get::<_, bool>(0))
                         .unwrap_or(false);
                     if any_row {
+                        if let Some(unknown) = walk.unknown_cs_versions.as_mut() {
+                            let canonical = format!("{system_url}|{inc_ver}");
+                            if !unknown.contains(&canonical) {
+                                unknown.push(canonical);
+                            }
+                            budget.charge(0)?;
+                            continue;
+                        }
                         let all_versions = cs_all_stored_versions(client, system_url).await;
                         let valid_str = format_valid_versions_msg(&all_versions);
                         let text = format!(
@@ -3031,6 +3189,31 @@ async fn pg_resolve_vs_reference(
         .clone()
         .or_else(|| default_value_set_versions.get(bare_url).cloned());
     let pin_was_explicit = ref_version.is_some() || effective_version.is_some();
+
+    // A ValueSet the request supplies as a `tx-resource` comes before the
+    // store. A version must match exactly.
+    let tx_key = match effective_version.as_deref() {
+        Some(version) => format!("{bare_url}|{version}"),
+        None => bare_url.to_owned(),
+    };
+    let tx_compose = contained
+        .get(tx_key.as_str())
+        .and_then(|r| r.get("compose"))
+        .map(|c| c.to_string());
+    if let Some(compose) = tx_compose {
+        return compute_expansion_inner(
+            client,
+            Some(&compose),
+            force_system_versions,
+            system_version_defaults,
+            default_value_set_versions,
+            contained,
+            depth + 1,
+            walk,
+            budget,
+        )
+        .await;
+    }
 
     match resolve_value_set_versioned(client, bare_url, effective_version.as_deref(), None).await {
         Ok((_ref_vs_id, ref_compose)) => {
@@ -4981,6 +5164,13 @@ fn vs_pinned_include_version(compose_json: &str, system_url: &str) -> Option<Opt
     None
 }
 
+/// `true` when a `compose.include[]` of `system_url` pins exactly `version`.
+fn include_pins_version(compose_json: Option<&str>, system_url: &str, version: &str) -> bool {
+    compose_json
+        .and_then(|compose| vs_all_pinned_include_versions(compose, system_url))
+        .is_some_and(|pins| pins.iter().any(|pin| pin.as_deref() == Some(version)))
+}
+
 /// Returns *all* `compose.include[].version` entries that target `system_url`.
 /// Used to detect the "overload" pattern where one VS includes multiple
 /// versions of the same CodeSystem — in that case a request whose version
@@ -5352,25 +5542,50 @@ pub(super) async fn detect_cs_version_mismatch(
     None // No mismatch detected
 }
 
-/// When the caller provides **no** version, check whether the VS include pins
-/// a version that doesn't exist in the DB.  Emits `UNKNOWN_CODESYSTEM_VERSION`
-/// (with `x-caused-by-unknown-system`) when the pin can't be resolved.
+/// When the caller provides **no** version, check whether the value set
+/// pins a version of `system_url` that nobody has loaded.
 ///
-/// Returns `None` when there is no issue (versionless include, pin resolves
-/// OK, or no VS compose context).
+/// The clauses of a compose are a union, so a code another clause selects
+/// (`found`) is in the value set whatever the unreadable clause would have
+/// said, and there is nothing to report. Otherwise whether the code is in the
+/// value set cannot be said: `UNKNOWN_CODESYSTEM_VERSION`, once for each
+/// version and not once for each clause, with the first as
+/// `x-caused-by-unknown-system`. A code the code system does not have at all
+/// is reported too (`Unknown_Code_in_Version`).
+///
+/// `unknown_pins` are the `system|version` pairs the walk over the compose
+/// met, imports included. When the walk did not run, the first clause of the
+/// compose that names the system is checked instead.
+///
+/// Returns `None` when there is no issue. Mirrors the SQLite function of the
+/// same name.
 async fn detect_vs_pin_unknown(
     client: &tokio_postgres::Client,
     system_url: &str,
+    code: &str,
     compose_json: Option<&str>,
+    unknown_pins: &[String],
+    found: bool,
     system_loc: &str,
 ) -> Option<(
     Vec<crate::types::ValidationIssue>,
     Option<String>,
     Option<String>,
 )> {
-    let inc_ver = compose_json
-        .and_then(|cj| vs_pinned_include_version(cj, system_url))
-        .and_then(|pin| pin)?; // only when the include has an explicit version
+    let mut versions: Vec<String> = unknown_pins
+        .iter()
+        .filter_map(|canonical| canonical.rsplit_once('|'))
+        .filter(|(system, _)| *system == system_url)
+        .map(|(_, version)| version.to_string())
+        .collect();
+    if versions.is_empty() {
+        let inc_ver = compose_json
+            .and_then(|cj| vs_pinned_include_version(cj, system_url))
+            .and_then(|pin| pin)?; // only when the include has an explicit version
+        versions.push(inc_ver);
+    } else if found {
+        return None;
+    }
 
     // Build candidates for resolution
     let sql = format!(
@@ -5387,30 +5602,41 @@ async fn detect_vs_pin_unknown(
         return None;
     }
 
-    // If the pin resolves to a stored version, there is no issue.
-    if resolve_ver_against_candidates(&candidates, &inc_ver).is_some() {
-        return None;
-    }
+    // A pin that resolves to a stored version is no issue.
+    versions.retain(|version| resolve_ver_against_candidates(&candidates, version).is_none());
+    let first = versions.first()?.clone();
 
-    // Pin doesn't exist → report it as unknown.
     let all_versions = cs_all_stored_versions(client, system_url).await;
     let valid_str = format_valid_versions_msg(&all_versions);
-    let error_text = format!(
-        "A definition for CodeSystem '{system_url}' version '{inc_ver}' could not be found, \
-         so the code cannot be validated. Valid versions: {valid_str}"
-    );
-    let issues = vec![crate::types::ValidationIssue {
-        severity: "error".into(),
-        fhir_code: "not-found".into(),
-        tx_code: "not-found".into(),
-        text: error_text,
-        expression: Some(system_loc.into()),
-        location: Some(system_loc.into()),
-        message_id: Some("UNKNOWN_CODESYSTEM_VERSION".into()),
-    }];
-    let caused_by = Some(format!("{system_url}|{inc_ver}"));
-    // Echo the highest stored version when pin doesn't exist.
+    let mut issues: Vec<crate::types::ValidationIssue> = versions
+        .iter()
+        .map(|version| crate::types::ValidationIssue {
+            severity: "error".into(),
+            fhir_code: "not-found".into(),
+            tx_code: "not-found".into(),
+            text: format!(
+                "A definition for CodeSystem '{system_url}' version '{version}' could not be \
+                 found, so the code cannot be validated. Valid versions: {valid_str}"
+            ),
+            expression: Some(system_loc.into()),
+            location: Some(system_loc.into()),
+            message_id: Some("UNKNOWN_CODESYSTEM_VERSION".into()),
+        })
+        .collect();
+    // The version shown when the pin doesn't exist: the default one.
     let echo_version = candidates.iter().find_map(|(_, v)| v.clone());
+    if !found && !is_code_in_cs(client, system_url, code).await {
+        issues.insert(
+            0,
+            crate::backends::unknown_code_issue(
+                system_url,
+                code,
+                echo_version.as_deref(),
+                system_loc,
+            ),
+        );
+    }
+    let caused_by = Some(format!("{system_url}|{first}"));
     Some((issues, caused_by, echo_version))
 }
 

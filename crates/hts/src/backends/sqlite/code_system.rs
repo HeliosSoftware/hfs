@@ -472,6 +472,72 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             ) {
                 Ok((id, _, version)) => (id, version),
                 Err(HtsError::NotFound(_)) => {
+                    // The code system is stored, but not in the version asked
+                    // for: `UNKNOWN_CODESYSTEM_VERSION` and the canonical that
+                    // could not be used, as on PostgreSQL. A code system that
+                    // is not stored at all falls through.
+                    let (version_loc, system_loc) = match req.input_form.as_deref() {
+                        Some("code") => ("version", "system"),
+                        Some("codeableConcept") => (
+                            "CodeableConcept.coding[0].version",
+                            "CodeableConcept.coding[0].system",
+                        ),
+                        _ => ("Coding.version", "Coding.system"),
+                    };
+                    let exact_version = req
+                        .version
+                        .as_deref()
+                        .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x");
+                    if let Some((issues, caused_by, echo_version)) =
+                        exact_version.and_then(|version| {
+                            super::value_set::detect_cs_version_mismatch(
+                                &conn,
+                                &system,
+                                version,
+                                None,
+                                None,
+                                version_loc,
+                                system_loc,
+                            )
+                        })
+                    {
+                        // The display the code has in the version the server
+                        // would use: only the version is wrong.
+                        let sql = format!(
+                            "SELECT c.display FROM concepts c \
+                             JOIN code_systems s ON s.id = c.system_id \
+                             WHERE s.url = ?1 AND c.code = ?2 \
+                             ORDER BY {} LIMIT 1",
+                            crate::backends::cs_precedence_order_by("s")
+                        );
+                        let display = conn
+                            .query_row(&sql, rusqlite::params![system, req.code], |row| {
+                                row.get::<_, Option<String>>(0)
+                            })
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .flatten();
+                        let mut texts: Vec<&str> = issues
+                            .iter()
+                            .filter(|i| i.severity == "error")
+                            .map(|i| i.text.as_str())
+                            .collect();
+                        texts.sort_unstable();
+                        let message = texts.join("; ");
+                        return Ok(ValidateCodeResponse {
+                            result: false,
+                            message: Some(message),
+                            display,
+                            system: Some(system.clone()),
+                            cs_version: echo_version,
+                            inactive: None,
+                            issues,
+                            caused_by_unknown_system: caused_by,
+                            concept_status: None,
+                            normalized_code: None,
+                        });
+                    }
                     let text = format!(
                         "A definition for CodeSystem {system} could not be found, so the code cannot be validated"
                     );

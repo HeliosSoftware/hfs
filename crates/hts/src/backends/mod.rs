@@ -377,6 +377,57 @@ pub(crate) fn truncate_url_for_probe(u: &str) -> String {
     }
 }
 
+/// The version of `system_url` a value set takes its codes from, when it
+/// takes them all from one version: the version a code of that system is
+/// looked up in when the caller names none. `None` when the value set has
+/// codes of several versions of the system, or none with a version.
+pub(crate) fn single_version_in_value_set(
+    codes: &[crate::types::ExpansionContains],
+    system_url: &str,
+) -> Option<String> {
+    let mut versions = codes
+        .iter()
+        .filter(|c| c.system == system_url)
+        .map(|c| c.version.as_deref());
+    let first = versions.next()??;
+    versions
+        .all(|version| version == Some(first))
+        .then(|| first.to_string())
+}
+
+/// The `Unknown_Code_in_Version` issue of a `$validate-code` answer: the code
+/// system (at `version`, when it has one) does not have the code.
+///
+/// `system_location` is where the answer points for the system of the code
+/// (`system`, `Coding.system`, `CodeableConcept.coding[0].system`); the issue
+/// points at the code next to it.
+pub(crate) fn unknown_code_issue(
+    system_url: &str,
+    code: &str,
+    version: Option<&str>,
+    system_location: &str,
+) -> crate::types::ValidationIssue {
+    let text = match version {
+        Some(version) => {
+            format!("Unknown code '{code}' in the CodeSystem '{system_url}' version '{version}'")
+        }
+        None => format!("Unknown code '{code}' in the CodeSystem '{system_url}'"),
+    };
+    let code_location = match system_location.strip_suffix("system") {
+        Some(prefix) => format!("{prefix}code"),
+        None => "code".to_string(),
+    };
+    crate::types::ValidationIssue {
+        severity: "error".into(),
+        fhir_code: "code-invalid".into(),
+        tx_code: "invalid-code".into(),
+        text,
+        expression: Some(code_location),
+        location: None,
+        message_id: Some("Unknown_Code_in_Version".into()),
+    }
+}
+
 #[cfg(test)]
 mod precedence_tests {
     use super::*;

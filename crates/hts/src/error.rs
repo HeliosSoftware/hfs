@@ -24,6 +24,7 @@
 //! | [`Busy`] | 503 | `throttled` | `throttled` |
 //! | [`UnknownModifier`] | 422 | `business-rule` | `vs-invalid` (ValueSet modifier extension) or none |
 //! | [`StoredExpansionRefused`] | 400 | `not-supported` | `vs-invalid` |
+//! | [`VersionError`] | 400 | `exception` | `version-error` |
 //!
 //! [`NotFound`]: HtsError::NotFound
 //! [`Gone`]: HtsError::Gone
@@ -40,6 +41,7 @@
 //! [`Busy`]: HtsError::Busy
 //! [`UnknownModifier`]: HtsError::UnknownModifier
 //! [`StoredExpansionRefused`]: HtsError::StoredExpansionRefused
+//! [`VersionError`]: HtsError::VersionError
 
 use axum::{
     Json,
@@ -156,6 +158,22 @@ pub enum HtsError {
         /// The text of the issue.
         message: String,
     },
+
+    /// The code system versions the request asks for cannot be honoured: two
+    /// different versions of one code system named as its default
+    /// (`system-version`) or as its override (`force-system-version`), or an
+    /// expansion made from a version that `check-system-version` does not
+    /// allow. Maps to HTTP 400 with FHIR issue code `exception`, a
+    /// `tx-issue-type=version-error` coding and `message_id` as the
+    /// `operationoutcome-message-id` extension.
+    #[error("{message}")]
+    VersionError {
+        /// The message id of the tx-ecosystem IG (`SYSTEM_VERSION_MULTIPLE_*`,
+        /// `VALUESET_VERSION_CHECK`).
+        message_id: &'static str,
+        /// The text of the issue.
+        message: String,
+    },
 }
 
 /// The text a response carries in place of the message of an
@@ -192,7 +210,8 @@ impl HtsError {
             | HtsError::TooCostly(msg)
             | HtsError::Busy(msg)
             | HtsError::UnknownModifier(_, msg) => msg,
-            HtsError::StoredExpansionRefused { message, .. } => message,
+            HtsError::StoredExpansionRefused { message, .. }
+            | HtsError::VersionError { message, .. } => message,
         }
     }
 
@@ -265,7 +284,8 @@ impl HtsError {
             | HtsError::ParameterNotSupported(_)
             | HtsError::InvalidData(_)
             | HtsError::VsInvalid(_)
-            | HtsError::StoredExpansionRefused { .. } => StatusCode::BAD_REQUEST,
+            | HtsError::StoredExpansionRefused { .. }
+            | HtsError::VersionError { .. } => StatusCode::BAD_REQUEST,
             HtsError::Internal(_) | HtsError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             HtsError::Conflict(_) => StatusCode::CONFLICT,
             HtsError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
@@ -338,6 +358,31 @@ impl HtsError {
             });
         }
 
+        if let HtsError::VersionError {
+            message_id,
+            message,
+        } = self
+        {
+            return json!({
+                "resourceType": "OperationOutcome",
+                "issue": [{
+                    "extension": [{
+                        "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                        "valueString": message_id,
+                    }],
+                    "severity": "error",
+                    "code": "exception",
+                    "details": {
+                        "coding": [{
+                            "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                            "code": "version-error",
+                        }],
+                        "text": message,
+                    },
+                }]
+            });
+        }
+
         let diagnostics = self.client_message();
 
         // (FHIR-issue-code, tx-issue-type)
@@ -359,7 +404,8 @@ impl HtsError {
             HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => ("conflict", "conflict"),
             HtsError::TooCostly(_)
             | HtsError::UnknownModifier(..)
-            | HtsError::StoredExpansionRefused { .. } => {
+            | HtsError::StoredExpansionRefused { .. }
+            | HtsError::VersionError { .. } => {
                 unreachable!("handled above")
             }
             HtsError::Busy(_) => ("throttled", "throttled"),
