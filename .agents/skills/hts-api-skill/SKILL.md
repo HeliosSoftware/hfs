@@ -164,7 +164,8 @@ which returns the whole tree.
 | `Conflict` | 409 | `conflict` |
 | `PreconditionFailed` | 412 | `conflict` |
 | `TooCostly` | 422 | `too-costly` |
-| `UnknownModifier` | 422 | `business-rule` |
+| `UnknownModifier` | 422 | `business-rule` (`invalid` for a supplement with the URL of its code system) |
+| `CircularReference` | 422 | `processing` |
 | `Internal` | 500 | `exception` |
 | `StorageError` | 500 | `exception` |
 
@@ -179,7 +180,18 @@ package imported) is a 409 `Conflict` whose diagnostics say to publish a new
 package version; an editor should show it as "read-only package content", not
 as a transient failure. `DELETE` of package content is allowed.
 
-Cyclic ValueSet reference → 422 (grouped with `TooCostly`); invalid display
+A CodeSystem supplement whose `supplements` is its own `url` makes every
+operation on that URL a 422 with code `invalid`, tx-issue-type `version-error`
+and message id `CODESYSTEM_CS_SUPP_SAME_URL`; `details.text` names the
+supplement to correct or delete. A UI should show it on the code system, not
+as a failed request to retry.
+
+Cyclic ValueSet reference → 422 `processing` with tx-issue-type `vs-invalid`,
+message id `VALUESET_CIRCULAR_REFERENCE` and the chain of references in
+`details.text`, from `$expand` and `ValueSet/$validate-code` on both backends
+(`CircularReference`). A 422 `too-costly` carries a `too-costly` tx-issue-type
+coding in `details.coding` as well. An invalid `regex` filter is a 400
+`vs-invalid` whose text starts `The regex '<pattern>' is not valid`. Invalid display
 language, ValueSet-version checks, and unknown CodeSystem-version issues →
 400 (grouped with `InvalidRequest`).
 

@@ -173,7 +173,7 @@ Standard `HtsError` → HTTP mapping applies to most 4xx/5xx responses.
 | 412 | `PreconditionFailed` — `If-Match` mismatch |
 | 413 | Body over `HTS_MAX_BODY_SIZE` (post-decompression) |
 | 415 | Unsupported request encoding or media type |
-| 422 | `TooCostly` (expansion), cyclic reference |
+| 422 | `TooCostly` (expansion), `CircularReference` (value sets that import each other), `UnknownModifier` (incl. a supplement with the URL of its code system) |
 | 500 | `Internal` / `StorageError` |
 | 501 | `NotSupported` (e.g. `$lookup` with `expression`) |
 
