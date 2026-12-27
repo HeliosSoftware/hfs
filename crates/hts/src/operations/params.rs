@@ -583,6 +583,56 @@ pub fn ensure_codeable_concept_within_limit(params: &[Value]) -> Result<(), HtsE
     Ok(())
 }
 
+/// Most codings the CodeableConcepts of one request may carry between them:
+/// over all the `validation` entries of a `$batch-validate-code`, or all the
+/// `$validate-code` entries of a batch Bundle.
+///
+/// [`MAX_CODEABLE_CONCEPT_CODINGS`] bounds one CodeableConcept; this bounds a
+/// request that spreads its codings over many entries. It leaves room for
+/// 1,000 entries of five codings each, or 50 CodeableConcepts of the most
+/// codings one may carry. Entries that carry a `code` or a `coding` do not
+/// count: each is answered in about the size it was asked in.
+pub const MAX_REQUEST_CODEABLE_CONCEPT_CODINGS: usize = 5_000;
+
+/// The codings of the CodeableConcepts in `params`, counted in place.
+pub fn codeable_concept_codings_in(params: &[Value]) -> usize {
+    params
+        .iter()
+        .filter(|param| {
+            matches!(
+                param.get("name").and_then(Value::as_str),
+                Some("codeableConcept" | "valueCodeableConcept")
+            )
+        })
+        .map(codeable_concept_coding_count)
+        .sum()
+}
+
+/// Refuse a request whose entries carry more than
+/// [`MAX_REQUEST_CODEABLE_CONCEPT_CODINGS`] codings in CodeableConcepts.
+/// `entries` yields the parameters of each entry; nothing is copied. Call it
+/// before the first entry is processed.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::TooCostly`].
+pub fn ensure_request_codings_within_limit<'a>(
+    entries: impl IntoIterator<Item = &'a [Value]>,
+) -> Result<(), HtsError> {
+    let mut codings = 0usize;
+    for entry in entries {
+        codings = codings.saturating_add(codeable_concept_codings_in(entry));
+        if codings > MAX_REQUEST_CODEABLE_CONCEPT_CODINGS {
+            return Err(HtsError::TooCostly(format!(
+                "The CodeableConcepts of the request carry more than \
+                 {MAX_REQUEST_CODEABLE_CONCEPT_CODINGS} codings between them, the maximum for \
+                 one request; split the request"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// How many codings the CodeableConcept of `param` carries, without copying
 /// it: `valueCodeableConcept`, a `resource` of type CodeableConcept, or
 /// `part`s named `coding`.

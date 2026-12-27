@@ -204,7 +204,9 @@ system in `system-version` or `force-system-version` (`$validate-code` and
 (the code could not be checked: show "could not be validated", not "invalid")
 or `x-unknown-system`; both can repeat. A `codeableConcept` may carry at
 most 100 codings: more is **422** `too-costly` (`TooCostly`), for a batch
-entry on that entry alone. See "What cannot be validated, and
+entry on that entry alone. The CodeableConcepts of one `$batch-validate-code`
+or batch Bundle may carry 5,000 codings between them: more refuses the whole
+request with **422**, so a UI that fans out should send smaller batches. See "What cannot be validated, and
 unknown code systems" in `crates/hts/README.md`.
 
 ## 5. Auth gaps the UI must handle

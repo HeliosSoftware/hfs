@@ -44,6 +44,8 @@ const VS_NEEDS: &str = "http://rules.example/vs/needs-version";
 const VS_BY_ID: &str = "rules-by-id";
 /// `MAX_CODEABLE_CONCEPT_CODINGS`.
 const MOST_CODINGS: usize = 100;
+/// `MAX_REQUEST_CODEABLE_CONCEPT_CODINGS`.
+const MOST_IN_REQUEST: usize = 5_000;
 
 fn bundle() -> String {
     let ver = |version: &str, label: &str, codes: &[&str]| {
@@ -988,6 +990,111 @@ macro_rules! scenarios {
                     .map(|status| &status[..3])
                     .collect();
                 assert_eq!(statuses, ["422", "422", "200"], "{answer}");
+            }
+
+            /// The CodeableConcepts of one request may carry `MOST_IN_REQUEST`
+            /// codings between them: a batch with more is refused as a whole,
+            /// before any entry is answered. An ordinary batch of many small
+            /// entries is not near it.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_batch_over_the_coding_budget_is_refused() {
+                let app = $app;
+                app.import_bundle_ok(&bundle()).await;
+                let concept = |codings: usize| cc(&vec![json!({"code": "red"}); codings]);
+                let validation = |source: Option<Value>, concept: Value| {
+                    let mut all: Vec<Value> = source.into_iter().collect();
+                    all.push(concept);
+                    json!({"name": "validation", "resource": {
+                        "resourceType": "Parameters", "parameter": all}})
+                };
+                let bundle_entry = |concept: Value| {
+                    json!({"request": {"method": "POST", "url": "ValueSet/$validate-code"},
+                        "resource": {"resourceType": "Parameters",
+                            "parameter": [url(VS_COLOURS), concept]}})
+                };
+                let full = MOST_IN_REQUEST / MOST_CODINGS;
+                // (path, body of `entries` full CodeableConcepts and one of `extra` codings)
+                let requests = |entries: usize, extra: usize| {
+                    let sizes = || {
+                        std::iter::repeat_n(MOST_CODINGS, entries)
+                            .chain((extra > 0).then_some(extra))
+                    };
+                    [
+                        (
+                            "/CodeSystem/$batch-validate-code",
+                            parameters(json!(sizes()
+                                .map(|n| validation(None, concept(n)))
+                                .collect::<Vec<_>>())),
+                        ),
+                        (
+                            "/ValueSet/$batch-validate-code",
+                            parameters(json!(sizes()
+                                .map(|n| validation(Some(url(VS_COLOURS)), concept(n)))
+                                .collect::<Vec<_>>())),
+                        ),
+                        (
+                            "/",
+                            json!({"resourceType": "Bundle", "type": "batch",
+                                "entry": sizes().map(|n| bundle_entry(concept(n)))
+                                    .collect::<Vec<_>>()})
+                            .to_string(),
+                        ),
+                    ]
+                };
+                let answered = |answer: &Value| {
+                    named(answer, "validation").len()
+                        + answer["entry"].as_array().map_or(0, Vec::len)
+                };
+
+                for (path, body) in requests(full, 0) {
+                    let (status, answer) = app.post_fhir(path, body).await;
+                    assert_eq!(status, StatusCode::OK, "{path}");
+                    assert_eq!(answered(&answer), full, "{path}");
+                }
+                for (path, body) in requests(full, 1) {
+                    let (status, answer) = app.post_fhir(path, body).await;
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {answer}");
+                    assert_eq!(answer["resourceType"], "OperationOutcome", "{path}: {answer}");
+                    assert_eq!(answer["issue"][0]["code"], "too-costly", "{path}: {answer}");
+                }
+
+                // 1,000 entries of three codings each, and of one `coding`
+                // each (which does not count).
+                let three = cc(&[coding(COLOURS, "red"), coding(COLOURS, "green"),
+                    coding(UNKNOWN_A, "x")]);
+                let one = json!({"name": "coding", "valueCoding": coding(COLOURS, "red")});
+                for input in [three, one] {
+                    let ordinary: [(&str, String); 3] = [
+                        (
+                            "/CodeSystem/$batch-validate-code",
+                            parameters(json!(vec![validation(None, input.clone()); 1000])),
+                        ),
+                        (
+                            "/ValueSet/$batch-validate-code",
+                            parameters(json!(vec![
+                                validation(Some(url(VS_COLOURS)), input.clone());
+                                1000
+                            ])),
+                        ),
+                        (
+                            "/",
+                            json!({"resourceType": "Bundle", "type": "batch",
+                                "entry": vec![bundle_entry(input.clone()); 1000]})
+                            .to_string(),
+                        ),
+                    ];
+                    for (path, body) in ordinary {
+                        let (status, answer) = app.post_fhir(path, body).await;
+                        assert_eq!(status, StatusCode::OK, "{path}");
+                        assert_eq!(answered(&answer), 1000, "{path}");
+                        let first = if path == "/" {
+                            &answer["entry"][0]["resource"]
+                        } else {
+                            &named(&answer, "validation")[0]["resource"]
+                        };
+                        assert_eq!(result(first), Some(true), "{path}: {first}");
+                    }
+                }
             }
 
             /// A coding of a CodeableConcept in a version of a known code

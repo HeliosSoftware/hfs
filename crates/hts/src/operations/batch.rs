@@ -155,6 +155,20 @@ pub async fn batch_handler<B: TerminologyBackend>(
 
     // ── Process entries ───────────────────────────────────────────────────────
     let entries = body["entry"].as_array().map_or(&[][..], Vec::as_slice);
+    // For the whole Bundle, before the first entry runs: the codings of the
+    // CodeableConcepts of its `$validate-code` entries, counted in place.
+    super::params::ensure_request_codings_within_limit(
+        entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry["request"]["url"].as_str(),
+                    Some("CodeSystem/$validate-code" | "ValueSet/$validate-code")
+                )
+            })
+            .filter_map(|entry| entry["resource"]["parameter"].as_array())
+            .map(Vec::as_slice),
+    )?;
     let mut response_entries: Vec<Value> = Vec::with_capacity(entries.len());
 
     for entry in entries {

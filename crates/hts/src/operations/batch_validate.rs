@@ -45,9 +45,10 @@ use crate::traits::TerminologyBackend;
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
     coding_entries_from_codeable_concept, ensure_codeable_concept_within_limit,
-    ensure_fan_out_within_limit, ensure_scalar_params_within_limit,
-    ensure_value_set_scalar_params_within_limit, extract_coding_full, find_codeable_concept_param,
-    find_str_param, shared_param_bytes, take_parameter_array,
+    ensure_fan_out_within_limit, ensure_request_codings_within_limit,
+    ensure_scalar_params_within_limit, ensure_value_set_scalar_params_within_limit,
+    extract_coding_full, find_codeable_concept_param, find_str_param, shared_param_bytes,
+    take_parameter_array,
 };
 use super::validate_code::{
     InlineValueSet, cs_validate_code_failure, process_validate_code, process_vs_validate_code,
@@ -200,6 +201,8 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
+    // First, and for the whole request: no entry has been read yet.
+    ensure_request_codings_within_limit(validation_entries(&params).into_iter().map(entry_params))?;
     ensure_value_set_scalar_params_within_limit(&params)?;
     crate::modifiers::ensure_request_usable(state, &params).await?;
     // A batch-level VCL `url` is translated once into the principal ValueSet
@@ -286,6 +289,8 @@ pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
+    // First, and for the whole request: no entry has been read yet.
+    ensure_request_codings_within_limit(validation_entries(&params).into_iter().map(entry_params))?;
     ensure_scalar_params_within_limit(&params)?;
     let inherited = inherited_params(&params, CS_BATCH_INHERITED_KEYS);
     let validations = validation_entries(&params);
