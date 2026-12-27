@@ -1632,24 +1632,28 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
         }
     }
 
-    // Append info-level "Reference to <status> CodeSystem url|version" issues
-    // when the validated CodeSystem carries a non-active standards-status —
-    // matches the IG `deprecated/validate-*` fixtures.
-    if let (Some(sys), Some(cs)) = (effective_system, cs_resource.as_ref()) {
-        for status in collect_status_check_codes(cs) {
-            let cs_uri = match version.as_deref() {
-                Some(v) => format!("{sys}|{v}"),
-                None => sys.to_string(),
-            };
-            resp.issues.push(ValidationIssue {
-                severity: "information".into(),
-                fhir_code: "business-rule".into(),
-                tx_code: "status-check".into(),
-                text: format!("Reference to {status} CodeSystem {cs_uri}"),
-                expression: None,
-                location: None,
-                message_id: Some(status_message_id(&status).into()),
-            });
+    // "Reference to <status> CodeSystem url|version" issues for a code system
+    // whose status asks for review. `deprecated`, `withdrawn` and `retired`
+    // are reported whoever refers to the code system. `draft` and
+    // `experimental` are reported only when the value set that refers to it
+    // is not draft or experimental itself, so they wait until that value set
+    // has been read below; a code validated against the code system alone
+    // has no such source, and gets them here.
+    let cs_status_at = resp.issues.len();
+    let cs_statuses: Vec<String> = match (effective_system, cs_resource.as_ref()) {
+        (Some(_), Some(cs)) => collect_status_check_codes(cs),
+        _ => Vec::new(),
+    };
+    let cs_uri: Option<String> = effective_system.map(|sys| match version.as_deref() {
+        Some(v) => format!("{sys}|{v}"),
+        None => sys.to_string(),
+    });
+    if value_set_url.is_none() {
+        if let Some(cs_uri) = cs_uri.as_deref() {
+            for status in &cs_statuses {
+                resp.issues
+                    .push(status_check_issue(status, "CodeSystem", cs_uri, None));
+            }
         }
     }
 
@@ -1709,6 +1713,9 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
     if let Some(vs_url) = value_set_url {
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut to_visit: Vec<String> = vec![vs_url.to_string()];
+        // The value set the code is validated against: the first one read.
+        let mut source: Option<StatusSource> = None;
+        let mut source_read = false;
         while let Some(current_url) = to_visit.pop() {
             // Strip any `|version` suffix for the visited-set so a
             // versionless and a pinned reference to the same VS aren't
@@ -1741,14 +1748,44 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
                 Ok(h) => h,
                 Err(_) => continue,
             };
+            let is_source = !source_read;
+            source_read = true;
             let Some(vs) = hits.pop() else { continue };
             let vs_version = vs.get("version").and_then(|v| v.as_str());
+            let vs_uri = match vs_version {
+                Some(v) => format!("{lookup_url}|{v}"),
+                None => lookup_url.clone(),
+            };
+            if is_source {
+                source = Some(StatusSource::of(&vs, vs_uri.clone()));
+                // The code system's statuses, now that the source is known.
+                if let Some(cs_uri) = cs_uri.as_deref() {
+                    let mut at = cs_status_at;
+                    for status in &cs_statuses {
+                        if source.as_ref().is_some_and(|s| s.shares(status)) {
+                            continue;
+                        }
+                        resp.issues.insert(
+                            at,
+                            status_check_issue(status, "CodeSystem", cs_uri, source.as_ref()),
+                        );
+                        at += 1;
+                    }
+                }
+            }
             for status in collect_status_check_codes(&vs) {
-                let vs_uri = match vs_version {
-                    Some(v) => format!("{lookup_url}|{v}"),
-                    None => lookup_url.clone(),
-                };
-                let text = format!("Reference to {status} ValueSet {vs_uri}");
+                // A value set is not draft or experimental relative to
+                // itself, nor to a source that is so too.
+                if source.as_ref().is_some_and(|s| s.shares(&status)) {
+                    continue;
+                }
+                let issue = status_check_issue(
+                    &status,
+                    "ValueSet",
+                    &vs_uri,
+                    source.as_ref().filter(|_| !is_source),
+                );
+                let text = issue.text.clone();
                 // De-dupe across the chain: skip if we already emitted the
                 // exact same status-check text via a different reachable URL.
                 let already = resp
@@ -1758,15 +1795,7 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
                 if already {
                     continue;
                 }
-                resp.issues.push(ValidationIssue {
-                    severity: "information".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "status-check".into(),
-                    text,
-                    expression: None,
-                    location: None,
-                    message_id: Some(status_message_id(&status).into()),
-                });
+                resp.issues.push(issue);
             }
             // Enqueue any nested compose.include[].valueSet[] refs.
             if let Some(includes) = vs
@@ -1782,6 +1811,16 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
                             }
                         }
                     }
+                }
+            }
+        }
+        // The value set is not a stored one (an inline `valueSet`, a
+        // `tx-resource`), so there is no source to compare with.
+        if source.is_none() {
+            if let Some(cs_uri) = cs_uri.as_deref() {
+                for (at, status) in (cs_status_at..).zip(&cs_statuses) {
+                    resp.issues
+                        .insert(at, status_check_issue(status, "CodeSystem", cs_uri, None));
                 }
             }
         }
@@ -1971,6 +2010,74 @@ fn status_message_id(status: &str) -> &'static str {
         "draft" => "MSG_DRAFT",
         "retired" => "MSG_RETIRED",
         _ => "MSG_DEPRECATED",
+    }
+}
+
+/// The value set a code is validated against, as the resource that refers to
+/// the code systems and value sets it uses: `draft` and `experimental`
+/// content is worth a note only when the resource that refers to it is not
+/// draft or experimental itself.
+struct StatusSource {
+    /// `url|version` of the value set.
+    uri: String,
+    /// `ValueSet.status`.
+    status: String,
+    experimental: bool,
+}
+
+impl StatusSource {
+    fn of(value_set: &Value, uri: String) -> Self {
+        Self {
+            uri,
+            status: value_set
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            experimental: value_set.get("experimental").and_then(Value::as_bool) == Some(true),
+        }
+    }
+
+    /// Whether the source has the `draft` or `experimental` status `status`
+    /// itself, so that content with that status is not reported.
+    fn shares(&self, status: &str) -> bool {
+        match status {
+            "draft" => self.status == "draft",
+            "experimental" => self.experimental,
+            _ => false,
+        }
+    }
+}
+
+/// The `status-check` note for a `kind` (`CodeSystem`, `ValueSet`) named
+/// `uri` with the status `status`, referred to by `source` when there is one.
+fn status_check_issue(
+    status: &str,
+    kind: &str,
+    uri: &str,
+    source: Option<&StatusSource>,
+) -> ValidationIssue {
+    let (text, message_id) = match (status, source) {
+        ("draft", Some(source)) => (
+            format!(
+                "Reference to draft {kind} {uri} from {} ValueSet {}",
+                source.status, source.uri
+            ),
+            "MSG_DRAFT_SRC_STATUS",
+        ),
+        _ => (
+            format!("Reference to {status} {kind} {uri}"),
+            status_message_id(status),
+        ),
+    };
+    ValidationIssue {
+        severity: "information".into(),
+        fhir_code: "business-rule".into(),
+        tx_code: "status-check".into(),
+        text,
+        expression: None,
+        location: None,
+        message_id: Some(message_id.into()),
     }
 }
 
@@ -6863,6 +6970,57 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                             .map(|r| r.result)
                             .unwrap_or(false);
                     if code_in_cs {
+                        // A code of its code system that the value set does
+                        // not have: the concept is in the value set through
+                        // another coding, so this is a note on this coding.
+                        // The codings before the one that was found have
+                        // been looked for already; the ones after it have
+                        // not.
+                        let in_value_set = other_idx > success_idx && {
+                            let req = ValidateCodeRequest {
+                                selected_value_set_id: instance
+                                    .and_then(|resource| resource.get("id").and_then(Value::as_str))
+                                    .map(str::to_owned),
+                                url: Some(url.clone()),
+                                value_set_version: effective_vs_version.clone(),
+                                system: Some(other_system.clone()),
+                                code: other_code.clone(),
+                                version: coding_versions
+                                    .get(&(other_system.clone(), other_code.clone()))
+                                    .cloned(),
+                                display: None,
+                                date: find_str_param(&params, "date"),
+                                include_abstract: None,
+                                input_form: Some("codeableConcept".into()),
+                                lenient_display_validation: None,
+                                default_value_set_versions: default_value_set_versions.clone(),
+                            };
+                            // A failure to answer is not a finding.
+                            ValueSetOperations::validate_code(state.backend(), &ctx, req)
+                                .await
+                                .map(|r| {
+                                    r.result || !r.issues.iter().any(|i| i.tx_code == "not-in-vs")
+                                })
+                                .unwrap_or(true)
+                        };
+                        if !in_value_set {
+                            let code_path =
+                                format!("{}.code", cc_coding_path(positions[other_idx]));
+                            unchecked_issues.push(ValidationIssue {
+                                severity: "information".into(),
+                                fhir_code: "code-invalid".into(),
+                                tx_code: "this-code-not-in-vs".into(),
+                                text: format!(
+                                    "The provided code '{other_system}#{other_code}' was not \
+                                     found in the value set '{url_with_version}'"
+                                ),
+                                expression: Some(code_path.clone()),
+                                location: Some(code_path),
+                                message_id: Some(
+                                    "None_of_the_provided_codes_are_in_the_value_set_one".into(),
+                                ),
+                            });
+                        }
                         continue;
                     }
                     // Hard failure: emit `Unknown_Code_in_Version` error +

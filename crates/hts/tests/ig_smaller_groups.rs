@@ -254,6 +254,78 @@ async fn assert_circular_references_are_refused(app: App) {
     assert!(found[0].4.contains("#x, #y, #x"), "{outcome}");
 }
 
+// ── draft content, and codings outside the value set ─────────────────────────
+
+/// A draft code system used from an active value set is reported with the
+/// value set it is used from; from a draft value set it is not reported.
+async fn assert_draft_is_relative_to_the_value_set(app: App) {
+    let system = "http://example.org/4132/draft/cs";
+    let active = "http://example.org/4132/draft/active";
+    let draft = "http://example.org/4132/draft/draft";
+    let mut cs = code_system(
+        system,
+        "1.0.0",
+        json!([{"code": "a", "display": "A"}, {"code": "b", "display": "B"}]),
+    );
+    cs["status"] = json!("draft");
+    let mut draft_vs = enumerating(draft, system, &["a"]);
+    draft_vs["status"] = json!("draft");
+    app.import(bundle(&[cs, enumerating(active, system, &["a"]), draft_vs]))
+        .await;
+
+    let validate = |url: &'static str| {
+        let app = &app;
+        async move {
+            app.post_ok(
+                "/ValueSet/$validate-code",
+                parameters(json!([
+                    {"name": "url", "valueUri": url},
+                    {"name": "coding", "valueCoding": {"system": system, "code": "a"}}
+                ])),
+            )
+            .await
+        }
+    };
+    let response = validate(active).await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    let found = validation_issues(&response);
+    assert_eq!(found.len(), 1, "{response}");
+    assert_eq!(found[0].0, "MSG_DRAFT_SRC_STATUS", "{response}");
+    assert_eq!(
+        found[0].4,
+        format!("Reference to draft CodeSystem {system}|1.0.0 from active ValueSet {active}|1.0.0"),
+        "{response}"
+    );
+
+    let response = validate(draft).await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    assert!(validation_issues(&response).is_empty(), "{response}");
+
+    // A CodeableConcept that is valid by one coding says which of its other
+    // codings are not in the value set.
+    let response = app
+        .post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": draft},
+                {"name": "codeableConcept", "valueCodeableConcept": {"coding": [
+                    {"system": system, "code": "b"},
+                    {"system": system, "code": "a"}
+                ]}}
+            ])),
+        )
+        .await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    let found = validation_issues(&response);
+    let outside: Vec<_> = found
+        .iter()
+        .filter(|i| i.3 == "this-code-not-in-vs")
+        .collect();
+    assert_eq!(outside.len(), 1, "{response}");
+    assert_eq!(outside[0].1, "information", "{response}");
+    assert!(outside[0].4.contains("#b"), "{response}");
+}
+
 macro_rules! on_both_stores {
     ($($contract:ident => $sqlite:ident, $postgres:ident;)*) => {$(
         #[cfg(feature = "sqlite")]
@@ -274,4 +346,5 @@ macro_rules! on_both_stores {
 on_both_stores! {
     assert_invalid_regex_is_named => invalid_regex_is_named_sqlite, invalid_regex_is_named_postgres;
     assert_circular_references_are_refused => circular_references_are_refused_sqlite, circular_references_are_refused_postgres;
+    assert_draft_is_relative_to_the_value_set => draft_is_relative_to_the_value_set_sqlite, draft_is_relative_to_the_value_set_postgres;
 }
