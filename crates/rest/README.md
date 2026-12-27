@@ -1597,9 +1597,51 @@ them, from the same thing each handler checks before answering `501` (#3015):
   and a bulk-submit job store is wired (not on S3 in `bucket-per-tenant` mode
   without `HFS_S3_SYSTEM_BUCKET`);
 - Patient `everything`: where the storage searches, as for `search-type`;
+- CodeSystem `lookup`, `validate-code` and `subsumes`, ValueSet `expand` and
+  `validate-code`, ConceptMap `translate`: where `HFS_TERMINOLOGY_SERVER` is set
+  (#4230). The terminology server itself is not asked what it supports;
 - `sql-run`: where a SOF runner is wired, that is where `HFS_SOF_ENABLED` is on,
   and `sql-export` where its export controller is; `reindex` where there is an
   index to rebuild.
+
+### Terminology Operations
+
+HFS evaluates no terminology itself. It forwards these operations to the
+terminology server set in `HFS_TERMINOLOGY_SERVER` (HTS, or any FHIR terminology
+server) and answers with that server's answer (#4230):
+
+| Route (`GET` and `POST`) | Forwarded to | Scope |
+|---|---|---|
+| `CodeSystem/$lookup`, `CodeSystem/$validate-code`, `CodeSystem/$subsumes` | the same URL | search on `CodeSystem` |
+| `ValueSet/$expand`, `ValueSet/$validate-code` | the same URL | search on `ValueSet` |
+| `ConceptMap/$translate` | the same URL | search on `ConceptMap` |
+| `ValueSet/$lookup` | `CodeSystem/$lookup` | search on `CodeSystem` |
+| `ValueSet/[id]/$expand`, `ValueSet/[id]/$validate-code` | the type-level URL, with the ValueSet stored in HFS as the `valueSet` parameter | read on `ValueSet` |
+
+- `ValueSet/$lookup` is not a FHIR operation, but the specification's own example
+  transaction uses it, so it is accepted as another name for
+  `CodeSystem/$lookup`. `/metadata` does not list it.
+- A type-level request is answered from the terminology server's content only: a
+  ValueSet stored in HFS alone is not found by `ValueSet/$expand?url=…`. Use the
+  instance-level form, which sends it along. The code systems it refers to must
+  still be known to the terminology server. `url`, `valueSet` and
+  `valueSetVersion` are refused there with `400`.
+- The other instance-level forms (`CodeSystem/[id]/$…`, `ConceptMap/[id]/$translate`)
+  and `$closure` are not served.
+- The terminology server is one for all tenants, and receives the operation's
+  inputs and the `Accept-Language` header. The caller's credentials and tenant are
+  not sent. A `patient/` scope does not reach these operations.
+- `POST` takes a `Parameters` body or none; parameters in the URL are added to it.
+- The answer is in the FHIR version the terminology server speaks, in the format
+  the client asked for.
+
+| Terminology server | HFS answers |
+|---|---|
+| not configured | `501 not-supported`, naming `HFS_TERMINOLOGY_SERVER` |
+| `400`, `404`, `409`, `410`, `422`, `501` | the same status, with the issues of its OperationOutcome |
+| unreachable, no answer in 30 seconds, `429`, `503`, `504` | `503`, with `Retry-After` |
+| any other status, a redirect to another origin, or a body that is not the operation's answer | `502`; the body is not passed on |
+| a body over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` | `422 too-costly` |
 
 ### Operation Entries
 
@@ -1612,10 +1654,12 @@ limits:
 | `POST [type]/$validate`, `POST [type]/[id]/$validate` | the entry's `resource` (the resource itself, or a `Parameters`), and `mode` / `profile` in the URL |
 | `GET [type]/[id]/$validate` | the stored resource; `mode` / `profile` in the URL |
 | `GET`/`POST Patient/$everything`, `GET`/`POST Patient/[id]/$everything` | the URL's query and, on `POST`, a `Parameters` in the entry's `resource` |
+| the [terminology operations](#terminology-operations), `GET`/`POST` | the URL's query and, on `POST`, a `Parameters` in the entry's `resource` |
 
 The entry answers `200` with the operation's result as its `resource`: an
-`OperationOutcome` for `$validate`, also when the resource is invalid, and a
-`searchset` Bundle for `$everything`.
+`OperationOutcome` for `$validate`, also when the resource is invalid, a
+`searchset` Bundle for `$everything`, and the terminology server's answer for a
+terminology operation.
 
 - In a `batch`, a refused operation is that entry's own outcome.
 - In a `transaction`, missing scope or unusable inputs fail the whole bundle
@@ -1623,13 +1667,17 @@ The entry answers `200` with the operation's result as its `resource`: an
   searches do, so it sees what the bundle wrote; a failure at that point (a
   missing patient, say) is the entry's own outcome, because the writes have
   committed.
+- A type-level terminology operation in a `transaction` is the exception. Its
+  answer cannot depend on what the bundle writes, so it runs before anything is
+  written, and its failure fails the whole bundle, naming the entry. The
+  instance-level forms read a stored ValueSet and run after the commit.
+- The Bundle request's `Accept-Language` is not applied to a terminology entry;
+  use the `displayLanguage` parameter.
 
-Any other operation URL (`POST ValueSet/$lookup`, `GET ValueSet/$expand?…`,
-`GET Patient/123/$meta`, `POST $diff`) is refused with `501 not-supported`,
+Any other operation URL (`POST ConceptMap/$closure`, `GET Patient/123/$meta`,
+`POST $diff`) is refused with `501 not-supported`,
 naming the operation and the entry's index: as that entry's outcome in a `batch`,
-and as the whole bundle's error in a `transaction`. HFS serves no terminology
-operations itself, so an entry cannot run them; send them to the terminology
-server (forwarding them is tracked in #4230). An absolute URL and a
+and as the whole bundle's error in a `transaction`. An absolute URL and a
 percent-encoded `%24` are read as the same operation. A `$` in the query string
 is not an operation, and a `$` in a segment before the last is a `400 value`.
 
@@ -1638,7 +1686,7 @@ is not an operation, and a `$` in a segment before the last is a `400 value`.
 The following FHIR transaction features are not yet implemented:
 - **Conditional reference resolution in batches** - a `transaction` resolves references like `Patient?identifier=12345` in its resources (#459): one match rewrites the reference to `Type/id`, and zero or several fail the bundle. A `batch` leaves them as written
 - **HEAD entries** - refused with `405 not-supported`. `HEAD` is a legal `http-verb` code and is served on the instance-read route, but not inside a Bundle
-- **Operation entries** - only `$validate` and `Patient/$everything` run from an entry; every other operation is refused with `501 not-supported` (see [Operation entries](#operation-entries))
+- **Operation entries** - only `$validate`, `Patient/$everything` and the terminology operations run from an entry; every other operation is refused with `501 not-supported` (see [Operation entries](#operation-entries))
 - **Prefer header** - `return=minimal` and `return=OperationOutcome` not honored
 - **Duplicate detection** - Same resource appearing twice in a transaction is not detected
 - **Transaction entry failures after dispatch** - a transaction entry that fails once the backend is executing it is still collapsed to `400 processing`, with the real status stringified into the message (`Entry failed with status 404`). The backends discard the entry result at their `status >= 400` guard and return `TransactionError::BundleError`, which carries neither. Tracked separately; the per-entry codes above are the `batch` arm and the transaction refusals raised *before* dispatch

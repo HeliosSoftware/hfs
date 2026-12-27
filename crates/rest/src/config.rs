@@ -38,7 +38,7 @@
 //! | `HFS_TENANT_STRICT_VALIDATION` | false | Error if URL and header tenant disagree |
 //! | `HFS_TENANT_REQUIRE_PROVISIONED` | false | Reject tenants not provisioned via the admin API (registry backends only) |
 //! | `HFS_AUTH_TENANT_CLAIM` | tenant_id | JWT claim carrying the tenant id when authentication is enabled (read by `helios-auth`) |
-//! | `HFS_TERMINOLOGY_SERVER` | (none) | HTS base URL for `:in` and token `:below`/`:above` search and FHIRPath terminology functions |
+//! | `HFS_TERMINOLOGY_SERVER` | (none) | HTS base URL for `:in` and token `:below`/`:above` search, FHIRPath terminology functions, and the terminology operations HFS forwards |
 //! | `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` | 67108864 | Largest terminology server response body read, in bytes (`0` disables the limit) |
 //! | `HFS_VALIDATION_MODE` | off | Write-path validation: off, log, or enforce (422 on invalid) |
 //! | `HFS_VALIDATION_META_PROFILES` | true | Validate against `meta.profile` claims |
@@ -2984,6 +2984,8 @@ pub struct ServerConfig {
     ///   (`:not-in` is not implemented and is answered `501`)
     /// - FHIRPath `memberOf()` → `POST /ValueSet/$validate-code` (via env var passthrough)
     /// - FHIRPath `subsumes()` → `POST /CodeSystem/$subsumes` (via env var passthrough)
+    /// - The terminology operations clients send to HFS (`CodeSystem/$lookup`,
+    ///   `ValueSet/$expand`, `ConceptMap/$translate`, …) → the same operation
     ///
     /// Leave unset (default: none) to disable terminology integration.
     /// Example: `http://localhost:8090`

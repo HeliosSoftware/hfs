@@ -1,10 +1,10 @@
 //! Bundle entries whose `request.url` names a FHIR operation (#868, step 1).
 //!
-//! An entry URL such as `ValueSet/$lookup`, `Patient/123/$meta` or `$diff`
-//! names an *operation*. A Bundle entry runs `$validate` and
-//! `Patient/$everything` (`bundle_operation_dispatch.rs`) and no other: the
-//! handlers behind those routes are not dispatched from `batch.rs`. What was wrong was
-//! how the entry was refused, and for `GET` that it was not refused at all:
+//! An entry URL such as `CodeSystem/$find-matches`, `Patient/123/$meta` or
+//! `$diff` names an *operation*. A Bundle entry runs `$validate` and
+//! `Patient/$everything` (`bundle_operation_dispatch.rs`) and the terminology
+//! operations (`terminology_operations.rs`) and no other: the handlers behind
+//! other routes are not dispatched from `batch.rs`. What was wrong was how the entry was refused, and for `GET` that it was not refused at all:
 //!
 //! - `POST ValueSet/$lookup` took its last segment for a resource type, so the
 //!   entry failed as "Resource type '$lookup' is not supported" - the operation
@@ -203,12 +203,12 @@ async fn batch_get_type_operation_is_refused_not_read_as_an_id() {
     let entries = post_batch(
         &server,
         vec![json!({
-            "request": { "method": "GET", "url": "ValueSet/$expand?url=http://example.org/vs" }
+            "request": { "method": "GET", "url": "Observation/$lastn?max=1" }
         })],
     )
     .await;
 
-    assert_batch_entry_refused(&entries[0], "$expand");
+    assert_batch_entry_refused(&entries[0], "$lastn");
 }
 
 /// Before the fix: `Resource type '$lookup' is not supported for FHIR R4`.
@@ -219,7 +219,7 @@ async fn batch_post_type_operation_is_not_called_a_resource_type() {
     let entries = post_batch(
         &server,
         vec![json!({
-            "request": { "method": "POST", "url": "ValueSet/$lookup" },
+            "request": { "method": "POST", "url": "CodeSystem/$find-matches" },
             "resource": {
                 "resourceType": "Parameters",
                 "parameter": [
@@ -231,7 +231,7 @@ async fn batch_post_type_operation_is_not_called_a_resource_type() {
     )
     .await;
 
-    assert_batch_entry_refused(&entries[0], "$lookup");
+    assert_batch_entry_refused(&entries[0], "$find-matches");
 }
 
 /// A system-level operation: no type segment at all.
@@ -365,7 +365,7 @@ async fn batch_absolute_and_percent_encoded_operation_urls_are_refused() {
             }),
             json!({ "request": { "method": "GET", "url": "Patient/p1/%24meta" } }),
             json!({
-                "request": { "method": "POST", "url": "http://localhost:8080/ValueSet/$lookup" },
+                "request": { "method": "POST", "url": "http://localhost:8080/CodeSystem/$find-matches" },
                 "resource": { "resourceType": "Parameters" }
             }),
         ],
@@ -374,7 +374,7 @@ async fn batch_absolute_and_percent_encoded_operation_urls_are_refused() {
 
     assert_batch_entry_refused(&entries[0], "$meta");
     assert_batch_entry_refused(&entries[1], "$meta");
-    assert_batch_entry_refused(&entries[2], "$lookup");
+    assert_batch_entry_refused(&entries[2], "$find-matches");
 }
 
 /// A `$` before the last segment is no operation URL and no valid FHIR URL: it
@@ -449,7 +449,7 @@ async fn transaction_with_an_operation_entry_fails_whole_and_writes_nothing() {
                     "resource": { "resourceType": "Patient", "name": [{ "family": "Created" }] }
                 }),
                 json!({
-                    "request": { "method": "POST", "url": "ValueSet/$lookup" },
+                    "request": { "method": "POST", "url": "CodeSystem/$find-matches" },
                     "resource": { "resourceType": "Parameters" }
                 }),
             ],
@@ -459,7 +459,7 @@ async fn transaction_with_an_operation_entry_fails_whole_and_writes_nothing() {
 
     response.assert_status(StatusCode::NOT_IMPLEMENTED);
     let outcome: Value = response.json();
-    assert_operation_refusal_text(&outcome, "$lookup");
+    assert_operation_refusal_text(&outcome, "$find-matches");
     assert!(
         issue_text(&outcome).contains("entry 2"),
         "the refusal must name the client's entry index (2): {outcome}"
@@ -577,7 +577,7 @@ async fn transaction_dollar_segment_before_the_last_is_a_malformed_url() {
 async fn the_two_arms_agree_on_the_operation_refusal() {
     let (server, _backend) = create_test_server().await;
     let request = json!({
-        "request": { "method": "POST", "url": "ValueSet/$lookup" },
+        "request": { "method": "POST", "url": "CodeSystem/$find-matches" },
         "resource": { "resourceType": "Parameters" }
     });
 

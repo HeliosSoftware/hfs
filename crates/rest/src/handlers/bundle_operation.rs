@@ -6,10 +6,15 @@
 //!
 //! - `POST [type]/$validate`, `GET|POST [type]/[id]/$validate`
 //! - `GET|POST Patient/$everything`, `GET|POST Patient/[id]/$everything`
+//! - the terminology operations forwarded to `HFS_TERMINOLOGY_SERVER` (#4230),
+//!   at the URLs `terminology_operation` lists
 //!
-//! Both only read. That is why a transaction may run them after its commit, as
-//! it does its searches: they have nothing to roll back. Every other operation
-//! URL is left to `batch::refuse_operation_url`, which answers `501`.
+//! All of them only read. That is why a transaction may run them after its
+//! commit, as it does its searches: they have nothing to roll back. A
+//! terminology operation that does not depend on what this server stores runs
+//! before the commit instead, so that its failure fails the whole bundle. Every
+//! other operation URL is left to `batch::refuse_operation_url`, which answers
+//! `501`.
 
 use helios_auth::Principal;
 use helios_fhir::FhirVersion;
@@ -21,6 +26,7 @@ use crate::extractors::TenantExtractor;
 use crate::extractors::query_pairs::parse_query_pairs;
 use crate::fhir_types::{is_valid_resource_type, is_valid_resource_type_for_version};
 use crate::handlers::everything::{EverythingRequest, launch_patient_id, pairs_from_body};
+use crate::handlers::terminology_operation::{TerminologyCall, TerminologyOperation};
 use crate::handlers::validate::{ValidateInputs, ValidateQuery, run_validation, unwrap_inputs};
 use crate::middleware::auth::authorize_entry_operation;
 use crate::routing::requirements;
@@ -30,6 +36,7 @@ use crate::state::AppState;
 enum Operation {
     Validate,
     Everything,
+    Terminology(&'static TerminologyOperation),
 }
 
 impl Operation {
@@ -37,6 +44,7 @@ impl Operation {
         match self {
             Self::Validate => "$validate",
             Self::Everything => "$everything",
+            Self::Terminology(operation) => operation.name,
         }
     }
 }
@@ -77,14 +85,9 @@ impl OperationCall {
         };
         let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let (last, address) = segments.split_last()?;
-        let operation = match last
+        let name = last
             .strip_prefix('$')
-            .or_else(|| last.strip_prefix("%24"))?
-        {
-            "validate" => Operation::Validate,
-            "everything" => Operation::Everything,
-            _ => return None,
-        };
+            .or_else(|| last.strip_prefix("%24"))?;
         // A `$` segment before the last is a malformed URL, which
         // `refuse_operation_url` reports.
         if address
@@ -101,6 +104,14 @@ impl OperationCall {
             [resource_type, id] => (*resource_type, Some(*id)),
             [.., resource_type, id] if absolute.is_some() => (*resource_type, Some(*id)),
             _ => return None,
+        };
+        let operation = match name {
+            "validate" => Operation::Validate,
+            "everything" => Operation::Everything,
+            _ => Operation::Terminology(TerminologyOperation::find(
+                resource_type,
+                &format!("${name}"),
+            )?),
         };
         let call = Self {
             operation,
@@ -144,7 +155,7 @@ impl OperationCall {
     pub(super) fn everything_patient(&self, principal: Option<&Principal>) -> Option<String> {
         match self.operation {
             Operation::Everything => self.id.clone().or_else(|| launch_patient_id(principal)),
-            Operation::Validate => None,
+            Operation::Validate | Operation::Terminology(_) => None,
         }
     }
 
@@ -228,6 +239,10 @@ impl OperationCall {
                     inputs,
                 })
             }
+            Operation::Terminology(operation) => {
+                TerminologyCall::prepare(state, operation, self.id, self.pairs, body)
+                    .map(PreparedOperation::Terminology)
+            }
         }
     }
 }
@@ -242,9 +257,19 @@ pub(super) enum PreparedOperation {
         fhir_version: FhirVersion,
         inputs: ValidateInputs,
     },
+    Terminology(TerminologyCall),
 }
 
 impl PreparedOperation {
+    /// Whether the answer depends on what this server stores. In a transaction
+    /// such an operation runs after the commit, to see what the bundle wrote.
+    pub(super) fn reads_storage(&self) -> bool {
+        match self {
+            Self::Everything(_) | Self::Validate { .. } => true,
+            Self::Terminology(call) => call.reads_storage(),
+        }
+    }
+
     /// Runs the operation and returns the resource it answers with.
     pub(super) async fn execute<S>(
         self,
@@ -256,6 +281,7 @@ impl PreparedOperation {
     {
         match self {
             Self::Everything(request) => request.execute(state, tenant).await,
+            Self::Terminology(call) => call.execute(state, tenant, None).await,
             Self::Validate {
                 resource_type,
                 stored_id,
@@ -319,6 +345,13 @@ mod tests {
                 "https://example.test/fhir/Observation/$validate",
                 "/Observation/$validate",
             ),
+            ("GET", "ValueSet/$expand?url=x", "/ValueSet/$expand"),
+            ("POST", "ValueSet/$lookup", "/ValueSet/$lookup"),
+            (
+                "POST",
+                "ValueSet/v1/%24validate-code",
+                "/ValueSet/v1/$validate-code",
+            ),
         ] {
             let found = parsed(method, url);
             assert_eq!(found.as_deref(), Some(expected), "{url}");
@@ -329,7 +362,11 @@ mod tests {
     fn everything_else_is_left_to_the_refusal() {
         for (method, url) in [
             // Not dispatched, writing, or unknown.
-            ("POST", "ValueSet/$lookup"),
+            ("POST", "ConceptMap/$closure"),
+            ("POST", "CodeSystem/$expand"),
+            // Not served: the terminology server cannot be sent the resource.
+            ("GET", "ConceptMap/c1/$translate"),
+            ("GET", "CodeSystem/c1/$subsumes"),
             ("POST", "$export"),
             ("POST", "Patient/p1/$meta-add"),
             // No such route, or not with this method.

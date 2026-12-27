@@ -2293,10 +2293,31 @@ mod tests {
             .join("/")
     }
 
+    /// What a forwarded terminology operation asks for (#4230): a type-level one
+    /// a search of the type whose content it answers from, an instance-level one
+    /// a read of the ValueSet it sends.
+    fn terminology_requirement(pattern: &str) -> Option<Classified> {
+        Some(match pattern {
+            "/CodeSystem/$lookup"
+            | "/CodeSystem/$validate-code"
+            | "/CodeSystem/$subsumes"
+            | "/ValueSet/$lookup" => operation("CodeSystem", FhirOperation::Search),
+            "/ValueSet/$expand" | "/ValueSet/$validate-code" => {
+                operation("ValueSet", FhirOperation::Search)
+            }
+            "/ConceptMap/$translate" => operation("ConceptMap", FhirOperation::Search),
+            "/ValueSet/{id}/$expand" | "/ValueSet/{id}/$validate-code" => {
+                operation("ValueSet", FhirOperation::Read)
+            }
+            _ => return None,
+        })
+    }
+
     /// Every declared route asks for what the path-shape rules gave a request
     /// with ordinary ids, so declaring the requirements changed no request
     /// that was classified correctly. The public discovery documents are the
-    /// exception: their shape was a read of a type named `.well-known`.
+    /// exception: their shape was a read of a type named `.well-known`. So are
+    /// the terminology operations (#4230), which no route served before.
     #[test]
     fn a_declared_route_requires_what_its_path_shape_did() {
         for declaration in requirements::declarations() {
@@ -2309,6 +2330,8 @@ mod tests {
                 let classified = classify(None, &path, &path, method);
                 if declaration.requirement == RouteRequirement::Public {
                     assert_eq!(classified, unclassified(true), "{method} {path}");
+                } else if let Some(expected) = terminology_requirement(declaration.pattern) {
+                    assert_eq!(classified, expected, "{method} {path}");
                 } else {
                     assert_eq!(classified, by_path_shape(&path, method), "{method} {path}");
                 }

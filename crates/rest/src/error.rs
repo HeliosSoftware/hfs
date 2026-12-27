@@ -236,6 +236,15 @@ pub enum RestError {
         outcome: serde_json::Value,
     },
 
+    /// A terminology operation forwarded to the terminology server failed there
+    /// (#4230). The outcome is one this server built, not the upstream body.
+    TerminologyOperationFailed {
+        /// The HTTP status to answer with.
+        status: StatusCode,
+        /// The OperationOutcome to return as the response body.
+        outcome: serde_json::Value,
+    },
+
     /// Unauthorized — missing or invalid authentication (HTTP 401).
     Unauthorized {
         /// Error message.
@@ -479,6 +488,9 @@ impl fmt::Display for RestError {
             RestError::BundlePatchFailed { status, .. } => {
                 write!(f, "Bundle PATCH failed with status {status}")
             }
+            RestError::TerminologyOperationFailed { status, .. } => {
+                write!(f, "Terminology operation failed with status {status}")
+            }
             RestError::Unauthorized { message } => {
                 write!(f, "Unauthorized: {}", message)
             }
@@ -660,6 +672,11 @@ impl RestError {
             RestError::BundlePatchFailed { status, .. } => {
                 (*status, "processing", "Bundle PATCH failed".to_string())
             }
+            RestError::TerminologyOperationFailed { status, .. } => (
+                *status,
+                "processing",
+                "Terminology operation failed".to_string(),
+            ),
             RestError::Unauthorized { message } => {
                 (StatusCode::UNAUTHORIZED, "login", message.clone())
             }
@@ -829,6 +846,9 @@ impl RestError {
             return (StatusCode::UNPROCESSABLE_ENTITY, outcome.clone());
         }
         if let RestError::BundlePatchFailed { status, outcome } = self {
+            return (*status, outcome.clone());
+        }
+        if let RestError::TerminologyOperationFailed { status, outcome } = self {
             return (*status, outcome.clone());
         }
         if let RestError::MultiIssue { outcome } = self {

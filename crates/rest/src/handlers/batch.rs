@@ -654,9 +654,11 @@ where
         std::collections::HashSet::new();
     // The entries that invoke an operation (#868). They are authorized and
     // their inputs judged here, where a refusal fails the bundle before any
-    // write, and run after the commit with the deferred GET entries: the
-    // operations dispatched only read.
+    // write. The operations dispatched only read: one whose answer depends on
+    // what is stored runs after the commit with the deferred GET entries, any
+    // other before it.
     let mut deferred_operations: Vec<(usize, BundleEntry, PreparedOperation)> = Vec::new();
+    let mut leading_operations: Vec<(usize, BundleEntry, PreparedOperation)> = Vec::new();
 
     for (index, mut entry) in json_entries.into_iter().enumerate() {
         if let Some((call, bundle_entry)) = take_operation_entry(&mut entry) {
@@ -669,13 +671,12 @@ where
                     bundle_entry.resource.as_ref(),
                     &format!("transaction entry {index}"),
                 )
-                .map_err(|error| match error {
-                    RestError::BadRequest { message } => RestError::BadRequest {
-                        message: format!("Entry {index}: {message}"),
-                    },
-                    other => other,
-                })?;
-            deferred_operations.push((index, bundle_entry, operation));
+                .map_err(|error| operation_entry_error(index, error))?;
+            if operation.reads_storage() {
+                deferred_operations.push((index, bundle_entry, operation));
+            } else {
+                leading_operations.push((index, bundle_entry, operation));
+            }
             continue;
         }
         match parse_bundle_entry(entry) {
@@ -1135,6 +1136,20 @@ where
         check_transaction_references(state, &tenant, fhir_version, principal, &indexed_entries)
             .await?;
 
+    // The terminology operations that depend on nothing stored here (#4230).
+    // Everything else the bundle asks for has been accepted, and nothing is
+    // written yet, so a failure still fails the bundle as a whole. They run
+    // outside the storage transaction, which would otherwise stay open for as
+    // long as the terminology server takes.
+    let mut leading_results: Vec<(usize, BundleEntry, BundleEntryResult)> =
+        Vec::with_capacity(leading_operations.len());
+    for (index, entry, operation) in leading_operations {
+        let answer = Box::pin(operation.execute(state, &tenant))
+            .await
+            .map_err(|error| operation_entry_error(index, error))?;
+        leading_results.push((index, entry, searchset_result(answer)));
+    }
+
     // Sort by processing order: DELETE -> POST -> PUT/PATCH -> GET
     indexed_entries.sort_by_key(|(_, entry, _)| method_processing_order(&entry.method));
 
@@ -1286,8 +1301,8 @@ where
             // *reachable* per-entry outcome on the transaction arm.
             //
             // Each runs under its own compartment, as it does in a batch.
-            let mut deferred_results: Vec<(usize, BundleEntry, BundleEntryResult)> =
-                Vec::with_capacity(deferred_gets.len() + deferred_operations.len());
+            let mut deferred_results = leading_results;
+            deferred_results.reserve(deferred_gets.len() + deferred_operations.len());
             for (index, entry, deferred) in deferred_gets {
                 let result = execute_get_entry(
                     state,
@@ -1403,6 +1418,11 @@ where
                 .map(|(index, entry, _)| (index, entry))
                 .chain(
                     deferred_operations
+                        .iter()
+                        .map(|(index, entry, _)| (index, entry)),
+                )
+                .chain(
+                    leading_results
                         .iter()
                         .map(|(index, entry, _)| (index, entry)),
                 );
@@ -4139,6 +4159,36 @@ fn take_operation_entry(entry: &mut Value) -> Option<(OperationCall, BundleEntry
         update_only: false,
     };
     Some((call, bundle_entry))
+}
+
+/// The failure of a transaction that rests on the operation of entry `index`,
+/// saying so.
+fn operation_entry_error(index: usize, error: RestError) -> RestError {
+    match error {
+        RestError::BadRequest { message } => RestError::BadRequest {
+            message: format!("Entry {index}: {message}"),
+        },
+        RestError::ServiceUnavailable { message } => RestError::ServiceUnavailable {
+            message: format!("Entry {index}: {message}"),
+        },
+        RestError::TerminologyOperationFailed {
+            status,
+            mut outcome,
+        } => {
+            // An upstream expression is relative to the request sent there.
+            for issue in outcome["issue"].as_array_mut().into_iter().flatten() {
+                if let Some(issue) = issue.as_object_mut() {
+                    issue.remove("location");
+                    issue.insert(
+                        "expression".to_string(),
+                        serde_json::json!([format!("Bundle.entry[{index}]")]),
+                    );
+                }
+            }
+            RestError::TerminologyOperationFailed { status, outcome }
+        }
+        other => other,
+    }
 }
 
 /// The entry result of an operation: `200` with the resource it answers with,
