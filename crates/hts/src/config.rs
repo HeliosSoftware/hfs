@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
 use helios_persistence::core::database_url::redact_database_url;
 
+use crate::operations::batch::MAX_BATCH_SLOTS;
+
 // ── Top-level CLI ─────────────────────────────────────────────────────────────
 
 /// Top-level CLI for the Helios Terminology Server.
@@ -107,12 +109,14 @@ pub struct HtsConfig {
     pub max_search_page_bytes: usize,
 
     /// How many batches (`POST /`, `ValueSet/$batch-validate-code` and
-    /// `CodeSystem/$batch-validate-code` together) may run at once. The
-    /// minimum is 1. Another one waits up to 5 s and is then refused with
-    /// HTTP 503. At most 4 times this number wait; any beyond that are
-    /// refused at once. Each running batch may hold 8 MiB of results.
+    /// `CodeSystem/$batch-validate-code` together) may run at once, from 1 to
+    /// 256. Another one waits up to 5 s and is then refused with HTTP 503. At
+    /// most 4 times this number wait; any beyond that are refused at once.
+    /// Each running batch may hold 8 MiB of results. A batch counts until its
+    /// answer is computed: an answer being sent, also up to 8 MiB, is held on
+    /// top of those, for as long as the client takes to read it.
     #[arg(long, env = "HTS_BATCH_SLOTS", default_value = "16",
-          value_parser = clap::value_parser!(u32).range(1..))]
+          value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_BATCH_SLOTS)))]
     pub batch_slots: u32,
 
     /// Bytes of computed ValueSet expansions the PostgreSQL backend keeps in
@@ -661,10 +665,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn at_least_one_batch_slot_is_required() {
+    fn the_batch_slots_go_from_1_to_256() {
         let parse = |slots: &str| HtsConfig::try_parse_from(["hts", "--batch-slots", slots]);
         assert_eq!(parse("9").unwrap().batch_slots, 9);
-        assert!(parse("0").is_err());
+        assert_eq!(parse("1").unwrap().batch_slots, 1);
+        assert_eq!(parse("256").unwrap().batch_slots, 256);
+        for refused in ["0", "257"] {
+            let error = parse(refused).expect_err(refused).to_string();
+            assert!(error.contains("1..=256"), "{error}");
+        }
         let unset = HtsConfig::try_parse_from(["hts"]).unwrap().batch_slots;
         assert_eq!((unset, HtsConfig::default().batch_slots), (16, 16));
     }

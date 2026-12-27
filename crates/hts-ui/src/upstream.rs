@@ -4060,8 +4060,13 @@ pub struct ImportResult {
     /// URL the request was sent to, for the "Request URL" line in
     /// the status partial (matches the workbench pattern from §7.3).
     pub request_url: String,
-    /// Pretty-printed raw response body. Empty on 413.
+    /// Pretty-printed raw response body; as received when it is not JSON.
+    /// Usually empty on 413.
     pub raw_body: String,
+    /// HTTP status of a 4xx answer whose body is not JSON, such as the empty
+    /// 408 of the HTS timeout layer. The status is then all the UI can
+    /// explain. `None` for every other answer.
+    pub unexplained_status: Option<u16>,
 }
 
 impl UpstreamClient {
@@ -4117,6 +4122,7 @@ impl UpstreamClient {
                 outcome: None,
                 request_url: url,
                 raw_body: raw,
+                unexplained_status: None,
             });
         }
 
@@ -4132,7 +4138,19 @@ impl UpstreamClient {
         // Parse loosely so a body that isn't quite an OO still surfaces
         // a rejection state (never a 5xx-shaped panic).
         if status_u16 >= 400 {
-            let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
+            let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+                // Not from HTS's error mapping: the timeout layer or a proxy.
+                // Keep the body as received and report the status.
+                return Ok(ImportResult {
+                    status: ImportStatus::Rejected,
+                    counts: None,
+                    issues: Vec::new(),
+                    outcome: None,
+                    request_url: url,
+                    raw_body: raw,
+                    unexplained_status: Some(status_u16),
+                });
+            };
             let outcome = if parsed
                 .get("resourceType")
                 .and_then(|v| v.as_str())
@@ -4152,6 +4170,7 @@ impl UpstreamClient {
                 outcome,
                 request_url: url,
                 raw_body: pretty,
+                unexplained_status: None,
             });
         }
 
@@ -4169,6 +4188,7 @@ impl UpstreamClient {
                     outcome: Some(OutcomeView::invalid_input(err.to_string())),
                     request_url: url,
                     raw_body: raw,
+                    unexplained_status: None,
                 });
             }
         };
@@ -4195,6 +4215,7 @@ impl UpstreamClient {
             outcome: None,
             request_url: url,
             raw_body: pretty,
+            unexplained_status: None,
         })
     }
 }

@@ -325,9 +325,12 @@ struct Answer {
     matches: Vec<TranslationMatch>,
     used_concept_maps: Vec<String>,
     messages: Vec<String>,
-    /// [`content_bytes`] of the matches of the request so far, those of its
-    /// earlier codings included.
+    /// [`content_bytes`] of `matches`.
     content_bytes: usize,
+    /// Those of the request's earlier codings, when every match added here is
+    /// also returned: the request can then be refused at the first match too
+    /// many. Zero when a target scope may still drop some of them.
+    earlier_bytes: usize,
 }
 
 /// The bytes of a match that depend on what the map holds: its texts and its
@@ -361,11 +364,18 @@ fn content_bytes(found: &TranslationMatch) -> usize {
     bytes
 }
 
+fn ensure_content_within(bytes: usize) -> Result<(), HtsError> {
+    ensure_translate_within(bytes, MAX_TRANSLATE_CONTENT_BYTES, "bytes of match content")
+}
+
 impl Answer {
-    /// An answer that goes on with what the request has spent so far.
-    fn of_request<B: TranslateStore>(reader: &Reader<'_, B>) -> Self {
+    /// An empty answer to `ask`, one of the codings of the request.
+    fn of_request<B: TranslateStore>(reader: &Reader<'_, B>, ask: &Ask) -> Self {
         Self {
-            content_bytes: reader.content_bytes,
+            earlier_bytes: match ask.target_scope {
+                Some(_) => 0,
+                None => reader.content_bytes,
+            },
             ..Default::default()
         }
     }
@@ -378,7 +388,7 @@ impl Answer {
     fn push(&mut self, found: TranslationMatch) -> Result<(), HtsError> {
         ensure_translate_within(self.matches.len() + 1, MAX_TRANSLATE_MATCHES, "matches")?;
         let bytes = self.content_bytes.saturating_add(content_bytes(&found));
-        ensure_translate_within(bytes, MAX_TRANSLATE_CONTENT_BYTES, "bytes of match content")?;
+        ensure_content_within(self.earlier_bytes.saturating_add(bytes))?;
         self.content_bytes = bytes;
         self.matches.push(found);
         Ok(())
@@ -434,7 +444,8 @@ pub struct Reader<'a, B: TranslateStore> {
     delegations: usize,
     /// Calls of `ValueSet/$validate-code` made.
     value_set_lookups: usize,
-    /// Bytes of match content given so far (see [`Answer::push`]).
+    /// Bytes of match content in the answers given so far (see
+    /// [`Reader::add_content`]).
     content_bytes: usize,
 }
 
@@ -457,6 +468,15 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
             value_set_lookups: 0,
             content_bytes: 0,
         }
+    }
+
+    /// Counts the `bytes` of match content one coding is answered with,
+    /// refusing the request when its codings together have more than
+    /// [`MAX_TRANSLATE_CONTENT_BYTES`]. Only what is returned counts, so an
+    /// answer from a cache counts the same as one worked out now.
+    fn add_content(&mut self, bytes: usize) -> Result<(), HtsError> {
+        self.content_bytes = self.content_bytes.saturating_add(bytes);
+        ensure_content_within(self.content_bytes)
     }
 
     /// How often the request asked `ValueSet/$validate-code` whether a code
@@ -836,10 +856,28 @@ pub async fn translate_all<B: TranslateStore>(
     ctx: &TenantContext,
     requests: &[TranslateRequest],
 ) -> Result<Vec<TranslateResponse>, HtsError> {
+    translate_all_cached(backend, ctx, requests, |_| None).await
+}
+
+/// [`translate_all`], taking the answer of a concept from `cached` when it
+/// has one. Such an answer counts towards the limit on match content as if it
+/// had been worked out here.
+pub(crate) async fn translate_all_cached<B: TranslateStore>(
+    backend: &B,
+    ctx: &TenantContext,
+    requests: &[TranslateRequest],
+    cached: impl Fn(&TranslateRequest) -> Option<Arc<TranslateResponse>>,
+) -> Result<Vec<TranslateResponse>, HtsError> {
     let mut reader = Reader::new(backend, ctx);
     let mut answers = Vec::with_capacity(requests.len());
     for request in requests {
-        answers.push(translate_with(&mut reader, request).await?);
+        answers.push(match cached(request) {
+            Some(answer) => {
+                reader.add_content(answer.matches.iter().map(content_bytes).sum())?;
+                (*answer).clone()
+            }
+            None => translate_with(&mut reader, request).await?,
+        });
     }
     Ok(answers)
 }
@@ -1176,7 +1214,7 @@ async fn forward<B: TranslateStore>(
         return no_maps(reader.backend, reader.ctx, ask, true, issues).await;
     }
 
-    let mut answer = Answer::of_request(reader);
+    let mut answer = Answer::of_request(reader, ask);
     if unchecked > 0 {
         answer.note(too_many_scopes(unchecked));
     }
@@ -1188,7 +1226,6 @@ async fn forward<B: TranslateStore>(
         let mut chain = vec![canonical.clone()];
         consult(reader, ask, candidate, &mut chain, &mut answer).await?;
     }
-    reader.content_bytes = answer.content_bytes;
 
     // The maps that gave a translation before the target scope is applied.
     let translated_by: HashSet<String> = answer
@@ -1201,6 +1238,7 @@ async fn forward<B: TranslateStore>(
         Some(scope) => hold_to_target_scope(reader, scope, &mut answer).await?,
         None => Vec::new(),
     };
+    reader.add_content(answer.content_bytes)?;
     let errors = check_targets(reader, &mut answer.matches).await?;
 
     let result = answer.matches.iter().any(TranslationMatch::is_translation);
@@ -1664,7 +1702,10 @@ async fn hold_to_target_scope<B: TranslateStore>(
         let concept = format!("{}#{}", found.concept_system, found.concept_code);
         match verdicts.get(&key).copied().flatten() {
             Some(true) => kept.push(found),
-            Some(false) => dropped.push((origin_of(&found), concept)),
+            Some(false) => {
+                answer.content_bytes -= content_bytes(&found);
+                dropped.push((origin_of(&found), concept));
+            }
             None => {
                 found.note = Some(format!(
                     "'{concept}' could not be checked against the target scope '{scope}'"
@@ -1723,7 +1764,7 @@ async fn reverse<B: TranslateStore>(
         });
     }
 
-    let mut answer = Answer::of_request(reader);
+    let mut answer = Answer::of_request(reader, ask);
     if unchecked > 0 {
         answer.note(too_many_scopes(unchecked));
     }
@@ -1772,7 +1813,7 @@ async fn reverse<B: TranslateStore>(
             }
         }
     }
-    reader.content_bytes = answer.content_bytes;
+    reader.add_content(answer.content_bytes)?;
 
     if answer.matches.is_empty() && answer.messages.is_empty() {
         if maps.iter().all(|map| groups_for(map, ask).is_empty()) || any_scoped_out {

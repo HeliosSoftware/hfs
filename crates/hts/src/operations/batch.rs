@@ -27,11 +27,13 @@
 //! included; another one waits for a slot, before its body is parsed, and is
 //! then refused with `503` / `throttled` (see [`BatchBody`]).  While
 //! [`BATCH_WAITERS_PER_SLOT`] batches wait for each slot, another one is refused
-//! at once.  The loop yields to the runtime once per entry, so the request
-//! timeout can end it.
+//! at once.  The loop yields to the runtime at least once per
+//! [`TIME_SLICE`] of entries, so the request timeout can end it.
 //!
 //! # FHIR specification
 //! <https://hl7.org/fhir/http.html#transaction>
+
+use std::time::{Duration, Instant};
 
 use axum::{
     Json,
@@ -48,7 +50,10 @@ use crate::state::AppState;
 use crate::traits::TerminologyBackend;
 
 use super::expand::inject_accept_language;
-use super::format::{fhir_respond, json_bytes, negotiate_format};
+use super::format::{
+    ResponseFormat, append_json_within, fhir_respond, json_bytes, json_text_response,
+    negotiate_format,
+};
 use super::params::extract_parameter_array;
 use super::translate::process_translate;
 use super::validate_code::{process_validate_code, process_vs_validate_code};
@@ -70,10 +75,16 @@ pub const MAX_BATCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// once, unless `HTS_BATCH_SLOTS` says otherwise.
 ///
 /// One batch runs up to a thousand operations and holds all their results, so
-/// the slots bound what the batches being answered hold between them: 128 MiB
-/// of results at most. With 4 slots, 16 clients that send batches of 500
-/// ValueSet validations had a third or more of them refused.
+/// the slots bound what the batches being computed hold between them: 16 times
+/// [`MAX_BATCH_RESPONSE_BYTES`] of results. The slot is given back when the
+/// answer is ready, so an answer being sent is not counted: each one holds up
+/// to [`MAX_BATCH_RESPONSE_BYTES`] more until its client has read it. With 4
+/// slots, 16 clients that send batches of 500 ValueSet validations had a third
+/// or more of them refused.
 pub const BATCH_SLOTS: usize = 16;
+
+/// The largest number `HTS_BATCH_SLOTS` accepts.
+pub const MAX_BATCH_SLOTS: u32 = 256;
 
 /// How many batches may wait for each batch slot.
 ///
@@ -87,7 +98,8 @@ pub const BATCH_WAITERS_PER_SLOT: usize = 4;
 /// The slot is taken once the body has arrived, so that a slow upload does not
 /// keep it from other batches, and before the body is parsed, which takes
 /// several times its size in memory. For the same reason a batch counts as
-/// waiting ([`BATCH_WAITERS_PER_SLOT`]) only once its body has arrived. Keep `slot` until the batch is answered.
+/// waiting ([`BATCH_WAITERS_PER_SLOT`]) only once its body has arrived. Keep
+/// `slot` until the answer is computed.
 pub struct BatchBody {
     pub(crate) body: Value,
     pub(crate) slot: OwnedSemaphorePermit,
@@ -119,38 +131,156 @@ impl<B: TerminologyBackend> FromRequest<AppState<B>> for BatchBody {
     }
 }
 
-/// The entries of a batch answer, holding at most
+/// How long the loop of a batch may answer entries before it gives control
+/// back to the runtime.
+const TIME_SLICE: Duration = Duration::from_millis(1);
+
+/// Lets the request timeout, or a client that goes away, end a loop whose
+/// entries never wait. A yield costs more than a cheap entry, so there is one
+/// per [`TIME_SLICE`] and not one per entry.
+#[derive(Default)]
+pub(crate) struct TimeSlice {
+    /// When the slice began; `None` before the first entry.
+    started: Option<Instant>,
+}
+
+impl TimeSlice {
+    /// Call before each entry: yields when the slice is used up.
+    pub(crate) async fn next_entry(&mut self) {
+        match self.started {
+            Some(started) if started.elapsed() < TIME_SLICE => return,
+            Some(_) => tokio::task::yield_now().await,
+            None => {}
+        }
+        self.started = Some(Instant::now());
+    }
+}
+
+/// The answer to a batch, built entry by entry. The entries hold at most
 /// [`MAX_BATCH_RESPONSE_BYTES`] between them.
 pub(crate) struct ResponseEntries {
-    entries: Vec<Value>,
+    /// How many entries the answer will have.
+    expected: usize,
+    /// What the entries take as compact JSON, without the commas.
     bytes: usize,
+    answer: Answer,
+}
+
+enum Answer {
+    /// The text up to the last entry, and what follows the entries.
+    Json { text: Vec<u8>, tail: String },
+    /// The XML is made from the whole resource, whose `list` the entries are.
+    Xml {
+        envelope: Value,
+        list: &'static str,
+        entries: Vec<Value>,
+    },
 }
 
 impl ResponseEntries {
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
+    /// The answer is `envelope` with the entries in its `list`, which is an
+    /// empty array and the only one in `envelope`.
+    pub(crate) fn new(
+        format: ResponseFormat,
+        envelope: Value,
+        list: &'static str,
+        expected: usize,
+    ) -> Self {
+        let answer = match format {
+            ResponseFormat::Json => {
+                // Split where the entries go, whatever the order of the keys.
+                let text = envelope.to_string();
+                let (head, tail) = text.split_once("[]").expect("an empty list");
+                Answer::Json {
+                    text: format!("{head}[").into_bytes(),
+                    tail: format!("]{tail}"),
+                }
+            }
+            ResponseFormat::Xml => Answer::Xml {
+                envelope,
+                list,
+                entries: Vec::with_capacity(expected),
+            },
+        };
         Self {
-            entries: Vec::with_capacity(capacity),
+            expected,
             bytes: 0,
+            answer,
         }
     }
 
     /// Adds `entry`, or refuses the whole batch with [`HtsError::TooCostly`]
     /// when the entries would pass the limit.
     pub(crate) fn push(&mut self, entry: Value) -> Result<(), HtsError> {
-        self.bytes = self.bytes.saturating_add(json_bytes(&entry));
-        if self.bytes > MAX_BATCH_RESPONSE_BYTES {
+        let room = MAX_BATCH_RESPONSE_BYTES - self.bytes;
+        let first = self.bytes == 0;
+        let written = match &mut self.answer {
+            Answer::Json { text, tail } => {
+                if !first {
+                    text.push(b',');
+                }
+                let written = append_json_within(text, &entry, room)?;
+                if let (true, Some(bytes)) = (first, written) {
+                    // The entries of a batch tend to be of one size.
+                    let others = self.expected.saturating_sub(1).saturating_mul(bytes + 1);
+                    text.reserve(others.min(room) + tail.len());
+                }
+                written
+            }
+            Answer::Xml { entries, .. } => {
+                let bytes = json_bytes(&entry);
+                entries.push(entry);
+                (bytes <= room).then_some(bytes)
+            }
+        };
+        let Some(written) = written else {
             return Err(HtsError::TooCostly(format!(
                 "The batch answers with more than {MAX_BATCH_RESPONSE_BYTES} bytes; \
                  split it into several smaller batches"
             )));
-        }
-        self.entries.push(entry);
+        };
+        self.bytes += written;
         Ok(())
     }
 
-    pub(crate) fn into_vec(self) -> Vec<Value> {
-        self.entries
+    pub(crate) fn into_response(self) -> Response {
+        match self.answer {
+            Answer::Json { mut text, tail } => {
+                text.extend_from_slice(tail.as_bytes());
+                json_text_response(text)
+            }
+            Answer::Xml {
+                mut envelope,
+                list,
+                entries,
+            } => {
+                envelope[list] = Value::Array(entries);
+                fhir_respond(envelope, ResponseFormat::Xml)
+            }
+        }
     }
+}
+
+/// What `answer` gives when it is polled once, or `None` when it gave control
+/// back, which is where a timeout or a cancellation ends it. Tokio's own
+/// budget is off, so only the code under test can give control back.
+#[cfg(test)]
+pub(crate) fn one_poll<T>(answer: impl Future<Output = T>) -> Option<T> {
+    futures::FutureExt::now_or_never(tokio::task::unconstrained(answer))
+}
+
+/// Checks that two answers have the same status, headers and bytes.
+/// `Content-Length`, which the router adds, is left out.
+#[cfg(test)]
+pub(crate) async fn assert_same_response(mut answer: Response, expected: Response) {
+    answer.headers_mut().remove(header::CONTENT_LENGTH);
+    assert_eq!(answer.status(), expected.status());
+    assert_eq!(answer.headers(), expected.headers());
+    let text = async |response: Response| {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        String::from_utf8(bytes.unwrap().to_vec()).unwrap()
+    };
+    assert_eq!(text(answer).await, text(expected).await);
 }
 
 // ── Entry dispatch ─────────────────────────────────────────────────────────────
@@ -263,12 +393,18 @@ pub async fn batch_handler<B: TerminologyBackend>(
             .filter_map(|entry| entry["resource"]["parameter"].as_array())
             .map(Vec::as_slice),
     )?;
-    let mut response_entries = ResponseEntries::with_capacity(entries.len());
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let format = negotiate_format(raw.as_deref(), accept);
+    let envelope = json!({
+        "resourceType": "Bundle",
+        "type": "batch-response",
+        "entry": []
+    });
+    let mut response_entries = ResponseEntries::new(format, envelope, "entry", entries.len());
+    let mut slice = TimeSlice::default();
 
     for entry in entries {
-        // An entry may be answered without ever waiting; without this the
-        // request timeout could not end the loop.
-        tokio::task::yield_now().await;
+        slice.next_entry().await;
         let url = entry["request"]["url"].as_str().unwrap_or("");
         let resource = entry.get("resource").unwrap_or(&Value::Null);
 
@@ -282,25 +418,13 @@ pub async fn batch_handler<B: TerminologyBackend>(
         response_entries.push(response_entry)?;
     }
 
-    // ── Build batch-response Bundle ───────────────────────────────────────────
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let format = negotiate_format(raw.as_deref(), accept);
-    Ok(fhir_respond(
-        json!({
-            "resourceType": "Bundle",
-            "type": "batch-response",
-            "entry": response_entries.into_vec()
-        }),
-        format,
-    ))
+    Ok(response_entries.into_response())
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use axum::{Router, extract::DefaultBodyLimit, routing::post};
     use tower::ServiceExt;
@@ -786,12 +910,123 @@ mod tests {
         uploads.iter().for_each(|upload| upload.abort());
     }
 
-    /// Entries that fail before any backend call never wait, so without a
-    /// yield the whole loop runs inside one poll and no timer can end it.
+    #[tokio::test]
+    async fn a_time_slice_yields_only_when_it_is_used_up() {
+        let slice = |started| TimeSlice { started };
+        let now = Instant::now();
+        assert!(one_poll(slice(None).next_entry()).is_some(), "first entry");
+        // `elapsed` is zero until the slice begins.
+        let mut fresh = slice(Some(now + Duration::from_secs(3600)));
+        assert!(one_poll(fresh.next_entry()).is_some());
+
+        let mut used_up = slice(now.checked_sub(TIME_SLICE));
+        assert!(used_up.started.is_some());
+        assert!(one_poll(used_up.next_entry()).is_none());
+        used_up.next_entry().await;
+        assert!(used_up.started >= Some(now), "a new slice begins");
+    }
+
+    /// Everything around the loop, and one entry, is answered in one poll. A
+    /// full batch of that entry takes several time slices (its answer is over
+    /// 4 MB), so it is not: only the loop can have given control back.
     #[tokio::test]
     async fn a_timeout_ends_a_batch_of_entries_that_never_wait() {
-        let answer = post_json(make_app(), bundle_of("batch", MAX_BATCH_ENTRIES));
-        assert!(tokio::time::timeout(Duration::ZERO, answer).await.is_err());
+        let app = make_app();
+        let entry = json!({
+            "resource": {"resourceType": "Parameters", "parameter": []},
+            "request": {"method": "POST", "url": "x".repeat(2048)}
+        });
+        let post = |n| {
+            let entries = vec![entry.clone(); n];
+            let body = json!({"resourceType": "Bundle", "type": "batch", "entry": entries});
+            post_json(app.clone().layer(DefaultBodyLimit::disable()), body)
+        };
+        for n in [0, 1] {
+            let answer = one_poll(post(n));
+            assert_eq!(answer.expect("no wait outside the loop").status(), 200);
+        }
+        assert!(one_poll(post(MAX_BATCH_ENTRIES)).is_none());
+        assert_eq!(post(MAX_BATCH_ENTRIES).await.status(), 200);
+    }
+
+    /// The bytes of the entries count, not the commas between them.
+    #[test]
+    fn the_answer_holds_exactly_the_byte_limit() {
+        for format in [ResponseFormat::Json, ResponseFormat::Xml] {
+            let new = || ResponseEntries::new(format, json!({"entry": []}), "entry", 3);
+            // Two bytes of each entry are its quotes.
+            let text = |bytes: usize| Value::from("x".repeat(bytes - 2));
+            let half = MAX_BATCH_RESPONSE_BYTES / 2;
+
+            let mut full = new();
+            full.push(text(half)).unwrap();
+            full.push(text(half)).unwrap();
+            assert!(matches!(full.push(json!(1)), Err(HtsError::TooCostly(_))));
+
+            let mut over = new();
+            over.push(text(half)).unwrap();
+            let refused = over.push(text(half + 1)).unwrap_err();
+            assert!(refused.to_string().contains("more than 8388608 bytes"));
+        }
+    }
+
+    /// The answer, status, headers and bytes, is the one of the whole Bundle
+    /// built as a value.
+    #[tokio::test]
+    async fn the_answer_is_the_serialized_bundle() {
+        let state = make_state();
+        let operation = |url: &str, parameter: Value| {
+            json!({
+                "resource": {"resourceType": "Parameters", "parameter": parameter},
+                "request": {"method": "POST", "url": url}
+            })
+        };
+        let cs = |code: &str| {
+            operation(
+                "CodeSystem/$validate-code",
+                json!([
+                    {"name": "url", "valueUri": "http://example.org/cs"},
+                    {"name": "code", "valueCode": code}
+                ]),
+            )
+        };
+        let translate = json!([
+            {"name": "url", "valueUri": "http://example.org/cm"},
+            {"name": "code", "valueCode": "A"}
+        ]);
+        let mixed = vec![
+            cs("A"),
+            json!({}),
+            cs("no \"such\" \\ code\u{1} é 漢 []"),
+            operation("ConceptMap/$translate", translate),
+            operation("CodeSystem/$lookup", json!([])),
+            cs("B"),
+        ];
+        for entries in [vec![], vec![json!({})], mixed] {
+            let mut expected = Vec::new();
+            for entry in &entries {
+                let url = entry["request"]["url"].as_str().unwrap_or("");
+                let answer =
+                    dispatch_entry(&state, &HeaderMap::new(), url, &entry["resource"]).await;
+                expected.push(match answer {
+                    Ok(body) => json!({"resource": body, "response": {"status": "200"}}),
+                    Err(e) => error_entry(&e),
+                });
+            }
+            let ok = expected.iter().filter(|e| e["response"]["status"] == "200");
+            assert_eq!(ok.count(), if entries.len() > 1 { 4 } else { 0 });
+            let expected = json!({
+                "resourceType": "Bundle", "type": "batch-response", "entry": expected
+            });
+            let body = json!({"resourceType": "Bundle", "type": "batch", "entry": entries});
+            for (uri, format) in [
+                ("/", ResponseFormat::Json),
+                ("/?_format=xml", ResponseFormat::Xml),
+            ] {
+                let answer = post_to(app_of(state.clone()), uri, body.clone()).await;
+                assert_same_response(answer, fhir_respond(expected.clone(), format)).await;
+            }
+        }
     }
 
     #[tokio::test]

@@ -23,7 +23,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::info;
 
-use crate::backends::concept_closure::{MAX_CLOSURE_ROWS, refusal_of};
+use crate::backends::concept_closure::{
+    ClosureRebuild, MAX_CLOSURE_ROWS, MAX_REST_CLOSURE_ROWS, refusal_of, rest_refusal_of,
+};
 use crate::backends::response_cache::{ResponseCache, response_cache};
 use crate::error::HtsError;
 use crate::import::bundle_parser::{self, ParsedCodeSystem, ParsedConceptMap, ParsedValueSet};
@@ -439,37 +441,11 @@ impl PostgresTerminologyBackend {
 
     /// Replaces how many `concept_closure` rows an import, the finalization of
     /// one, or a REST write may give a code system before it is refused with
-    /// [`HtsError::TooCostly`]. The default is 200,000,000.
+    /// [`HtsError::TooCostly`]. The default is 200,000,000. A REST write never
+    /// gets more than 1,000,000.
     pub fn with_max_closure_rows(mut self, rows: usize) -> Self {
         self.max_closure_rows = rows;
         self
-    }
-
-    /// Build (or rebuild) `concept_closure` for every system that has
-    /// hierarchy edges but no closure rows.
-    ///
-    /// Called once at the end of a CLI bulk import so the server's first
-    /// request doesn't pay the build cost. For SNOMED CT (~20M closure pairs)
-    /// this takes ~30–60 s.
-    ///
-    /// # Errors
-    ///
-    /// [`HtsError::TooCostly`], after every other system is done, when one was
-    /// left without a closure for its size.
-    pub async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
-        let mut client = self.import_connection().await?;
-        let outcome = schema::migrate_concept_closure_within(&mut client, self.max_closure_rows)
-            .await
-            .map_err(|e| {
-                HtsError::StorageError(format!("concept_closure migration: {}", error_chain(&e)))
-            })?;
-        client.release().await;
-        // An answer from the closure-less state, or one that must now be
-        // refused, may be sitting in the caches.
-        if outcome.rebuilt > 0 || !outcome.refused.is_empty() {
-            self.invalidate_caches();
-        }
-        outcome.into_result()
     }
 
     /// Report the CodeSystem, ValueSet and ConceptMap rows that still have no
@@ -1064,9 +1040,21 @@ impl BundleImportBackend for PostgresTerminologyBackend {
         self.import_parsed(ctx, parsed).await
     }
 
-    /// Delegates to the inherent [`Self::rebuild_missing_closures`].
-    async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
-        PostgresTerminologyBackend::rebuild_missing_closures(self).await
+    /// For SNOMED CT (~20M closure pairs) this takes ~30–60 s.
+    async fn rebuild_closures(&self) -> Result<ClosureRebuild, HtsError> {
+        let mut client = self.import_connection().await?;
+        let outcome = schema::migrate_concept_closure_within(&mut client, self.max_closure_rows)
+            .await
+            .map_err(|e| {
+                HtsError::StorageError(format!("concept_closure migration: {}", error_chain(&e)))
+            })?;
+        client.release().await;
+        // An answer from the closure-less state, or one that must now be
+        // refused, may be sitting in the caches.
+        if outcome.changed_answers() {
+            self.invalidate_caches();
+        }
+        Ok(outcome)
     }
 
     /// Write an already-parsed bundle, skipping the JSON parse step.
@@ -1360,8 +1348,9 @@ impl BundleImportBackend for PostgresTerminologyBackend {
 }
 
 /// Strict normalized replacement inside the active persistence transaction. A
-/// code system whose closure would take more than `max_closure_rows` rows is
-/// refused with [`HtsError::TooCostly`]; the caller rolls back.
+/// code system whose closure would take more than `max_closure_rows` rows, or
+/// more than [`MAX_REST_CLOSURE_ROWS`], is refused with
+/// [`HtsError::TooCostly`]; the caller rolls back.
 pub(crate) async fn write_resource_in_transaction(
     client: &deadpool_postgres::Client,
     resource_type: &str,
@@ -1444,12 +1433,10 @@ pub(crate) async fn write_resource_in_transaction(
             .await
             .map_err(|error| HtsError::StorageError(error_chain(&error)))?;
         let sid: String = row.get(0);
-        // The build applies the default limit itself. Only a lower one needs
-        // this extra walk.
-        if max_closure_rows < MAX_CLOSURE_ROWS {
-            schema::ensure_closure_within(&***client, &sid, max_closure_rows).await?;
-        }
-        schema::build_concept_closure_in_transaction(&***client, &sid).await?;
+        let max_rows = max_closure_rows.min(MAX_REST_CLOSURE_ROWS);
+        schema::write_concept_closure(&***client, &sid, max_rows)
+            .await
+            .map_err(|e| rest_refusal_of(&cs.url, e))?;
     }
     for vs in &parsed.value_sets {
         write_value_set(client, vs, &mut identities, &mut stats).await?;

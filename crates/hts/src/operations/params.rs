@@ -226,15 +226,47 @@ fn coding_count(param: &Value) -> usize {
     coding_parts + in_concepts
 }
 
+/// The parameters whose occurrences are counted, and how many a request may
+/// carry of each.
+const REPEAT_LIMITS: [(&str, usize); 2] = [
+    ("useSupplement", MAX_USE_SUPPLEMENTS),
+    ("property", MAX_PROPERTY_PARAMS),
+];
+
+fn count_named(params: &[Value], name: &str) -> usize {
+    params
+        .iter()
+        .filter(|p| p.get("name").and_then(Value::as_str) == Some(name))
+        .count()
+}
+
+/// Refuse a `validation` of a `$batch-validate-code` that repeats a parameter
+/// past the limit of one request, counting its `own` parameters and those
+/// `shared` by the batch together. The message says how many came from each.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::TooCostly`].
+pub(crate) fn ensure_validation_repeats_within_limit(
+    own: &[Value],
+    shared: &[Value],
+) -> Result<(), HtsError> {
+    for (name, limit) in REPEAT_LIMITS {
+        let (own, shared) = (count_named(own, name), count_named(shared, name));
+        let count = own + shared;
+        if count > limit {
+            return Err(HtsError::TooCostly(format!(
+                "A request may carry at most {limit} '{name}' parameters, got {count} \
+                 ({shared} shared by the batch and {own} of this validation)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_repeats(params: &[Value]) -> Result<(), HtsError> {
-    for (name, limit) in [
-        ("useSupplement", MAX_USE_SUPPLEMENTS),
-        ("property", MAX_PROPERTY_PARAMS),
-    ] {
-        let count = params
-            .iter()
-            .filter(|p| p.get("name").and_then(Value::as_str) == Some(name))
-            .count();
+    for (name, limit) in REPEAT_LIMITS {
+        let count = count_named(params, name);
         if count > limit {
             return Err(HtsError::TooCostly(format!(
                 "A request may carry at most {limit} '{name}' parameters, got {count}"
@@ -975,6 +1007,26 @@ mod tests {
                 too_costly(ensure_scalar_params_within_limit(&params)),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn the_repeats_of_a_validation_count_with_the_shared_ones() {
+        for (name, limit) in REPEAT_LIMITS {
+            let params = |n| vec![json!({"name": name, "valueString": "x"}); n];
+            let check =
+                |own, shared| ensure_validation_repeats_within_limit(&params(own), &params(shared));
+            assert!(check(limit - 20, 20).is_ok(), "{name}");
+            let Err(HtsError::TooCostly(message)) = check(limit - 19, 20) else {
+                panic!("{name} is not refused");
+            };
+            let counts = format!(
+                "at most {limit} '{name}' parameters, got {} (20 shared by the batch and {} of \
+                 this validation)",
+                limit + 1,
+                limit - 19
+            );
+            assert!(message.contains(&counts), "{message}");
         }
     }
 

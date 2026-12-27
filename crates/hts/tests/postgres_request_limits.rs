@@ -26,6 +26,7 @@ const MAX_LOOKUP_CHILDREN: i32 = 10_000;
 struct Fixture {
     backend: PostgresTerminologyBackend,
     base: String,
+    database_url: String,
 }
 
 impl Fixture {
@@ -61,7 +62,11 @@ impl Fixture {
             .await
             .expect("terminology backend");
         let base = format!("http://limits.{}/", uuid::Uuid::new_v4().simple());
-        let fixture = Self { backend, base };
+        let fixture = Self {
+            backend,
+            base,
+            database_url: url.to_owned(),
+        };
         fixture
             .import(json!({
                 "resourceType": "CodeSystem",
@@ -99,6 +104,44 @@ impl Fixture {
             .execute(&sql.replace("{base}", &self.base), &[])
             .await
             .unwrap()
+    }
+
+    /// The first column of what `sql` finds.
+    async fn column<T: for<'a> tokio_postgres::types::FromSql<'a>>(&self, sql: &str) -> Vec<T> {
+        let client = self.backend.pool().get().await.unwrap();
+        let rows = client.query(&sql.replace("{base}", &self.base), &[]).await;
+        rows.unwrap().iter().map(|row| row.get(0)).collect()
+    }
+
+    /// Puts a view in place of `concepts` that counts the codes read from it
+    /// in the sequence `codes_read`, which a failed request does not undo.
+    ///
+    /// The function is called STABLE so that the view is merged into the query
+    /// that reads it, and costly so that a sort under a LIMIT runs before it:
+    /// the count is what the query returns, whichever plan is chosen.
+    async fn count_codes_read(&self) {
+        let client = self.backend.pool().get().await.unwrap();
+        client
+            .batch_execute(
+                "CREATE SEQUENCE codes_read;
+                 CREATE FUNCTION count_read(code TEXT) RETURNS TEXT
+                     LANGUAGE plpgsql STABLE COST 100000
+                     AS $$ BEGIN PERFORM nextval('codes_read'); RETURN code; END $$;
+                 ALTER TABLE concepts RENAME TO concepts_table;
+                 CREATE VIEW concepts AS
+                     SELECT id, system_id, count_read(code) AS code, display
+                       FROM concepts_table;",
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Codes read since the last call; see [`Self::count_codes_read`].
+    async fn codes_read(&self) -> i64 {
+        let sql = "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM codes_read";
+        let read = self.column(sql).await[0];
+        self.sql("SELECT setval('codes_read', 1, false)").await;
+        read
     }
 
     async fn system_id(&self) -> String {
@@ -396,6 +439,51 @@ async fn an_expansion_stops_loading_at_the_load_limit() {
     refused(fixture.expand(limited(0, 1000)).await);
 }
 
+/// The store is asked for one code more than the limit leaves, enough to see
+/// that there are too many, and not for the whole code system.
+#[tokio::test]
+async fn an_expansion_reads_one_code_past_the_load_limit() {
+    let mut fixture = Fixture::isolated().await;
+    let big = fixture.url("big");
+    let concepts: Vec<_> = (0..200).map(|i| json!({"code": format!("n{i}")})).collect();
+    fixture
+        .import(
+            json!({"resourceType": "CodeSystem", "url": big, "status": "active",
+            "content": "complete", "concept": concepts}),
+        )
+        .await;
+    fixture.count_codes_read().await;
+    let small = json!({"system": fixture.url("cs")});
+    let big = json!({"system": big});
+    let request = |compose: Value| ExpandRequest {
+        value_set: Some(json!({"resourceType": "ValueSet", "compose": compose})),
+        count: Some(1),
+        ..Default::default()
+    };
+    let include = request(json!({"include": [big]}));
+    // The include reads 3 codes, the exclude may read what they leave.
+    let exclude = request(json!({"include": [small], "exclude": [big]}));
+
+    let unlimited = fixture.backend.clone().with_expansion_cache_bytes(0);
+    let limit = 20;
+    fixture.backend = unlimited.clone().with_expansion_load_limit(limit);
+    for (name, request, every) in [("include", include, 200), ("exclude", exclude, 203)] {
+        fixture.codes_read().await;
+        let refused = fixture.expand(request.clone()).await;
+        assert!(
+            matches!(refused, Err(HtsError::ExpansionTooCostly(_))),
+            "{name}: {refused:?}"
+        );
+        // Less than the limit by the little that the compose itself counts.
+        let read = fixture.codes_read().await;
+        assert!((10..=limit as i64 + 1).contains(&read), "{name}: {read}");
+        // Without the limit the same request reads, and counts, every code.
+        let ctx = TenantContext::system();
+        unlimited.expand(&ctx, request).await.unwrap();
+        assert_eq!(fixture.codes_read().await, every, "{name}, unlimited");
+    }
+}
+
 #[tokio::test]
 async fn a_closure_over_the_row_limit_is_not_built() {
     let fixture = Fixture::new().await;
@@ -610,14 +698,14 @@ async fn a_refused_closure_is_not_measured_again() {
     let system = fixture.system_id().await;
     let rebuild = async |limit: usize| {
         let backend = fixture.backend.clone().with_max_closure_rows(limit);
-        BundleImportBackend::rebuild_missing_closures(&backend).await
+        let outcome = BundleImportBackend::rebuild_closures(&backend).await;
+        let outcome = outcome.unwrap();
+        (outcome.rebuilt, outcome.refused, outcome.still_refused)
     };
-    let refused = async |limit: usize| {
-        let Err(HtsError::TooCostly(reason)) = rebuild(limit).await else {
-            panic!("not refused");
-        };
-        assert!(reason.contains(&fixture.url("cs|1.0")), "{reason}");
-    };
+    let named = || vec![fixture.url("cs|1.0")];
+    let built = (1, vec![], vec![]);
+    let measured = (0, named(), vec![]);
+    let not_measured = (0, vec![], named());
     let sql = async |sql: &str| {
         let client = fixture.backend.pool().get().await.unwrap();
         client.execute(sql, &[&system]).await.unwrap()
@@ -626,18 +714,18 @@ async fn a_refused_closure_is_not_measured_again() {
 
     // The first one has a closure from before, the second one none.
     sql(stale).await;
-    refused(5).await;
-    refused(4).await;
-    assert_eq!(rebuild(6).await.unwrap(), 1, "a higher limit measures it");
+    assert_eq!(rebuild(5).await, measured);
+    assert_eq!(rebuild(4).await, not_measured);
+    assert_eq!(rebuild(6).await, built, "a higher limit measures it");
     sql("DELETE FROM concept_closure WHERE system_id = $1").await;
-    refused(5).await;
+    assert_eq!(rebuild(5).await, measured);
 
     // Small enough now, which only a walk could tell.
     sql("DELETE FROM concept_hierarchy WHERE system_id = $1 AND child_code = 'c'").await;
-    refused(5).await;
+    assert_eq!(rebuild(5).await, not_measured);
     sql(stale).await;
-    assert_eq!(rebuild(5).await.unwrap(), 1);
-    assert_eq!(rebuild(5).await.unwrap(), 0);
+    assert_eq!(rebuild(5).await, built);
+    assert_eq!(rebuild(5).await, (0, vec![], vec![]));
 }
 
 /// Whatever answers a page (the computation, the stored rows, the memory, or
@@ -739,15 +827,153 @@ async fn every_page_of_an_expansion_comes_from_one_order() {
         }
     }
 
-    // Rows stored before their order was are not served.
-    let sql = "UPDATE value_set_expansions SET ord = NULL";
-    assert!(fixture.sql(sql).await > 0);
+    // Rows stored before their order was are not served, but computed and
+    // stored again. Written back to front, no plan reads them in the right
+    // order by accident.
+    let whole_rows = "FROM value_set_expansions e JOIN value_sets v ON v.id = e.value_set_id
+                      WHERE v.url = '{base}whole'";
+    let stored = format!("SELECT code {whole_rows} ORDER BY ord NULLS FIRST");
+    let in_order: Vec<String> = fixture.column(&stored).await;
+    assert_eq!(in_order[1..], codes);
+    fixture
+        .sql(&format!(
+            "CREATE TABLE unordered AS SELECT e.* {whole_rows} ORDER BY ord DESC"
+        ))
+        .await;
+    fixture.sql("DELETE FROM value_set_expansions").await;
+    let sql = "INSERT INTO value_set_expansions (value_set_id, system_url, code, display, version)
+               SELECT value_set_id, system_url, code, display, version FROM unordered";
+    assert_eq!(fixture.sql(sql).await, in_order.len() as u64);
+    assert_ne!(fixture.column::<String>(&stored).await, in_order);
     let request = ExpandRequest {
         url: Some(fixture.url("whole")),
         ..Default::default()
     };
     let again = codes_of(fixture.expand(request).await.unwrap());
-    assert_eq!(again[1..], codes);
+    assert_eq!(again, in_order);
+    assert_eq!(fixture.column::<String>(&stored).await, in_order);
+    let places = format!("SELECT ord {whole_rows} ORDER BY ord NULLS FIRST");
+    let places: Vec<Option<i32>> = fixture.column(&places).await;
+    let expected: Vec<_> = (1..=in_order.len() as i32).map(Some).collect();
+    assert_eq!(places, expected);
+}
+
+/// A database written before stored expansions had an order is upgraded when a
+/// server starts on it: its rows are kept but not served, and the first read,
+/// paged or not, stores them again in the computed order.
+#[tokio::test]
+async fn stored_expansions_from_before_the_order_are_upgraded() {
+    let fixture = Fixture::isolated().await;
+    let system = fixture.url("upgrade");
+    let codes = ["z", "B", "m", "a", "C", "1"];
+    let concepts = codes.map(|code| json!({"code": code}));
+    fixture
+        .import(
+            json!({"resourceType": "CodeSystem", "url": system, "version": "1.0",
+            "status": "active", "content": "complete", "concept": concepts.to_vec()}),
+        )
+        .await;
+    // `{base}upgrade` first, though `{base}cs` sorts before it.
+    let compose = json!({"include": [{"system": system}, {"system": fixture.url("cs")}]});
+    let computed: Vec<&str> = codes.into_iter().chain(["a", "b", "c"]).collect();
+    let names = ["paged-first", "unpaged-first"];
+    for name in names {
+        fixture
+            .import(json!({"resourceType": "ValueSet", "url": fixture.url(name),
+                "status": "active", "compose": compose}))
+            .await;
+    }
+
+    // The table as it was before #4045, filled back to front.
+    let client = fixture.backend.pool().get().await.unwrap();
+    client
+        .batch_execute(
+            "DROP TABLE value_set_expansions;
+             CREATE TABLE value_set_expansions (
+                 value_set_id TEXT NOT NULL REFERENCES value_sets(id) ON DELETE CASCADE,
+                 system_url   TEXT NOT NULL,
+                 code         TEXT NOT NULL,
+                 display      TEXT,
+                 version      TEXT,
+                 PRIMARY KEY (value_set_id, system_url, code)
+             );",
+        )
+        .await
+        .unwrap();
+    drop(client);
+    let rows = fixture
+        .sql(
+            "INSERT INTO value_set_expansions
+             SELECT v.id, s.url, c.code, c.display, s.version
+               FROM value_sets v, concepts c JOIN code_systems s ON s.id = c.system_id
+              WHERE v.url LIKE '{base}%'
+              ORDER BY v.url, s.url, c.id DESC",
+        )
+        .await;
+    assert_eq!(rows as usize, names.len() * computed.len());
+    let columns = "SELECT data_type::text FROM information_schema.columns
+                    WHERE table_name = 'value_set_expansions' AND column_name = 'ord'";
+    assert!(fixture.column::<String>(columns).await.is_empty());
+
+    // Each start applies the schema; the second one must change nothing.
+    let mut backend = None;
+    for _ in 0..2 {
+        backend = Some(
+            PostgresTerminologyBackend::new(&fixture.database_url)
+                .await
+                .expect("the schema applies to the old table"),
+        );
+        assert_eq!(fixture.column::<String>(columns).await, ["integer"]);
+        let places: Vec<Option<i32>> = fixture.column("SELECT ord FROM value_set_expansions").await;
+        assert_eq!(places, vec![None; rows as usize], "kept, without a place");
+    }
+    // Without the memory every page is read from the store.
+    let backend = backend.unwrap().with_expansion_cache_bytes(0);
+
+    let read = async |backend: &PostgresTerminologyBackend, name, count, offset| {
+        let request = ExpandRequest {
+            url: Some(fixture.url(name)),
+            count,
+            offset,
+            ..Default::default()
+        };
+        let answer = backend.expand(&TenantContext::system(), request).await;
+        let answer = answer.unwrap();
+        assert_eq!(answer.total, Some(computed.len() as u32), "{name}");
+        let codes = answer.contains.into_iter().map(|c| c.code);
+        codes.collect::<Vec<_>>()
+    };
+    let paged = async |backend: &PostgresTerminologyBackend, name| {
+        let mut codes = Vec::new();
+        for offset in (0..computed.len() as u32).step_by(2) {
+            codes.extend(read(backend, name, Some(2), Some(offset)).await);
+        }
+        codes
+    };
+    let stored = async |name: &str| -> Vec<String> {
+        let sql = format!(
+            "SELECT e.ord || ' ' || e.code FROM value_set_expansions e
+               JOIN value_sets v ON v.id = e.value_set_id
+              WHERE v.url = '{{base}}{name}' ORDER BY e.ord NULLS FIRST"
+        );
+        fixture.column(&sql).await
+    };
+    let places: Vec<_> = (1..)
+        .zip(&computed)
+        .map(|(i, c)| format!("{i} {c}"))
+        .collect();
+
+    assert_eq!(paged(&backend, names[0]).await, computed);
+    assert_eq!(read(&backend, names[1], None, None).await, computed);
+    // A start on the upgraded table keeps what was stored.
+    let restarted = PostgresTerminologyBackend::new(&fixture.database_url)
+        .await
+        .expect("the schema applies again");
+    for name in names {
+        assert_eq!(stored(name).await, places, "{name}");
+        assert_eq!(paged(&restarted, name).await, computed, "{name}");
+        assert_eq!(read(&backend, name, None, None).await, computed, "{name}");
+    }
 }
 
 /// The setting reaches the cache: with no bytes, nothing is kept.

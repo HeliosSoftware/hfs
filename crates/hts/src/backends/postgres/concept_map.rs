@@ -65,30 +65,13 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
         // of them is answered can depend on the others: such an answer is
         // not written to the cache. A cached answer was computed alone, with
         // the whole budget, and may be used.
-        let mut answers: Vec<Option<TranslateResponse>> = Vec::with_capacity(requests.len());
-        if let Ok(read) = self.translate_response_cache.read() {
-            for request in &requests {
-                answers.push(
-                    read.get(&translate_cache_key(request))
-                        .map(|cached| (**cached).clone()),
-                );
-            }
-        } else {
-            answers.resize(requests.len(), None);
-        }
-        let pending: Vec<TranslateRequest> = requests
-            .into_iter()
-            .zip(&answers)
-            .filter(|(_, answer)| answer.is_none())
-            .map(|(request, _)| request)
-            .collect();
-        let mut computed = crate::translate_engine::translate_all(self, ctx, &pending)
-            .await?
-            .into_iter();
-        Ok(answers
-            .into_iter()
-            .map(|answer| answer.or_else(|| computed.next()).unwrap_or_default())
-            .collect())
+        crate::translate_engine::translate_all_cached(self, ctx, &requests, |request| {
+            recall(
+                &self.translate_response_cache,
+                &translate_cache_key(request),
+            )
+        })
+        .await
     }
 
     async fn value_sets_resolvable(

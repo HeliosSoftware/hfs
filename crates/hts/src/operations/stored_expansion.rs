@@ -1458,6 +1458,8 @@ pub(crate) struct ExpandInput<'a> {
     pub(crate) count: Option<u32>,
     pub(crate) offset: Option<u32>,
     pub(crate) expansion_limit: u32,
+    /// Most bytes the answer may take, as compact JSON.
+    pub(crate) max_bytes: usize,
 }
 
 /// The `$expand` response when the value set is answered from stored
@@ -1498,9 +1500,7 @@ pub(crate) async fn expand<B: TerminologyBackend>(
     {
         super::expand::downconvert_property_to_r4_extension(&mut response);
     }
-    serde_json::to_vec(&response)
-        .map(|bytes| Some(Bytes::from(bytes)))
-        .map_err(|e| HtsError::Internal(format!("JSON serialization failed: {e}")))
+    super::expand::expansion_bytes(&response, input.max_bytes).map(Some)
 }
 
 #[cfg(test)]
@@ -2025,6 +2025,53 @@ mod tests {
             Ok(_) => panic!("over the limit"),
         };
         assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err:?}");
+    }
+
+    /// The byte limit holds for a value set found by URL, one that came with
+    /// the request, and one that imports the stored expansion.
+    #[tokio::test]
+    async fn an_answer_past_the_byte_limit_is_too_costly_and_a_page_of_it_is_served() {
+        use axum::response::IntoResponse as _;
+
+        let backend = backend().await;
+        let inline = value_set(expansion(used()));
+        let importing = importing(&[vec![STORED.to_string()]]);
+        for (name, value_set, url) in [
+            ("by url", None, Some(STORED)),
+            ("inline", Some(&inline), None),
+            ("importing", Some(&importing), None),
+        ] {
+            let answer = |count, max_bytes| {
+                let input = ExpandInput {
+                    params: &[],
+                    value_set,
+                    url,
+                    version: None,
+                    tx_resources: &[],
+                    count,
+                    offset: None,
+                    expansion_limit: 1000,
+                    max_bytes,
+                };
+                expand(&backend, input)
+            };
+            // The identifier and the timestamp have a fixed length, so every
+            // answer to one request takes the same number of bytes.
+            let whole = answer(None, usize::MAX).await.unwrap().unwrap().len();
+            assert!(answer(None, whole).await.is_ok(), "{name}: at the limit");
+
+            let err = answer(None, whole - 1).await.unwrap_err();
+            assert!(
+                matches!(&err, HtsError::ExpansionTooCostly(m) if m.contains("in pages")),
+                "{name}: {err:?}"
+            );
+            assert_eq!(err.into_response().status(), 422, "{name}");
+
+            let page = answer(Some(1), whole - 1).await.unwrap().unwrap();
+            let page: Value = serde_json::from_slice(&page).unwrap();
+            assert_eq!(codes(&page["expansion"]["contains"]), ["a"], "{name}");
+            assert_eq!(page["expansion"]["total"], 4, "{name}");
+        }
     }
 
     #[test]

@@ -65,6 +65,20 @@ use super::params::{
 /// carries. An expansion of 100,000 codes with displays takes about 15 MiB.
 pub const MAX_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
 
+/// A `$expand` answer as compact JSON, refused as too costly when it takes
+/// more than `max_bytes`. Every answer is serialized here, whether it was
+/// computed or taken from stored expansions.
+pub(super) fn expansion_bytes(response: &Value, max_bytes: usize) -> Result<Bytes, HtsError> {
+    json_bytes_within(response, max_bytes)?
+        .map(Bytes::from)
+        .ok_or_else(|| {
+            HtsError::ExpansionTooCostly(format!(
+                "The value set expansion takes more than {max_bytes} bytes; \
+                 request it in pages with 'count' and 'offset'"
+            ))
+        })
+}
+
 /// Standards-status codes that warrant a `warning-<status>` expansion
 /// parameter. The IG fixtures only ever expect these four codes; surveying
 /// the entire `tx-ecosystem-ig/tests/**` corpus turns up no other
@@ -2633,6 +2647,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 count,
                 offset,
                 expansion_limit,
+                max_bytes: MAX_EXPANSION_BYTES,
             },
         )
         .await?;
@@ -4698,17 +4713,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
     }
 
     // ── Serialize once, cache, return ─────────────────────────────────────────
-    // `serde_json::to_vec` writes directly into a Vec<u8>; wrapping in
-    // `Bytes::from` transfers ownership without copying.
     // The byte limit is what bounds an expansion whose few codes each carry
     // long displays, designations or properties.
-    let bytes = json_bytes_within(&response, MAX_EXPANSION_BYTES)?.ok_or_else(|| {
-        HtsError::ExpansionTooCostly(format!(
-            "The value set expansion takes more than {MAX_EXPANSION_BYTES} bytes; \
-             request it in pages with 'count' and 'offset'"
-        ))
-    })?;
-    let bytes = Bytes::from(bytes);
+    let bytes = expansion_bytes(&response, MAX_EXPANSION_BYTES)?;
 
     if let Ok(mut cache) = state.expand_cache.write() {
         if inner_cacheable && epoch.is_current() {

@@ -37,14 +37,22 @@ pub(crate) fn recall<T: CacheCost>(cache: &ResponseCache<T>, key: &str) -> Optio
 
 /// Stores `answer` under `key`, unless the request it was computed for has
 /// been dropped: its statements may have been interrupted, and `answer` may
-/// come from one that was (see [`super::request_scope`]).
+/// come from one that was (see [`super::request_scope`]). A key that is
+/// already stored keeps its answer.
+///
+/// Measuring and freeing an answer take time in proportion to its size, so
+/// both are done without the lock.
 pub(crate) fn remember<T: CacheCost>(cache: &ResponseCache<T>, key: String, answer: Arc<T>) {
     if super::request_scope::cancelled() {
         return;
     }
-    if let Ok(mut cache) = cache.write() {
-        cache.insert(key, answer);
-    }
+    let bytes = answer.cache_cost();
+    // The closure releases the lock when it returns, before the evicted
+    // answers, and `answer` if it was refused, are dropped.
+    let stored = cache
+        .write()
+        .map(|mut cache| cache.insert_measured(key, Arc::clone(&answer), bytes));
+    drop(stored);
 }
 
 /// A fixed-size cache key for `inputs`, everything that decides the cached
@@ -208,6 +216,68 @@ mod tests {
             remember(&cache, "k".into(), answer(1));
         }
         assert!(recall(&cache, "k").is_none());
+    }
+
+    /// Counts how often it is measured and freed, and how often the memo was
+    /// locked meanwhile.
+    struct Probe {
+        cache: std::sync::Weak<RwLock<BoundedCache<String, Arc<Probe>>>>,
+        calls: Arc<std::sync::Mutex<(usize, usize)>>,
+    }
+
+    impl Probe {
+        fn note(&self) {
+            // `None` while the memo itself is being dropped.
+            let Some(cache) = self.cache.upgrade() else {
+                return;
+            };
+            let mut calls = self.calls.lock().unwrap();
+            calls.0 += 1;
+            calls.1 += usize::from(cache.try_write().is_err());
+        }
+    }
+
+    impl CacheCost for Probe {
+        fn cache_cost(&self) -> usize {
+            self.note();
+            1
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.note();
+        }
+    }
+
+    #[test]
+    fn answers_are_measured_and_freed_without_the_lock() {
+        let cache = response_cache::<Probe>(1);
+        let calls = Arc::new(std::sync::Mutex::new((0, 0)));
+        let probe = || {
+            Arc::new(Probe {
+                cache: Arc::downgrade(&cache),
+                calls: Arc::clone(&calls),
+            })
+        };
+        let first = Arc::downgrade(&{
+            let first = probe();
+            remember(&cache, "a".into(), Arc::clone(&first));
+            first
+        });
+        assert_eq!(*calls.lock().unwrap(), (1, 0), "stored");
+
+        remember(&cache, "a".into(), probe());
+        assert_eq!(*calls.lock().unwrap(), (3, 0), "refused");
+        assert!(
+            std::ptr::eq(first.as_ptr(), Arc::as_ptr(&recall(&cache, "a").unwrap())),
+            "a stored key keeps its answer"
+        );
+
+        remember(&cache, "b".into(), probe());
+        assert_eq!(*calls.lock().unwrap(), (5, 0), "evicts the first");
+        assert!(recall(&cache, "a").is_none());
+        assert!(recall(&cache, "b").is_some());
     }
 
     #[test]

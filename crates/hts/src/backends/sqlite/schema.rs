@@ -451,15 +451,10 @@ fn db(error: rusqlite::Error) -> HtsError {
     HtsError::StorageError(error.to_string())
 }
 
-/// Build closure within the caller's transaction, including uncommitted concepts.
-pub(crate) fn build_concept_closure_in_transaction(
-    conn: &rusqlite::Connection,
-    system_id: &str,
-) -> Result<(), HtsError> {
-    write_concept_closure(conn, system_id, MAX_CLOSURE_ROWS)
-}
-
-fn write_concept_closure(
+/// Builds the closure within the caller's transaction, including uncommitted
+/// concepts. One of more than `max_rows` rows is refused with
+/// [`HtsError::TooCostly`], before anything is written.
+pub(crate) fn write_concept_closure(
     conn: &rusqlite::Connection,
     system_id: &str,
     max_rows: usize,
@@ -668,10 +663,13 @@ fn build_or_refuse_closure(
 /// chunked `POST /import?finalize=true` — see
 /// [`BundleImportBackend::rebuild_missing_closures`](crate::import::BundleImportBackend::rebuild_missing_closures).
 ///
-/// A system refused for the size of its closure, now or before (then it is not
-/// measured again), is logged, reported in the result and marked, so that [`ensure_closure_usable`] refuses the reads that
-/// need it: it cannot keep the server from starting, and the callers that
-/// finish an import turn it into an error.
+/// A system refused for the size of its closure is logged and marked, so that
+/// [`ensure_closure_usable`] refuses the reads that need it: it cannot keep the
+/// server from starting, and the callers that finish an import turn it into an
+/// error. One that was refused before, under this limit or a higher one, and
+/// has not been written since is not measured again, only logged and reported
+/// apart. Every deferred write marks the system as stale, which is how one
+/// written again is told from it.
 pub fn migrate_concept_closure(conn: &rusqlite::Connection) -> Result<ClosureRebuild, HtsError> {
     migrate_concept_closure_within(conn, MAX_CLOSURE_ROWS)
 }
@@ -712,10 +710,13 @@ pub(crate) fn migrate_concept_closure_within(
     let mut outcome = ClosureRebuild::default();
 
     for (sid, still_refused) in &systems_needing_closure {
-        let built = if *still_refused {
-            ensure_closure_usable(conn, sid)
+        let (built, refused) = if *still_refused {
+            (ensure_closure_usable(conn, sid), &mut outcome.still_refused)
         } else {
-            build_or_refuse_closure(conn, sid, max_rows)
+            (
+                build_or_refuse_closure(conn, sid, max_rows),
+                &mut outcome.refused,
+            )
         };
         match built {
             Err(HtsError::TooCostly(reason)) => {
@@ -731,9 +732,11 @@ pub(crate) fn migrate_concept_closure_within(
                     "Skipping the concept closure; requests that need this code system's \
                      hierarchy index are refused"
                 );
-                outcome.refused.push(canonical);
+                refused.push(canonical);
                 continue;
             }
+            // Written or built by another process since the query above.
+            Ok(()) if *still_refused => continue,
             result => result?,
         }
         outcome.rebuilt += 1;
@@ -1309,24 +1312,30 @@ mod tests {
         .unwrap();
         let rebuild = |limit| {
             let outcome = migrate_concept_closure_within(&conn, limit).unwrap();
-            (outcome.rebuilt, outcome.refused)
+            (outcome.rebuilt, outcome.refused, outcome.still_refused)
         };
-        let refused = (0, vec!["http://x/cs|1".to_owned()]);
+        let chain = || vec!["http://x/cs|1".to_owned()];
+        let refused = (0, chain(), vec![]);
+        let still_refused = (0, vec![], chain());
 
-        assert_eq!(rebuild(5), refused);
         assert_eq!(rebuild(4), refused);
-        assert_eq!(rebuild(6).0, 1, "a higher limit measures it");
+        assert_eq!(rebuild(4), still_refused);
+        assert_eq!(rebuild(5), refused, "a higher limit measures it");
+        assert_eq!(rebuild(4), still_refused);
+        assert_eq!(rebuild(6), (1, vec![], vec![]));
         let stale = "INSERT INTO concept_closure_stale (system_id) VALUES ('s')";
         conn.execute_batch(stale).unwrap();
         assert_eq!(rebuild(5), refused);
+        conn.execute_batch(stale).unwrap();
+        assert_eq!(rebuild(5), refused, "written again and refused again");
 
         // Small enough now, which only a walk could tell.
         conn.execute_batch("DELETE FROM concept_hierarchy WHERE child_code = 'c'")
             .unwrap();
-        assert_eq!(rebuild(5), refused);
+        assert_eq!(rebuild(5), still_refused);
         conn.execute_batch(stale).unwrap();
         assert_eq!(rebuild(5).0, 1);
-        assert_eq!(rebuild(5), (0, vec![]));
+        assert_eq!(rebuild(5), (0, vec![], vec![]));
     }
 
     /// The refusal check runs on hot paths, so its cached statement must not

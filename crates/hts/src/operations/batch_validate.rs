@@ -20,7 +20,8 @@
 //!   answers for the entry's parameters together with the shared ones; or
 //! * the OperationOutcome `$validate-code` answers for them where it fails,
 //!   for example because the entry names no coding/code/codeableConcept. One
-//!   entry that fails does not fail the batch.
+//!   entry that fails does not fail the batch. The refusal of too many
+//!   repeated parameters also says how many of them are shared.
 //!
 //! Both forms refuse a request with too many entries or too large an answer
 //! ([`MAX_BATCH_VALIDATIONS`], `MAX_BATCH_RESPONSE_BYTES`) as a whole, and run
@@ -45,15 +46,15 @@ use crate::error::HtsError;
 use crate::state::AppState;
 use crate::traits::TerminologyBackend;
 
-use super::batch::{BatchBody, ResponseEntries};
+use super::batch::{BatchBody, ResponseEntries, TimeSlice};
 use super::expand::inject_accept_language;
-use super::format::{fhir_respond, negotiate_format};
+use super::format::{ResponseFormat, negotiate_format};
 use super::params::{
     coding_entries_from_codeable_concept, ensure_codeable_concept_within_limit,
     ensure_fan_out_within_limit, ensure_request_codings_within_limit,
-    ensure_scalar_params_within_limit, ensure_value_set_scalar_params_within_limit,
-    extract_coding_full, find_codeable_concept_param, find_str_param, shared_param_bytes,
-    take_parameter_array,
+    ensure_scalar_params_within_limit, ensure_validation_repeats_within_limit,
+    ensure_value_set_scalar_params_within_limit, extract_coding_full, find_codeable_concept_param,
+    find_str_param, shared_param_bytes, take_parameter_array,
 };
 use super::validate_code::{
     InlineValueSet, process_validate_code, process_vs_validate_code,
@@ -203,9 +204,11 @@ fn push_answer(
     answers.push(json!({ "name": "validation", "resource": resource }))
 }
 
-/// The response: one `validation` per answered entry.
-fn batch_response(answers: ResponseEntries) -> Value {
-    json!({ "resourceType": "Parameters", "parameter": answers.into_vec() })
+/// The response to `validations` entries, before the first is answered: one
+/// `validation` each.
+fn batch_response(format: ResponseFormat, validations: usize) -> ResponseEntries {
+    let envelope = json!({ "resourceType": "Parameters", "parameter": [] });
+    ResponseEntries::new(format, envelope, "parameter", validations)
 }
 
 /// Validate the code of one `validation` entry of the `ValueSet` form.
@@ -223,6 +226,7 @@ async fn validate_entry<B: TerminologyBackend>(
 ) -> Result<Value, HtsError> {
     // Before the entry is copied.
     ensure_codeable_concept_within_limit(v_params)?;
+    ensure_validation_repeats_within_limit(v_params, inherited)?;
     let names_value_set =
         find_str_param(v_params, "url").is_some() || has_param(v_params, "valueSet");
     let params = [v_params, inherited].concat();
@@ -238,7 +242,8 @@ async fn validate_entry<B: TerminologyBackend>(
 pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
-) -> Result<Value, HtsError> {
+    format: ResponseFormat,
+) -> Result<Response, HtsError> {
     // First, and for the whole request: no entry has been read yet.
     let validations = validation_entries(&params)?;
     ensure_request_codings_within_limit(validations.iter().copied().map(entry_params))?;
@@ -261,16 +266,16 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
         shared_param_bytes(&inherited) + label_bytes,
     )?;
 
-    let mut answers = ResponseEntries::with_capacity(validations.len());
+    let mut answers = batch_response(format, validations.len());
+    let mut slice = TimeSlice::default();
     for v in validations {
-        // As in `POST /`: lets the request timeout end the loop.
-        tokio::task::yield_now().await;
+        slice.next_entry().await;
         // An entry that cannot be validated is answered with what
         // `ValueSet/$validate-code` answers for it.
         let answer = validate_entry(state, entry_params(v), &inherited, principal.as_ref()).await;
         push_answer(&mut answers, answer)?;
     }
-    Ok(batch_response(answers))
+    Ok(answers.into_response())
 }
 
 /// Whether a `CodeSystem/$batch-validate-code` entry names a code system
@@ -323,7 +328,8 @@ fn names_own_code_system(v_params: &[Value], shared_url: Option<&str>) -> bool {
 pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
-) -> Result<Value, HtsError> {
+    format: ResponseFormat,
+) -> Result<Response, HtsError> {
     // First, and for the whole request: no entry has been read yet.
     let validations = validation_entries(&params)?;
     ensure_request_codings_within_limit(validations.iter().copied().map(entry_params))?;
@@ -332,10 +338,10 @@ pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
     ensure_fan_out_within_limit(validations.len(), shared_param_bytes(&inherited))?;
     let shared_url = find_str_param(&params, "url");
 
-    let mut answers = ResponseEntries::with_capacity(validations.len());
+    let mut answers = batch_response(format, validations.len());
+    let mut slice = TimeSlice::default();
     for v in validations {
-        // As in `POST /`: lets the request timeout end the loop.
-        tokio::task::yield_now().await;
+        slice.next_entry().await;
         let v_params = entry_params(v);
         // Before the entry is read or copied: an entry over the limit is
         // answered as `$validate-code` answers it.
@@ -359,11 +365,14 @@ pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
             .and_then(crate::modifiers::find_parameters_refusal);
         let answer = match refused {
             Some(refusal) => Err(HtsError::from(refusal)),
-            None => process_validate_code(state, entry).await,
+            None => match ensure_validation_repeats_within_limit(v_params, &inherited) {
+                Ok(()) => process_validate_code(state, entry).await,
+                Err(err) => Err(err),
+            },
         };
         push_answer(&mut answers, answer)?;
     }
-    Ok(batch_response(answers))
+    Ok(answers.into_response())
 }
 
 /// `POST /ValueSet/$batch-validate-code`
@@ -380,10 +389,7 @@ pub async fn vs_batch_validate_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = take_parameter_array(body)?;
     inject_accept_language(&headers, &mut params);
-    Ok(fhir_respond(
-        process_vs_batch_validate(&state, params).await?,
-        format,
-    ))
+    process_vs_batch_validate(&state, params, format).await
 }
 
 /// `POST /CodeSystem/$batch-validate-code`
@@ -400,10 +406,7 @@ pub async fn cs_batch_validate_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = take_parameter_array(body)?;
     inject_accept_language(&headers, &mut params);
-    Ok(fhir_respond(
-        process_cs_batch_validate(&state, params).await?,
-        format,
-    ))
+    process_cs_batch_validate(&state, params, format).await
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
@@ -416,8 +419,8 @@ mod tests {
     use axum::{Router, body::Body, extract::DefaultBodyLimit, http::Request, routing::post};
     use tower::ServiceExt;
 
-    use super::super::batch::MAX_BATCH_RESPONSE_BYTES;
-    use super::super::format::json_bytes;
+    use super::super::batch::{MAX_BATCH_RESPONSE_BYTES, assert_same_response, one_poll};
+    use super::super::format::{fhir_respond, json_bytes};
     use crate::backends::sqlite::SqliteTerminologyBackend;
     use crate::operations::validate_code::{validate_code_handler, vs_validate_code_handler};
     use crate::state::AppState;
@@ -1166,32 +1169,97 @@ mod tests {
         assert_eq!(resp.status(), 200);
     }
 
-    /// A timeout of zero polls its future once. What runs around the loop, and
-    /// each entry, is answered within that one poll, so only the yield between
-    /// the entries lets the timeout end the batch.
+    /// Everything around the loop, and one entry, is answered in one poll. A
+    /// full batch of that entry takes several time slices (its answer is over
+    /// 4 MB), so it is not: only the loop can have given control back.
     #[tokio::test]
     async fn a_timeout_ends_validations_that_never_wait() {
-        async fn one_poll<T>(answer: impl Future<Output = T>) -> Option<T> {
-            tokio::time::timeout(Duration::ZERO, answer).await.ok()
-        }
         let state = make_state();
+        // Refused before anything waits, and the refusal repeats the name.
+        let refused = json!({"name": "x".repeat(2048), "valueBoolean": []});
         for uri in [
             "/ValueSet/$batch-validate-code",
             "/CodeSystem/$batch-validate-code",
         ] {
-            let post = |n| post_to(app_of(state.clone()), uri, validations_without_a_code(n));
+            let post = |n| {
+                let parameter = vec![validation(json!([refused])); n];
+                let body = json!({"resourceType": "Parameters", "parameter": parameter});
+                let app = app_of(state.clone()).layer(DefaultBodyLimit::disable());
+                post_to(app, uri, body)
+            };
             // The first request on a state waits for the index of refused
             // resources to load.
             assert_eq!(post(1).await.status(), 200);
 
-            let around = one_poll(post(0)).await;
-            assert_eq!(around.expect("no wait around the loop").status(), 200);
-            assert!(one_poll(post(MAX_BATCH_VALIDATIONS)).await.is_none());
+            for n in [0, 1] {
+                let answer = one_poll(post(n));
+                assert_eq!(answer.expect("no wait outside the loop").status(), 200);
+            }
+            assert!(one_poll(post(MAX_BATCH_VALIDATIONS)).is_none(), "{uri}");
+            assert_eq!(post(MAX_BATCH_VALIDATIONS).await.status(), 200);
         }
-        let entry = one_poll(process_vs_validate_code(&state, vec![])).await;
-        assert!(entry.expect("no wait in a ValueSet entry").is_err());
-        let entry = one_poll(process_validate_code(&state, vec![])).await;
-        assert!(entry.expect("no wait in a CodeSystem entry").is_err());
+    }
+
+    /// The answer, status, headers and bytes, is the one of the whole
+    /// Parameters resource built as a value.
+    #[tokio::test]
+    async fn the_answer_is_the_serialized_parameters() {
+        let state = make_state();
+        let url = json!({"name": "url", "valueUri": SIMPLE});
+        let coding = |code: &str| json!([{"name": "coding", "valueCoding": {"system": SIMPLE, "code": code}}]);
+        let mixed = vec![
+            coding("code1"),
+            json!([]),
+            coding("no \"such\" \\ code\u{1} é 漢 []"),
+            json!([{"name": "displayLanguage", "valueCode": "de-"}]),
+            coding("code2"),
+        ];
+        let value_set = json!({"name": "valueSet", "resource": {
+            "resourceType": "ValueSet", "status": "active",
+            "compose": {"include": [{"system": SIMPLE}]}
+        }});
+        for form in ["CodeSystem", "ValueSet"] {
+            for mut entries in [vec![], vec![json!([])], mixed.clone()] {
+                let mut shared = Vec::new();
+                if form == "CodeSystem" {
+                    shared.push(url.clone());
+                } else {
+                    for own in &mut entries {
+                        own.as_array_mut().unwrap().push(value_set.clone());
+                    }
+                }
+                let mut expected = Vec::new();
+                for own in &entries {
+                    let params = [own.as_array().unwrap(), &shared[..]].concat();
+                    let answer = match form {
+                        "CodeSystem" => process_validate_code(&state, params).await,
+                        _ => process_vs_validate_code(&state, params).await,
+                    };
+                    let resource = answer.unwrap_or_else(|err| err_to_outcome(&err));
+                    expected.push(json!({"name": "validation", "resource": resource}));
+                }
+                if entries.len() > 1 {
+                    let kinds: std::collections::HashSet<_> = expected
+                        .iter()
+                        .map(|e| e["resource"]["resourceType"].as_str())
+                        .collect();
+                    assert_eq!(kinds.len(), 2, "answers and failures: {expected:?}");
+                }
+                let expected = json!({"resourceType": "Parameters", "parameter": expected});
+                let body = cs_batch(
+                    Value::Array(shared),
+                    entries.into_iter().map(validation).collect(),
+                );
+                for (query, format) in [
+                    ("", ResponseFormat::Json),
+                    ("?_format=xml", ResponseFormat::Xml),
+                ] {
+                    let uri = format!("/{form}/$batch-validate-code{query}");
+                    let answer = post_to(app_of(state.clone()), &uri, body.clone()).await;
+                    assert_same_response(answer, fhir_respond(expected.clone(), format)).await;
+                }
+            }
+        }
     }
 
     #[tokio::test]

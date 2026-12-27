@@ -162,7 +162,9 @@ mappings read for one code (`targetSystem` does not reduce them), 8 MiB of
 `child` (without a `property` list the first 10,000 are returned). A code
 system whose hierarchy was too large to index (over 200,000,000
 ancestor-descendant pairs) gives the same 422, with its name in the text, for
-`$subsumes` and hierarchy filters that need the index. At most 16
+`$subsumes` and hierarchy filters that need the index. A `POST` or `PUT` of a
+CodeSystem over 1,000,000 pairs is a 422 that stores nothing and points to
+`hts import`. At most 16
 root batches and `$batch-validate-code` requests run at once (`HTS_BATCH_SLOTS`); the next ones
 wait 5 s and then get 503 `throttled` with `Retry-After: 5`. At most 4 times that
 number wait; any beyond that get the 503 at once.

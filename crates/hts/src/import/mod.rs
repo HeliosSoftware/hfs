@@ -64,6 +64,7 @@ pub(crate) const NATIVE_OWNED_SYSTEMS: [(&str, &str); 11] = [
 use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 
+pub use crate::backends::concept_closure::ClosureRebuild;
 use crate::error::HtsError;
 
 /// Restricts which translation languages multilingual importers ingest.
@@ -512,7 +513,7 @@ pub trait BundleImportBackend: Send + Sync {
     }
 
     /// Build `concept_closure` for every system that has hierarchy edges but no
-    /// closure rows or a stale one, and return the number of systems rebuilt.
+    /// closure rows or a stale one, and return what came of it.
     ///
     /// A deferred batch ([`Self::import_bundle_deferred`], or a parsed bundle
     /// with [`bundle_parser::ParsedBundle::defer_closure`]) keeps the closure
@@ -530,21 +531,32 @@ pub trait BundleImportBackend: Send + Sync {
     /// and only touches systems whose closure is missing or stale, so a call
     /// on an up-to-date database costs one query.
     ///
-    /// A system refused for the size of its closure is an
-    /// [`HtsError::TooCostly`] once every other one is done: its content is
-    /// stored, but requests that need its closure are refused with the same
-    /// error until it is built or the system is replaced.
+    /// A system refused for the size of its closure does not stop the others.
+    /// Its content is stored, but requests that need its closure are refused
+    /// with [`HtsError::TooCostly`] until it is built or the system is
+    /// replaced. The result tells the systems refused in this call from those
+    /// refused before and not written since.
     ///
-    /// The default returns `Ok(0)`: a backend with no closure table has nothing
+    /// The default does nothing: a backend with no closure table has nothing
     /// to rebuild.
+    async fn rebuild_closures(&self) -> Result<ClosureRebuild, HtsError> {
+        Ok(ClosureRebuild::default())
+    }
+
+    /// [`Self::rebuild_closures`], returning the number of systems rebuilt.
+    ///
+    /// # Errors
+    ///
+    /// [`HtsError::TooCostly`], after every other system is done, when one was
+    /// refused in this call for the size of its closure.
     async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
-        Ok(0)
+        self.rebuild_closures().await?.into_result()
     }
 
     /// Most `concept_closure` rows one code system may take. A write that
     /// needs more, through import or REST, is refused with
-    /// [`HtsError::TooCostly`]. The default is no limit, for a backend with no
-    /// closure table.
+    /// [`HtsError::TooCostly`]; a REST write has a lower limit of its own on
+    /// top. The default is no limit, for a backend with no closure table.
     fn max_closure_rows(&self) -> usize {
         usize::MAX
     }

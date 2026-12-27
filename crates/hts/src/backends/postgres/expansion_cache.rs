@@ -70,12 +70,8 @@ impl ExpansionCache {
         if let Some(codes) = self.get(key) {
             return Ok(codes);
         }
-        let cell = Arc::clone(self.in_flight().entry(key.to_owned()).or_default());
-        let _waiting = Waiting {
-            cache: self,
-            key,
-            cell: &cell,
-        };
+        let waiting = self.wait(key);
+        let cell = waiting.cell.as_ref().expect("held until dropped");
         let mut computed = false;
         let codes = cell
             .get_or_try_init(|| async {
@@ -89,10 +85,20 @@ impl ExpansionCache {
             // Measured before and freed after the locks: an expansion may be
             // large, and all requests go through these locks.
             let bytes = codes.cache_cost();
-            let evicted = self.keep(key, &cell, &codes, bytes);
+            let evicted = self.keep(key, cell, &codes, bytes);
             drop(evicted);
         }
         Ok(codes)
+    }
+
+    /// Joins the computation in flight for `key`, or opens one.
+    fn wait<'a>(&'a self, key: &'a str) -> Waiting<'a> {
+        let cell = Arc::clone(self.in_flight().entry(key.to_owned()).or_default());
+        Waiting {
+            cache: self,
+            key,
+            cell: Some(cell),
+        }
     }
 
     /// The expansion for `key`, computed by `derive` from `base`, the one for
@@ -154,21 +160,40 @@ impl ExpansionCache {
 struct Waiting<'a> {
     cache: &'a ExpansionCache,
     key: &'a str,
-    cell: &'a Cell,
+    /// This request's only reference to the cell; `None` once it has left.
+    cell: Option<Cell>,
+}
+
+impl Waiting<'_> {
+    /// Gives up this request's reference while `in_flight` is locked, so that
+    /// the next one to leave does not count it. Returns the cell when this may
+    /// have been the last reference: the caller frees it after the lock, as it
+    /// may hold a large expansion.
+    fn leave(&mut self, in_flight: &mut HashMap<String, Cell>) -> Option<Cell> {
+        let cell = self.cell.take()?;
+        if !in_flight
+            .get(self.key)
+            .is_some_and(|shared| Arc::ptr_eq(shared, &cell))
+        {
+            // Dropped from the map while it was computed.
+            return Some(cell);
+        }
+        // Cells are only cloned and given up under this lock: the map's
+        // reference and this request's are the last two.
+        if Arc::strong_count(&cell) == 2 {
+            return in_flight.remove(self.key);
+        }
+        None
+    }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        let mut in_flight = self.cache.in_flight();
-        // Cells are only cloned under this lock: the map's reference and this
-        // request's are the last two.
-        if Arc::strong_count(self.cell) == 2
-            && in_flight
-                .get(self.key)
-                .is_some_and(|cell| Arc::ptr_eq(cell, self.cell))
-        {
-            in_flight.remove(self.key);
-        }
+        let cache = self.cache;
+        // The lock is released at the end of this statement, before the cell
+        // is freed.
+        let cell = self.leave(&mut cache.in_flight());
+        drop(cell);
     }
 }
 
@@ -214,32 +239,93 @@ mod tests {
 
     #[tokio::test]
     async fn only_expansions_within_the_entry_bytes_are_kept() {
-        let cache = ExpansionCache::new();
-        let sized = |bytes: usize| {
+        let large_designation = || {
             let mut expansion = codes(1);
             expansion[0].designations = vec![ExpansionContainsDesignation {
                 language: None,
                 use_system: None,
                 use_code: None,
-                value: "x".repeat(bytes),
+                value: "x".repeat(100_000),
                 extensions: vec![],
             }];
             expansion
         };
-        for (key, expansion, kept) in [
-            ("many codes", codes(20_000), true),
-            ("large code system", codes(500_000), true),
-            ("larger", sized(DEFAULT_EXPANSION_CACHE_BYTES / 2), false),
-        ] {
+        // The bytes decide, not the number of codes.
+        for expansion in [codes(20_000), large_designation()] {
             let size = expansion.len();
-            let answer = cache
-                .get_or_compute(key, async { Ok(expansion) })
-                .await
-                .unwrap();
-            assert_eq!(answer.len(), size);
-            assert_eq!(cache.get(key).is_some(), kept, "{key}");
+            let bytes = Arc::new(CompactExpansion::from(expansion.clone())).cache_cost();
+            for (entry_bytes, kept) in [(bytes, true), (bytes - 1, false)] {
+                let cache = ExpansionCache::with_budget(2 * entry_bytes);
+                let answer = cache
+                    .get_or_compute("k", async { Ok(expansion.clone()) })
+                    .await
+                    .unwrap();
+                assert_eq!(answer.len(), size);
+                assert_eq!(cache.get("k").is_some(), kept, "{size} codes");
+                assert!(cache.in_flight().is_empty());
+            }
         }
+    }
+
+    /// Two requests that leave one right after the other, before the first
+    /// one has run any further than releasing the lock.
+    #[test]
+    fn the_last_of_two_simultaneous_finishers_takes_the_cell_off_the_map() {
+        let cache = ExpansionCache::with_budget(1);
+        let (mut a, mut b) = (cache.wait("k"), cache.wait("k"));
+        let expansion: Codes = Arc::new(codes(1).into());
+        let cell = a.cell.as_ref().unwrap();
+        assert!(cell.set(Arc::clone(&expansion)).is_ok());
+
+        let mut in_flight = cache.in_flight();
+        let left_by_a = a.leave(&mut in_flight);
+        assert!(left_by_a.is_none() && in_flight.contains_key("k"));
+        let left_by_b = b.leave(&mut in_flight);
+        assert!(in_flight.is_empty());
+        drop(in_flight);
+        // The expansion outlives the lock and goes with what `leave` returned.
+        assert_eq!(Arc::strong_count(&expansion), 2);
+        drop(left_by_b);
+        assert_eq!(Arc::strong_count(&expansion), 1);
+    }
+
+    #[test]
+    fn leaving_a_cleared_cell_does_not_touch_the_one_that_replaced_it() {
+        let cache = ExpansionCache::with_budget(1);
+        let mut old = cache.wait("k");
+        cache.clear();
+        let new = cache.wait("k");
+        let left = old.leave(&mut cache.in_flight());
+        assert!(left.is_some(), "freed by the caller, after the lock");
+        assert!(cache.in_flight().contains_key("k"));
+        drop(new);
         assert!(cache.in_flight().is_empty());
+    }
+
+    #[test]
+    fn concurrent_finishers_leave_nothing_in_flight() {
+        const REQUESTS: usize = 4;
+        let cache = ExpansionCache::with_budget(1);
+        let together = std::sync::Barrier::new(REQUESTS);
+        let left_behind = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..REQUESTS {
+                scope.spawn(|| {
+                    for _ in 0..20_000 {
+                        together.wait();
+                        let compute = async { Ok(codes(1)) };
+                        let request = cache.get_or_compute("k", compute);
+                        let answer = futures::executor::block_on(request);
+                        assert_eq!(answer.unwrap().len(), 1);
+                        // Every request has returned: one of them looks.
+                        if together.wait().is_leader() {
+                            left_behind.fetch_add(cache.in_flight().len(), Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(left_behind.into_inner(), 0);
     }
 
     #[tokio::test]

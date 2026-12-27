@@ -15,8 +15,8 @@ use axum::{
 use helios_persistence::tenant::TenantContext;
 use serde::Serialize;
 
-use crate::error::SERVER_FAULT_MESSAGE;
-use crate::import::BundleImportBackend;
+use crate::error::{HtsError, SERVER_FAULT_MESSAGE};
+use crate::import::{BundleImportBackend, ClosureRebuild};
 use crate::operations::params::parse_query_string;
 use crate::state::AppState;
 use crate::traits::TerminologyBackend;
@@ -52,6 +52,13 @@ pub struct ImportResponse {
     /// fine) until the response no longer says `pending`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closures_rebuild: Option<&'static str>,
+    /// `url|version` of the code systems whose closure was refused for its
+    /// size before this `finalize=true` request and that were not written
+    /// since. Not an error of this import, but requests that need their
+    /// closure are still refused. After a `"pending"` answer, a refusal by
+    /// that rebuild is listed here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closures_still_refused: Vec<String>,
     /// Non-fatal errors encountered during import (malformed resources, missing
     /// required fields, refused or failed writes). The status is 207 when this
     /// is non-empty. An entry for a server fault names the resource and
@@ -66,8 +73,8 @@ fn is_zero(n: &usize) -> bool {
 
 /// What became of the closure rebuild a `finalize=true` request asked for.
 enum FinalizeOutcome {
-    /// Finished within the wait; this many systems were rebuilt.
-    Done(usize),
+    /// Finished within the wait, maybe with code systems it refused.
+    Done(ClosureRebuild),
     /// Still running in the background.
     Pending,
     /// The rebuild returned an error (or its task panicked). Carries the text
@@ -75,7 +82,7 @@ enum FinalizeOutcome {
     Failed(String),
 }
 
-/// Run [`BundleImportBackend::rebuild_missing_closures`] on a detached task and
+/// Run [`BundleImportBackend::rebuild_closures`] on a detached task and
 /// wait up to [`AppState::import_finalize_wait`] for it.
 ///
 /// The rebuild is not awaited in the handler directly because, for a
@@ -94,12 +101,12 @@ where
         // One rebuild at a time; a concurrent finalize waits here, then finds
         // nothing left to rebuild.
         let _guard = task_state.closure_rebuild_lock.lock().await;
-        let result = task_state.backend.rebuild_missing_closures().await;
+        let result = task_state.backend.rebuild_closures().await;
         match &result {
             // Anything answered while the rebuild ran was computed without the
             // closure. The backend's own `invalidate_caches` does not reach
             // these handler caches.
-            Ok(0) => {}
+            Ok(closures) if !closures.changed_answers() => {}
             Ok(_) => task_state.clear_expand_cache(),
             Err(e) => {
                 // Other systems may have been rebuilt before the failure.
@@ -111,7 +118,7 @@ where
     });
 
     match tokio::time::timeout(state.import_finalize_wait, task).await {
-        Ok(Ok(Ok(n))) => FinalizeOutcome::Done(n),
+        Ok(Ok(Ok(closures))) => FinalizeOutcome::Done(closures),
         // The task logged the error above.
         Ok(Ok(Err(e))) if e.is_server_fault() => {
             FinalizeOutcome::Failed(SERVER_FAULT_MESSAGE.to_string())
@@ -159,7 +166,7 @@ where
     // that already holds concepts keeps an empty closure instead of paying an
     // O(n) rebuild per chunk. `finalize=true` on the last chunk then rebuilds
     // every closure left missing — see
-    // [`BundleImportBackend::rebuild_missing_closures`]. Without either flag
+    // [`BundleImportBackend::rebuild_closures`]. Without either flag
     // the import rebuilds the closure of every code system it writes, so a
     // plain (re-)import never leaves `$subsumes` / `is-a` stale (#2128).
     // `finalize` implies deferral for its own write: the finalize step below
@@ -182,12 +189,21 @@ where
             let mut errors = stats.client_errors();
             let mut closures_rebuilt = 0usize;
             let mut closures_rebuild = None;
+            let mut closures_still_refused = Vec::new();
             if finalize {
                 match finalize_closures(&state).await {
-                    FinalizeOutcome::Done(n) => closures_rebuilt = n,
+                    // The concepts are stored either way. A refusal or a
+                    // failure is surfaced in `errors` so the caller does not
+                    // assume that everything succeeded.
+                    FinalizeOutcome::Done(closures) => {
+                        if let Some(refusal) = closures.refusal() {
+                            let refusal = HtsError::TooCostly(refusal);
+                            errors.push(format!("Closure rebuild failed: {refusal}"));
+                        }
+                        closures_rebuilt = closures.rebuilt;
+                        closures_still_refused = closures.still_refused;
+                    }
                     FinalizeOutcome::Pending => closures_rebuild = Some("pending"),
-                    // The concepts are stored either way. Surfaced in
-                    // `errors` so the caller does not assume it succeeded.
                     FinalizeOutcome::Failed(e) => {
                         errors.push(format!("Closure rebuild failed: {e}"))
                     }
@@ -211,6 +227,7 @@ where
                 concepts: stats.concepts,
                 closures_rebuilt,
                 closures_rebuild,
+                closures_still_refused,
                 errors,
             };
             (status, Json(response)).into_response()
@@ -575,9 +592,13 @@ mod tests {
         assert_eq!(status, StatusCode::MULTI_STATUS, "{json}");
         let error = json["errors"][0].as_str().unwrap();
         assert!(error.contains("http://x/chain"), "{error}");
-        // So does every later one, also when nothing new came in.
-        let (status, _) = post(&app, "/import?finalize=true", EMPTY_BUNDLE.into()).await;
-        assert_eq!(status, StatusCode::MULTI_STATUS);
+        // A later one with nothing new only mentions it.
+        let (status, json) = post(&app, "/import?finalize=true", EMPTY_BUNDLE.into()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json["closures_still_refused"],
+            serde_json::json!(["http://x/chain"])
+        );
     }
 
     /// While the closure of a code system is refused, every request that reads

@@ -651,14 +651,6 @@ fn db(error: tokio_postgres::Error) -> HtsError {
     HtsError::StorageError(error_chain(&error))
 }
 
-/// Build closure within a resource transaction, before any replacement is visible.
-pub(crate) async fn build_concept_closure_in_transaction(
-    tx: &impl tokio_postgres::GenericClient,
-    system_id: &str,
-) -> Result<(), HtsError> {
-    write_concept_closure(tx, system_id, MAX_CLOSURE_ROWS).await
-}
-
 /// Refuses `system_id` with [`HtsError::TooCostly`] when its closure would
 /// take more than `max_rows` rows. Builds nothing.
 pub(crate) async fn ensure_closure_within(
@@ -705,7 +697,10 @@ async fn load_hierarchy<'a>(
     Ok(hierarchy)
 }
 
-async fn write_concept_closure(
+/// Builds the closure within the caller's transaction, including uncommitted
+/// concepts. One of more than `max_rows` rows is refused with
+/// [`HtsError::TooCostly`], before anything is written.
+pub(crate) async fn write_concept_closure(
     tx: &impl tokio_postgres::GenericClient,
     system_id: &str,
     max_rows: usize,
@@ -891,10 +886,13 @@ async fn build_or_refuse_closure(
 /// the dynamic-shared-memory segment on CI containers with a 64 MB `/dev/shm`
 /// — even when no closure work was actually needed.
 ///
-/// A system refused for the size of its closure, now or before (then it is not
-/// measured again), is logged, reported in the result and marked, so that [`ensure_closure_usable`] refuses the reads that
-/// need it: it cannot keep the server from starting, and the callers that
-/// finish an import turn it into an error.
+/// A system refused for the size of its closure is logged and marked, so that
+/// [`ensure_closure_usable`] refuses the reads that need it: it cannot keep the
+/// server from starting, and the callers that finish an import turn it into an
+/// error. One that was refused before, under this limit or a higher one, and
+/// has not been written since is not measured again, only logged and reported
+/// apart. Every deferred write marks the system as stale, which is how one
+/// written again is told from it.
 pub async fn migrate_concept_closure_pg(
     client: &mut tokio_postgres::Client,
 ) -> Result<ClosureRebuild, HtsError> {
@@ -934,10 +932,13 @@ pub(crate) async fn migrate_concept_closure_within(
 
     let mut outcome = ClosureRebuild::default();
     for (sid, canonical, still_refused) in &systems_needing_closure {
-        let built = if *still_refused {
-            Err(refused_closure(canonical))
+        let (built, refused) = if *still_refused {
+            (Err(refused_closure(canonical)), &mut outcome.still_refused)
         } else {
-            build_or_refuse_closure(client, sid, max_rows).await
+            (
+                build_or_refuse_closure(client, sid, max_rows).await,
+                &mut outcome.refused,
+            )
         };
         match built {
             Err(HtsError::TooCostly(reason)) => {
@@ -946,7 +947,7 @@ pub(crate) async fn migrate_concept_closure_within(
                     "Skipping the concept closure; requests that need this code system's \
                      hierarchy index are refused"
                 );
-                outcome.refused.push(canonical.clone());
+                refused.push(canonical.clone());
                 continue;
             }
             result => result?,

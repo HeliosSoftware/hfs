@@ -8,7 +8,7 @@
 //! the order guaranteed by [`crate::import::bundle_parser::parse_bundle`].
 
 #[cfg(feature = "sqlite")]
-use crate::backends::concept_closure::{MAX_CLOSURE_ROWS, refusal_of};
+use crate::backends::concept_closure::{MAX_REST_CLOSURE_ROWS, refusal_of, rest_refusal_of};
 #[cfg(feature = "sqlite")]
 use crate::backends::resource_identity::ResourceKind;
 #[cfg(feature = "sqlite")]
@@ -1100,8 +1100,9 @@ pub(crate) fn delete_concept_map(conn: &Connection, id: &str) -> Result<(), HtsE
 }
 
 /// Strict replacement on the caller's active resource transaction. A code
-/// system whose closure would take more than `max_closure_rows` rows is refused
-/// with [`HtsError::TooCostly`]; the caller rolls back.
+/// system whose closure would take more than `max_closure_rows` rows, or more
+/// than [`MAX_REST_CLOSURE_ROWS`], is refused with [`HtsError::TooCostly`]; the
+/// caller rolls back.
 #[cfg(feature = "sqlite")]
 pub(crate) fn write_resource_in_transaction(
     conn: &Connection,
@@ -1177,12 +1178,9 @@ pub(crate) fn write_resource_in_transaction(
                 |row| row.get(0),
             )
             .map_err(|error| HtsError::StorageError(error.to_string()))?;
-        // The build applies the default limit itself. Only a lower one needs
-        // this extra walk.
-        if max_closure_rows < MAX_CLOSURE_ROWS {
-            schema::ensure_closure_within(conn, &sid, max_closure_rows)?;
-        }
-        schema::build_concept_closure_in_transaction(conn, &sid)?;
+        let max_rows = max_closure_rows.min(MAX_REST_CLOSURE_ROWS);
+        schema::write_concept_closure(conn, &sid, max_rows)
+            .map_err(|e| rest_refusal_of(&cs.url, e))?;
     }
     for vs in &parsed.value_sets {
         write_value_set(conn, vs, &mut stats)?;
@@ -1886,7 +1884,7 @@ mod tests {
                     "CodeSystem",
                     &resource,
                     replace_id,
-                    super::MAX_CLOSURE_ROWS,
+                    super::MAX_REST_CLOSURE_ROWS,
                 )
                 .unwrap();
                 tx.commit().unwrap();

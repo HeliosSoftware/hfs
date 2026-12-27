@@ -12,33 +12,54 @@ use crate::error::HtsError;
 /// could otherwise fill the disk.
 pub(crate) const MAX_CLOSURE_ROWS: usize = 200_000_000;
 
+/// Most closure rows a code system written with `POST` or `PUT` may take,
+/// because they are built inside the request with the write lock held. On
+/// SQLite that is about 220 MB and 1.7 s, estimated by ratio from 4.5 million
+/// rows measured at 980 MB and 7.6 s.
+pub(crate) const MAX_REST_CLOSURE_ROWS: usize = 1_000_000;
+
 /// What building the missing closures came to.
 #[derive(Debug, Default)]
 pub struct ClosureRebuild {
     /// How many code systems got their closure.
     pub rebuilt: usize,
-    /// `url|version` of the ones refused for the size of their closure.
+    /// `url|version` of the ones measured in this call and refused for the
+    /// size of their closure.
     pub refused: Vec<String>,
+    /// `url|version` of the ones refused before and not written since, which
+    /// were not measured again.
+    pub still_refused: Vec<String>,
 }
 
 impl ClosureRebuild {
-    /// The number rebuilt, or [`HtsError::TooCostly`] naming the code systems
-    /// that were refused.
+    /// Whether the call changed what a request that needs a closure answers.
+    pub(crate) fn changed_answers(&self) -> bool {
+        self.rebuilt > 0 || !self.refused.is_empty()
+    }
+
+    /// The number rebuilt, or [`HtsError::TooCostly`] with the
+    /// [`Self::refusal`].
     pub(crate) fn into_result(self) -> Result<usize, HtsError> {
+        self.refusal()
+            .map_or(Ok(self.rebuilt), |reason| Err(HtsError::TooCostly(reason)))
+    }
+
+    /// A message naming the code systems refused in this call, if any.
+    pub fn refusal(&self) -> Option<String> {
         /// How many of them the message names.
         const NAMED: usize = 10;
         if self.refused.is_empty() {
-            return Ok(self.rebuilt);
+            return None;
         }
         let more = match self.refused.len().saturating_sub(NAMED) {
             0 => String::new(),
             n => format!(" and {n} more"),
         };
-        Err(HtsError::TooCostly(format!(
+        Some(format!(
             "The hierarchy is too large to index, so requests that need the index are refused \
              for {}{more}",
             self.refused[..self.refused.len().min(NAMED)].join(", ")
-        )))
+        ))
     }
 }
 
@@ -57,6 +78,18 @@ pub(crate) fn refusal_of(url: &str, error: HtsError) -> HtsError {
         HtsError::TooCostly(reason) => {
             HtsError::TooCostly(format!("CodeSystem '{url}' was not imported: {reason}"))
         }
+        other => other,
+    }
+}
+
+/// Names the code system in the refusal of its hierarchy by a REST write, and
+/// says how to load it.
+pub(crate) fn rest_refusal_of(url: &str, error: HtsError) -> HtsError {
+    match error {
+        HtsError::TooCostly(reason) => HtsError::TooCostly(format!(
+            "CodeSystem '{url}' was not stored: {reason}. Load it with `hts import` or \
+             POST /import, which accept up to {MAX_CLOSURE_ROWS}"
+        )),
         other => other,
     }
 }
@@ -202,13 +235,22 @@ mod tests {
         let rebuild = |refused: usize| ClosureRebuild {
             rebuilt: 2,
             refused: (0..refused).map(|i| format!("http://x/{i}|1")).collect(),
+            still_refused: vec!["http://x/before|1".into()],
         };
         assert_eq!(rebuild(0).into_result().unwrap(), 2);
+        assert!(rebuild(0).changed_answers());
+        let nothing_new = |refused: usize| ClosureRebuild {
+            rebuilt: 0,
+            ..rebuild(refused)
+        };
+        assert!(!nothing_new(0).changed_answers());
+        assert!(nothing_new(1).changed_answers());
         let error = rebuild(11).into_result().unwrap_err();
         assert!(matches!(error, HtsError::TooCostly(_)), "{error}");
         let text = error.to_string();
         assert!(text.contains("http://x/9|1 and 1 more"), "{text}");
         assert!(!text.contains("http://x/10|1"), "{text}");
+        assert!(!text.contains("before"), "{text}");
     }
 
     #[test]

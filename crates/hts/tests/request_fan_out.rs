@@ -779,6 +779,54 @@ macro_rules! scenarios {
                 }
             }
 
+            /// `useSupplement` counts over the batch and the validation
+            /// together, and the refusal says how many came from each.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn supplements_of_the_batch_and_the_validation_count_together() {
+                let app = $app;
+                app.import_bundle_ok(&bundle()).await;
+                const SUPPLEMENT: &str = "http://fan-out.example/cs/colours-supplement";
+                let supplement = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+                    {"resource": {
+                        "resourceType": "CodeSystem", "url": SUPPLEMENT, "version": "1.0.0",
+                        "status": "active", "content": "supplement", "supplements": COLOURS,
+                        "concept": [{"code": "red"}]
+                    }}
+                ]});
+                app.import_bundle_ok(&supplement.to_string()).await;
+                let used = json!({"name": "useSupplement", "valueCanonical": SUPPLEMENT});
+                let entry = |own: usize| {
+                    let mut parameter = vec![used.clone(); own];
+                    parameter.push(json!({
+                        "name": "coding", "valueCoding": {"system": COLOURS, "code": "red"}
+                    }));
+                    validation(Value::Array(parameter))
+                };
+                let mut parameter = vec![used.clone(); 20];
+                parameter.push(json!({"name": "tx-resource", "resource": {
+                    "resourceType": "ValueSet", "url": "urn:principal", "status": "active",
+                    "compose": colours(&["red"])
+                }}));
+                parameter.extend([entry(13), entry(12)]);
+                let body = json!({"resourceType": "Parameters", "parameter": parameter});
+                for form in ["ValueSet", "CodeSystem"] {
+                    let (status, answer) = app
+                        .post_fhir(&format!("/{form}/$batch-validate-code"), body.to_string())
+                        .await;
+                    assert_eq!(status, StatusCode::OK, "{answer}");
+                    let issue = &answer["parameter"][0]["resource"]["issue"][0];
+                    assert_eq!(issue["code"], "too-costly", "{answer}");
+                    assert!(
+                        issue["details"]["text"].as_str().unwrap().contains(
+                            "at most 32 'useSupplement' parameters, got 33 \
+                             (20 shared by the batch and 13 of this validation)"
+                        ),
+                        "{answer}"
+                    );
+                    assert_eq!(result_of(&answer["parameter"][1]), Some(true), "{answer}");
+                }
+            }
+
             /// A CodeableConcept is refused for its codings times the shared
             /// parameters, and the same shared parameters pass with one coding.
             /// A CodeableConcept carries at most 100 codings, so it takes a

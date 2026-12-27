@@ -89,6 +89,11 @@ pub fn fhir_respond(body: Value, format: ResponseFormat) -> Response {
     }
 }
 
+/// The answer [`fhir_respond`] gives for JSON, from its text.
+pub(crate) fn json_text_response(text: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], text).into_response()
+}
+
 /// An `io::Write` sink that only counts the bytes written to it.
 struct ByteCount(usize);
 
@@ -119,18 +124,31 @@ pub(crate) fn json_bytes_within(
     value: &impl serde::Serialize,
     limit: usize,
 ) -> Result<Option<Vec<u8>>, HtsError> {
-    struct Bounded {
-        out: Vec<u8>,
-        limit: usize,
+    let mut out = Vec::new();
+    Ok(append_json_within(&mut out, value, limit)?.map(|_| out))
+}
+
+/// Appends `value` to `out` as compact JSON and returns how many bytes that
+/// took, or `None` when it takes more than `limit`. Nothing past the limit is
+/// written; `out` then ends in the middle of the value.
+pub(crate) fn append_json_within(
+    out: &mut Vec<u8>,
+    value: &impl serde::Serialize,
+    limit: usize,
+) -> Result<Option<usize>, HtsError> {
+    struct Bounded<'a> {
+        out: &'a mut Vec<u8>,
+        room: usize,
         full: bool,
     }
 
-    impl std::io::Write for Bounded {
+    impl std::io::Write for Bounded<'_> {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if buf.len() > self.limit - self.out.len() {
+            if buf.len() > self.room {
                 self.full = true;
                 return Err(std::io::Error::other("over the byte limit"));
             }
+            self.room -= buf.len();
             self.out.extend_from_slice(buf);
             Ok(buf.len())
         }
@@ -141,12 +159,12 @@ pub(crate) fn json_bytes_within(
     }
 
     let mut bounded = Bounded {
-        out: Vec::new(),
-        limit,
+        out,
+        room: limit,
         full: false,
     };
     match serde_json::to_writer(&mut bounded, value) {
-        Ok(()) => Ok(Some(bounded.out)),
+        Ok(()) => Ok(Some(limit - bounded.room)),
         Err(_) if bounded.full => Ok(None),
         Err(e) => Err(HtsError::Internal(format!(
             "JSON serialization failed: {e}"

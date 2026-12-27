@@ -752,12 +752,11 @@ impl SqliteTerminologyBackend {
     /// # Errors
     ///
     /// Returns [`HtsError::StorageError`] if a pooled connection cannot be
-    /// acquired or the closure rebuild fails, and [`HtsError::TooCostly`],
-    /// after everything else is done, when a code system was left without a
-    /// closure for its size: the server can start, an import must report it.
-    /// FTS/index pre-warm failures are
+    /// acquired or the closure rebuild fails. A code system left without a
+    /// closure for its size is in the result: the server can start, an import
+    /// must report it. FTS/index pre-warm failures are
     /// non-fatal (logged via the underlying helpers) and do not error.
-    pub fn finalize_after_bootstrap(&self) -> Result<(), HtsError> {
+    pub fn finalize_after_bootstrap(&self) -> Result<ClosureRebuild, HtsError> {
         let conn = self
             .pool
             .get()
@@ -789,7 +788,7 @@ impl SqliteTerminologyBackend {
         value_set::reconcile_implicit_cache_at_startup(&conn);
         value_set::prebuild_implicit_index(&conn, &self.implicit_index);
         value_set::prebuild_inline_compose_index(&conn, &self.inline_compose_index);
-        closures.into_result().map(drop)
+        Ok(closures)
     }
 
     /// Open an **in-memory** SQLite database (useful for tests).
@@ -892,7 +891,8 @@ impl SqliteTerminologyBackend {
 
     /// Replaces how many `concept_closure` rows an import, the finalization of
     /// one, or a REST write may give a code system before it is refused with
-    /// [`HtsError::TooCostly`]. The default is 200,000,000.
+    /// [`HtsError::TooCostly`]. The default is 200,000,000. A REST write never
+    /// gets more than 1,000,000.
     pub fn with_max_closure_rows(mut self, rows: usize) -> Self {
         self.max_closure_rows = rows;
         self
@@ -1239,7 +1239,7 @@ impl BundleImportBackend for SqliteTerminologyBackend {
     /// Rebuild closures for systems left with hierarchy but none, on a blocking
     /// thread — the build is a recursive SQL walk that can take tens of seconds
     /// for a large system.
-    async fn rebuild_missing_closures(&self) -> Result<usize, HtsError> {
+    async fn rebuild_closures(&self) -> Result<ClosureRebuild, HtsError> {
         let pool = self.pool.clone();
         let max_closure_rows = self.max_closure_rows;
         let outcome = tokio::task::spawn_blocking(move || -> Result<ClosureRebuild, HtsError> {
@@ -1255,10 +1255,10 @@ impl BundleImportBackend for SqliteTerminologyBackend {
 
         // An answer from the closure-less state, or one that must now be
         // refused, may be sitting in the caches.
-        if outcome.rebuilt > 0 || !outcome.refused.is_empty() {
+        if outcome.changed_answers() {
             self.invalidate_caches();
         }
-        outcome.into_result()
+        Ok(outcome)
     }
 
     async fn code_system_has_concepts(
