@@ -211,13 +211,14 @@ async fn validate_vs_batch<B: TerminologyBackend>(
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
     ensure_value_set_scalar_params_within_limit(&params)?;
+    crate::modifiers::ensure_request_usable(state, &params).await?;
     // A batch-level VCL `url` is translated once into the principal ValueSet
     // that every item validates against.
     let principal = match find_str_param(&params, "url").filter(|u| crate::vcl::is_vcl_url(u)) {
         Some(url) => Some(crate::vcl::value_set_from_vcl_url(&url)?),
         None => principal_value_set(&params).cloned(),
     }
-    .map(InlineValueSet::new);
+    .map(|value_set| InlineValueSet::for_request(value_set, &params));
     let inherited = inherited_params(&params, VS_BATCH_INHERITED_KEYS);
 
     let validations = validation_entries(&params);
@@ -312,12 +313,20 @@ pub(crate) async fn process_cs_batch_validate<B: TerminologyBackend>(
         // The entry's own parameters come first: the first of a name is the
         // one `$validate-code` reads.
         let entry: Vec<Value> = v_params.iter().chain(shared).cloned().collect();
-        let answer = process_validate_code(state, entry)
-            .await
-            .unwrap_or_else(|err| {
-                err.log_server_fault();
-                cs_validate_code_failure(&err).1
-            });
+        // The entry's own Parameters resource is refused as `$validate-code`
+        // refuses its body (unknown `implicitRules`, #4125); what the entry
+        // names is checked by `process_validate_code`.
+        let refused = v
+            .get("resource")
+            .and_then(crate::modifiers::find_parameters_refusal);
+        let answer = match refused {
+            Some(refusal) => Err(HtsError::from(refusal)),
+            None => process_validate_code(state, entry).await,
+        }
+        .unwrap_or_else(|err| {
+            err.log_server_fault();
+            cs_validate_code_failure(&err).1
+        });
         answers.push(answer);
     }
     Ok(batch_response(answers))
@@ -957,6 +966,28 @@ mod tests {
         let body = json!({"resourceType": "ValueSet"});
         let resp = post_json(app, body).await;
         assert_eq!(resp.status(), 400);
+    }
+
+    /// A refused stored expansion is in its slot what `$validate-code`
+    /// answers on its own: `not-supported` / `vs-invalid` with the message
+    /// id, not a fault of the server.
+    #[test]
+    fn a_refused_stored_expansion_is_in_its_slot_what_the_operation_answers() {
+        let err = HtsError::StoredExpansionRefused {
+            message_id: "VALUESET_STORED_EXPANSION_PARTIAL",
+            message: "partial".into(),
+        };
+        let (status, outcome) = vs_validate_code_failure(&err);
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(outcome, err.operation_outcome());
+        let issue = &outcome["issue"][0];
+        assert_eq!(issue["code"], "not-supported");
+        assert_eq!(issue["details"]["coding"][0]["code"], "vs-invalid");
+        assert_eq!(issue["details"]["text"], "partial");
+        assert_eq!(
+            issue["extension"][0]["valueString"],
+            "VALUESET_STORED_EXPANSION_PARTIAL"
+        );
     }
 
     #[test]

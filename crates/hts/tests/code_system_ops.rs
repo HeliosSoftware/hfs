@@ -40,6 +40,48 @@ async fn lookup_existing_code_returns_display() {
     assert_eq!(display, "Arm");
 }
 
+/// The concept may be named by a `coding` instead of `system` and `code`, as in
+/// the `$lookup` entry of the specification's transaction example (#4230).
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn lookup_accepts_a_coding() {
+    let app = TestApp::new();
+    app.import_bundle_ok(bundles::r4_bundle()).await;
+    let url = bundles::ANATOMY_CS_URL;
+    let coding =
+        |coding: serde_json::Value| serde_json::json!({ "name": "coding", "valueCoding": coding });
+    let request = |parameters: Vec<serde_json::Value>| {
+        serde_json::json!({ "resourceType": "Parameters", "parameter": parameters }).to_string()
+    };
+
+    let by_code = TestApp::params(&[("system", "valueUri", url), ("code", "valueCode", "arm")]);
+    let (_, expected) = app.post_fhir("/CodeSystem/$lookup", by_code).await;
+    // Twice: the second answer may come from the cache.
+    for _ in 0..2 {
+        let by_coding = request(vec![coding(
+            serde_json::json!({ "system": url, "code": "arm" }),
+        )]);
+        let (status, body) = app.post_fhir("/CodeSystem/$lookup", by_coding).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, expected);
+    }
+
+    // The coding's version is used.
+    let other_version = request(vec![coding(
+        serde_json::json!({ "system": url, "code": "arm", "version": "no-such-version" }),
+    )]);
+    let (status, body) = app.post_fhir("/CodeSystem/$lookup", other_version).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // A system beside the coding that is not the coding's.
+    let contradictory = request(vec![
+        serde_json::json!({ "name": "system", "valueUri": "http://example.org/other" }),
+        coding(serde_json::json!({ "system": url, "code": "arm" })),
+    ]);
+    let (status, body) = app.post_fhir("/CodeSystem/$lookup", contradictory).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn lookup_nested_code_returns_correct_display() {

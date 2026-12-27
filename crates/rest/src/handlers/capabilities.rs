@@ -222,6 +222,7 @@ where
                 supports_search,
                 supports_contained,
                 serves_bulk_export,
+                state.terminology_forwarder().is_some(),
                 &modifier_map,
                 &revinclude_by_target,
                 &serves,
@@ -527,6 +528,7 @@ fn build_resource_capability(
     supports_search: bool,
     supports_contained: bool,
     serves_bulk_export: bool,
+    forwards_terminology: bool,
     modifier_map: &std::collections::HashMap<SearchParamType, Vec<&'static str>>,
     revinclude_by_target: &std::collections::HashMap<String, std::collections::BTreeSet<String>>,
     serves: &dyn Fn(&str, &str, SearchParamType) -> bool,
@@ -629,6 +631,10 @@ fn build_resource_capability(
             }));
         }
         _ => {}
+    }
+    // Served by the terminology server, so listed only when there is one (#4230).
+    if forwards_terminology {
+        operations.extend(super::terminology_operation::advertised(resource_type));
     }
     if !operations.is_empty() {
         entry["operation"] = serde_json::Value::Array(operations);
@@ -1226,6 +1232,7 @@ mod tests {
             supports_search,
             false,
             serves_bulk_export,
+            false,
             &std::collections::HashMap::new(),
             &build_revinclude_index(&reg, serves),
             serves,

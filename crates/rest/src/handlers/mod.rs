@@ -23,6 +23,7 @@ pub mod bulk_common;
 pub mod bulk_export;
 pub mod bulk_submit;
 pub mod bulk_submit_jwks;
+mod bundle_operation;
 pub mod capabilities;
 pub mod compartment;
 mod conditional_support;
@@ -47,6 +48,7 @@ pub(crate) mod subscription_authority;
 #[cfg(feature = "subscriptions")]
 pub mod subscriptions;
 pub(crate) mod tenant_inventory;
+pub(crate) mod terminology_operation;
 pub mod update;
 pub mod user_settings;
 pub mod validate;
@@ -103,6 +105,7 @@ pub use reindex::{
     reindex_cancel_handler, reindex_status_handler, reindex_system_handler, reindex_type_handler,
 };
 pub use search::{search_get_handler, search_post_handler, search_system_not_supported_handler};
+pub use terminology_operation::{terminology_instance_handler, terminology_type_handler};
 pub use update::{conditional_update_handler, update_handler};
 pub use user_settings::{get_user_settings, patch_user_settings, put_user_settings};
 pub use validate::{

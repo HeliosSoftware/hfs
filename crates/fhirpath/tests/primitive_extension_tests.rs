@@ -568,7 +568,8 @@ fn valueless_primitive_deserialized_from_fhir_json_is_empty() {
 
 /// Complex-value equality over `patient-equality.json` from the upstream
 /// conformance suite: a `_family` / `_given` extension is part of the child, and
-/// `intersect()` / `exclude()` / `~` compare names as complex values (#3448).
+/// `intersect()` / `exclude()` / `~` compare names as complex values (#3448), as
+/// do `|`, `subsetOf()` and `supersetOf()` (#3454).
 #[test]
 fn complex_equality_sees_primitive_extensions_from_json() {
     let patient: r4::Patient =
@@ -608,10 +609,27 @@ fn complex_equality_sees_primitive_extensions_from_json() {
             5,
         ),
         ("Patient.name[1].union(Patient.name[8]).count()", 2),
+        ("(Patient.name[1] | Patient.name[8]).count()", 2),
+        ("(Patient.name | Patient.name).count()", 11),
+        ("Patient.name.distinct().count()", 11),
     ] {
         assert_eq!(
             eval(expression, &ctx),
             EvaluationResult::integer(expected),
+            "{expression}"
+        );
+    }
+
+    for (expression, expected) in [
+        ("Patient.name[8] in Patient.name.take(2)", false),
+        ("Patient.name[8].subsetOf(Patient.name.take(2))", false),
+        ("Patient.name.take(2).supersetOf(Patient.name[8])", false),
+        ("Patient.name[2].subsetOf(Patient.name.take(2))", true),
+        ("Patient.name.take(2).supersetOf(Patient.name[2])", true),
+    ] {
+        assert_eq!(
+            eval(expression, &ctx),
+            EvaluationResult::boolean(expected),
             "{expression}"
         );
     }

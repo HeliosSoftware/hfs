@@ -11,8 +11,10 @@
 //! The design constraints, each learned by measurement:
 //!
 //! - **Bounded, never blocking.** Each writer sits behind a bounded queue, and
-//!   the observer waits at most [`IngestIndexSinkConfig::max_wait`] to enqueue.
-//!   A secondary that stops accepting writes degrades the batch to
+//!   the observer waits to enqueue only while the secondary keeps accepting
+//!   writes: once none completed for [`IngestIndexSinkConfig::max_wait`] it
+//!   gives up. A slow secondary therefore slows the ingest down (#1640), and
+//!   one that stops accepting writes degrades the batch to
 //!   *unindexed* instead of stalling the ingest writer — an unbounded
 //!   secondary flush is exactly what starved the lease heartbeat and forced a
 //!   full re-walk of the corpus. Once a queue has timed out, further batches
@@ -25,6 +27,13 @@
 //! - **Small pages.** A writer coalesces at most
 //!   [`IngestIndexSinkConfig::coalesce`] queued batches into one page; larger
 //!   pages and deeper queues measurably slowed the ingest.
+//! - **Bounded in bytes, not only in batches (#1640).** A batch of 1,000
+//!   resources is 1 MB or 100 MB depending on its type. Each writer holds at
+//!   most [`IngestIndexSinkConfig::queue_bytes`] of content, queued and being
+//!   written, and all writers together have at most
+//!   [`IngestIndexSinkConfig::in_flight_bytes`] in writes at once. A write's
+//!   `max_wait` starts only when it has its share of that budget, so a small
+//!   page is not timed out for the large ones ahead of it.
 //!
 //! What a target rejects (after a short retry of transient failures), what
 //! could not be enqueued, and what was lost with a writer that stopped is
@@ -43,7 +52,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -70,10 +79,11 @@ pub struct IngestIndexSinkConfig {
     pub concurrency: usize,
     /// Queued batches a writer folds into one page write.
     pub coalesce: usize,
-    /// The longest the ingest waits to enqueue a batch, the longest one job's
-    /// read-back from the primary may take, and the longest a single write
-    /// attempt into a target may take. [`IngestIndexSink::drain`] derives its
-    /// no-progress window from it ([`IngestIndexSink::settle_window`]).
+    /// The longest the ingest waits to enqueue a batch without the targets
+    /// accepting any write meanwhile, the longest one job's read-back from the
+    /// primary may take, and the longest a single write attempt into a target
+    /// may take. [`IngestIndexSink::drain`] derives its no-progress window
+    /// from it ([`IngestIndexSink::settle_window`]).
     pub max_wait: Duration,
     /// Most bytes of resource content one write into a target carries; a
     /// coalesced page above it goes out in several writes, each with its own
@@ -82,11 +92,73 @@ pub struct IngestIndexSinkConfig {
     /// could cover, and Elasticsearch applied it after the sink had already
     /// given up on it.
     pub page_bytes: usize,
+    /// Most bytes of resource content each writer holds, queued and being
+    /// written, before the ingest has to wait. A larger batch share is taken
+    /// once the writer holds nothing else. Entries read back from the primary
+    /// are not counted: only their ids are queued. `0` means unbounded.
+    pub queue_bytes: usize,
+    /// Most bytes of resource content all writers together have in writes
+    /// into the targets at once; it also caps [`Self::page_bytes`]. Only a
+    /// single resource above it exceeds it, written on its own. `0` means
+    /// unbounded.
+    pub in_flight_bytes: usize,
 }
 
 /// Default for [`IngestIndexSinkConfig::page_bytes`]: 32 MiB, the same cap
 /// `HFS_REINDEX_BATCH_BYTES` puts on a reindex page.
 pub const DEFAULT_PAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default for [`IngestIndexSinkConfig::queue_bytes`]: 64 MiB per writer.
+pub const DEFAULT_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default for [`IngestIndexSinkConfig::in_flight_bytes`]: 32 MiB, one full
+/// page. Pages of small resources are far below it and still go out side by
+/// side.
+pub const DEFAULT_IN_FLIGHT_BYTES: usize = 32 * 1024 * 1024;
+
+/// A number of content bytes shared first come, first served, counted in KiB.
+#[derive(Clone)]
+struct ByteBudget {
+    semaphore: Arc<Semaphore>,
+    capacity: u32,
+}
+
+impl ByteBudget {
+    const UNIT: usize = 1024;
+
+    /// `None` for `0`, which means unbounded.
+    fn new(bytes: usize) -> Option<Self> {
+        let capacity =
+            Self::units(bytes).min(u32::try_from(Semaphore::MAX_PERMITS).unwrap_or(u32::MAX));
+        (capacity > 0).then(|| Self {
+            semaphore: Arc::new(Semaphore::new(capacity as usize)),
+            capacity,
+        })
+    }
+
+    fn units(bytes: usize) -> u32 {
+        u32::try_from(bytes.div_ceil(Self::UNIT)).unwrap_or(u32::MAX)
+    }
+
+    /// What `bytes` cost: never more than the whole budget, so anything can
+    /// go ahead on its own.
+    fn cost(&self, bytes: usize) -> u32 {
+        Self::units(bytes).min(self.capacity)
+    }
+
+    fn try_acquire(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.semaphore)
+            .try_acquire_many_owned(self.cost(bytes))
+            .ok()
+    }
+
+    async fn acquire(&self, bytes: usize) -> OwnedSemaphorePermit {
+        Arc::clone(&self.semaphore)
+            .acquire_many_owned(self.cost(bytes))
+            .await
+            .expect("the budget's semaphore is never closed")
+    }
+}
 
 impl Default for IngestIndexSinkConfig {
     fn default() -> Self {
@@ -96,6 +168,8 @@ impl Default for IngestIndexSinkConfig {
             coalesce: 4,
             max_wait: Duration::from_secs(30),
             page_bytes: DEFAULT_PAGE_BYTES,
+            queue_bytes: DEFAULT_QUEUE_BYTES,
+            in_flight_bytes: DEFAULT_IN_FLIGHT_BYTES,
         }
     }
 }
@@ -214,6 +288,8 @@ struct InFlight {
     job: u64,
     state: Arc<ManifestState>,
     finished: bool,
+    /// The job's share of its writer's [`Writer::room`], given back with it.
+    room: Option<OwnedSemaphorePermit>,
 }
 
 impl InFlight {
@@ -247,8 +323,9 @@ impl Drop for InFlight {
 /// One writer's share of a committed batch.
 #[derive(Default)]
 struct Payload {
-    /// Committed resources, as the engine handed them over.
-    resources: Vec<StoredResource>,
+    /// Committed resources, as the engine handed them over, each with its
+    /// [`content_bytes`].
+    resources: Vec<(StoredResource, usize)>,
     /// `(type, id)` pairs the writer reads back from the primary: every
     /// successful entry when the engine does not hold the committed
     /// resources, and entries left unchanged, which no engine hands over but
@@ -260,9 +337,13 @@ impl Payload {
     fn keys(&self) -> Vec<ResourceKey> {
         self.resources
             .iter()
-            .map(|r| (r.resource_type().to_string(), r.id().to_string()))
+            .map(|(r, _)| (r.resource_type().to_string(), r.id().to_string()))
             .chain(self.ids.iter().cloned())
             .collect()
+    }
+
+    fn bytes(&self) -> usize {
+        self.resources.iter().map(|(_, bytes)| bytes).sum()
     }
 }
 
@@ -279,6 +360,8 @@ struct Writer {
     sender: Mutex<mpsc::Sender<Job>>,
     /// Set once an enqueue timed out; while set, a full queue rejects at once.
     saturated: Arc<AtomicBool>,
+    /// [`IngestIndexSinkConfig::queue_bytes`]; `None` when unbounded.
+    room: Option<ByteBudget>,
 }
 
 /// Everything a writer task needs, shared by all of them.
@@ -286,17 +369,81 @@ struct WriterContext {
     source: Arc<dyn ResourceStorage>,
     targets: Vec<Arc<dyn ReindexTarget>>,
     config: IngestIndexSinkConfig,
+    /// [`IngestIndexSinkConfig::in_flight_bytes`]; `None` when unbounded.
+    in_flight: Option<ByteBudget>,
+    progress: Mutex<Progress>,
+}
+
+/// Whether the targets are accepting writes, over all writers.
+#[derive(Default)]
+struct Progress {
+    /// When a write last had a resource accepted.
+    last_accepted: Option<Instant>,
+    /// When the first write began that a target left unanswered since then.
+    failing_since: Option<Instant>,
+}
+
+impl Progress {
+    /// Records a write that began at `began`.
+    fn record(&mut self, began: Instant, outcome: &[Option<Failure>]) {
+        if outcome.iter().any(Option::is_none) {
+            self.last_accepted = Some(Instant::now());
+            self.failing_since = None;
+        } else if outcome.iter().flatten().any(|failure| failure.may_land) {
+            let since = self.last_accepted.map_or(began, |last| last.max(began));
+            self.failing_since.get_or_insert(since);
+        }
+    }
+
+    /// When waiting since `started` has to end: `max_wait` after the targets
+    /// last accepted a write. While they are failing, the wait is counted
+    /// from the first failure, so an outage costs the ingest one `max_wait`
+    /// and not one per batch.
+    fn give_up_at(&self, started: Instant, max_wait: Duration) -> Instant {
+        let from = match self.failing_since {
+            Some(failing) => started.min(failing),
+            None => self.last_accepted.map_or(started, |last| last.max(started)),
+        };
+        from + max_wait
+    }
 }
 
 impl WriterContext {
+    /// Waits for `room` in a queue for as long as the targets keep accepting
+    /// writes; `None` once [`Progress::give_up_at`] has passed.
+    async fn wait_for_room<F: Future>(&self, started: Instant, room: F) -> Option<F::Output> {
+        let give_up_at = || {
+            self.progress
+                .lock()
+                .give_up_at(started, self.config.max_wait)
+        };
+        tokio::pin!(room);
+        loop {
+            if let Ok(found) = tokio::time::timeout_at(give_up_at(), &mut room).await {
+                return Some(found);
+            }
+            if give_up_at() <= Instant::now() {
+                return None;
+            }
+        }
+    }
+
     /// The longest one coalesced page may legitimately take: every job read
-    /// back from the primary, then every target's attempts and backoffs —
+    /// back from the primary, then every target's attempts and backoffs, each
+    /// behind one write of every other writer when they share a byte budget —
     /// plus one `max_wait` of slack.
     fn settle_window(&self) -> Duration {
         let max_wait = self.config.max_wait;
         let attempts = TRANSIENT_RETRY_BACKOFF.len() as u32 + 1;
         let backoff: Duration = TRANSIENT_RETRY_BACKOFF.iter().sum();
-        let per_target = max_wait.saturating_mul(attempts).saturating_add(backoff);
+        let ahead = match self.in_flight {
+            Some(_) => u32::try_from(self.config.concurrency).unwrap_or(u32::MAX),
+            None => 1,
+        };
+        let per_target = max_wait
+            .saturating_mul(attempts)
+            .saturating_add(backoff)
+            .saturating_mul(ahead);
         let read_back =
             max_wait.saturating_mul(u32::try_from(self.config.coalesce).unwrap_or(u32::MAX));
         let targets = u32::try_from(self.targets.len()).unwrap_or(u32::MAX);
@@ -345,13 +492,21 @@ impl IngestIndexSink {
             concurrency: config.concurrency.max(1),
             coalesce: config.coalesce.max(1),
             max_wait: config.max_wait,
-            page_bytes: config.page_bytes,
+            page_bytes: match (config.page_bytes, config.in_flight_bytes) {
+                (page, 0) => page,
+                (0, in_flight) => in_flight,
+                (page, in_flight) => page.min(in_flight),
+            },
+            queue_bytes: config.queue_bytes,
+            in_flight_bytes: config.in_flight_bytes,
         };
         Self {
             context: Arc::new(WriterContext {
                 source,
                 targets,
                 config,
+                in_flight: ByteBudget::new(config.in_flight_bytes),
+                progress: Mutex::new(Progress::default()),
             }),
             writers: OnceLock::new(),
             states: Mutex::new(HashMap::new()),
@@ -359,7 +514,8 @@ impl IngestIndexSink {
         }
     }
 
-    /// The effective configuration (zero sizes raised to one).
+    /// The effective configuration (zero counts raised to one, the page size
+    /// capped by the bytes in flight).
     pub fn config(&self) -> IngestIndexSinkConfig {
         self.context.config
     }
@@ -381,6 +537,7 @@ impl IngestIndexSink {
                     Writer {
                         sender: Mutex::new(sender),
                         saturated,
+                        room: ByteBudget::new(self.context.config.queue_bytes),
                     }
                 })
                 .collect()
@@ -496,15 +653,42 @@ impl IngestIndexSink {
         }
     }
 
-    /// Hands one writer's share of a batch over, within `deadline`. A job
-    /// that could not be handed over comes back with the reason.
+    /// Hands one writer's share of a batch over, waiting for room as
+    /// [`WriterContext::wait_for_room`] does. A job that could not be handed
+    /// over comes back with the reason.
     async fn enqueue(
         &self,
         writer: usize,
-        job: Job,
-        deadline: Instant,
+        mut job: Job,
+        started: Instant,
     ) -> Result<(), (Box<Job>, String)> {
         let writer = &self.writers()[writer];
+        let max_wait = self.context.config.max_wait;
+        let full =
+            || format!("the search index queue is full and did not drain within {max_wait:?}");
+        let timed_out = || {
+            writer.saturated.store(true, Ordering::Relaxed);
+            format!("the search index queue did not accept the batch within {max_wait:?}")
+        };
+
+        // Room in bytes first, then a slot. A job of ids only holds no content.
+        let bytes = job.payload.bytes();
+        if let Some(room) = writer.room.as_ref().filter(|_| bytes > 0) {
+            job.in_flight.room = room.try_acquire(bytes);
+            if job.in_flight.room.is_none() {
+                if writer.saturated.load(Ordering::Relaxed) {
+                    return Err((Box::new(job), full()));
+                }
+                job.in_flight.room = self
+                    .context
+                    .wait_for_room(started, room.acquire(bytes))
+                    .await;
+                if job.in_flight.room.is_none() {
+                    return Err((Box::new(job), timed_out()));
+                }
+            }
+        }
+
         let sender = {
             let mut sender = writer.sender.lock();
             if sender.is_closed() {
@@ -523,30 +707,15 @@ impl IngestIndexSink {
             Err(mpsc::error::TrySendError::Full(job)) => job,
         };
         if writer.saturated.load(Ordering::Relaxed) {
-            return Err((
-                Box::new(job),
-                format!(
-                    "the search index queue is full and did not drain within {:?}",
-                    self.context.config.max_wait
-                ),
-            ));
+            return Err((Box::new(job), full()));
         }
-        match tokio::time::timeout_at(deadline, sender.reserve()).await {
-            Ok(Ok(permit)) => {
+        match self.context.wait_for_room(started, sender.reserve()).await {
+            Some(Ok(permit)) => {
                 permit.send(job);
                 Ok(())
             }
-            Ok(Err(_)) => Err((Box::new(job), stopped())),
-            Err(_) => {
-                writer.saturated.store(true, Ordering::Relaxed);
-                Err((
-                    Box::new(job),
-                    format!(
-                        "the search index queue did not accept the batch within {:?}",
-                        self.context.config.max_wait
-                    ),
-                ))
-            }
+            Some(Err(_)) => Err((Box::new(job), stopped())),
+            None => Err((Box::new(job), timed_out())),
         }
     }
 }
@@ -596,17 +765,17 @@ async fn wait_idle(state: &ManifestState, window: Duration) -> bool {
     }
 }
 
-/// Splits a page into runs whose content stays within `page_bytes` — a run
-/// exceeds it only when it holds one resource. `0` keeps the page whole.
-fn sub_pages(resources: &[StoredResource], page_bytes: usize) -> Vec<std::ops::Range<usize>> {
-    if page_bytes == 0 || resources.is_empty() {
-        return std::iter::once(0..resources.len()).collect();
+/// Splits a page, given each resource's [`content_bytes`], into runs whose
+/// content stays within `page_bytes` — a run exceeds it only when it holds one
+/// resource. `0` keeps the page whole.
+fn sub_pages(sizes: &[usize], page_bytes: usize) -> Vec<std::ops::Range<usize>> {
+    if page_bytes == 0 || sizes.is_empty() {
+        return std::iter::once(0..sizes.len()).collect();
     }
     let mut ranges = Vec::new();
     let mut start = 0;
     let mut bytes = 0usize;
-    for (index, resource) in resources.iter().enumerate() {
-        let size = content_bytes(resource);
+    for (index, &size) in sizes.iter().enumerate() {
         if index > start && bytes.saturating_add(size) > page_bytes {
             ranges.push(start..index);
             start = index;
@@ -614,7 +783,7 @@ fn sub_pages(resources: &[StoredResource], page_bytes: usize) -> Vec<std::ops::R
         }
         bytes = bytes.saturating_add(size);
     }
-    ranges.push(start..resources.len());
+    ranges.push(start..sizes.len());
     ranges
 }
 
@@ -648,7 +817,7 @@ impl BatchCommitObserver for IngestIndexSink {
             shares[share]
                 .get_or_insert_default()
                 .resources
-                .push(resource.clone());
+                .push((resource.clone(), content_bytes(resource)));
         }
         // Without committed resources every successful entry is read back;
         // with them, only the unchanged ones the engine does not hand over.
@@ -675,7 +844,7 @@ impl BatchCommitObserver for IngestIndexSink {
             batch.submission_id,
             batch.manifest_id,
         ));
-        let deadline = Instant::now() + self.context.config.max_wait;
+        let started = Instant::now();
         for (writer, payload) in shares.into_iter().enumerate() {
             let Some(payload) = payload else {
                 continue;
@@ -692,9 +861,10 @@ impl BatchCommitObserver for IngestIndexSink {
                     job,
                     state: Arc::clone(&state),
                     finished: false,
+                    room: None,
                 },
             };
-            if let Err((queued, reason)) = self.enqueue(writer, queued, deadline).await {
+            if let Err((queued, reason)) = self.enqueue(writer, queued, started).await {
                 warn!(
                     submission = %batch.submission_id,
                     manifest = batch.manifest_id,
@@ -724,16 +894,17 @@ impl BatchCommitObserver for IngestIndexSink {
 struct PageEntry {
     state: Arc<ManifestState>,
     job: u64,
-    resource: StoredResource,
+    key: ResourceKey,
 }
 
-impl PageEntry {
-    fn key(&self) -> ResourceKey {
-        (
-            self.resource.resource_type().to_string(),
-            self.resource.id().to_string(),
-        )
-    }
+/// One tenant's resources of a coalesced set of jobs.
+struct Page {
+    tenant: TenantContext,
+    /// In job order.
+    entries: Vec<PageEntry>,
+    /// The resource of each entry and its [`content_bytes`]; taken out when
+    /// the page is written, so large content is held once.
+    contents: Vec<Option<(StoredResource, usize)>>,
 }
 
 async fn run_writer(
@@ -761,8 +932,7 @@ async fn run_writer(
 async fn write_jobs(context: &WriterContext, jobs: Vec<Job>) -> bool {
     let max_wait = context.config.max_wait;
     let mut guards = Vec::with_capacity(jobs.len());
-    // tenant id -> (context, entries in job order)
-    let mut pages: BTreeMap<String, (TenantContext, Vec<PageEntry>)> = BTreeMap::new();
+    let mut pages: BTreeMap<String, Page> = BTreeMap::new();
     for Job {
         job,
         tenant,
@@ -788,33 +958,52 @@ async fn write_jobs(context: &WriterContext, jobs: Vec<Job>) -> bool {
         }
         let Payload { mut resources, ids } = payload;
         if !ids.is_empty() {
-            resources.extend(read_back(context, &tenant, &state, job, ids).await);
+            let found = read_back(context, &tenant, &state, job, ids).await;
+            resources.extend(found.into_iter().map(|resource| {
+                let bytes = content_bytes(&resource);
+                (resource, bytes)
+            }));
         }
         let page = pages
             .entry(tenant.tenant_id().as_str().to_string())
-            .or_insert_with(|| (tenant.clone(), Vec::new()));
-        page.1
-            .extend(resources.into_iter().map(|resource| PageEntry {
+            .or_insert_with(|| Page {
+                tenant: tenant.clone(),
+                entries: Vec::new(),
+                contents: Vec::new(),
+            });
+        for (resource, bytes) in resources {
+            page.entries.push(PageEntry {
                 state: Arc::clone(&state),
                 job,
-                resource,
-            }));
+                key: (
+                    resource.resource_type().to_string(),
+                    resource.id().to_string(),
+                ),
+            });
+            page.contents.push(Some((resource, bytes)));
+        }
     }
 
     let mut any_accepted = false;
-    for (_, (tenant, entries)) in pages {
+    for page in pages.into_values() {
+        let Page {
+            tenant,
+            entries,
+            mut contents,
+        } = page;
         // Every copy of a resource in the page, in job order; only the newest
         // copy is written, and the outcome goes to every manifest holding one.
         let mut copies: HashMap<ResourceKey, Vec<usize>> = HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
-            copies.entry(entry.key()).or_default().push(index);
+            copies.entry(entry.key.clone()).or_default().push(index);
         }
         let mut groups: Vec<Vec<usize>> = copies.into_values().collect();
         groups.sort_unstable_by_key(|group| group[group.len() - 1]);
-        let resources: Vec<StoredResource> = groups
+        let (resources, sizes): (Vec<StoredResource>, Vec<usize>) = groups
             .iter()
-            .map(|group| entries[group[group.len() - 1]].resource.clone())
-            .collect();
+            .filter_map(|group| contents[group[group.len() - 1]].take())
+            .unzip();
+        drop(contents);
 
         let mut failures: Vec<Option<Failure>> = vec![None; resources.len()];
         // Each manifest with a copy in this page, once: their tallies record
@@ -825,9 +1014,15 @@ async fn write_jobs(context: &WriterContext, jobs: Vec<Job>) -> bool {
                 states.push(&entry.state);
             }
         }
-        let ranges = sub_pages(&resources, context.config.page_bytes);
+        let ranges = sub_pages(&sizes, context.config.page_bytes);
         for target in &context.targets {
             for range in &ranges {
+                // Held until the write is over; its `max_wait` starts after.
+                let share = match &context.in_flight {
+                    Some(budget) => Some(budget.acquire(sizes[range.clone()].iter().sum()).await),
+                    None => None,
+                };
+                let began = Instant::now();
                 let outcome = write_page(
                     target.as_ref(),
                     &tenant,
@@ -835,6 +1030,8 @@ async fn write_jobs(context: &WriterContext, jobs: Vec<Job>) -> bool {
                     max_wait,
                 )
                 .await;
+                drop(share);
+                context.progress.lock().record(began, &outcome);
                 for (slot, failure) in failures[range.clone()].iter_mut().zip(outcome) {
                     let Some(failure) = failure else {
                         continue;
@@ -867,7 +1064,7 @@ async fn write_jobs(context: &WriterContext, jobs: Vec<Job>) -> bool {
                     continue;
                 }
                 decided.push(&entry.state);
-                let key = entry.key();
+                let key = entry.key.clone();
                 let mut tally = entry.state.tally.lock();
                 match &failure {
                     None => {
@@ -1053,6 +1250,9 @@ pub(crate) mod test_support {
         pub(crate) entered: Notify,
         pub(crate) release: Notify,
         pub(crate) pages: AtomicU64,
+        /// Content bytes in page writes right now, and the most at once.
+        pub(crate) bytes_now: AtomicU64,
+        pub(crate) bytes_peak: AtomicU64,
     }
 
     impl SpyTarget {
@@ -1111,6 +1311,12 @@ pub(crate) mod test_support {
             _tenant: &TenantContext,
             resources: &[StoredResource],
         ) -> Vec<StorageResult<usize>> {
+            let bytes: u64 = resources
+                .iter()
+                .map(|r| r.content().to_string().len() as u64)
+                .sum();
+            let now = self.bytes_now.fetch_add(bytes, Ordering::SeqCst) + bytes;
+            self.bytes_peak.fetch_max(now, Ordering::SeqCst);
             self.entered.notify_one();
             if self.hang.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
@@ -1122,6 +1328,7 @@ pub(crate) mod test_support {
                 tokio::time::sleep(self.delay).await;
             }
             self.pages.fetch_add(1, Ordering::SeqCst);
+            self.bytes_now.fetch_sub(bytes, Ordering::SeqCst);
             if let Some(id) = resources
                 .iter()
                 .map(StoredResource::id)
@@ -1315,9 +1522,9 @@ mod tests {
 
     #[test]
     fn sub_pages_split_on_the_byte_budget_and_never_split_one_resource() {
-        let page: Vec<StoredResource> = (1..=5).map(|v| patient("p", v)).collect();
-        let one = content_bytes(&page[0]);
+        let one = content_bytes(&patient("p", 1));
         assert!(one > 0);
+        let page = [one; 5];
         assert_eq!(sub_pages(&page, 0), vec![0..5]);
         assert_eq!(sub_pages(&page, one * 5), vec![0..5]);
         assert_eq!(sub_pages(&page, one * 2), vec![0..2, 2..4, 4..5]);
@@ -1355,6 +1562,183 @@ mod tests {
             "2 + 2 + 1 resources"
         );
         assert_eq!(target.ids(), vec!["a", "b", "c", "d", "e"]);
+    }
+
+    /// A patient of a little over `kib` KiB.
+    fn large(id: &str, kib: usize) -> StoredResource {
+        StoredResource::new(
+            "Patient",
+            id,
+            TenantId::new("t1"),
+            json!({"resourceType": "Patient", "id": id, "v": 1, "pad": "x".repeat(kib * 1024)}),
+            FhirVersion::default(),
+        )
+    }
+
+    async fn commit_large(
+        sink: &IngestIndexSink,
+        sub: &SubmissionId,
+        batch: usize,
+        count: usize,
+        kib: usize,
+    ) {
+        let ids: Vec<String> = (0..count).map(|i| format!("l-{batch}-{i}")).collect();
+        let results: Vec<_> = ids.iter().map(|id| success(1, id)).collect();
+        let resources: Vec<_> = ids.iter().map(|id| large(id, kib)).collect();
+        commit(sink, sub, &results, &resources).await;
+    }
+
+    /// #1640: the byte budget covers all writers together, and waiting for a
+    /// share of it does not count against a write's own `max_wait`.
+    #[tokio::test(start_paused = true)]
+    async fn all_writers_share_one_budget_of_bytes_in_flight() {
+        let target = Arc::new(SpyTarget {
+            delay: Duration::from_millis(80),
+            ..Default::default()
+        });
+        let budget = 20 * 1024;
+        let sink = sink_with(
+            target.clone(),
+            empty_source(),
+            IngestIndexSinkConfig {
+                concurrency: 4,
+                max_wait: Duration::from_millis(100),
+                page_bytes: 9 * 1024,
+                in_flight_bytes: budget,
+                ..Default::default()
+            },
+        );
+        let sub = SubmissionId::generate("in-flight-bytes");
+        // Forty 8 KiB pages, two at a time: far more than one `max_wait`.
+        commit_large(&sink, &sub, 0, 40, 8).await;
+        let drain = sink.drain(&tenant(), &sub, "m1").await;
+        assert!(drain.rejected.is_empty(), "{:?}", drain.rejected);
+        assert_eq!(drain.written, 40);
+        let peak = target.bytes_peak.load(Ordering::SeqCst);
+        assert!(peak <= budget as u64, "{peak} bytes at once");
+        assert!(peak > 2 * 8 * 1024, "two pages still fit at once: {peak}");
+    }
+
+    /// #1640: a writer's queue is full once it holds its bytes, however few
+    /// batches those are, and the ingest waits instead of dropping them.
+    #[tokio::test]
+    async fn a_writers_queue_is_bounded_by_bytes() {
+        let target = Arc::new(SpyTarget::default());
+        target.hold.store(true, Ordering::SeqCst);
+        let sink = sink_with(
+            target.clone(),
+            empty_source(),
+            IngestIndexSinkConfig {
+                queue: 100,
+                concurrency: 1,
+                queue_bytes: 20 * 1024,
+                ..Default::default()
+            },
+        );
+        let sub = SubmissionId::generate("queue-bytes");
+        commit_large(&sink, &sub, 0, 1, 8).await;
+        target.entered.notified().await;
+        // The batch being written still counts, so the third does not fit.
+        commit_large(&sink, &sub, 1, 1, 8).await;
+        let mut third = Box::pin(commit_large(&sink, &sub, 2, 1, 8));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut third)
+                .await
+                .is_err(),
+            "the ingest waits for bytes"
+        );
+        target.hold.store(false, Ordering::SeqCst);
+        target.release.notify_one();
+        third.await;
+        let drain = sink.drain(&tenant(), &sub, "m1").await;
+        assert!(drain.rejected.is_empty(), "{:?}", drain.rejected);
+        assert_eq!(drain.written, 3);
+    }
+
+    /// #1640: a target that is slow but keeps accepting writes slows the
+    /// ingest down, past any single `max_wait`, and rejects nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_target_that_makes_progress_holds_the_ingest_back() {
+        for queue_bytes in [0, 1] {
+            let max_wait = Duration::from_millis(100);
+            let target = Arc::new(SpyTarget {
+                delay: Duration::from_millis(80),
+                ..Default::default()
+            });
+            let sink = sink_with(
+                target.clone(),
+                empty_source(),
+                IngestIndexSinkConfig {
+                    queue: 1,
+                    concurrency: 1,
+                    coalesce: 1,
+                    max_wait,
+                    page_bytes: 1,
+                    queue_bytes,
+                    ..Default::default()
+                },
+            );
+            let sub = SubmissionId::generate("slow-progress");
+            let started = Instant::now();
+            // Each batch is five writes of 80 ms: four times `max_wait`.
+            for batch in 0..5 {
+                commit_large(&sink, &sub, batch, 5, 1).await;
+            }
+            assert!(started.elapsed() > max_wait * 8, "{:?}", started.elapsed());
+            let drain = sink.drain(&tenant(), &sub, "m1").await;
+            assert!(drain.rejected.is_empty(), "{:?}", drain.rejected);
+            assert_eq!(drain.written, 25);
+        }
+    }
+
+    /// #1640: with the byte bound full and nothing being accepted, the ingest
+    /// pays one `max_wait` and then rejects at once, as for a full queue.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_target_behind_a_full_byte_bound_costs_one_max_wait() {
+        let target = Arc::new(SpyTarget::default());
+        target.hang.store(true, Ordering::SeqCst);
+        let max_wait = Duration::from_millis(100);
+        let sink = sink_with(
+            target.clone(),
+            empty_source(),
+            IngestIndexSinkConfig {
+                concurrency: 1,
+                max_wait,
+                queue_bytes: 1024,
+                ..Default::default()
+            },
+        );
+        let sub = SubmissionId::generate("stalled-bytes");
+        let started = Instant::now();
+        for batch in 0..10 {
+            commit_large(&sink, &sub, batch, 1, 8).await;
+        }
+        assert!(started.elapsed() < max_wait * 3, "{:?}", started.elapsed());
+        let drain = sink.drain(&tenant(), &sub, "m1").await;
+        assert_eq!(drain.rejected.len(), 10, "{:?}", drain.rejected);
+        assert_eq!(drain.written, 0);
+    }
+
+    #[tokio::test]
+    async fn a_resource_above_every_byte_bound_is_still_written() {
+        let target = Arc::new(SpyTarget::default());
+        let sink = sink_with(
+            target.clone(),
+            empty_source(),
+            IngestIndexSinkConfig {
+                page_bytes: 0,
+                queue_bytes: 1024,
+                in_flight_bytes: 2048,
+                ..Default::default()
+            },
+        );
+        assert_eq!(sink.config().page_bytes, 2048, "capped by the budget");
+        let sub = SubmissionId::generate("oversized");
+        commit_large(&sink, &sub, 0, 6, 16).await;
+        let drain = sink.drain(&tenant(), &sub, "m1").await;
+        assert!(drain.rejected.is_empty(), "{:?}", drain.rejected);
+        assert_eq!(drain.written, 6);
+        assert_eq!(target.pages.load(Ordering::SeqCst), 6);
     }
 
     #[tokio::test]

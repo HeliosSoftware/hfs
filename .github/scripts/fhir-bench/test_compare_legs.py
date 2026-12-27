@@ -45,12 +45,12 @@ def _audit(event, args):
 sys.addaudithook(_audit)  # cannot be removed, so it only acts while the flag is set
 
 
-def summary(rps, p95, err=0.0, fails=0, it_p95=None):
+def summary(rps, p95, err=0.0, fails=0, it_p95=None, passes=10):
     metrics = {
         "http_reqs": {"count": 1, "rate": rps},
         "http_req_duration": {"p(95)": p95},
         "http_req_failed": {"value": err},
-        "checks": {"passes": 10, "fails": fails}}
+        "checks": {"passes": passes, "fails": fails}}
     metrics["sql_run_rows"] = {"count": 100, "rate": 2500.0}
     if it_p95 is not None:
         metrics["iteration_duration"] = {"p(95)": it_p95}
@@ -140,11 +140,12 @@ class CompareLegsTest(unittest.TestCase):
             {"crud.json": summary(500, 600)}, **postgres)))
 
     def test_formatting_and_crown(self):
-        self.two_legs(**{"import.json": summary(100.0, 10.0, err=0.0628, fails=126)})
+        self.two_legs(**{"import.json": summary(100.0, 10.0, err=0.0266, fails=52, passes=920)})
         md = render(self.root, ["sqlite", "postgres"])
         self.assertEqual(row(md, "Throughput", "crud"), "| crud | **1,211** | 500 |")
         self.assertEqual(row(md, "p95", "crud"), "| crud | **505.2** | 600.0 |")
-        self.assertIn("**6.3%** · **126 ✗**", row(md, "Errors", IMPORT))
+        # import: failed Bundles / Bundles (52 of 972), not http_req_failed's 2.7% (#1898)
+        self.assertIn("**5.3%** · **52 ✗**", row(md, "Errors", IMPORT))
         self.assertNotIn("**", row(md, "Throughput", IMPORT_ROW))  # a marked leg blocks the crown
         self.assertTrue(row(md, "Throughput", IMPORT_ROW).endswith(" ‡ |"))
 

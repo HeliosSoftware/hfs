@@ -22,6 +22,7 @@
 //! |-----------|----------|---------|
 //! | ValueSet $expand | `POST /ValueSet/$expand` | `:in` and token `:above` / `:below` search modifiers, SQL query ValueSet dependencies |
 //! | ConceptMap search | `GET /ConceptMap?url=` | SQL query ConceptMap dependencies |
+//! | A client's terminology operation | `GET\|POST /[type]/$[operation]` | `handlers::terminology_operation` (#4230) |
 
 use std::time::Duration;
 
@@ -202,7 +203,7 @@ fn operation_outcome_text(body: &str) -> Option<String> {
 }
 
 /// `text` cut to at most `max` characters, with an ellipsis when cut.
-fn truncate_chars(text: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_string(),
@@ -237,6 +238,25 @@ pub(crate) fn same_origin_redirects() -> reqwest::redirect::Policy {
             attempt.stop()
         }
     })
+}
+
+/// The inputs of a terminology operation forwarded for a client.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ForwardedInputs {
+    /// Sent as the query of a `GET`.
+    Query(Vec<(String, String)>),
+    /// Sent as the `parameter` array of a `POST`ed `Parameters`.
+    Parameters(Vec<Value>),
+}
+
+/// Why a forwarded operation has no answer.
+#[derive(Debug)]
+pub(crate) enum ForwardError {
+    /// The terminology server answered with a non-2xx status. `body` is what
+    /// was read of the response, at most [`ERROR_BODY_BYTES`].
+    Answered { status: u16, body: String },
+    /// There is no usable answer.
+    Failed(TerminologyError),
 }
 
 /// A single expanded code from a FHIR ValueSet expansion.
@@ -303,9 +323,20 @@ impl TerminologyServiceClient {
     /// scheme, host and port); any other 3xx is returned as a
     /// [`TerminologyError::ServerError`] with that status.
     pub fn new(base_url: String) -> Self {
+        Self::with_timeout(base_url, Duration::from_secs(10))
+    }
+
+    /// The client for operations forwarded on behalf of a client (#4230): as
+    /// [`new`](Self::new), but a request may take 30 seconds, because the
+    /// caller asked for the operation itself and a large expansion is slow.
+    pub(crate) fn for_forwarding(base_url: String) -> Self {
+        Self::with_timeout(base_url, Duration::from_secs(30))
+    }
+
+    fn with_timeout(base_url: String, timeout: Duration) -> Self {
         let client = Client::builder()
             .redirect(same_origin_redirects())
-            .timeout(Duration::from_secs(10))
+            .timeout(timeout)
             .connect_timeout(Duration::from_secs(2))
             .no_proxy()
             .build()
@@ -483,6 +514,51 @@ impl TerminologyServiceClient {
             .filter_map(|entry| entry.get("resource"))
             .find(|r| r.get("resourceType").and_then(Value::as_str) == Some("ConceptMap"))
             .cloned())
+    }
+
+    /// Sends a client's operation to `{base_url}/{path}` and returns the
+    /// resource it answers with.
+    ///
+    /// Only the inputs and `accept_language` are sent: the caller's
+    /// credentials and other headers stay here.
+    pub(crate) async fn forward(
+        &self,
+        path: &str,
+        inputs: &ForwardedInputs,
+        accept_language: Option<&str>,
+    ) -> Result<Value, ForwardError> {
+        let endpoint = format!("{}/{path}", self.base_url);
+        let mut request = match inputs {
+            ForwardedInputs::Query(pairs) => self.client.get(&endpoint).query(pairs),
+            ForwardedInputs::Parameters(parameters) => {
+                let mut body = json!({ "resourceType": "Parameters" });
+                // FHIR allows no empty array.
+                if !parameters.is_empty() {
+                    body["parameter"] = json!(parameters);
+                }
+                self.client
+                    .post(&endpoint)
+                    .header("Content-Type", "application/fhir+json")
+                    .json(&body)
+            }
+        }
+        .header("Accept", "application/fhir+json");
+        if let Some(language) = accept_language {
+            request = request.header("Accept-Language", language);
+        }
+        let response = request.send().await.map_err(|e| {
+            ForwardError::Failed(TerminologyError::Network(redact_urls_in(&e.to_string())))
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ForwardError::Answered {
+                status: status.as_u16(),
+                body: read_error_body(response).await,
+            });
+        }
+        read_json(response, self.max_response_bytes)
+            .await
+            .map_err(ForwardError::Failed)
     }
 
     /// Sends `request` expecting a FHIR JSON body; `404` becomes `Ok(None)`.

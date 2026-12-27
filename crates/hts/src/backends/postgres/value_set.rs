@@ -10,9 +10,12 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::backends::closure_table::{Walk, covered_sql, walk_sql};
 use crate::backends::compose_budget::{MAX_REFERENCE_DEPTH, RowBudget, stored_expansion_key};
-use crate::backends::duplicates::{may_list_twice, retain_first_listed};
+use crate::backends::duplicates::may_list_twice;
 use crate::backends::expansion_budget::{
     ExpansionBudget, RefExpansion, RefMemo, contained_value_sets,
+};
+use crate::backends::expansion_restriction::{
+    DroppedCodes, ExpansionRestriction, count_kept, dedupe_expansion, retain_kept, splice_dropped,
 };
 use crate::backends::hierarchy::ConceptKey;
 use crate::ecl;
@@ -200,6 +203,16 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             ));
         }
 
+        // `activeOnly` / `excludeNotForUI`: the codes are left out of the
+        // expansion before it is counted or paged. Every path below that
+        // returns a page either serves a list the restriction was already
+        // applied to (the restricted form of a cached expansion, kept under
+        // its own key) or is skipped, so the request reaches the common tail
+        // of this function, which restricts, then counts, then pages.
+        let restriction = ExpansionRestriction::of(&req);
+        // Whether `all_codes` below is without the codes it leaves out.
+        let mut restricted = !restriction.any();
+
         // ── Pool-free warm-hit fast path ─────────────────────────────────
         // Check the in-memory inline_compose_cache before acquiring a pool
         // connection. The bench's warm path (90%+ of requests once caches
@@ -246,6 +259,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             None
         };
         if let Some(k) = warm_cache_key {
+            // A restricted request is served from the restricted form only;
+            // until that exists it goes on to build it from the database.
+            let k = restriction.variant_hash(k);
             if let Some(arc) = cache_get_initialized(&self.inline_compose_cache, k) {
                 return serve_codes(&self.filter_slots, arc, req).await;
             }
@@ -262,6 +278,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         {
             if let Some(count) = req.count.filter(|&c| c > 0) {
                 if req.filter.is_none()
+                    && !restriction.any()
                     && req.hierarchical != Some(true)
                     && req.force_system_versions.is_empty()
                     && req.system_version_defaults.is_empty()
@@ -363,6 +380,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 //     a page).
                 if matches!(pattern, FhirVsPattern::IsA(_))
                     && req.count.filter(|&c| c > 0).is_some()
+                    && !restriction.any()
                     && req.filter.is_none()
                     && req.hierarchical != Some(true)
                     && req.force_system_versions.is_empty()
@@ -478,7 +496,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Ok::<_, HtsError>(std::sync::Arc::new(codes))
                         })
                         .await?;
-                    Arc::clone(arc)
+                    restricted = true;
+                    self.restricted_form(&client, cache_key, arc, restriction, None)
+                        .await?
                 } else {
                     // Cache at capacity OR cache_eligible=false (hierarchical):
                     // unprotected compute, no caching.
@@ -522,7 +542,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         // matches SQLite's call site, and skips when version pins
                         // would change the result (those fall through to the
                         // existing OnceCell + compute_expansion path below).
-                        if let Some(count) = req.count.filter(|&c| c > 0) {
+                        if let Some(count) = req.count.filter(|&c| c > 0 && !restriction.any()) {
                             if req.force_system_versions.is_empty()
                                 && req.system_version_defaults.is_empty()
                                 && req.default_value_set_versions.is_empty()
@@ -619,7 +639,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                     Ok::<_, HtsError>(std::sync::Arc::new(codes))
                                 })
                                 .await?;
-                            Arc::clone(arc)
+                            restricted = true;
+                            self.restricted_form(&client, cache_key, arc, restriction, None)
+                                .await?
                         } else {
                             // Non-cacheable branch (multi_version / has_vs_pin /
                             // hierarchical) OR cache at capacity: unprotected compute.
@@ -709,7 +731,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 // compose body is purely extensional and the caller is
                 // paginating. Skipped when tx_resources are present (those
                 // can reference resources that change the semantics).
-                if let Some(count) = req.count.filter(|&c| c > 0) {
+                if let Some(count) = req.count.filter(|&c| c > 0 && !restriction.any()) {
                     if req.force_system_versions.is_empty()
                         && req.system_version_defaults.is_empty()
                         && req.default_value_set_versions.is_empty()
@@ -759,6 +781,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 //     `hierarchical != Some(true)`;
                 //   * the include's `system` resolves to a known CodeSystem.
                 if req.count.filter(|&c| c > 0).is_some()
+                    && !restriction.any()
                     && req.filter.is_none()
                     && req.hierarchical != Some(true)
                     && req.force_system_versions.is_empty()
@@ -899,7 +922,15 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Ok::<_, HtsError>(std::sync::Arc::new(codes))
                         })
                         .await?;
-                    Arc::clone(arc)
+                    restricted = true;
+                    self.restricted_form(
+                        &client,
+                        cache_key,
+                        arc,
+                        restriction,
+                        Some(super::PG_COMPOSE_CACHE_MAX_INLINE_ROWS),
+                    )
+                    .await?
                 } else {
                     // Non-cacheable branch (hierarchical / tx_resources) or
                     // cache at capacity: unprotected compute, no caching.
@@ -963,6 +994,13 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // hierarchy re-imposed even when hierarchical/excludeNested=false
         // requested it. The IG `parameters/parameters-expand-enum-*`
         // fixtures rely on this. Mirrors sqlite/value_set.rs:1144.
+        //
+        // The restriction is applied to the whole list, before the total is
+        // taken and the page is cut: `total` is the size of the expansion the
+        // caller asked for, and `offset` / `count` walk it. A tree is built
+        // from every code and spliced afterwards, so that the children of a
+        // removed node move up instead of vanishing with it; its total is the
+        // number of codes that stay.
         if req.hierarchical == Some(true) && !compose_is_enumerated {
             // Building the tree reads the database, so the slot and the
             // connection are kept: the filter runs in that slot, and waits for
@@ -974,9 +1012,15 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             };
             // A tree ignores count and offset and returns every code.
             req.check_expansion_size(filtered.len(), true)?;
-            let total = filtered.len() as u32;
+            let dropped = if restriction.any() {
+                dropped_codes(&client, &filtered, restriction).await?
+            } else {
+                DroppedCodes::new()
+            };
+            let total = count_kept(&filtered, &dropped);
             let tree =
                 build_hierarchical_expansion(&client, filtered, req.max_expansion_size).await?;
+            let tree = splice_dropped(tree, &dropped);
             return Ok(ExpandResponse {
                 total: Some(total),
                 offset: None,
@@ -984,6 +1028,13 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 warnings: vec![],
             });
         }
+
+        // The cached branches above took the restricted form already.
+        let all_codes = if restricted {
+            all_codes
+        } else {
+            Arc::new(restricted_expansion(&client, all_codes, restriction).await?)
+        };
 
         // The rest reads no database: let another expansion start, above all
         // before this one waits for a filter slot.
@@ -1666,6 +1717,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
             .and_then(|v| v.get("inactive").and_then(|b| b.as_bool()))
             == Some(false);
+        let in_value_set_definition = found.is_some();
         let found = if compose_inactive_false {
             match found {
                 Some(c) => {
@@ -1680,6 +1732,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         } else {
             found
         };
+        // The value set selects the code and leaves it out only because it
+        // is inactive.
+        let left_out_as_inactive = in_value_set_definition && found.is_none();
 
         let system_for_msg: Option<String> = req
             .system
@@ -1772,7 +1827,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             None
         };
 
-        finish_validate_code_response(
+        let mut response = finish_validate_code_response(
             found,
             &req.code,
             &url,
@@ -1790,7 +1845,11 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             cs_is_fragment,
             cs_display_lookup.as_deref(),
             normalized_code.as_deref(),
-        )
+        )?;
+        if inactive_in_cs && !left_out_as_inactive {
+            crate::backends::forget_not_active_rule(&mut response);
+        }
+        Ok(response)
     }
 
     async fn count(
@@ -2456,7 +2515,6 @@ async fn compute_expansion_inner_body(
         let mut candidates: Vec<ExpansionContains> =
             if let Some(explicit_codes) = inc["concept"].as_array() {
                 let mut out = Vec::with_capacity(explicit_codes.len());
-                let mut seen_codes: HashSet<String> = HashSet::new();
                 for entry in explicit_codes {
                     let code = match entry["code"].as_str() {
                         Some(c) => c.to_owned(),
@@ -2482,7 +2540,6 @@ async fn compute_expansion_inner_body(
                     };
                     let display: Option<String> = row.get(0);
 
-                    seen_codes.insert(code.clone());
                     out.push(ExpansionContains {
                         system: system_url.to_owned(),
                         version: cs_version.clone(),
@@ -2496,56 +2553,10 @@ async fn compute_expansion_inner_body(
                         contains: vec![],
                     });
                 }
-                // IG `parameters/parameters-expand-enum-*` semantics: when an
-                // explicitly-enumerated concept is abstract (notSelectable=true),
-                // its immediate children appear alongside it in the expansion
-                // — the IG fixture lists the children flat at the top level.
-                // Skip when depth > 0: a contained-VS / nested ref (Cluster C)
-                // expansion is supposed to return EXACTLY the enumerated codes
-                // so that intersections with sibling refs are well-defined.
-                // The IG `simple/simple-expand-contained` fixture pins this:
-                // its #vs1 enumerates code2 and the expected expansion is
-                // exactly {code2} (not the auto-expanded {code2, code2a, code2b}).
-                // Mirrors sqlite/value_set.rs:3502-3543 (`if depth == 0`).
-                let mut abstract_codes_in_set: Vec<String> = Vec::new();
-                if depth == 0 {
-                    for c in &out {
-                        if is_concept_abstract(client, &c.system, &c.code).await {
-                            abstract_codes_in_set.push(c.code.clone());
-                        }
-                    }
-                }
-                for parent_code in abstract_codes_in_set {
-                    let child_rows = client
-                        .query(
-                            "SELECT c.code, c.display
-                               FROM concept_hierarchy h
-                               JOIN concepts c
-                                 ON c.system_id = h.system_id AND c.code = h.child_code
-                              WHERE h.system_id = $1 AND h.parent_code = $2",
-                            &[&system_id, &parent_code],
-                        )
-                        .await
-                        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-                    for row in child_rows {
-                        let child_code: String = row.get(0);
-                        let child_display: Option<String> = row.get(1);
-                        if seen_codes.insert(child_code.clone()) {
-                            out.push(ExpansionContains {
-                                system: system_url.to_owned(),
-                                version: cs_version.clone(),
-                                code: child_code,
-                                display: child_display,
-                                is_abstract: None,
-                                inactive: None,
-                                designations: vec![],
-                                properties: vec![],
-                                extensions: vec![],
-                                contains: vec![],
-                            });
-                        }
-                    }
-                }
+                // The expansion of an enumerated include is the listed
+                // codes that exist, nothing more: an abstract code does not
+                // bring its children with it (they are in the value set only
+                // if they are listed too).
                 out
             } else {
                 // ORDER BY id preserves CodeSystem-defined insertion order
@@ -2846,9 +2857,13 @@ async fn compute_expansion_inner_body(
         });
     }
 
+    // An expansion is a set: a code that two includes both bring in is in it
+    // once. Done here, where every include has been expanded, so each caller
+    // (and each cache filled from the result) counts and pages the same list.
     if may_list_twice(includes) {
-        retain_first_listed(&mut included);
+        dedupe_expansion(&mut included);
     }
+
     Ok(included)
 }
 
@@ -3154,8 +3169,14 @@ async fn apply_compose_filters_pg(
         // `query_property_in` / `is_concept_prop`.
         let is_concept_prop = property == "concept" || property == "code";
 
+        // Filters on a property with a built-in meaning, and `exists`
+        // filters: one statement each (see `backends::known_properties`).
+        let known = known_filter_predicate_pg(client, system_id, property, op, value).await?;
+
         if result.as_ref().is_some_and(HashSet::is_empty) {
-            check_pg_filter(system_url, op, value)?;
+            if known.is_none() {
+                check_pg_filter(system_url, op, value)?;
+            }
             continue;
         }
 
@@ -3173,6 +3194,7 @@ async fn apply_compose_filters_pg(
         // `!=` / `not-in` on a set that is already narrowed: take away what
         // matches instead of reading the rest of the code system.
         if let Some(prev) = result.as_mut()
+            && known.is_none()
             && (op == "!=" || (op == "not-in" && !is_concept_prop))
             && !values.is_empty()
         {
@@ -3185,7 +3207,12 @@ async fn apply_compose_filters_pg(
             continue;
         }
 
+        let known_matches = match known {
+            Some(predicate) => Some(pg_filter_known_property(client, system_id, &predicate).await?),
+            None => None,
+        };
         let matches: Vec<(String, Option<String>)> = match op {
+            _ if known_matches.is_some() => known_matches.unwrap_or_default(),
             "in" if is_concept_prop => pg_filter_code_in(client, system_id, value, true).await?,
             "not-in" if is_concept_prop => {
                 pg_filter_code_in(client, system_id, value, false).await?
@@ -3221,8 +3248,7 @@ async fn apply_compose_filters_pg(
             // `generalizes`: the concept itself plus all of its ancestors.
             "generalizes" => pg_filter_generalizes(client, system_url, system_id, value).await?,
             other => {
-                // TODO: parity — SQLite also handles exists. Treat unknown
-                // ops as the empty set so the
+                // Treat unknown ops as the empty set so the
                 // include collapses (rather than panicking or accidentally
                 // returning every concept).
                 tracing::warn!(
@@ -3303,6 +3329,104 @@ fn require_filter_value(system_url: &str, op: &str, value: &str) -> Result<(), H
     Ok(())
 }
 
+use crate::backends::known_properties::{self, KnownPropertyCodes, Probe, PropertyPredicate};
+
+/// The property codes a filter that compares stored values reads: the code
+/// the filter names, and the local codes declared with a uri ending in
+/// `#<property>`. The named code is always one of them - a code system that
+/// declares `notSelectable` with a uri of its own still filters on it.
+async fn literal_property_codes(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    property: &str,
+) -> Vec<String> {
+    let mut codes = cs_property_local_codes(client, system_url, property).await;
+    if !codes.iter().any(|c| c == property) {
+        codes.insert(0, property.to_string());
+    }
+    codes
+}
+
+/// The predicate for a filter that `backends::known_properties` answers, or
+/// `None` for every other filter. Mirrors SQLite's `known_filter_predicate`:
+/// the property declarations are read only for a filter that names one of the
+/// built-in properties.
+async fn known_filter_predicate_pg(
+    client: &tokio_postgres::Client,
+    system_id: &str,
+    property: &str,
+    op: &str,
+    value: &str,
+) -> Result<Option<PropertyPredicate>, HtsError> {
+    if !known_properties::filter_may_apply(property, op) {
+        return Ok(None);
+    }
+    let codes = if known_properties::filter_needs_declarations(property) {
+        let declared: Option<serde_json::Value> = client
+            .query_opt(
+                "SELECT resource_json -> 'property' FROM code_systems WHERE id = $1",
+                &[&system_id],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+            .and_then(|row| row.get::<_, Option<serde_json::Value>>(0));
+        KnownPropertyCodes::from_declarations(declared.as_ref())
+    } else {
+        KnownPropertyCodes::default()
+    };
+    PropertyPredicate::new(&codes, property, op, value)
+}
+
+/// The concepts of `system_id` that `predicate` selects, in one statement.
+/// In a large system it reads the concepts that have a property from
+/// `idx_props_property_value`, like [`pg_filter_property_eq`], instead of
+/// probing every concept of the system; a small system is filtered concept
+/// by concept, so that it does not read the property rows of every other
+/// code system.
+async fn pg_filter_known_property(
+    client: &tokio_postgres::Client,
+    system_id: &str,
+    predicate: &PropertyPredicate,
+) -> Result<Vec<(String, Option<String>)>, HtsError> {
+    // Asked up front (at most `SMALL_SYSTEM_CONCEPTS` index entries) only
+    // when the answer changes the statement.
+    let probe = if predicate.whole_system_probe(|| true) == Probe::PerConcept {
+        let larger = client
+            .query_opt(
+                "SELECT 1 FROM concepts WHERE system_id = $1 OFFSET $2 LIMIT 1",
+                &[
+                    &system_id,
+                    &(known_properties::SMALL_SYSTEM_CONCEPTS as i64),
+                ],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+            .is_some();
+        predicate.whole_system_probe(|| !larger)
+    } else {
+        Probe::Sets
+    };
+    let mut texts: Vec<String> = vec![system_id.to_string()];
+    let condition = predicate.sql("c.id", probe, &mut |value| {
+        texts.push(value.to_string());
+        format!("${}", texts.len())
+    });
+    let sql =
+        format!("SELECT c.code, c.display FROM concepts c WHERE c.system_id = $1 AND {condition}");
+    let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = texts
+        .iter()
+        .map(|t| t as &(dyn tokio_postgres::types::ToSql + Sync))
+        .collect();
+    let rows = client
+        .query(&sql, params.as_slice())
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
+        .collect())
+}
+
 /// Resolve every concept in `system_id` carrying one of `values` for the FHIR
 /// property (strict). Honours locally-renamed property aliases. Returns the
 /// concepts that have an EXPLICIT row in `concept_properties` matching
@@ -3320,7 +3444,7 @@ async fn pg_filter_property_eq(
     property: &str,
     values: &[&str],
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
-    let property_aliases = cs_property_local_codes(client, system_url, property).await;
+    let property_aliases = literal_property_codes(client, system_url, property).await;
 
     // Drive the query from `idx_props_property_value` (property, value,
     // concept_id): the inner scan returns the (small) set of concept ids
@@ -3393,7 +3517,7 @@ async fn pg_filter_property_ne(
     property: &str,
     values: &[&str],
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
-    let property_aliases = cs_property_local_codes(client, system_url, property).await;
+    let property_aliases = literal_property_codes(client, system_url, property).await;
 
     let rows = client
         .query(
@@ -4693,45 +4817,27 @@ async fn cs_version_exists(
 }
 
 /// Returns the local property codes that map to the FHIR-canonical
-/// `<canonical>` URI for the given CodeSystem URL. Always includes
-/// `<canonical>` itself plus any locally-renamed aliases declared on the
-/// CodeSystem `property[]` array (e.g. `not-selectable` aliased to
-/// `notSelectable` via `uri: http://hl7.org/fhir/concept-properties#notSelectable`).
-///
-/// Mirrors `sqlite/code_system.rs:1599`. Tx-ecosystem fixtures rename these
-/// properties locally and the FHIR spec allows it — queries hardcoded to the
-/// canonical name miss those concepts.
+/// `<canonical>` URI for the given CodeSystem URL: any locally-renamed aliases
+/// declared on the CodeSystem `property[]` array (e.g. `not-selectable` aliased
+/// to `notSelectable` via `uri: http://hl7.org/fhir/concept-properties#notSelectable`),
+/// and `<canonical>` itself unless the CodeSystem declares that code with the
+/// uri of another property (the rule is
+/// [`crate::backends::known_properties::local_property_codes`], shared with
+/// SQLite).
 pub(super) async fn cs_property_local_codes(
     client: &tokio_postgres::Client,
     system_url: &str,
     canonical: &str,
 ) -> Vec<String> {
-    let mut codes: Vec<String> = vec![canonical.to_string()];
     let sql = format!(
-        "SELECT resource_json FROM code_systems WHERE url = $1 ORDER BY {} LIMIT 1",
+        "SELECT resource_json -> 'property' FROM code_systems WHERE url = $1 ORDER BY {} LIMIT 1",
         crate::backends::cs_precedence_order_by("code_systems")
     );
-    let row = match client.query_opt(&sql, &[&system_url]).await {
-        Ok(Some(r)) => r,
-        _ => return codes,
+    let declared: Option<serde_json::Value> = match client.query_opt(&sql, &[&system_url]).await {
+        Ok(Some(row)) => row.get::<_, Option<serde_json::Value>>(0),
+        _ => None,
     };
-    let Some(v) = row.get::<_, Option<serde_json::Value>>(0) else {
-        return codes;
-    };
-    let suffix = format!("#{canonical}");
-    if let Some(props) = v.get("property").and_then(|p| p.as_array()) {
-        for p in props {
-            let uri = p.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-            if uri.ends_with(&suffix) || uri == canonical {
-                if let Some(local_code) = p.get("code").and_then(|c| c.as_str()) {
-                    if !codes.iter().any(|c| c == local_code) {
-                        codes.push(local_code.to_string());
-                    }
-                }
-            }
-        }
-    }
-    codes
+    crate::backends::known_properties::local_property_codes(declared.as_ref(), canonical)
 }
 
 /// `true` when the concept is flagged inactive in the underlying CodeSystem.
@@ -4748,31 +4854,20 @@ pub(super) async fn is_concept_inactive(
     code: &str,
 ) -> bool {
     let inactive_codes = cs_property_local_codes(client, system_url, "inactive").await;
-    let placeholders = (3..=inactive_codes.len() + 2)
-        .map(|i| format!("${i}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT EXISTS(
-             SELECT 1 FROM concept_properties cp
-             JOIN concepts c ON c.id = cp.concept_id
-             JOIN code_systems s ON s.id = c.system_id
-             WHERE s.url = $1 AND c.code = $2
-               AND (
-                   (cp.property = 'status' AND cp.value IN ('retired', 'inactive'))
-                OR (cp.property IN ({placeholders}) AND cp.value = 'true')
-               )
-         )"
-    );
-    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-        Vec::with_capacity(inactive_codes.len() + 2);
-    params.push(&system_url);
-    params.push(&code);
-    for c in inactive_codes.iter() {
-        params.push(c as &(dyn tokio_postgres::types::ToSql + Sync));
-    }
     client
-        .query_one(&sql, params.as_slice())
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM concept_properties cp
+                 JOIN concepts c ON c.id = cp.concept_id
+                 JOIN code_systems s ON s.id = c.system_id
+                 WHERE s.url = $1 AND c.code = $2
+                   AND (
+                       (cp.property = 'status' AND cp.value IN ('retired', 'inactive'))
+                    OR (cp.property = ANY($3::text[]) AND cp.value = 'true')
+                   )
+             )",
+            &[&system_url, &code, &inactive_codes],
+        )
         .await
         .map(|r| r.get::<_, bool>(0))
         .unwrap_or(false)
@@ -4788,29 +4883,18 @@ pub(super) async fn is_concept_abstract(
     code: &str,
 ) -> bool {
     let abstract_codes = cs_property_local_codes(client, system_url, "notSelectable").await;
-    let placeholders = (3..=abstract_codes.len() + 2)
-        .map(|i| format!("${i}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT EXISTS(
-             SELECT 1 FROM concept_properties cp
-             JOIN concepts c ON c.id = cp.concept_id
-             JOIN code_systems s ON s.id = c.system_id
-             WHERE s.url = $1 AND c.code = $2
-               AND cp.property IN ({placeholders})
-               AND cp.value = 'true'
-         )"
-    );
-    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-        Vec::with_capacity(abstract_codes.len() + 2);
-    params.push(&system_url);
-    params.push(&code);
-    for c in abstract_codes.iter() {
-        params.push(c as &(dyn tokio_postgres::types::ToSql + Sync));
-    }
     client
-        .query_one(&sql, params.as_slice())
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM concept_properties cp
+                 JOIN concepts c ON c.id = cp.concept_id
+                 JOIN code_systems s ON s.id = c.system_id
+                 WHERE s.url = $1 AND c.code = $2
+                   AND cp.property = ANY($3::text[])
+                   AND cp.value = 'true'
+             )",
+            &[&system_url, &code, &abstract_codes],
+        )
         .await
         .map(|r| r.get::<_, bool>(0))
         .unwrap_or(false)
@@ -5784,6 +5868,14 @@ async fn compose_page_fast_pg(
         None => return Ok(None),
     };
 
+    // The page built here carries no code system version, so it cannot tell
+    // two versions of one code apart. A compose that names more than one
+    // version of a code system takes the general path, which keeps a code of
+    // each version, so that a paged request lists what an unpaged one does.
+    if compose_has_multi_version_pins(compose_json) {
+        return Ok(None);
+    }
+
     let includes = match compose["include"].as_array() {
         Some(a) if !a.is_empty() => a,
         _ => return Ok(None),
@@ -5836,6 +5928,13 @@ async fn compose_page_fast_pg(
                 }
             }
         }
+    }
+
+    // A code listed by two includes is in the expansion once. (One version
+    // per code system here: see the check above.)
+    {
+        let mut seen: HashSet<(String, String)> = HashSet::with_capacity(all_triples.len());
+        all_triples.retain(|(sys, code, _)| seen.insert((sys.clone(), code.clone())));
     }
 
     // Apply exclusions (pure code-based, no DB).
@@ -6128,6 +6227,79 @@ async fn filter_in_slot(
         filter_off_thread(filter).await
     } else {
         Ok(filter())
+    }
+}
+
+/// `(system, code)` of the codes of a flat list that `restriction` leaves out:
+/// one flags statement per code system, whatever the number of codes.
+async fn dropped_codes(
+    client: &tokio_postgres::Client,
+    codes: &[ExpansionContains],
+    restriction: ExpansionRestriction,
+) -> Result<DroppedCodes, HtsError> {
+    let mut by_system: HashMap<&str, Vec<String>> = HashMap::new();
+    for c in codes {
+        by_system
+            .entry(c.system.as_str())
+            .or_default()
+            .push(c.code.clone());
+    }
+    let mut dropped = DroppedCodes::new();
+    for (system, system_codes) in by_system {
+        crate::backends::request_scope::check()?;
+        let flags =
+            super::code_system::expansion_flags_for_codes(client, system, &system_codes).await?;
+        for (code, f) in flags {
+            if restriction.drops(f) {
+                dropped.insert((system.to_owned(), code));
+            }
+        }
+    }
+    Ok(dropped)
+}
+
+/// The expansion `codes` without what `restriction` leaves out.
+async fn restricted_expansion(
+    client: &tokio_postgres::Client,
+    codes: Arc<Vec<ExpansionContains>>,
+    restriction: ExpansionRestriction,
+) -> Result<Vec<ExpansionContains>, HtsError> {
+    let dropped = dropped_codes(client, &codes, restriction).await?;
+    let mut kept = Arc::unwrap_or_clone(codes);
+    retain_kept(&mut kept, &dropped);
+    Ok(kept)
+}
+
+impl PostgresTerminologyBackend {
+    /// What `restriction` leaves of the cached expansion `codes`, kept under
+    /// `key`: `codes` itself when it restricts nothing.
+    ///
+    /// The restricted form (`activeOnly`, `excludeNotForUI`) is built once from
+    /// `codes` and kept under its own key, so that its total and every page of
+    /// it come from one list and later requests need no database round trip.
+    /// `max_rows` is as in [`cache_cell`].
+    async fn restricted_form(
+        &self,
+        client: &tokio_postgres::Client,
+        key: u64,
+        codes: &Arc<Vec<ExpansionContains>>,
+        restriction: ExpansionRestriction,
+        max_rows: Option<usize>,
+    ) -> Result<Arc<Vec<ExpansionContains>>, HtsError> {
+        if !restriction.any() {
+            return Ok(Arc::clone(codes));
+        }
+        let restrict = || async {
+            restricted_expansion(client, Arc::clone(codes), restriction)
+                .await
+                .map(Arc::new)
+        };
+        let key = restriction.variant_hash(key);
+        match cache_cell(&self.inline_compose_cache, key, max_rows) {
+            Some(cell) => cell.get_or_try_init(restrict).await.cloned(),
+            // The cache is full: restrict for this request alone.
+            None => restrict().await,
+        }
     }
 }
 

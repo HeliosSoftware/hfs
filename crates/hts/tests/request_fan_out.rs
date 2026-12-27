@@ -130,8 +130,9 @@ macro_rules! scenarios {
                 assert_eq!(codes(&first), ["blue", "green"]);
                 assert_eq!(codes(&second), ["blue", "green"]);
 
-                // Several clauses: each adds its codes, and a code that
-                // several of them select is listed once, where it is first.
+                // Several clauses: each adds the codes the expansion does not
+                // hold yet, in order. A code that two clauses bring in is in
+                // the expansion once, as it is for references that differ.
                 let (_, clauses) = app
                     .post_fhir(
                         "/ValueSet/$expand",

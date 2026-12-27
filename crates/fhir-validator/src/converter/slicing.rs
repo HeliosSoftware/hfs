@@ -55,7 +55,9 @@
 //! `targetProfile`s. Several candidates (`Reference(Patient | Group)`, a type
 //! with several profiles) compile to an array the engine reads as any-of. A
 //! `type` match on a data type the engine cannot infer from
-//! JSON (`Identifier`, `Period`, `BackboneElement`, ...) is not translated.
+//! JSON (`Identifier`, `Period`, `BackboneElement`, ...) is not translated,
+//! unless the path ends on a choice branch, whose key names the type
+//! (`valuePeriod`).
 //!
 //! A slice only keeps its `min` when the engine can actually put an item in
 //! it. Otherwise the count stays at 0 and every instance fails the minimum,
@@ -617,7 +619,11 @@ fn build_typed_match(
             };
             // A type the engine cannot recognise from JSON would leave the slice
             // empty while it still enforces `min`; keep it dormant instead.
-            if !type_codes.iter().all(|t| engine_can_infer(t)) {
+            // A choice branch is the exception: its key names the type
+            // (`valueRange`), and the engine reads it from there (#3724).
+            let named_by_key =
+                !resolve_ref && !rsegs.is_empty() && target.schema.choice_of.is_some();
+            if !named_by_key && !type_codes.iter().all(|t| engine_can_infer(t)) {
                 return None;
             }
             Some(Match {
