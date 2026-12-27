@@ -32,6 +32,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I does not add the script dir
 import host_changes  # noqa: E402
+import host_contention  # noqa: E402
 
 # Same thresholds as compare_legs.py
 IMPORT_TARGET = 1000
@@ -372,6 +373,7 @@ def load_leg(leg, d):
     out["containers"] = [" ".join(l.split()[:3]) for l in lines if "Status=" in l or "inspect-failed" in l]
     out["died"] = any(re.search(r"OOMKilled=true|Status=(exited|dead)|inspect-failed gone", l) for l in lines)
     out["host"] = host_points(d)
+    out["host_contended"] = host_contention.contended_suites(read_text(os.path.join(d, "host-contention.txt")))
     out["pg_ms"] = pg_ms(d)
     out["counts"] = []
     for l in (read_text(os.path.join(d, "search-counts.txt")) or "").splitlines()[1:]:
@@ -401,7 +403,8 @@ def markers(d):
                 m += "†"
         if v["err"] > ERR_PCT_HIGH or (v["fail"] or 0) > 0:
             m += "‡"
-        if d["died"] or (s == "crud" and d["leg"] == "postgres" and d["pg_ms"] is not None and d["pg_ms"] > PG_CONTENDED_MS):
+        if d["died"] or s in d["host_contended"] or (
+                s == "crud" and d["leg"] == "postgres" and d["pg_ms"] is not None and d["pg_ms"] > PG_CONTENDED_MS):
             m += "⚠"
         mk[s] = m
     b = d["bulk"]
@@ -411,7 +414,7 @@ def markers(d):
             m += "‡"
         if index_invalid(b.get("index_status")):
             m += "‡"  # a failed or cancelled rebuild is not a valid indexing time
-        if d["died"]:
+        if d["died"] or "bulk-import" in d["host_contended"]:
             m += "⚠"
         mk["bulk"] = m
     return mk
@@ -486,6 +489,8 @@ def leg_checks(d, cpus):
         # compare_legs.py applies the contention rule to the leg named `postgres` only
         if d["leg"] == "postgres" and d["pg_ms"] > PG_CONTENDED_MS:
             c["load"][0] = "bad"
+    if d["host_contended"]:
+        c["load"] = ["bad", "%s · contended (%s)" % (c["load"][1], host_contention.describe(d["host_contended"]))]
     d["peak"] = pk
     return c
 
@@ -933,7 +938,9 @@ def build_data(a):
             "palette": palette(order), "comparison": parse_comparison(find_comparison(a.run_dir)),
             "verdict_all": verdict_all(legs, order, docker_cpus, missing, timing),
             "thresholds": {"import_target": IMPORT_TARGET, "err_pct_high": ERR_PCT_HIGH,
-                           "pg_contended_ms": PG_CONTENDED_MS}}
+                           "pg_contended_ms": PG_CONTENDED_MS,
+                           "host_mem_low_mb": host_contention.HOST_MEM_LOW_MB,
+                           "host_containers_growth": host_contention.HOST_CONTAINERS_GROWTH}}
 
 
 LIGHT_TOKENS = (
