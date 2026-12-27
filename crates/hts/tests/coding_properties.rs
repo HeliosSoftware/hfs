@@ -271,9 +271,9 @@ async fn assert_coding_contract(app: PropertyApp) {
         json!({"code": "annotation", "valueCoding": coding}),
         json!({"code": "annotation", "valueString": "Plain text"}),
         json!({"code": "supp-undeclared", "valueCoding": coding}),
-        json!({"code": "supp-enabled", "valueString": "false"}),
-        json!({"code": "supp-rank", "valueString": "0"}),
-        json!({"code": "supp-label", "valueString": "LABEL"}),
+        json!({"code": "supp-enabled", "valueBoolean": false}),
+        json!({"code": "supp-rank", "valueInteger": 0}),
+        json!({"code": "supp-label", "valueCode": "LABEL"}),
     ];
     // No filter and wildcard both select every supplement property. Named
     // filters exercise the separate PostgreSQL query with cp.property = ANY.

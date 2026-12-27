@@ -163,6 +163,22 @@ The rules are spelled out in `crates/hts/README.md` ("What cannot be validated, 
 
 Bounds per request: each distinct imported value set is resolved once and shared; a compose importing more than 256 different value sets is not inspected (expanded from its compose as before); at most 256 store lookups, and at most 100,000 codes held by the imported stored expansions together, else `too-costly` (422). `HTS_MAX_EXPANSION_SIZE` applies whenever the request has no `count` (an `offset` alone does not lift it). `total` and pages both count codes; a code-less grouping entry is not counted. Logic lives in `crates/hts/src/operations/stored_expansion.rs`.
 
+## Case sensitivity of codes
+
+`CodeSystem.caseSensitive = true` is the only value that makes case count: `false` **or absent** means codes that differ only by case are one code (#4130). Folding is ASCII-only (`Ä` ≠ `ä`) and identical on both stores. A supplement has its code system's case sensitivity; one that states another is a `400` when requested and is skipped when global. A supplement entry applies to the one base concept its code resolves to under the same no-guess rule (`SupplementSpellings::note`), never to every code equal ignoring case. The rules and helpers are in `crates/hts/src/backends/code_case.rs`, the per-store probes in `backends/{sqlite,postgres}/code_case.rs`.
+
+- **Never compare codes case-insensitively in SQL** (`LOWER(code) = LOWER(?)` defeats the index). Look the code up as written; on a miss call the store's `code_case::stored_spelling` (two index lookups: lower-case form in the unique `(system_id, code)` index, then the partial index `idx_concepts_code_nocase` / `idx_concepts_code_fold` over codes with an upper-case letter) and continue with the stored spelling.
+- **No guessing between stored codes.** The code as written always wins (`m` and `M` may both be codes); a spelling that is not stored is its one other stored spelling, and when several stored codes match it (`ph` for `pH`/`PH`) it is not found (`code_case::stored_spelling`). `ValueSet/$validate-code` takes an expansion entry in another case only when that entry is the stored spelling of the code sent.
+- A `compose` is "respelled" before it is evaluated: enumerated concepts and code-valued filter values (`concept`/`code`/`parent`/`child` with `=`, `!=`, `is-a`, `descendent-of`, `is-not-a`, `generalizes`, `child-of`, `descendent-leaf`, `in`, `not-in`) are replaced by the stored spelling (SQLite: `respelled_compose`; PostgreSQL: `respelled_clause` per clause, and in `compose_page_fast_pg`). Everything after that, de-duplication included, sees one spelling.
+- Whether a code system is not case sensitive is remembered: SQLite per database file (`code_case::CASE_CACHE`), PostgreSQL per backend instance (`CaseFlags`); both are cleared by `invalidate_caches`.
+- Answers echo the request's `code`; `$validate-code` adds `normalized-code` and an `information` issue `CODE_CASE_DIFFERENCE`. Expansions and `$closure` name the stored spelling.
+- Native importers write `caseSensitive` for the systems in `import::known_case_sensitivity` (UCUM, DICOM, v2 tables `true`; SNOMED CT, LOINC, ICD-10-CM, ICD-9-CM, NUCC `false`); a row from an older import without the element reads that table too.
+- An implicit `<cs>?fhir_vs=isa/<code>` URL is rewritten to the stored spelling of `<code>` before any cache is consulted (`implicit_vs_in_stored_spelling` in both `value_set.rs`), so the spellings share one cache entry.
+- `$lookup` returns supplement properties with the supplement's value type (`valueCode`, `valueBoolean`, …), no longer as `valueString`.
+- `$translate` still matches source codes as written.
+
+The index is created at the first start on an older database (logged with its duration; the stored value set expansions are dropped in the same transaction, and the index is the "done" marker). See "Code systems that are not case sensitive" in `crates/hts/README.md`.
+
 ## HFS Integration
 
 Set `HFS_TERMINOLOGY_SERVER=http://localhost:8090` on HFS to enable:
