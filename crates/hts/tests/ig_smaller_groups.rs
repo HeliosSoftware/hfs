@@ -908,10 +908,11 @@ async fn assert_infer_system_lookups_are_bounded(app: App) {
     assert_eq!(found.len(), 1, "{outcome}");
     assert_eq!(
         (found[0].2.as_str(), found[0].3.as_str()),
-        ("too-costly", "too-costly"),
+        ("too-costly", ""),
         "{outcome}"
     );
     assert!(found[0].4.contains("give the system"), "{outcome}");
+    assert!(!found[0].4.contains("  "), "{outcome}");
 
     // Within the limit they are looked up, and the first unknown one named.
     let (status, outcome) = app

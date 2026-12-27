@@ -33,6 +33,8 @@ use crate::traits::{
 };
 use crate::types::ResourceSearchQuery;
 
+use super::format::json_bytes;
+
 fn ctx() -> TenantContext {
     TenantContext::system()
 }
@@ -180,27 +182,9 @@ struct SearchPage {
     ended_early: bool,
 }
 
-/// An `io::Write` sink that only counts the bytes written to it.
-struct ByteCount(usize);
-
-impl std::io::Write for ByteCount {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Bytes `resource` adds to a serialised searchset Bundle.
 fn entry_bytes(resource: &Value) -> usize {
-    let mut counter = ByteCount(0);
-    match serde_json::to_writer(&mut counter, resource) {
-        Ok(()) => counter.0.saturating_add(ENTRY_OVERHEAD_BYTES),
-        Err(_) => usize::MAX,
-    }
+    json_bytes(resource).saturating_add(ENTRY_OVERHEAD_BYTES)
 }
 
 /// Fetch the page `query` addresses, keeping its entries within `max_bytes`.

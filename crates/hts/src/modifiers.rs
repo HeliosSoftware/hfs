@@ -1055,7 +1055,7 @@ async fn follow_stored_value_sets<B: TerminologyBackend>(
 /// ## Errors
 ///
 /// [`HtsError::UnknownModifier`] when a refused resource is reached;
-/// [`HtsError::TooCostly`] when the request reaches more than
+/// [`HtsError::ExpansionTooCostly`] when the request reaches more than
 /// [`MAX_FOLLOWED_VALUE_SETS`] stored ValueSets, because going on would
 /// answer from content that was not checked. Chains are followed for
 /// [`MAX_REFERENCE_DEPTH`] rounds, see there for why that is enough.
@@ -1101,7 +1101,7 @@ where
             };
             followed += 1;
             if followed > MAX_FOLLOWED_VALUE_SETS {
-                return Err(HtsError::TooCostly(format!(
+                return Err(HtsError::ExpansionTooCostly(format!(
                     "The request reaches more than {MAX_FOLLOWED_VALUE_SETS} stored value sets \
                      through the value sets it names, which is more than the server checks for \
                      modifier extensions and implicit rules it does not understand, so it \
@@ -1827,10 +1827,16 @@ mod tests {
         let index = stored_index();
         let named = vec!["http://example.org/vs/huge".to_string()];
         let result = follow_references(&index, named.clone(), store(&value_sets, &calls)).await;
-        assert!(matches!(result, Err(HtsError::TooCostly(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(HtsError::ExpansionTooCostly(_))),
+            "{result:?}"
+        );
         // The same from the memo.
         let result = follow_references(&index, named, store(&value_sets, &calls)).await;
-        assert!(matches!(result, Err(HtsError::TooCostly(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(HtsError::ExpansionTooCostly(_))),
+            "{result:?}"
+        );
 
         // Just inside the budget, everything is followed.
         let within: Vec<String> = (0..MAX_FOLLOWED_VALUE_SETS - 5)

@@ -4060,8 +4060,13 @@ pub struct ImportResult {
     /// URL the request was sent to, for the "Request URL" line in
     /// the status partial (matches the workbench pattern from §7.3).
     pub request_url: String,
-    /// Pretty-printed raw response body. Empty on 413.
+    /// Pretty-printed raw response body; as received when it is not JSON.
+    /// Usually empty on 413.
     pub raw_body: String,
+    /// HTTP status of a 4xx answer whose body is not JSON, such as the empty
+    /// 408 of the HTS timeout layer. The status is then all the UI can
+    /// explain. `None` for every other answer.
+    pub unexplained_status: Option<u16>,
 }
 
 impl UpstreamClient {
@@ -4117,23 +4122,35 @@ impl UpstreamClient {
                 outcome: None,
                 request_url: url,
                 raw_body: raw,
+                unexplained_status: None,
             });
         }
 
-        // 5xx (and anything else outside the handled 200/207/400/413
-        // matrix) surfaces through the standard error path so the
+        // 5xx surfaces through the standard error path so the
         // degraded banner catches it.
         if status_u16 >= 500 {
             let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
             return Err(status_to_error("import", &url, status_u16, &parsed));
         }
 
-        // 400, and 401 from an HTS whose `HTS_API_TOKEN` the request
-        // lacked — body is an OperationOutcome per HTS's error mapping.
+        // Any other 4xx — 400, 401 from an HTS whose `HTS_API_TOKEN` the
+        // request lacked, 422 for a hierarchy too large to index — body is an OperationOutcome per HTS's error mapping.
         // Parse loosely so a body that isn't quite an OO still surfaces
         // a rejection state (never a 5xx-shaped panic).
-        if status_u16 == 400 || status_u16 == 401 {
-            let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
+        if status_u16 >= 400 {
+            let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+                // Not from HTS's error mapping: the timeout layer or a proxy.
+                // Keep the body as received and report the status.
+                return Ok(ImportResult {
+                    status: ImportStatus::Rejected,
+                    counts: None,
+                    issues: Vec::new(),
+                    outcome: None,
+                    request_url: url,
+                    raw_body: raw,
+                    unexplained_status: Some(status_u16),
+                });
+            };
             let outcome = if parsed
                 .get("resourceType")
                 .and_then(|v| v.as_str())
@@ -4153,6 +4170,7 @@ impl UpstreamClient {
                 outcome,
                 request_url: url,
                 raw_body: pretty,
+                unexplained_status: None,
             });
         }
 
@@ -4170,6 +4188,7 @@ impl UpstreamClient {
                     outcome: Some(OutcomeView::invalid_input(err.to_string())),
                     request_url: url,
                     raw_body: raw,
+                    unexplained_status: None,
                 });
             }
         };
@@ -4196,6 +4215,7 @@ impl UpstreamClient {
             outcome: None,
             request_url: url,
             raw_body: pretty,
+            unexplained_status: None,
         })
     }
 }
