@@ -43,8 +43,9 @@ use crate::types::{DesignationValue, LookupRequest, ResourceIdentity};
 
 use super::format::{fhir_respond, negotiate_format};
 use super::params::{
-    collect_str_params, extract_parameter_array, find_str_param, parse_query_string,
-    property_value_part, query_params_to_fhir_params, split_versioned_canonical,
+    collect_str_params, extract_coding_full, extract_parameter_array, find_str_param,
+    parse_query_string, property_value_part, query_params_to_fhir_params,
+    split_versioned_canonical,
 };
 
 /// Parameters `$lookup` reads. A request carrying any other name is answered
@@ -180,6 +181,47 @@ async fn process_lookup<B: TerminologyBackend>(
     process_lookup_selected(state, params, None).await
 }
 
+/// Replaces the `coding` parameter with the `system`, `code` and `version` it
+/// stands for: FHIR lets a caller name the concept either way.
+///
+/// A request with a `code` keeps it, and a `system` or `version` it gives beside
+/// a `coding` (an instance-level request gives its CodeSystem's) must be the
+/// coding's.
+fn code_from_coding(params: &mut Vec<Value>) -> Result<(), HtsError> {
+    if find_str_param(params, "code").is_some() {
+        return Ok(());
+    }
+    let Some((system, code, _, version)) = extract_coding_full(params, "coding") else {
+        return Ok(());
+    };
+    params.retain(|param| {
+        !matches!(
+            param.get("name").and_then(Value::as_str),
+            Some("coding" | "valueCoding")
+        )
+    });
+    for (name, key, value) in [
+        ("system", "valueUri", Some(system)),
+        ("version", "valueString", version),
+        ("code", "valueCode", Some(code)),
+    ] {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        match find_str_param(params, name) {
+            Some(given) if given != value => {
+                return Err(HtsError::InvalidRequest(format!(
+                    "The '{name}' of the coding ('{value}') is not the one of the request \
+                     ('{given}')"
+                )));
+            }
+            Some(_) => {}
+            None => params.push(json!({ "name": name, key: value })),
+        }
+    }
+    super::params::ensure_scalar_params_within_limit(params)
+}
+
 async fn process_lookup_selected<B: TerminologyBackend>(
     state: &AppState<B>,
     mut params: Vec<Value>,
@@ -187,6 +229,7 @@ async fn process_lookup_selected<B: TerminologyBackend>(
 ) -> Result<Value, HtsError> {
     super::params::ensure_scalar_params_within_limit(&params)?;
     crate::modifiers::ensure_request_usable(state, &params).await?;
+    code_from_coding(&mut params)?;
     // `system=X|V` is looked up as `system=X` + `version=V` (#2122). Done
     // before the cache key so both spellings share one entry.
     if instance.is_none() {
