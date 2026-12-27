@@ -4824,6 +4824,8 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
     vs_url: &str,
     vs_version: Option<&str>,
     instance: Option<&Value>,
+    tx_value_set: &(dyn for<'u> Fn(&'u str, Option<&'u str>) -> Option<Value> + Sync),
+    default_value_set_versions: &HashMap<String, String>,
 ) -> Result<Vec<SupplementInfo>, HtsError> {
     let mut hits = match search_validation_value_set(
         instance,
@@ -4858,6 +4860,25 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
                     "Required supplement not found: {bare}"
                 )));
             }
+        }
+    }
+    // And those the value sets it imports ask for, where they apply to every
+    // code of the supplemented code system that the value set has.
+    for info in super::supplements::asked_for_through_imports(
+        backend,
+        ctx,
+        &vs,
+        tx_value_set,
+        default_value_set_versions,
+    )
+    .await?
+    {
+        if !out
+            .iter()
+            .any(|have| have.supplement_canonical == info.supplement_canonical)
+        {
+            info.usable()?;
+            out.push(info);
         }
     }
     Ok(out)
@@ -6047,12 +6068,17 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         None
     };
     if !url_is_implicit_fhir_vs {
+        let tx_value_set = |url: &str, version: Option<&str>| {
+            crate::tx_resources::tx_value_set_in_params(&params, url, version).cloned()
+        };
         let vs_ext_supplements = enforce_vs_supplement_extensions(
             state.backend(),
             &ctx,
             &url,
             vs_version.as_deref(),
             inferred_from.as_ref().or(instance),
+            &tx_value_set,
+            &default_value_set_versions_early,
         )
         .await?;
         for s in vs_ext_supplements {

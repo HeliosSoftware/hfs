@@ -1409,6 +1409,97 @@ async fn assert_compose_expansion_parameters_apply(app: App) {
     );
 }
 
+// ── supplements that imported value sets ask for ─────────────────────────────
+
+/// A supplement an imported value set asks for applies to a value set that
+/// has the codes of the supplemented code system only through that import,
+/// and not to one that also includes the code system itself.
+async fn assert_supplements_apply_through_imports(app: App) {
+    let system = "http://example.org/4132/scope/cs";
+    let dutch = "http://example.org/4132/scope/nl";
+    let asking = "http://example.org/4132/scope/asking";
+    let only_imports = "http://example.org/4132/scope/only-imports";
+    let two_levels = "http://example.org/4132/scope/two-levels";
+    let also_direct = "http://example.org/4132/scope/also-direct";
+    let value_set = |url: &str, include: Value| {
+        json!({"resourceType": "ValueSet", "url": url, "version": "1", "status": "active",
+               "compose": {"include": include}})
+    };
+    let mut asks = value_set(asking, json!([{"system": system}]));
+    asks["extension"] = json!([{
+        "url": "http://hl7.org/fhir/StructureDefinition/valueset-supplement",
+        "valueCanonical": dutch
+    }]);
+    app.import(bundle(&[
+        code_system(system, "1", json!([{"code": "a", "display": "A"}])),
+        json!({"resourceType": "CodeSystem", "url": dutch, "version": "1",
+               "status": "active", "content": "supplement", "supplements": system,
+               "concept": [{"code": "a",
+                            "designation": [{"language": "nl", "value": "Aa"}]}]}),
+        asks,
+        value_set(only_imports, json!([{"valueSet": [asking]}])),
+        value_set(two_levels, json!([{"valueSet": [only_imports]}])),
+        value_set(
+            also_direct,
+            json!([{"system": system}, {"valueSet": [asking]}]),
+        ),
+    ]))
+    .await;
+    let expand = |url: &'static str| {
+        app.post_ok(
+            "/ValueSet/$expand",
+            parameters(json!([
+                {"name": "url", "valueUri": url},
+                {"name": "displayLanguage", "valueCode": "nl"}
+            ])),
+        )
+    };
+    let validate = |url: &'static str| {
+        app.post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": url},
+                {"name": "coding",
+                 "valueCoding": {"system": system, "code": "a", "display": "Aa"}}
+            ])),
+        )
+    };
+    for url in [asking, only_imports, two_levels] {
+        let response = expand(url).await;
+        assert_eq!(
+            response["expansion"]["contains"][0]["display"], "Aa",
+            "{url}: {response}"
+        );
+        assert_eq!(
+            expansion_parameters(&response, "used-supplement"),
+            [&json!(format!("{dutch}|1"))],
+            "{url}: {response}"
+        );
+        let response = validate(url).await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(true)),
+            "{url}: {response}"
+        );
+    }
+    // Its own include of the code system does not get the supplement.
+    let response = expand(also_direct).await;
+    assert_eq!(
+        response["expansion"]["contains"][0]["display"], "A",
+        "{response}"
+    );
+    assert!(
+        expansion_parameters(&response, "used-supplement").is_empty(),
+        "{response}"
+    );
+    let response = validate(also_direct).await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+}
+
 macro_rules! on_both_stores {
     ($($contract:ident => $sqlite:ident, $postgres:ident;)*) => {$(
         #[cfg(feature = "sqlite")]
@@ -1438,4 +1529,5 @@ on_both_stores! {
     assert_unknown_codes_in_a_definition_are_reported => unknown_codes_in_a_definition_are_reported_sqlite, unknown_codes_in_a_definition_are_reported_postgres;
     assert_text_filter_searches_the_language_asked_for => text_filter_searches_the_language_asked_for_sqlite, text_filter_searches_the_language_asked_for_postgres;
     assert_compose_expansion_parameters_apply => compose_expansion_parameters_apply_sqlite, compose_expansion_parameters_apply_postgres;
+    assert_supplements_apply_through_imports => supplements_apply_through_imports_sqlite, supplements_apply_through_imports_postgres;
 }

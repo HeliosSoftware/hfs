@@ -3033,6 +3033,31 @@ async fn process_expand_inner<B: TerminologyBackend>(
             }
         }
     }
+    // The supplements the value sets it imports ask for, where they apply to
+    // every code of the supplemented code system that the value set has.
+    if let Some(vs) = source_vs.as_ref() {
+        let tx_value_set = |url: &str, version: Option<&str>| {
+            crate::tx_resources::tx_value_set_in_params(&params, url, version).cloned()
+        };
+        let through_imports = super::supplements::asked_for_through_imports(
+            state.backend(),
+            &ctx,
+            vs,
+            &tx_value_set,
+            &default_value_set_versions_for_echo,
+        )
+        .await?;
+        for info in through_imports {
+            let known = applied_supplements
+                .iter()
+                .any(|have| have.supplement_canonical == info.supplement_canonical);
+            if !known {
+                info.usable()?;
+                supplement_inputs.push(info.supplement_canonical.clone());
+                applied_supplements.push(info);
+            }
+        }
+    }
     // ── Per-system CodeSystem metadata lookup (one search per distinct URL) ──
     // The CS resource is consulted by THREE downstream blocks:
     //   - apply_display_language (for CS.language → preferredForLanguage)
