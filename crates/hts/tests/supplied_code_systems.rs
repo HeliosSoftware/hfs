@@ -1520,6 +1520,263 @@ async fn an_ecl_filter_on_a_supplied_code_system_is_refused(app: &impl App, base
     assert!(body.to_string().contains("is not supported"), "{body}");
 }
 
+/// A filter reads the properties of the stored supplements in use, whoever
+/// asks for them (the request, the value set, one that imports it) and
+/// whoever has the code systems: every question has the same answer when all
+/// is stored, when the request supplies an unrelated code system beside it,
+/// and when a code system the value sets are on comes with the request.
+async fn filters_read_stored_supplements_as_without_supplied_code_systems(
+    app: &impl App,
+    base: &str,
+) {
+    // Which of the code systems `x` (the filtered one) and `t` (one that is
+    // included beside it) come with the request; `None`: nothing does.
+    let sides: [(&str, Option<&[&str]>); 5] = [
+        ("stored", None),
+        ("unrelated", Some(&[])),
+        ("beside", Some(&["t"])),
+        ("filtered", Some(&["x"])),
+        ("both", Some(&["x", "t"])),
+    ];
+    let filters = [
+        ("eq", "p", "=", "1"),
+        ("ne", "p", "!=", "1"),
+        ("in", "p", "in", "1,2"),
+        ("not-in", "p", "not-in", "1,2"),
+        ("exists", "p", "exists", "true"),
+        ("lacks", "p", "exists", "false"),
+        ("regex", "p", "regex", "[12]"),
+        ("global", "q", "=", "1"),
+        ("not-global", "q", "!=", "1"),
+    ];
+    let shapes = [
+        "dry", "leaf", "asks", "one", "two", "one-dry", "two-dry", "only-one", "only-two", "pair",
+        "without", "less",
+    ];
+    let mut resources = Vec::new();
+    for (side, supplies) in sides {
+        let url = |name: &str| format!("{base}/{side}/{name}");
+        let supplied = |name: &str| supplies.is_some_and(|s| s.contains(&name));
+        let x = json!({"resourceType": "CodeSystem", "url": url("x"), "version": "1.0.0",
+            "status": "active", "content": "complete", "caseSensitive": true,
+            "property": [{"code": "p", "type": "string"}],
+            "concept": [{"code": "a"}, {"code": "b"}, {"code": "c"}, {"code": "d"}, {"code": "e"},
+                        {"code": "f", "property": [{"code": "p", "valueString": "1"}]}]});
+        for (name, resource) in [("x", x), ("t", code_system(&url("t"), "1.0.0"))] {
+            if !supplied(name) {
+                resources.push(resource);
+            }
+        }
+        let supplement = |name: &str, target: &str, property: &str, values: &[(&str, &str)]| {
+            let concepts: Vec<Value> = values
+                .iter()
+                .map(|(code, value)| {
+                    json!({"code": code, "property": [{"code": property, "valueString": value}]})
+                })
+                .collect();
+            json!({"resourceType": "CodeSystem", "url": url(name), "version": "1.0.0",
+                   "status": "active", "content": "supplement", "supplements": target,
+                   "property": [{"code": property, "type": "string"}], "concept": concepts})
+        };
+        let pinned = format!("{}|1.0.0", url("x"));
+        resources.push(supplement(
+            "s1",
+            &pinned,
+            "p",
+            &[("a", "1"), ("b", "2"), ("c", "3")],
+        ));
+        resources.push(supplement("s2", &url("x"), "p", &[("d", "1"), ("e", "2")]));
+        let mut global = supplement("s3", &url("x"), "q", &[("b", "1"), ("c", "2")]);
+        global["extension"] = json!([{"valueBoolean": true, "url":
+            "http://hl7.org/fhir/StructureDefinition/codesystem-supplement-global"}]);
+        resources.push(global);
+        for (label, property, op, value) in filters {
+            let name = |shape: &str| url(&format!("{label}-{shape}"));
+            let filtered = json!({"system": url("x"), "filter": [
+                {"property": property, "op": op, "value": value}]});
+            let t = json!({"system": url("t"), "concept": [{"code": "a"}]});
+            let from = |shape: &str| json!({"valueSet": [name(shape)]});
+            for shape in shapes {
+                let (include, exclude, asks) = match shape {
+                    "dry" => (json!([filtered]), Value::Null, None),
+                    "leaf" => (json!([filtered, t]), Value::Null, None),
+                    "asks" => (json!([filtered, t]), Value::Null, Some("s1")),
+                    "one" => (json!([from("leaf")]), Value::Null, Some("s1")),
+                    "two" => (json!([from("leaf")]), Value::Null, Some("s2")),
+                    "one-dry" => (json!([from("dry"), t]), Value::Null, Some("s1")),
+                    "two-dry" => (json!([from("dry"), t]), Value::Null, Some("s2")),
+                    "only-one" => (json!([from("one")]), json!([from("two-dry")]), None),
+                    "only-two" => (json!([from("two-dry")]), json!([from("one-dry")]), None),
+                    "pair" => (
+                        json!([from("only-one"), from("only-two")]),
+                        Value::Null,
+                        None,
+                    ),
+                    "without" => (
+                        json!([{"system": url("x")}, t]),
+                        json!([from("leaf")]),
+                        Some("s1"),
+                    ),
+                    _ => (
+                        json!([{"system": url("x")}, t]),
+                        json!([filtered]),
+                        Some("s2"),
+                    ),
+                };
+                let mut resource = value_set(&name(shape), include);
+                if !exclude.is_null() {
+                    resource["compose"]["exclude"] = exclude;
+                }
+                if let Some(asks) = asks {
+                    resource["extension"] = json!([{"valueCanonical": url(asks), "url":
+                        "http://hl7.org/fhir/StructureDefinition/valueset-supplement"}]);
+                }
+                resources.push(resource);
+            }
+        }
+    }
+    app.import(&bundle(&resources)).await;
+
+    let mut different = Vec::new();
+    let mut by_question: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for (side, supplies) in sides {
+        let url = |name: &str| format!("{base}/{side}/{name}");
+        let mut supplied = Vec::new();
+        if supplies.is_some() {
+            supplied.push(tx(&code_system(&url("unrelated"), "1.0.0")));
+        }
+        for name in supplies.unwrap_or_default() {
+            let mut resource = code_system(&url(name), "1.0.0");
+            if *name == "x" {
+                resource["property"] = json!([{"code": "p", "type": "string"}]);
+                resource["concept"] = json!([{"code": "a"}, {"code": "b"}, {"code": "c"},
+                    {"code": "d"}, {"code": "e"},
+                    {"code": "f", "property": [{"code": "p", "valueString": "1"}]}]);
+            }
+            supplied.push(tx(&resource));
+        }
+        for (label, ..) in filters {
+            for shape in shapes {
+                let target = url(&format!("{label}-{shape}"));
+                // Who asks matters to every filter alike.
+                let every = matches!(label, "eq" | "ne");
+                if !every && !matches!(shape, "dry" | "leaf" | "one") {
+                    continue;
+                }
+                for asked in [&[][..], &["s1"], &["s1", "s2"]] {
+                    if !every && asked.len() == 2 {
+                        continue;
+                    }
+                    let use_supplements = asked
+                        .iter()
+                        .map(|name| json!({"name": "useSupplement", "valueCanonical": url(name)}));
+                    let mut entries = vec![uri("url", &target)];
+                    entries.extend(use_supplements);
+                    let mut validations = supplied.clone();
+                    for asked_code in ["a", "b", "c", "d", "e", "f"] {
+                        let mut one = entries.clone();
+                        one.push(uri("system", &url("x")));
+                        one.push(code("code", asked_code));
+                        validations.push(json!({"name": "validation", "resource":
+                            {"resourceType": "Parameters", "parameter": one}}));
+                    }
+                    let (status, body) = app
+                        .post("/ValueSet/$batch-validate-code", parameters(validations))
+                        .await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    let validated: Vec<Option<bool>> = body["parameter"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|p| result(&p["resource"]))
+                        .collect();
+                    entries.extend(supplied.iter().cloned());
+                    let (status, body) = app.post("/ValueSet/$expand", parameters(entries)).await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    let mut expanded: Vec<String> = body["expansion"]["contains"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|c| {
+                            let system = c["system"].as_str().unwrap().rsplit('/').next();
+                            format!("{} {}", system.unwrap(), c["code"].as_str().unwrap())
+                        })
+                        .collect();
+                    expanded.sort();
+                    // Both operations agree about each code.
+                    let of_x: Vec<Option<bool>> = ["a", "b", "c", "d", "e", "f"]
+                        .iter()
+                        .map(|code| Some(expanded.contains(&format!("x {code}"))))
+                        .collect();
+                    if of_x != validated {
+                        different.push(format!(
+                            "{side} {label}-{shape} {asked:?}: expanded {expanded:?}, validated \
+                             {validated:?}"
+                        ));
+                    }
+                    let question = format!("{label}-{shape} {asked:?}");
+                    match by_question.get(&question) {
+                        None => {
+                            by_question.insert(question, expanded);
+                        }
+                        Some(stored) if *stored != expanded => different.push(format!(
+                            "{side} {question}: {expanded:?}, stored {stored:?}"
+                        )),
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        different.is_empty(),
+        "{}\n{}",
+        different.len(),
+        different.join("\n")
+    );
+    // The two importers of `dry` and `leaf` ask for different supplements.
+    let answer = |question: &str| by_question[question].join(",");
+    assert_eq!(answer("eq-one []"), "t a,x a,x f");
+    assert_eq!(answer("eq-two-dry []"), "t a,x d,x f");
+    assert_eq!(answer("eq-pair []"), "x a,x d");
+    assert_eq!(answer("ne-one []"), "t a,x b,x c,x d,x e");
+    assert_eq!(answer("ne-two []"), "t a,x a,x b,x c,x e");
+    assert_eq!(answer("ne-leaf []"), "t a,x a,x b,x c,x d,x e");
+    assert_eq!(answer("ne-leaf [\"s1\", \"s2\"]"), "t a,x b,x c,x e");
+    assert_eq!(answer("ne-without []"), "x a,x f");
+    assert_eq!(answer("global-dry []"), "x b");
+
+    // The questions of one batch may ask for different supplements.
+    let url = |name: &str| format!("{base}/beside/{name}");
+    let mut entries = vec![tx(&code_system(&url("t"), "1.0.0"))];
+    let questions = [
+        ("a", None, true),
+        ("a", Some("s1"), false),
+        ("b", Some("s1"), true),
+        ("a", Some("s2"), true),
+        ("d", None, false),
+        ("a", None, true),
+    ];
+    for (asked_code, asked, _) in questions {
+        let mut one = vec![uri("url", &url("ne-two")), uri("system", &url("x"))];
+        one.push(code("code", asked_code));
+        one.extend(asked.map(|s| json!({"name": "useSupplement", "valueCanonical": url(s)})));
+        entries.push(json!({"name": "validation", "resource":
+            {"resourceType": "Parameters", "parameter": one}}));
+    }
+    let (status, body) = app
+        .post("/ValueSet/$batch-validate-code", parameters(entries))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (answer, question) in body["parameter"].as_array().unwrap().iter().zip(questions) {
+        assert_eq!(
+            result(&answer["resource"]),
+            Some(question.2),
+            "{question:?}"
+        );
+    }
+}
+
 macro_rules! scenarios {
     ($app:expr, $with_backend:expr, $tag:literal) => {
         #[tokio::test]
@@ -1528,6 +1785,16 @@ macro_rules! scenarios {
             expands_a_value_set_over_a_supplied_code_system(
                 &app,
                 concat!("http://hts.test/supplied/", $tag, "/expand"),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn supplements_are_read_by_filters_as_without_supplied_code_systems() {
+            let app = $app;
+            filters_read_stored_supplements_as_without_supplied_code_systems(
+                &app,
+                concat!("http://hts.test/supplied/", $tag, "/supplement-filters"),
             )
             .await;
         }

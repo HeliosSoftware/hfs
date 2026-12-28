@@ -672,6 +672,27 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
         Ok(out)
     }
 
+    async fn supplements_with_properties(
+        &self,
+        ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<Vec<String>, HtsError> {
+        self.stored.supplements_with_properties(ctx, urls).await
+    }
+
+    async fn codes_filtered_by_supplements(
+        &self,
+        ctx: &TenantContext,
+        system_url: &str,
+        version: Option<&str>,
+        filter: &serde_json::Value,
+        use_supplements: &[String],
+    ) -> Result<Option<Vec<String>>, HtsError> {
+        self.stored
+            .codes_filtered_by_supplements(ctx, system_url, version, filter, use_supplements)
+            .await
+    }
+
     async fn concept_codes_present(
         &self,
         ctx: &TenantContext,

@@ -220,6 +220,34 @@ pub trait CodeSystemOperations: Send + Sync {
         codes: &[String],
     ) -> Result<crate::types::CodesPresent, HtsError>;
 
+    /// Those of the supplements `urls` whose properties compose filters read
+    /// when a request or a value set asks for them: the stored ones that
+    /// declare properties.
+    async fn supplements_with_properties(
+        &self,
+        _ctx: &TenantContext,
+        _urls: &[String],
+    ) -> Result<Vec<String>, HtsError> {
+        Ok(Vec::new())
+    }
+
+    /// The codes for which a stored supplement of the code system
+    /// `system_url`, in `version`, has a value of its own that passes the
+    /// compose `filter` (for `!=`, `not-in` and `exists` = `false`: one that
+    /// a concept it selects may not have). The supplements are the global
+    /// ones and those of `use_supplements` that declare the property; `None`
+    /// when there are none. The code system need not be stored.
+    async fn codes_filtered_by_supplements(
+        &self,
+        _ctx: &TenantContext,
+        _system_url: &str,
+        _version: Option<&str>,
+        _filter: &serde_json::Value,
+        _use_supplements: &[String],
+    ) -> Result<Option<Vec<String>>, HtsError> {
+        Ok(None)
+    }
+
     /// Look up the `(is_abstract, inactive)` flags for a batch of concept codes
     /// in the given CodeSystem URL.
     ///

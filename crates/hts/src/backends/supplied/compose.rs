@@ -51,6 +51,7 @@ use crate::backends::compose_parameters;
 use crate::backends::expansion_restriction::ExpansionRestriction;
 use crate::backends::hierarchy::{ConceptKey, nest_expansion};
 use crate::backends::request_rows;
+use crate::backends::supplement_filters;
 use crate::backends::validate_answer::resolve_ver_against_candidates;
 use crate::error::HtsError;
 use crate::traits::{CodeSystemOperations, TerminologyBackend};
@@ -398,24 +399,34 @@ struct Node {
     /// It uses a supplied code system from memory, itself or through what it
     /// imports. Known once it is explored.
     touches: bool,
+    /// A filter in it, or in what it imports, can read the properties of a
+    /// supplement: its codes depend on the supplements asked for. Known once
+    /// it is explored.
+    reads_supplements: bool,
+    /// The supplements it asks for that declare properties.
+    asks: Option<Asked>,
     /// The value sets that import it.
     importers: Vec<usize>,
-    codes: Evaluated,
+    /// Its codes are being put together: coming here again is a cycle.
+    evaluating: bool,
+    /// Its codes, by the supplements asked for where it is evaluated; one
+    /// entry unless [`Self::reads_supplements`].
+    codes: HashMap<Asked, Evaluated>,
     /// Known once it is evaluated; see [`Memo::unknown_pins`].
     unknown_pins: BTreeSet<String>,
 }
 
-#[derive(Clone)]
-enum Evaluated {
-    NotYet,
-    /// Its codes are being put together: coming here again is a cycle.
-    Now,
-    Done {
-        codes: Arc<Vec<Code>>,
-        /// The longest chain of imports below it that lead to a supplied code
-        /// system.
-        height: usize,
-    },
+/// The URLs of the supplements asked for on the way to a value set: by the
+/// request, by the value set and by those that import it. Only those that
+/// declare properties, since nothing else of a supplement decides what a
+/// value set holds; in order.
+type Asked = Arc<BTreeSet<String>>;
+
+struct Evaluated {
+    codes: Arc<Vec<Code>>,
+    /// The longest chain of imports below it that lead to a supplied code
+    /// system.
+    height: usize,
 }
 
 /// What the evaluations of one request with the same parameters share.
@@ -436,6 +447,8 @@ pub(super) struct Memo {
     /// Of the value set being evaluated: `system|version` of the clauses, its
     /// own and those of what it imports, that pin a version nobody has.
     unknown_pins: BTreeSet<String>,
+    /// What the request asks for itself, once known.
+    asked: Option<Asked>,
     /// The codes of the value sets codes are validated against, by node.
     pub(super) members: HashMap<usize, Arc<Members>>,
 }
@@ -478,8 +491,11 @@ impl Memo {
             system_versions,
             explored: false,
             touches: false,
+            reads_supplements: false,
+            asks: None,
             importers: Vec::new(),
-            codes: Evaluated::NotYet,
+            evaluating: false,
+            codes: HashMap::new(),
             unknown_pins: BTreeSet::new(),
         });
         self.nodes.len() - 1
@@ -593,6 +609,7 @@ pub(super) struct Scope {
     value_set_versions: BTreeMap<String, String>,
     force_system_versions: BTreeMap<String, String>,
     system_versions: BTreeMap<String, String>,
+    use_supplements: BTreeSet<String>,
 }
 
 impl Scope {
@@ -605,6 +622,7 @@ impl Scope {
             value_set_versions: sorted(&req.default_value_set_versions),
             force_system_versions: sorted(&req.force_system_versions),
             system_versions: sorted(&req.system_version_defaults),
+            use_supplements: req.use_supplements.iter().cloned().collect(),
         }
     }
 }
@@ -628,10 +646,10 @@ impl Memos {
                 if seen.insert(Arc::as_ptr(&node.place.root) as usize) {
                     held += super::values_in(&node.place.root);
                 }
-                if let Evaluated::Done { codes, .. } = &node.codes
-                    && seen.insert(Arc::as_ptr(codes) as usize)
-                {
-                    held += codes.len();
+                for Evaluated { codes, .. } in node.codes.values() {
+                    if seen.insert(Arc::as_ptr(codes) as usize) {
+                        held += codes.len();
+                    }
                 }
             }
         }
@@ -680,6 +698,8 @@ pub(super) struct Evaluation<'a, B> {
     base: ExpandRequest,
     scope: Scope,
     pub(super) memo: &'a mut Memo,
+    /// The supplements asked for where the evaluation is; see [`Self::enter`].
+    asked: Asked,
 }
 
 impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
@@ -714,7 +734,56 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
             },
             scope,
             memo,
+            asked: Asked::default(),
         }
+    }
+
+    /// Those of the supplements `urls` that declare properties.
+    async fn with_properties(&self, urls: &[String]) -> Result<Vec<String>, HtsError> {
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.charge(REFERENCE_WORK + urls.len())?;
+        let stored = &self.overlay.stored;
+        stored.supplements_with_properties(self.ctx, urls).await
+    }
+
+    /// Goes from where the evaluation is into the value set `node`: what is
+    /// asked for around it, and by the request, applies there too, with what
+    /// it asks for itself. Gives back what was asked for before, to be put
+    /// back afterwards.
+    async fn enter(&mut self, node: usize) -> Result<Asked, HtsError> {
+        let around = Arc::clone(&self.asked);
+        if !self.memo.nodes[node].reads_supplements {
+            // Whatever is asked for, it holds the same.
+            self.asked = Asked::default();
+            return Ok(around);
+        }
+        let own = match &self.memo.nodes[node].asks {
+            Some(own) => Arc::clone(own),
+            None => {
+                let place = self.memo.place(node);
+                let urls = supplement_filters::asked_for(place.value_set());
+                let own: Asked = Arc::new(self.with_properties(&urls).await?.into_iter().collect());
+                self.memo.nodes[node].asks = Some(Arc::clone(&own));
+                own
+            }
+        };
+        if !own.is_subset(&around) {
+            self.charge(own.len() + around.len())?;
+            self.asked = Arc::new(own.union(&around).cloned().collect());
+        }
+        Ok(around)
+    }
+
+    /// Starts with what the request asks for.
+    pub(super) async fn begin(&mut self) -> Result<(), HtsError> {
+        if self.memo.asked.is_none() {
+            let asked = self.with_properties(&self.req.use_supplements).await?;
+            self.memo.asked = Some(Arc::new(asked.into_iter().collect()));
+        }
+        self.asked = self.memo.asked.clone().unwrap_or_default();
+        Ok(())
     }
 
     fn charge(&self, visits: usize) -> Result<(), HtsError> {
@@ -850,6 +919,8 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
     async fn walk(&mut self, visited: &mut Vec<usize>) -> Result<(), HtsError> {
         // Those known to use one, from which it spreads to what imports them.
         let mut using: Vec<usize> = Vec::new();
+        // The same for those whose filters can read supplements.
+        let mut reading: Vec<usize> = Vec::new();
         let mut next = 0;
         while let Some(&node) = visited.get(next) {
             next += 1;
@@ -858,6 +929,9 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
             for name in ["include", "exclude"] {
                 for clause in place.clauses(name) {
                     self.charge(1)?;
+                    if supplement_filters::can_read_supplements(clause) {
+                        reading.push(node);
+                    }
                     match self.clause_system(clause, &system_versions).await? {
                         ClauseSystem::NotSupplied { unknown } => {
                             if unknown && self.scope.validating {
@@ -880,6 +954,9 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
                         if self.memo.nodes[imported].explored && self.memo.nodes[imported].touches {
                             using.push(node);
                         }
+                        if self.memo.nodes[imported].reads_supplements {
+                            reading.push(node);
+                        }
                         self.memo.nodes[imported].importers.push(node);
                         if !self.memo.nodes[imported].explored {
                             self.memo.nodes[imported].explored = true;
@@ -892,6 +969,11 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         while let Some(node) = using.pop() {
             if !std::mem::replace(&mut self.memo.nodes[node].touches, true) {
                 using.extend_from_slice(&self.memo.nodes[node].importers);
+            }
+        }
+        while let Some(node) = reading.pop() {
+            if !std::mem::replace(&mut self.memo.nodes[node].reads_supplements, true) {
+                reading.extend_from_slice(&self.memo.nodes[node].importers);
             }
         }
         Ok(())
@@ -921,39 +1003,44 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         depth: usize,
     ) -> Boxed<'_, (Arc<Vec<Code>>, usize)> {
         Box::pin(async move {
-            match &self.memo.nodes[node].codes {
-                Evaluated::Done { codes, height } => {
-                    let answer = (Arc::clone(codes), *height);
-                    let pins = self.memo.nodes[node].unknown_pins.clone();
-                    self.charge(1 + pins.len())?;
-                    self.memo.unknown_pins.extend(pins);
-                    return Ok(answer);
-                }
-                Evaluated::Now => {
-                    let chain: Vec<&str> = self
-                        .memo
-                        .nodes
-                        .iter()
-                        .filter(|n| matches!(n.codes, Evaluated::Now))
-                        .map(|n| n.name.as_str())
-                        .collect();
-                    return Err(HtsError::circular_reference(&chain));
-                }
-                Evaluated::NotYet => {}
+            if self.memo.nodes[node].evaluating {
+                let chain: Vec<&str> = self
+                    .memo
+                    .nodes
+                    .iter()
+                    .filter(|n| n.evaluating)
+                    .map(|n| n.name.as_str())
+                    .collect();
+                return Err(HtsError::circular_reference(&chain));
             }
-            self.memo.nodes[node].codes = Evaluated::Now;
+            let asked_around = self.enter(node).await?;
+            if let Some(known) = self.memo.nodes[node].codes.get(&self.asked) {
+                let answer = (Arc::clone(&known.codes), known.height);
+                self.asked = asked_around;
+                let pins = self.memo.nodes[node].unknown_pins.clone();
+                self.charge(1 + pins.len())?;
+                self.memo.unknown_pins.extend(pins);
+                return Ok(answer);
+            }
+            if !self.memo.nodes[node].codes.is_empty() {
+                // Looking at its references was paid for once.
+                self.charge(REFERENCE_WORK)?;
+            }
+            self.memo.nodes[node].evaluating = true;
             let around = std::mem::take(&mut self.memo.unknown_pins);
             let outcome = self.evaluate(node, depth).await;
+            self.memo.nodes[node].evaluating = false;
+            let asked = std::mem::replace(&mut self.asked, asked_around);
             let pins = std::mem::replace(&mut self.memo.unknown_pins, around);
             self.memo.unknown_pins.extend(pins.iter().cloned());
             self.memo.nodes[node].unknown_pins = pins;
-            self.memo.nodes[node].codes = match &outcome {
-                Ok((codes, height)) => Evaluated::Done {
+            if let Ok((codes, height)) = &outcome {
+                let evaluated = Evaluated {
                     codes: Arc::clone(codes),
                     height: *height,
-                },
-                Err(_) => Evaluated::NotYet,
-            };
+                };
+                self.memo.nodes[node].codes.insert(asked, evaluated);
+            }
             outcome
         })
     }
@@ -1003,6 +1090,7 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         ExpandRequest {
             value_set: Some(value_set),
             tx_resources: supplied_value_sets,
+            use_supplements: self.asked.iter().cloned().collect(),
             ..self.base.clone()
         }
     }
@@ -1157,6 +1245,42 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         Ok(out)
     }
 
+    /// For the filters of `clause` on the supplied `code_system`, by their
+    /// positions: the codes for which a stored supplement in use has a value
+    /// that passes. Those are read as they are for a stored code system.
+    async fn filtered_by_supplements(
+        &self,
+        code_system: &MemoryCodeSystem,
+        clause: &Value,
+    ) -> Result<HashMap<usize, Vec<String>>, HtsError> {
+        let mut out = HashMap::new();
+        if !supplement_filters::can_read_supplements(clause) {
+            return Ok(out);
+        }
+        let asked: Vec<String> = self.asked.iter().cloned().collect();
+        let filters = clause["filter"].as_array().into_iter().flatten();
+        for (at, filter) in filters.enumerate() {
+            self.charge(REFERENCE_WORK)?;
+            let codes = self
+                .overlay
+                .stored
+                .codes_filtered_by_supplements(
+                    self.ctx,
+                    &code_system.url,
+                    code_system.version.as_deref(),
+                    filter,
+                    &asked,
+                )
+                .await?;
+            if let Some(codes) = codes {
+                self.overlay.supplied.budget.charge_store_read()?;
+                self.charge(codes.len())?;
+                out.insert(at, codes);
+            }
+        }
+        Ok(out)
+    }
+
     /// How `clause` of `holder` is answered, and by which codes when that is
     /// in the request.
     async fn part(
@@ -1192,9 +1316,13 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
             return Ok(Part::Stored);
         }
         let budget = &self.overlay.supplied.budget;
+        let by_supplements = match &own {
+            Some(code_system) => self.filtered_by_supplements(code_system, clause).await?,
+            None => HashMap::new(),
+        };
         let select = |code_system: Arc<MemoryCodeSystem>| -> Result<Vec<Code>, HtsError> {
             Ok(code_system
-                .select(clause, budget)?
+                .select(clause, &by_supplements, budget)?
                 .into_iter()
                 .map(|index| Code::Supplied(Arc::clone(&code_system), index))
                 .collect())
@@ -1540,7 +1668,10 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
             stored,
             mut warnings,
             ..
-        } = self.parts(node, 0).await?;
+        } = {
+            self.enter(node).await?;
+            self.parts(node, 0).await?
+        };
         if let Some(needle) = req.filter.as_deref().filter(|f| !f.is_empty()) {
             self.charge(before.len() + after.len())?;
             let needle = needle.to_lowercase();
@@ -1886,6 +2017,7 @@ impl<B: TerminologyBackend> Overlay<B> {
                 let mut memo = Memo::default();
                 let scope = Scope::of(&req, false);
                 let mut evaluation = Evaluation::new(&overlay, &ctx, &req, scope, &mut memo);
+                evaluation.begin().await?;
                 let node = evaluation.memo.root(value_set);
                 evaluation.explore(node).await?;
                 if !evaluation.memo.touches(node) {

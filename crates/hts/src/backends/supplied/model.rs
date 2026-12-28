@@ -15,7 +15,7 @@ use super::Budget;
 use crate::backends::RequestedProperties;
 use crate::backends::code_case;
 use crate::backends::known_properties::{KnownPropertyCodes, PropertyPredicate};
-use crate::backends::{regex_filter, request_scope};
+use crate::backends::{regex_filter, request_scope, supplement_filters};
 use crate::error::HtsError;
 use crate::import::bundle_parser::parse_code_system_concepts;
 use crate::traits::{ConceptDesignation, ConceptExpansionFlags};
@@ -760,15 +760,29 @@ impl MemoryCodeSystem {
     /// this code system, in the order the SQL backends give them: the
     /// filters when the clause has any, else the codes it lists, else every
     /// code, in definition order. The answer is the positions of the concepts.
-    pub(crate) fn select(&self, clause: &Value, budget: &Budget) -> Result<Vec<u32>, HtsError> {
+    /// `by_supplements` has, for a filter by its position, the codes for which
+    /// a stored supplement in use has a value that passes its test.
+    pub(crate) fn select(
+        &self,
+        clause: &Value,
+        by_supplements: &HashMap<usize, Vec<String>>,
+        budget: &Budget,
+    ) -> Result<Vec<u32>, HtsError> {
         let filters = clause["filter"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
         if !filters.is_empty() {
             let mut selected: Vec<bool> = vec![true; self.concepts.len()];
-            for filter in filters {
-                let matched = self.filter(filter, budget)?;
+            for (at, filter) in filters.iter().enumerate() {
+                let mut matched = self.filter(filter, budget)?;
+                if let Some(codes) = by_supplements.get(&at) {
+                    budget.charge(codes.len())?;
+                    let selected = !supplement_filters::selects_the_others(filter);
+                    for (index, _) in codes.iter().filter_map(|code| self.find(code)) {
+                        matched[index as usize] = selected;
+                    }
+                }
                 for (keep, matches) in selected.iter_mut().zip(matched) {
                     *keep &= matches;
                 }

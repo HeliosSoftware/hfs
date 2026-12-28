@@ -478,6 +478,7 @@ impl<B: TerminologyBackend> Overlay<B> {
         };
         let expansion = ExpandRequest {
             default_value_set_versions: req.default_value_set_versions.clone(),
+            use_supplements: req.use_supplements.clone(),
             ..Default::default()
         };
         let scope = Scope::of(&expansion, true);
@@ -493,6 +494,7 @@ impl<B: TerminologyBackend> Overlay<B> {
                 };
                 let requested = overlay.supplied.requested(value_set)?;
                 let mut evaluation = Evaluation::new(&overlay, &ctx, &expansion, scope, &mut memo);
+                evaluation.begin().await?;
                 let members = overlay
                     .members(&ctx, &req, &requested, &mut evaluation)
                     .await?;
