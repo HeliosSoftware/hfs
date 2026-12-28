@@ -387,7 +387,7 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
                     .as_deref()
                     .is_none_or(|v| cs.version.as_deref() == Some(v))
             })
-            .map(|cs| (*cs.resource).clone())
+            .map(|cs| cs.header.clone())
             .collect();
         let limit = query.count.unwrap_or(20) as usize;
         if stored && hits.len() < limit {

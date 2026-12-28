@@ -498,6 +498,10 @@ pub struct AppState<B: TerminologyBackend> {
 
     /// Bounds how many batches (`POST /`, `$batch-validate-code`) run at once.
     batch_slots: RequestSlots,
+
+    /// Bounds how many requests that supply large code systems as
+    /// `tx-resource` are answered at once ([`crate::backends::supplied`]).
+    supplied_slots: RequestSlots,
 }
 
 /// Default for [`AppState::import_finalize_wait`]: comfortably inside the
@@ -563,6 +567,13 @@ impl<B: TerminologyBackend> AppState<B> {
                 "Too many batch requests are being answered; retry shortly",
             )
             .with_waiters_per_slot(BATCH_WAITERS_PER_SLOT),
+            supplied_slots: RequestSlots::new(
+                crate::backends::supplied::MAX_LARGE_SUPPLIED_REQUESTS,
+                SLOT_WAIT,
+                "Too many requests that supply large code systems (tx-resource) are being \
+                 answered; retry shortly",
+            )
+            .with_waiters_per_slot(BATCH_WAITERS_PER_SLOT),
         }
     }
 
@@ -591,7 +602,13 @@ impl<B: TerminologyBackend> AppState<B> {
         state.import_finalize_wait = self.import_finalize_wait;
         state.closure_slots = self.closure_slots.clone();
         state.batch_slots = self.batch_slots.clone();
+        state.supplied_slots = self.supplied_slots.clone();
         state
+    }
+
+    /// The slots of the requests that supply large code systems.
+    pub(crate) fn supplied_slots(&self) -> &RequestSlots {
+        &self.supplied_slots
     }
 
     /// Evict all cached `$expand` results and negative-cache entries, plus the

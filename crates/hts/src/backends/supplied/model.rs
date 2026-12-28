@@ -45,6 +45,9 @@ pub(crate) struct MemoryCodeSystem {
     pub(crate) content: String,
     pub(crate) language: Option<String>,
     pub(crate) resource: Arc<Value>,
+    /// The resource without its concepts: what a search for it returns, as
+    /// the answer is copied and only read for what the code system declares.
+    pub(crate) header: Value,
     /// Why the resource must not be used, when it carries a modifier
     /// extension or implicit rules this server does not understand.
     pub(crate) refusal: Option<crate::modifiers::Refusal>,
@@ -140,7 +143,18 @@ impl MemoryCodeSystem {
                     .push(index as u32);
             }
         }
+        let header = match &*resource {
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "concept")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            ),
+            other => other.clone(),
+        };
         Self {
+            header,
             version: cs["version"].as_str().map(str::to_string),
             content: cs["content"].as_str().unwrap_or("complete").to_string(),
             language: cs["language"].as_str().map(str::to_string),

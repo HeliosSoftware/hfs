@@ -71,7 +71,7 @@ pub(crate) mod validate_input;
 ///
 /// [`HtsError::TooCostly`](crate::error::HtsError::TooCostly) when the request
 /// supplies more than [`crate::backends::supplied`] allows.
-pub(crate) fn supplied_state<B: crate::traits::TerminologyBackend>(
+pub(crate) async fn supplied_state<B: crate::traits::TerminologyBackend>(
     state: &crate::state::AppState<B>,
     params: &[serde_json::Value],
 ) -> Result<
@@ -79,12 +79,14 @@ pub(crate) fn supplied_state<B: crate::traits::TerminologyBackend>(
     crate::error::HtsError,
 > {
     use crate::backends::supplied::{Overlay, Supplied};
-    Ok(Supplied::from_params(params)?.map(|supplied| {
-        state.for_request(Overlay::new(
-            std::sync::Arc::clone(&state.backend),
-            supplied,
-        ))
-    }))
+    let Some(mut supplied) = Supplied::from_params(params)? else {
+        return Ok(None);
+    };
+    supplied.admit(state.supplied_slots()).await?;
+    Ok(Some(state.for_request(Overlay::new(
+        std::sync::Arc::clone(&state.backend),
+        supplied,
+    ))))
 }
 
 /// Evaluates `$call` with `$st` bound to the state the request runs on:
@@ -95,7 +97,7 @@ pub(crate) fn supplied_state<B: crate::traits::TerminologyBackend>(
 /// the state of such a request, which would nest one overlay in another.
 macro_rules! on_request_state {
     ($state:expr, $params:expr, |$st:ident| $call:expr) => {
-        match $crate::operations::supplied_state($state, $params)? {
+        match $crate::operations::supplied_state($state, $params).await? {
             Some(own) => {
                 let $st = &own;
                 $call

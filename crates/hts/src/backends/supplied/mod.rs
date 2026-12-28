@@ -80,6 +80,13 @@ pub const MAX_SUPPLIED_WORK: usize = 2_000_000;
 /// with the stored one, reading a stored value set to see what it includes,
 /// and expanding the stored part of a value set.
 pub const MAX_SUPPLIED_STORE_READS: usize = 64;
+/// A request that supplies more than this many concepts, properties and
+/// designations together is a large one: at most
+/// [`MAX_LARGE_SUPPLIED_REQUESTS`] of those are answered at once.
+pub const LARGE_SUPPLIED_REQUEST: usize = 10_000;
+/// Most large requests ([`LARGE_SUPPLIED_REQUEST`]) answered at once. Another
+/// one waits for a slot, and is refused as busy (503) when none frees up.
+pub const MAX_LARGE_SUPPLIED_REQUESTS: usize = 4;
 
 /// The work spent on supplied code systems, against its limits.
 #[derive(Default)]
@@ -187,6 +194,10 @@ pub struct Supplied {
     /// memory, or `None` when the stored one answers.
     supplement_states: Mutex<HashMap<String, Option<Arc<MemoryCodeSystem>>>>,
     pub(crate) budget: Budget,
+    /// Concepts, properties and designations supplied, together.
+    weight: usize,
+    /// The slot a large request holds while it is answered.
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// True when the two resources say the same, whatever their `id`, `meta`
@@ -292,7 +303,26 @@ impl Supplied {
                 .collect(),
             supplement_states: Mutex::default(),
             budget: Budget::default(),
+            weight: concepts + properties + designations,
+            slot: None,
         }))
+    }
+
+    /// Takes one of `slots` for the time of the request when it is a large
+    /// one ([`LARGE_SUPPLIED_REQUEST`]): what it supplies is copied into
+    /// memory, so only so many are held at once.
+    ///
+    /// # Errors
+    ///
+    /// [`HtsError::Busy`] when no slot frees up in time.
+    pub(crate) async fn admit(
+        &mut self,
+        slots: &crate::slots::RequestSlots,
+    ) -> Result<(), HtsError> {
+        if self.weight > LARGE_SUPPLIED_REQUEST && self.slot.is_none() {
+            self.slot = Some(slots.acquire().await?);
+        }
+        Ok(())
     }
 
     /// True when the request supplies a code system (not a supplement).
@@ -438,6 +468,34 @@ mod tests {
             tx(json!({"resourceType": "ValueSet", "url": "http://vs"})),
         ];
         assert!(Supplied::from_params(&params).unwrap().is_none());
+    }
+
+    /// Only so many large requests are held in memory at once, counted, and
+    /// a small one never waits for them.
+    #[tokio::test]
+    async fn large_requests_are_answered_a_few_at_a_time() {
+        let slots =
+            crate::slots::RequestSlots::new(2, std::time::Duration::from_millis(20), "busy");
+        let supply = |concepts: usize| {
+            Supplied::from_params(&[tx(code_system("http://cs", "1", concepts))])
+                .unwrap()
+                .unwrap()
+        };
+        let mut first = supply(LARGE_SUPPLIED_REQUEST + 1);
+        let mut second = supply(LARGE_SUPPLIED_REQUEST + 1);
+        let mut third = supply(LARGE_SUPPLIED_REQUEST + 1);
+        first.admit(&slots).await.unwrap();
+        second.admit(&slots).await.unwrap();
+        assert!(matches!(third.admit(&slots).await, Err(HtsError::Busy(_))));
+        // At the threshold a request is not a large one.
+        let mut small = supply(LARGE_SUPPLIED_REQUEST);
+        small.admit(&slots).await.unwrap();
+        assert!(small.slot.is_none());
+        // The slot goes with the request.
+        drop(first);
+        third.admit(&slots).await.unwrap();
+        assert!(third.slot.is_some());
+        drop(second);
     }
 
     #[test]
