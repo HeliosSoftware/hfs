@@ -7104,6 +7104,17 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         // The codings whose code is in a code space its code system
         // reserves: valid codes that the code system does not define.
         let mut reserved_codings: HashSet<(String, String)> = HashSet::new();
+        // Read once for the request, at the first such coding.
+        let mut reserved_in_value_set = reserved_code_space::ReservedInValueSet::new(
+            reserved_code_space::ValueSetSource {
+                resource: source_vs.as_ref().or(instance),
+                url: &url,
+                version: effective_vs_version.as_deref(),
+                params: &params,
+                default_versions: &default_value_set_versions,
+            },
+            &supplements,
+        );
         for (system, code) in codings.clone().into_iter() {
             // Prefer the per-coding version (embedded in the CC) over the
             // top-level `version` parameter so that version-mismatch detection
@@ -7155,23 +7166,16 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
             // As for a `code` or a `coding`: a code in a code space its code
             // system reserves is a valid code. Read only for a coding the
             // backend did not find.
-            let reserved = reserved_code_space::rescue_value_set_answer(
-                state.backend(),
-                &ctx,
-                &supplements,
-                reserved_code_space::ValueSetSource {
-                    resource: source_vs.as_ref().or(instance),
-                    url: &url,
-                    version: effective_vs_version.as_deref(),
-                    params: &params,
-                    default_versions: &default_value_set_versions,
-                },
-                &system,
-                &code,
-                coding_display_for_req.as_deref(),
-                &mut resp,
-            )
-            .await?;
+            let reserved = reserved_in_value_set
+                .rescue(
+                    state.backend(),
+                    &ctx,
+                    &system,
+                    &code,
+                    coding_display_for_req.as_deref(),
+                    &mut resp,
+                )
+                .await?;
             if reserved {
                 reserved_codings.insert((system.clone(), code.clone()));
             }
@@ -7435,40 +7439,66 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                             .await
                             .map(|r| r.result)
                             .unwrap_or(false);
-                    if code_in_cs {
+                    // A code in a code space its code system reserves is a
+                    // code of it, wherever the coding stands, and whether
+                    // the value set holds it is read from the definition.
+                    let reserved_member = if code_in_cs {
+                        None
+                    } else {
+                        reserved_in_value_set
+                            .member(
+                                state.backend(),
+                                &ctx,
+                                other_system,
+                                coding_versions
+                                    .get(&(other_system.clone(), other_code.clone()))
+                                    .map(String::as_str),
+                                other_code,
+                            )
+                            .await?
+                            .map(|(_, member)| member)
+                    };
+                    if let Some(true) = reserved_member {
+                        continue;
+                    }
+                    if code_in_cs || reserved_member.is_some() {
                         // A code of its code system that the value set does
                         // not have: the concept is in the value set through
                         // another coding, so this is a note on this coding.
                         // The codings before the one that was found have
                         // been looked for already; the ones after it have
                         // not.
-                        let in_value_set = other_idx > success_idx && {
-                            let req = ValidateCodeRequest {
-                                selected_value_set_id: instance
-                                    .and_then(|resource| resource.get("id").and_then(Value::as_str))
-                                    .map(str::to_owned),
-                                url: Some(url.clone()),
-                                value_set_version: effective_vs_version.clone(),
-                                system: Some(other_system.clone()),
-                                code: other_code.clone(),
-                                version: coding_versions
-                                    .get(&(other_system.clone(), other_code.clone()))
-                                    .cloned(),
-                                display: None,
-                                date: find_str_param(&params, "date"),
-                                include_abstract: None,
-                                input_form: Some("codeableConcept".into()),
-                                lenient_display_validation: None,
-                                default_value_set_versions: default_value_set_versions.clone(),
+                        let in_value_set =
+                            reserved_member.is_none() && other_idx > success_idx && {
+                                let req = ValidateCodeRequest {
+                                    selected_value_set_id: instance
+                                        .and_then(|resource| {
+                                            resource.get("id").and_then(Value::as_str)
+                                        })
+                                        .map(str::to_owned),
+                                    url: Some(url.clone()),
+                                    value_set_version: effective_vs_version.clone(),
+                                    system: Some(other_system.clone()),
+                                    code: other_code.clone(),
+                                    version: coding_versions
+                                        .get(&(other_system.clone(), other_code.clone()))
+                                        .cloned(),
+                                    display: None,
+                                    date: find_str_param(&params, "date"),
+                                    include_abstract: None,
+                                    input_form: Some("codeableConcept".into()),
+                                    lenient_display_validation: None,
+                                    default_value_set_versions: default_value_set_versions.clone(),
+                                };
+                                // A failure to answer is not a finding.
+                                ValueSetOperations::validate_code(state.backend(), &ctx, req)
+                                    .await
+                                    .map(|r| {
+                                        r.result
+                                            || !r.issues.iter().any(|i| i.tx_code == "not-in-vs")
+                                    })
+                                    .unwrap_or(true)
                             };
-                            // A failure to answer is not a finding.
-                            ValueSetOperations::validate_code(state.backend(), &ctx, req)
-                                .await
-                                .map(|r| {
-                                    r.result || !r.issues.iter().any(|i| i.tx_code == "not-in-vs")
-                                })
-                                .unwrap_or(true)
-                        };
                         if !in_value_set {
                             let code_path =
                                 format!("{}.code", cc_coding_path(positions[other_idx]));

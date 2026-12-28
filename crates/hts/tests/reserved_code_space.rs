@@ -1012,6 +1012,80 @@ async fn assert_paged_expansion_contract(app: App) {
 
 // ── The codings of a CodeableConcept, in any order ──────────────────────────
 
+async fn assert_codeable_concept_order_contract(app: App) {
+    let Fixture { system, names, .. } = fixture(&app).await;
+    let all = names.url("vs-cc-all");
+    let listed = names.url("vs-cc-listed");
+    app.import(bundle(vec![
+        value_set(&all, json!({"include": [{"system": system}]})),
+        value_set(
+            &listed,
+            json!({"include": [{"system": system, "concept": [{"code": "A1"}, {"code": "X1"}]}]}),
+        ),
+    ]))
+    .await;
+    let validate = |url: &str, codes: &[&str]| {
+        let codings: Vec<Value> = codes
+            .iter()
+            .map(|code| json!({"system": system, "code": code}))
+            .collect();
+        app.post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": url},
+                {"name": "codeableConcept", "valueCodeableConcept": {"coding": codings}}
+            ])),
+        )
+    };
+    let unknown = |response: &Value| issues(response).iter().any(|i| i.1 == "invalid-code");
+
+    // Every coding is a code of the code system and in the value set: the
+    // answer does not depend on which comes first.
+    for codes in [
+        &["A1", "X1"][..],
+        &["X1", "A1"],
+        &["X1", "X2"],
+        &["X2", "X1"],
+        &["X1"],
+        &["A1", "X1", "A2", "Z9"],
+        &["Z9", "A2", "X1", "A1"],
+    ] {
+        let response = validate(&all, codes).await;
+        assert_eq!(value(&response, "result"), true, "{codes:?}: {response}");
+        assert!(!unknown(&response), "{codes:?}: {response}");
+    }
+    // A reserved code the value set does not list, next to one it has: the
+    // concept is in the value set, and the other coding is a note, not an
+    // unknown code. In either order.
+    for codes in [
+        &["A1", "X9"][..],
+        &["X9", "A1"],
+        &["X1", "X9"],
+        &["X9", "X1"],
+    ] {
+        let response = validate(&listed, codes).await;
+        assert_eq!(value(&response, "result"), true, "{codes:?}: {response}");
+        assert!(!unknown(&response), "{codes:?}: {response}");
+    }
+    // A code in no reserved space is unknown wherever it stands, as before.
+    for codes in [
+        &["A1", "B1"][..],
+        &["B1", "A1"],
+        &["X1", "B1"],
+        &["B1", "X1"],
+    ] {
+        let response = validate(&all, codes).await;
+        assert_eq!(value(&response, "result"), false, "{codes:?}: {response}");
+        assert!(unknown(&response), "{codes:?}: {response}");
+    }
+    // Many reserved codings that the value set does not have.
+    let many: Vec<String> = (0..40).map(|i| format!("X9-{i}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let response = validate(&listed, &many).await;
+    assert_eq!(value(&response, "result"), false, "{response}");
+    assert!(!unknown(&response), "{response}");
+}
+
 // ── Limits ───────────────────────────────────────────────────────────────────
 
 /// A code is matched against the code spaces only up to 128 bytes, which is
@@ -1223,6 +1297,11 @@ mod sqlite {
     }
 
     #[tokio::test]
+    async fn codeable_concept_order() {
+        assert_codeable_concept_order_contract(app()).await;
+    }
+
+    #[tokio::test]
     async fn limits() {
         assert_limits_contract(app()).await;
     }
@@ -1269,6 +1348,11 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn paged_expansion() {
         assert_paged_expansion_contract(app().await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codeable_concept_order() {
+        assert_codeable_concept_order_contract(app().await).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
