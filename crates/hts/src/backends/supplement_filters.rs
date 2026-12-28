@@ -20,7 +20,7 @@
 //!   value sets it imports, not to a value set that imports it. Global
 //!   supplements apply everywhere.
 //! * [`mark`]: notes on each filter of a compose the supplements in scope
-//!   that declare its property, under the key [`MARK`]. The backends
+//!   that declare its property, under the key [`mark_key`]. The backends
 //!   evaluate a marked filter over the code system and those supplements
 //!   ([`split_marked`], [`Test`]); every other filter is evaluated as
 //!   before, by the same statements.
@@ -42,9 +42,20 @@ use crate::traits::SupplementInfo;
 const VALUESET_SUPPLEMENT: &str = "http://hl7.org/fhir/StructureDefinition/valueset-supplement";
 
 /// Key under which [`mark`] notes, on a filter, the supplements whose
-/// values the filter reads. Not a FHIR element: a compose that arrives with
-/// it has it removed before anything is evaluated.
-pub(crate) const MARK: &str = "hts-supplements";
+/// values the filter reads. Not a FHIR element, and not a name a client can
+/// write: it ends in 128 random bits drawn when the process first marks or
+/// reads a filter, it is never stored, and no response carries it. So a
+/// compose that arrives from a request, a `tx-resource` or the store cannot
+/// hold a mark, whichever way it reaches the filter engines, and only
+/// [`mark`] makes one. (A key that only looks like it, such as the bare
+/// prefix, is an unknown element like any other and is ignored.)
+pub(crate) fn mark_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| format!("{MARK_PREFIX}-{}", uuid::Uuid::new_v4().simple()))
+}
+
+/// What every [`mark_key`] starts with.
+const MARK_PREFIX: &str = "hts-supplements";
 
 /// Most supplements that declare properties a server keeps track of. The
 /// rest are not read for filters; the backends log that once per load.
@@ -278,7 +289,7 @@ fn eligible(filter: &Value) -> Option<&str> {
     matches!(op, "=" | "in" | "not-in" | "!=" | "exists" | "regex").then_some(property)
 }
 
-/// Remove every [`MARK`] from `compose`. True when there was one.
+/// Remove every [`mark_key`] from `compose`. True when there was one.
 pub(crate) fn unmark(compose: &mut Value) -> bool {
     let mut removed = false;
     for key in ["include", "exclude"] {
@@ -291,7 +302,7 @@ pub(crate) fn unmark(compose: &mut Value) -> bool {
             };
             for filter in filters {
                 if let Some(object) = filter.as_object_mut() {
-                    removed |= object.remove(MARK).is_some();
+                    removed |= object.remove(mark_key()).is_some();
                 }
             }
         }
@@ -299,10 +310,10 @@ pub(crate) fn unmark(compose: &mut Value) -> bool {
     removed
 }
 
-/// True when a filter of `compose` carries a [`MARK`].
+/// True when a filter of `compose` carries a [`mark_key`].
 #[cfg(test)]
 fn is_marked(compose: &Value) -> bool {
-    clauses(compose).any(|clause| filters(clause).any(|filter| filter.get(MARK).is_some()))
+    clauses(compose).any(|clause| filters(clause).any(|filter| filter.get(mark_key()).is_some()))
 }
 
 /// Mark the filters of `compose` that read supplements: those on a property
@@ -349,7 +360,7 @@ pub(crate) fn mark(compose: &mut Value, catalog: &PropertySupplements, scope: &S
                     })
                     .collect();
                 if !in_use.is_empty() {
-                    filter[MARK] = Value::Array(in_use);
+                    filter[mark_key()] = Value::Array(in_use);
                     marked = true;
                 }
             }
@@ -449,14 +460,14 @@ pub(crate) enum Test {
 /// the other filters (`None` when there are none) and the marked ones.
 pub(crate) fn split_marked(clause: &Value) -> Option<(Option<Value>, Vec<MarkedFilter>)> {
     let all = clause.get("filter").and_then(Value::as_array)?;
-    if !all.iter().any(|filter| filter.get(MARK).is_some()) {
+    if !all.iter().any(|filter| filter.get(mark_key()).is_some()) {
         return None;
     }
     let mut rest: Vec<Value> = Vec::new();
     let mut marked: Vec<MarkedFilter> = Vec::new();
     for filter in all {
         let supplements: Vec<MarkedSupplement> = filter
-            .get(MARK)
+            .get(mark_key())
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -472,7 +483,7 @@ pub(crate) fn split_marked(clause: &Value) -> Option<(Option<Value>, Vec<MarkedF
             .collect();
         let mut plain = filter.clone();
         if let Some(object) = plain.as_object_mut() {
-            object.remove(MARK);
+            object.remove(mark_key());
         }
         if supplements.is_empty() {
             rest.push(plain);
@@ -534,7 +545,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|f| f.get(MARK).cloned().unwrap_or(Value::Null))
+            .map(|f| f.get(mark_key()).cloned().unwrap_or(Value::Null))
             .collect()
     }
 
@@ -573,7 +584,7 @@ mod tests {
         let catalog = PropertySupplements::new([supplement(SUPPLEMENT, "s1", true, &["band"])]);
         let mut value = compose(json!([
             {"property": "band", "op": "exists", "value": "true"},
-            {"property": "other", "op": "=", "value": "x", MARK: [{"id": "forged"}]}
+            {"property": "other", "op": "=", "value": "x", (mark_key()): [{"id": "forged"}]}
         ]));
         assert!(mark(&mut value, &catalog, &Scope::default()));
         assert_eq!(
@@ -583,7 +594,7 @@ mod tests {
 
         // With no supplement that declares properties, marking only removes.
         let mut forged = compose(json!([
-            {"property": "band", "op": "=", "value": "x", MARK: [{"id": "forged"}]}
+            {"property": "band", "op": "=", "value": "x", (mark_key()): [{"id": "forged"}]}
         ]));
         assert!(!mark(
             &mut forged,
@@ -668,7 +679,7 @@ mod tests {
             "filter": [
                 {"property": "concept", "op": "is-a", "value": "c1"},
                 {"property": "band", "op": "not-in", "value": "a, b,a",
-                 MARK: [{"id": "s1", "version": "1.0"}]}
+                 (mark_key()): [{"id": "s1", "version": "1.0"}]}
             ]
         });
         let (rest, marked) = split_marked(&clause).expect("a marked filter");
@@ -677,7 +688,7 @@ mod tests {
         assert_eq!(rest["filter"].as_array().unwrap().len(), 1);
         assert_eq!(marked.len(), 1);
         assert_eq!(marked[0].property(), "band");
-        assert!(marked[0].filter.get(MARK).is_none());
+        assert!(marked[0].filter.get(mark_key()).is_none());
         assert!(marked[0].needs_version());
         assert!(marked[0].supplements[0].applies_to_version(Some("1.0")));
         assert!(!marked[0].supplements[0].applies_to_version(Some("2.0")));
@@ -688,7 +699,7 @@ mod tests {
         );
 
         let only = json!({"system": SYSTEM, "filter": [
-            {"property": "band", "op": "exists", "value": "false", MARK: [{"id": "s1"}]}
+            {"property": "band", "op": "exists", "value": "false", (mark_key()): [{"id": "s1"}]}
         ]});
         let (rest, marked) = split_marked(&only).expect("a marked filter");
         assert!(rest.is_none());
@@ -700,5 +711,20 @@ mod tests {
             ]}))
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_key_a_client_can_write_is_not_a_mark() {
+        // The prefix, and the key of an earlier design, are unknown
+        // elements: no engine splits such a filter off as one that reads
+        // supplements, whether or not the compose went through `mark`.
+        for key in [MARK_PREFIX, "hts-supplements-", "hts-supplements-0"] {
+            let clause = json!({"system": SYSTEM, "filter": [
+                {"property": "band", "op": "=", "value": "x", (key): [{"id": "s1"}]}
+            ]});
+            assert!(split_marked(&clause).is_none(), "{key}");
+        }
+        assert!(mark_key().len() > MARK_PREFIX.len() + 32);
+        assert_eq!(mark_key(), mark_key());
     }
 }

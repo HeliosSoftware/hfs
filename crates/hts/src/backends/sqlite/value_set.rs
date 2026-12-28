@@ -6034,7 +6034,7 @@ fn is_property_only_include(inc: &serde_json::Value) -> bool {
             f["op"].as_str().unwrap_or("") == "="
                 && property != "constraint"
                 && !known_properties::filter_needs_declarations(property)
-                && f.get(supplement_filters::MARK).is_none()
+                && f.get(supplement_filters::mark_key()).is_none()
         })
 }
 
