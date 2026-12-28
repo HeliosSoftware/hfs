@@ -1841,9 +1841,12 @@ system or through an imported value set.
 
 A value set that needs a supplied code system is evaluated once for the request, however many
 clauses import it, and its definition is read once and shared by all the codes validated against
-it, without the expansion and the narrative it may carry. Value sets that import each other are refused as the stored ones are (`422`,
-`Cyclic reference detected between ValueSets`), and so is a chain of more than 8 imports that
-leads to a supplied code system (`too-costly`).
+it, without the expansion and the narrative it may carry. (When one of its filters can read the
+[properties of a supplement](#compose-filters-on-a-supplements-properties), it is evaluated once
+for each different set of such supplements that the value sets importing it ask for.) Value sets
+that import each other are refused as the stored ones are (`422`, `Cyclic reference detected
+between ValueSets`), and so is a chain of more than 8 imports that leads to a supplied code
+system (`too-costly`).
 
 Limits, all fixed. A request that exceeds one is refused as `too-costly` (HTTP 422):
 
@@ -1880,6 +1883,7 @@ stored is answered from the store. The value set is not expanded into an answer,
 its codes. A value set sent **inline** (`valueSet`) or as a `tx-resource` keeps the path such
 value sets have without supplied code systems: it is expanded and the code looked for in the
 expansion, with fewer checks (the version of a coding and the version parameters among them).
+That expansion is made once for all the codes of a batch that name the same value set.
 Where an exact `$validate-code` answer matters, store the value set.
 
 Not supported for a supplied code system: `$translate` (a ConceptMap target is checked

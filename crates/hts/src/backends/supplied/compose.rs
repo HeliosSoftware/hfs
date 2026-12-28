@@ -51,6 +51,7 @@ use crate::backends::compose_parameters;
 use crate::backends::expansion_restriction::ExpansionRestriction;
 use crate::backends::hierarchy::{ConceptKey, nest_expansion};
 use crate::backends::request_rows;
+use crate::backends::sha256_hex;
 use crate::backends::supplement_filters;
 use crate::backends::validate_answer::resolve_ver_against_candidates;
 use crate::error::HtsError;
@@ -337,6 +338,9 @@ fn without_versions_match(compose: &mut Value) {
     }
 }
 
+/// Bytes of a request read for one concept visit.
+const BYTES_PER_VISIT: usize = 512;
+
 // ── What the request has found out ──────────────────────────────────────────
 
 /// Which clauses of a value set count, by their positions.
@@ -449,6 +453,9 @@ pub(super) struct Memo {
     unknown_pins: BTreeSet<String>,
     /// What the request asks for itself, once known.
     asked: Option<Asked>,
+    /// What this holds of the limit on what a request keeps, apart from the
+    /// stored definitions, which the request keeps in any case.
+    kept: usize,
     /// The codes of the value sets codes are validated against, by node.
     pub(super) members: HashMap<usize, Arc<Members>>,
 }
@@ -738,6 +745,13 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         }
     }
 
+    /// Counts `codes` that the memo keeps.
+    fn keep(&mut self, codes: usize) -> Result<(), HtsError> {
+        self.overlay.supplied.budget.keep(codes)?;
+        self.memo.kept += codes;
+        Ok(())
+    }
+
     /// Those of the supplements `urls` that declare properties.
     async fn with_properties(&self, urls: &[String]) -> Result<Vec<String>, HtsError> {
         if urls.is_empty() {
@@ -882,7 +896,11 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
                 .map(String::as_str)
         });
         let found = match self.tx.get(url, version) {
-            Some(value_set) => Some(self.overlay.supplied.definition(value_set)?),
+            Some(value_set) => {
+                let (it, size) = self.overlay.supplied.definition_and_size(value_set)?;
+                self.memo.kept += size;
+                Some(it)
+            }
             None => {
                 self.overlay
                     .stored_value_set(self.ctx, url, version)
@@ -1056,7 +1074,7 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
             let whole =
                 self.for_store(node, place.value_set(), owned("include"), owned("exclude"))?;
             let codes = self.stored_codes(whole).await?;
-            self.overlay.supplied.budget.keep(codes.len())?;
+            self.keep(codes.len())?;
             return Ok((Arc::new(codes), 0));
         }
         let parts = self.parts(node, depth).await?;
@@ -1065,7 +1083,7 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
             codes.extend(self.stored_codes(value_set).await?);
         }
         codes.extend(parts.after);
-        self.overlay.supplied.budget.keep(codes.len())?;
+        self.keep(codes.len())?;
         codes.shrink_to_fit();
         Ok((Arc::new(codes), parts.height))
     }
@@ -1962,14 +1980,21 @@ impl<B: TerminologyBackend> Overlay<B> {
     }
 
     /// The value set the request expands, when it can be read here: the
-    /// inline one, the `tx-resource` one, or the stored one.
+    /// inline one, the `tx-resource` one, or the stored one. `memo`, which
+    /// is to hold it, is told its size.
     async fn requested_value_set(
         &self,
         ctx: &TenantContext,
         req: &ExpandRequest,
+        memo: &mut Memo,
     ) -> Result<Option<Arc<Value>>, HtsError> {
+        let mut copied = |value_set: &Value| {
+            let (it, size) = self.supplied.definition_and_size(value_set)?;
+            memo.kept += size;
+            Ok(Some(it))
+        };
         if let Some(value_set) = &req.value_set {
-            return self.supplied.definition(value_set).map(Some);
+            return copied(value_set);
         }
         if let Some(id) = req.selected_value_set_id.as_deref() {
             return self.stored_value_set_by_id(id);
@@ -1991,10 +2016,30 @@ impl<B: TerminologyBackend> Overlay<B> {
             .or(version)
             .or_else(|| req.default_value_set_versions.get(url).cloned());
         if let Some(value_set) = TxValueSets::new(&req.tx_resources).get(url, version.as_deref()) {
-            return self.supplied.definition(value_set).map(Some);
+            return copied(value_set);
         }
         let found = self.stored_value_set(ctx, url, version.as_deref()).await?;
         Ok(found.filter(|value_set| in_force(value_set, req.date.as_deref())))
+    }
+
+    /// The expansion `req` asks for, or `None` when it needs nothing supplied.
+    async fn expand_in(
+        &self,
+        ctx: &TenantContext,
+        req: &ExpandRequest,
+        memo: &mut Memo,
+    ) -> Result<Option<ExpandResponse>, HtsError> {
+        let Some(value_set) = self.requested_value_set(ctx, req, memo).await? else {
+            return Ok(None);
+        };
+        let mut evaluation = Evaluation::new(self, ctx, req, Scope::of(req, false), memo);
+        evaluation.begin().await?;
+        let node = evaluation.memo.root(value_set);
+        evaluation.explore(node).await?;
+        if !evaluation.memo.touches(node) {
+            return Ok(None);
+        }
+        evaluation.expansion(node).await.map(Some)
     }
 
     /// `ValueSetOperations::expand` of the overlay.
@@ -2011,19 +2056,25 @@ impl<B: TerminologyBackend> Overlay<B> {
             let ctx = ctx.clone();
             let req = req.clone();
             move || async move {
-                let Some(value_set) = overlay.requested_value_set(&ctx, &req).await? else {
-                    return Ok(None);
-                };
-                let mut memo = Memo::default();
-                let scope = Scope::of(&req, false);
-                let mut evaluation = Evaluation::new(&overlay, &ctx, &req, scope, &mut memo);
-                evaluation.begin().await?;
-                let node = evaluation.memo.root(value_set);
-                evaluation.explore(node).await?;
-                if !evaluation.memo.touches(node) {
-                    return Ok(None);
+                let supplied = &overlay.supplied;
+                let asked = serde_json::to_value(&req)
+                    .map_err(|e| HtsError::Internal(e.to_string()))?
+                    .to_string();
+                supplied.budget.charge(1 + asked.len() / BYTES_PER_VISIT)?;
+                let digest = sha256_hex(asked.as_bytes());
+                drop(asked);
+                if let Some(known) = supplied.known_expansion(&digest) {
+                    supplied.budget.charge(known.contains.len())?;
+                    return Ok(Some(ExpandResponse::clone(&known)));
                 }
-                evaluation.expansion(node).await.map(Some)
+                let mut memo = Memo::default();
+                let outcome = overlay.expand_in(&ctx, &req, &mut memo).await;
+                supplied.budget.release(memo.kept);
+                drop(memo);
+                if let Ok(Some(expansion)) = &outcome {
+                    supplied.remember_expansion(digest, expansion);
+                }
+                outcome
             }
         };
         match self.on_request_thread(work).await? {

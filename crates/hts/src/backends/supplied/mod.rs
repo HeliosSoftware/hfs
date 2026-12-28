@@ -71,6 +71,7 @@ use serde_json::Value;
 
 use crate::error::HtsError;
 use crate::traits::SupplementInfo;
+use crate::types::{ExpandResponse, ExpansionContains};
 use model::MemoryCodeSystem;
 pub use overlay::Overlay;
 
@@ -121,6 +122,7 @@ impl Budget {
     pub(crate) fn keep(&self, more: usize) -> Result<(), HtsError> {
         let kept = self.kept.fetch_add(more, Ordering::Relaxed) + more;
         if kept > MAX_SUPPLIED_KEPT {
+            self.release(more);
             return Err(HtsError::TooCostly(format!(
                 "The value sets the request uses with the code systems it supplies \
                  (tx-resource) hold more than {MAX_SUPPLIED_KEPT} codes and elements together; \
@@ -128,6 +130,12 @@ impl Budget {
             )));
         }
         Ok(())
+    }
+
+    /// Takes back what [`Self::keep`] counted, when it is dropped before the
+    /// request is answered.
+    pub(crate) fn release(&self, kept: usize) {
+        self.kept.fetch_sub(kept, Ordering::Relaxed);
     }
 
     /// Charges `visits` concept visits, and fails when the request has been
@@ -322,6 +330,9 @@ pub struct Supplied {
     requested: Mutex<HashMap<usize, Arc<validate::Requested>>>,
     /// The value sets evaluated so far; see [`compose::Memos`].
     pub(crate) memos: compose::Memos,
+    /// The expansions made so far, by a digest of what was asked: a batch
+    /// may ask about many codes of one inline value set.
+    expansions: Mutex<HashMap<String, Arc<ExpandResponse>>>,
     /// The version the request's `useSupplement` names for a supplement url.
     supplement_pins: HashMap<String, String>,
     /// For each supplement url resolved: the supplied supplement used from
@@ -434,6 +445,7 @@ impl Supplied {
             definitions: Mutex::default(),
             requested: Mutex::default(),
             memos: compose::Memos::default(),
+            expansions: Mutex::default(),
             supplement_pins: params
                 .iter()
                 .filter(|p| p.get("name").and_then(Value::as_str) == Some("useSupplement"))
@@ -474,6 +486,16 @@ impl Supplied {
     /// What an evaluation reads of `value_set`, for the rest of the request.
     /// An `expansion` and the narrative are not part of it.
     pub(crate) fn definition(&self, value_set: &Value) -> Result<Arc<Value>, HtsError> {
+        self.definition_and_size(value_set).map(|(it, _)| it)
+    }
+
+    /// [`Self::definition`] for one that is dropped with an evaluation, with
+    /// what it counts for ([`Budget::release`]).
+    pub(crate) fn definition_and_size(
+        &self,
+        value_set: &Value,
+    ) -> Result<(Arc<Value>, usize), HtsError> {
+        let mut size = 1;
         self.budget.keep(1)?;
         let mut definition = serde_json::Map::new();
         for name in [
@@ -490,10 +512,11 @@ impl Supplied {
                 let values = values_in(value);
                 self.budget.charge(1 + values / VALUES_PER_VISIT)?;
                 self.budget.keep(values)?;
+                size += values;
                 definition.insert(name.to_string(), value.clone());
             }
         }
-        Ok(Arc::new(Value::Object(definition)))
+        Ok((Arc::new(Value::Object(definition)), size))
     }
 
     /// The stored value set `key` names, as [`Self::remember_definition`]
@@ -505,6 +528,26 @@ impl Supplied {
     pub(crate) fn remember_definition(&self, key: DefinitionKey, definition: Option<Arc<Value>>) {
         if let Ok(mut definitions) = self.definitions.lock() {
             definitions.insert(key, definition);
+        }
+    }
+
+    pub(crate) fn known_expansion(&self, digest: &str) -> Option<Arc<ExpandResponse>> {
+        self.expansions.lock().ok()?.get(digest).cloned()
+    }
+
+    /// Keeps an expansion for the rest of the request, if there is room.
+    pub(crate) fn remember_expansion(&self, digest: String, expansion: &ExpandResponse) {
+        let mut entries = 0;
+        let mut pending: Vec<&[ExpansionContains]> = vec![&expansion.contains];
+        while let Some(level) = pending.pop() {
+            entries += level.len();
+            pending.extend(level.iter().map(|entry| entry.contains.as_slice()));
+        }
+        // An entry takes the room of a few values.
+        if self.budget.keep(1 + entries * 2).is_ok()
+            && let Ok(mut expansions) = self.expansions.lock()
+        {
+            expansions.insert(digest, Arc::new(expansion.clone()));
         }
     }
 

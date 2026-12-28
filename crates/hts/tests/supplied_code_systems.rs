@@ -1430,6 +1430,53 @@ async fn a_batch_evaluates_the_value_set_once(app: &impl App, base: &str) {
     }
 }
 
+/// Questions that carry the same value set each, inline, are answered from
+/// one expansion of it, and what an expansion held is given back after it.
+async fn an_inline_value_set_is_expanded_once_for_a_batch(app: &impl App, base: &str) {
+    let (stored, cs_url) = (format!("{base}/stored"), format!("{base}/cs"));
+    app.import(&bundle(&[code_system(&stored, "1.0.0")])).await;
+    let batch = |count: usize, listed: usize, differ: bool| {
+        let mut entries = vec![tx(&code_system(&cs_url, "1.0.0"))];
+        for at in 0..count {
+            let codes: Vec<Value> = (0..listed)
+                .map(|i| json!({"code": format!("l{i}")}))
+                .collect();
+            let mut resource = json!({"resourceType": "ValueSet", "status": "active", "compose": {
+                "include": [{"system": stored}, {"system": cs_url}],
+                "exclude": [{"system": format!("{base}/other"), "concept": codes}]}});
+            if differ {
+                resource["version"] = json!(at.to_string());
+                resource["compose"]["include"] = json!([{"system": cs_url}]);
+            }
+            let (system, asked) = if at % 2 == 0 && !differ {
+                (&stored, "a")
+            } else {
+                (&cs_url, if at % 3 == 0 { "nope" } else { "d" })
+            };
+            entries.push(json!({"name": "validation", "resource": {
+                "resourceType": "Parameters",
+                "parameter": [{"name": "valueSet", "resource": resource},
+                              uri("system", system), code("code", asked)]}}));
+        }
+        parameters(entries)
+    };
+    // More questions than reads of the store; and value sets that together
+    // are more than one request may keep.
+    for (body, count, differ) in [
+        (batch(150, 1, false), 150, false),
+        (batch(60, 9_000, true), 60, true),
+    ] {
+        let (status, body) = app.post("/ValueSet/$batch-validate-code", body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answers = body["parameter"].as_array().unwrap();
+        assert_eq!(answers.len(), count);
+        for (at, answer) in answers.iter().enumerate() {
+            let expected = (at % 2 == 0 && !differ) || at % 3 != 0;
+            assert_eq!(result(&answer["resource"]), Some(expected), "{at} {answer}");
+        }
+    }
+}
+
 /// What a request holds in memory does not grow with the number of codes it
 /// asks about: the definition of a stored value set is read once and shared,
 /// whatever code systems, dates or versions the questions name.
@@ -1785,6 +1832,16 @@ macro_rules! scenarios {
             expands_a_value_set_over_a_supplied_code_system(
                 &app,
                 concat!("http://hts.test/supplied/", $tag, "/expand"),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn one_inline_value_set_in_many_questions_is_expanded_once() {
+            let app = $app;
+            an_inline_value_set_is_expanded_once_for_a_batch(
+                &app,
+                concat!("http://hts.test/supplied/", $tag, "/inline-batch"),
             )
             .await;
         }
