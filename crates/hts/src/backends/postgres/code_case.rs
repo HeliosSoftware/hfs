@@ -376,6 +376,28 @@ pub(super) async fn clause_spellings(
     Ok(code_case::respell(&codes, &stored))
 }
 
+/// Those of `codes` that the code system `system_id` stores in another case
+/// than written, as they are written in `codes`. Empty for a case sensitive
+/// code system. For codes that were looked for as written and not found; one
+/// statement whatever the number of codes.
+pub(super) async fn written_in_another_case(
+    client: &tokio_postgres::Client,
+    flags: &CaseFlags,
+    system_id: &str,
+    codes: &[&str],
+) -> Result<Vec<String>, HtsError> {
+    let codes: Vec<&str> = codes
+        .iter()
+        .copied()
+        .filter(|code| code_case::can_differ_by_case(code))
+        .collect();
+    if codes.is_empty() || !is_case_insensitive(client, Some(flags), system_id).await {
+        return Ok(Vec::new());
+    }
+    let stored = stored_codes_like(client, system_id, &codes, false).await?;
+    Ok(code_case::respell(&codes, &stored).into_keys().collect())
+}
+
 /// The stored spellings of those of `codes` that the code system `system_id`
 /// stores in another case than written. Empty for a case sensitive one.
 pub(super) async fn system_spellings(

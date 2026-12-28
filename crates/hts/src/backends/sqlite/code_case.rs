@@ -299,6 +299,27 @@ pub(super) fn stored_spelling_in_url(conn: &Connection, url: &str, code: &str) -
         .find_map(|id| spelling_of(conn, id, code).ok().flatten())
 }
 
+/// Those of `codes` that the code system `system_id` stores in another case
+/// than written, as they are written in `codes`. Empty for a case sensitive
+/// code system. For codes that were looked for as written and not found;
+/// the same two index probes whatever the number of codes.
+pub(super) fn written_in_another_case(
+    conn: &Connection,
+    system_id: &str,
+    codes: &[&str],
+) -> Result<Vec<String>, HtsError> {
+    let codes: Vec<&str> = codes
+        .iter()
+        .copied()
+        .filter(|code| code_case::can_differ_by_case(code))
+        .collect();
+    if codes.is_empty() || !is_case_insensitive(conn, system_id) {
+        return Ok(Vec::new());
+    }
+    let stored = stored_codes_like(conn, system_id, &codes, false)?;
+    Ok(code_case::respell(&codes, &stored).into_keys().collect())
+}
+
 /// The stored spellings of the codes a compose writes in another case than
 /// the code system stores them, per code system version. Empty when there is
 /// nothing to rewrite, which is the usual answer and is reached without a

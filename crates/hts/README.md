@@ -484,6 +484,10 @@ as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 | `include` and `exclude` entries of an inline ValueSet, its contained ValueSets included | 1000 | `valueSet` and `tx-resource` parameters, VCL expressions |
 | `valueSet[]` references of one such entry | 64 | the same |
 | Code systems looked up to infer the system of a code | 64 | `ValueSet/$validate-code` with `inferSystem=true` and no `system`, over the value set and the value sets it imports, stored ones included. Code systems the request supplies are not counted |
+| Codes of a value set definition that are checked against their code system | 5,000, in 16 code system versions; 10 are reported | `ValueSet/$expand`, `ValueSet/$validate-code`. Not a refusal: the rest is not checked, so an unknown code beyond it is not reported. The codes of a code system are looked up together, in any case when it is not case sensitive; a code that lookup does not find is confirmed on its own (a code system with a grammar, such as UCUM, accepts codes it does not list), and the check ends after 20 such confirmations. A code system with more than 16 reserved code spaces is not checked |
+| `valueset-expansion-parameter` extensions of one compose, and supplements it asks for with `useSupplement` | 64, and 32 | `ValueSet/$expand`, `ValueSet/$validate-code`. Not a refusal: the rest are ignored. The `valueset-supplement` extensions of a value set are all honoured |
+| Codes whose designations are read for a text `filter` in a language that is not the code system's own | 10,000, or `HTS_MAX_EXPANSION_SIZE` if that is less | `ValueSet/$expand`. Not a refusal: a larger value set is searched in the code system's own language |
+| Imported value sets read to find the supplements they ask for | 16, four levels deep; 32 supplements | `ValueSet/$expand`, `ValueSet/$validate-code`, for a value set that imports others. Not a refusal: a supplement that only an import beyond it asks for is not used |
 | Size of the expansion written | 64 MiB | `ValueSet/$expand`, whether it is computed or taken from the expansion a ValueSet carries. Measured as compact JSON |
 | Matches | 1000 per request | `ConceptMap/$translate`, after the maps of weaker authority are left out and before the target scope is applied. Pass `url` or `targetSystem` to narrow the request; a target scope does not |
 | Mappings read | 50,000 per code | `ConceptMap/$translate`, before the maps of weaker authority are left out. Pass `url` to narrow the request; `targetSystem` does not |
@@ -1230,7 +1234,12 @@ displays and properties to the concepts of the code system named in its
 supplement in two cases:
 
 - **It is referenced**: by a `useSupplement` parameter of the request, or by
-  the `valueset-supplement` extension of the value set. A referenced supplement
+  the `valueset-supplement` extension of the value set, or by a `useSupplement`
+  expansion parameter on its compose. A supplement that a value set it
+  imports asks for is used when every include of the supplemented code
+  system comes through a value set that asks for it, and not otherwise:
+  displays are per code, so anything less would give them to codes the value
+  set has by its own includes. A referenced supplement
   that is not stored, or that supplements another code system, fails the
   request with a 404 `not-found` OperationOutcome that names it.
 - **It is global**: it carries the
@@ -1412,6 +1421,71 @@ declares each property the expansion returns, with the `uri` of the
 CodeSystem's declaration; a requested property the code system does not have
 is not declared, and an expansion that returns no property has no
 `expansion.property`.
+
+#### Codes the code system does not have
+
+A compose can list a code (`include[].concept[].code`), or select by the
+hierarchy of a code (`is-a`, `is-not-a`, `descendent-of`, `child-of`,
+`generalizes` or `descendent-leaf` on `concept`), that the code system does not
+have. Such a value set is still expanded, with **200**: the code adds nothing,
+and the expansion says so. `expansion.extension` carries an
+[`expansion-issue`](http://hl7.org/fhir/StructureDefinition/expansion-issue)
+that refers to a contained `OperationOutcome` with one `warning` for each such
+code (`code-invalid`, tx-issue-type `invalid-code`, message id
+`VALUESET_EXPANSION_INCLUDE_UNKNOWN_CODE` for a listed code and
+`VALUESET_EXPANSION_FILTER_UNKNOWN_CODE` for the value of a filter). An
+`is-not-a` on a code the code system does not have selects nothing, as `is-a`
+does.
+
+`ValueSet/$validate-code` of a code that is not in such a value set answers
+`result=false` as for any code that is not in it, with one more `error` issue
+(`invalid`, tx-issue-type `vs-invalid`, message id
+`VALUESET_INVALID_FOR_VALIDATION`) that names the codes. This is for a value
+set named by `url`; an inline `valueSet` is not checked.
+
+A code in a code space the code system reserves (`codesystem-reservedCodeSpace`)
+is not reported. The check is bounded, see [request limits](#request-limits).
+
+#### Expansion parameters on the compose
+
+A value set can declare expansion parameters on its `compose` with the
+[`valueset-expansion-parameter`](http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter)
+extension (a `name` and a `value`). They stand in for request parameters the
+caller did not give:
+
+- `system-version` (`url|version`) is the version of that code system for an
+  include that names none. A `system-version` or `force-system-version` of the
+  request for the same code system wins. It is echoed in
+  `expansion.parameter`, as a `valueUri`, only when it decided the version of
+  an include. On `$expand`.
+- `versionsMatch` set to `true` makes every exclude apply whatever the version
+  of the code system it names, a listed code included; `false` keeps an
+  exclude to its version. On `$expand` and `ValueSet/$validate-code`.
+- `useSupplement` names a supplement the value set needs, as the
+  `valueset-supplement` extension does (see
+  [CodeSystem supplements](#codesystem-supplements)): it is used and reported
+  as `used-supplement`, not echoed as `useSupplement`, and one that is not
+  stored fails the request with 404. On `$expand` and
+  `ValueSet/$validate-code`.
+
+At most 64 such extensions of one compose are read.
+
+#### Text `filter` in the language asked for
+
+A text `filter` is matched against the code and the display of the code
+system. When the request asks for a language (`displayLanguage` or
+`Accept-Language`) that the codes of the value set have designations in, and
+that is not the code system's own language, the filter is matched against the
+designations in that language instead, those of the supplements in use
+included; a supplement that made a match is reported as `used-supplement`.
+The first language of the request that the codes have is the one searched.
+
+The matches are then returned as a flat list, and `expansion.total` counts
+them. A request that asks for a tree (`hierarchical=true` or
+`excludeNested=false`) is matched in the
+code system's own language, as is a value set with more codes than
+`HTS_MAX_EXPANSION_SIZE` or 10,000, whichever is less: searching another
+language reads the whole value set and the designations of its codes.
 
 #### Filters on `notSelectable`, `status`, `inactive` and `deprecated`
 

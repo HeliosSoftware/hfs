@@ -932,6 +932,647 @@ async fn assert_infer_system_lookups_are_bounded(app: App) {
     assert!(issues(&outcome)[0].4.contains(&unknown(7)), "{outcome}");
 }
 
+// ── value sets that refer to codes their code system does not have ──────────
+
+/// `(message id, severity, issue code, tx-issue-type, text)` of the issues
+/// an expansion points to with `expansion-issue`.
+fn expansion_issues(response: &Value) -> Vec<(String, String, String, String, String)> {
+    let references: Vec<&str> = response["expansion"]["extension"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["url"] == "http://hl7.org/fhir/StructureDefinition/expansion-issue")
+        .filter_map(|e| e["valueReference"]["reference"].as_str())
+        .collect();
+    response["contained"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            let id = format!("#{}", c["id"].as_str().unwrap_or_default());
+            references.contains(&id.as_str())
+        })
+        .flat_map(issues)
+        .collect()
+}
+
+fn expanded_codes(response: &Value) -> Vec<&str> {
+    response["expansion"]["contains"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["code"].as_str())
+        .collect()
+}
+
+/// A value set that lists a code, or filters on the hierarchy of a code,
+/// that its code system does not have is still expanded: the code adds
+/// nothing, and an `expansion-issue` warning names it. Validating against it
+/// says that the value set is not valid when the code is not in it.
+async fn assert_unknown_codes_in_a_definition_are_reported(app: App) {
+    let system = "http://example.org/4132/invalid/cs";
+    let listed = "http://example.org/4132/invalid/listed";
+    let is_a = "http://example.org/4132/invalid/is-a";
+    let is_not_a = "http://example.org/4132/invalid/is-not-a";
+    let sound = "http://example.org/4132/invalid/sound";
+    let filtering = |url: &str, op: &str, value: &str| {
+        json!({
+            "resourceType": "ValueSet",
+            "url": url,
+            "version": "1.0.0",
+            "status": "active",
+            "compose": {"include": [
+                {"system": system, "concept": [{"code": "a"}]},
+                {"system": system, "filter": [{"property": "concept", "op": op, "value": value}]},
+            ]},
+        })
+    };
+    app.import(bundle(&[
+        code_system(
+            system,
+            "1",
+            json!([
+                {"code": "a", "display": "A"},
+                {"code": "b", "display": "B", "concept": [{"code": "b1", "display": "B1"}]}
+            ]),
+        ),
+        enumerating(listed, system, &["a", "nope"]),
+        filtering(is_a, "is-a", "nope"),
+        filtering(is_not_a, "is-not-a", "nope"),
+        filtering(sound, "is-not-a", "b"),
+    ]))
+    .await;
+    let expand = |url: &'static str| {
+        app.post_ok(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": url}])),
+        )
+    };
+
+    // Expansion: the codes that exist, and a warning for the one that does not.
+    for (url, id) in [
+        (listed, "VALUESET_EXPANSION_INCLUDE_UNKNOWN_CODE"),
+        (is_a, "VALUESET_EXPANSION_FILTER_UNKNOWN_CODE"),
+        (is_not_a, "VALUESET_EXPANSION_FILTER_UNKNOWN_CODE"),
+    ] {
+        let response = expand(url).await;
+        assert_eq!(expanded_codes(&response), ["a"], "{url}: {response}");
+        let found = expansion_issues(&response);
+        assert_eq!(found.len(), 1, "{url}: {response}");
+        let (message_id, severity, code, kind, text) = &found[0];
+        assert_eq!(
+            (
+                message_id.as_str(),
+                severity.as_str(),
+                code.as_str(),
+                kind.as_str()
+            ),
+            (id, "warning", "code-invalid", "invalid-code"),
+            "{url}: {response}"
+        );
+        assert!(text.contains("'nope'") && text.contains(system), "{text}");
+    }
+    // A definition whose codes all exist says nothing.
+    let response = expand(sound).await;
+    assert_eq!(expanded_codes(&response), ["a"], "{response}");
+    assert!(expansion_issues(&response).is_empty(), "{response}");
+    assert!(response.get("contained").is_none(), "{response}");
+
+    // Validation: a code that is not in such a value set.
+    let validate = |url: &'static str, code: &'static str| {
+        app.post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": url},
+                {"name": "system", "valueUri": system},
+                {"name": "code", "valueCode": code}
+            ])),
+        )
+    };
+    for (url, code, ids) in [
+        (
+            listed,
+            "nope",
+            vec![
+                "None_of_the_provided_codes_are_in_the_value_set_one",
+                "Unknown_Code_in_Version",
+                "VALUESET_INVALID_FOR_VALIDATION",
+            ],
+        ),
+        (
+            is_a,
+            "other",
+            vec![
+                "None_of_the_provided_codes_are_in_the_value_set_one",
+                "Unknown_Code_in_Version",
+                "VALUESET_INVALID_FOR_VALIDATION",
+            ],
+        ),
+        // `is-not-a` an unknown code selects nothing, so `b` is not in it.
+        (
+            is_not_a,
+            "b",
+            vec![
+                "None_of_the_provided_codes_are_in_the_value_set_one",
+                "VALUESET_INVALID_FOR_VALIDATION",
+            ],
+        ),
+    ] {
+        let response = validate(url, code).await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(false)),
+            "{url}: {response}"
+        );
+        let found = validation_issues(&response);
+        let found_ids: Vec<&str> = found.iter().map(|i| i.0.as_str()).collect();
+        assert_eq!(found_ids, ids, "{url}: {response}");
+        let invalid = found.last().expect("an issue");
+        assert_eq!(
+            (invalid.1.as_str(), invalid.2.as_str(), invalid.3.as_str()),
+            ("error", "invalid", "vs-invalid"),
+            "{url}: {response}"
+        );
+        assert!(
+            invalid.4.contains(url) && invalid.4.contains("'nope'"),
+            "{url}: {response}"
+        );
+        let message = value(&response, "message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(message.contains(&invalid.4), "{url}: {response}");
+    }
+    // A code that is in the value set is valid, and nothing is said.
+    let response = validate(listed, "a").await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    assert!(validation_issues(&response).is_empty(), "{response}");
+    // A code that is not in a sound value set gets no such issue.
+    let response = validate(sound, "b1").await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    let found = validation_issues(&response);
+    let found_ids: Vec<&str> = found.iter().map(|i| i.0.as_str()).collect();
+    assert_eq!(
+        found_ids,
+        ["None_of_the_provided_codes_are_in_the_value_set_one"],
+        "{response}"
+    );
+}
+
+/// The unknown-code check looks the codes of a code system up together, in
+/// whatever case they are written, and confirms one by one only what that
+/// does not find: at most 20 codes, after which it ends.
+async fn assert_unknown_code_confirmations_are_bounded(app: App) {
+    // Codes written in another case than a code system that is not case
+    // sensitive are found by the lookup: none of them is confirmed, so the
+    // unknown code after 30 of them is still reached.
+    let folding = "http://example.org/4132/confirm/cs";
+    let other_case = "http://example.org/4132/confirm/other-case";
+    let mut insensitive = code_system(
+        folding,
+        "1",
+        Value::Array(
+            (0..30)
+                .map(|n| json!({"code": format!("CODE{n}")}))
+                .collect(),
+        ),
+    );
+    insensitive["caseSensitive"] = json!(false);
+    let written: Vec<String> = (0..30).map(|n| format!("code{n}")).collect();
+    let mut listed: Vec<&str> = written.iter().map(String::as_str).collect();
+    listed.push("nope");
+
+    // A code system with a grammar accepts codes it does not list, and those
+    // are confirmed one by one. UCUM stores its atoms; a unit composed of
+    // them is valid without being listed.
+    let ucum = "http://unitsofmeasure.org";
+    let units: Vec<String> = ["m", "k", "u", "n", "d", "c"]
+        .iter()
+        .flat_map(|mass| ["m", "d", "u", "n", "c"].map(|volume| format!("{mass}g/{volume}L")))
+        .collect();
+    let within = "http://example.org/4132/confirm/within";
+    let beyond = "http://example.org/4132/confirm/beyond";
+    let composed = |url: &str, valid: usize| {
+        let mut codes: Vec<&str> = units.iter().take(valid).map(String::as_str).collect();
+        codes.push("no such unit");
+        let mut value_set = enumerating(url, ucum, &codes);
+        value_set["compose"]["include"][0]["version"] = json!("4132");
+        value_set
+    };
+    app.import(bundle(&[
+        insensitive,
+        enumerating(other_case, folding, &listed),
+        code_system(ucum, "4132", json!([{"code": "g"}, {"code": "L"}])),
+        composed(within, 19),
+        composed(beyond, 20),
+    ]))
+    .await;
+    let expand = |url: &'static str| {
+        app.post_ok(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": url}])),
+        )
+    };
+    let unknown = |response: &Value| -> Vec<String> {
+        expansion_issues(response)
+            .into_iter()
+            .map(|(_, _, _, _, text)| text)
+            .collect()
+    };
+
+    let found = unknown(&expand(other_case).await);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("'nope'"), "{found:?}");
+
+    // 19 valid units and the unknown one: 20 confirmations, the last finds it.
+    let found = unknown(&expand(within).await);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("'no such unit'"), "{found:?}");
+    // 20 valid units use the confirmations up: the 21st code is not looked at.
+    assert_eq!(unknown(&expand(beyond).await), Vec::<String>::new());
+}
+
+// ── text filter, in the language asked for ───────────────────────────────────
+
+fn expansion_parameters<'a>(response: &'a Value, name: &str) -> Vec<&'a Value> {
+    response["expansion"]["parameter"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["name"] == name)
+        .filter_map(|p| {
+            p.as_object()?
+                .iter()
+                .find(|(key, _)| key.starts_with("value"))
+                .map(|(_, value)| value)
+        })
+        .collect()
+}
+
+/// A text filter is matched against the designations in the language the
+/// request asks for, where the codes have that language, and against the
+/// designations of the supplements in use; with no language asked for, in
+/// the code system's own language.
+async fn assert_text_filter_searches_the_language_asked_for(app: App) {
+    let system = "http://example.org/4132/search/cs";
+    let all = "http://example.org/4132/search/all";
+    let listed = "http://example.org/4132/search/listed";
+    let below = "http://example.org/4132/search/below";
+    let french = "http://example.org/4132/search/fr";
+    let mut concepts = code_system(
+        system,
+        "1",
+        json!([
+            {"code": "sum", "display": "Summary",
+             "designation": [{"language": "de", "value": "Zusammenfassung"}]},
+            {"code": "exch", "display": "Data Exchange",
+             "designation": [{"language": "de", "value": "Datenaustausch"}],
+             "concept": [{"code": "exch1", "display": "Data Exchange One"}]},
+            {"code": "list", "display": "Subject List"}
+        ]),
+    );
+    concepts["language"] = json!("en");
+    concepts["hierarchyMeaning"] = json!("is-a");
+    app.import(bundle(&[
+        concepts,
+        json!({"resourceType": "CodeSystem", "url": french, "version": "1",
+               "status": "active", "content": "supplement", "supplements": system,
+               "concept": [{"code": "sum",
+                            "designation": [{"language": "fr", "value": "Sommaire"}]}]}),
+        json!({"resourceType": "ValueSet", "url": all, "version": "1", "status": "active",
+               "compose": {"include": [{"system": system}]}}),
+        enumerating(listed, system, &["sum", "exch"]),
+        json!({"resourceType": "ValueSet", "url": below, "version": "1", "status": "active",
+               "compose": {"include": [{"system": system, "filter": [
+                   {"property": "concept", "op": "is-a", "value": "exch"}]}]}}),
+    ]))
+    .await;
+    let search = |url: &'static str, text: &'static str, extra: Value| {
+        let mut entries = vec![
+            json!({"name": "url", "valueUri": url}),
+            json!({"name": "filter", "valueString": text}),
+        ];
+        entries.extend(extra.as_array().expect("array").iter().cloned());
+        app.post_ok("/ValueSet/$expand", parameters(Value::Array(entries)))
+    };
+    let german = || json!([{"name": "displayLanguage", "valueCode": "de"}]);
+
+    // The German designation matches when German is asked for, in a value
+    // set of the whole code system, one that lists the code and one with a
+    // filter; the display shown is the German one.
+    for (url, text, code, display) in [
+        (all, "zusammenfassung", "sum", "Zusammenfassung"),
+        (listed, "datenaustausch", "exch", "Datenaustausch"),
+        (below, "datenaustausch", "exch", "Datenaustausch"),
+    ] {
+        let response = search(url, text, german()).await;
+        assert_eq!(expanded_codes(&response), [code], "{url}: {response}");
+        assert_eq!(
+            response["expansion"]["contains"][0]["display"], display,
+            "{url}: {response}"
+        );
+        assert_eq!(response["expansion"]["total"], 1, "{url}: {response}");
+    }
+    // Not when no language is asked for, nor when English is.
+    for extra in [
+        json!([]),
+        json!([{"name": "displayLanguage", "valueCode": "en"}]),
+    ] {
+        let response = search(all, "zusammenfassung", extra).await;
+        assert!(expanded_codes(&response).is_empty(), "{response}");
+    }
+    // German is searched, so the English display is not.
+    let response = search(all, "subject", german()).await;
+    assert!(expanded_codes(&response).is_empty(), "{response}");
+    let response = search(all, "subject", json!([])).await;
+    assert_eq!(expanded_codes(&response), ["list"], "{response}");
+    // A language no code has: the code system's own is searched.
+    let dutch = json!([{"name": "displayLanguage", "valueCode": "nl"}]);
+    let response = search(all, "subject", dutch).await;
+    assert_eq!(expanded_codes(&response), ["list"], "{response}");
+
+    // The designations of a supplement in use are searched in its language.
+    let with_supplement = |language: Option<&str>| {
+        let mut extra = vec![json!({"name": "useSupplement", "valueCanonical": french})];
+        extra.extend(language.map(|l| json!({"name": "displayLanguage", "valueCode": l})));
+        Value::Array(extra)
+    };
+    let response = search(all, "sommaire", with_supplement(Some("fr"))).await;
+    assert_eq!(expanded_codes(&response), ["sum"], "{response}");
+    assert_eq!(
+        expansion_parameters(&response, "used-supplement"),
+        [&json!(format!("{french}|1"))],
+        "{response}"
+    );
+    let response = search(all, "sommaire", with_supplement(None)).await;
+    assert!(expanded_codes(&response).is_empty(), "{response}");
+    // Without the supplement there is no French to search.
+    let response = search(
+        all,
+        "sommaire",
+        json!([{"name": "displayLanguage", "valueCode": "fr"}]),
+    )
+    .await;
+    assert!(expanded_codes(&response).is_empty(), "{response}");
+
+    // The matches are counted and paged as an expansion is.
+    let response = search(
+        all,
+        "a",
+        json!([{"name": "displayLanguage", "valueCode": "de"},
+               {"name": "count", "valueInteger": 1}, {"name": "offset", "valueInteger": 1}]),
+    )
+    .await;
+    assert_eq!(expanded_codes(&response), ["exch"], "{response}");
+    assert_eq!(response["expansion"]["total"], 2, "{response}");
+}
+
+// ── expansion parameters a value set declares on its compose ────────────────
+
+fn compose_parameter(name: &str, key: &str, value: Value) -> Value {
+    json!({"url": "http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter",
+           "extension": [{"url": "name", "valueCode": name}, {"url": "value", key: value}]})
+}
+
+/// `system-version`, `versionsMatch` and `useSupplement` declared on a
+/// compose apply to `$expand` and to `$validate-code` of that value set.
+async fn assert_compose_expansion_parameters_apply(app: App) {
+    let system = "http://example.org/4132/compose/cs";
+    let dutch = "http://example.org/4132/compose/nl";
+    let defaulted = "http://example.org/4132/compose/defaulted";
+    let merged = "http://example.org/4132/compose/merged";
+    let unmerged = "http://example.org/4132/compose/unmerged";
+    let supplemented = "http://example.org/4132/compose/supplemented";
+    let plain = "http://example.org/4132/compose/plain";
+    let value_set = |url: &str, compose: Value| {
+        json!({"resourceType": "ValueSet", "url": url, "version": "1", "status": "active",
+               "compose": compose})
+    };
+    let both_versions = json!([
+        {"system": system, "version": "1.0.0"},
+        {"system": system, "version": "2.0.0"}
+    ]);
+    let excluding = json!([{"system": system, "version": "1.0.0", "concept": [{"code": "b"}]}]);
+    app.import(bundle(&[
+        code_system(
+            system,
+            "1.0.0",
+            json!([{"code": "a", "display": "A"}, {"code": "b", "display": "B"},
+                   {"code": "c", "display": "C"}]),
+        ),
+        code_system(
+            system,
+            "2.0.0",
+            json!([{"code": "a", "display": "A"}, {"code": "b", "display": "B two"},
+                   {"code": "d", "display": "D"}]),
+        ),
+        json!({"resourceType": "CodeSystem", "url": dutch, "version": "1",
+               "status": "active", "content": "supplement", "supplements": system,
+               "concept": [{"code": "a",
+                            "designation": [{"language": "nl", "value": "Aa"}]}]}),
+        value_set(
+            defaulted,
+            json!({"extension": [compose_parameter(
+                       "system-version", "valueCanonical", json!(format!("{system}|1.0.0")))],
+                   "include": [{"system": system}]}),
+        ),
+        value_set(
+            merged,
+            json!({"extension": [compose_parameter("versionsMatch", "valueString", json!("true"))],
+                   "include": both_versions, "exclude": excluding}),
+        ),
+        value_set(unmerged, json!({"include": both_versions, "exclude": excluding})),
+        value_set(
+            supplemented,
+            json!({"extension": [compose_parameter("useSupplement", "valueCanonical", json!(dutch))],
+                   "include": [{"system": system, "version": "2.0.0"}]}),
+        ),
+        value_set(plain, json!({"include": [{"system": system, "version": "2.0.0"}]})),
+    ]))
+    .await;
+    let expand = |url: &'static str, extra: Value| {
+        let mut entries = vec![json!({"name": "url", "valueUri": url})];
+        entries.extend(extra.as_array().expect("array").iter().cloned());
+        app.post_ok("/ValueSet/$expand", parameters(Value::Array(entries)))
+    };
+    let validate = |url: &'static str, coding: Value| {
+        app.post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": url},
+                {"name": "coding", "valueCoding": coding}
+            ])),
+        )
+    };
+
+    // system-version: the value set's default decides the version of an
+    // include that names none, and is echoed; the request's own wins.
+    let response = expand(defaulted, json!([])).await;
+    assert_eq!(expanded_codes(&response), ["a", "b", "c"], "{response}");
+    assert_eq!(
+        expansion_parameters(&response, "used-codesystem"),
+        [&json!(format!("{system}|1.0.0"))],
+        "{response}"
+    );
+    assert_eq!(
+        response["expansion"]["parameter"]
+            .as_array()
+            .expect("parameters")
+            .iter()
+            .find(|p| p["name"] == "system-version"),
+        Some(&json!({"name": "system-version", "valueUri": format!("{system}|1.0.0")})),
+        "{response}"
+    );
+    let response = expand(
+        defaulted,
+        json!([{"name": "system-version", "valueUri": format!("{system}|2.0.0")}]),
+    )
+    .await;
+    assert_eq!(expanded_codes(&response), ["a", "b", "d"], "{response}");
+
+    // versionsMatch=true: the exclusion of `b` from version 1 takes it out
+    // of version 2 too, in the expansion and in validation. Without it the
+    // exclusion is of that version only.
+    let response = expand(merged, json!([])).await;
+    assert!(!expanded_codes(&response).contains(&"b"), "{response}");
+    let response = validate(merged, json!({"system": system, "code": "b"})).await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    let response = expand(unmerged, json!([])).await;
+    assert!(expanded_codes(&response).contains(&"b"), "{response}");
+    let response = validate(unmerged, json!({"system": system, "code": "b"})).await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+
+    // useSupplement: the supplement is used, so its display is a valid one
+    // and the expansion reports it.
+    let dutch_display = json!({"system": system, "code": "a", "display": "Aa"});
+    let response = validate(supplemented, dutch_display.clone()).await;
+    assert_eq!(value(&response, "result"), Some(&json!(true)), "{response}");
+    let response = validate(plain, dutch_display).await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+    let in_dutch = || json!([{"name": "displayLanguage", "valueCode": "nl"}]);
+    let response = expand(supplemented, in_dutch()).await;
+    assert_eq!(
+        response["expansion"]["contains"][0]["display"], "Aa",
+        "{response}"
+    );
+    assert_eq!(
+        expansion_parameters(&response, "used-supplement"),
+        [&json!(format!("{dutch}|1"))],
+        "{response}"
+    );
+    assert!(
+        expansion_parameters(&response, "useSupplement").is_empty(),
+        "{response}"
+    );
+    let response = expand(plain, in_dutch()).await;
+    assert_eq!(
+        response["expansion"]["contains"][0]["display"], "A",
+        "{response}"
+    );
+}
+
+// ── supplements that imported value sets ask for ─────────────────────────────
+
+/// A supplement an imported value set asks for applies to a value set that
+/// has the codes of the supplemented code system only through that import,
+/// and not to one that also includes the code system itself.
+async fn assert_supplements_apply_through_imports(app: App) {
+    let system = "http://example.org/4132/scope/cs";
+    let dutch = "http://example.org/4132/scope/nl";
+    let asking = "http://example.org/4132/scope/asking";
+    let only_imports = "http://example.org/4132/scope/only-imports";
+    let two_levels = "http://example.org/4132/scope/two-levels";
+    let also_direct = "http://example.org/4132/scope/also-direct";
+    let value_set = |url: &str, include: Value| {
+        json!({"resourceType": "ValueSet", "url": url, "version": "1", "status": "active",
+               "compose": {"include": include}})
+    };
+    let mut asks = value_set(asking, json!([{"system": system}]));
+    asks["extension"] = json!([{
+        "url": "http://hl7.org/fhir/StructureDefinition/valueset-supplement",
+        "valueCanonical": dutch
+    }]);
+    app.import(bundle(&[
+        code_system(system, "1", json!([{"code": "a", "display": "A"}])),
+        json!({"resourceType": "CodeSystem", "url": dutch, "version": "1",
+               "status": "active", "content": "supplement", "supplements": system,
+               "concept": [{"code": "a",
+                            "designation": [{"language": "nl", "value": "Aa"}]}]}),
+        asks,
+        value_set(only_imports, json!([{"valueSet": [asking]}])),
+        value_set(two_levels, json!([{"valueSet": [only_imports]}])),
+        value_set(
+            also_direct,
+            json!([{"system": system}, {"valueSet": [asking]}]),
+        ),
+    ]))
+    .await;
+    let expand = |url: &'static str| {
+        app.post_ok(
+            "/ValueSet/$expand",
+            parameters(json!([
+                {"name": "url", "valueUri": url},
+                {"name": "displayLanguage", "valueCode": "nl"}
+            ])),
+        )
+    };
+    let validate = |url: &'static str| {
+        app.post_ok(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": url},
+                {"name": "coding",
+                 "valueCoding": {"system": system, "code": "a", "display": "Aa"}}
+            ])),
+        )
+    };
+    for url in [asking, only_imports, two_levels] {
+        let response = expand(url).await;
+        assert_eq!(
+            response["expansion"]["contains"][0]["display"], "Aa",
+            "{url}: {response}"
+        );
+        assert_eq!(
+            expansion_parameters(&response, "used-supplement"),
+            [&json!(format!("{dutch}|1"))],
+            "{url}: {response}"
+        );
+        let response = validate(url).await;
+        assert_eq!(
+            value(&response, "result"),
+            Some(&json!(true)),
+            "{url}: {response}"
+        );
+    }
+    // Its own include of the code system does not get the supplement.
+    let response = expand(also_direct).await;
+    assert_eq!(
+        response["expansion"]["contains"][0]["display"], "A",
+        "{response}"
+    );
+    assert!(
+        expansion_parameters(&response, "used-supplement").is_empty(),
+        "{response}"
+    );
+    let response = validate(also_direct).await;
+    assert_eq!(
+        value(&response, "result"),
+        Some(&json!(false)),
+        "{response}"
+    );
+}
+
 macro_rules! on_both_stores {
     ($($contract:ident => $sqlite:ident, $postgres:ident;)*) => {$(
         #[cfg(feature = "sqlite")]
@@ -958,4 +1599,9 @@ on_both_stores! {
     assert_draft_is_relative_to_the_value_set => draft_is_relative_to_the_value_set_sqlite, draft_is_relative_to_the_value_set_postgres;
     assert_unknown_system_is_not_guessed_around => unknown_system_is_not_guessed_around_sqlite, unknown_system_is_not_guessed_around_postgres;
     assert_infer_system_lookups_are_bounded => infer_system_lookups_are_bounded_sqlite, infer_system_lookups_are_bounded_postgres;
+    assert_unknown_codes_in_a_definition_are_reported => unknown_codes_in_a_definition_are_reported_sqlite, unknown_codes_in_a_definition_are_reported_postgres;
+    assert_unknown_code_confirmations_are_bounded => unknown_code_confirmations_are_bounded_sqlite, unknown_code_confirmations_are_bounded_postgres;
+    assert_text_filter_searches_the_language_asked_for => text_filter_searches_the_language_asked_for_sqlite, text_filter_searches_the_language_asked_for_postgres;
+    assert_compose_expansion_parameters_apply => compose_expansion_parameters_apply_sqlite, compose_expansion_parameters_apply_postgres;
+    assert_supplements_apply_through_imports => supplements_apply_through_imports_sqlite, supplements_apply_through_imports_postgres;
 }
