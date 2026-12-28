@@ -47,6 +47,7 @@ use super::params::{
     parse_query_string, property_value_part, query_params_to_fhir_params,
     split_versioned_canonical,
 };
+use super::reserved_code_space;
 
 /// Parameters `$lookup` reads. A request carrying any other name is answered
 /// without the handler caches, so a parameter the operation ignores cannot
@@ -331,8 +332,43 @@ async fn process_lookup_inner<B: TerminologyBackend>(
         }
     }
     let display_language = req.display_language.clone();
+    // What is needed to answer for a code the code system does not define
+    // and reserves a code space for. A lookup as of a `date` is about what
+    // the code system defined then.
+    let reserved_lookup = req.date.is_none().then(|| {
+        let version = match instance {
+            Some(selected) => selected.version.clone(),
+            None => req.version.clone(),
+        };
+        (version, req.properties.clone())
+    });
 
-    let mut resp = state.backend().lookup(&ctx, req).await?;
+    let mut resp = match state.backend().lookup(&ctx, req).await {
+        Ok(resp) => resp,
+        Err(HtsError::NotFound(message)) => {
+            let Some((version, properties)) = reserved_lookup else {
+                return Err(HtsError::NotFound(message));
+            };
+            // A code in a reserved code space is a code of the code system,
+            // whether or not anything defines it. Only a lookup that found
+            // nothing gets here, and it costs no statement when the code
+            // system reserves no code space.
+            match reserved_code_space::resolve(
+                state.backend(),
+                &ctx,
+                &system,
+                version.as_deref(),
+                &code,
+                &applied_supplements,
+            )
+            .await?
+            {
+                Some(reserved) => reserved_code_space::lookup_response(&reserved, &properties),
+                None => return Err(HtsError::NotFound(message)),
+            }
+        }
+        Err(other) => return Err(other),
+    };
 
     // A supplement whose `supplements` canonical names a version only applies
     // to that version of the code system. The version in use is only known

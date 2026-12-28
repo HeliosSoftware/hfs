@@ -131,6 +131,27 @@ pub trait CodeSystemOperations: Send + Sync {
         Ok(None)
     }
 
+    /// The code spaces the code system `url` reserves for users to define
+    /// their own codes (`codesystem-reservedCodeSpace`), read from the
+    /// version `version`, or from the version the server prefers when none
+    /// is given.
+    ///
+    /// `Ok(None)` when no such code system is stored. Called for a code the
+    /// code system does not define, and by `$expand` for the code systems a
+    /// value set includes, so backends read only the parts of the resource
+    /// that are needed and remember the answer until the next write. The
+    /// default implementation returns `Ok(None)`: a backend that does not
+    /// implement it has no reserved code spaces.
+    async fn reserved_code_spaces(
+        &self,
+        ctx: &TenantContext,
+        url: &str,
+        version: Option<&str>,
+    ) -> Result<Option<std::sync::Arc<super::ReservedCodeSpaces>>, HtsError> {
+        let _ = (ctx, url, version);
+        Ok(None)
+    }
+
     /// Return `true` when the CodeSystem at `url` (optionally pinned to
     /// `version`) declares `hierarchyMeaning = "is-a"` AND actually carries
     /// parent/child edges.

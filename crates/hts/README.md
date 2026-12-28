@@ -490,6 +490,7 @@ as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 | `valueSet[]` references of one such entry | 64 | the same |
 | Code systems looked up to infer the system of a code | 64 | `ValueSet/$validate-code` with `inferSystem=true` and no `system`, over the value set and the value sets it imports, stored ones included. Code systems the request supplies are not counted |
 | Codes of a value set definition that are checked against their code system | 5,000, in 16 code system versions; 10 are reported | `ValueSet/$expand`, `ValueSet/$validate-code`. Not a refusal: the rest is not checked, so an unknown code beyond it is not reported. The codes of a code system are looked up together, in any case when it is not case sensitive; a code that lookup does not find is confirmed on its own (a code system with a grammar, such as UCUM, accepts codes it does not list), and the check ends after 20 such confirmations. A code system with more than 16 reserved code spaces is not checked |
+| Listed codes of code systems that reserve code spaces | 20,000 matched against the spaces; 10,000 in a space | `ValueSet/$expand`: `422` `too-costly`. A code system that reserves nothing does not count. See [reserved code spaces](#reserved-code-spaces) |
 | `valueset-expansion-parameter` extensions of one compose, and supplements it asks for with `useSupplement` | 64, and 32 | `ValueSet/$expand`, `ValueSet/$validate-code`. Not a refusal: the rest are ignored. The `valueset-supplement` extensions of a value set are all honoured |
 | Codes whose designations are read for a text `filter` in a language that is not the code system's own | 10,000, or `HTS_MAX_EXPANSION_SIZE` if that is less | `ValueSet/$expand`. Not a refusal: a larger value set is searched in the code system's own language |
 | Imported value sets read to find the supplements they ask for | 16, four levels deep; 32 supplements | `ValueSet/$expand`, `ValueSet/$validate-code`, for a value set that imports others. Not a refusal: a supplement that only an import beyond it asks for is not used |
@@ -1236,6 +1237,12 @@ the server's default (the newest release it has).
 - A code with no version that is not in the value set is looked up in the
   version the value set takes its codes of that system from, when that is one
   version; `Unknown_Code_in_Version` then names that version.
+- `CodeSystem/$validate-code` of a `code` the code system does not have
+  returns the `version` parameter only when the request named a version
+  (`version`, `systemVersion`, or a `system-version` or
+  `force-system-version` pin for the code system). `version` says which
+  version the code is a code of, and the code is in none; the version that
+  was looked in is in the `Unknown_Code_in_Version` message.
 
 ### CodeSystem supplements
 
@@ -1295,9 +1302,93 @@ A supplement sent with the request as `tx-resource` is used like a stored
 one: its displays, designations, properties and concept extensions (see
 [Code systems sent with a request](#code-systems-sent-with-a-request)).
 
-Not supported: compose filters on a property that only a supplement defines,
-and `extension-codes` supplements (codes in a code system's reserved code
-space).
+Not supported: compose filters on a property that only a supplement defines.
+
+### Reserved code spaces
+
+A code system can reserve part of its code space for users to define their
+own codes, with the
+[`codesystem-reservedCodeSpace`](http://hl7.org/fhir/StructureDefinition/codesystem-reservedCodeSpace)
+extension: its `reservedCodeSpace` part is a regular expression, and its
+optional `default-display` part a display for the codes that match. A code is
+in the space when the expression matches all of it (`X.+` reserves `X1`, not
+`X` and not `AX1`), in any case when the code system is not case sensitive.
+
+A code in a reserved code space is a valid code of the code system, whether
+or not anything defines it:
+
+- **Display.** A supplement in use may define the code (a concept with a
+  `display`); such supplements usually have `content=supplement` and the
+  type `extension-codes`. The display is that of a global supplement if one
+  defines the code, else that of a referenced supplement, else the
+  `default-display` of the space, or `User-assigned` when the space has none.
+- **`$lookup`** returns the code (200, where a code the code system does not
+  define is a 404) with that display, `inactive = false`, and the
+  designations of the supplements in use. Not with `date`: a lookup as of a
+  date is about what the code system defined then.
+- **`$validate-code`** answers `result=true`. What a `display` that differs
+  amounts to depends on what defines the code:
+
+  | The code is defined by | A different display is |
+  |------------------------|------------------------|
+  | nothing (default display, a placeholder) | accepted; an `information` issue `Display_Name_Not_Fixed_use_Supplement` says it was not checked |
+  | a referenced supplement | a `warning`, `result=true` |
+  | a global supplement | an `error`, `result=false` (a `warning` with `lenient-display-validation`) |
+
+- **In a value set**, the code is a member of an include of all of its code
+  system and of an include that lists it, also through imported value sets,
+  less what an `exclude` takes away the same way. A filter never selects a
+  reserved code, not even `concept in`: the code has no properties and no
+  place in a hierarchy. A reserved code that is not in the value set is
+  reported as not in the value set, and no longer as an unknown code.
+- **`$expand`** lists the reserved codes the value set lists, after the codes
+  the code system defines (they count in `total`, and `offset`/`count` page
+  over them; the text `filter` looks at their code and display). When the
+  value set holds reserved codes it does not list (an include of all of the
+  code system), the expansion cannot be complete and carries the
+  `valueset-unclosed` extension with a `valueset-unclosed-reason`. A value
+  set that only uses filters is closed. A page (`offset`/`count`) holds the
+  same codes, in the same order and with the same `total`, as that part of
+  the whole expansion: a value set that lists codes of a code system with
+  reserved code spaces is not paged by the short cut for value sets that
+  only list codes, so a listed code that is neither defined nor reserved is
+  left out of a page as it is left out of the whole expansion. The same
+  holds with a text `filter`, on both stores.
+
+Limits: a code system has at most 16 code spaces, an expression is at most
+512 characters (and must compile within the size limit of the linear-time
+`regex` engine, so no look-around or back-references), and a code longer than
+128 bytes is in no space. With these limits, matching one code against the
+16 most expensive spaces that can be written takes about a millisecond
+(0.6 ms measured). What bounds a request is the number of codes it matches:
+the unknown-code check looks at 5,000 codes of a value set definition, and
+`$expand` matches at most 20,000 listed codes of code systems that reserve
+code spaces, in a space or not, and refuses a value set that lists more
+(422 `too-costly`). That is about 15 s of matching for the worst spaces and
+codes that can be stored; with ordinary expressions it is milliseconds.
+Matching also stops within 16 codes once the request has timed out (408) or
+the client has gone. A code system that reserves nothing is matched against
+nothing and has no such limit. A space that cannot be used is ignored
+with a warning in the log; the others still apply. To decide membership the
+definition of the value set is read with the value sets it imports, at most
+32 of them and 16 deep: beyond that, or when an import is missing, a reserved
+code is treated as any code the code system does not define. `$expand`
+refuses (422 `too-costly`) a value set that lists more than 10,000 codes in
+reserved code spaces.
+
+A reserved code space is a statement that every code that matches is a valid
+code. A broad expression therefore turns off the detection of unknown codes
+for that code system: with `.*` or `.+` no code of the code system is ever
+reported as unknown, by `$validate-code`, by `$lookup`, or by the check of
+the codes a value set definition lists. Reserve the narrowest space that
+holds the codes users will define (`X.+`, `99[0-9]{3}`).
+
+Not covered: `$subsumes`, `$translate`, and compose filters, for which a
+reserved code is still a code the code system does not define; and a value
+set that is answered from its stored `expansion` (it has the codes its
+expansion lists). `$validate-code` against a value set passed inline
+(`valueSet`) or as a `tx-resource` uses global supplements for a reserved
+code, not the ones the request refers to.
 
 ### Code systems that are not case sensitive
 
@@ -1705,7 +1796,9 @@ Where an exact `$validate-code` answer matters, store the code system.
 
 Not supported for a supplied code system: `$translate` (a ConceptMap target is checked
 against stored code systems only), ECL `constraint` filters, SNOMED CT expressions, the
-cross-version designation fallback of `$lookup`, the `date` parameter, and a `codeSystem`
+cross-version designation fallback of `$lookup`, the `date` parameter, its reserved code
+spaces (the expressions of a `codesystem-reservedCodeSpace` extension in a supplied code
+system are not run: only stored code systems reserve code spaces), and a `codeSystem`
 parameter (only `tx-resource` is read). A compose filter with an operator the server does
 not evaluate for a supplied code system is refused, not silently empty. `$closure` keeps
 its own use of `tx-resource` (see [Concept Hierarchy](#concept-hierarchy)).
