@@ -1225,6 +1225,12 @@ the server's default (the newest release it has).
 - A code with no version that is not in the value set is looked up in the
   version the value set takes its codes of that system from, when that is one
   version; `Unknown_Code_in_Version` then names that version.
+- `CodeSystem/$validate-code` of a `code` the code system does not have
+  returns the `version` parameter only when the request named a version
+  (`version`, `systemVersion`, or a `system-version` or
+  `force-system-version` pin for the code system). `version` says which
+  version the code is a code of, and the code is in none; the version that
+  was looked in is in the `Unknown_Code_in_Version` message.
 
 ### CodeSystem supplements
 
@@ -1326,18 +1332,35 @@ or not anything defines it:
   value set holds reserved codes it does not list (an include of all of the
   code system), the expansion cannot be complete and carries the
   `valueset-unclosed` extension with a `valueset-unclosed-reason`. A value
-  set that only uses filters is closed.
+  set that only uses filters is closed. A page (`offset`/`count`) holds the
+  same codes, in the same order and with the same `total`, as that part of
+  the whole expansion: a value set that lists codes of a code system with
+  reserved code spaces is not paged by the short cut for value sets that
+  only list codes, so a listed code that is neither defined nor reserved is
+  left out of a page as it is left out of the whole expansion.
 
 Limits: a code system has at most 16 code spaces, an expression is at most
 512 characters (and must compile within the size limit of the linear-time
 `regex` engine, so no look-around or back-references), and a code longer than
-4096 characters is in no space. A space that cannot be used is ignored with a
-warning in the log; the others still apply. To decide membership the
+128 bytes is in no space. With these limits, matching one code against the
+16 most expensive spaces that can be written takes about a millisecond
+(0.6 ms measured), so the 5,000 codes the unknown-code check looks at cost
+3 s at worst, and `$expand` of a value set that lists 10,000 such codes 9 s;
+matching the codes a value set lists stops within 16 codes once the request
+has timed out (408) or the client has gone. A space that cannot be used is ignored
+with a warning in the log; the others still apply. To decide membership the
 definition of the value set is read with the value sets it imports, at most
 32 of them and 16 deep: beyond that, or when an import is missing, a reserved
 code is treated as any code the code system does not define. `$expand`
 refuses (422 `too-costly`) a value set that lists more than 10,000 codes in
 reserved code spaces.
+
+A reserved code space is a statement that every code that matches is a valid
+code. A broad expression therefore turns off the detection of unknown codes
+for that code system: with `.*` or `.+` no code of the code system is ever
+reported as unknown, by `$validate-code`, by `$lookup`, or by the check of
+the codes a value set definition lists. Reserve the narrowest space that
+holds the codes users will define (`X.+`, `99[0-9]{3}`).
 
 Not covered: `$subsumes`, `$translate`, and compose filters, for which a
 reserved code is still a code the code system does not define; and a value
