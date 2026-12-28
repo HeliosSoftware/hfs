@@ -102,6 +102,31 @@ impl ReservedCodeSpaceCache {
     }
 }
 
+/// The code system versions an enumerated compose lists codes of: the
+/// `(system, version)` of every include that has a `concept` list, each once.
+///
+/// The enumerated fast path of a paged `$expand` builds its page from the
+/// codes as the compose lists them. It must not do that for a code system
+/// that reserves code spaces: which listed codes are in the value set, with
+/// what display and in which order, is then decided by the full expansion,
+/// and a page must be a page of that.
+pub(crate) fn enumerated_systems(compose: &serde_json::Value) -> Vec<(&str, Option<&str>)> {
+    let mut systems: Vec<(&str, Option<&str>)> = Vec::new();
+    for include in compose["include"].as_array().into_iter().flatten() {
+        if include["concept"].as_array().is_none_or(|c| c.is_empty()) {
+            continue;
+        }
+        let Some(system) = include["system"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let key = (system, include["version"].as_str());
+        if !systems.contains(&key) {
+            systems.push(key);
+        }
+    }
+    systems
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

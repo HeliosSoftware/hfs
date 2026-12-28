@@ -167,6 +167,51 @@ pub(super) async fn expansion_flags_for_codes(
     Ok(out)
 }
 
+/// The reserved code spaces of version `version` of the code system `url`
+/// (see [`CodeSystemOperations::reserved_code_spaces`]), read on `client`:
+/// for callers that already hold a connection. Remembered until the next
+/// write.
+pub(super) async fn reserved_code_spaces_on(
+    client: &tokio_postgres::Client,
+    cache: &crate::backends::reserved_code_spaces::ReservedCodeSpaceCache,
+    resolved_cache: &ResolvedMetaCache,
+    url: &str,
+    version: Option<&str>,
+) -> Result<Option<std::sync::Arc<crate::traits::ReservedCodeSpaces>>, HtsError> {
+    if let Some(remembered) = cache.get(url, version) {
+        return Ok(remembered);
+    }
+    // Mirrors the SQLite implementation: the version is chosen as `$lookup`
+    // chooses it, and only the parts that are needed are read.
+    let found = match resolve_code_system_cached(resolved_cache, client, url, version, None).await {
+        Ok((system_id, name, version)) => client
+            .query_opt(
+                "SELECT resource_json->>'language', \
+                        resource_json->'caseSensitive', \
+                        resource_json->'extension' \
+                 FROM code_systems WHERE id = $1",
+                &[&system_id],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+            .map(|row| {
+                let case_sensitive: Option<serde_json::Value> = row.get(1);
+                let extensions: Option<serde_json::Value> = row.get(2);
+                std::sync::Arc::new(crate::traits::ReservedCodeSpaces::from_parts(
+                    version,
+                    Some(name),
+                    row.get(0),
+                    case_sensitive.as_ref().and_then(serde_json::Value::as_bool),
+                    extensions.as_ref(),
+                ))
+            }),
+        Err(HtsError::NotFound(_)) => None,
+        Err(other) => return Err(other),
+    };
+    cache.put(url, version, &found);
+    Ok(found)
+}
+
 #[async_trait]
 impl CodeSystemOperations for PostgresTerminologyBackend {
     async fn lookup(
@@ -1431,40 +1476,14 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .get()
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
-        // Mirrors the SQLite implementation: the version is chosen as
-        // `$lookup` chooses it, and only the parts that are needed are read.
-        let found = match resolve_code_system_cached(
-            &self.cs_resolved_meta_cache,
+        reserved_code_spaces_on(
             &client,
+            &self.reserved_code_spaces_cache,
+            &self.cs_resolved_meta_cache,
             url,
             version,
-            None,
         )
         .await
-        {
-            Ok((system_id, name, version)) => client
-                .query_opt(
-                    "SELECT resource_json->>'language',                             resource_json->'caseSensitive',                             resource_json->'extension'                      FROM code_systems WHERE id = $1",
-                    &[&system_id],
-                )
-                .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?
-                .map(|row| {
-                    let case_sensitive: Option<serde_json::Value> = row.get(1);
-                    let extensions: Option<serde_json::Value> = row.get(2);
-                    std::sync::Arc::new(crate::traits::ReservedCodeSpaces::from_parts(
-                        version,
-                        Some(name),
-                        row.get(0),
-                        case_sensitive.as_ref().and_then(serde_json::Value::as_bool),
-                        extensions.as_ref(),
-                    ))
-                }),
-            Err(HtsError::NotFound(_)) => None,
-            Err(other) => return Err(other),
-        };
-        self.reserved_code_spaces_cache.put(url, version, &found);
-        Ok(found)
     }
 
     async fn global_supplements(

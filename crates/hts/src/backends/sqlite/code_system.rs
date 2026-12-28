@@ -194,6 +194,66 @@ impl SqliteTerminologyBackend {
     }
 }
 
+impl SqliteTerminologyBackend {
+    /// The reserved code spaces of version `version` of the code system
+    /// `url` (see [`CodeSystemOperations::reserved_code_spaces`]), read on
+    /// `conn`: for callers that already hold a connection. Remembered until
+    /// the next write.
+    pub(crate) fn reserved_code_spaces_on(
+        &self,
+        conn: &rusqlite::Connection,
+        url: &str,
+        version: Option<&str>,
+    ) -> Result<Option<std::sync::Arc<crate::traits::ReservedCodeSpaces>>, HtsError> {
+        if let Some(remembered) = self.reserved_code_spaces_cache.get(url, version) {
+            return Ok(remembered);
+        }
+        // The version is chosen as `$lookup` chooses it, so the code spaces
+        // are those of the code system the code was looked for in.
+        let found =
+            match resolve_code_system(conn, self.cs_resolved_meta_cache(), url, version, None) {
+                Ok((system_id, name, version)) => {
+                    // Only the three parts that are needed leave SQLite, not the
+                    // resource with its concepts.
+                    let parts: Option<(
+                        Option<String>,
+                        Option<rusqlite::types::Value>,
+                        Option<String>,
+                    )> = conn
+                        .query_row(
+                            "SELECT json_extract(resource_json, '$.language'), \
+                                json_extract(resource_json, '$.caseSensitive'), \
+                                json_extract(resource_json, '$.extension') \
+                         FROM code_systems WHERE id = ?1",
+                            rusqlite::params![system_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+                    parts.map(|(language, case_sensitive, extensions)| {
+                        let case_sensitive = match case_sensitive {
+                            Some(rusqlite::types::Value::Integer(flag)) => Some(flag != 0),
+                            _ => None,
+                        };
+                        let extensions: Option<serde_json::Value> =
+                            extensions.and_then(|text| serde_json::from_str(&text).ok());
+                        std::sync::Arc::new(crate::traits::ReservedCodeSpaces::from_parts(
+                            version,
+                            Some(name),
+                            language,
+                            case_sensitive,
+                            extensions.as_ref(),
+                        ))
+                    })
+                }
+                Err(HtsError::NotFound(_)) => None,
+                Err(other) => return Err(other),
+            };
+        self.reserved_code_spaces_cache.put(url, version, &found);
+        Ok(found)
+    }
+}
+
 #[async_trait]
 impl CodeSystemOperations for SqliteTerminologyBackend {
     /// Look up a concept by system URL + code.
@@ -1535,58 +1595,16 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
             return Ok(remembered);
         }
         let pool = self.pool().clone();
-        let resolved_cache = self.cs_resolved_meta_cache().clone();
+        let backend = self.clone();
         let (url_owned, version_owned) = (url.to_string(), version.map(str::to_string));
-        let found = super::request_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
-            // The version is chosen as `$lookup` chooses it, so the code
-            // spaces are those of the code system the code was looked for in.
-            let (system_id, name, version) = match resolve_code_system(
-                &conn,
-                &resolved_cache,
-                &url_owned,
-                version_owned.as_deref(),
-                None,
-            ) {
-                Ok(resolved) => resolved,
-                Err(HtsError::NotFound(_)) => return Ok(None),
-                Err(other) => return Err(other),
-            };
-            // Only the three parts that are needed leave SQLite, not the
-            // resource with its concepts.
-            let parts: Option<(Option<String>, Option<rusqlite::types::Value>, Option<String>)> =
-                conn.query_row(
-                    "SELECT json_extract(resource_json, '$.language'),                             json_extract(resource_json, '$.caseSensitive'),                             json_extract(resource_json, '$.extension')                      FROM code_systems WHERE id = ?1",
-                    rusqlite::params![system_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(|e| HtsError::StorageError(e.to_string()))?;
-            let Some((language, case_sensitive, extensions)) = parts else {
-                return Ok(None);
-            };
-            let case_sensitive = match case_sensitive {
-                Some(rusqlite::types::Value::Integer(flag)) => Some(flag != 0),
-                _ => None,
-            };
-            let extensions: Option<serde_json::Value> =
-                extensions.and_then(|text| serde_json::from_str(&text).ok());
-            Ok(Some(std::sync::Arc::new(
-                crate::traits::ReservedCodeSpaces::from_parts(
-                    version,
-                    Some(name),
-                    language,
-                    case_sensitive,
-                    extensions.as_ref(),
-                ),
-            )))
+            backend.reserved_code_spaces_on(&conn, &url_owned, version_owned.as_deref())
         })
         .await
-        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
-        self.reserved_code_spaces_cache.put(url, version, &found);
-        Ok(found)
+        .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
     }
 
     async fn global_supplements(

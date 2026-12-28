@@ -879,6 +879,141 @@ async fn assert_expansion_contract(app: App) {
     );
 }
 
+// ── A page is a page of the expansion ───────────────────────────────────────
+
+/// `offset` and `count` cut pages out of the expansion an unpaged request
+/// gets, whichever request comes first. (A page asked for before anything
+/// else was once built from the codes as the value set lists them, and the
+/// reserved codes were then added a second time.)
+async fn assert_paged_expansion_contract(app: App) {
+    let Fixture { system, names, .. } = fixture(&app).await;
+    let listing = |codes: &[&str]| {
+        json!({"include": [{"system": system, "concept":
+            codes.iter().map(|code| json!({"code": code})).collect::<Vec<_>>()}]})
+    };
+    let expand = |url: &str, extra: Vec<Value>| {
+        let mut entries = vec![json!({"name": "url", "valueUri": url})];
+        entries.extend(extra);
+        app.post_ok("/ValueSet/$expand", parameters(json!(entries)))
+    };
+    let page = |url: &str, offset: u32, count: u32| {
+        expand(
+            url,
+            vec![
+                json!({"name": "offset", "valueInteger": offset}),
+                json!({"name": "count", "valueInteger": count}),
+            ],
+        )
+    };
+    let in_order = |response: &Value| -> Vec<String> {
+        response["expansion"]["contains"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                format!(
+                    "{} {}",
+                    entry["code"].as_str().unwrap_or_default(),
+                    entry["display"].as_str().unwrap_or_default()
+                )
+            })
+            .collect()
+    };
+
+    // A defined code, two reserved ones, one that is neither (`Y1`), and a
+    // reserved code a global supplement defines. Each value set is new, so
+    // its first request is the paged one.
+    let cases: [(&str, &[&str], &[&str]); 3] = [
+        (
+            "mixed",
+            &["A1", "X1", "X2", "Y1", "XG1"],
+            &[
+                "A1 Code A1",
+                "X1 User-assigned",
+                "X2 User-assigned",
+                "XG1 Global Code One",
+            ],
+        ),
+        (
+            "only-reserved",
+            &["X1", "X2"],
+            &["X1 User-assigned", "X2 User-assigned"],
+        ),
+        ("only-defined", &["A2", "A1"], &["A1 Code A1", "A2 Code A2"]),
+    ];
+    for (name, codes, expected) in cases {
+        // One page that holds everything, as the first request.
+        let whole = names.url(&format!("vs-page-whole-{name}"));
+        app.import(bundle(vec![value_set(&whole, listing(codes))]))
+            .await;
+        let first = page(&whole, 0, 10).await;
+        assert_eq!(entries(&first), expected, "{name}: {first}");
+        assert_eq!(
+            first["expansion"]["total"],
+            expected.len(),
+            "{name}: {first}"
+        );
+        let unpaged = expand(&whole, vec![]).await;
+        assert_eq!(in_order(&first), in_order(&unpaged), "{name}");
+        assert_eq!(
+            unpaged["expansion"]["total"],
+            expected.len(),
+            "{name}: {unpaged}"
+        );
+        // The same page again, now that the expansion has been made.
+        assert_eq!(
+            in_order(&page(&whole, 0, 10).await),
+            in_order(&unpaged),
+            "{name}"
+        );
+
+        // Pages of one, as the first requests: together they are the
+        // expansion, in its order, each code once.
+        let single = names.url(&format!("vs-page-single-{name}"));
+        app.import(bundle(vec![value_set(&single, listing(codes))]))
+            .await;
+        let mut paged: Vec<String> = Vec::new();
+        for offset in 0..expected.len() as u32 + 2 {
+            let response = page(&single, offset, 1).await;
+            assert_eq!(
+                response["expansion"]["total"],
+                expected.len(),
+                "{name} offset {offset}: {response}"
+            );
+            let found = in_order(&response);
+            assert!(found.len() <= 1, "{name} offset {offset}: {response}");
+            paged.extend(found);
+        }
+        assert_eq!(paged, in_order(&expand(&single, vec![]).await), "{name}");
+    }
+
+    // A code system that reserves nothing is not affected: the page of its
+    // value set is still the codes of the list.
+    let plain = names.url("plain-cs");
+    let mut without = code_system(&plain);
+    without.as_object_mut().unwrap().remove("extension");
+    let plain_vs = names.url("vs-page-plain");
+    app.import(bundle(vec![
+        without,
+        value_set(
+            &plain_vs,
+            json!({"include": [{"system": plain, "concept": [{"code": "A1"}, {"code": "A2"}]}]}),
+        ),
+    ]))
+    .await;
+    let response = page(&plain_vs, 0, 10).await;
+    assert_eq!(
+        entries(&response),
+        ["A1 Code A1", "A2 Code A2"],
+        "{response}"
+    );
+    assert_eq!(response["expansion"]["total"], 2, "{response}");
+}
+
+// ── The codings of a CodeableConcept, in any order ──────────────────────────
+
+// ── Limits ───────────────────────────────────────────────────────────────────
+
 // ── is-not-a on a code system with no hierarchy ──────────────────────────────
 
 /// `is-not-a` leaves out the code it names and what is below it. In a code
@@ -1010,6 +1145,11 @@ mod sqlite {
     async fn is_not_a() {
         assert_is_not_a_contract(app()).await;
     }
+
+    #[tokio::test]
+    async fn paged_expansion() {
+        assert_paged_expansion_contract(app()).await;
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -1048,5 +1188,10 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn is_not_a() {
         assert_is_not_a_contract(app().await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paged_expansion() {
+        assert_paged_expansion_contract(app().await).await;
     }
 }

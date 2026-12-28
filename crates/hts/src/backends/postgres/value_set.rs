@@ -563,7 +563,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 let page_offset = req.offset.unwrap_or(0) as usize;
                                 if let Some((page, total)) = compose_page_fast_pg(
                                     &client,
-                                    &self.code_case_flags,
+                                    self,
                                     compose_json.as_deref(),
                                     page_offset,
                                     count as usize,
@@ -729,7 +729,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         let page_offset = req.offset.unwrap_or(0) as usize;
                         if let Some((page, total)) = compose_page_fast_pg(
                             &client,
-                            &self.code_case_flags,
+                            self,
                             Some(&compose_str),
                             page_offset,
                             count as usize,
@@ -6327,12 +6327,13 @@ fn build_implicit_compose_value(cs_url: &str, pattern: &FhirVsPattern) -> serde_
 /// so the typical fast path makes zero DB calls.
 async fn compose_page_fast_pg(
     client: &tokio_postgres::Client,
-    case_flags: &super::code_case::CaseFlags,
+    backend: &PostgresTerminologyBackend,
     compose_json: Option<&str>,
     offset: usize,
     limit: usize,
     filter: Option<&str>,
 ) -> Result<Option<(Vec<ExpansionContains>, u32)>, HtsError> {
+    let case_flags = &backend.code_case_flags;
     let compose: serde_json::Value = match compose_json {
         Some(s) => match serde_json::from_str(s) {
             Ok(v) => v,
@@ -6377,6 +6378,25 @@ async fn compose_page_fast_pg(
             return Ok(None);
         }
         if inc["valueSet"].as_array().is_some_and(|v| !v.is_empty()) {
+            return Ok(None);
+        }
+    }
+
+    // A code system that reserves code spaces has valid codes it does not
+    // define, with displays that supplements give them. A page of the codes
+    // as the compose lists them is not a page of that expansion (#4138), so
+    // the general path answers. One remembered answer per code system.
+    for (system, version) in crate::backends::reserved_code_spaces::enumerated_systems(&compose) {
+        if super::code_system::reserved_code_spaces_on(
+            client,
+            &backend.reserved_code_spaces_cache,
+            &backend.cs_resolved_meta_cache,
+            system,
+            version,
+        )
+        .await?
+        .is_some_and(|spaces| !spaces.is_empty())
+        {
             return Ok(None);
         }
     }

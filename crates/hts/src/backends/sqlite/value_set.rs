@@ -1016,6 +1016,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 let page_offset = req.offset.unwrap_or(0) as usize;
                                 if let Some((page, total)) = compose_page_fast(
                                     &conn,
+                                    &backend,
                                     compose_json.as_deref(),
                                     page_offset,
                                     count as usize,
@@ -6315,6 +6316,7 @@ fn parse_fhir_vs_url(url: &str) -> Option<(String, FhirVsPattern)> {
 /// requiring a full DB scan that can exceed the 30 s request timeout.
 fn compose_page_fast(
     conn: &Connection,
+    backend: &SqliteTerminologyBackend,
     compose_json: Option<&str>,
     offset: usize,
     limit: usize,
@@ -6348,6 +6350,19 @@ fn compose_page_fast(
             return Ok(None);
         }
         if inc["filter"].as_array().is_some_and(|f| !f.is_empty()) {
+            return Ok(None);
+        }
+    }
+
+    // A code system that reserves code spaces has valid codes it does not
+    // define, with displays that supplements give them. A page of the codes
+    // as the compose lists them is not a page of that expansion (#4138), so
+    // the general path answers. One remembered answer per code system.
+    for (system, version) in crate::backends::reserved_code_spaces::enumerated_systems(&compose) {
+        if backend
+            .reserved_code_spaces_on(conn, system, version)?
+            .is_some_and(|spaces| !spaces.is_empty())
+        {
             return Ok(None);
         }
     }
