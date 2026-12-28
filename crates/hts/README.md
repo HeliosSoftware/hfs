@@ -1764,7 +1764,8 @@ together: it takes a code out whether the code came from the database, from a su
 system or through an imported value set.
 
 A value set that needs a supplied code system is evaluated once for the request, however many
-clauses import it. Value sets that import each other are refused as the stored ones are (`422`,
+clauses import it, and its definition is read once and shared by all the codes validated against
+it, without the expansion and the narrative it may carry. Value sets that import each other are refused as the stored ones are (`422`,
 `Cyclic reference detected between ValueSets`), and so is a chain of more than 8 imports that
 leads to a supplied code system (`too-costly`).
 
@@ -1777,6 +1778,7 @@ Limits, all fixed. A request that exceeds one is refused as `too-costly` (HTTP 4
 | Concept properties in all of them together | 200,000 |
 | Concept designations in all of them together | 200,000 |
 | Concept visits spent answering from them (filters, hierarchy steps, codes listed; every mention of a value set in a compose counts as 100, whatever it brings in) | 2,000,000 |
+| JSON values of the value set definitions, and codes of the value sets evaluated, kept until the request is answered | 1,000,000 |
 | Reads of the store made on their behalf (which versions of a supplied url it holds, reading stored value sets, expanding the stored part) | 64 |
 | Requests that supply more than 10,000 concepts, properties and designations together, answered at once | 4 |
 

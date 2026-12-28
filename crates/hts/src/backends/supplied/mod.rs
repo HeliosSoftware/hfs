@@ -45,7 +45,10 @@
 //! behalf. No transitive closure is built: a hierarchy question walks the
 //! edges, each concept once. A value set is evaluated once for the request,
 //! however many clauses name it, and every mention of one counts as
-//! [`REFERENCE_WORK`] visits even when it brings nothing in. The body size
+//! [`REFERENCE_WORK`] visits even when it brings nothing in. What stays in
+//! memory until the request is answered is bounded as well: one copy of each
+//! definition and the codes of each evaluated value set, at most
+//! [`MAX_SUPPLIED_KEPT`] of both together. The body size
 //! limit bounds the bytes, and the JSON parser the nesting depth.
 //!
 //! What loops over concepts, clauses or references runs on a blocking
@@ -85,6 +88,12 @@ pub const MAX_SUPPLIED_WORK: usize = 2_000_000;
 /// Concept visits one mention of a value set (`compose.include.valueSet`)
 /// counts as, whatever that value set holds.
 pub const REFERENCE_WORK: usize = 100;
+/// Most of a request's value sets kept in memory until it is answered: the
+/// codes of each one evaluated, and the JSON values of each definition read.
+/// One takes some 150 bytes.
+pub const MAX_SUPPLIED_KEPT: usize = 1_000_000;
+/// JSON values of a definition read for one concept visit.
+const VALUES_PER_VISIT: usize = 8;
 /// Most reads of the store one request causes beyond those the same request
 /// would make without supplied code systems: comparing a supplied resource
 /// with the stored one, reading a stored value set to see what it includes,
@@ -103,9 +112,24 @@ pub const MAX_LARGE_SUPPLIED_REQUESTS: usize = 4;
 pub(crate) struct Budget {
     work: AtomicUsize,
     store_reads: AtomicUsize,
+    kept: AtomicUsize,
 }
 
 impl Budget {
+    /// Counts `more` codes or JSON values that stay in memory until the
+    /// request is answered.
+    pub(crate) fn keep(&self, more: usize) -> Result<(), HtsError> {
+        let kept = self.kept.fetch_add(more, Ordering::Relaxed) + more;
+        if kept > MAX_SUPPLIED_KEPT {
+            return Err(HtsError::TooCostly(format!(
+                "The value sets the request uses with the code systems it supplies \
+                 (tx-resource) hold more than {MAX_SUPPLIED_KEPT} codes and elements together; \
+                 store the code systems on the server, or ask for less at once"
+            )));
+        }
+        Ok(())
+    }
+
     /// Charges `visits` concept visits, and fails when the request has been
     /// dropped in the meantime.
     pub(crate) fn charge(&self, visits: usize) -> Result<(), HtsError> {
@@ -243,6 +267,43 @@ impl UrlState {
     }
 }
 
+/// What names a stored value set: its url and version, or the id of its
+/// resource in place of the url.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum DefinitionKey {
+    Url(String, Option<String>),
+    Id(String),
+}
+
+/// What a request has spent of its limits; for tests.
+#[derive(Debug, Clone, Copy)]
+pub struct SuppliedUsage {
+    /// Of [`MAX_SUPPLIED_WORK`].
+    pub work: usize,
+    /// Of [`MAX_SUPPLIED_STORE_READS`].
+    pub store_reads: usize,
+    /// Of [`MAX_SUPPLIED_KEPT`].
+    pub kept: usize,
+    /// What `$validate-code` still holds of what was kept.
+    pub held: usize,
+}
+
+/// The JSON values in `value`, long texts counting for several.
+fn values_in(value: &Value) -> usize {
+    let mut count = 0;
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        count += 1;
+        match value {
+            Value::String(text) => count += text.len() / 128,
+            Value::Array(items) => pending.extend(items),
+            Value::Object(entries) => pending.extend(entries.values()),
+            _ => {}
+        }
+    }
+    count
+}
+
 /// The CodeSystems of one request's `tx-resource` parameters.
 pub struct Supplied {
     /// Those that are not supplements.
@@ -253,6 +314,12 @@ pub struct Supplied {
     states: Mutex<HashMap<String, Result<Arc<UrlState>, HtsError>>>,
     /// The versions the store has of the code systems asked about so far.
     stored_versions: Mutex<HashMap<String, Arc<Vec<Option<String>>>>>,
+    /// The stored value sets read so far, by the url and version asked for:
+    /// one copy each, whatever refers to them.
+    definitions: Mutex<HashMap<DefinitionKey, Option<Arc<Value>>>>,
+    /// What validation needs to know of them, by the address of the
+    /// definition, which it keeps alive.
+    requested: Mutex<HashMap<usize, Arc<validate::Requested>>>,
     /// The value sets evaluated so far; see [`compose::Memos`].
     pub(crate) memos: compose::Memos,
     /// The version the request's `useSupplement` names for a supplement url.
@@ -364,6 +431,8 @@ impl Supplied {
             supplements,
             states: Mutex::default(),
             stored_versions: Mutex::default(),
+            definitions: Mutex::default(),
+            requested: Mutex::default(),
             memos: compose::Memos::default(),
             supplement_pins: params
                 .iter()
@@ -400,6 +469,72 @@ impl Supplied {
             self.slot = Some(slots.acquire().await?);
         }
         Ok(())
+    }
+
+    /// What an evaluation reads of `value_set`, for the rest of the request.
+    /// An `expansion` and the narrative are not part of it.
+    pub(crate) fn definition(&self, value_set: &Value) -> Result<Arc<Value>, HtsError> {
+        self.budget.keep(1)?;
+        let mut definition = serde_json::Map::new();
+        for name in [
+            "resourceType",
+            "url",
+            "version",
+            "date",
+            "status",
+            "extension",
+            "compose",
+            "contained",
+        ] {
+            if let Some(value) = value_set.get(name) {
+                let values = values_in(value);
+                self.budget.charge(1 + values / VALUES_PER_VISIT)?;
+                self.budget.keep(values)?;
+                definition.insert(name.to_string(), value.clone());
+            }
+        }
+        Ok(Arc::new(Value::Object(definition)))
+    }
+
+    /// The stored value set `key` names, as [`Self::remember_definition`]
+    /// has it.
+    pub(crate) fn known_definition(&self, key: &DefinitionKey) -> Option<Option<Arc<Value>>> {
+        self.definitions.lock().ok()?.get(key).cloned()
+    }
+
+    pub(crate) fn remember_definition(&self, key: DefinitionKey, definition: Option<Arc<Value>>) {
+        if let Ok(mut definitions) = self.definitions.lock() {
+            definitions.insert(key, definition);
+        }
+    }
+
+    /// What validating codes against `definition` needs to know of it.
+    pub(crate) fn requested(
+        &self,
+        definition: Arc<Value>,
+    ) -> Result<Arc<validate::Requested>, HtsError> {
+        let address = Arc::as_ptr(&definition) as usize;
+        if let Ok(requested) = self.requested.lock()
+            && let Some(known) = requested.get(&address)
+        {
+            return Ok(Arc::clone(known));
+        }
+        let new = Arc::new(validate::Requested::new(definition));
+        self.budget.charge(new.clauses)?;
+        if let Ok(mut requested) = self.requested.lock() {
+            requested.insert(address, Arc::clone(&new));
+        }
+        Ok(new)
+    }
+
+    /// What the request has spent so far.
+    pub(crate) fn usage(&self) -> SuppliedUsage {
+        SuppliedUsage {
+            work: self.budget.work.load(Ordering::Relaxed),
+            store_reads: self.budget.store_reads.load(Ordering::Relaxed),
+            kept: self.budget.kept.load(Ordering::Relaxed),
+            held: self.memos.held(),
+        }
     }
 
     /// True when the request supplies a code system (not a supplement).

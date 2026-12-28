@@ -68,6 +68,12 @@ impl<B: TerminologyBackend> Overlay<B> {
             .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
     }
 
+    /// What the request has spent of its limits so far.
+    #[doc(hidden)]
+    pub fn usage(&self) -> super::SuppliedUsage {
+        self.supplied.usage()
+    }
+
     /// [`Self::compute`] for an evaluation, which also asks the store. The
     /// rows it reads there count towards the total of the request.
     pub(super) async fn on_request_thread<F, Fut, T>(&self, work: F) -> Result<T, HtsError>

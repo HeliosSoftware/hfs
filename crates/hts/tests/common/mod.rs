@@ -154,6 +154,15 @@ impl TestApp {
         Self::with_max_compose_rows(HtsConfig::default().max_compose_rows)
     }
 
+    /// Like [`Self::new`], with the backend the server runs on.
+    #[cfg(feature = "sqlite")]
+    pub fn new_with_backend() -> (Self, SqliteTerminologyBackend) {
+        let backend =
+            SqliteTerminologyBackend::in_memory().expect("failed to create in-memory HTS backend");
+        let app = Self::with_backend(backend.clone(), HtsConfig::default().max_expansion_size);
+        (app, backend)
+    }
+
     /// Like [`Self::new`], with the database in the file `path`.
     #[cfg(feature = "sqlite")]
     pub fn with_database(path: &str) -> Self {
@@ -554,6 +563,14 @@ impl TestAppPg {
         let url = pg_http_url().await;
         ensure_pg_schemas(url).await;
         Self::connect_with(url, codes, |backend| backend).await.0
+    }
+
+    /// Like [`Self::new`], with the backend the server runs on.
+    pub async fn new_with_backend() -> (Self, helios_hts::backends::PostgresTerminologyBackend) {
+        let url = pg_http_url().await;
+        ensure_pg_schemas(url).await;
+        let max_expansion_size = PgHtsConfig::default().max_expansion_size;
+        Self::connect_with(url, max_expansion_size, |backend| backend).await
     }
 
     /// [`Self::connect`] for a server that allows a code system

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use helios_persistence::tenant::TenantContext;
 use serde_json::{Value, json};
 
-use super::compose::{Code, Evaluation, Scope, in_force};
+use super::compose::{Code, Evaluation, Scope, Selection, in_force};
 use super::overlay::Overlay;
 use super::{REFERENCE_WORK, UrlState};
 use crate::backends::validate_answer::{
@@ -40,72 +40,86 @@ use crate::types::{
 /// Clauses of a value set read for one more concept visit.
 const CLAUSES_PER_VISIT: usize = 8;
 
-/// The value set a request validates codes against.
-pub(super) struct Requested {
-    value_set: Arc<Value>,
+/// The value set a request validates codes against. The definition is shared
+/// by all that is evaluated of it.
+pub(crate) struct Requested {
+    pub(super) value_set: Arc<Value>,
     /// What the version checks read of its compose: `include[].system` and
     /// `version`.
     compose: String,
     /// How many include and exclude clauses it has.
-    clauses: usize,
+    pub(super) clauses: usize,
+    /// The clauses on each code system that import nothing.
+    by_system: HashMap<String, Selection>,
+    /// The clauses that import value sets: they can hold a code of any code
+    /// system.
+    importing: Selection,
 }
 
 impl Requested {
-    pub(super) fn new(value_set: Value) -> Self {
-        let includes: Vec<Value> = value_set["compose"]["include"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|clause| {
-                let mut kept = serde_json::Map::new();
-                for name in ["system", "version"] {
-                    if let Some(value) = clause.get(name) {
-                        kept.insert(name.into(), value.clone());
+    pub(super) fn new(value_set: Arc<Value>) -> Self {
+        let mut kept: Vec<Value> = Vec::new();
+        let mut by_system: HashMap<String, Selection> = HashMap::new();
+        let mut importing = Selection::default();
+        let mut count = 0;
+        for name in ["include", "exclude"] {
+            let clauses = value_set["compose"][name].as_array();
+            for (at, clause) in (0u32..).zip(clauses.into_iter().flatten()) {
+                count += 1;
+                if name == "include" {
+                    let mut stated = serde_json::Map::new();
+                    for name in ["system", "version"] {
+                        if let Some(value) = clause.get(name) {
+                            stated.insert(name.into(), value.clone());
+                        }
                     }
+                    kept.push(Value::Object(stated));
                 }
-                Value::Object(kept)
-            })
-            .collect();
+                let imports = clause["valueSet"].as_array().is_some_and(|a| !a.is_empty());
+                let system = clause["system"].as_str();
+                let selection = match system {
+                    _ if imports => &mut importing,
+                    Some(system) => by_system.entry(system.to_string()).or_default(),
+                    None => continue,
+                };
+                if name == "include" {
+                    selection.include.push(at);
+                } else {
+                    selection.exclude.push(at);
+                }
+            }
+        }
         Self {
-            clauses: ["include", "exclude"]
-                .iter()
-                .filter_map(|name| value_set["compose"][name].as_array())
-                .map(Vec::len)
-                .sum(),
-            compose: json!({"include": includes}).to_string(),
-            value_set: Arc::new(value_set),
+            compose: json!({"include": kept}).to_string(),
+            clauses: count,
+            by_system,
+            importing,
+            value_set,
         }
     }
 
-    /// The value set with only the clauses that can hold a code of `system`:
-    /// a large stored code system beside them is not expanded.
-    fn narrowed(&self, system: Option<&str>) -> Arc<Value> {
-        let Some(system) = system else {
-            return Arc::clone(&self.value_set);
+    /// Whether a clause that imports nothing is on `system`.
+    pub(super) fn names(&self, system: &str) -> bool {
+        self.by_system.contains_key(system)
+    }
+
+    /// The clauses that can hold a code of `system`.
+    pub(super) fn selection(&self, system: &str) -> Selection {
+        let merged = |own: Option<&Vec<u32>>, importing: &[u32]| {
+            let mut all: Vec<u32> = own
+                .into_iter()
+                .flatten()
+                .chain(importing)
+                .copied()
+                .collect();
+            all.sort_unstable();
+            all
         };
-        let relevant = |clause: &Value| {
-            clause["valueSet"].as_array().is_some_and(|a| !a.is_empty())
-                || clause["system"].as_str() == Some(system)
-        };
-        let mut narrowed = serde_json::Map::new();
-        for (key, value) in self.value_set.as_object().into_iter().flatten() {
-            if key != "compose" {
-                narrowed.insert(key.clone(), value.clone());
-                continue;
-            }
-            let mut compose = serde_json::Map::new();
-            for (key, value) in value.as_object().into_iter().flatten() {
-                let kept = match value {
-                    Value::Array(clauses) if key == "include" || key == "exclude" => {
-                        Value::Array(clauses.iter().filter(|c| relevant(c)).cloned().collect())
-                    }
-                    other => other.clone(),
-                };
-                compose.insert(key.clone(), kept);
-            }
-            narrowed.insert(key.clone(), Value::Object(compose));
+        let own = self.by_system.get(system);
+        Selection {
+            include: merged(own.map(|s| &s.include), &self.importing.include),
+            exclude: merged(own.map(|s| &s.exclude), &self.importing.exclude),
         }
-        Arc::new(Value::Object(narrowed))
     }
 }
 
@@ -113,8 +127,8 @@ impl Requested {
 /// validated against it.
 pub(super) struct Members {
     codes: Arc<Vec<Code>>,
-    /// Positions in `codes` by the folded spelling of the code.
-    by_fold: HashMap<String, Vec<u32>>,
+    /// Positions in `codes`, ordered by the folded spelling of the code.
+    by_fold: Vec<u32>,
     /// The version of each code system, when all its codes are from one.
     versions: HashMap<String, Option<String>>,
     /// `system|version` of the clauses that pin a version nobody has.
@@ -123,13 +137,10 @@ pub(super) struct Members {
 
 impl Members {
     fn new(codes: Arc<Vec<Code>>, unknown_pins: Vec<String>) -> Self {
-        let mut by_fold: HashMap<String, Vec<u32>> = HashMap::with_capacity(codes.len());
+        let mut by_fold: Vec<u32> = (0u32..).take(codes.len()).collect();
+        by_fold.sort_by_cached_key(|&at| code_case::fold(codes[at as usize].code()).into_owned());
         let mut versions: HashMap<String, Option<String>> = HashMap::new();
-        for (index, code) in (0u32..).zip(codes.iter()) {
-            by_fold
-                .entry(code_case::fold(code.code()).into_owned())
-                .or_default()
-                .push(index);
+        for code in codes.iter() {
             match versions.get_mut(code.system()) {
                 Some(version) => {
                     if version.as_deref() != code.version() {
@@ -159,11 +170,15 @@ impl Members {
         system: Option<&'m str>,
         code: &str,
     ) -> impl Iterator<Item = &'m Code> + 'm {
-        self.by_fold
-            .get(code_case::fold(code).as_ref())
-            .into_iter()
-            .flatten()
-            .map(|&index| &self.codes[index as usize])
+        let wanted = code_case::fold(code).into_owned();
+        let code_at = |at: &u32| &self.codes[*at as usize];
+        let start = self
+            .by_fold
+            .partition_point(|at| *code_case::fold(code_at(at).code()) < *wanted);
+        self.by_fold[start..]
+            .iter()
+            .map(move |&at| &self.codes[at as usize])
+            .take_while(move |member| *code_case::fold(member.code()) == *wanted)
             .filter(move |member| system.is_none_or(|system| member.system() == system))
     }
 }
@@ -467,35 +482,19 @@ impl<B: TerminologyBackend> Overlay<B> {
         };
         let scope = Scope::of(&expansion, true);
         let mut memo = self.supplied.memos.of(scope.clone()).lock_owned().await;
-        let name = [
-            req.selected_value_set_id.as_deref(),
-            Some(url.as_str()),
-            req.value_set_version.as_deref(),
-            req.date.as_deref(),
-        ]
-        .map(Option::unwrap_or_default)
-        .join("\u{1}");
-        let requested = match memo.requested.get(&name) {
-            Some(known) => known.clone(),
-            None => {
-                let found = self.value_set_to_validate(ctx, &req, &url).await?;
-                let found = found.map(|value_set| Arc::new(Requested::new(value_set)));
-                memo.requested.insert(name.clone(), found.clone());
-                found
-            }
-        };
-        let Some(requested) = requested else {
-            drop(memo);
-            return ValueSetOperations::validate_code(stored, ctx, req).await;
-        };
         let work = {
             let overlay = self.clone();
             let ctx = ctx.clone();
             let req = req.clone();
             move || async move {
+                let found = overlay.value_set_to_validate(&ctx, &req, &url).await?;
+                let Some(value_set) = found else {
+                    return Ok(None);
+                };
+                let requested = overlay.supplied.requested(value_set)?;
                 let mut evaluation = Evaluation::new(&overlay, &ctx, &expansion, scope, &mut memo);
                 let members = overlay
-                    .members(&ctx, &req, &requested, &name, &mut evaluation)
+                    .members(&ctx, &req, &requested, &mut evaluation)
                     .await?;
                 match members {
                     Some(members) => overlay
@@ -519,10 +518,9 @@ impl<B: TerminologyBackend> Overlay<B> {
         ctx: &TenantContext,
         req: &ValidateCodeRequest,
         url: &str,
-    ) -> Result<Option<Value>, HtsError> {
+    ) -> Result<Option<Arc<Value>>, HtsError> {
         if let Some(id) = req.selected_value_set_id.as_deref() {
-            self.supplied.budget.charge_store_read()?;
-            return self.stored.resource_by_id("ValueSet", id);
+            return self.stored_value_set_by_id(id);
         }
         if url.contains("?fhir_vs") {
             return self.implicit_value_set(ctx, url).await;
@@ -540,16 +538,14 @@ impl<B: TerminologyBackend> Overlay<B> {
         ctx: &TenantContext,
         req: &ValidateCodeRequest,
         requested: &Requested,
-        name: &str,
         evaluation: &mut Evaluation<'_, B>,
     ) -> Result<Option<Arc<Members>>, HtsError> {
         // Its clauses are read again for every code.
         self.supplied
             .budget
-            .charge(requested.clauses / CLAUSES_PER_VISIT)?;
+            .charge(1 + requested.clauses / CLAUSES_PER_VISIT)?;
         let system = req.system.as_deref();
-        let name = format!("{name}\u{1}{}", system.unwrap_or(""));
-        let node = evaluation.memo.root(&name, || requested.narrowed(system));
+        let node = evaluation.memo.validated(requested, system);
         evaluation.explore(node).await?;
         if !evaluation.memo.touches(node) {
             // The code may still be one only the request knows about.
@@ -569,13 +565,13 @@ impl<B: TerminologyBackend> Overlay<B> {
                 return Ok(None);
             }
         }
-        if let Some(known) = evaluation.memo.members.get(&name) {
+        if let Some(known) = evaluation.memo.members.get(&node) {
             return Ok(Some(Arc::clone(known)));
         }
         let (codes, _) = evaluation.codes(node, 0).await?;
         self.supplied.budget.charge(codes.len())?;
         let members = Arc::new(Members::new(codes, evaluation.memo.unknown_pins(node)));
-        evaluation.memo.members.insert(name, Arc::clone(&members));
+        evaluation.memo.members.insert(node, Arc::clone(&members));
         Ok(Some(members))
     }
 

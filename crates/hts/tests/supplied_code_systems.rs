@@ -8,10 +8,16 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use axum::http::StatusCode;
 use helios_hts::backends::supplied::{
-    MAX_SUPPLIED_CODE_SYSTEMS, MAX_SUPPLIED_CONCEPTS, MAX_SUPPLIED_WORK, REFERENCE_WORK,
+    MAX_SUPPLIED_CODE_SYSTEMS, MAX_SUPPLIED_CONCEPTS, MAX_SUPPLIED_WORK, Overlay, REFERENCE_WORK,
+    Supplied,
 };
+use helios_hts::traits::{TerminologyBackend, ValueSetOperations};
+use helios_hts::types::ValidateCodeRequest;
+use helios_persistence::tenant::TenantContext;
 use serde_json::{Value, json};
 
 /// What the scenarios need of a test application.
@@ -1424,6 +1430,74 @@ async fn a_batch_evaluates_the_value_set_once(app: &impl App, base: &str) {
     }
 }
 
+/// What a request holds in memory does not grow with the number of codes it
+/// asks about: the definition of a stored value set is read once and shared,
+/// whatever code systems, dates or versions the questions name.
+async fn many_questions_share_one_definition<B: TerminologyBackend>(
+    app: &impl App,
+    backend: B,
+    base: &str,
+) {
+    let url = |name: &str| format!("{base}/{name}");
+    let named = 20;
+    let mut include: Vec<Value> = (0..named)
+        .map(|i| json!({"system": url(&format!("named-{i}"))}))
+        .collect();
+    include.push(json!({"valueSet": [url("part")]}));
+    let mut large = value_set(&url("vs"), Value::Array(include));
+    large["date"] = json!("2020-01-01");
+    let listed: Value = (0..500).map(|i| json!({"code": format!("l{i}")})).collect();
+    large["compose"]["exclude"] = json!([{"system": url("other"), "concept": listed}]);
+    app.import(&bundle(&[
+        code_system(&url("stored"), "1.0.0"),
+        value_set(
+            &url("part"),
+            json!([{"system": url("stored")}, {"system": url("cs")}]),
+        ),
+        large,
+    ]))
+    .await;
+
+    let supplied = Supplied::from_params(&[tx(&code_system(&url("cs"), "1.0.0"))])
+        .unwrap()
+        .unwrap();
+    let overlay = Overlay::new(Arc::new(backend), supplied);
+    let ctx = TenantContext::system();
+    let questions = 1_000;
+    let mut first = None;
+    for i in 0..questions {
+        let system = match i {
+            // The supplied one, those the value set names, and any other.
+            0 => url("cs"),
+            1..=20 => url(&format!("named-{}", i - 1)),
+            _ => url(&format!("nowhere-{}", i % 20)),
+        };
+        let request = ValidateCodeRequest {
+            url: Some(url("vs")),
+            value_set_version: (i % 2 == 0).then(|| "1.0.0".to_string()),
+            date: (i % 3 == 0).then(|| format!("2021-01-{:02}T00:00:{:02}Z", i % 28 + 1, i % 60)),
+            system: Some(system),
+            code: "a".into(),
+            ..Default::default()
+        };
+        let answer = overlay.validate_code(&ctx, request).await.unwrap();
+        assert_eq!(answer.result, i == 0, "{i} {answer:?}");
+        first.get_or_insert_with(|| overlay.usage());
+    }
+    let (first, last) = (first.unwrap(), overlay.usage());
+    // The definitions have some 1,600 values and an evaluation six codes.
+    assert!(first.held > 1_000, "{first:?}");
+    assert!(last.held < 2_500, "{last:?}");
+    assert!(last.held <= last.kept, "{last:?}");
+    // What the questions cost is counted: the clauses are read and code
+    // systems looked up for each.
+    let work = last.work - first.work;
+    assert!(work >= questions * 3, "{last:?}");
+    assert!(work < questions * 500, "{last:?}");
+    // One for each code system asked about, and the value sets.
+    assert!(last.store_reads < 50, "{last:?}");
+}
+
 /// An ECL expression is not evaluated on a supplied code system. Selecting
 /// nothing would look like an answer.
 async fn an_ecl_filter_on_a_supplied_code_system_is_refused(app: &impl App, base: &str) {
@@ -1447,7 +1521,7 @@ async fn an_ecl_filter_on_a_supplied_code_system_is_refused(app: &impl App, base
 }
 
 macro_rules! scenarios {
-    ($app:expr, $tag:literal) => {
+    ($app:expr, $with_backend:expr, $tag:literal) => {
         #[tokio::test]
         async fn expand_uses_a_supplied_code_system() {
             let app = $app;
@@ -1600,6 +1674,17 @@ macro_rules! scenarios {
         }
 
         #[tokio::test]
+        async fn many_questions_are_answered_from_one_definition() {
+            let (app, backend) = $with_backend;
+            many_questions_share_one_definition(
+                &app,
+                backend,
+                concat!("http://hts.test/supplied/", $tag, "/held"),
+            )
+            .await;
+        }
+
+        #[tokio::test]
         async fn an_ecl_filter_is_refused() {
             let app = $app;
             an_ecl_filter_on_a_supplied_code_system_is_refused(
@@ -1614,11 +1699,19 @@ macro_rules! scenarios {
 #[cfg(feature = "sqlite")]
 mod sqlite {
     use super::*;
-    scenarios!(common::TestApp::new(), "sqlite");
+    scenarios!(
+        common::TestApp::new(),
+        common::TestApp::new_with_backend(),
+        "sqlite"
+    );
 }
 
 #[cfg(feature = "postgres")]
 mod postgres {
     use super::*;
-    scenarios!(common::TestAppPg::new().await, "pg");
+    scenarios!(
+        common::TestAppPg::new().await,
+        common::TestAppPg::new_with_backend().await,
+        "pg"
+    );
 }
