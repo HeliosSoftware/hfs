@@ -12,6 +12,7 @@ mod compact_expansion;
 mod concept_map;
 mod expansion_cache;
 pub(crate) mod resource_identity;
+mod supplement_filters;
 pub(crate) mod translate_store;
 pub(crate) mod use_refusal;
 mod value_set;
@@ -298,6 +299,11 @@ pub struct PostgresTerminologyBackend {
     /// (`CodeSystemOperations::global_supplements`), asked for on every
     /// `$lookup`, `$expand` and `$validate-code`.
     pub(super) global_supplements_cache: Arc<RwLock<Option<crate::traits::GlobalSupplements>>>,
+    /// The stored CodeSystem supplements that declare properties: the ones
+    /// whose values a compose filter may have to read. See
+    /// [`crate::backends::supplement_filters`].
+    pub(super) property_supplements_cache:
+        Arc<RwLock<Option<crate::backends::supplement_filters::SharedPropertySupplements>>>,
     /// Which stored code systems are not case sensitive, see
     /// [`code_case::CaseFlags`]. Cleared by `invalidate_caches`.
     pub(super) code_case_flags: Arc<code_case::CaseFlags>,
@@ -391,6 +397,7 @@ impl PostgresTerminologyBackend {
             translate_response_cache: response_cache(RESPONSE_CACHE_MAX),
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            property_supplements_cache: Arc::new(RwLock::new(None)),
             code_case_flags: Arc::default(),
         })
     }
@@ -662,12 +669,16 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             translate_response_cache,
             refused_index,
             global_supplements_cache,
+            property_supplements_cache,
             code_case_flags,
         } = self;
         refused_index.clear();
         code_case_flags.clear();
 
         if let Ok(mut guard) = global_supplements_cache.write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = property_supplements_cache.write() {
             *guard = None;
         }
 
@@ -1852,6 +1863,18 @@ async fn write_code_system(
     }
 
     invalidate_expansion_cache_for_system(client, &cs.url).await?;
+    if crate::backends::supplement_filters::declares_properties(&cs.resource_json) {
+        // Compose filters read the property values of the supplements in
+        // use. An expansion such a filter contributed to is never stored,
+        // but one stored before this supplement was written may lack the
+        // codes its values now select, in a value set of the supplemented
+        // code system or in one that imports such a value set, and the rows
+        // do not say which. All of them go; they are a cache.
+        client
+            .execute("DELETE FROM value_set_expansions", &[])
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    }
     stats.code_systems += 1;
     Ok(())
 }

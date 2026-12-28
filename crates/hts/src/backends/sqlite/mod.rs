@@ -22,6 +22,7 @@ pub(crate) mod concept_index_cache;
 mod concept_map;
 mod request_scope;
 pub(crate) mod resource_identity;
+mod supplement_filters;
 pub(crate) mod translate_store;
 pub(crate) mod use_refusal;
 mod value_set;
@@ -493,6 +494,11 @@ pub struct SqliteTerminologyBackend {
     /// `$validate-code` all ask for the list on every request, and it only
     /// changes when a CodeSystem is written.
     pub(crate) global_supplements_cache: Arc<RwLock<Option<GlobalSupplements>>>,
+    /// The stored CodeSystem supplements that declare properties: the ones
+    /// whose values a compose filter may have to read. See
+    /// [`crate::backends::supplement_filters`].
+    pub(crate) property_supplements_cache:
+        Arc<RwLock<Option<crate::backends::supplement_filters::SharedPropertySupplements>>>,
 }
 
 impl SqliteTerminologyBackend {
@@ -730,6 +736,7 @@ impl SqliteTerminologyBackend {
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            property_supplements_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -903,6 +910,7 @@ impl SqliteTerminologyBackend {
             cs_exists_cache: Arc::new(RwLock::new(HashMap::new())),
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            property_supplements_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -1152,6 +1160,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             cs_exists_cache,
             refused_index,
             global_supplements_cache,
+            property_supplements_cache,
         } = self;
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
@@ -1187,6 +1196,9 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         );
 
         if let Ok(mut guard) = global_supplements_cache.write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = property_supplements_cache.write() {
             *guard = None;
         }
 

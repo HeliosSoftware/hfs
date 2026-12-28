@@ -159,6 +159,13 @@ pub struct ValidateCodeRequest {
     /// pinned versions. Mirrors `force-system-version` for value sets.
     #[serde(default)]
     pub default_value_set_versions: std::collections::HashMap<String, String>,
+    /// The CodeSystem supplements the request asks for (`useSupplement`), as
+    /// canonicals. A compose filter on a property that one of them declares
+    /// reads the supplement's values with the code system's. The supplements
+    /// a value set asks for (`valueset-supplement`) and the global ones are
+    /// found by the backend.
+    #[serde(default)]
+    pub use_supplements: Vec<String>,
 }
 
 /// One discrete concern detected during `$validate-code`. Multiple issues are
@@ -480,6 +487,13 @@ pub struct ExpandRequest {
     /// pinned versions.
     #[serde(default)]
     pub default_value_set_versions: std::collections::HashMap<String, String>,
+    /// The CodeSystem supplements the request asks for (`useSupplement`), as
+    /// canonicals. A compose filter on a property that one of them declares
+    /// reads the supplement's values with the code system's. The supplements
+    /// a value set asks for (`valueset-supplement`) and the global ones are
+    /// found by the backend.
+    #[serde(default)]
+    pub use_supplements: Vec<String>,
 }
 
 /// Response from `ValueSet/$expand`.

@@ -545,6 +545,9 @@ fn write_code_system(
     );
 
     invalidate_expansion_cache_for_system(conn, &cs.url)?;
+    if crate::backends::supplement_filters::declares_properties(&cs.resource_json) {
+        invalidate_expansions_for_property_supplement(conn)?;
+    }
 
     // The process-wide URL→system_id cache may have memoised a now-stale row
     // (e.g. an empty stub that this import is about to replace, or a
@@ -1132,6 +1135,39 @@ pub(crate) fn invalidate_expansion_cache_for_system(
         [system_url],
     )
     .map_err(|error| HtsError::StorageError(error.to_string()))?;
+    Ok(())
+}
+
+/// Drop the stored expansions a supplement that declares properties may have
+/// made incomplete.
+///
+/// Compose filters read the property values of the supplements in use
+/// (`backends::supplement_filters`). An expansion that such a filter
+/// contributed to is never stored, so removing or changing a supplement
+/// leaves nothing stale. Writing one is different: an expansion stored
+/// before may lack the codes the supplement's values now select, in a value
+/// set of the supplemented code system or in any value set that imports
+/// one, and the rows do not say which. All of them go; they are a cache.
+/// (`?fhir_vs` expansions have no property filters and stay.)
+#[cfg(feature = "sqlite")]
+pub(crate) fn invalidate_expansions_for_property_supplement(
+    conn: &Connection,
+) -> Result<(), HtsError> {
+    let storage = |error: rusqlite::Error| HtsError::StorageError(error.to_string());
+    conn.execute("DELETE FROM value_set_expansions", [])
+        .map_err(storage)?;
+    for table in ["implicit_expansion_fts", "implicit_expansion_word_fts"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE url LIKE 'inline-compose:%'"),
+            [],
+        )
+        .map_err(storage)?;
+    }
+    conn.execute(
+        "DELETE FROM implicit_expansion_cache WHERE url LIKE 'inline-compose:%'",
+        [],
+    )
+    .map_err(storage)?;
     Ok(())
 }
 

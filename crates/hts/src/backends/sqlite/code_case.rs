@@ -395,6 +395,25 @@ fn case_insensitive_supplements(
     Ok(out)
 }
 
+/// The stored spellings of those of `codes` that the code system `system_id`
+/// stores in another case than written. Empty for a case sensitive one.
+pub(super) fn system_spellings(
+    conn: &Connection,
+    system_id: &str,
+    codes: &[&str],
+) -> Result<HashMap<String, String>, HtsError> {
+    let codes: Vec<&str> = codes
+        .iter()
+        .copied()
+        .filter(|c| code_case::can_differ_by_case(c))
+        .collect();
+    if codes.is_empty() || !is_case_insensitive(conn, system_id) {
+        return Ok(HashMap::new());
+    }
+    let stored = stored_codes_like(conn, system_id, &codes, true)?;
+    Ok(code_case::respell(&codes, &stored))
+}
+
 /// How the supplements of a code system that is not case sensitive spell the
 /// `codes` a caller asks about: stored spelling → the asked codes it stands
 /// for. Only spellings that differ from the asked code are listed, and only
