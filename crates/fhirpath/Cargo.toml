@@ -22,9 +22,9 @@ R6 = ["helios-fhir/R6"]
 otel = ["helios-observability/otel"]
 
 [dependencies]
-helios-fhir = { path = "../fhir", version = "0.2.14", default-features = false }
-helios-fhirpath-support = { path = "../fhirpath-support", version = "0.2.14" }
-helios-observability = { path = "../observability", version = "0.2.14" }
+helios-fhir = { path = "../fhir", version = "0.2.15", default-features = false }
+helios-fhirpath-support = { path = "../fhirpath-support", version = "0.2.15" }
+helios-observability = { path = "../observability", version = "0.2.15" }
 chumsky = "0.10"
 stacker = "0.1" # Stack for the parser on threads with little left
 chrono = { workspace = true } # For date/time parsing and functions
