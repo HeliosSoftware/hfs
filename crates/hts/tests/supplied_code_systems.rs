@@ -1477,6 +1477,34 @@ async fn an_inline_value_set_is_expanded_once_for_a_batch(app: &impl App, base: 
     }
 }
 
+/// An import of a value set nobody has is left out, whoever answers for the
+/// clauses beside it.
+async fn an_unknown_import_is_left_out_beside_a_supplied_code_system(app: &impl App, base: &str) {
+    let part = value_set(
+        &format!("{base}/part"),
+        json!([{"system": format!("{base}/cs")}]),
+    );
+    app.import(&bundle(&[part])).await;
+    for beside in [
+        json!({"system": format!("{base}/cs")}),
+        json!({"valueSet": [format!("{base}/part")]}),
+    ] {
+        let resource = json!({"resourceType": "ValueSet", "status": "active", "compose": {
+            "include": [beside, {"valueSet": [format!("{base}/nobody-has")]}]}});
+        let entries = vec![
+            json!({"name": "valueSet", "resource": resource}),
+            tx(&code_system(&format!("{base}/cs"), "1.0.0")),
+        ];
+        let (status, body) = app.post("/ValueSet/$expand", parameters(entries)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["expansion"]["total"], 5, "{body}");
+        // PostgreSQL leaves it out without saying so, here as elsewhere.
+        if base.contains("/sqlite/") {
+            assert!(body.to_string().contains("nobody-has not found"), "{body}");
+        }
+    }
+}
+
 /// What a request holds in memory does not grow with the number of codes it
 /// asks about: the definition of a stored value set is read once and shared,
 /// whatever code systems, dates or versions the questions name.
@@ -1842,6 +1870,16 @@ macro_rules! scenarios {
             an_inline_value_set_is_expanded_once_for_a_batch(
                 &app,
                 concat!("http://hts.test/supplied/", $tag, "/inline-batch"),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn an_unknown_import_beside_supplied_codes_is_a_warning() {
+            let app = $app;
+            an_unknown_import_is_left_out_beside_a_supplied_code_system(
+                &app,
+                concat!("http://hts.test/supplied/", $tag, "/unknown-import"),
             )
             .await;
         }

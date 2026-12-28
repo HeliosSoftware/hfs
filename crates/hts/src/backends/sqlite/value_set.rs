@@ -944,8 +944,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 let include_count = compose["include"].as_array().map_or(0, |a| a.len());
                 if include_count > 0 && codes.is_empty() && warnings.len() >= include_count {
                     return Err(HtsError::NotFound(
-                        "None of the systems in the inline ValueSet compose could be resolved"
-                            .into(),
+                        crate::backends::NOTHING_RESOLVED.into(),
                     ));
                 }
 

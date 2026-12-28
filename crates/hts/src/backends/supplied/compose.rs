@@ -51,9 +51,9 @@ use crate::backends::compose_parameters;
 use crate::backends::expansion_restriction::ExpansionRestriction;
 use crate::backends::hierarchy::{ConceptKey, nest_expansion};
 use crate::backends::request_rows;
-use crate::backends::sha256_hex;
 use crate::backends::supplement_filters;
 use crate::backends::validate_answer::resolve_ver_against_candidates;
+use crate::backends::{NOTHING_RESOLVED, sha256_hex};
 use crate::error::HtsError;
 use crate::traits::{CodeSystemOperations, TerminologyBackend};
 use crate::tx_resources::TxValueSets;
@@ -1118,7 +1118,12 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         let versions = clause_versions(self.req, &value_set);
         let request = self.store_request(value_set);
         let expansion = self.overlay.stored.expand(self.ctx, request);
-        let mut entries = request_rows::without_persisting(expansion).await?.contains;
+        let mut entries = match request_rows::without_persisting(expansion).await {
+            Ok(response) => response.contains,
+            // It is a part of what is evaluated, and that part is empty.
+            Err(e) if found_nothing(&e) => Vec::new(),
+            Err(e) => return Err(e),
+        };
         self.charge(entries.len())?;
         // The store does not always say which version a code is from.
         let mut unsaid: HashMap<String, Option<String>> = HashMap::new();
@@ -1722,6 +1727,13 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         let mut stored_total = 0usize;
         let mut from_store: Vec<ExpansionContains> = Vec::new();
         if let Some(value_set) = stored {
+            let left = clauses(&value_set, "include");
+            let asks_for_all = left.len() == includes.len();
+            let unresolved: Vec<String> = left
+                .iter()
+                .flat_map(references)
+                .map(|url| format!("Referenced ValueSet {url} not found; excluded from expansion"))
+                .collect();
             let mut request = ExpandRequest {
                 filter: req.filter.clone(),
                 count: req.count,
@@ -1741,7 +1753,18 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
             }
             self.overlay.supplied.budget.charge_store_read()?;
             let expansion = self.overlay.stored.expand(self.ctx, request);
-            let response = request_rows::without_persisting(expansion).await?;
+            let response = match request_rows::without_persisting(expansion).await {
+                // The clauses left to the store refer to value sets nobody
+                // has. The others were answered here, so it is no error, as
+                // it is none for the store that has all of them.
+                Err(e) if found_nothing(&e) && !asks_for_all => ExpandResponse {
+                    total: Some(0),
+                    offset: None,
+                    contains: Vec::new(),
+                    warnings: unresolved,
+                },
+                outcome => outcome?,
+            };
             stored_total = response
                 .total
                 .map_or(response.contains.len(), |total| total as usize);
@@ -1885,6 +1908,11 @@ fn by_version(clause: &Value, versions_match: Option<bool>) -> bool {
             Some(matching) => !matching,
             None => filled(clause, "concept"),
         }
+}
+
+/// The store's answer when nothing a value set refers to is known to it.
+fn found_nothing(error: &HtsError) -> bool {
+    matches!(error, HtsError::NotFound(message) if message == NOTHING_RESOLVED)
 }
 
 fn is_unknown_version(error: &HtsError) -> bool {

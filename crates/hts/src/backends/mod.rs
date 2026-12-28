@@ -43,6 +43,12 @@ pub(crate) mod known_properties;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub mod supplied;
 
+/// What `$expand` of an inline value set says when nothing it refers to is
+/// known (SQLite).
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const NOTHING_RESOLVED: &str =
+    "None of the systems in the inline ValueSet compose could be resolved";
+
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod supplement_filters;
 
