@@ -485,6 +485,7 @@ as its text, so `"valueInteger": "10"` means the same as `"valueInteger": 10`.
 | `valueSet[]` references of one such entry | 64 | the same |
 | Code systems looked up to infer the system of a code | 64 | `ValueSet/$validate-code` with `inferSystem=true` and no `system`, over the value set and the value sets it imports, stored ones included. Code systems the request supplies are not counted |
 | Codes of a value set definition that are checked against their code system | 5,000, in 16 code system versions; 10 are reported | `ValueSet/$expand`, `ValueSet/$validate-code`. Not a refusal: the rest is not checked, so an unknown code beyond it is not reported. The codes of a code system are looked up together, in any case when it is not case sensitive; a code that lookup does not find is confirmed on its own (a code system with a grammar, such as UCUM, accepts codes it does not list), and the check ends after 20 such confirmations. A code system with more than 16 reserved code spaces is not checked |
+| Listed codes of code systems that reserve code spaces | 20,000 matched against the spaces; 10,000 in a space | `ValueSet/$expand`: `422` `too-costly`. A code system that reserves nothing does not count. See [reserved code spaces](#reserved-code-spaces) |
 | `valueset-expansion-parameter` extensions of one compose, and supplements it asks for with `useSupplement` | 64, and 32 | `ValueSet/$expand`, `ValueSet/$validate-code`. Not a refusal: the rest are ignored. The `valueset-supplement` extensions of a value set are all honoured |
 | Codes whose designations are read for a text `filter` in a language that is not the code system's own | 10,000, or `HTS_MAX_EXPANSION_SIZE` if that is less | `ValueSet/$expand`. Not a refusal: a larger value set is searched in the code system's own language |
 | Imported value sets read to find the supplements they ask for | 16, four levels deep; 32 supplements | `ValueSet/$expand`, `ValueSet/$validate-code`, for a value set that imports others. Not a refusal: a supplement that only an import beyond it asks for is not used |
@@ -1337,17 +1338,23 @@ or not anything defines it:
   the whole expansion: a value set that lists codes of a code system with
   reserved code spaces is not paged by the short cut for value sets that
   only list codes, so a listed code that is neither defined nor reserved is
-  left out of a page as it is left out of the whole expansion.
+  left out of a page as it is left out of the whole expansion. The same
+  holds with a text `filter`, on both stores.
 
 Limits: a code system has at most 16 code spaces, an expression is at most
 512 characters (and must compile within the size limit of the linear-time
 `regex` engine, so no look-around or back-references), and a code longer than
 128 bytes is in no space. With these limits, matching one code against the
 16 most expensive spaces that can be written takes about a millisecond
-(0.6 ms measured), so the 5,000 codes the unknown-code check looks at cost
-3 s at worst, and `$expand` of a value set that lists 10,000 such codes 9 s;
-matching the codes a value set lists stops within 16 codes once the request
-has timed out (408) or the client has gone. A space that cannot be used is ignored
+(0.6 ms measured). What bounds a request is the number of codes it matches:
+the unknown-code check looks at 5,000 codes of a value set definition, and
+`$expand` matches at most 20,000 listed codes of code systems that reserve
+code spaces, in a space or not, and refuses a value set that lists more
+(422 `too-costly`). That is about 15 s of matching for the worst spaces and
+codes that can be stored; with ordinary expressions it is milliseconds.
+Matching also stops within 16 codes once the request has timed out (408) or
+the client has gone. A code system that reserves nothing is matched against
+nothing and has no such limit. A space that cannot be used is ignored
 with a warning in the log; the others still apply. To decide membership the
 definition of the value set is read with the value sets it imports, at most
 32 of them and 16 deep: beyond that, or when an import is missing, a reserved
