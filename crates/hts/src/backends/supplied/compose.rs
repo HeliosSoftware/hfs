@@ -50,7 +50,7 @@ use super::validate::{Members, Requested};
 use crate::backends::compose_parameters;
 use crate::backends::expansion_restriction::ExpansionRestriction;
 use crate::backends::hierarchy::{ConceptKey, nest_expansion};
-use crate::backends::validate_answer::select_version_match;
+use crate::backends::validate_answer::resolve_ver_against_candidates;
 use crate::error::HtsError;
 use crate::traits::{CodeSystemOperations, TerminologyBackend};
 use crate::tx_resources::TxValueSets;
@@ -587,7 +587,11 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
                     .map(String::as_str)
             })
             .or_else(|| system_versions.get(system).map(String::as_str));
-        if let Some(code_system) = self.overlay.memory(self.ctx, system, version).await? {
+        if let Some(code_system) = self
+            .overlay
+            .memory_for_clause(self.ctx, system, version)
+            .await?
+        {
             return Ok(ClauseSystem::Supplied(code_system));
         }
         // Supplied, but not in this version, and nothing stored to fall back
@@ -896,7 +900,7 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
             .iter()
             .map(|version| (String::new(), version.clone()))
             .collect();
-        Ok(select_version_match(&rows, asked).and_then(|(_, version)| version))
+        Ok(resolve_ver_against_candidates(&rows, asked))
     }
 
     /// All the codes of `value_set`, which needs nothing supplied.

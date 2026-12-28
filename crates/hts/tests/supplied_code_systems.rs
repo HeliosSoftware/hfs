@@ -1105,6 +1105,8 @@ async fn a_supplied_version_is_validated_like_a_stored_one(
                 ("three", json!([{"system": url, "version": "3.0.0"}])),
                 ("wild", json!([{"system": url, "version": "3.x"}])),
                 ("nine", json!([{"system": url, "version": "9.0.0"}])),
+                ("bare", json!([{"system": url, "version": "3"}])),
+                ("start", json!([{"system": url, "version": "3.0"}])),
                 (
                     "listed",
                     json!([{"system": url, "concept": [{"code": "a"}]}]),
@@ -1158,8 +1160,8 @@ async fn a_supplied_version_is_validated_like_a_stored_one(
         let system_url = format!("{base}/SIDE/{system}");
         for asked in ["a", "A", "b", "c", "only3", "nope"] {
             let plain = json!({"system": system_url, "code": asked});
-            for version in ["1.0.0", "3.0.0", "9.0.0", "3.x", "1"] {
-                if version == "3.x" && name == "x-one" {
+            for version in ["1.0.0", "3.0.0", "9.0.0", "3.x", "1", "3", "3.0"] {
+                if version.starts_with("3") && version != "3.0.0" && name == "x-one" {
                     continue; // on which the backends disagree
                 }
                 let mut coding = plain.clone();
@@ -1184,9 +1186,9 @@ async fn a_supplied_version_is_validated_like_a_stored_one(
                 ],
             ));
             for (parameter, versions) in [
-                ("system-version", ["1.0.0", "3.0.0", "9.0.0"]),
-                ("force-system-version", ["1.0.0", "3.0.0", "9.0.0"]),
-                ("check-system-version", ["1.0.0", "3.0.0", "9.0.0"]),
+                ("system-version", ["1.0.0", "3.0.0", "9.0.0", "3"]),
+                ("force-system-version", ["1.0.0", "3.0.0", "9.0.0", "3"]),
+                ("check-system-version", ["1.0.0", "3.0.0", "9.0.0", "3"]),
             ] {
                 for version in versions {
                     let pin = json!({"name": parameter,
@@ -1211,6 +1213,29 @@ async fn a_supplied_version_is_validated_like_a_stored_one(
                     vec![json!({"name": "codeableConcept", "valueCodeableConcept": concept})],
                 ));
             }
+        }
+        // The expansion holds the same codes, or is refused in both cases.
+        let mut expansions = Vec::new();
+        for side in ["by-request", "by-store"] {
+            let mut entries = vec![uri("url", &format!("{base}/{side}/{name}"))];
+            if side == "by-request" {
+                entries.push(tx(&third(&format!("{base}/{side}/{system}"))));
+            }
+            let (status, answer) = app.post("/ValueSet/$expand", parameters(entries)).await;
+            let mut found: Vec<String> = answer["expansion"]["contains"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|entry| format!("{} {}", entry["version"], entry["code"]))
+                .collect();
+            found.sort();
+            expansions.push((status, found));
+        }
+        if expansions[0] != expansions[1] {
+            wrong.push(format!(
+                "{name}, expanded:\n  supplied {:?}\n  stored   {:?}",
+                expansions[0], expansions[1]
+            ));
         }
         for (question, entries) in questions {
             let mut answers = Vec::new();

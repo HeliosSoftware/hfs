@@ -204,13 +204,21 @@ impl<B: TerminologyBackend> Overlay<B> {
         let Some(state) = self.url_state(ctx, url).await? else {
             return Ok(None);
         };
-        let Some(code_system) = state.pick(version) else {
-            return Ok(None);
-        };
-        if let Some(refusal) = &code_system.refusal {
-            return Err(refusal.clone().into());
+        usable(state.pick(version))
+    }
+
+    /// The supplied code system that a clause of a value set on `url` (and
+    /// `version`) reads; see [`UrlState::pick_for_clause`].
+    pub(super) async fn memory_for_clause(
+        &self,
+        ctx: &TenantContext,
+        url: &str,
+        version: Option<&str>,
+    ) -> Result<Option<Arc<MemoryCodeSystem>>, HtsError> {
+        match self.url_state(ctx, url).await? {
+            Some(state) => usable(state.pick_for_clause(version)),
+            None => Ok(None),
         }
-        Ok(Some(Arc::clone(code_system)))
     }
 
     /// The usable supplied versions of `url` and whether the store has the
@@ -385,6 +393,18 @@ impl<B: TerminologyBackend> Overlay<B> {
             caused_by_unknown_system: Some(format!("{system}|{version}")),
             ..Default::default()
         }
+    }
+}
+
+fn usable(
+    code_system: Option<&Arc<MemoryCodeSystem>>,
+) -> Result<Option<Arc<MemoryCodeSystem>>, HtsError> {
+    match code_system {
+        Some(code_system) => match &code_system.refusal {
+            Some(refusal) => Err(refusal.clone().into()),
+            None => Ok(Some(Arc::clone(code_system))),
+        },
+        None => Ok(None),
     }
 }
 

@@ -167,6 +167,49 @@ pub(crate) struct UrlState {
 }
 
 impl UrlState {
+    /// The supplied code system a clause of a value set that names `version`
+    /// is on, if any. In a compose the stored backends read a version with a
+    /// dot as the start of one, or as a pattern, and any other as the very
+    /// version: `1` is not `1.0.0` there, as it is for [`pick`](Self::pick).
+    pub(crate) fn pick_for_clause(&self, version: Option<&str>) -> Option<&Arc<MemoryCodeSystem>> {
+        let Some(asked) = version.filter(|v| !v.is_empty()) else {
+            return self.memory.first();
+        };
+        let exact = |held: Option<&str>| held == Some(asked);
+        if let Some(code_system) = self.memory.iter().find(|cs| exact(cs.version.as_deref())) {
+            return Some(code_system);
+        }
+        if self.stored_versions.iter().any(|v| exact(v.as_deref())) {
+            return None;
+        }
+        // SNOMED CT edition URIs, edition-only URIs and bare release dates.
+        if let Some(chosen) =
+            crate::snomed_edition::select(&self.memory, |cs| cs.version.as_deref(), asked)
+        {
+            return chosen;
+        }
+        if !(asked.contains('.') || asked == "x") {
+            return None;
+        }
+        self.matching(asked)
+    }
+
+    /// The highest supplied version the pattern `version` matches: each `x`
+    /// is a wildcard, and a shorter pattern matches what starts with it.
+    fn matching(&self, version: &str) -> Option<&Arc<MemoryCodeSystem>> {
+        let pattern: Vec<&str> = version.split('.').collect();
+        self.memory.iter().find(|cs| {
+            cs.version.as_deref().is_some_and(|actual| {
+                let actual: Vec<&str> = actual.split('.').collect();
+                pattern.len() <= actual.len()
+                    && pattern
+                        .iter()
+                        .zip(&actual)
+                        .all(|(p, a)| *p == "x" || p == a)
+            })
+        })
+    }
+
     /// The supplied code system a reference to `version` means, if any.
     pub(crate) fn pick(&self, version: Option<&str>) -> Option<&Arc<MemoryCodeSystem>> {
         let Some(version) = version.filter(|v| !v.is_empty()) else {
@@ -196,17 +239,7 @@ impl UrlState {
         if !(version.contains(".x") || version == "x" || short) {
             return None;
         }
-        let pattern: Vec<&str> = version.split('.').collect();
-        self.memory.iter().find(|cs| {
-            cs.version.as_deref().is_some_and(|actual| {
-                let actual: Vec<&str> = actual.split('.').collect();
-                pattern.len() <= actual.len()
-                    && pattern
-                        .iter()
-                        .zip(&actual)
-                        .all(|(p, a)| *p == "x" || p == a)
-            })
-        })
+        self.matching(version)
     }
 }
 
