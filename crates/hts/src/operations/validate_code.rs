@@ -1135,7 +1135,9 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
                         "CodeableConcept.coding[0].code".to_string(),
                         "CodeableConcept.coding[0].code".to_string(),
                     ),
-                    _ => ("Coding.code".to_string(), "Coding.code".to_string()),
+                    // About the coding, as the warning for an inactive code
+                    // is (IG `extensions/validate-supplement-prop-base-code5`).
+                    _ => ("Coding".to_string(), "Coding".to_string()),
                 };
                 resp.issues.push(ValidationIssue {
                     severity: "warning".into(),
