@@ -80,12 +80,12 @@ impl RowBudget {
     /// Counts the `rows` one filter, clause or reference has read. An empty
     /// one counts as one row, so clauses that match nothing are bounded too.
     ///
-    /// Returns [`HtsError::TooCostly`] once the count passes the limit, or
+    /// Returns [`HtsError::ExpansionTooCostly`] once the count passes the limit, or
     /// once the request has been abandoned.
     pub(crate) fn charge(&self, rows: usize) -> Result<(), HtsError> {
         request_scope::check()?;
         if add(&self.shared.read, rows.max(1)) > self.limit {
-            return Err(HtsError::TooCostly(format!(
+            return Err(HtsError::ExpansionTooCostly(format!(
                 "ValueSet compose reads more than {} codes across its include, exclude and \
                  valueSet clauses (HTS_MAX_COMPOSE_ROWS); use fewer or narrower clauses",
                 self.limit
@@ -110,7 +110,7 @@ impl RowBudget {
         match &self.request_total {
             Some(total) if total.rows.load(Ordering::Relaxed) > limit => {
                 total.spent.store(true, Ordering::Relaxed);
-                Err(HtsError::TooCostly(format!(
+                Err(HtsError::ExpansionTooCostly(format!(
                     "the request reads more than {limit} codes in total to evaluate its value \
                      sets ({REQUEST_TOTAL_FACTOR} times HTS_MAX_COMPOSE_ROWS)"
                 )))
@@ -168,7 +168,7 @@ impl RowBudget {
         request_scope::check()?;
         let rows = codes.len().max(1);
         if add(&self.shared.reused, rows) > self.limit {
-            return Err(HtsError::TooCostly(format!(
+            return Err(HtsError::ExpansionTooCostly(format!(
                 "ValueSet compose uses more than {} codes from repeated valueSet references \
                  (HTS_MAX_COMPOSE_ROWS); refer to each value set fewer times",
                 self.limit
@@ -277,7 +277,7 @@ mod tests {
         }
         budget.charge(1_880_000).unwrap();
         let err = budget.charge(1).unwrap_err();
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err:?}");
         assert!(err.to_string().contains("3000000 codes"), "{err}");
     }
 

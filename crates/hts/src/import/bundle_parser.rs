@@ -15,6 +15,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::HtsError;
+use crate::import::hierarchy_edges::{CodeSpellings, EdgeKind, HierarchyProperties};
 
 // ── Public intermediate types ─────────────────────────────────────────────────
 
@@ -179,6 +180,8 @@ pub struct ParsedCodeSystem {
     /// Flat list of all concepts in the system (including nested descendants).
     /// Each entry carries `parent_code` so the hierarchy can be reconstructed.
     pub concepts: Vec<ParsedConcept>,
+    /// The properties under which this code system states its hierarchy.
+    pub hierarchy_properties: HierarchyProperties,
     /// The full original JSON resource (stored in `resource_json` column).
     pub resource_json: Value,
     /// Provenance precedence among rows sharing this canonical URL.
@@ -188,8 +191,8 @@ pub struct ParsedCodeSystem {
 
 /// One concept row, already flattened from the potentially nested FHIR tree.
 ///
-/// `parent_code` is `Some` when the concept was either nested under another
-/// concept **or** carried a `property[{code:"parent", valueCode:"X"}]` entry.
+/// The concept's hierarchy edges are [`ParsedConcept::edges`]: its nesting
+/// parent and what its `parent` / `child` properties state.
 #[derive(Debug)]
 pub struct ParsedConcept {
     pub code: String,
@@ -197,8 +200,34 @@ pub struct ParsedConcept {
     pub definition: Option<String>,
     pub properties: Vec<ParsedProperty>,
     pub designations: Vec<ParsedDesignation>,
-    /// The direct parent code, if any.  Used to populate `concept_hierarchy`.
+    /// The concept this one is nested in, if any (or, from a native importer,
+    /// its first parent). One of the edges [`ParsedConcept::edges`] yields.
     pub parent_code: Option<String>,
+}
+
+impl ParsedConcept {
+    /// Every hierarchy edge this concept states, as `(parent, child)` codes:
+    /// the concept it is nested in, each `parent` property value above it and
+    /// each `child` property value below it. An edge can come up more than
+    /// once; an edge from a concept to itself is left out.
+    ///
+    /// This is the only reading of a concept's edges: the writers of both
+    /// backends and `$closure` take them from here.
+    pub fn edges(&self) -> impl Iterator<Item = (&str, &str)> {
+        let code = self.code.as_str();
+        let nested = self.parent_code.as_deref().map(|parent| (parent, code));
+        let stated = self.properties.iter().filter_map(move |property| {
+            let (kind, other) = property.edge_target()?;
+            Some(match kind {
+                EdgeKind::Parent => (other, code),
+                EdgeKind::Child => (code, other),
+            })
+        });
+        nested
+            .into_iter()
+            .chain(stated)
+            .filter(|(parent, child)| parent != child)
+    }
 }
 
 /// A single FHIR concept property (e.g. `inactive`, `parent`).
@@ -207,10 +236,22 @@ pub struct ParsedProperty {
     pub code: String,
     pub value_type: String,
     pub value: String,
-    /// Set to `true` when this property encodes a hierarchy edge (`code == "parent"`).
-    pub is_parent_edge: bool,
-    /// The parent code for the hierarchy edge (only meaningful when `is_parent_edge`).
-    pub parent_code_value: Option<String>,
+    /// What the property states about the hierarchy, if anything: its value
+    /// is a parent or a child of the concept. See [`HierarchyProperties`].
+    pub edge: Option<EdgeKind>,
+    /// The stored spelling of the code the value names, when the code system
+    /// is not case sensitive and writes that code in another case than the
+    /// value does. `None` when the value is the code as stored.
+    pub edge_code: Option<String>,
+}
+
+impl ParsedProperty {
+    /// The edge this property states: its direction and the code at the
+    /// other end.
+    pub fn edge_target(&self) -> Option<(EdgeKind, &str)> {
+        let kind = self.edge?;
+        Some((kind, self.edge_code.as_deref().unwrap_or(&self.value)))
+    }
 }
 
 /// A single FHIR concept designation (alternate name or translation).
@@ -452,10 +493,12 @@ fn parse_code_system(cs: &Value) -> Option<ParsedCodeSystem> {
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let mut concepts: Vec<ParsedConcept> = Vec::new();
+    let hierarchy_properties = HierarchyProperties::of(cs);
 
     if let Some(top_level) = cs["concept"].as_array() {
-        flatten_concepts(top_level, None, &mut concepts);
+        flatten_concepts(top_level, None, &hierarchy_properties, &mut concepts);
     }
+    respell_edge_codes(&mut concepts, cs["caseSensitive"].as_bool());
 
     Some(ParsedCodeSystem {
         id,
@@ -466,6 +509,7 @@ fn parse_code_system(cs: &Value) -> Option<ParsedCodeSystem> {
         status: cs["status"].as_str().unwrap_or("active").to_owned(),
         content: cs["content"].as_str().unwrap_or("complete").to_owned(),
         concepts,
+        hierarchy_properties,
         resource_json: cs.clone(),
         authority_rank: AUTHORITY_UNKNOWN,
     })
@@ -473,12 +517,12 @@ fn parse_code_system(cs: &Value) -> Option<ParsedCodeSystem> {
 
 /// Recursively flatten a nested concept tree into a flat `Vec<ParsedConcept>`.
 ///
-/// `parent_code` is propagated to each child via the nesting relationship.
-/// A `"parent"` property on a concept also generates a hierarchy edge to the
-/// property's `valueCode` (in addition to or instead of the nesting edge).
+/// `parent_code` is the concept a concept is nested in. The properties that
+/// state a hierarchy edge are marked as such (see [`ParsedConcept::edges`]).
 fn flatten_concepts(
     concepts: &[Value],
     nesting_parent: Option<&str>,
+    hierarchy_properties: &HierarchyProperties,
     out: &mut Vec<ParsedConcept>,
 ) {
     for concept_val in concepts {
@@ -490,18 +534,11 @@ fn flatten_concepts(
         let display = concept_val["display"].as_str().map(str::to_owned);
         let definition = concept_val["definition"].as_str().map(str::to_owned);
 
-        // Parse properties; collect any additional parent-edge codes.
         let mut properties: Vec<ParsedProperty> = Vec::new();
-        let mut property_parent: Option<String> = None;
 
         if let Some(props) = concept_val["property"].as_array() {
             for prop in props {
-                if let Some(p) = parse_property(prop) {
-                    if p.is_parent_edge {
-                        if let Some(ref pv) = p.parent_code_value {
-                            property_parent = Some(pv.clone());
-                        }
-                    }
+                if let Some(p) = parse_property(prop, hierarchy_properties) {
                     properties.push(p);
                 }
             }
@@ -517,9 +554,7 @@ fn flatten_concepts(
             }
         }
 
-        // Determine effective parent code: nesting takes precedence; property
-        // parent is used when there is no nesting parent.
-        let parent_code = nesting_parent.map(str::to_owned).or(property_parent);
+        let parent_code = nesting_parent.map(str::to_owned);
 
         out.push(ParsedConcept {
             code: code.clone(),
@@ -532,32 +567,67 @@ fn flatten_concepts(
 
         // Recurse into nested children.
         if let Some(children) = concept_val["concept"].as_array() {
-            flatten_concepts(children, Some(&code), out);
+            flatten_concepts(children, Some(&code), hierarchy_properties, out);
         }
     }
 }
 
-fn parse_property(prop: &Value) -> Option<ParsedProperty> {
+fn parse_property(
+    prop: &Value,
+    hierarchy_properties: &HierarchyProperties,
+) -> Option<ParsedProperty> {
     let code = prop["code"].as_str()?.to_owned();
     let (value_type, value) = extract_property_value(prop);
     if value.is_empty() {
         return None;
     }
 
-    let is_parent_edge = code == "parent" && value_type == "code";
-    let parent_code_value = if is_parent_edge {
-        Some(value.clone())
-    } else {
-        None
-    };
+    let edge = hierarchy_properties.kind(&code, &value_type);
 
     Some(ParsedProperty {
         code,
         value_type,
         value,
-        is_parent_edge,
-        parent_code_value,
+        edge,
+        edge_code: None,
     })
+}
+
+/// Point each hierarchy property at the stored spelling of the code its
+/// value names, in a code system that is not case sensitive (see
+/// [`CodeSpellings`]). A value that is a code of the resource as written, or
+/// that names none of its codes, is left alone: its concept may be stored
+/// already, or arrive with a later part of a chunked load.
+fn respell_edge_codes(concepts: &mut [ParsedConcept], case_sensitive: Option<bool>) {
+    if case_sensitive == Some(true)
+        || !concepts
+            .iter()
+            .any(|c| c.properties.iter().any(|p| p.edge.is_some()))
+    {
+        return;
+    }
+    let respelled: Vec<(usize, usize, String)> = {
+        let spellings =
+            CodeSpellings::new(concepts.iter().map(|c| c.code.as_str()), case_sensitive);
+        concepts
+            .iter()
+            .enumerate()
+            .flat_map(|(c, concept)| {
+                let spellings = &spellings;
+                concept
+                    .properties
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, property)| property.edge.is_some())
+                    .filter_map(move |(p, property)| {
+                        Some((c, p, spellings.respelled(&property.value)?.to_owned()))
+                    })
+            })
+            .collect()
+    };
+    for (c, p, code) in respelled {
+        concepts[c].properties[p].edge_code = Some(code);
+    }
 }
 
 fn parse_designation(desig: &Value) -> Option<ParsedDesignation> {
@@ -1210,13 +1280,110 @@ mod tests {
         let parsed = parse_bundle(data).unwrap();
         let cs = &parsed.code_systems[0];
         let child = cs.concepts.iter().find(|c| c.code == "CHILD").unwrap();
-        assert_eq!(child.parent_code.as_deref(), Some("ROOT"));
+        assert_eq!(child.parent_code, None);
+        assert_eq!(child.edges().collect::<Vec<_>>(), [("ROOT", "CHILD")]);
         let parent_prop = child
             .properties
             .iter()
             .find(|p| p.code == "parent")
             .unwrap();
-        assert!(parent_prop.is_parent_edge);
+        assert_eq!(parent_prop.edge, Some(EdgeKind::Parent));
+    }
+
+    /// The edges of every concept of a code system, sorted.
+    fn edges_of(code_system: Value) -> Vec<(String, String)> {
+        let parsed = parse_code_system_value(&code_system).unwrap();
+        let mut edges: Vec<(String, String)> = parsed
+            .concepts
+            .iter()
+            .flat_map(|c| c.edges())
+            .map(|(parent, child)| (parent.to_owned(), child.to_owned()))
+            .collect();
+        edges.sort();
+        edges.dedup();
+        edges
+    }
+
+    fn pairs(edges: &[(&str, &str)]) -> Vec<(String, String)> {
+        edges
+            .iter()
+            .map(|(p, c)| (p.to_string(), c.to_string()))
+            .collect()
+    }
+
+    /// A property declared with the standard `parent` uri states the
+    /// hierarchy under any code, once per value: a concept has as many
+    /// parents as it states.
+    #[test]
+    fn a_property_declared_as_the_parent_property_states_edges() {
+        let edges = edges_of(serde_json::json!({
+            "resourceType": "CodeSystem", "url": "http://example.org/cs",
+            "property": [{
+                "code": "subsumedBy", "type": "code",
+                "uri": "http://hl7.org/fhir/concept-properties#parent"
+            }],
+            "concept": [
+                {"code": "A"}, {"code": "B"},
+                {"code": "C", "property": [
+                    {"code": "subsumedBy", "valueCode": "A"},
+                    {"code": "subsumedBy", "valueCode": "B"},
+                    {"code": "other", "valueCode": "A"}
+                ]}
+            ]
+        }));
+        assert_eq!(edges, pairs(&[("A", "C"), ("B", "C")]));
+    }
+
+    /// `child` properties, nesting and `parent` properties add up.
+    #[test]
+    fn nesting_and_both_properties_are_one_hierarchy() {
+        let edges = edges_of(serde_json::json!({
+            "resourceType": "CodeSystem", "url": "http://example.org/cs",
+            "concept": [
+                {"code": "A", "property": [{"code": "child", "valueCode": "D"}],
+                 "concept": [{"code": "B"}]},
+                {"code": "C", "property": [{"code": "parent", "valueCode": "A"}]},
+                {"code": "D", "property": [
+                    {"code": "parent", "valueCode": "A"},
+                    {"code": "parent", "valueCode": "D"}
+                ]}
+            ]
+        }));
+        assert_eq!(edges, pairs(&[("A", "B"), ("A", "C"), ("A", "D")]));
+    }
+
+    /// In a code system that is not case sensitive a property value names
+    /// the concept whatever case it is written in; the edge carries the
+    /// stored spelling and the property keeps its value.
+    #[test]
+    fn an_edge_carries_the_stored_spelling_of_its_code() {
+        let code_system = |case_sensitive: Value| {
+            let mut cs = serde_json::json!({
+                "resourceType": "CodeSystem", "url": "http://example.org/cs",
+                "concept": [
+                    {"code": "Top", "property": [{"code": "child", "valueCode": "LEAF"}]},
+                    {"code": "Kid", "property": [{"code": "parent", "valueCode": "TOP"}]},
+                    {"code": "Leaf"}
+                ]
+            });
+            if !case_sensitive.is_null() {
+                cs["caseSensitive"] = case_sensitive;
+            }
+            cs
+        };
+        for case_sensitive in [Value::Null, Value::Bool(false)] {
+            assert_eq!(
+                edges_of(code_system(case_sensitive)),
+                pairs(&[("Top", "Kid"), ("Top", "Leaf")])
+            );
+        }
+        assert_eq!(
+            edges_of(code_system(Value::Bool(true))),
+            pairs(&[("TOP", "Kid"), ("Top", "LEAF")])
+        );
+        let parsed = parse_code_system_value(&code_system(Value::Bool(false))).unwrap();
+        let kid = parsed.concepts.iter().find(|c| c.code == "Kid").unwrap();
+        assert_eq!(kid.properties[0].value, "TOP");
     }
 
     #[test]
@@ -1280,16 +1447,17 @@ mod tests {
             "userSelected": true,
             "extension": [{"url": "http://example.org/note", "valueString": "detail"}]
         });
-        let property = parse_property(&serde_json::json!({
-            "code": "maps-to", "valueCoding": coding
-        }))
+        let property = parse_property(
+            &serde_json::json!({"code": "maps-to", "valueCoding": coding}),
+            &HierarchyProperties::default(),
+        )
         .unwrap();
         assert_eq!(property.value_type, "Coding");
         assert_eq!(
             serde_json::from_str::<Value>(&property.value).unwrap(),
             coding
         );
-        assert!(!property.is_parent_edge);
+        assert_eq!(property.edge, None);
     }
 
     #[test]
@@ -1302,9 +1470,10 @@ mod tests {
             serde_json::json!([]),
         ] {
             assert!(
-                parse_property(&serde_json::json!({
-                    "code": "maps-to", "valueCoding": value
-                }))
+                parse_property(
+                    &serde_json::json!({"code": "maps-to", "valueCoding": value}),
+                    &HierarchyProperties::default(),
+                )
                 .is_none()
             );
         }

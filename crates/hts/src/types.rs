@@ -102,6 +102,11 @@ pub struct LookupResponse {
     pub definition: Option<String>,
     pub properties: Vec<PropertyValue>,
     pub designations: Vec<DesignationValue>,
+    /// Whether the concept is not selectable (abstract): it has the
+    /// `notSelectable` property with the value true. Known whether or not
+    /// `properties` was asked to hold that property.
+    #[serde(default)]
+    pub not_selectable: bool,
 }
 
 // ─── $validate-code ───────────────────────────────────────────────────────────
@@ -422,9 +427,10 @@ pub struct ExpandRequest {
     pub max_expansion_size: Option<u32>,
     /// The server's configured expansion limit, which the per-request
     /// `max_expansion_size` may exceed up to the ceiling. A backend that
-    /// persists derived expansions keeps only sets no larger than this, so a
-    /// caller cannot raise what is written to disk. `None` falls back to
-    /// `max_expansion_size`.
+    /// persists derived expansions keeps only sets no larger than this, and
+    /// PostgreSQL derives from it how many concepts one expansion may load, so
+    /// a caller cannot raise what is written to disk or held in memory. `None`
+    /// falls back to `max_expansion_size`.
     #[serde(skip)]
     pub persisted_expansion_limit: Option<u32>,
     /// Point-in-time date for evaluation (ISO-8601).
@@ -478,7 +484,7 @@ pub struct ExpandRequest {
 }
 
 impl ExpandRequest {
-    /// Refuses, with `HtsError::TooCostly`, an answer that would return more
+    /// Refuses, with `HtsError::ExpansionTooCostly`, an answer that would return more
     /// than `max_expansion_size` codes. `total` counts the codes that `filter`
     /// leaves, before `count` and `offset`.
     ///
@@ -490,7 +496,11 @@ impl ExpandRequest {
     pub(crate) fn check_expansion_size(&self, total: usize, tree: bool) -> Result<(), HtsError> {
         match self.max_expansion_size {
             Some(limit) if (tree || self.count.is_none()) && total as u64 > u64::from(limit) => {
-                Err(HtsError::expansion_too_costly(total, limit))
+                Err(HtsError::expansion_too_costly(
+                    "ValueSet expansion",
+                    total,
+                    limit,
+                ))
             }
             _ => Ok(()),
         }

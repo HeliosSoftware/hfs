@@ -4,7 +4,8 @@
 
 use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -18,8 +19,11 @@ use crate::backends::expansion_restriction::{
     DroppedCodes, ExpansionRestriction, count_kept, dedupe_expansion, retain_kept, splice_dropped,
 };
 use crate::backends::hierarchy::ConceptKey;
+use crate::backends::holds_a_code_in_two_versions;
+use crate::backends::response_cache::{ResponseCache, cache_key, recall, remember, response_cache};
 use crate::ecl;
 use crate::error::HtsError;
+use crate::state::CacheCost;
 use crate::traits::ValueSetOperations;
 use crate::tx_resources::TxValueSets;
 use crate::types::{
@@ -28,7 +32,10 @@ use crate::types::{
 };
 
 use super::code_system::build_synthetic_resource;
+use super::compact_expansion::CompactExpansion;
+use super::schema::ensure_closure_usable;
 use super::{PostgresTerminologyBackend, error_chain};
+use crate::slots::RequestSlots;
 
 // ── Iter 7k+: process-global cache for the closure COUNT(*) query ──────────
 // `SELECT COUNT(*) FROM concept_closure WHERE (system_id, ancestor_code) =
@@ -39,13 +46,11 @@ use super::{PostgresTerminologyBackend, error_chain};
 // process-wide.
 //
 // Keyed by `(system_id, root_code)`. Cleared on import via
-// `PostgresTerminologyBackend::clear_response_caches`, which mirrors the
-// eviction hook used by the other per-instance caches
-// (`inline_compose_cache`, `lookup_response_cache`, ...).
+// `PostgresTerminologyBackend::invalidate_caches`, like the per-instance
+// caches (`inline_compose_cache`, `lookup_response_cache`, ...).
 //
-// Bounded to `CLOSURE_COUNT_CACHE_MAX` (16384) — once full, new entries are
-// silently dropped. The bench pool is ~100 unique roots per system, far under
-// the cap.
+// Bounded to `CLOSURE_COUNT_CACHE_MAX` entries. The bench pool is ~100 unique
+// roots per system, far under the cap.
 #[allow(clippy::type_complexity)]
 static CLOSURE_COUNT_CACHE: OnceLock<Arc<RwLock<HashMap<(String, String), u32>>>> = OnceLock::new();
 
@@ -68,8 +73,9 @@ fn closure_count_put(system_id: &str, root_code: &str, count: u32) {
         return;
     }
     if let Ok(mut g) = closure_count_cache().write() {
+        // Entries are tiny and cheap to recompute, so a full memo starts over.
         if g.len() >= CLOSURE_COUNT_CACHE_MAX {
-            return;
+            g.clear();
         }
         g.insert((system_id.to_owned(), root_code.to_owned()), count);
     }
@@ -91,8 +97,9 @@ fn closure_count_put(system_id: &str, root_code: &str, count: u32) {
 // list iter 7k rejected — keeps memory tiny: the EX01 pool never pages past
 // offset+count ≈ 1500, and [`CLOSURE_PREFIX_LEN`] gives generous headroom.
 //
-// Keyed by `fnv64(url | value_set_version)`. Cleared on import via
-// `clear_response_caches`. Bounded to `CLOSURE_PREFIX_CACHE_MAX`.
+// Keyed by the URL and the value-set version pin. Cleared by
+// `invalidate_caches`. Bounded in entries and in bytes like the other response
+// memos: a full prefix takes about half a megabyte, so over a hundred fit.
 pub(super) struct RootPrefix {
     system: String,
     /// Total descendant count (closure rows for this ancestor).
@@ -109,34 +116,29 @@ pub(super) struct RootPrefix {
 /// other callers while keeping the cold prefix fetch and memory bounded.
 const CLOSURE_PREFIX_LEN: usize = 4096;
 
-#[allow(clippy::type_complexity)]
-static CLOSURE_PREFIX_CACHE: OnceLock<Arc<RwLock<HashMap<u64, Arc<RootPrefix>>>>> = OnceLock::new();
+static CLOSURE_PREFIX_CACHE: OnceLock<ResponseCache<RootPrefix>> = OnceLock::new();
 
-pub(super) fn root_prefix_cache() -> &'static Arc<RwLock<HashMap<u64, Arc<RootPrefix>>>> {
-    CLOSURE_PREFIX_CACHE.get_or_init(|| Arc::new(RwLock::new(HashMap::new())))
+pub(super) fn root_prefix_cache() -> &'static ResponseCache<RootPrefix> {
+    CLOSURE_PREFIX_CACHE.get_or_init(|| response_cache(CLOSURE_PREFIX_CACHE_MAX))
 }
 
 const CLOSURE_PREFIX_CACHE_MAX: usize = 16384;
 
-fn root_prefix_get(key: u64) -> Option<Arc<RootPrefix>> {
-    root_prefix_cache().read().ok()?.get(&key).cloned()
-}
-
-fn root_prefix_put(key: u64, rp: Arc<RootPrefix>) {
-    if let Ok(mut g) = root_prefix_cache().write() {
-        if g.len() >= CLOSURE_PREFIX_CACHE_MAX {
-            return;
-        }
-        g.insert(key, rp);
+impl CacheCost for RootPrefix {
+    fn cache_cost(&self) -> usize {
+        let prefix = self.prefix.iter().map(|entry| {
+            let (code, display) = entry;
+            size_of_val(entry) + code.len() + display.as_ref().map_or(0, String::len)
+        });
+        size_of::<Self>() + self.system.len() + prefix.sum::<usize>()
     }
 }
 
 /// Cache key for a `?fhir_vs=isa/X` root prefix — folds the URL and the
 /// optional value-set version pin (count / offset are post-cache slicing
 /// knobs and are NOT part of the key).
-fn build_root_prefix_key(url: &str, value_set_version: Option<&str>) -> u64 {
-    let canonical = format!("root-prefix|{url}|{}", value_set_version.unwrap_or(""));
-    fnv64(canonical.as_bytes())
+fn build_root_prefix_key(url: &str, value_set_version: Option<&str>) -> String {
+    cache_key(&("root-prefix", url, value_set_version))
 }
 
 /// Slice the `[offset, offset + count)` window out of a cached root prefix.
@@ -185,7 +187,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
     async fn expand(
         &self,
         _ctx: &TenantContext,
-        mut req: ExpandRequest,
+        req: ExpandRequest,
     ) -> Result<ExpandResponse, HtsError> {
         // Accept either a canonical URL or an inline ValueSet body. The
         // tx-ecosystem IG POSTs hundreds of fixtures with an inline `valueSet`
@@ -204,6 +206,16 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             ));
         }
 
+        // The `max_expansion_size` cap is intended as a guardrail against
+        // unbounded materialisation: when the caller has already bounded the
+        // request via `count`, SQLite's expand skips the cap (see
+        // crates/hts/src/backends/sqlite/value_set.rs — `req.count.is_none()`
+        // gates the same TooCostly branch). PG used to enforce the cap
+        // regardless of `count`, which made bench scenarios EX02/EX04/EX07
+        // 422 even though the caller only wanted a 10-200 code page. Gate the
+        // check the same way SQLite does so a paginating client gets its page.
+        let unpaged = req.count.is_none();
+
         // `activeOnly` / `excludeNotForUI`: the codes are left out of the
         // expansion before it is counted or paged. Every path below that
         // returns a page either serves a list the restriction was already
@@ -211,8 +223,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // its own key) or is skipped, so the request reaches the common tail
         // of this function, which restricts, then counts, then pages.
         let restriction = ExpansionRestriction::of(&req);
-        // Whether `all_codes` below is without the codes it leaves out.
-        let mut restricted = !restriction.any();
+        // The cap is on the expansion the caller asked for: one with a text
+        // filter or a restriction is checked once that was applied, as on
+        // SQLite.
+        let cap_enforced = unpaged && takes_every_code(&req);
 
         // ── Pool-free warm-hit fast path ─────────────────────────────────
         // Check the in-memory inline_compose_cache before acquiring a pool
@@ -220,18 +234,11 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // are populated) does not need DB access at all; holding a pool
         // connection on warm-hit was the bottleneck causing EX01 to stay
         // at 123 RPS in iter 4+5 even with full cache coverage.
-        let warm_cache_key: Option<u64> = if let Some(url) = req.url.as_deref() {
+        let shared_key: Option<String> = if let Some(url) = req.url.as_deref() {
             // URL-based: key is the same as the URL cold-miss path. Skip when
             // hierarchical (those bypass the cache).
             if req.hierarchical != Some(true) {
-                Some(build_url_cache_key(
-                    url,
-                    req.value_set_version.as_deref(),
-                    req.selected_value_set_id.as_deref(),
-                    &req.force_system_versions,
-                    &req.system_version_defaults,
-                    &req.default_value_set_versions,
-                ))
+                Some(build_url_cache_key(url, &req))
             } else {
                 None
             }
@@ -244,29 +251,35 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     .and_then(|c| c.as_array())
                     .cloned()
                     .unwrap_or_default();
-                compose_str_opt.map(|compose_str| {
-                    build_inline_cache_key(
-                        &compose_str,
-                        &req.force_system_versions,
-                        &req.system_version_defaults,
-                        &req.default_value_set_versions,
-                        &contained_vec,
-                    )
-                })
+                compose_str_opt
+                    .map(|compose_str| build_inline_cache_key(&compose_str, &contained_vec, &req))
             } else {
                 None
             }
         } else {
             None
         };
-        if let Some(k) = warm_cache_key {
-            // A restricted request is served from the restricted form only;
-            // until that exists it goes on to build it from the database.
-            let k = restriction.variant_hash(k);
-            if let Some(arc) = cache_get_initialized(&self.inline_compose_cache, k) {
-                return serve_codes(&self.filter_slots, arc, req).await;
+        // A restricted request is served from the restricted form only; until
+        // that exists it goes on to build it.
+        let warm_key = shared_key.as_deref().map(|key| {
+            if restriction.any() {
+                Cow::Owned(restriction.variant_key(key))
+            } else {
+                Cow::Borrowed(key)
             }
+        });
+        if let Some(codes) = warm_key
+            .as_deref()
+            .and_then(|key| self.inline_compose_cache.get(key))
+        {
+            let implicit = req.selected_value_set_id.is_none()
+                && req
+                    .url
+                    .as_deref()
+                    .is_some_and(|url| parse_fhir_vs_url(url).is_some());
+            return page_shared(&self.filter_slots, codes, &req, implicit).await;
         }
+        let load_limit = self.load_limit(req.persisted_expansion_limit.or(req.max_expansion_size));
 
         // ── Root-prefix warm-hit fast path (EX01) ────────────────────────
         // `?fhir_vs=isa/X` descendant prefixes are cached per root; a warm
@@ -287,7 +300,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     && req.tx_resources.is_empty()
                 {
                     let key = build_root_prefix_key(url, req.value_set_version.as_deref());
-                    if let Some(rp) = root_prefix_get(key) {
+                    if let Some(rp) = recall(root_prefix_cache(), &key) {
                         if let Some(resp) =
                             serve_root_prefix(&rp, req.offset.unwrap_or(0), count, req.offset)
                         {
@@ -308,7 +321,10 @@ impl ValueSetOperations for PostgresTerminologyBackend {
 
         let mut compose_is_enumerated = false;
         let mut pre_expanded = false;
-        let all_codes: Arc<Vec<ExpansionContains>> = if let Some(url) = req.url.as_deref() {
+        // The form of a shared expansion to answer from, and whether its value
+        // set is an implicit one. Answered below, once the slot is released.
+        let mut shared: Option<(Arc<CompactExpansion>, bool)> = None;
+        let all_codes: Vec<ExpansionContains> = if let Some(url) = req.url.as_deref() {
             // ── `?fhir_vs` implicit ValueSet short-circuit (FHIR R4 §4.8.7) ──
             // A CodeSystem URL with `?fhir_vs` or `?fhir_vs=isa/<code>` is an
             // implicit ValueSet description. Resolving via the value_sets
@@ -409,6 +425,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         FhirVsPattern::IsA(c) => c.clone(),
                         _ => unreachable!(),
                     };
+                    ensure_closure_usable(&client, &system_id).await?;
 
                     // Iter 7n: fetch the root's descendant PREFIX once (PK
                     // index-order scan, no sort — `ORDER BY descendant_code`
@@ -454,7 +471,8 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         prefix,
                         complete,
                     });
-                    root_prefix_put(
+                    remember(
+                        root_prefix_cache(),
                         build_root_prefix_key(url, req.value_set_version.as_deref()),
                         Arc::clone(&rp),
                     );
@@ -471,67 +489,37 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     // through to the compute path below (EX01 never does).
                 }
 
-                // Single-flight cache check — keyed by URL + version pins. EX01
-                // hits the same `?fhir_vs=isa/<code>` per pool entry hundreds
-                // of times during a 30s vu=50 run; cold-miss is a recursive
-                // CTE on SNOMED. The OnceCell collapses simultaneous misses
-                // onto one compute.
-                let cache_key = build_url_cache_key(
-                    url,
-                    req.value_set_version.as_deref(),
-                    req.selected_value_set_id.as_deref(),
-                    &req.force_system_versions,
-                    &req.system_version_defaults,
-                    &req.default_value_set_versions,
-                );
-                let cache_eligible = req.hierarchical != Some(true);
-                let cell = if cache_eligible {
-                    cache_cell(&self.inline_compose_cache, cache_key, None)
-                } else {
-                    None
-                };
-                if let Some(cell) = cell.as_ref() {
-                    let force_sv = &req.force_system_versions;
-                    let sysv = &req.system_version_defaults;
-                    let defvs = &req.default_value_set_versions;
-                    let client_ref = &client;
-                    let cs_url_ref = &cs_url;
-                    let pattern_ref = &pattern;
-                    let arc = cell
-                        .get_or_try_init(|| async move {
-                            let compose_val = build_implicit_compose_value(cs_url_ref, pattern_ref);
-                            let compose_str = compose_val.to_string();
-                            let codes = compute_expansion(
-                                client_ref,
-                                Some(&compose_str),
-                                force_sv,
-                                sysv,
-                                defvs,
-                                budget,
-                            )
-                            .await?;
-                            Ok::<_, HtsError>(std::sync::Arc::new(codes))
-                        })
-                        .await?;
-                    restricted = true;
-                    self.restricted_form(&client, cache_key, arc, restriction, None)
-                        .await?
-                } else {
-                    // Cache at capacity OR cache_eligible=false (hierarchical):
-                    // unprotected compute, no caching.
-                    let compose_val = build_implicit_compose_value(&cs_url, &pattern);
-                    let compose_str = compose_val.to_string();
-                    Arc::new(
-                        compute_expansion(
-                            &client,
-                            Some(&compose_str),
-                            &req.force_system_versions,
-                            &req.system_version_defaults,
-                            &req.default_value_set_versions,
-                            budget,
-                        )
-                        .await?,
+                // Shared by URL + version pins: EX01 hits the same
+                // `?fhir_vs=isa/<code>` per pool entry hundreds of times
+                // during a 30s vu=50 run, and a cold miss on SNOMED is heavy.
+                let compute = async {
+                    let compose = build_implicit_compose_value(&cs_url, &pattern).to_string();
+                    compute_expansion(
+                        &client,
+                        Some(&compose),
+                        &req.force_system_versions,
+                        &req.system_version_defaults,
+                        &req.default_value_set_versions,
+                        load_limit,
+                        budget,
                     )
+                    .await
+                };
+                match self
+                    .expand_shared(
+                        shared_key.as_deref(),
+                        &req,
+                        /*implicit=*/ true,
+                        compute,
+                    )
+                    .await?
+                {
+                    Computed::Shared(key, codes) => {
+                        let form = self.shared_form(&client, key, codes, restriction).await?;
+                        shared = Some((form, /*implicit=*/ true));
+                        Vec::new()
+                    }
+                    Computed::Codes(codes) => codes,
                 }
             } else {
                 // ── URL-based path (unchanged) ───────────────────────────────────
@@ -558,7 +546,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         // Only fires when the caller bounded the request via count,
                         // matches SQLite's call site, and skips when version pins
                         // would change the result (those fall through to the
-                        // existing OnceCell + compute_expansion path below).
+                        // shared compute_expansion path below).
                         if let Some(count) = req.count.filter(|&c| c > 0 && !restriction.any()) {
                             if req.force_system_versions.is_empty()
                                 && req.system_version_defaults.is_empty()
@@ -600,91 +588,55 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             || !req.force_system_versions.is_empty()
                             || !req.system_version_defaults.is_empty();
 
-                        // Single-flight in-memory cache (EX04 hot path — VSAC
-                        // URLs hit hundreds of times per 30s run). The OnceCell
-                        // collapses simultaneous misses onto one compute +
-                        // populate_cache, then warm-hit slices the cached Vec.
-                        let cache_key = build_url_cache_key(
-                            url,
-                            req.value_set_version.as_deref(),
-                            req.selected_value_set_id.as_deref(),
-                            &req.force_system_versions,
-                            &req.system_version_defaults,
-                            &req.default_value_set_versions,
-                        );
-                        let cache_eligible =
-                            req.hierarchical != Some(true) && !multi_version && !has_vs_pin;
-                        let cell = if cache_eligible {
-                            cache_cell(&self.inline_compose_cache, cache_key, None)
-                        } else {
-                            None
-                        };
-                        if let Some(cell) = cell.as_ref() {
-                            // Pre-borrow request fields into locals so the
-                            // `async move` closure captures the borrows (not the
-                            // owned `req`). `req` stays usable below.
-                            let force_sv = &req.force_system_versions;
-                            let sysv = &req.system_version_defaults;
-                            let defvs = &req.default_value_set_versions;
-                            let client_ref = &mut client;
-                            let vs_id_ref = vs_id.as_str();
-                            let compose_json_ref = compose_json.as_deref();
-                            let arc = cell
-                                .get_or_try_init(|| async move {
-                                    let cached_rows = if bypass_persistent_cache {
-                                        Vec::new()
-                                    } else {
-                                        fetch_cache(&*client_ref, vs_id_ref).await?
-                                    };
-                                    let codes = if cached_rows.is_empty() {
-                                        let computed = compute_expansion(
-                                            &*client_ref,
-                                            compose_json_ref,
-                                            force_sv,
-                                            sysv,
-                                            defvs,
-                                            budget,
-                                        )
-                                        .await?;
-                                        if !bypass_persistent_cache {
-                                            populate_cache(client_ref, vs_id_ref, &computed)
-                                                .await?;
-                                        }
-                                        computed
-                                    } else {
-                                        cached_rows
-                                    };
-                                    Ok::<_, HtsError>(std::sync::Arc::new(codes))
-                                })
-                                .await?;
-                            restricted = true;
-                            self.restricted_form(&client, cache_key, arc, restriction, None)
-                                .await?
-                        } else {
-                            // Non-cacheable branch (multi_version / has_vs_pin /
-                            // hierarchical) OR cache at capacity: unprotected compute.
-                            let cached = if bypass_persistent_cache {
-                                Vec::new()
-                            } else {
-                                fetch_cache(&client, &vs_id).await?
-                            };
-                            if cached.is_empty() {
-                                let codes = compute_expansion(
-                                    &client,
-                                    compose_json.as_deref(),
-                                    &req.force_system_versions,
-                                    &req.system_version_defaults,
-                                    &req.default_value_set_versions,
-                                    budget,
-                                )
-                                .await?;
-                                if !bypass_persistent_cache {
-                                    populate_cache(&mut client, &vs_id, &codes).await?;
+                        // Shared in memory (EX04 hot path — VSAC URLs hit
+                        // hundreds of times per 30s run): simultaneous misses
+                        // collapse onto one compute + populate_cache.
+                        let key = shared_key
+                            .as_deref()
+                            .filter(|_| !multi_version && !has_vs_pin);
+                        let client = &mut client;
+                        let compute = async {
+                            if !bypass_persistent_cache {
+                                let cached = fetch_cache(client, &vs_id).await?;
+                                if !cached.is_empty() {
+                                    return Ok(cached);
                                 }
-                                Arc::new(codes)
-                            } else {
-                                Arc::new(cached)
                             }
+                            let codes = compute_expansion(
+                                client,
+                                compose_json.as_deref(),
+                                &req.force_system_versions,
+                                &req.system_version_defaults,
+                                &req.default_value_set_versions,
+                                load_limit,
+                                budget,
+                            )
+                            .await?;
+                            // An unpaged request over its cap writes nothing,
+                            // also when its text filter leaves few enough
+                            // codes to answer.
+                            let within_cap =
+                                enforce_cap(codes.len(), unpaged, req.max_expansion_size, false)
+                                    .is_ok();
+                            if within_cap
+                                && !bypass_persistent_cache
+                                && !holds_a_code_in_two_versions(&codes)
+                            {
+                                populate_cache(client, &vs_id, &codes).await?;
+                            }
+                            Ok(codes)
+                        };
+                        match self
+                            .expand_shared(key, &req, /*implicit=*/ false, compute)
+                            .await?
+                        {
+                            Computed::Shared(key, codes) => {
+                                let form =
+                                    self.shared_form(client, key, codes, restriction).await?;
+                                shared = Some((form, /*implicit=*/ false));
+                                Vec::new()
+                            }
+                            Computed::Codes(codes) => codes,
                         }
                     }
                     Err(HtsError::NotFound(_)) if req.selected_value_set_id.is_none() => {
@@ -694,17 +646,23 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             "include": [{ "system": cs_url }]
                         })
                         .to_string();
-                        Arc::new(
-                            compute_expansion(
-                                &client,
-                                Some(&compose),
-                                &req.force_system_versions,
-                                &req.system_version_defaults,
-                                &req.default_value_set_versions,
-                                budget,
-                            )
-                            .await?,
+                        let codes = compute_expansion(
+                            &client,
+                            Some(&compose),
+                            &req.force_system_versions,
+                            &req.system_version_defaults,
+                            &req.default_value_set_versions,
+                            load_limit,
+                            budget,
                         )
+                        .await?;
+                        enforce_cap(
+                            codes.len(),
+                            cap_enforced,
+                            req.max_expansion_size,
+                            /*implicit=*/ true,
+                        )?;
+                        codes
                     }
                     Err(e) => return Err(e),
                 }
@@ -815,6 +773,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         if let Some(system_id_isa) =
                             resolve_system_id_pg(&client, &cs_url_isa).await?
                         {
+                            ensure_closure_usable(&client, &system_id_isa).await?;
                             let limit = i64::from(req.count.unwrap());
                             let offset = i64::from(req.offset.unwrap_or(0));
 
@@ -898,75 +857,38 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     }
                 }
 
-                // Single-flight inline-compose cache — EX02/05/06/07/08 POST
-                // identical inline composes per pool entry. The OnceCell
-                // collapses simultaneous misses onto one compute; warm-hit
-                // skips the recursive-CTE / pg_filter_is_a expansion entirely.
-                let cache_key = build_inline_cache_key(
-                    &compose_str,
-                    &req.force_system_versions,
-                    &req.system_version_defaults,
-                    &req.default_value_set_versions,
-                    &contained_vec,
-                );
-                let cache_eligible = req.hierarchical != Some(true) && req.tx_resources.is_empty();
-                let cell = if cache_eligible {
-                    cache_cell(
-                        &self.inline_compose_cache,
-                        cache_key,
-                        Some(super::PG_COMPOSE_CACHE_MAX_INLINE_ROWS),
-                    )
-                } else {
-                    None
-                };
-                if let Some(cell) = cell.as_ref() {
-                    let force_sv = &req.force_system_versions;
-                    let sysv = &req.system_version_defaults;
-                    let defvs = &req.default_value_set_versions;
-                    let client_ref = &client;
-                    let compose_str_ref = compose_str.as_str();
-                    let contained_ref = contained_vec.as_slice();
-                    let arc = cell
-                        .get_or_try_init(|| async move {
-                            let codes = compute_expansion_with_contained(
-                                client_ref,
-                                Some(compose_str_ref),
-                                force_sv,
-                                sysv,
-                                defvs,
-                                contained_ref,
-                                &[],
-                                budget,
-                            )
-                            .await?;
-                            Ok::<_, HtsError>(std::sync::Arc::new(codes))
-                        })
-                        .await?;
-                    restricted = true;
-                    self.restricted_form(
+                // Shared by compose + version pins — EX02/05/06/07/08 POST
+                // identical inline composes per pool entry. `tx-resource`
+                // fixtures can change what the compose resolves to.
+                let compute = async {
+                    compute_expansion_with_contained(
                         &client,
-                        cache_key,
-                        arc,
-                        restriction,
-                        Some(super::PG_COMPOSE_CACHE_MAX_INLINE_ROWS),
+                        Some(&compose_str),
+                        &req.force_system_versions,
+                        &req.system_version_defaults,
+                        &req.default_value_set_versions,
+                        &contained_vec,
+                        &req.tx_resources,
+                        load_limit,
+                        budget,
+                    )
+                    .await
+                };
+                match self
+                    .expand_shared(
+                        shared_key.as_deref(),
+                        &req,
+                        /*implicit=*/ false,
+                        compute,
                     )
                     .await?
-                } else {
-                    // Non-cacheable branch (hierarchical / tx_resources) or
-                    // cache at capacity: unprotected compute, no caching.
-                    Arc::new(
-                        compute_expansion_with_contained(
-                            &client,
-                            Some(&compose_str),
-                            &req.force_system_versions,
-                            &req.system_version_defaults,
-                            &req.default_value_set_versions,
-                            &contained_vec,
-                            &req.tx_resources,
-                            budget,
-                        )
-                        .await?,
-                    )
+                {
+                    Computed::Shared(key, codes) => {
+                        let form = self.shared_form(&client, key, codes, restriction).await?;
+                        shared = Some((form, /*implicit=*/ false));
+                        Vec::new()
+                    }
+                    Computed::Codes(codes) => codes,
                 }
             } else if let Some(pre) = vs.get("expansion").and_then(|e| e.get("contains")) {
                 // Inline VS carries only a pre-expanded `expansion.contains[]`
@@ -977,8 +899,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 // this causes a divergence; if so, revert.
                 pre_expanded = true;
                 let arr = pre.as_array().cloned().unwrap_or_default();
-                let codes = arr
-                    .into_iter()
+                arr.into_iter()
                     .filter_map(|item| {
                         let system = item.get("system").and_then(|v| v.as_str())?.to_owned();
                         let code = item.get("code").and_then(|v| v.as_str())?.to_owned();
@@ -1003,12 +924,19 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             contains: vec![],
                         })
                     })
-                    .collect();
-                Arc::new(codes)
+                    .collect()
             } else {
-                Arc::default()
+                Vec::new()
             }
         };
+
+        if let Some((codes, implicit)) = shared {
+            // The rest reads no database: let another expansion start, above
+            // all before this one waits for a filter slot.
+            drop(client);
+            drop(slot);
+            return page_shared(&self.filter_slots, codes, &req, implicit).await;
+        }
 
         // Suppress tree-building when the compose is fully enumerated — a
         // hand-curated explicit `concept[]` list shouldn't have its CS
@@ -1026,13 +954,18 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             // Building the tree reads the database, so the slot and the
             // connection are kept: the filter runs in that slot, and waits for
             // no other one while it holds them.
-            let all_codes = Arc::unwrap_or_clone(all_codes);
             let (_slot, filtered) = match req.filter.as_deref() {
                 Some(filter) => filter_in_slot(slot, all_codes, filter).await?,
                 None => (slot, all_codes),
             };
-            // A tree ignores count and offset and returns every code.
-            req.check_expansion_size(filtered.len(), true)?;
+            // A tree ignores count and offset and returns every code, so the
+            // cap applies even when count was sent.
+            enforce_cap(
+                filtered.len(),
+                true,
+                req.max_expansion_size,
+                /*implicit=*/ false,
+            )?;
             let dropped = if restriction.any() {
                 dropped_codes(&client, &filtered, restriction).await?
             } else {
@@ -1050,22 +983,41 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             });
         }
 
-        // The cached branches above took the restricted form already.
-        let all_codes = if restricted {
-            all_codes
-        } else {
-            Arc::new(restricted_expansion(&client, all_codes, restriction).await?)
-        };
-
+        let mut kept = all_codes;
+        if restriction.any() {
+            let dropped = dropped_codes(&client, &kept, restriction).await?;
+            retain_kept(&mut kept, &dropped);
+        }
         // The rest reads no database: let another expansion start, above all
         // before this one waits for a filter slot.
         drop(client);
         drop(slot);
-        if pre_expanded {
-            // The caller sent the codes themselves: nothing was expanded.
-            req.max_expansion_size = None;
+        let filtered = match req.filter.as_deref() {
+            Some(filter) => filter_codes(&self.filter_slots, kept, filter).await?,
+            None => kept,
+        };
+        // Codes the caller sent already expanded were not expanded here: the
+        // cap does not apply to them.
+        if !takes_every_code(&req) && !pre_expanded {
+            enforce_cap(
+                filtered.len(),
+                unpaged,
+                req.max_expansion_size,
+                /*implicit=*/ false,
+            )?;
         }
-        serve_codes(&self.filter_slots, all_codes, req).await
+        let total = filtered.len() as u32;
+        let offset = req.offset.unwrap_or(0) as usize;
+        let count = req.count.map(|c| c as usize).unwrap_or(usize::MAX);
+
+        let page: Vec<ExpansionContains> = filtered.into_iter().skip(offset).take(count).collect();
+
+        Ok(ExpandResponse {
+            total: Some(total),
+            offset: req.offset,
+            contains: page,
+            warnings: vec![],
+        })
     }
 
     async fn value_set_version_for_url(
@@ -1234,6 +1186,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 &client,
                                 compose_json.as_deref(),
                                 &req.default_value_set_versions,
+                                self.load_limit(None),
                                 budget,
                             )
                             .await
@@ -1248,7 +1201,11 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             };
                             // A set with a clause that could not be read is
                             // not the whole set: it is not kept.
-                            if !multi_version && !has_vs_pin && unknown.is_empty() {
+                            if !multi_version
+                                && !has_vs_pin
+                                && unknown.is_empty()
+                                && !holds_a_code_in_two_versions(&codes)
+                            {
                                 populate_cache(&mut client, &vs_id, &codes).await?;
                             }
                             unknown_cs_versions = unknown;
@@ -1325,11 +1282,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             Some(s) => cs_version_for_msg(&client, s).await,
                             None => None,
                         };
-                        let cs_is_fragment = match req.system.as_deref() {
-                            Some(s) => {
-                                cs_content_for_url(&client, s).await.as_deref() == Some("fragment")
-                            }
-                            None => false,
+                        let cs_content = match req.system.as_deref() {
+                            Some(s) => cs_content_for_url(&client, s).await,
+                            None => None,
                         };
                         let vs_version_owned = selected_vs_version.clone();
                         return finish_validate_code_response(
@@ -1347,7 +1302,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             cs_version.as_deref(),
                             req.version.as_deref(),
                             req.lenient_display_validation.unwrap_or(false),
-                            cs_is_fragment,
+                            cs_content.as_deref(),
                             None,
                             None,
                         );
@@ -1402,12 +1357,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 Some(s) => cs_version_for_msg(&client, s).await,
                                 None => None,
                             };
-                            let cs_is_fragment = match req.system.as_deref() {
-                                Some(s) => {
-                                    cs_content_for_url(&client, s).await.as_deref()
-                                        == Some("fragment")
-                                }
-                                None => false,
+                            let cs_content = match req.system.as_deref() {
+                                Some(s) => cs_content_for_url(&client, s).await,
+                                None => None,
                             };
                             let vs_version_owned = selected_vs_version.clone();
                             return finish_validate_code_response(
@@ -1425,7 +1377,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 cs_version.as_deref(),
                                 req.version.as_deref(),
                                 req.lenient_display_validation.unwrap_or(false),
-                                cs_is_fragment,
+                                cs_content.as_deref(),
                                 None,
                                 None,
                             );
@@ -1927,9 +1879,9 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             None => None,
         };
         let vs_version_owned = selected_vs_version.clone();
-        let cs_is_fragment = match system_for_msg.as_deref() {
-            Some(s) => cs_content_for_url(&client, s).await.as_deref() == Some("fragment"),
-            None => false,
+        let cs_content = match system_for_msg.as_deref() {
+            Some(s) => cs_content_for_url(&client, s).await,
+            None => None,
         };
         // Echo display lookup: when the caller didn't provide a display but
         // the code lives in the underlying CS, look it up from `concepts` so
@@ -1945,6 +1897,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             None
         };
 
+        let unchecked_display = found.is_none() && !code_unknown_in_cs && req.display.is_some();
         let mut response = finish_validate_code_response(
             found,
             &req.code,
@@ -1960,12 +1913,17 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             cs_version.as_deref(),
             req.version.as_deref(),
             req.lenient_display_validation.unwrap_or(false),
-            cs_is_fragment,
+            cs_content.as_deref(),
             cs_display_lookup.as_deref(),
             normalized_code.as_deref(),
         )?;
         if inactive_in_cs && !left_out_as_inactive {
             crate::backends::forget_not_active_rule(&mut response);
+        }
+        // A display the caller supplied is not echoed for a code that is not
+        // in the value set: it has not been checked.
+        if unchecked_display {
+            response.display = cs_display_lookup;
         }
         Ok(response)
     }
@@ -2152,14 +2110,21 @@ async fn fetch_cache(
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let rows = client
         .query(
-            "SELECT system_url, code, display, version
+            "SELECT system_url, code, display, version, ord
              FROM value_set_expansions
              WHERE value_set_id = $1
-             ORDER BY system_url, code",
+             ORDER BY ord NULLS FIRST",
             &[&vs_id],
         )
         .await
         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    // Stored before the order was: a miss, so that it is stored again.
+    if rows
+        .first()
+        .is_some_and(|row| row.get::<_, Option<i32>>(4).is_none())
+    {
+        return Ok(Vec::new());
+    }
 
     Ok(rows
         .into_iter()
@@ -2231,14 +2196,13 @@ fn compose_is_enumerated_json(compose_json: Option<&str>) -> bool {
 ///
 /// Mirrors `sqlite/value_set.rs:compose_has_multi_version_pins`.
 fn compose_has_multi_version_pins(compose_json: Option<&str>) -> bool {
-    let cj = match compose_json {
-        Some(s) => s,
-        None => return false,
-    };
-    let compose: serde_json::Value = match serde_json::from_str(cj) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
+    compose_json
+        .and_then(|cj| serde_json::from_str(cj).ok())
+        .is_some_and(|compose| multi_version_pins(&compose))
+}
+
+/// [`compose_has_multi_version_pins`] for a compose already parsed.
+fn multi_version_pins(compose: &serde_json::Value) -> bool {
     let mut by_system: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     for key in ["include", "exclude"] {
         if let Some(arr) = compose.get(key).and_then(|v| v.as_array()) {
@@ -2259,15 +2223,123 @@ fn compose_has_multi_version_pins(compose_json: Option<&str>) -> bool {
     by_system.values().any(|s| s.len() > 1)
 }
 
+impl PostgresTerminologyBackend {
+    /// How many concepts one expansion may load on a server configured for
+    /// expansions of `configured_size` codes. Not the limit of the request:
+    /// a caller can raise that one. The same with and without `count`: a page
+    /// is cut from the whole expansion.
+    fn load_limit(&self, configured_size: Option<u32>) -> usize {
+        let allowed = configured_size.map_or(0, |size| (size as usize).saturating_mul(100));
+        self.expansion_load_limit.max(allowed)
+    }
+
+    /// Runs `compute` for `req`, under `key` when the result may be shared
+    /// with other requests. The request's own result is refused here over its
+    /// cap, unless a text filter or a restriction is still to be applied to it;
+    /// a shared one is answered by [`page_shared`].
+    async fn expand_shared<'k>(
+        &self,
+        key: Option<&'k str>,
+        req: &ExpandRequest,
+        implicit: bool,
+        compute: impl Future<Output = Result<Vec<ExpansionContains>, HtsError>>,
+    ) -> Result<Computed<'k>, HtsError> {
+        let cap_enforced = req.count.is_none() && takes_every_code(req);
+        let Some(key) = key else {
+            let codes = compute.await?;
+            enforce_cap(codes.len(), cap_enforced, req.max_expansion_size, implicit)?;
+            return Ok(Computed::Codes(codes));
+        };
+        let codes = self
+            .inline_compose_cache
+            .get_or_compute(key, compute)
+            .await?;
+        Ok(Computed::Shared(key, codes))
+    }
+
+    /// The form of the shared expansion `codes`, kept under `key`, that a
+    /// request with `restriction` is answered from; see [`page_shared`].
+    ///
+    /// An unrestricted request is a page of `codes`. A restricted one
+    /// (`activeOnly`, `excludeNotForUI`) is a page of the restricted form of
+    /// the same expansion, which is built once from `codes` and kept under
+    /// its own key, so that its total and every page of it come from one
+    /// list and later requests need no database round trip.
+    async fn shared_form(
+        &self,
+        client: &tokio_postgres::Client,
+        key: &str,
+        codes: Arc<CompactExpansion>,
+        restriction: ExpansionRestriction,
+    ) -> Result<Arc<CompactExpansion>, HtsError> {
+        if !restriction.any() {
+            return Ok(codes);
+        }
+        let restrict = async {
+            let mut kept = codes.to_vec();
+            let dropped = dropped_codes(client, &kept, restriction).await?;
+            retain_kept(&mut kept, &dropped);
+            Ok(kept)
+        };
+        self.inline_compose_cache
+            .get_or_derive(&restriction.variant_key(key), (key, &codes), restrict)
+            .await
+    }
+}
+
+/// Whether `req` asks for every code of the expansion: neither a text filter
+/// nor a restriction leaves any out.
+fn takes_every_code(req: &ExpandRequest) -> bool {
+    req.filter.is_none() && !ExpansionRestriction::of(req).any()
+}
+
+/// The page of `codes` that `req` asks for. Without `count` it is refused when
+/// more codes than the cap are left by the text filter.
+fn page_within_cap(
+    codes: &CompactExpansion,
+    req: &ExpandRequest,
+    implicit: bool,
+) -> Result<ExpandResponse, HtsError> {
+    let (None, Some(limit), Some(filter)) = (req.count, req.max_expansion_size, &req.filter) else {
+        enforce_cap(
+            codes.len(),
+            req.count.is_none(),
+            req.max_expansion_size,
+            implicit,
+        )?;
+        return Ok(codes.page(req));
+    };
+    // One pass counts every match and builds no more of them than the cap,
+    // which is all of them when the answer is not refused.
+    let answer = codes.page(&ExpandRequest {
+        filter: Some(filter.clone()),
+        offset: req.offset,
+        count: Some(limit),
+        ..Default::default()
+    });
+    let total = answer.total.unwrap_or_default() as usize;
+    enforce_cap(total, true, req.max_expansion_size, implicit)?;
+    Ok(answer)
+}
+
+/// What [`PostgresTerminologyBackend::expand_shared`] hands back.
+enum Computed<'k> {
+    /// A full expansion shared with other requests, and its cache key.
+    Shared(&'k str, Arc<CompactExpansion>),
+    /// The request's own full expansion, still to be filtered and paged.
+    Codes(Vec<ExpansionContains>),
+}
+
 /// Compute an expansion from the raw `compose_json`. Entry point used by
 /// `expand` and `validate_code` callers — sets up the recursion context
-/// (depth 0, empty `visited` set).
+/// (depth 0, a fresh [`ExpansionWalk`]).
 async fn compute_expansion(
     client: &tokio_postgres::Client,
     compose_json: Option<&str>,
     force_system_versions: &HashMap<String, String>,
     system_version_defaults: &HashMap<String, String>,
     default_value_set_versions: &HashMap<String, String>,
+    load_limit: usize,
     budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     compute_expansion_with_contained(
@@ -2278,6 +2350,7 @@ async fn compute_expansion(
         default_value_set_versions,
         &[],
         &[],
+        load_limit,
         budget,
     )
     .await
@@ -2298,6 +2371,7 @@ async fn compute_expansion_with_contained(
     default_value_set_versions: &HashMap<String, String>,
     contained: &[serde_json::Value],
     tx_resources: &[serde_json::Value],
+    load_limit: usize,
     budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     budget.ensure_request_rows_left()?;
@@ -2334,6 +2408,12 @@ async fn compute_expansion_with_contained(
             }
         }
     }
+    let mut walk = ExpansionWalk {
+        visited: HashSet::new(),
+        chain: Vec::new(),
+        work: ExpansionBudget::with_limit(load_limit),
+        unknown_cs_versions: None,
+    };
     compute_expansion_inner(
         client,
         compose_json,
@@ -2342,7 +2422,7 @@ async fn compute_expansion_with_contained(
         default_value_set_versions,
         &contained_by_id,
         0,
-        &mut ExpansionWalk::default(),
+        &mut walk,
         budget,
     )
     .await
@@ -2356,13 +2436,16 @@ async fn compute_expansion_for_validation(
     client: &tokio_postgres::Client,
     compose_json: Option<&str>,
     default_value_set_versions: &HashMap<String, String>,
+    load_limit: usize,
     budget: &RowBudget,
 ) -> Result<(Vec<ExpansionContains>, Vec<String>), HtsError> {
     budget.ensure_request_rows_left()?;
     let none: HashMap<String, String> = HashMap::new();
     let mut walk = ExpansionWalk {
+        visited: HashSet::new(),
+        chain: Vec::new(),
+        work: ExpansionBudget::with_limit(load_limit),
         unknown_cs_versions: Some(Vec::new()),
-        ..Default::default()
     };
     let codes = compute_expansion_inner(
         client,
@@ -2380,10 +2463,12 @@ async fn compute_expansion_for_validation(
 }
 
 /// State of one walk down the `valueSet[]` references of a compose.
-#[derive(Default)]
 struct ExpansionWalk {
     /// References being expanded, for cycle detection.
     visited: HashSet<String>,
+    /// The same references in the order they were followed, for the message
+    /// of a circular reference.
+    chain: Vec<String>,
     /// Codes gathered so far, reused ones included. The rows read are counted
     /// apart, by the [`RowBudget`] of the evaluation.
     work: ExpansionBudget,
@@ -2400,7 +2485,7 @@ struct ExpansionWalk {
 /// counts the rows read for the whole evaluation. The
 /// reference handling intersects every referenced VS expansion (mirroring
 /// FHIR R5 §4.9.5) with any local system/concept/filter base set on the
-/// same include. Cycle detection raises `HtsError::VsInvalid`; depth >= 4
+/// same include. Cycle detection raises `HtsError::CyclicValueSet`; depth >= 4
 /// emits a warning and skips the nested ref. Mirrors
 /// `sqlite/value_set.rs:expand_includes_per_clause` (3220-3354) +
 /// `resolve_vs_reference` (2944-3058).
@@ -2783,8 +2868,9 @@ async fn compute_expansion_inner_body(
                 // column. Mirrors sqlite/value_set.rs:3547-3556.
                 let code_rows = client
                     .query(
-                        "SELECT code, display FROM concepts WHERE system_id = $1 ORDER BY id",
-                        &[&system_id],
+                        "SELECT code, display FROM concepts WHERE system_id = $1
+                          ORDER BY id LIMIT $2",
+                        &[&system_id, &walk.work.row_limit()],
                     )
                     .await
                     .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
@@ -2814,6 +2900,7 @@ async fn compute_expansion_inner_body(
         match apply_compose_filters_pg(client, system_url, &system_id, inc, budget).await? {
             None => budget.charge(candidates.len())?,
             Some(filtered) => {
+                walk.work.charge_codes(filtered.len())?;
                 let keep: HashSet<String> = filtered.into_iter().map(|c| c.code).collect();
                 candidates.retain(|c| keep.contains(&c.code));
             }
@@ -2837,36 +2924,8 @@ async fn compute_expansion_inner_body(
     // versionsMatch=false detection mirrors sqlite/value_set.rs:3140-3169 —
     // looks for a `valueset-expansion-parameter` extension on `compose` whose
     // inner `name=versionsMatch, value=false`.
-    let versions_match_false = compose
-        .get("extension")
-        .and_then(|e| e.as_array())
-        .map(|exts| {
-            exts.iter().any(|ext| {
-                let url_match = ext.get("url").and_then(|u| u.as_str())
-                    == Some("http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter");
-                if !url_match {
-                    return false;
-                }
-                let inner = ext.get("extension").and_then(|e| e.as_array());
-                let mut name: Option<&str> = None;
-                let mut value: Option<&str> = None;
-                if let Some(arr) = inner {
-                    for sub in arr {
-                        match sub.get("url").and_then(|u| u.as_str()) {
-                            Some("name") => {
-                                name = sub.get("valueCode").and_then(|v| v.as_str());
-                            }
-                            Some("value") => {
-                                value = sub.get("valueString").and_then(|v| v.as_str());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                name == Some("versionsMatch") && value == Some("false")
-            })
-        })
-        .unwrap_or(false);
+    let versions_match = crate::backends::compose_parameters::versions_match(&compose);
+    let versions_match_false = versions_match == Some(false);
 
     let excludes = compose["exclude"].as_array().unwrap_or(&empty_arr);
     let mut denied: HashSet<(String, String)> = HashSet::new();
@@ -3033,8 +3092,8 @@ async fn compute_expansion_inner_body(
                 } else {
                     let rows = client
                         .query(
-                            "SELECT code FROM concepts WHERE system_id = $1",
-                            &[&exc_system_id],
+                            "SELECT code FROM concepts WHERE system_id = $1 LIMIT $2",
+                            &[&exc_system_id, &walk.work.row_limit()],
                         )
                         .await
                         .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
@@ -3062,6 +3121,13 @@ async fn compute_expansion_inner_body(
         }
     }
 
+    // A value set that says `versionsMatch=true` asks for every exclude to
+    // apply whatever the version, a listed code included.
+    if versions_match == Some(true) {
+        for (system, _version, code) in &denied_versioned {
+            denied.insert((system.clone(), code.clone()));
+        }
+    }
     if !denied.is_empty()
         || !denied_versioned.is_empty()
         || (versions_match_false && !denied_whole_system_versioned.is_empty())
@@ -3151,7 +3217,7 @@ async fn pg_expand_clause_refs<'r>(
 
 /// Resolve a `compose.include[].valueSet[]` reference to its expansion.
 ///
-/// - Bubbles `HtsError::VsInvalid` when the URL is already in `visited` —
+/// - Bubbles `HtsError::CyclicValueSet` when the URL is already in `visited` —
 ///   cycles are reported as hard errors so the operations layer can render
 ///   the FHIR-spec OperationOutcome (4xx). Mirrors sqlite/value_set.rs:2952-2980.
 /// - Honours an explicit `|version` suffix on the ref, falling back to a
@@ -3178,9 +3244,9 @@ async fn pg_expand_vs_reference(
     budget: &RowBudget,
 ) -> Result<Arc<Vec<ExpansionContains>>, HtsError> {
     if walk.visited.contains(ref_url) {
-        return Err(HtsError::VsInvalid(format!(
-            "Cyclic reference detected when excluding {ref_url} via [{ref_url}]"
-        )));
+        let mut chain: Vec<&str> = walk.chain.iter().map(String::as_str).collect();
+        chain.push(ref_url);
+        return Err(HtsError::circular_reference(&chain));
     }
     if let Some(known) = budget.reuse_reference(ref_url, depth)? {
         // The caller gathers its codes again, along another path.
@@ -3189,6 +3255,7 @@ async fn pg_expand_vs_reference(
     }
     let outer = budget.enter_reference(depth);
     walk.visited.insert(ref_url.to_owned());
+    walk.chain.push(ref_url.to_owned());
     let codes = pg_resolve_vs_reference(
         client,
         ref_url,
@@ -3202,6 +3269,7 @@ async fn pg_expand_vs_reference(
     )
     .await;
     walk.visited.remove(ref_url);
+    walk.chain.pop();
     let codes = Arc::new(codes?);
     if codes.is_empty() {
         budget.charge(0)?;
@@ -3411,6 +3479,24 @@ async fn apply_compose_filters_pg(
         .collect();
     let filters: &[serde_json::Value] = &filters_owned;
 
+    // One hierarchy filter alone stays in the order the closure is read in:
+    // pages of such an expansion are also read straight from the closure, in
+    // the database's collation, which need not order codes by their bytes.
+    if let [f] = filters {
+        let op = f["op"].as_str().unwrap_or("");
+        let value = f["value"].as_str().unwrap_or("");
+        if matches!(op, "is-a" | "descendent-of") {
+            let matches = pg_filter_is_a(client, system_url, system_id, value).await?;
+            return Ok(Some(
+                matches
+                    .into_iter()
+                    .filter(|(code, _)| op == "is-a" || code != value)
+                    .map(|(code, display)| filter_match(system_url, code, display))
+                    .collect(),
+            ));
+        }
+    }
+
     let mut result: Option<HashSet<String>> = None;
     let mut display_map: HashMap<String, Option<String>> = HashMap::new();
     // `regex` patterns already found valid while the result was empty.
@@ -3497,6 +3583,9 @@ async fn apply_compose_filters_pg(
                 v
             }
             "child-of" => pg_filter_child_of(client, system_url, system_id, value).await?,
+            "descendent-leaf" if is_concept_prop => {
+                pg_filter_descendent_leaf(client, system_url, system_id, value).await?
+            }
             "regex" => pg_filter_regex(client, system_id, property, value, budget).await?,
             // A `not-in` list without a value selects nothing.
             "not-in" if values.is_empty() => Vec::new(),
@@ -3554,18 +3643,7 @@ async fn apply_compose_filters_pg(
         .into_iter()
         .map(|code| {
             let display = display_map.get(&code).cloned().unwrap_or(None);
-            ExpansionContains {
-                system: system_url.to_owned(),
-                version: None,
-                code,
-                display,
-                is_abstract: None,
-                inactive: None,
-                designations: vec![],
-                properties: vec![],
-                extensions: vec![],
-                contains: vec![],
-            }
+            filter_match(system_url, code, display)
         })
         .collect();
     out.sort_by(|a, b| a.code.cmp(&b.code));
@@ -3591,6 +3669,22 @@ fn require_filter_value(system_url: &str, op: &str, value: &str) -> Result<(), H
         )));
     }
     Ok(())
+}
+
+/// A concept of `system_url` that a filter matched.
+fn filter_match(system_url: &str, code: String, display: Option<String>) -> ExpansionContains {
+    ExpansionContains {
+        system: system_url.to_owned(),
+        version: None,
+        code,
+        display,
+        is_abstract: None,
+        inactive: None,
+        designations: vec![],
+        properties: vec![],
+        extensions: vec![],
+        contains: vec![],
+    }
 }
 
 use crate::backends::known_properties::{self, KnownPropertyCodes, Probe, PropertyPredicate};
@@ -3860,7 +3954,8 @@ async fn count_descendants(
 /// SQLite is-a path.
 ///
 /// While an import has yet to build the closure, see [`query_closure`]. An
-/// unknown root code gives an empty result.
+/// unknown root code gives an empty result. A system whose closure was refused
+/// for its size answers with an error, see [`ensure_closure_usable`].
 async fn pg_filter_is_a(
     client: &tokio_postgres::Client,
     system_url: &str,
@@ -3868,6 +3963,7 @@ async fn pg_filter_is_a(
     root_code: &str,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
     require_filter_value(system_url, "is-a", root_code)?;
+    ensure_closure_usable(client, system_id).await?;
 
     query_closure(
         client,
@@ -3875,14 +3971,16 @@ async fn pg_filter_is_a(
         "SELECT c.code, c.display
                FROM concept_closure cc
                JOIN concepts c ON c.system_id = $1 AND c.code = cc.descendant_code
-              WHERE cc.system_id = $1 AND cc.ancestor_code = $2",
+              WHERE cc.system_id = $1 AND cc.ancestor_code = $2
+              ORDER BY cc.descendant_code",
         &[&system_id, &root_code],
     )
     .await
 }
 
-/// `is-not-a`: every concept in `system_id` except `root_code` and its
-/// descendants.
+/// `is-not-a`: every concept outside the closure of `root_code`. A code the
+/// code system does not have is no root of anything, and what is not below
+/// it is not defined: the filter selects nothing, as `is-a` does.
 async fn pg_filter_is_not_a(
     client: &tokio_postgres::Client,
     system_url: &str,
@@ -3890,6 +3988,7 @@ async fn pg_filter_is_not_a(
     root_code: &str,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
     require_filter_value(system_url, "is-not-a", root_code)?;
+    ensure_closure_usable(client, system_id).await?;
 
     query_closure(
         client,
@@ -3897,6 +3996,10 @@ async fn pg_filter_is_not_a(
         "SELECT c.code, c.display
                FROM concepts c
               WHERE c.system_id = $1
+                AND EXISTS (
+                    SELECT 1 FROM concepts root
+                     WHERE root.system_id = $1 AND root.code = $2
+                )
                 AND NOT EXISTS (
                     SELECT 1 FROM concept_closure cc
                      WHERE cc.system_id = $1
@@ -3917,6 +4020,7 @@ async fn pg_filter_generalizes(
     code: &str,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
     require_filter_value(system_url, "generalizes", code)?;
+    ensure_closure_usable(client, system_id).await?;
 
     query_closure(
         client,
@@ -3928,6 +4032,47 @@ async fn pg_filter_generalizes(
         &[&system_id, &code],
     )
     .await
+}
+
+/// `descendent-leaf`: the concepts below `root_code` (never `root_code`
+/// itself) that have no children. Mirrors SQLite's `query_leaf_descendants`.
+async fn pg_filter_descendent_leaf(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    system_id: &str,
+    root_code: &str,
+) -> Result<Vec<(String, Option<String>)>, HtsError> {
+    if root_code.is_empty() {
+        return Err(HtsError::VsInvalid(format!(
+            "The system {system_url} filter with property = concept, op = descendent-leaf \
+             has no value"
+        )));
+    }
+    ensure_closure_usable(client, system_id).await?;
+
+    let rows = client
+        .query(
+            "SELECT c.code, c.display
+               FROM concept_closure cc
+               JOIN concepts c ON c.system_id = $1 AND c.code = cc.descendant_code
+              WHERE cc.system_id = $1
+                AND cc.ancestor_code = $2
+                AND cc.descendant_code <> $2
+                AND NOT EXISTS (
+                    SELECT 1 FROM concept_hierarchy h
+                     WHERE h.system_id = $1
+                       AND h.parent_code = cc.descendant_code
+                       AND h.child_code <> cc.descendant_code
+                )",
+            &[&system_id, &root_code],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
+        .collect())
 }
 
 /// Direct children of `parent_code` (one level only, parent NOT included).
@@ -4056,6 +4201,59 @@ fn match_regex_rows<'a>(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod cache_key_tests {
+    use super::*;
+
+    fn pinned(pins: &[(&str, &str)]) -> ExpandRequest {
+        ExpandRequest {
+            force_system_versions: pins
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The keys name their request in full. Joining the parts with separators
+    /// a caller may also send made distinct requests share an entry.
+    #[test]
+    fn expansion_keys_keep_their_parts_apart() {
+        let url_key = |req: &ExpandRequest| build_url_cache_key("http://x/vs", req);
+        assert_ne!(
+            url_key(&pinned(&[("a", "1,b=2")])),
+            url_key(&pinned(&[("a", "1"), ("b", "2")]))
+        );
+        assert_ne!(
+            build_inline_cache_key("{}|a=1", &[], &pinned(&[])),
+            build_inline_cache_key("{}", &[], &pinned(&[("a", "1")]))
+        );
+        assert_ne!(
+            build_root_prefix_key("http://x|1", None),
+            build_root_prefix_key("http://x", Some("1"))
+        );
+        assert_ne!(url_key(&pinned(&[])), {
+            let dated = ExpandRequest {
+                date: Some("2020".into()),
+                ..pinned(&[])
+            };
+            url_key(&dated)
+        });
+        // The order in which the pins iterate does not matter.
+        assert_eq!(
+            url_key(&pinned(&[("a", "1"), ("b", "2"), ("c", "3")])),
+            url_key(&pinned(&[("c", "3"), ("b", "2"), ("a", "1")]))
+        );
+    }
+
+    #[test]
+    fn expansion_keys_are_full_sha256_digests() {
+        let key = build_url_cache_key("http://x/vs", &pinned(&[]));
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 }
 
 #[cfg(test)]
@@ -4191,15 +4389,15 @@ mod regex_filter_tests {
         assert!(code.matches(&regex, "aa", Some(long), Some(long)).unwrap());
         assert!(matches!(
             code.matches(&regex, long, None, None),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
         assert!(matches!(
             RegexFilterTarget::Display.matches(&regex, "aa", Some(long), None),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
         assert!(matches!(
             RegexFilterTarget::Property.matches(&regex, "aa", None, Some(long)),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
 
         let rows: Vec<(String, Option<String>, Option<String>)> = vec![
@@ -4208,7 +4406,7 @@ mod regex_filter_tests {
         ];
         assert!(matches!(
             matched(&rows, &regex, code),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
     }
 
@@ -4631,7 +4829,8 @@ async fn build_hierarchical_expansion(
     crate::backends::hierarchy::nest_expansion(flat, &parent_to_children, max_nodes)
 }
 
-/// Write computed expansion entries into the `value_set_expansions` cache.
+/// Write computed expansion entries into the `value_set_expansions` cache,
+/// with the order they were computed in.
 ///
 /// Uses a transaction so the DELETE+INSERTs are atomic: without it, another
 /// connection running `write_value_set` (which also DELETEs expansion rows
@@ -4675,10 +4874,12 @@ async fn populate_cache(
         }
 
         tx.execute(
-            "INSERT INTO value_set_expansions (value_set_id, system_url, code, display, version)
-             SELECT $1, sys, code, display, version
+            "INSERT INTO value_set_expansions
+                 (value_set_id, system_url, code, display, version, ord)
+             SELECT $1, sys, code, display, version, ord::integer
              FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])
-                  AS t(sys, code, display, version)
+                  WITH ORDINALITY AS t(sys, code, display, version, ord)
+             ORDER BY ord
              ON CONFLICT DO NOTHING",
             &[&vs_id, &systems, &codes_arr, &displays, &versions],
         )
@@ -4954,6 +5155,7 @@ async fn validate_fhir_vs_as_written(
             }))
         }
         FhirVsPattern::IsA(root_code) => {
+            ensure_closure_usable(client, &system_id).await?;
             // A single primary key lookup decides membership.
             let member = query_closure(
                 client,
@@ -5867,10 +6069,14 @@ fn finish_validate_code_response(
     cs_version_for_msg: Option<&str>,
     req_version_hint: Option<&str>,
     lenient_display: bool,
-    cs_is_fragment: bool,
+    // `CodeSystem.content` of the code system the code was looked for in;
+    // `None` when that code system is not stored.
+    cs_content: Option<&str>,
     cs_display_lookup: Option<&str>,
     normalized_code: Option<&str>,
 ) -> Result<ValidateCodeResponse, HtsError> {
+    let cs_is_fragment = cs_content == Some("fragment");
+    let cs_is_stored = cs_content.is_some();
     let qualifier_version: Option<&str> = if found.is_none() {
         req_version_hint.filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
     } else {
@@ -5954,13 +6160,21 @@ fn finish_validate_code_response(
             });
             // Companion issue when the code is not in the underlying CS at all
             // but the CS itself is loaded.
-            if code_unknown_in_cs && cs_version_for_msg.is_some() {
+            // A code system stored without a version is as much loaded as
+            // one with: the issue then names no version (#4131).
+            if code_unknown_in_cs && (cs_version_for_msg.is_some() || cs_is_stored) {
                 if let Some(sys) = system_for_msg {
-                    let cs_text = match cs_version_for_msg {
-                        Some(v) => {
-                            format!("Unknown code '{code}' in the CodeSystem '{sys}' version '{v}'")
-                        }
-                        None => format!("Unknown code '{code}' in the CodeSystem '{sys}'"),
+                    let (cs_text, message_id) = match cs_version_for_msg {
+                        Some(v) => (
+                            format!(
+                                "Unknown code '{code}' in the CodeSystem '{sys}' version '{v}'"
+                            ),
+                            "Unknown_Code_in_Version",
+                        ),
+                        None => (
+                            format!("Unknown code '{code}' in the CodeSystem '{sys}'"),
+                            "Unknown_Code_in",
+                        ),
                     };
                     issues.push(crate::types::ValidationIssue {
                         severity: "error".into(),
@@ -5969,7 +6183,7 @@ fn finish_validate_code_response(
                         text: cs_text,
                         expression: Some("Coding.code".into()),
                         location: None,
-                        message_id: Some("Unknown_Code_in_Version".into()),
+                        message_id: Some(message_id.into()),
                     });
                 }
             }
@@ -6164,30 +6378,13 @@ fn finish_validate_code_response(
 // on each request, so repeated EX02/04/05/06/07/08 pool entries (which differ
 // only in count/filter) reuse a single cold-miss expansion.
 
-/// FNV-1a 64-bit hash. Matches `backends/sqlite/value_set.rs:fnv64`.
-fn fnv64(data: &[u8]) -> u64 {
-    const PRIME: u64 = 0x00000100000001B3;
-    const OFFSET: u64 = 0xcbf29ce484222325;
-    let mut h = OFFSET;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(PRIME);
-    }
-    h
-}
-
-/// Canonicalise a `HashMap<String, String>` to a stable key suffix.
-fn canon_map(m: &std::collections::HashMap<String, String>) -> String {
-    if m.is_empty() {
-        return String::new();
-    }
-    let mut entries: Vec<(&String, &String)> = m.iter().collect();
-    entries.sort();
-    entries
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(",")
+/// The version pins of a request, ordered, for a cache key.
+fn version_pins(req: &ExpandRequest) -> [BTreeMap<&String, &String>; 3] {
+    [
+        req.force_system_versions.iter().collect(),
+        req.system_version_defaults.iter().collect(),
+        req.default_value_set_versions.iter().collect(),
+    ]
 }
 
 /// Build a cache key for an inline-compose expansion. Folds the compose body
@@ -6196,54 +6393,29 @@ fn canon_map(m: &std::collections::HashMap<String, String>) -> String {
 /// in — they are post-cache slicing knobs.
 fn build_inline_cache_key(
     compose_str: &str,
-    force_system_versions: &std::collections::HashMap<String, String>,
-    system_version_defaults: &std::collections::HashMap<String, String>,
-    default_value_set_versions: &std::collections::HashMap<String, String>,
     contained: &[serde_json::Value],
-) -> u64 {
-    let contained_str = if contained.is_empty() {
-        String::new()
-    } else {
-        serde_json::to_string(contained).unwrap_or_default()
-    };
-    let canonical = format!(
-        "inline|{compose_str}|{}|{}|{}|{contained_str}",
-        canon_map(force_system_versions),
-        canon_map(system_version_defaults),
-        canon_map(default_value_set_versions),
-    );
-    fnv64(canonical.as_bytes())
+    req: &ExpandRequest,
+) -> String {
+    cache_key(&("inline", compose_str, contained, version_pins(req)))
 }
 
 /// Build a cache key for a stored / `?fhir_vs` ValueSet expansion. Same idea
-/// as [`build_inline_cache_key`] but keyed by canonical URL (+ optional
-/// version pin) instead of an inline compose body.
-fn build_url_cache_key(
-    url: &str,
-    value_set_version: Option<&str>,
-    selected_value_set_id: Option<&str>,
-    force_system_versions: &std::collections::HashMap<String, String>,
-    system_version_defaults: &std::collections::HashMap<String, String>,
-    default_value_set_versions: &std::collections::HashMap<String, String>,
-) -> u64 {
-    let canonical = format!(
-        "url|{url}|{}|{}|{}|{}",
-        value_set_version.unwrap_or(""),
-        canon_map(force_system_versions),
-        canon_map(system_version_defaults),
-        canon_map(default_value_set_versions),
-    );
-    // Instance keys occupy a separate namespace from latest-version URL keys.
-    let canonical = match selected_value_set_id {
-        Some(id) => format!("instance:{id}:{canonical}"),
-        None => canonical,
-    };
-    fnv64(canonical.as_bytes())
+/// as [`build_inline_cache_key`] but keyed by which definition is looked up
+/// (canonical URL or instance, version pin, date) instead of an inline
+/// compose body.
+fn build_url_cache_key(url: &str, req: &ExpandRequest) -> String {
+    cache_key(&(
+        "url",
+        url,
+        &req.selected_value_set_id,
+        &req.value_set_version,
+        &req.date,
+        version_pins(req),
+    ))
 }
 
 /// Build the synthetic compose value for a `?fhir_vs` implicit ValueSet
-/// pattern. Factored out so the `OnceCell` cold-miss closure can build it
-/// lazily (only the winning VU does the work).
+/// pattern.
 fn build_implicit_compose_value(cs_url: &str, pattern: &FhirVsPattern) -> serde_json::Value {
     match pattern {
         FhirVsPattern::AllConcepts => serde_json::json!({
@@ -6306,7 +6478,7 @@ async fn compose_page_fast_pg(
     // two versions of one code apart. A compose that names more than one
     // version of a code system takes the general path, which keeps a code of
     // each version, so that a paged request lists what an unpaged one does.
-    if compose_has_multi_version_pins(compose_json) {
+    if multi_version_pins(&compose) {
         return Ok(None);
     }
 
@@ -6379,11 +6551,11 @@ async fn compose_page_fast_pg(
     };
 
     // Collect (system_url, code, embedded_display) triples in compose order.
-    let mut all_triples: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut all_triples: Vec<(&str, &str, Option<&str>)> = Vec::new();
     let mut listed = HashSet::new();
     for inc in includes {
         let system_url = match inc["system"].as_str() {
-            Some(s) if !s.is_empty() => s.to_owned(),
+            Some(s) if !s.is_empty() => s,
             _ => continue,
         };
         if let Some(concepts) = inc["concept"].as_array() {
@@ -6393,51 +6565,48 @@ async fn compose_page_fast_pg(
                     if !listed.insert((inc["system"].as_str(), version, code)) {
                         continue;
                     }
-                    let display = c["display"].as_str().map(|s| s.to_owned());
-                    all_triples.push((system_url.clone(), code.to_owned(), display));
+                    all_triples.push((system_url, code, c["display"].as_str()));
                 }
             }
         }
-    }
-
-    // A code listed by two includes is in the expansion once. (One version
-    // per code system here: see the check above.)
-    {
-        let mut seen: HashSet<(String, String)> = HashSet::with_capacity(all_triples.len());
-        all_triples.retain(|(sys, code, _)| seen.insert((sys.clone(), code.clone())));
     }
 
     // Apply exclusions (pure code-based, no DB).
     if let Some(excl) = compose["exclude"].as_array() {
         if !excl.is_empty() {
-            let mut exclude_set: HashSet<(String, String)> = HashSet::new();
+            let mut exclude_set: HashSet<(&str, &str)> = HashSet::new();
             for exc in excl {
-                let sys = exc["system"].as_str().unwrap_or("").to_owned();
+                let sys = exc["system"].as_str().unwrap_or("");
                 if let Some(concepts) = exc["concept"].as_array() {
                     for c in concepts {
                         if let Some(code) = c["code"].as_str() {
-                            exclude_set.insert((sys.clone(), code.to_owned()));
+                            exclude_set.insert((sys, code));
                         }
                     }
                 }
             }
-            all_triples
-                .retain(|(sys, code, _)| !exclude_set.contains(&(sys.clone(), code.clone())));
+            all_triples.retain(|(sys, code, _)| !exclude_set.contains(&(*sys, *code)));
         }
     }
+
+    // Each code once, the first one, as in the full expansion: before the
+    // text filter, which may match the display of a later repeat only.
+    // (One version per code system here: see the check above.)
+    let mut seen = HashSet::with_capacity(all_triples.len());
+    all_triples.retain(|(sys, code, _)| seen.insert((*sys, *code)));
 
     // Apply text filter against compose-embedded code and display — pure
     // in-memory, no DB required. Mirrors the SQLite path's behaviour for
     // VSAC ValueSets that the local DB doesn't carry every code for.
     if let Some(f) = filter {
         let lower = f.to_lowercase();
-        all_triples.retain(|(_, code, display)| matches_text(code, display.as_deref(), &lower));
+        all_triples.retain(|(_, code, display)| matches_text(code, *display, &lower));
     }
 
     let total = all_triples.len() as u32;
 
     // Paginate.
-    let page_triples: Vec<(String, String, Option<String>)> =
+    let page_triples: Vec<(&str, &str, Option<&str>)> =
         all_triples.into_iter().skip(offset).take(limit).collect();
 
     if page_triples.is_empty() {
@@ -6447,17 +6616,17 @@ async fn compose_page_fast_pg(
     // Build result. Use the compose-embedded display when present; only fall
     // back to a DB lookup when the compose entry omitted it (rare for VSAC).
     let mut result = Vec::with_capacity(page_triples.len());
-    let mut system_id_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut system_id_cache: HashMap<&str, Option<String>> = HashMap::new();
 
-    for (system_url, code, embedded_display) in &page_triples {
-        let display = if embedded_display.is_some() {
-            embedded_display.clone()
+    for (system_url, code, embedded_display) in page_triples {
+        let display = if let Some(display) = embedded_display {
+            Some(display.to_owned())
         } else {
             let system_id = if let Some(sid) = system_id_cache.get(system_url) {
                 sid.clone()
             } else {
                 let sid = resolve_system_id_pg(client, system_url).await?;
-                system_id_cache.insert(system_url.clone(), sid.clone());
+                system_id_cache.insert(system_url, sid.clone());
                 sid
             };
             if let Some(sid) = system_id {
@@ -6475,9 +6644,9 @@ async fn compose_page_fast_pg(
         };
 
         result.push(ExpansionContains {
-            system: system_url.clone(),
+            system: system_url.to_owned(),
             version: None,
-            code: code.clone(),
+            code: code.to_owned(),
             display,
             is_abstract: None,
             inactive: None,
@@ -6491,150 +6660,30 @@ async fn compose_page_fast_pg(
     Ok(Some((result, total)))
 }
 
-/// Fast-path cache read — looks up `key` under the HashMap's read lock and
-/// returns the cached `Arc<Vec<…>>` only when the cell exists AND has been
-/// fully initialized. Never creates a new cell. Used to skip pool
-/// acquisition on warm hits.
-///
-/// **Why this matters:** the bench dispatches 50 VUs at vu=50 against a
-/// 16-connection deadpool. Without this helper, `expand()` acquired a pool
-/// connection at the top of the function regardless of whether the cache
-/// would hit; 50 VUs would compete for 16 slots even when every request
-/// was a sub-millisecond warm hit. The iter-4+5 PG log shows EX01 was at
-/// 123 RPS even though the cache was fully populated — the bottleneck was
-/// pool contention on warm-hit, not compute.
-fn cache_get_initialized(
-    cache: &super::ComposeExpansionCache,
-    key: u64,
-) -> Option<std::sync::Arc<Vec<ExpansionContains>>> {
-    let g = cache.read().ok()?;
-    g.touch(key)?.cell.get().cloned()
-}
-
-/// Fetch (or create) the `OnceCell` for `key`. At
-/// [`super::PG_COMPOSE_CACHE_MAX`] entries a new one takes the place of the
-/// entry used longest ago; returns `None` when every entry is still being
-/// computed — callers fall back to an unprotected compute in that branch.
-///
-/// Single-flight pattern: the cell is the shared rendezvous point. The first
-/// caller to invoke `get_or_try_init` runs the compute closure; subsequent
-/// callers race onto the same cell and `await` its result, then clone the
-/// inner `Arc` in O(1).
-///
-/// A result of more than `max_rows` codes (`None`: of the cache's whole row
-/// total) leaves the cache with the returned guard; see [`CachedCell`].
-fn cache_cell(
-    cache: &super::ComposeExpansionCache,
-    key: u64,
-    max_rows: Option<usize>,
-) -> Option<CachedCell<'_>> {
-    let guard = |cell| CachedCell {
-        cache,
-        key,
-        max_rows,
-        cell: Some(cell),
-    };
-    // Fast path: read lock, look up; clone Arc on hit.
-    if let Ok(g) = cache.read() {
-        if let Some(entry) = g.touch(key) {
-            return Some(guard(Arc::clone(&entry.cell)));
+/// Only fires when `cap_enforced` (i.e. `req.count.is_none()` — see
+/// `expand()` for why count-bounded requests skip the cap to match SQLite's
+/// behaviour). `implicit` toggles the diagnostic message phrasing to match
+/// the prior call-site error texts byte-for-byte.
+fn enforce_cap(
+    codes: usize,
+    cap_enforced: bool,
+    max_expansion_size: Option<u32>,
+    implicit: bool,
+) -> Result<(), HtsError> {
+    if !cap_enforced {
+        return Ok(());
+    }
+    if let Some(limit) = max_expansion_size {
+        if codes as u64 > u64::from(limit) {
+            let prefix = if implicit {
+                "Implicit ValueSet expansion"
+            } else {
+                "ValueSet expansion"
+            };
+            return Err(HtsError::expansion_too_costly(prefix, codes, limit));
         }
     }
-    // Slow path: write lock, re-check then insert empty cell.
-    let mut g = cache.write().ok()?;
-    if let Some(entry) = g.touch(key) {
-        return Some(guard(Arc::clone(&entry.cell)));
-    }
-    let evicted = g.make_room(1, 0);
-    if g.entries.len() >= g.max_entries {
-        return None;
-    }
-    let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
-    g.entries.insert(
-        key,
-        super::ComposeExpansion {
-            cell: Arc::clone(&cell),
-            rows: None,
-            last_used: 0.into(),
-        },
-    );
-    g.touch(key);
-    drop(g);
-    drop(evicted);
-    Some(guard(cell))
-}
-
-/// The value of one [`super::ComposeExpansionCache`] entry.
-type ExpansionCell = tokio::sync::OnceCell<Arc<Vec<ExpansionContains>>>;
-
-/// A request's hold on a cache entry, dereferencing to its cell.
-///
-/// Dropping it counts the rows of a new result, and evicts the entries used
-/// longest ago when they do not fit. The entry is removed instead when the
-/// result is over `max_rows` or over the row total of the whole cache, or when
-/// no result was stored (the computation failed, or its request was dropped)
-/// and no other request holds the cell. Requests already waiting on a removed
-/// cell still share its result.
-struct CachedCell<'a> {
-    cache: &'a super::ComposeExpansionCache,
-    key: u64,
-    max_rows: Option<usize>,
-    /// `Some` until dropped.
-    cell: Option<Arc<ExpansionCell>>,
-}
-
-impl std::ops::Deref for CachedCell<'_> {
-    type Target = ExpansionCell;
-
-    fn deref(&self) -> &ExpansionCell {
-        self.cell.as_deref().expect("the cell is held until drop")
-    }
-}
-
-impl Drop for CachedCell<'_> {
-    fn drop(&mut self) {
-        let Some(cell) = self.cell.take() else {
-            return;
-        };
-        let Ok(mut cache) = self.cache.write() else {
-            return;
-        };
-        let Some(entry) = cache
-            .entries
-            .get(&self.key)
-            .filter(|entry| Arc::ptr_eq(&entry.cell, &cell))
-        else {
-            // Removed by another request or by an invalidation.
-            return;
-        };
-        let counted = entry.rows.is_some();
-        let removed = match cell.get() {
-            Some(_) if counted => Vec::new(),
-            Some(codes)
-                if codes.len() <= self.max_rows.unwrap_or(usize::MAX).min(cache.max_rows) =>
-            {
-                let rows = codes.len();
-                let evicted = cache.make_room(0, rows);
-                cache.rows += rows;
-                // Used now, however long ago the computation began.
-                cache.touch(self.key);
-                if let Some(entry) = cache.entries.get_mut(&self.key) {
-                    entry.rows = Some(rows);
-                }
-                evicted
-            }
-            // Cells are cloned out of the map and released here under its
-            // lock, so a count of two is the map's reference and this one.
-            // Any more, and another request may be filling the cell.
-            None if Arc::strong_count(&cell) > 2 => Vec::new(),
-            _ => cache.remove(self.key).into_iter().collect(),
-        };
-        // Before the lock is released, for the count above.
-        drop(cell);
-        // The results may be large: free them after the lock is released.
-        drop(cache);
-        drop(removed);
-    }
+    Ok(())
 }
 
 /// Most codes that a text filter reads on the thread of the request; that
@@ -6646,42 +6695,61 @@ fn matches_text(code: &str, display: Option<&str>, lower: &str) -> bool {
     code.to_lowercase().contains(lower) || display.is_some_and(|d| d.to_lowercase().contains(lower))
 }
 
-/// Runs a text filter over a large expansion on a blocking thread, so that it
-/// does not hold up other requests.
-async fn filter_off_thread<T: Send + 'static>(
-    filter: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, HtsError> {
-    tokio::task::spawn_blocking(filter)
-        .await
-        .map_err(|e| HtsError::Internal(format!("filtering an expansion failed: {e}")))
-}
-
-/// Answers `req` from the unfiltered expansion `codes`; see
-/// [`page_of_codes`].
+/// Answers `req` from the shared expansion `codes`; see [`page_within_cap`].
 ///
 /// A text filter reads the whole set, up to millions of codes. Over
-/// [`INLINE_FILTER_ROWS`] that runs in one of `slots`, so there are only so many
-/// at once. Call this with no expansion slot and no connection in hand; see
-/// [`super::FILTER_SLOTS`].
-async fn serve_codes(
-    slots: &super::ExpansionSlots,
-    codes: Arc<Vec<ExpansionContains>>,
-    req: ExpandRequest,
+/// [`INLINE_FILTER_ROWS`] that runs on a blocking thread, so that it does not
+/// hold up other requests, and in one of `slots`, so that there are only so
+/// many at once. Call this with no expansion slot and no connection in hand;
+/// see [`super::FILTER_SLOTS`].
+async fn page_shared(
+    slots: &RequestSlots,
+    codes: Arc<CompactExpansion>,
+    req: &ExpandRequest,
+    implicit: bool,
 ) -> Result<ExpandResponse, HtsError> {
     if req.filter.is_none() || codes.len() <= INLINE_FILTER_ROWS {
-        return page_of_codes(&codes, &req);
+        return page_within_cap(&codes, req, implicit);
     }
     let slot = slots.acquire().await?;
-    filter_off_thread(move || {
+    let req = req.clone();
+    tokio::task::spawn_blocking(move || {
         // Held until the work ends, also when the request is gone by then.
         let _slot = slot;
-        page_of_codes(&codes, &req)
+        page_within_cap(&codes, &req, implicit)
     })
-    .await?
+    .await
+    .map_err(|e| HtsError::Internal(format!("filtering an expansion failed: {e}")))?
 }
 
-/// The `codes` that the text `filter` leaves. The work runs in `slot`, which the
-/// caller has and gets back.
+/// The `codes` that the text `filter` leaves. Over [`INLINE_FILTER_ROWS`] the
+/// work runs on a blocking thread and in one of `slots`, as in
+/// [`page_shared`]. Call this with no expansion slot and no connection in hand.
+async fn filter_codes(
+    slots: &RequestSlots,
+    mut codes: Vec<ExpansionContains>,
+    filter: &str,
+) -> Result<Vec<ExpansionContains>, HtsError> {
+    let lower = filter.to_lowercase();
+    if codes.len() <= INLINE_FILTER_ROWS {
+        codes.retain(|c| matches_text(&c.code, c.display.as_deref(), &lower));
+        return Ok(codes);
+    }
+    let slot = slots.acquire().await?;
+    tokio::task::spawn_blocking(move || {
+        // Held until the work ends, also when the request is gone by then.
+        let _slot = slot;
+        codes.retain(|c| matches_text(&c.code, c.display.as_deref(), &lower));
+        codes
+    })
+    .await
+    .map_err(|e| HtsError::Internal(format!("filtering an expansion failed: {e}")))
+}
+
+/// The `codes` that the text `filter` leaves. Over [`INLINE_FILTER_ROWS`] the
+/// work runs on a blocking thread. It runs in `slot`, which the caller has and
+/// gets back, so that the slot stays taken until the work ends, also when the
+/// request is gone by then.
 async fn filter_in_slot(
     slot: OwnedSemaphorePermit,
     mut codes: Vec<ExpansionContains>,
@@ -6694,7 +6762,9 @@ async fn filter_in_slot(
         (slot, codes)
     };
     if large {
-        filter_off_thread(filter).await
+        tokio::task::spawn_blocking(filter)
+            .await
+            .map_err(|e| HtsError::Internal(format!("filtering an expansion failed: {e}")))
     } else {
         Ok(filter())
     }
@@ -6726,418 +6796,4 @@ async fn dropped_codes(
         }
     }
     Ok(dropped)
-}
-
-/// The expansion `codes` without what `restriction` leaves out.
-async fn restricted_expansion(
-    client: &tokio_postgres::Client,
-    codes: Arc<Vec<ExpansionContains>>,
-    restriction: ExpansionRestriction,
-) -> Result<Vec<ExpansionContains>, HtsError> {
-    let dropped = dropped_codes(client, &codes, restriction).await?;
-    let mut kept = Arc::unwrap_or_clone(codes);
-    retain_kept(&mut kept, &dropped);
-    Ok(kept)
-}
-
-impl PostgresTerminologyBackend {
-    /// What `restriction` leaves of the cached expansion `codes`, kept under
-    /// `key`: `codes` itself when it restricts nothing.
-    ///
-    /// The restricted form (`activeOnly`, `excludeNotForUI`) is built once from
-    /// `codes` and kept under its own key, so that its total and every page of
-    /// it come from one list and later requests need no database round trip.
-    /// `max_rows` is as in [`cache_cell`].
-    async fn restricted_form(
-        &self,
-        client: &tokio_postgres::Client,
-        key: u64,
-        codes: &Arc<Vec<ExpansionContains>>,
-        restriction: ExpansionRestriction,
-        max_rows: Option<usize>,
-    ) -> Result<Arc<Vec<ExpansionContains>>, HtsError> {
-        if !restriction.any() {
-            return Ok(Arc::clone(codes));
-        }
-        let restrict = || async {
-            restricted_expansion(client, Arc::clone(codes), restriction)
-                .await
-                .map(Arc::new)
-        };
-        let key = restriction.variant_hash(key);
-        match cache_cell(&self.inline_compose_cache, key, max_rows) {
-            Some(cell) => cell.get_or_try_init(restrict).await.cloned(),
-            // The cache is full: restrict for this request alone.
-            None => restrict().await,
-        }
-    }
-}
-
-/// Apply request-level filter (substring on code|display) + offset + count to
-/// an unfiltered code list. Returns a fresh `ExpandResponse` whose
-/// `contains` holds at most `count` entries, or refuses a request whose answer
-/// is over the expansion limit: the list may have been cached for a page.
-fn page_of_codes(
-    codes: &[ExpansionContains],
-    req: &ExpandRequest,
-) -> Result<ExpandResponse, HtsError> {
-    let offset = req.offset.unwrap_or(0) as usize;
-    let count = req.count.map(|c| c as usize).unwrap_or(usize::MAX);
-
-    let (total, page) = if let Some(filter) = req.filter.as_deref() {
-        let lower = filter.to_lowercase();
-        // Without a count, a page over the limit is refused below: do not copy
-        // more of it than that.
-        let keep = match (req.count, req.max_expansion_size) {
-            (None, Some(limit)) => limit as usize,
-            _ => count,
-        };
-        let mut total: usize = 0;
-        let mut page: Vec<ExpansionContains> = Vec::new();
-        for c in codes {
-            if matches_text(&c.code, c.display.as_deref(), &lower) {
-                if total >= offset && page.len() < keep {
-                    page.push(c.clone());
-                }
-                total += 1;
-            }
-        }
-        req.check_expansion_size(total, false)?;
-        (total, page)
-    } else {
-        req.check_expansion_size(codes.len(), false)?;
-        let page = codes.iter().skip(offset).take(count).cloned().collect();
-        (codes.len(), page)
-    };
-    Ok(ExpandResponse {
-        total: Some(total as u32),
-        offset: req.offset,
-        contains: page,
-        warnings: vec![],
-    })
-}
-
-#[cfg(test)]
-mod compose_cache_tests {
-    use super::*;
-
-    fn cache() -> super::super::ComposeExpansionCache {
-        cache_of(super::super::PG_COMPOSE_CACHE_MAX_ROWS)
-    }
-
-    /// A cache that holds at most `max_rows` rows in total.
-    fn cache_of(max_rows: usize) -> super::super::ComposeExpansionCache {
-        cache_with(super::super::PG_COMPOSE_CACHE_MAX, max_rows)
-    }
-
-    fn cache_with(max_entries: usize, max_rows: usize) -> super::super::ComposeExpansionCache {
-        Arc::new(RwLock::new(super::super::ComposeExpansions::new(
-            max_entries,
-            max_rows,
-        )))
-    }
-
-    /// Runs one request for `key` whose result has `rows` rows.
-    async fn request(cache: &super::super::ComposeExpansionCache, key: u64, rows: usize) {
-        let cell = cache_cell(cache, key, None).unwrap();
-        let result = cell
-            .get_or_try_init(|| async { Ok::<_, HtsError>(codes(rows)) })
-            .await
-            .unwrap();
-        assert_eq!(result.len(), rows, "the request itself is served");
-    }
-
-    /// The cached keys, and the row total after checking it against them.
-    fn contents(cache: &super::super::ComposeExpansionCache) -> (Vec<u64>, usize) {
-        let g = cache.read().unwrap();
-        let held: usize = g
-            .entries
-            .values()
-            .map(|e| e.cell.get().map_or(0, |codes| codes.len()))
-            .sum();
-        assert_eq!(g.rows, held);
-        let mut keys: Vec<u64> = g.entries.keys().copied().collect();
-        keys.sort_unstable();
-        (keys, g.rows)
-    }
-
-    fn codes(n: usize) -> Arc<Vec<ExpansionContains>> {
-        Arc::new(
-            (0..n)
-                .map(|i| ExpansionContains {
-                    system: "http://example.org/cs".to_owned(),
-                    version: None,
-                    code: i.to_string(),
-                    display: None,
-                    is_abstract: None,
-                    inactive: None,
-                    designations: vec![],
-                    properties: vec![],
-                    extensions: vec![],
-                    contains: vec![],
-                })
-                .collect(),
-        )
-    }
-
-    fn cached_len(cache: &super::super::ComposeExpansionCache) -> Option<usize> {
-        cache_get_initialized(cache, 1).map(|codes| codes.len())
-    }
-
-    #[tokio::test]
-    async fn only_a_result_within_the_limit_stays_cached() {
-        for (rows, max_rows, kept) in [(3, Some(3), true), (4, Some(3), false), (4, None, true)] {
-            let cache = cache();
-            let cell = cache_cell(&cache, 1, max_rows).unwrap();
-            let result = cell
-                .get_or_try_init(|| async { Ok::<_, HtsError>(codes(rows)) })
-                .await
-                .unwrap();
-            assert_eq!(result.len(), rows, "the request itself is served");
-            drop(cell);
-            assert_eq!(cached_len(&cache), kept.then_some(rows));
-            assert_eq!(cache.read().unwrap().entries.len(), usize::from(kept));
-        }
-    }
-
-    #[tokio::test]
-    async fn a_failed_computation_leaves_no_entry() {
-        let cache = cache();
-        let cell = cache_cell(&cache, 1, None).unwrap();
-        assert!(
-            cell.get_or_try_init(|| async { Err(HtsError::TooCostly("too many".into())) })
-                .await
-                .is_err()
-        );
-        drop(cell);
-        assert!(cache.read().unwrap().entries.is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_empty_cell_stays_while_another_request_holds_it() {
-        let cache = cache();
-        let first = cache_cell(&cache, 1, None).unwrap();
-        let second = cache_cell(&cache, 1, None).unwrap();
-        drop(first);
-        assert_eq!(cache.read().unwrap().entries.len(), 1);
-        second
-            .get_or_try_init(|| async { Ok::<_, HtsError>(codes(2)) })
-            .await
-            .unwrap();
-        drop(second);
-        assert_eq!(cached_len(&cache), Some(2));
-
-        let cache = self::cache();
-        let first = cache_cell(&cache, 1, None).unwrap();
-        let second = cache_cell(&cache, 1, None).unwrap();
-        drop(first);
-        drop(second);
-        assert!(cache.read().unwrap().entries.is_empty());
-    }
-
-    /// A result that does not fit takes the place of the entries used longest
-    /// ago, so what callers put in the cache cannot keep later results out.
-    #[tokio::test]
-    async fn a_result_evicts_the_entries_used_longest_ago() {
-        let cache = cache_of(10);
-        request(&cache, 1, 4).await;
-        request(&cache, 2, 3).await;
-        request(&cache, 3, 3).await;
-        assert_eq!(contents(&cache), (vec![1, 2, 3], 10));
-        // A hit counts as a use, and an entry's rows are counted once.
-        assert_eq!(cached_len(&cache), Some(4));
-        request(&cache, 1, 4).await;
-        assert_eq!(contents(&cache), (vec![1, 2, 3], 10));
-
-        request(&cache, 4, 2).await;
-        assert_eq!(contents(&cache), (vec![1, 3, 4], 9));
-        // As many as it takes.
-        request(&cache, 5, 8).await;
-        assert_eq!(contents(&cache), (vec![4, 5], 10));
-
-        // One that no eviction makes room for displaces nothing.
-        request(&cache, 6, 11).await;
-        assert_eq!(contents(&cache), (vec![4, 5], 10));
-
-        cache.write().unwrap().clear();
-        assert_eq!(contents(&cache), (vec![], 0));
-    }
-
-    /// Finding what to evict reads every entry, so a full cache frees room for
-    /// several results at once, but never more than 1/64 of what it may hold.
-    #[tokio::test]
-    async fn a_full_cache_evicts_a_batch() {
-        // Full by entries, then by rows.
-        for (max_entries, max_rows) in [(640, 10_000), (10_000, 640)] {
-            let cache = cache_with(max_entries, max_rows);
-            for key in 0..640 {
-                request(&cache, key, 1).await;
-            }
-            assert_eq!(contents(&cache).1, 640);
-            // The one it needs and 10 more, those used longest ago.
-            request(&cache, 640, 1).await;
-            assert_eq!(contents(&cache), ((11..=640).collect(), 630));
-            // The next ones fit without another search.
-            for key in 641..651 {
-                request(&cache, key, 1).await;
-            }
-            assert_eq!(contents(&cache), ((11..=650).collect(), 640));
-        }
-
-        // Nor are entries evicted for a limit that is not reached, and a large
-        // one is passed over: here for rows, and then for entries.
-        let cache = cache_with(10_000, 640);
-        for (key, rows) in [(1, 5), (2, 600), (3, 5), (4, 5), (5, 25), (6, 5)] {
-            request(&cache, key, rows).await;
-        }
-        assert_eq!(contents(&cache), (vec![2, 5, 6], 630));
-        let cache = cache_with(128, 1_000);
-        for key in 0..=128 {
-            request(&cache, key, if key == 1 { 800 } else { 1 }).await;
-        }
-        let kept = [1].into_iter().chain(4..=128).collect();
-        assert_eq!(contents(&cache), (kept, 925));
-
-        // A large result is not evicted to free more than is needed.
-        let cache = cache_with(10_000, 640);
-        request(&cache, 1, 5).await;
-        request(&cache, 2, 600).await;
-        request(&cache, 3, 35).await;
-        request(&cache, 4, 5).await;
-        assert_eq!(contents(&cache), (vec![2, 3, 4], 640));
-    }
-
-    #[tokio::test]
-    async fn a_filter_over_a_large_cached_set_takes_a_slot_and_a_blocking_thread() {
-        let slots = super::super::ExpansionSlots::new(
-            1,
-            std::time::Duration::from_millis(20),
-            super::super::FILTERS_BUSY,
-        );
-        let request = |filter: Option<&str>| ExpandRequest {
-            filter: filter.map(str::to_owned),
-            count: Some(3),
-            offset: Some(1),
-            ..Default::default()
-        };
-        let small = codes(INLINE_FILTER_ROWS);
-        let large = codes(INLINE_FILTER_ROWS + 1);
-
-        let held = slots.acquire().await.unwrap();
-        for (set, filter) in [(&small, Some("1")), (&large, None)] {
-            let answer = serve_codes(&slots, Arc::clone(set), request(filter))
-                .await
-                .unwrap();
-            assert_eq!(answer.contains.len(), 3);
-        }
-        let refused = serve_codes(&slots, Arc::clone(&large), request(Some("1"))).await;
-        assert!(matches!(refused, Err(HtsError::Busy(_))), "{refused:?}");
-        drop(held);
-
-        // This runtime has one thread, which serves others in the meantime.
-        let filtering = std::cell::Cell::new(true);
-        let filter = request(Some("1"));
-        let (answer, ()) = tokio::join!(
-            biased;
-            async {
-                let answer = serve_codes(&slots, Arc::clone(&large), filter.clone()).await;
-                filtering.set(false);
-                answer
-            },
-            async { assert!(filtering.get(), "filtered on the runtime thread") }
-        );
-        assert_eq!(answer.unwrap(), page_of_codes(&large, &filter).unwrap());
-        assert!(slots.try_acquire().is_some());
-
-        // The expansion limit applies there too.
-        let unpaged = ExpandRequest {
-            count: None,
-            max_expansion_size: Some(3),
-            ..filter
-        };
-        let refused = serve_codes(&slots, large, unpaged).await;
-        assert!(
-            matches!(refused, Err(HtsError::TooCostly(_))),
-            "{refused:?}"
-        );
-    }
-
-    /// The filter of a tree, which has its slot already.
-    #[tokio::test]
-    async fn a_filter_in_a_held_slot_runs_on_a_blocking_thread() {
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
-        for (rows, off_thread) in [(INLINE_FILTER_ROWS, false), (INLINE_FILTER_ROWS + 1, true)] {
-            let all = codes(rows);
-            let left = all.iter().filter(|c| c.code.contains('7')).count();
-            let slot = Arc::clone(&semaphore).try_acquire_owned().unwrap();
-            let filtering = std::cell::Cell::new(true);
-            let ((slot, filtered), ()) = tokio::join!(
-                biased;
-                async {
-                    let result = filter_in_slot(slot, all.to_vec(), "7").await.unwrap();
-                    filtering.set(false);
-                    result
-                },
-                async { assert_eq!(filtering.get(), off_thread) }
-            );
-            assert_eq!(filtered.len(), left);
-            assert_eq!(semaphore.available_permits(), 0);
-            drop(slot);
-        }
-    }
-
-    #[tokio::test]
-    async fn the_entry_limit_evicts_but_never_an_entry_being_computed() {
-        let cache = cache_with(2, 10);
-        request(&cache, 1, 1).await;
-        request(&cache, 2, 1).await;
-        request(&cache, 3, 1).await;
-        assert_eq!(contents(&cache), (vec![2, 3], 2));
-
-        let fourth = cache_cell(&cache, 4, None).unwrap();
-        let fifth = cache_cell(&cache, 5, None).unwrap();
-        assert_eq!(contents(&cache), (vec![4, 5], 0));
-        assert!(cache_cell(&cache, 6, None).is_none());
-        drop(fourth);
-        drop(fifth);
-        request(&cache, 6, 1).await;
-        assert_eq!(contents(&cache), (vec![6], 1));
-    }
-
-    #[tokio::test]
-    async fn a_result_over_the_row_total_is_shared_with_waiting_requests() {
-        let cache = cache_of(3);
-        let first = cache_cell(&cache, 1, None).unwrap();
-        let second = cache_cell(&cache, 1, None).unwrap();
-        let (release, released) = tokio::sync::oneshot::channel::<()>();
-        let compute = async {
-            let result = first
-                .get_or_try_init(|| async {
-                    released.await.unwrap();
-                    Ok::<_, HtsError>(codes(4))
-                })
-                .await
-                .unwrap()
-                .clone();
-            drop(first);
-            assert_eq!(contents(&cache), (vec![], 0));
-            result
-        };
-        let wait = async {
-            // Polled after `compute`, so this waits for its result.
-            release.send(()).unwrap();
-            let result = second
-                .get_or_try_init(|| async { panic!("computed twice") })
-                .await;
-            let result: Result<_, HtsError> = result;
-            result.unwrap().clone()
-        };
-        let (computed, shared) = tokio::join!(biased; compute, wait);
-        assert!(Arc::ptr_eq(&computed, &shared));
-
-        // The removed cell does not disturb a newer entry for the same key.
-        request(&cache, 1, 2).await;
-        drop(second);
-        assert_eq!(contents(&cache), (vec![1], 2));
-    }
 }

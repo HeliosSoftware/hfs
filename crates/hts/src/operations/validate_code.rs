@@ -19,7 +19,7 @@
 use axum::{
     Json,
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, header},
     response::Response,
 };
 use helios_persistence::tenant::TenantContext;
@@ -656,6 +656,20 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
         }
     }
 
+    // Whether the code has a display at all: its own, or a designation that
+    // is one (no use, or designation-usage#display). A code that has only
+    // other designations (synonyms) has no known display; they are still
+    // accepted, but a display that is none of them is told so.
+    fn is_display_designation(d: &crate::traits::ConceptDesignation) -> bool {
+        !d.value.is_empty()
+            && d.use_code
+                .as_deref()
+                .is_none_or(|c| c.eq_ignore_ascii_case("display"))
+    }
+    let has_known_display = default_display.is_some()
+        || designations.iter().any(is_display_designation)
+        || supplement_designations.iter().any(is_display_designation);
+
     let mut displays_for_lang: Vec<(String, Option<String>)> = Vec::new();
     if let Some(d) = default_display.as_deref() {
         displays_for_lang.push((d.to_string(), cs_language.clone()));
@@ -752,10 +766,26 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     // rescued the response in `rescue_via_supplements`).  Re-running our
     // narrower check here would spuriously turn an accepted display into a
     // mismatch error.
+    //
+    // A code with no display of its own was not checked by the backend at
+    // all (there is nothing to compare with), so it is checked here against
+    // its designations, whether or not it is in the value set.
     let has_existing_invalid_display = resp.issues.iter().any(|i| i.tx_code == "invalid-display");
-    if display_language.is_none() && !has_existing_invalid_display {
+    let only_designations = default_display.is_none() && !displays_for_lang.is_empty();
+    if display_language.is_none() && !has_existing_invalid_display && !only_designations {
         return;
     }
+    // Errors that are not about the display stay, with their outcome.
+    let other_failure: Option<String> = (only_designations && !resp.result)
+        .then(|| {
+            resp.issues
+                .iter()
+                .filter(|i| i.severity == "error" && i.tx_code != "invalid-display")
+                .map(|i| i.text.clone())
+                .collect::<Vec<_>>()
+        })
+        .filter(|texts| !texts.is_empty())
+        .map(|texts| texts.join("; "));
 
     // Decide whether the supplied display is valid. The accepted set mirrors
     // exactly the choices advertised by `format_valid_displays`:
@@ -831,7 +861,9 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     let expression: Option<String> = Some("Coding.display".to_string());
     let location: Option<String> = None;
 
-    if display_matches {
+    if display_matches && other_failure.is_some() {
+        // Nothing to say about the display, and the outcome is not its.
+    } else if display_matches {
         // The supplied display is valid. If the request asked for a language
         // that the CS doesn't have a designation in, emit the
         // `NO_VALID_DISPLAY_FOUND_NONE_FOR_LANG_OK` info-level notice.
@@ -881,10 +913,26 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
                 .iter()
                 .all(|(v, _)| !v.eq_ignore_ascii_case(expected));
 
-        let (text, message_id) = if !has_display_in_lang
-            && cs_language.is_some()
-            && display_language.is_some()
-        {
+        let (text, message_id) = if !has_known_display {
+            // Only designations that are not displays: name them.
+            let names = displays_for_lang
+                .iter()
+                .map(|(value, language)| match language.as_deref() {
+                    Some(language) if !language.is_empty() => format!("'{value}' ({language})"),
+                    _ => format!("'{value}'"),
+                })
+                .collect::<Vec<_>>();
+            // A concept with no display and no designation has nothing to name.
+            let only = match names.as_slice() {
+                [] => String::new(),
+                [one] => format!(", only the designation {one}"),
+                many => format!(", only {} designations: {}", many.len(), many.join(" or ")),
+            };
+            let txt = format!(
+                "Wrong Display Name '{expected}' for {system_url}#{code}. There is no known display for this code{only} (for the language(s) '{lang_tail}')"
+            );
+            (txt, "NO_KNOWN_DISPLAY".to_string())
+        } else if !has_display_in_lang && cs_language.is_some() && display_language.is_some() {
             // No designation in the requested language — fall back to default.
             let default = default_display.as_deref().unwrap_or("");
             let txt = format!(
@@ -933,8 +981,18 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
             location,
             message_id: Some(message_id),
         });
-        resp.message = Some(text);
-        resp.result = lenient;
+        if default_display.is_none() {
+            // Not the display that was found wrong: what the code does have.
+            resp.display = displays_for_lang.first().map(|(value, _)| value.clone());
+        }
+        match other_failure {
+            Some(other) if !lenient => resp.message = Some(format!("{other}; {text}")),
+            Some(_) => {}
+            None => {
+                resp.message = Some(text);
+                resp.result = lenient;
+            }
+        }
     }
 }
 
@@ -1536,6 +1594,14 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
                 }
             }
             suppress_not_in_vs_for_unknown = true;
+            // Nor can the code be said to be unknown in a code system that
+            // is not known itself.
+            if value_set_url.is_some()
+                && resp.caused_by_unknown_system.as_deref() == effective_system
+            {
+                resp.issues
+                    .retain(|i| i.message_id.as_deref() != Some("Unknown_Code_in_Version"));
+            }
             // Synthesise the UNKNOWN_CODESYSTEM issue inline (since we're
             // returning `None` for `unknown_system`, `build_validate_response`
             // won't add it in its standard path). The IG fixture expects a
@@ -1635,24 +1701,28 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
         }
     }
 
-    // Append info-level "Reference to <status> CodeSystem url|version" issues
-    // when the validated CodeSystem carries a non-active standards-status —
-    // matches the IG `deprecated/validate-*` fixtures.
-    if let (Some(sys), Some(cs)) = (effective_system, cs_resource.as_ref()) {
-        for status in collect_status_check_codes(cs) {
-            let cs_uri = match version.as_deref() {
-                Some(v) => format!("{sys}|{v}"),
-                None => sys.to_string(),
-            };
-            resp.issues.push(ValidationIssue {
-                severity: "information".into(),
-                fhir_code: "business-rule".into(),
-                tx_code: "status-check".into(),
-                text: format!("Reference to {status} CodeSystem {cs_uri}"),
-                expression: None,
-                location: None,
-                message_id: Some(status_message_id(&status).into()),
-            });
+    // "Reference to <status> CodeSystem url|version" issues for a code system
+    // whose status asks for review. `deprecated`, `withdrawn` and `retired`
+    // are reported whoever refers to the code system. `draft` and
+    // `experimental` are reported only when the value set that refers to it
+    // is not draft or experimental itself, so they wait until that value set
+    // has been read below; a code validated against the code system alone
+    // has no such source, and gets them here.
+    let cs_status_at = resp.issues.len();
+    let cs_statuses: Vec<String> = match (effective_system, cs_resource.as_ref()) {
+        (Some(_), Some(cs)) => collect_status_check_codes(cs),
+        _ => Vec::new(),
+    };
+    let cs_uri: Option<String> = effective_system.map(|sys| match version.as_deref() {
+        Some(v) => format!("{sys}|{v}"),
+        None => sys.to_string(),
+    });
+    if value_set_url.is_none() {
+        if let Some(cs_uri) = cs_uri.as_deref() {
+            for status in &cs_statuses {
+                resp.issues
+                    .push(status_check_issue(status, "CodeSystem", cs_uri, None));
+            }
         }
     }
 
@@ -1717,6 +1787,12 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
     if let Some(vs_url) = value_set_url {
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut to_visit: Vec<String> = vec![vs_url.to_string()];
+        // The value set the code is validated against: the first one read.
+        let mut source: Option<StatusSource> = None;
+        let mut source_read = false;
+        // The source, kept when the code is not in it: its definition is
+        // then checked for codes its code system does not have.
+        let mut invalid_source: Option<(String, serde_json::Value)> = None;
         while let Some(current_url) = to_visit.pop() {
             // Strip any `|version` suffix for the visited-set so a
             // versionless and a pinned reference to the same VS aren't
@@ -1749,14 +1825,47 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
                 Ok(h) => h,
                 Err(_) => continue,
             };
+            let is_source = !source_read;
+            source_read = true;
             let Some(vs) = hits.pop() else { continue };
             let vs_version = vs.get("version").and_then(|v| v.as_str());
+            let vs_uri = match vs_version {
+                Some(v) => format!("{lookup_url}|{v}"),
+                None => lookup_url.clone(),
+            };
+            if is_source {
+                source = Some(StatusSource::of(&vs, vs_uri.clone()));
+                if !resp.result {
+                    invalid_source = Some((lookup_url.clone(), vs.clone()));
+                }
+                // The code system's statuses, now that the source is known.
+                if let Some(cs_uri) = cs_uri.as_deref() {
+                    let mut at = cs_status_at;
+                    for status in &cs_statuses {
+                        if source.as_ref().is_some_and(|s| s.shares(status)) {
+                            continue;
+                        }
+                        resp.issues.insert(
+                            at,
+                            status_check_issue(status, "CodeSystem", cs_uri, source.as_ref()),
+                        );
+                        at += 1;
+                    }
+                }
+            }
             for status in collect_status_check_codes(&vs) {
-                let vs_uri = match vs_version {
-                    Some(v) => format!("{lookup_url}|{v}"),
-                    None => lookup_url.clone(),
-                };
-                let text = format!("Reference to {status} ValueSet {vs_uri}");
+                // A value set is not draft or experimental relative to
+                // itself, nor to a source that is so too.
+                if source.as_ref().is_some_and(|s| s.shares(&status)) {
+                    continue;
+                }
+                let issue = status_check_issue(
+                    &status,
+                    "ValueSet",
+                    &vs_uri,
+                    source.as_ref().filter(|_| !is_source),
+                );
+                let text = issue.text.clone();
                 // De-dupe across the chain: skip if we already emitted the
                 // exact same status-check text via a different reachable URL.
                 let already = resp
@@ -1766,15 +1875,7 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
                 if already {
                     continue;
                 }
-                resp.issues.push(ValidationIssue {
-                    severity: "information".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "status-check".into(),
-                    text,
-                    expression: None,
-                    location: None,
-                    message_id: Some(status_message_id(&status).into()),
-                });
+                resp.issues.push(issue);
             }
             // Enqueue any nested compose.include[].valueSet[] refs.
             if let Some(includes) = vs
@@ -1790,6 +1891,28 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
                             }
                         }
                     }
+                }
+            }
+        }
+        if let (Some((source_url, source_vs)), Some(sys)) = (invalid_source, effective_system) {
+            report_invalid_value_set(
+                backend,
+                ctx,
+                &source_url,
+                &source_vs,
+                sys,
+                version.as_deref(),
+                &mut resp,
+            )
+            .await;
+        }
+        // The value set is not a stored one (an inline `valueSet`, a
+        // `tx-resource`), so there is no source to compare with.
+        if source.is_none() {
+            if let Some(cs_uri) = cs_uri.as_deref() {
+                for (at, status) in (cs_status_at..).zip(&cs_statuses) {
+                    resp.issues
+                        .insert(at, status_check_issue(status, "CodeSystem", cs_uri, None));
                 }
             }
         }
@@ -1979,6 +2102,74 @@ fn status_message_id(status: &str) -> &'static str {
         "draft" => "MSG_DRAFT",
         "retired" => "MSG_RETIRED",
         _ => "MSG_DEPRECATED",
+    }
+}
+
+/// The value set a code is validated against, as the resource that refers to
+/// the code systems and value sets it uses: `draft` and `experimental`
+/// content is worth a note only when the resource that refers to it is not
+/// draft or experimental itself.
+struct StatusSource {
+    /// `url|version` of the value set.
+    uri: String,
+    /// `ValueSet.status`.
+    status: String,
+    experimental: bool,
+}
+
+impl StatusSource {
+    fn of(value_set: &Value, uri: String) -> Self {
+        Self {
+            uri,
+            status: value_set
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            experimental: value_set.get("experimental").and_then(Value::as_bool) == Some(true),
+        }
+    }
+
+    /// Whether the source has the `draft` or `experimental` status `status`
+    /// itself, so that content with that status is not reported.
+    fn shares(&self, status: &str) -> bool {
+        match status {
+            "draft" => self.status == "draft",
+            "experimental" => self.experimental,
+            _ => false,
+        }
+    }
+}
+
+/// The `status-check` note for a `kind` (`CodeSystem`, `ValueSet`) named
+/// `uri` with the status `status`, referred to by `source` when there is one.
+fn status_check_issue(
+    status: &str,
+    kind: &str,
+    uri: &str,
+    source: Option<&StatusSource>,
+) -> ValidationIssue {
+    let (text, message_id) = match (status, source) {
+        ("draft", Some(source)) => (
+            format!(
+                "Reference to draft {kind} {uri} from {} ValueSet {}",
+                source.status, source.uri
+            ),
+            "MSG_DRAFT_SRC_STATUS",
+        ),
+        _ => (
+            format!("Reference to {status} {kind} {uri}"),
+            status_message_id(status),
+        ),
+    };
+    ValidationIssue {
+        severity: "information".into(),
+        fhir_code: "business-rule".into(),
+        tx_code: "status-check".into(),
+        text,
+        expression: None,
+        location: None,
+        message_id: Some(message_id.into()),
     }
 }
 
@@ -2233,6 +2424,63 @@ fn apply_active_only_inactive(
     if !texts.is_empty() {
         resp.message = Some(texts.join("; "));
     }
+}
+
+/// Says that a code is not in a value set whose definition is not valid.
+///
+/// Called when `resp` is a failure. A definition that lists a code of
+/// `system`, or filters on the hierarchy of one, that the code system does
+/// not have (see [`super::invalid_content`]) gets a
+/// `VALUESET_INVALID_FOR_VALIDATION` error next to the reason the code is not
+/// in it, and `message` is rebuilt to carry it.
+async fn report_invalid_value_set<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    value_set_url: &str,
+    value_set: &serde_json::Value,
+    system: &str,
+    version: Option<&str>,
+    resp: &mut ValidateCodeResponse,
+) {
+    let versions: HashMap<String, String> = version
+        .map(|version| (system.to_string(), version.to_string()))
+        .into_iter()
+        .collect();
+    let unknown = super::invalid_content::unknown_codes(
+        backend,
+        ctx,
+        value_set,
+        &versions,
+        Some(system),
+        |_, _| false,
+    )
+    .await;
+    if unknown.is_empty() {
+        return;
+    }
+    let reasons: Vec<String> = unknown.iter().map(|code| code.describe()).collect();
+    resp.issues.push(ValidationIssue {
+        severity: "error".into(),
+        fhir_code: "invalid".into(),
+        tx_code: "vs-invalid".into(),
+        text: format!(
+            "The ValueSet '{value_set_url}' is not valid, so a code cannot be validated \
+             against it: {}",
+            reasons.join("; ")
+        ),
+        expression: None,
+        location: None,
+        message_id: Some("VALUESET_INVALID_FOR_VALIDATION".into()),
+    });
+    let mut texts: Vec<&str> = resp
+        .issues
+        .iter()
+        .filter(|issue| issue.severity == "error")
+        .map(|issue| issue.text.as_str())
+        .collect();
+    texts.sort_unstable();
+    texts.dedup();
+    resp.message = Some(texts.join("; "));
 }
 
 /// Build a CODESYSTEM_CS_NO_SUPPLEMENT failure response: when the caller's
@@ -2552,14 +2800,10 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
     // Reject malformed BCP-47 `displayLanguage` early — IG
     // `display/validation-wrong-de-en-bad` and the language2 group expect a
     // 4xx OperationOutcome with `code=processing` and the
-    // INVALID_DISPLAY_NAME message-id.  We use a sentinel-prefixed
-    // `VsInvalid` error so the handler can render the correct shape.
+    // INVALID_DISPLAY_NAME message-id.
     if let Some(ref lang) = display_language {
         if !is_well_formed_display_language(lang) {
-            return Err(HtsError::VsInvalid(format!(
-                "{}{lang}",
-                INVALID_DISPLAY_LANGUAGE_PREFIX
-            )));
+            return Err(HtsError::invalid_display_language(lang));
         }
     }
     // ── Path 1: bare `code` parameter (requires CodeSystem URL as `url` or IG
@@ -2903,6 +3147,38 @@ fn cc_unknown_system_issue(
     }
 }
 
+/// In a built response, moves the issue about the display from the first
+/// coding of the CodeableConcept, where the response builder puts it, to
+/// coding `index`.
+fn point_display_issue_at_coding(response: &mut Value, index: usize) {
+    const FIRST: &str = "CodeableConcept.coding[0].display";
+    let issues = response
+        .get_mut("parameter")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("name").and_then(Value::as_str) == Some("issues"))
+        .filter_map(|p| {
+            p.pointer_mut("/resource/issue")
+                .and_then(Value::as_array_mut)
+        })
+        .flatten();
+    for issue in issues {
+        for field in ["expression", "location"] {
+            for path in issue
+                .get_mut(field)
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if path.as_str() == Some(FIRST) {
+                    *path = Value::String(format!("{}.display", cc_coding_path(index)));
+                }
+            }
+        }
+    }
+}
+
 /// Point the issues of one coding of a CodeableConcept at that coding:
 /// `Coding.code` becomes `CodeableConcept.coding[index].code`.
 fn point_issues_at_coding(issues: &mut [ValidationIssue], index: usize) {
@@ -3074,6 +3350,29 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
             .version
             .is_none()
             .then(|| format!("{}.version", cc_coding_path(input.index)));
+        // The display of the coding is checked as the `display` of a code or
+        // a Coding is: a display that differs from the code's is marked here,
+        // and judged against all the displays of the code (designations,
+        // languages) when the response is built.
+        let claimed_display = input.display.as_deref().filter(|d| !d.is_empty());
+        if let (Some(claimed), Some(actual)) = (claimed_display, resp.display.as_deref()) {
+            if !actual.eq_ignore_ascii_case(claimed) {
+                resp.issues.push(ValidationIssue {
+                    severity: if lenient_display_validation {
+                        "warning"
+                    } else {
+                        "error"
+                    }
+                    .into(),
+                    fhir_code: "invalid".into(),
+                    tx_code: "invalid-display".into(),
+                    text: format!("Wrong Display Name '{claimed}'"),
+                    expression: Some("Coding.display".into()),
+                    location: None,
+                    message_id: Some("Display_Name_for__should_be_one_of__instead_of".into()),
+                });
+            }
+        }
         let mut value = build_validate_response_versioned(
             state.backend(),
             ctx,
@@ -3084,12 +3383,15 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
             RequestPath::CodeableConcept,
             None,
             display_language,
-            None,
+            claimed_display,
             &[],
             lenient_display_validation,
             no_version_path.as_deref(),
         )
         .await;
+        if input.index != 0 {
+            point_display_issue_at_coding(&mut value, input.index);
+        }
         check_code_system_version(
             params,
             &mut value,
@@ -3301,13 +3603,10 @@ pub async fn validate_code_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = super::params::take_parameter_array(body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => match invalid_display_language_response(&e) {
-            Some(resp) => Ok(resp),
-            None => Err(e),
-        },
-    }
+    Ok(fhir_respond(
+        process_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 /// GET /CodeSystem/$validate-code?url=...&code=...
@@ -3321,13 +3620,10 @@ pub async fn get_validate_code_handler<B: TerminologyBackend>(
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let mut params = query_params_to_fhir_params(pairs);
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => match invalid_display_language_response(&e) {
-            Some(resp) => Ok(resp),
-            None => Err(e),
-        },
-    }
+    Ok(fhir_respond(
+        process_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 // ── ValueSet/$validate-code ────────────────────────────────────────────────────
@@ -4513,7 +4809,8 @@ async fn detect_bad_vs_import<B: TerminologyBackend>(
     None
 }
 
-/// Inspect the named ValueSet's `valueset-supplement` extensions and verify
+/// Inspect the supplements the named ValueSet asks for (`valueset-supplement`
+/// extensions, `useSupplement` expansion parameters on its compose) and verify
 /// every referenced supplement CodeSystem is loaded. Returns the resolved
 /// [`SupplementInfo`] list on success so callers can auto-apply the supplements
 /// (matches the IG `extensions/validate-coding-good-supplement` fixtures —
@@ -4527,6 +4824,8 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
     vs_url: &str,
     vs_version: Option<&str>,
     instance: Option<&Value>,
+    tx_value_set: &(dyn for<'u> Fn(&'u str, Option<&'u str>) -> Option<Value> + Sync),
+    default_value_set_versions: &HashMap<String, String>,
 ) -> Result<Vec<SupplementInfo>, HtsError> {
     let mut hits = match search_validation_value_set(
         instance,
@@ -4548,26 +4847,9 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
         Some(v) => v,
         None => return Ok(Vec::new()),
     };
-    let exts = match vs.get("extension").and_then(|e| e.as_array()) {
-        Some(a) => a,
-        None => return Ok(Vec::new()),
-    };
     let mut out: Vec<SupplementInfo> = Vec::new();
-    for ext in exts {
-        if ext.get("url").and_then(|u| u.as_str())
-            != Some("http://hl7.org/fhir/StructureDefinition/valueset-supplement")
-        {
-            continue;
-        }
-        let raw = match ext
-            .get("valueCanonical")
-            .or_else(|| ext.get("valueUri"))
-            .and_then(|v| v.as_str())
-        {
-            Some(s) => s,
-            None => continue,
-        };
-        let bare = raw.split('|').next().unwrap_or(raw);
+    for raw in super::supplements::asked_for_by_value_set(&vs) {
+        let bare = raw.split('|').next().unwrap_or(&raw);
         match backend.supplement_target(ctx, bare).await? {
             Some(info) => {
                 info.usable()?;
@@ -4578,6 +4860,25 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
                     "Required supplement not found: {bare}"
                 )));
             }
+        }
+    }
+    // And those the value sets it imports ask for, where they apply to every
+    // code of the supplemented code system that the value set has.
+    for info in super::supplements::asked_for_through_imports(
+        backend,
+        ctx,
+        &vs,
+        tx_value_set,
+        default_value_set_versions,
+    )
+    .await?
+    {
+        if !out
+            .iter()
+            .any(|have| have.supplement_canonical == info.supplement_canonical)
+        {
+            info.usable()?;
+            out.push(info);
         }
     }
     Ok(out)
@@ -4770,7 +5071,7 @@ impl InlineValueSet {
                     Err(
                         e @ (HtsError::StorageError(_) | HtsError::Internal(_) | HtsError::Busy(_)),
                     ) => Err(e),
-                    Err(e) => Ok(Err(e)),
+                    Err(e) => Ok(Err(super::expand::without_unknown_version_marker(e))),
                 }
             })
             .await?
@@ -5696,10 +5997,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
     // `display/validation-wrong-de-en-bad` expects 4xx + INVALID_DISPLAY_NAME.
     if let Some(ref lang) = display_language {
         if !is_well_formed_display_language(lang) {
-            return Err(HtsError::VsInvalid(format!(
-                "{}{lang}",
-                INVALID_DISPLAY_LANGUAGE_PREFIX
-            )));
+            return Err(HtsError::invalid_display_language(lang));
         }
     }
     // VS-implied displayLanguage: the IG `validation/simple-coding-bad-language-vs`
@@ -5763,13 +6061,30 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
     // therefore no `valueset-supplement` extension), so this enforcement
     // is a no-op for them — skip the search round-trip entirely (iter6
     // VC03 fast path).
+    // A bare `code` with no `system` has its system inferred, which needs
+    // the value set in hand (below). It is read once, here, and the read of
+    // the supplements it asks for uses the same copy.
+    let infers_system = find_str_param(&params, "code").is_some()
+        && find_str_param(&params, "system")
+            .filter(|s| !s.is_empty())
+            .is_none();
+    let inferred_from: Option<Value> = if infers_system && !url_is_implicit_fhir_vs {
+        load_source_value_set(instance, state.backend(), &ctx, &url, vs_version.as_deref()).await
+    } else {
+        None
+    };
     if !url_is_implicit_fhir_vs {
+        let tx_value_set = |url: &str, version: Option<&str>| {
+            crate::tx_resources::tx_value_set_in_params(&params, url, version).cloned()
+        };
         let vs_ext_supplements = enforce_vs_supplement_extensions(
             state.backend(),
             &ctx,
             &url,
             vs_version.as_deref(),
-            instance,
+            inferred_from.as_ref().or(instance),
+            &tx_value_set,
+            &default_value_set_versions_early,
         )
         .await?;
         for s in vs_ext_supplements {
@@ -5983,6 +6298,10 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         // An empty `system` names nothing.
         let system = find_str_param(&params, "system").filter(|s| !s.is_empty());
         ensure_code_names_its_system(&params, system.as_deref())?;
+        if system.is_none() {
+            ensure_system_can_be_inferred(state.backend(), &ctx, &params, inferred_from, &url)
+                .await?;
+        }
         let display = find_str_param(&params, "display");
         let original_version = find_str_param(&params, "version").or(system_version.clone());
         // `version` (or `systemVersion`) is how a bare code carries its version.
@@ -6023,6 +6342,14 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         let mut resp = ValueSetOperations::validate_code(state.backend(), &ctx, req)
             .await
             .map_err(rewrite)?;
+        keep_version_of_unknown_system(
+            state.backend(),
+            &ctx,
+            system.as_deref(),
+            original_version.as_deref(),
+            &mut resp,
+        )
+        .await;
         // When force-system-version was active for this system, suppress the
         // backend's VS-pin mismatch issues — the forced version overrides the
         // VS pin entirely.
@@ -6341,6 +6668,14 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         let mut resp = ValueSetOperations::validate_code(state.backend(), &ctx, req)
             .await
             .map_err(rewrite)?;
+        keep_version_of_unknown_system(
+            state.backend(),
+            &ctx,
+            Some(&system),
+            original_version.as_deref(),
+            &mut resp,
+        )
+        .await;
         // When force-system-version was active for this system, suppress the
         // backend's VS-pin mismatch issues — the forced version overrides the
         // VS pin entirely.
@@ -6951,6 +7286,57 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                             .map(|r| r.result)
                             .unwrap_or(false);
                     if code_in_cs {
+                        // A code of its code system that the value set does
+                        // not have: the concept is in the value set through
+                        // another coding, so this is a note on this coding.
+                        // The codings before the one that was found have
+                        // been looked for already; the ones after it have
+                        // not.
+                        let in_value_set = other_idx > success_idx && {
+                            let req = ValidateCodeRequest {
+                                selected_value_set_id: instance
+                                    .and_then(|resource| resource.get("id").and_then(Value::as_str))
+                                    .map(str::to_owned),
+                                url: Some(url.clone()),
+                                value_set_version: effective_vs_version.clone(),
+                                system: Some(other_system.clone()),
+                                code: other_code.clone(),
+                                version: coding_versions
+                                    .get(&(other_system.clone(), other_code.clone()))
+                                    .cloned(),
+                                display: None,
+                                date: find_str_param(&params, "date"),
+                                include_abstract: None,
+                                input_form: Some("codeableConcept".into()),
+                                lenient_display_validation: None,
+                                default_value_set_versions: default_value_set_versions.clone(),
+                            };
+                            // A failure to answer is not a finding.
+                            ValueSetOperations::validate_code(state.backend(), &ctx, req)
+                                .await
+                                .map(|r| {
+                                    r.result || !r.issues.iter().any(|i| i.tx_code == "not-in-vs")
+                                })
+                                .unwrap_or(true)
+                        };
+                        if !in_value_set {
+                            let code_path =
+                                format!("{}.code", cc_coding_path(positions[other_idx]));
+                            unchecked_issues.push(ValidationIssue {
+                                severity: "information".into(),
+                                fhir_code: "code-invalid".into(),
+                                tx_code: "this-code-not-in-vs".into(),
+                                text: format!(
+                                    "The provided code '{other_system}#{other_code}' was not \
+                                     found in the value set '{url_with_version}'"
+                                ),
+                                expression: Some(code_path.clone()),
+                                location: Some(code_path),
+                                message_id: Some(
+                                    "None_of_the_provided_codes_are_in_the_value_set_one".into(),
+                                ),
+                            });
+                        }
                         continue;
                     }
                     // Hard failure: emit `Unknown_Code_in_Version` error +
@@ -7496,6 +7882,162 @@ fn ensure_code_names_its_system(params: &[Value], system: Option<&str>) -> Resul
     Err(HtsError::InvalidData(NO_CODE_FOR_VALUE_SET.into()))
 }
 
+/// A code of a code system the server does not have is reported with the
+/// version it was sent with: there is no other version to report. Costs a
+/// lookup only for a code that is not valid, came with a version, and for
+/// which the backend found no version of the code system.
+async fn keep_version_of_unknown_system<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    system: Option<&str>,
+    version: Option<&str>,
+    resp: &mut ValidateCodeResponse,
+) {
+    if resp.result || resp.cs_version.is_some() {
+        return;
+    }
+    let (Some(system), Some(version)) = (system, version) else {
+        return;
+    };
+    if !canonical_is_stored(backend, ctx, system).await {
+        resp.cs_version = Some(version.to_string());
+    }
+}
+
+/// Most value sets followed to find out whether a system can be inferred.
+const MAX_INFER_VALUE_SETS: usize = 64;
+
+/// Most code systems looked up to find out whether a system can be
+/// inferred. Each costs one existence check, and a caller can name as many
+/// as fit in a request with `tx-resource` value sets.
+const MAX_INFER_SYSTEMS: usize = 64;
+
+/// The system of a code cannot be inferred from a value set that includes
+/// all of a code system the server does not have: the code may be one of
+/// that system's, and nothing here can tell. Value sets the value set
+/// imports are followed, [`MAX_INFER_VALUE_SETS`] of them at most.
+///
+/// An include that lists its codes says what they are without the code
+/// system, and is not a reason to refuse.
+///
+/// `value_set` is the value set the code is validated against, `url` its
+/// url; without one there is nothing to check.
+///
+/// The work is bounded: the resources sent with the request are indexed
+/// once, each code system is looked for once, without reading it, and a
+/// value set with more than [`MAX_INFER_SYSTEMS`] code systems to look for
+/// is refused.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::NotFound`] (HTTP 404) naming the code system, and
+/// [`HtsError::TooCostly`] (HTTP 422) past [`MAX_INFER_SYSTEMS`].
+async fn ensure_system_can_be_inferred<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    params: &[Value],
+    value_set: Option<Value>,
+    url: &str,
+) -> Result<(), HtsError> {
+    let Some(first) = value_set else {
+        return Ok(());
+    };
+    // The resources sent with the request, indexed once: a value set by its
+    // url (the first one sent wins), a code system by its url.
+    let mut supplied_value_sets: HashMap<&str, &Value> = HashMap::new();
+    let mut supplied_code_systems: HashSet<&str> = HashSet::new();
+    for resource in params
+        .iter()
+        .filter(|p| p.get("name").and_then(Value::as_str) == Some("tx-resource"))
+        .filter_map(|p| p.get("resource"))
+    {
+        let Some(canonical) = resource.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        match resource.get("resourceType").and_then(Value::as_str) {
+            Some("ValueSet") => {
+                supplied_value_sets.entry(canonical).or_insert(resource);
+            }
+            Some("CodeSystem") => {
+                supplied_code_systems.insert(canonical);
+            }
+            _ => {}
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(url.to_string());
+    // The code systems to look for, each once, in the order met. One that
+    // was sent with the request, or that the server knows without a
+    // resource, is not looked for.
+    let mut systems: Vec<String> = Vec::new();
+    let mut met: HashSet<String> = HashSet::new();
+    let mut pending = vec![first];
+    while let Some(value_set) = pending.pop() {
+        let includes = value_set
+            .pointer("/compose/include")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for include in includes {
+            let lists_codes = include
+                .get("concept")
+                .and_then(Value::as_array)
+                .is_some_and(|concepts| !concepts.is_empty());
+            if let Some(system) = include.get("system").and_then(Value::as_str) {
+                if !lists_codes
+                    && system != crate::bcp13::BCP13_SYSTEM
+                    && !supplied_code_systems.contains(system)
+                    && !met.contains(system)
+                {
+                    if systems.len() >= MAX_INFER_SYSTEMS {
+                        return Err(HtsError::TooCostly(format!(
+                            "The system of the code cannot be inferred: the value set '{url}' \
+                             includes more than {MAX_INFER_SYSTEMS} code systems that would \
+                             have to be looked up; give the system of the code"
+                        )));
+                    }
+                    met.insert(system.to_string());
+                    systems.push(system.to_string());
+                }
+            }
+            for reference in include
+                .get("valueSet")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let (imported, version) = match reference.split_once('|') {
+                    Some((imported, version)) => (imported, Some(version)),
+                    None => (reference, None),
+                };
+                if imported.starts_with('#')
+                    || seen.len() >= MAX_INFER_VALUE_SETS
+                    || !seen.insert(imported.to_string())
+                {
+                    continue;
+                }
+                let found = match supplied_value_sets.get(imported) {
+                    Some(resource) => Some((*resource).clone()),
+                    None => load_source_value_set(None, backend, ctx, imported, version).await,
+                };
+                pending.extend(found);
+            }
+        }
+    }
+    for system in systems {
+        // Whether it is there, without reading it.
+        if !CodeSystemOperations::code_system_exists(backend, ctx, &system).await? {
+            return Err(HtsError::NotFound(format!(
+                "The system of the code cannot be inferred: the value set '{url}' includes \
+                 the code system '{system}', which this server has no definition of, and \
+                 the code may be one of its codes"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The answer of `ValueSet/$validate-code` to a `coding` that was supplied
 /// with no code: a validation outcome (`result = false`), with one warning on
 /// the Coding. There is no code to report as not being in the value set.
@@ -7561,13 +8103,6 @@ const NO_CODE_SYSTEM_FOR_CODE: &str = "Unable to find the code system to validat
 const NO_CODE_FOR_VALUE_SET: &str = "Unable to find code to validate \
      (looked for coding | codeableConcept | code+system | code+inferSystem in parameters)";
 
-/// Sentinel marker prepended to a [`HtsError::VsInvalid`] when a
-/// validate-code request fails because `displayLanguage` is not a
-/// well-formed BCP-47 language tag. Picked up by
-/// [`invalid_display_language_response`] to format the IG-spec
-/// OperationOutcome shape (`code=processing`, `INVALID_DISPLAY_NAME`).
-const INVALID_DISPLAY_LANGUAGE_PREFIX: &str = "__INVALID_DISPLAY_LANGUAGE__:";
-
 /// Returns `true` when `lang` is a syntactically plausible BCP-47 tag, OR a
 /// comma-separated list of such tags (e.g. `de,it,zh` or `en, en-AU`).
 ///
@@ -7603,97 +8138,6 @@ fn is_well_formed_display_language(lang: &str) -> bool {
     is_single_tag_well_formed(lang)
 }
 
-/// If `err` carries the `__INVALID_DISPLAY_LANGUAGE__` sentinel, format the
-/// 4xx OperationOutcome the IG `display/validation-wrong-de-en-bad` and
-/// language2 fixtures expect.  Returns `None` when `err` is unrelated.
-fn invalid_display_language_response(err: &HtsError) -> Option<Response> {
-    use axum::response::IntoResponse;
-    invalid_display_language_outcome(err).map(|(status, body)| (status, Json(body)).into_response())
-}
-
-/// The status and body of [`invalid_display_language_response`].
-fn invalid_display_language_outcome(err: &HtsError) -> Option<(StatusCode, Value)> {
-    let HtsError::VsInvalid(msg) = err else {
-        return None;
-    };
-    let lang = msg.strip_prefix(INVALID_DISPLAY_LANGUAGE_PREFIX)?;
-    let body = json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "extension": [{
-                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
-                "valueString": "INVALID_DISPLAY_NAME"
-            }],
-            "severity": "error",
-            "code": "processing",
-            "details": {
-                "coding": [{
-                    "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
-                    "code": "invalid-display"
-                }],
-                "text": format!("Invalid displayLanguage: '{lang}'"),
-            }
-        }]
-    });
-    Some((StatusCode::BAD_REQUEST, body))
-}
-
-/// The OperationOutcome `CodeSystem/$validate-code` answers when it fails
-/// with `err`, and the status it answers it with.
-pub(crate) fn cs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
-    invalid_display_language_outcome(err)
-        .unwrap_or_else(|| (err.status_code(), err.operation_outcome()))
-}
-
-/// The OperationOutcome `ValueSet/$validate-code` answers when it fails with
-/// `err`, and the status it answers it with.
-pub(crate) fn vs_validate_code_failure(err: &HtsError) -> (StatusCode, Value) {
-    invalid_display_language_outcome(err)
-        .or_else(|| vs_cyclic_validate_outcome(err))
-        .unwrap_or_else(|| (err.status_code(), err.operation_outcome()))
-}
-
-/// Build a `code: "processing"` cycle-detection OperationOutcome for
-/// validate-code paths so they match the IG `big/big-circle-validate` shape
-/// (the same fixture used by `$expand`'s cyclic_reference_response, but
-/// reachable via VS-validate-code as well).  Returns `None` when `err` is
-/// not a cycle so the caller falls through to the generic [`HtsError`]
-/// [`IntoResponse`] path.
-fn vs_cyclic_validate_response(err: &HtsError) -> Option<Response> {
-    use axum::response::IntoResponse;
-    vs_cyclic_validate_outcome(err).map(|(status, body)| (status, Json(body)).into_response())
-}
-
-/// The status and body of [`vs_cyclic_validate_response`].
-fn vs_cyclic_validate_outcome(err: &HtsError) -> Option<(StatusCode, Value)> {
-    let HtsError::VsInvalid(msg) = err else {
-        return None;
-    };
-    if !msg.starts_with("Cyclic reference detected when excluding ") {
-        return None;
-    }
-    let body = json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "extension": [{
-                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
-                "valueString": "VALUESET_CIRCULAR_REFERENCE"
-            }],
-            "severity": "error",
-            "code": "processing",
-            "details": {
-                "coding": [{
-                    "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
-                    "code": "vs-invalid"
-                }],
-                "text": msg
-            },
-            "diagnostics": msg
-        }]
-    });
-    Some((StatusCode::UNPROCESSABLE_ENTITY, body))
-}
-
 /// POST /ValueSet/$validate-code
 pub async fn vs_validate_code_handler<B: TerminologyBackend>(
     State(state): State<AppState<B>>,
@@ -7705,18 +8149,10 @@ pub async fn vs_validate_code_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = super::params::take_parameter_array(body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_vs_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => {
-            if let Some(resp) = invalid_display_language_response(&e) {
-                return Ok(resp);
-            }
-            match vs_cyclic_validate_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
-        }
-    }
+    Ok(fhir_respond(
+        process_vs_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 /// GET /ValueSet/$validate-code?url=...&code=...
@@ -7730,18 +8166,10 @@ pub async fn get_vs_validate_code_handler<B: TerminologyBackend>(
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let mut params = query_params_to_fhir_params(pairs);
     crate::operations::expand::inject_accept_language(&headers, &mut params);
-    match process_vs_validate_code(&state, params).await {
-        Ok(v) => Ok(fhir_respond(v, format)),
-        Err(e) => {
-            if let Some(resp) = invalid_display_language_response(&e) {
-                return Ok(resp);
-            }
-            match vs_cyclic_validate_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
-        }
-    }
+    Ok(fhir_respond(
+        process_vs_validate_code(&state, params).await?,
+        format,
+    ))
 }
 
 // ── Instance-level: /ValueSet/{id}/$validate-code ─────────────────────────────

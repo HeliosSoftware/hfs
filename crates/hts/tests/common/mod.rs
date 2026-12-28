@@ -197,19 +197,44 @@ impl TestApp {
     /// store, which `POST`, `PUT` and `DELETE` of a resource need.
     #[cfg(feature = "sqlite")]
     pub fn with_resource_store() -> Self {
+        Self::with_resource_store_and(|backend| backend)
+    }
+
+    /// [`Self::with_resource_store`] for a server that allows a code system
+    /// `max_closure_rows` closure rows.
+    #[cfg(feature = "sqlite")]
+    pub fn with_resource_store_and_closure_limit(max_closure_rows: usize) -> Self {
+        Self::with_resource_store_and(|backend| backend.with_max_closure_rows(max_closure_rows))
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn with_resource_store_and(
+        configure: impl FnOnce(SqliteTerminologyBackend) -> SqliteTerminologyBackend,
+    ) -> Self {
         use helios_persistence::backends::sqlite::SqliteBackend;
 
         let directory = tempfile::tempdir().expect("temporary SQLite directory");
         let path = directory.path().join("hts.db");
         let store = SqliteBackend::open(&path).expect("open resource store");
         store.init_schema().expect("initialize resource store");
-        let backend = SqliteTerminologyBackend::new(path.to_str().unwrap())
-            .expect("failed to open HTS backend");
+        let backend = configure(
+            SqliteTerminologyBackend::new(path.to_str().unwrap())
+                .expect("failed to open HTS backend"),
+        );
         let state = AppState::new(backend).with_resource_store(store);
         let router = helios_hts::server::create_app(&HtsConfig::default(), state);
         TestApp {
             router,
             _directory: Some(directory),
+        }
+    }
+
+    /// A `TestApp` around a router the test built itself, for a server on a
+    /// database file the test opens more than once.
+    pub fn from_router(router: Router) -> Self {
+        TestApp {
+            router,
+            _directory: None,
         }
     }
 
@@ -506,8 +531,10 @@ impl TestAppPg {
     /// Open a server on the database at `url`, applying the HTS schema and
     /// its migrations as a starting server does.
     pub async fn connect(url: &str) -> Self {
-        let config = PgHtsConfig::default();
-        Self::connect_with(url, config.max_compose_rows, config.max_expansion_size).await
+        let max_expansion_size = PgHtsConfig::default().max_expansion_size;
+        Self::connect_with(url, max_expansion_size, |backend| backend)
+            .await
+            .0
     }
 
     /// Like [`Self::new`], with `HTS_MAX_COMPOSE_ROWS` set to `rows`.
@@ -515,24 +542,50 @@ impl TestAppPg {
         let url = pg_http_url().await;
         ensure_pg_schemas(url).await;
         let max_expansion_size = PgHtsConfig::default().max_expansion_size;
-        Self::connect_with(url, rows, max_expansion_size).await
+        Self::connect_with(url, max_expansion_size, |backend| {
+            backend.with_max_compose_rows(rows)
+        })
+        .await
+        .0
     }
 
     /// Like [`Self::new`], with `HTS_MAX_EXPANSION_SIZE` set to `codes`.
     pub async fn with_max_expansion_size(codes: u32) -> Self {
         let url = pg_http_url().await;
         ensure_pg_schemas(url).await;
-        Self::connect_with(url, PgHtsConfig::default().max_compose_rows, codes).await
+        Self::connect_with(url, codes, |backend| backend).await.0
     }
 
-    async fn connect_with(url: &str, max_compose_rows: usize, max_expansion_size: u32) -> Self {
+    /// [`Self::connect`] for a server that allows a code system
+    /// `max_closure_rows` closure rows once it has started, and the backend
+    /// that server runs on.
+    pub async fn connect_with_closure_limit(
+        url: &str,
+        max_closure_rows: usize,
+    ) -> (Self, helios_hts::backends::PostgresTerminologyBackend) {
+        let max_expansion_size = PgHtsConfig::default().max_expansion_size;
+        Self::connect_with(url, max_expansion_size, |backend| {
+            backend.with_max_closure_rows(max_closure_rows)
+        })
+        .await
+    }
+
+    async fn connect_with(
+        url: &str,
+        max_expansion_size: u32,
+        configure: impl FnOnce(
+            helios_hts::backends::PostgresTerminologyBackend,
+        ) -> helios_hts::backends::PostgresTerminologyBackend,
+    ) -> (Self, helios_hts::backends::PostgresTerminologyBackend) {
         use helios_hts::backends::PostgresTerminologyBackend;
         use helios_persistence::backends::postgres::PostgresBackend;
 
-        let backend = PostgresTerminologyBackend::new(url)
-            .await
-            .expect("Failed to create PostgresTerminologyBackend")
-            .with_max_compose_rows(max_compose_rows);
+        let backend = configure(
+            PostgresTerminologyBackend::new(url)
+                .await
+                .expect("Failed to create PostgresTerminologyBackend"),
+        );
+        let handle = backend.clone();
 
         let resource_store = PostgresBackend::from_connection_string(url)
             .await
@@ -545,10 +598,13 @@ impl TestAppPg {
 
         let config = PgHtsConfig::default();
         let router = helios_hts::server::create_app(&config, state);
-        TestAppPg {
-            router,
-            refused_index,
-        }
+        (
+            TestAppPg {
+                router,
+                refused_index,
+            },
+            handle,
+        )
     }
 
     /// The backend's `(index loads, reference statements)` of the

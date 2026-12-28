@@ -822,7 +822,7 @@ impl<'a> Scope<'a> {
     /// Count one lookup in the store, and refuse the one over the limit.
     fn spend_lookup(&self) -> Result<(), HtsError> {
         if self.store_lookups.fetch_add(1, Ordering::Relaxed) >= MAX_STORE_LOOKUPS {
-            return Err(HtsError::TooCostly(format!(
+            return Err(HtsError::ExpansionTooCostly(format!(
                 "Deciding how the value set is answered needs more than {MAX_STORE_LOOKUPS} \
                  value set lookups: it imports too many different value sets"
             )));
@@ -1069,7 +1069,7 @@ impl Plan {
             .map(|s| count_codes(s.entries()))
             .sum();
         if held > MAX_IMPORTED_CODES {
-            return Err(HtsError::TooCostly(format!(
+            return Err(HtsError::ExpansionTooCostly(format!(
                 "The value sets that '{}' imports hold {held} codes in their stored expansions, \
                  which exceeds the limit of {MAX_IMPORTED_CODES} for imports answered from \
                  stored expansions",
@@ -1251,7 +1251,11 @@ impl Plan {
         // by the caller); an `offset` alone leaves the rest of the list.
         let returned = total.saturating_sub(u64::from(asked.offset.unwrap_or(0)));
         if asked.count.is_none() && returned > u64::from(expansion_limit) {
-            return Err(HtsError::expansion_too_costly(total, expansion_limit));
+            return Err(HtsError::expansion_too_costly(
+                "ValueSet expansion",
+                total,
+                expansion_limit,
+            ));
         }
         // A page is a run of codes, so it has no hierarchy.
         if paged || asked.exclude_nested {
@@ -1454,6 +1458,8 @@ pub(crate) struct ExpandInput<'a> {
     pub(crate) count: Option<u32>,
     pub(crate) offset: Option<u32>,
     pub(crate) expansion_limit: u32,
+    /// Most bytes the answer may take, as compact JSON.
+    pub(crate) max_bytes: usize,
 }
 
 /// The `$expand` response when the value set is answered from stored
@@ -1494,9 +1500,7 @@ pub(crate) async fn expand<B: TerminologyBackend>(
     {
         super::expand::downconvert_property_to_r4_extension(&mut response);
     }
-    serde_json::to_vec(&response)
-        .map(|bytes| Some(Bytes::from(bytes)))
-        .map_err(|e| HtsError::Internal(format!("JSON serialization failed: {e}")))
+    super::expand::expansion_bytes(&response, input.max_bytes).map(Some)
 }
 
 #[cfg(test)]
@@ -1813,7 +1817,7 @@ mod tests {
         let vs = value_set(expansion(used()));
         let asked = Asked::from_params(&[], None, None);
         let err = own(&vs).expand(&vs, &[], &asked, 3).unwrap_err();
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err:?}");
         let paged = Asked::from_params(&[], Some(2), None);
         assert!(own(&vs).expand(&vs, &[], &paged, 3).is_ok());
     }
@@ -1824,7 +1828,7 @@ mod tests {
         let vs = value_set(expansion(used()));
         let from = |offset| Asked::from_params(&[], None, Some(offset));
         let err = own(&vs).expand(&vs, &[], &from(0), 3).unwrap_err();
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err:?}");
         // Four codes: from the second on there are three, which is the limit.
         let out = own(&vs).expand(&vs, &[], &from(1), 3).unwrap();
         assert_eq!(out["expansion"]["contains"].as_array().unwrap().len(), 3);
@@ -1987,7 +1991,7 @@ mod tests {
             .import_exists(&backend, &owner, "http://example.org/one-more")
             .await
             .unwrap_err();
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err:?}");
         // One already asked about costs nothing.
         assert!(
             !scope
@@ -2020,7 +2024,54 @@ mod tests {
             Err(err) => err,
             Ok(_) => panic!("over the limit"),
         };
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err:?}");
+    }
+
+    /// The byte limit holds for a value set found by URL, one that came with
+    /// the request, and one that imports the stored expansion.
+    #[tokio::test]
+    async fn an_answer_past_the_byte_limit_is_too_costly_and_a_page_of_it_is_served() {
+        use axum::response::IntoResponse as _;
+
+        let backend = backend().await;
+        let inline = value_set(expansion(used()));
+        let importing = importing(&[vec![STORED.to_string()]]);
+        for (name, value_set, url) in [
+            ("by url", None, Some(STORED)),
+            ("inline", Some(&inline), None),
+            ("importing", Some(&importing), None),
+        ] {
+            let answer = |count, max_bytes| {
+                let input = ExpandInput {
+                    params: &[],
+                    value_set,
+                    url,
+                    version: None,
+                    tx_resources: &[],
+                    count,
+                    offset: None,
+                    expansion_limit: 1000,
+                    max_bytes,
+                };
+                expand(&backend, input)
+            };
+            // The identifier and the timestamp have a fixed length, so every
+            // answer to one request takes the same number of bytes.
+            let whole = answer(None, usize::MAX).await.unwrap().unwrap().len();
+            assert!(answer(None, whole).await.is_ok(), "{name}: at the limit");
+
+            let err = answer(None, whole - 1).await.unwrap_err();
+            assert!(
+                matches!(&err, HtsError::ExpansionTooCostly(m) if m.contains("in pages")),
+                "{name}: {err:?}"
+            );
+            assert_eq!(err.into_response().status(), 422, "{name}");
+
+            let page = answer(Some(1), whole - 1).await.unwrap().unwrap();
+            let page: Value = serde_json::from_slice(&page).unwrap();
+            assert_eq!(codes(&page["expansion"]["contains"]), ["a"], "{name}");
+            assert_eq!(page["expansion"]["total"], 4, "{name}");
+        }
     }
 
     #[test]

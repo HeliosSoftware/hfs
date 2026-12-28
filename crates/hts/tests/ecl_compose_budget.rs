@@ -130,6 +130,14 @@ async fn constraint_filters_spread_over_includes_and_excludes_are_refused() {
     assert_too_costly(status, &resp);
 }
 
+/// `includes` includes of two `concept is-a` filters each: a compose may have
+/// at most 1000 entries, fewer than the budget has terms.
+fn is_a_compose(includes: usize) -> Value {
+    let is_a = json!({"property": "concept", "op": "is-a", "value": "limb"});
+    let include = json!({"system": ANATOMY, "filter": [is_a.clone(), is_a]});
+    json!({"include": vec![include; includes]})
+}
+
 /// Each `concept is-a` filter is one hierarchy term.
 #[cfg(feature = "sqlite")]
 #[tokio::test]
@@ -137,12 +145,7 @@ async fn is_a_includes_past_the_budget_are_refused() {
     let app = TestApp::new();
     app.import_bundle_ok(bundles::ecl_bundle()).await;
 
-    let include = json!({
-        "system": ANATOMY,
-        "filter": [{"property": "concept", "op": "is-a", "value": "limb"}]
-    });
-    let includes = vec![include; 1025];
-    let compose = json!({"include": includes});
+    let compose = is_a_compose(600);
 
     let (status, resp) = app
         .post_fhir("/ValueSet/$expand", expand_body(compose, &[]))
@@ -158,12 +161,7 @@ async fn is_a_includes_past_the_budget_are_refused_when_paged() {
     let app = TestApp::new();
     app.import_bundle_ok(bundles::ecl_bundle()).await;
 
-    let include = json!({
-        "system": ANATOMY,
-        "filter": [{"property": "concept", "op": "is-a", "value": "limb"}]
-    });
-    let includes = vec![include; 1025];
-    let compose = json!({"include": includes});
+    let compose = is_a_compose(600);
     let count = json!({"name": "count", "valueInteger": 5});
 
     let (status, resp) = app

@@ -86,6 +86,8 @@ struct CannedResponse {
     /// Response body. `None` produces an empty body (used to model
     /// the 413 case where HTS often returns nothing).
     body: Option<Value>,
+    /// Plain-text body, sent instead of `body` when set.
+    text: Option<&'static str>,
 }
 
 impl CannedResponse {
@@ -98,6 +100,7 @@ impl CannedResponse {
                 "concept_maps": 1,
                 "concepts": 42,
             })),
+            text: None,
         }
     }
 
@@ -114,6 +117,7 @@ impl CannedResponse {
                     "ConceptMap.entry[1]: reference to unknown CodeSystem",
                 ],
             })),
+            text: None,
         }
     }
 
@@ -128,6 +132,7 @@ impl CannedResponse {
                     "diagnostics": "Body is not a FHIR Bundle: missing resourceType"
                 }]
             })),
+            text: None,
         }
     }
 
@@ -135,6 +140,7 @@ impl CannedResponse {
         Self {
             status: StatusCode::PAYLOAD_TOO_LARGE,
             body: None,
+            text: None,
         }
     }
 }
@@ -172,6 +178,9 @@ async fn mock_import_handler(
         body: body_str,
     });
     let canned = state.canned.lock().await.clone();
+    if let Some(text) = canned.text {
+        return (canned.status, text).into_response();
+    }
     match canned.body {
         Some(v) => (canned.status, axum::Json(v)).into_response(),
         None => (canned.status, "").into_response(),
@@ -526,8 +535,24 @@ async fn import_post_207_renders_partial_success_with_issue_list() {
 
 #[tokio::test]
 async fn import_post_400_renders_outcome_partial() {
+    assert_renders_rejection(CannedResponse::import_rejected()).await;
+}
+
+/// HTS refuses a bundle whose code system hierarchy is too large to index with
+/// a 422, which must not be read as an import summary.
+#[tokio::test]
+async fn import_post_422_renders_outcome_partial() {
+    assert_renders_rejection(CannedResponse {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        ..CannedResponse::import_rejected()
+    })
+    .await;
+}
+
+/// Submits `VALID_BUNDLE` over htmx against a mock that answers `canned`.
+async fn submit_and_render(canned: CannedResponse) -> String {
     let (base, state) = start_mock().await;
-    state.set_canned(CannedResponse::import_rejected()).await;
+    state.set_canned(canned).await;
 
     let response = app_pointing_at(&base)
         .oneshot(
@@ -542,31 +567,93 @@ async fn import_post_400_renders_outcome_partial() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let html = body_text(response).await;
+    body_text(response).await
+}
+
+/// The empty 408 of the HTS timeout layer: name the timeout, show no raw
+/// panel, and do not claim that nothing was written.
+#[tokio::test]
+async fn import_post_empty_408_says_the_server_timed_out() {
+    let html = submit_and_render(CannedResponse {
+        status: StatusCode::REQUEST_TIMEOUT,
+        body: None,
+        text: None,
+    })
+    .await;
+
+    assert!(html.contains(r#"data-import-status="rejected""#), "{html}");
+    assert!(html.contains("Import timed out"), "{html}");
+    assert!(
+        html.contains("The server timed out before the import finished (HTTP 408)."),
+        "{html}",
+    );
+    assert!(!html.contains("Import rejected"), "{html}");
+    assert!(!html.contains("Nothing was written"), "{html}");
+    assert!(
+        !html.contains("Raw response") && !html.contains("null"),
+        "an empty body must not open a raw panel: {html}",
+    );
+}
+
+#[tokio::test]
+async fn import_post_plain_text_400_keeps_the_body_and_names_the_status() {
+    let html = submit_and_render(CannedResponse {
+        status: StatusCode::BAD_REQUEST,
+        body: None,
+        text: Some("bad <b>gateway</b> request"),
+    })
+    .await;
+    // Fluent wraps placeables in bidi isolation marks.
+    let html = html.replace(['\u{2068}', '\u{2069}'], "");
+
+    assert!(html.contains("Import rejected"), "{html}");
+    assert!(
+        html.contains("The server answered HTTP 400 without an OperationOutcome."),
+        "{html}",
+    );
+    assert!(html.contains("Nothing was written"), "{html}");
+    assert!(html.contains("Raw response"), "{html}");
+    assert!(
+        html.contains("gateway") && !html.contains("<b>gateway</b>"),
+        "the raw body must be shown, escaped: {html}",
+    );
+    assert!(!html.contains("null"), "{html}");
+}
+
+async fn assert_renders_rejection(canned: CannedResponse) {
+    let html = submit_and_render(canned).await;
 
     assert!(
         html.contains(r#"data-import-status="rejected""#),
-        "400 must render the rejected status marker",
+        "a rejection must render the rejected status marker",
     );
     assert!(
         html.contains(r#"<span class="tag tag--excluded">"#),
-        "400 must be tagged with tag--excluded",
+        "a rejection must be tagged with tag--excluded",
     );
     assert!(
         html.contains(r#"class="notice notice--warn""#),
-        "400 must render the amber warn notice",
+        "a rejection must render the amber warn notice",
     );
     assert!(
         html.contains("Import rejected"),
-        "400 must render the rejected title (en value)",
+        "a rejection must render the rejected title (en value)",
     );
     assert!(
         html.contains(r#"data-severity="error""#),
-        "400 must render the shared OperationOutcome partial in error severity",
+        "a rejection must render the shared OperationOutcome partial in error severity",
     );
     assert!(
         html.contains("Body is not a FHIR Bundle"),
         "the outcome diagnostics must reach the rendered body",
+    );
+    assert!(
+        html.contains("Nothing was written") && html.contains("Raw response"),
+        "a rejection must keep its note and the raw panel",
+    );
+    assert!(
+        !html.contains("The server answered HTTP") && !html.contains("timed out"),
+        "an OperationOutcome explains itself; no bare status message",
     );
 }
 

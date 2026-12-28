@@ -27,6 +27,8 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
+use crate::error::HtsError;
+
 // ── Format negotiation ─────────────────────────────────────────────────────────
 
 /// The response serialization format requested by the client.
@@ -84,6 +86,89 @@ pub fn fhir_respond(body: Value, format: ResponseFormat) -> Response {
             )
                 .into_response()
         }
+    }
+}
+
+/// The answer [`fhir_respond`] gives for JSON, from its text.
+pub(crate) fn json_text_response(text: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], text).into_response()
+}
+
+/// An `io::Write` sink that only counts the bytes written to it.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// How many bytes `value` takes as compact JSON, without building the text.
+/// `usize::MAX` when it cannot be serialized.
+pub(crate) fn json_bytes(value: &impl serde::Serialize) -> usize {
+    let mut counter = ByteCount(0);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// `value` as compact JSON, or `None` when that takes more than `limit`
+/// bytes. The text is dropped as soon as it passes the limit.
+pub(crate) fn json_bytes_within(
+    value: &impl serde::Serialize,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, HtsError> {
+    let mut out = Vec::new();
+    Ok(append_json_within(&mut out, value, limit)?.map(|_| out))
+}
+
+/// Appends `value` to `out` as compact JSON and returns how many bytes that
+/// took, or `None` when it takes more than `limit`. Nothing past the limit is
+/// written; `out` then ends in the middle of the value.
+pub(crate) fn append_json_within(
+    out: &mut Vec<u8>,
+    value: &impl serde::Serialize,
+    limit: usize,
+) -> Result<Option<usize>, HtsError> {
+    struct Bounded<'a> {
+        out: &'a mut Vec<u8>,
+        room: usize,
+        full: bool,
+    }
+
+    impl std::io::Write for Bounded<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() > self.room {
+                self.full = true;
+                return Err(std::io::Error::other("over the byte limit"));
+            }
+            self.room -= buf.len();
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut bounded = Bounded {
+        out,
+        room: limit,
+        full: false,
+    };
+    match serde_json::to_writer(&mut bounded, value) {
+        Ok(()) => Ok(Some(limit - bounded.room)),
+        Err(_) if bounded.full => Ok(None),
+        Err(e) => Err(HtsError::Internal(format!(
+            "JSON serialization failed: {e}"
+        ))),
     }
 }
 

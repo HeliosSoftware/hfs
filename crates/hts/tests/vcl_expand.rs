@@ -247,7 +247,7 @@ async fn vcl_expand_nested_stored_value_set() {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
-async fn vcl_expand_self_importing_value_set_does_not_loop() {
+async fn vcl_expand_self_importing_value_set_is_rejected() {
     let app = app().await;
     let (status, body) = expand_with(
         &app,
@@ -255,11 +255,12 @@ async fn vcl_expand_self_importing_value_set_does_not_loop() {
         &[],
     )
     .await;
-    // SQLite reports a cyclic include as a warning plus an empty set; when
-    // that is the only include the expansion has nothing to resolve (404).
-    assert!(
-        status == StatusCode::NOT_FOUND || codes_of(&body).is_empty(),
-        "unexpected {status}: {body}"
+    // Value sets that import each other are refused, as on PostgreSQL.
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["issue"][0]["code"], "processing", "{body}");
+    assert_eq!(
+        body["issue"][0]["details"]["coding"][0]["code"], "vs-invalid",
+        "{body}"
     );
 }
 

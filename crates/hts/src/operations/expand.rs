@@ -32,9 +32,7 @@
 //! <https://hl7.org/fhir/valueset-operation-expand.html>
 
 use std::cell::Cell;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 use axum::{
@@ -44,7 +42,6 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
-use futures::stream::{self, StreamExt};
 use helios_persistence::tenant::TenantContext;
 use indexmap::IndexSet;
 use serde_json::{Value, json};
@@ -56,11 +53,31 @@ use crate::state::{AppState, CacheEpoch, ExpandCacheKey, ExpandHandlerCache, Not
 use crate::traits::{SupplementInfo, TerminologyBackend, ValueSetOperations};
 use crate::types::{ExpandRequest, ExpansionContains};
 
-use super::format::{ResponseFormat, json_to_fhir_xml, negotiate_format};
+use super::format::{ResponseFormat, json_bytes_within, json_to_fhir_xml, negotiate_format};
 use super::params::{
     collect_resource_params, extract_parameter_array, find_resource_param, find_str_param,
     parse_query_string, parse_stored_coding, query_params_to_fhir_params,
 };
+
+/// Most bytes one `$expand` answer may take, as compact JSON.
+///
+/// `HTS_MAX_EXPANSION_SIZE` bounds the number of codes, not what each of them
+/// carries. An expansion of 100,000 codes with displays takes about 15 MiB.
+pub const MAX_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
+
+/// A `$expand` answer as compact JSON, refused as too costly when it takes
+/// more than `max_bytes`. Every answer is serialized here, whether it was
+/// computed or taken from stored expansions.
+pub(super) fn expansion_bytes(response: &Value, max_bytes: usize) -> Result<Bytes, HtsError> {
+    json_bytes_within(response, max_bytes)?
+        .map(Bytes::from)
+        .ok_or_else(|| {
+            HtsError::ExpansionTooCostly(format!(
+                "The value set expansion takes more than {max_bytes} bytes; \
+                 request it in pages with 'count' and 'offset'"
+            ))
+        })
+}
 
 /// Standards-status codes that warrant a `warning-<status>` expansion
 /// parameter. The IG fixtures only ever expect these four codes; surveying
@@ -335,23 +352,21 @@ fn first_in_level(level: &[ExpansionContains]) -> Vec<bool> {
         .collect()
 }
 
-/// Most per-system lookups one request keeps in flight. The caller chooses how
-/// many code systems a request names, and each lookup holds a pooled
+/// How many per-system backend queries one `$expand` runs at once. The caller
+/// chooses how many systems a ValueSet names, and each query holds a
 /// connection.
-const MAX_CONCURRENT_SYSTEM_LOOKUPS: usize = 8;
+const PER_SYSTEM_FAN_OUT: usize = 8;
 
-type BoundedLookups<F> = stream::Collect<
-    stream::Buffered<stream::Iter<std::vec::IntoIter<F>>>,
-    Vec<<F as Future>::Output>,
->;
-
-/// Runs `lookups`, at most [`MAX_CONCURRENT_SYSTEM_LOOKUPS`] at a time, and
-/// yields their results in the order given.
-fn join_bounded<F: Future>(lookups: impl IntoIterator<Item = F>) -> BoundedLookups<F> {
-    let lookups: Vec<F> = lookups.into_iter().collect();
-    stream::iter(lookups)
-        .buffered(MAX_CONCURRENT_SYSTEM_LOOKUPS)
+/// Runs `queries` concurrently, [`PER_SYSTEM_FAN_OUT`] at a time, and returns
+/// their results in the order they finish.
+async fn fan_out<F: Future>(queries: impl Iterator<Item = F>) -> Vec<F::Output> {
+    use futures::StreamExt;
+    // Collected first: a stream over a borrowing closure keeps the caller's
+    // future from being `Send`.
+    futures::stream::iter(queries.collect::<Vec<_>>())
+        .buffer_unordered(PER_SYSTEM_FAN_OUT)
         .collect()
+        .await
 }
 
 /// `true` when the value set says `compose.inactive: false` (FHIR R5): its
@@ -393,7 +408,7 @@ fn populate_concept_flags<'a, B: TerminologyBackend>(
                 (system_owned, res)
             }
         });
-        let results = join_bounded(queries).await;
+        let results = fan_out(queries).await;
         let mut flag_map: HashMap<(String, String), crate::traits::ConceptExpansionFlags> =
             HashMap::new();
         for (system, flags_opt) in results {
@@ -449,7 +464,7 @@ fn populate_designations<'a, B: TerminologyBackend>(
                 (system_owned, res)
             }
         });
-        let results = join_bounded(queries).await;
+        let results = fan_out(queries).await;
         let mut map: HashMap<(String, String), Vec<ExpansionContainsDesignation>> = HashMap::new();
         for (system, ds_opt) in results {
             if let Some(ds) = ds_opt {
@@ -594,7 +609,7 @@ fn populate_properties<'a, B: TerminologyBackend>(
         let mut by_system_properties: HashMap<String, SystemProperties> = HashMap::new();
         // Per-system: issue (property-values, CS-search) concurrently inside
         // each task via `tokio::join!`, and fan all per-system tasks out via
-        // `join_bounded` so multi-system VS expansions don't pay N×serialised
+        // `fan_out` so multi-system VS expansions don't pay N×serialised
         // round-trips. Same correctness: the order of insertion into the
         // shared HashMaps is irrelevant — keys uniquely identify each entry.
         let queries = by_system.iter().map(|(system, codes)| {
@@ -615,7 +630,7 @@ fn populate_properties<'a, B: TerminologyBackend>(
                 (system_owned, codes, pv_res.ok(), cs_res.ok())
             }
         });
-        let results = join_bounded(queries).await;
+        let results = fan_out(queries).await;
         for (system, codes, pv_opt, cs_opt) in results {
             let mut properties = SystemProperties::default();
             if let Some(hits) = cs_opt {
@@ -1703,7 +1718,7 @@ type ComposeConcepts<'a> = HashMap<&'a str, Vec<ComposeConcept<'a>>>;
 ///
 /// # Errors
 ///
-/// `HtsError::TooCostly` past [`MAX_COMPOSE_CONCEPT_BYTES`].
+/// `HtsError::ExpansionTooCostly` past [`MAX_COMPOSE_CONCEPT_BYTES`].
 fn merge_compose_concepts(
     list: &mut [ExpansionContains],
     compose_concepts: &ComposeConcepts<'_>,
@@ -1721,7 +1736,7 @@ fn merge_compose_concepts(
                     false => 1,
                 };
                 if *merged > MAX_COMPOSE_CONCEPT_BYTES {
-                    return Err(HtsError::TooCostly(format!(
+                    return Err(HtsError::ExpansionTooCostly(format!(
                         "the ValueSet compose lists the same codes so often that repeating \
                          their designations and extensions adds more than \
                          {MAX_COMPOSE_CONCEPT_BYTES} bytes to the expansion"
@@ -2017,8 +2032,7 @@ fn build_expand_cache_key(params: &[Value]) -> Option<String> {
 /// `"inline:" + hex(combined hash of every `resource` body, sorted) + "|" +
 /// JSON of every non-resource param sorted by name`.
 ///
-/// Uses [`DefaultHasher`] (SipHash) — a fast non-cryptographic hash that's
-/// already in `std`.  Resource bodies are serialised to canonical JSON via
+/// Hashes with [`sha256_hex`](crate::backends::sha256_hex).  Resource bodies are serialised to canonical JSON via
 /// `serde_json::to_string` before hashing; serde's default field-order
 /// preservation makes the digest stable for any given fixture (k6 sends
 /// identical bytes per iteration).
@@ -2031,7 +2045,7 @@ fn build_inline_compose_cache_key(params: &[Value]) -> Option<String> {
         "check-system-version",
     ];
     let mut has_inline_vs = false;
-    let mut resource_hashes: Vec<u64> = Vec::new();
+    let mut resource_hashes: Vec<String> = Vec::new();
     let mut non_resource_frags: Vec<(String, String)> = Vec::new();
     for p in params {
         let name = p.get("name").and_then(|v| v.as_str())?;
@@ -2048,10 +2062,8 @@ fn build_inline_compose_cache_key(params: &[Value]) -> Option<String> {
             // Hash the (name, body) pair so two different resource params
             // can't be transposed without changing the key.
             let serialised = serde_json::to_string(resource).ok()?;
-            let mut hasher = DefaultHasher::new();
-            name.hash(&mut hasher);
-            serialised.hash(&mut hasher);
-            resource_hashes.push(hasher.finish());
+            let body_hash = crate::backends::sha256_hex(serialised.as_bytes());
+            resource_hashes.push(format!("{name}:{body_hash}"));
         } else {
             if EXPAND_UNKEYED_PARAMS.contains(&name) {
                 continue;
@@ -2071,17 +2083,13 @@ fn build_inline_compose_cache_key(params: &[Value]) -> Option<String> {
     // Sort hashes so that tx-resource ordering doesn't fragment the key.
     // The (name, body) pairing prevents semantic confusion across param types.
     resource_hashes.sort_unstable();
-    let mut combined = DefaultHasher::new();
-    for h in &resource_hashes {
-        h.hash(&mut combined);
-    }
-    let resource_digest = combined.finish();
+    let resource_digest = crate::backends::sha256_hex(resource_hashes.join("|").as_bytes());
 
     non_resource_frags.sort_by(|a, b| a.0.cmp(&b.0));
     let extras_len: usize = non_resource_frags.iter().map(|(_, f)| f.len() + 1).sum();
-    let mut out = String::with_capacity(8 + 16 + 1 + extras_len);
+    let mut out = String::with_capacity(8 + resource_digest.len() + 1 + extras_len);
     out.push_str("inline:");
-    out.push_str(&format!("{resource_digest:016x}"));
+    out.push_str(&resource_digest);
     out.push('|');
     for (i, (_, f)) in non_resource_frags.iter().enumerate() {
         if i > 0 {
@@ -2642,6 +2650,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 count,
                 offset,
                 expansion_limit,
+                max_bytes: MAX_EXPANSION_BYTES,
             },
         )
         .await?;
@@ -2740,7 +2749,8 @@ async fn process_expand_inner<B: TerminologyBackend>(
         .or_else(|| instance.map(|selected| &selected.resource));
     let active_only = active_only_request || compose_excludes_inactive(known_value_set);
     let value_set_known = known_value_set.is_some();
-    let req = ExpandRequest {
+    let declared_versions = known_value_set.map(declared_system_versions);
+    let mut req = ExpandRequest {
         url,
         value_set_version: effective_vs_version,
         selected_value_set_id: instance.map(|selected| selected.id.clone()),
@@ -2760,6 +2770,11 @@ async fn process_expand_inner<B: TerminologyBackend>(
         system_version_defaults,
         default_value_set_versions,
     };
+    // A value set that is in hand declares its `system-version` defaults
+    // before it is expanded.
+    if let Some(declared) = declared_versions {
+        add_system_version_defaults(declared, &mut req);
+    }
 
     let ctx = TenantContext::system();
     // EX_PROBE: measure the backend expand call only (excludes parse + later
@@ -2774,6 +2789,20 @@ async fn process_expand_inner<B: TerminologyBackend>(
     let probe_has_filter = req.filter.is_some();
     let probe_count = req.count;
     let unrestricted_retry = (!value_set_known && !active_only).then(|| req.clone());
+    // A text filter with languages asked for may have to be searched in
+    // another language than the code system's own (below). Not where the
+    // caller asked for a tree: the matches are returned as a list.
+    let tree_asked_for = hierarchical_param == Some(true) || exclude_nested == Some(false);
+    let asked_languages: Vec<String> = if req.filter.is_some() && !tree_asked_for {
+        crate::language::requested_languages(find_str_param(&params, "displayLanguage").as_deref())
+            .tags
+    } else {
+        Vec::new()
+    };
+    let language_search = (!asked_languages.is_empty()).then(|| req.clone());
+    // A value set the backend resolves by URL may declare `system-version`
+    // defaults on its compose, which is only seen once it is read (below).
+    let declared_versions_retry = (!value_set_known).then(|| req.clone());
     let mut resp = match ValueSetOperations::expand(state.backend(), &ctx, req).await {
         Ok(r) => {
             let backend_ms = probe_t_backend.elapsed().as_micros() as f64 / 1000.0;
@@ -2957,8 +2986,21 @@ async fn process_expand_inner<B: TerminologyBackend>(
         }
     }
 
+    // A stored value set that declares `system-version` defaults on its
+    // compose (`valueset-expansion-parameter`), found only now: where the
+    // request gives no version for the code system, expand again with the
+    // value set's own default.
+    if let (Some(mut retry), Some(vs)) = (declared_versions_retry, source_vs.as_ref()) {
+        if add_system_version_defaults(declared_system_versions(vs), &mut retry) {
+            retry.active_only = retry.active_only || compose_excludes_inactive(Some(vs));
+            resp = ValueSetOperations::expand(state.backend(), &ctx, retry).await?;
+            populate_concept_flags(state.backend(), &ctx, &mut resp.contains).await;
+        }
+    }
+
     // Pull additional supplements pinned by the source VS via the
-    // `valueset-supplement` extension (per HL7 IG `extensions/extensions-all`,
+    // `valueset-supplement` extension, or a `useSupplement` expansion
+    // parameter on its compose (per HL7 IG `extensions/extensions-all`,
     // which omits `useSupplement` from the request and relies on the VS to
     // declare which supplement applies). Resolve each via `supplement_target`.
     // Unknown supplements pinned via this extension are a hard error — the
@@ -2966,43 +3008,53 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // OperationOutcome whose text mentions both "supplement" and the missing
     // CS canonical URL (matching `$fragments:supplement|...$`).
     if let Some(vs) = source_vs.as_ref() {
-        if let Some(exts) = vs.get("extension").and_then(|e| e.as_array()) {
-            let mut known: HashSet<String> = supplement_inputs
+        let mut known: HashSet<String> = supplement_inputs
+            .iter()
+            .map(|s| s.split('|').next().unwrap_or(s).to_string())
+            .collect();
+        for raw in super::supplements::asked_for_by_value_set(vs) {
+            let bare = raw.split('|').next().unwrap_or(&raw).to_string();
+            if known.contains(&bare) {
+                continue;
+            }
+            match state.backend().supplement_target(&ctx, &bare).await {
+                Ok(Some(info)) => {
+                    info.usable()?;
+                    supplement_inputs.push(raw.clone());
+                    applied_supplements.push(info);
+                    known.insert(bare);
+                }
+                Ok(None) => {
+                    return Err(HtsError::NotFound(format!(
+                        "Required supplement not found: {bare}"
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    // The supplements the value sets it imports ask for, where they apply to
+    // every code of the supplemented code system that the value set has.
+    if let Some(vs) = source_vs.as_ref() {
+        let tx_value_set = |url: &str, version: Option<&str>| {
+            crate::tx_resources::tx_value_set_in_params(&params, url, version).cloned()
+        };
+        let through_imports = super::supplements::asked_for_through_imports(
+            state.backend(),
+            &ctx,
+            vs,
+            &tx_value_set,
+            &default_value_set_versions_for_echo,
+        )
+        .await?;
+        for info in through_imports {
+            let known = applied_supplements
                 .iter()
-                .map(|s| s.split('|').next().unwrap_or(s).to_string())
-                .collect();
-            for ext in exts {
-                if ext.get("url").and_then(|u| u.as_str())
-                    != Some("http://hl7.org/fhir/StructureDefinition/valueset-supplement")
-                {
-                    continue;
-                }
-                let raw = match ext
-                    .get("valueCanonical")
-                    .or_else(|| ext.get("valueUri"))
-                    .and_then(|v| v.as_str())
-                {
-                    Some(s) => s.to_string(),
-                    None => continue,
-                };
-                let bare = raw.split('|').next().unwrap_or(&raw).to_string();
-                if known.contains(&bare) {
-                    continue;
-                }
-                match state.backend().supplement_target(&ctx, &bare).await {
-                    Ok(Some(info)) => {
-                        info.usable()?;
-                        supplement_inputs.push(raw.clone());
-                        applied_supplements.push(info);
-                        known.insert(bare);
-                    }
-                    Ok(None) => {
-                        return Err(HtsError::NotFound(format!(
-                            "Required supplement not found: {bare}"
-                        )));
-                    }
-                    Err(e) => return Err(e),
-                }
+                .any(|have| have.supplement_canonical == info.supplement_canonical);
+            if !known {
+                info.usable()?;
+                supplement_inputs.push(info.supplement_canonical.clone());
+                applied_supplements.push(info);
             }
         }
     }
@@ -3036,8 +3088,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 );
             }
         }
-        // Fan out per-system CS searches concurrently: for VSAC's typical 5+
-        // systems this collapses ~50ms of serialised waits into ~10ms.
+        // Fan out per-system CS searches concurrently so total latency is
+        // a few round-trips instead of O(N). For VSAC's typical 5+ systems
+        // this collapses ~50ms of serialised waits into ~10ms.
         let cs_searches = systems.iter().map(|system_url| {
             let url = system_url.to_string();
             let backend = state.backend();
@@ -3058,7 +3111,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 (url, cs)
             }
         });
-        for (url, cs) in join_bounded(cs_searches).await {
+        for (url, cs) in fan_out(cs_searches).await {
             cs_by_url.insert(url, cs);
         }
     }
@@ -3145,6 +3198,37 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 .map(|s| s.supplement_url().to_string()),
         )
         .collect();
+
+    // ── Text filter in the language asked for ────────────────────────────────
+    // The backend matched the filter against the code and the display of
+    // the code system. Where the request asks for a language that the codes
+    // have and that is not the code system's own, the designations in that
+    // language are what is searched: the value set is expanded without the
+    // filter and searched here, and that answer replaces the backend's.
+    if let (Some(mut all), Some(needle)) = (language_search, filter.as_deref()) {
+        if !super::language_search::own_language_is_asked_for(&asked_languages, &cs_lang_by_url) {
+            if let Some(vs) = source_vs.as_ref() {
+                all.active_only = all.active_only || compose_excludes_inactive(Some(vs));
+                add_system_version_defaults(declared_system_versions(vs), &mut all);
+            }
+            let found = super::language_search::search(
+                state.backend(),
+                &ctx,
+                all,
+                needle,
+                &asked_languages,
+                &cs_lang_by_url,
+                &bare_supplement_urls,
+            )
+            .await;
+            if let Some(found) = found {
+                resp.contains = found.contains;
+                resp.total = Some(found.total);
+                populate_concept_flags(state.backend(), &ctx, &mut resp.contains).await;
+                used_global_supplements.extend(found.supplements);
+            }
+        }
+    }
 
     // ── Populate designations (only if explicitly requested) ─────────────────
     let include_designations = params
@@ -3656,6 +3740,24 @@ async fn process_expand_inner<B: TerminologyBackend>(
                         }
                         continue;
                     }
+                    // Consumed, as the request's `useSupplement` is: the
+                    // expansion reports the supplement as `used-supplement`.
+                    if n == "useSupplement" {
+                        continue;
+                    }
+                    // A version default is echoed as the request's would
+                    // be: only when it decided the version of an include
+                    // that names none, and as a `valueUri`.
+                    if n == "system-version" {
+                        let system = v.as_str().and_then(|s| s.split_once('|')).map(|(u, _)| u);
+                        if !system.is_some_and(|u| versionless_include_systems.contains(u)) {
+                            continue;
+                        }
+                        if emitted_names.insert(n.to_string()) {
+                            emitted_params.push(json!({ "name": n, "valueUri": v }));
+                        }
+                        continue;
+                    }
                     // Don't double-emit if the caller already provided this knob.
                     if emitted_names.insert(n.to_string()) {
                         emitted_params.push(json!({ "name": n, k: v }));
@@ -3881,8 +3983,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // emit a 4xx OperationOutcome with VALUESET_VERSION_CHECK / version-error
     // — matches the IG `version/vs-expand-v-w-check` fixture family. We
     // surface this through `HtsError::VsInvalid` with a sentinel prefix that
-    // [`version_check_response`] (registered alongside
-    // [`cyclic_reference_response`]) detects to format the FHIR-spec response
+    // [`version_check_response`] detects to format the FHIR-spec response
     // shape.
     if !check_system_versions.is_empty() {
         let mut used_versions: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -4678,6 +4779,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
         }
     }
     response["expansion"] = expansion;
+    if let Some(vs) = source_vs.as_ref() {
+        attach_expansion_issues(state.backend(), &ctx, vs, &mut response).await;
+    }
 
     // ── R4 / R4B downconversion ──────────────────────────────────────────────
     // R4 and R4B `ValueSet.expansion` lack `property[]`, both at the
@@ -4710,12 +4814,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
     }
 
     // ── Serialize once, cache, return ─────────────────────────────────────────
-    // `serde_json::to_vec` writes directly into a Vec<u8>; wrapping in
-    // `Bytes::from` transfers ownership without copying.
-    let bytes = Bytes::from(
-        serde_json::to_vec(&response)
-            .map_err(|e| HtsError::Internal(format!("JSON serialization failed: {e}")))?,
-    );
+    // The byte limit is what bounds an expansion whose few codes each carry
+    // long displays, designations or properties.
+    let bytes = expansion_bytes(&response, MAX_EXPANSION_BYTES)?;
 
     if let Ok(mut cache) = state.expand_cache.write() {
         if inner_cacheable && epoch.is_current() {
@@ -4863,6 +4964,131 @@ pub(super) fn downconvert_property_to_r4_extension(response: &mut Value) {
     }
 }
 
+/// The `system-version` defaults `value_set` declares on its compose
+/// (`valueset-expansion-parameter`): code system URL and version.
+fn declared_system_versions(value_set: &Value) -> Vec<(String, String)> {
+    value_set
+        .get("compose")
+        .map(crate::backends::compose_parameters::system_version_defaults)
+        .unwrap_or_default()
+}
+
+/// Adds the defaults a value set declares to `req`, for the code systems the
+/// request gives no version for. True when it added one.
+fn add_system_version_defaults(declared: Vec<(String, String)>, req: &mut ExpandRequest) -> bool {
+    let mut added = false;
+    for (system, version) in declared {
+        if req.force_system_versions.contains_key(&system)
+            || req.system_version_defaults.contains_key(&system)
+        {
+            continue;
+        }
+        req.system_version_defaults.insert(system, version);
+        added = true;
+    }
+    added
+}
+
+/// Says in the expansion which codes the definition of `value_set` refers
+/// to that the code system does not have (see
+/// [`super::invalid_content`]): a contained OperationOutcome with a warning
+/// for each, and an `expansion-issue` extension on the expansion that refers
+/// to it. Such a code adds nothing to the expansion, which is otherwise
+/// complete.
+///
+/// A code that is in the expansion is in the code system, so a value set
+/// whose listed codes all came back costs no lookup.
+async fn attach_expansion_issues<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    value_set: &Value,
+    response: &mut Value,
+) {
+    let mut versions: HashMap<String, String> = HashMap::new();
+    let mut expanded: HashSet<(String, String)> = HashSet::new();
+    {
+        let expansion = &response["expansion"];
+        for parameter in expansion["parameter"].as_array().into_iter().flatten() {
+            if parameter["name"] == "used-codesystem" {
+                if let Some((system, version)) = parameter["valueUri"]
+                    .as_str()
+                    .and_then(|uri| uri.split_once('|'))
+                {
+                    versions.insert(system.to_string(), version.to_string());
+                }
+            }
+        }
+        let mut pending: Vec<&Value> = expansion["contains"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        while let Some(entry) = pending.pop() {
+            if let (Some(system), Some(code)) = (entry["system"].as_str(), entry["code"].as_str()) {
+                expanded.insert((system.to_string(), code.to_ascii_lowercase()));
+            }
+            pending.extend(entry["contains"].as_array().into_iter().flatten());
+        }
+    }
+    let unknown = super::invalid_content::unknown_codes(
+        backend,
+        ctx,
+        value_set,
+        &versions,
+        None,
+        |system, code| expanded.contains(&(system.to_string(), code.to_ascii_lowercase())),
+    )
+    .await;
+    if unknown.is_empty() {
+        return;
+    }
+    let issues: Vec<Value> = unknown
+        .iter()
+        .map(|code| {
+            json!({
+                "extension": [{
+                    "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                    "valueString": code.expansion_message_id(),
+                }],
+                "severity": "warning",
+                "code": "code-invalid",
+                "details": {
+                    "coding": [{
+                        "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                        "code": "invalid-code",
+                    }],
+                    "text": code.expansion_text(),
+                },
+            })
+        })
+        .collect();
+    let taken = |id: &str| {
+        response["contained"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|resource| resource["id"] == id)
+    };
+    let id = (1..)
+        .map(|n| format!("oo{n}"))
+        .find(|id| !taken(id))
+        .unwrap_or_default();
+    let outcome = json!({"resourceType": "OperationOutcome", "id": id, "issue": issues});
+    match response.get_mut("contained").and_then(Value::as_array_mut) {
+        Some(contained) => contained.push(outcome),
+        None => response["contained"] = json!([outcome]),
+    }
+    let reference = json!({
+        "url": "http://hl7.org/fhir/StructureDefinition/expansion-issue",
+        "valueReference": {"reference": format!("#{id}")},
+    });
+    let expansion = &mut response["expansion"];
+    match expansion.get_mut("extension").and_then(Value::as_array_mut) {
+        Some(extensions) => extensions.push(reference),
+        None => expansion["extension"] = json!([reference]),
+    }
+}
+
 /// Turn pre-serialized JSON bytes into an HTTP response.
 ///
 /// For JSON format: the bytes are returned directly with no extra copy.
@@ -4890,6 +5116,23 @@ fn expand_bytes_respond(bytes: Bytes, format: ResponseFormat) -> Response {
     }
 }
 
+/// The HTTP response for the outcome of a `$expand`, whichever route asked.
+///
+/// The two errors that carry an internal marker are rendered as the
+/// OperationOutcome the IG expects, without it.
+fn expand_result_respond(
+    result: Result<Bytes, HtsError>,
+    format: ResponseFormat,
+) -> Result<Response, HtsError> {
+    result
+        .map(|bytes| expand_bytes_respond(bytes, format))
+        .or_else(|e| {
+            version_check_response(&e)
+                .or_else(|| unknown_cs_version_exp_response(&e))
+                .ok_or(e)
+        })
+}
+
 /// `POST /ValueSet/$expand`
 ///
 /// Accepts a FHIR `Parameters` body.  The `url` parameter (canonical ValueSet
@@ -4906,21 +5149,7 @@ pub async fn expand_handler<B: TerminologyBackend>(
     let mut params = extract_parameter_array(&body)?;
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    match process_expand(&state, params).await {
-        Ok(bytes) => Ok(expand_bytes_respond(bytes, format)),
-        Err(e) => {
-            if let Some(resp) = version_check_response(&e) {
-                return Ok(resp);
-            }
-            if let Some(resp) = unknown_cs_version_exp_response(&e) {
-                return Ok(resp);
-            }
-            match cyclic_reference_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
-        }
-    }
+    expand_result_respond(process_expand(&state, params).await, format)
 }
 
 /// `GET /ValueSet/$expand?url=<url>`
@@ -4939,30 +5168,9 @@ pub async fn get_expand_handler<B: TerminologyBackend>(
     let mut params = query_params_to_fhir_params(pairs);
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    match process_expand(&state, params).await {
-        Ok(bytes) => Ok(expand_bytes_respond(bytes, format)),
-        Err(e) => {
-            if let Some(resp) = version_check_response(&e) {
-                return Ok(resp);
-            }
-            if let Some(resp) = unknown_cs_version_exp_response(&e) {
-                return Ok(resp);
-            }
-            match cyclic_reference_response(&e) {
-                Some(resp) => Ok(resp),
-                None => Err(e),
-            }
-        }
-    }
+    expand_result_respond(process_expand(&state, params).await, format)
 }
 
-/// If `err` is a `VsInvalid` produced by the cyclic-reference detector in the
-/// SQLite backend (`resolve_vs_reference`), build the FHIR-IG-compliant
-/// OperationOutcome that the `big/expand-circle` test fixture expects:
-/// status 422, issue.code=`processing`, tx-issue-type=`vs-invalid`, plus a
-/// `VALUESET_CIRCULAR_REFERENCE` `operationoutcome-message-id` extension.
-/// Returns `None` when the error is not a cycle so the caller falls through
-/// to the generic [`HtsError`] [`IntoResponse`] path.
 /// Sentinel marker prepended to a [`HtsError::VsInvalid`] when an $expand
 /// operation fails the `check-system-version` post-check.  Picked up by
 /// [`version_check_response`] to format the IG-spec OperationOutcome shape.
@@ -5035,6 +5243,19 @@ fn version_check_response(err: &HtsError) -> Option<Response> {
 /// `UNKNOWN_CODESYSTEM_VERSION_EXP` message-id).
 const UNKNOWN_CS_VERSION_EXP_PREFIX: &str = "__UNKNOWN_CS_VERSION_EXP__:";
 
+/// `err` without the [`UNKNOWN_CS_VERSION_EXP_PREFIX`] marker, for an operation
+/// that answers with the error itself instead of the `$expand` outcome.
+pub(super) fn without_unknown_version_marker(err: HtsError) -> HtsError {
+    match err {
+        HtsError::NotFound(msg) => HtsError::NotFound(
+            msg.strip_prefix(UNKNOWN_CS_VERSION_EXP_PREFIX)
+                .map(str::to_owned)
+                .unwrap_or(msg),
+        ),
+        other => other,
+    }
+}
+
 /// If `err` is the sentinel error from the SQLite include-resolver, render the
 /// `UNKNOWN_CODESYSTEM_VERSION_EXP` OperationOutcome shape that the IG
 /// `version/vs-expand-v-wb` family expects.
@@ -5063,36 +5284,6 @@ fn unknown_cs_version_exp_response(err: &HtsError) -> Option<Response> {
         }]
     });
     Some((StatusCode::BAD_REQUEST, Json(body)).into_response())
-}
-
-fn cyclic_reference_response(err: &HtsError) -> Option<Response> {
-    use axum::response::IntoResponse;
-    let HtsError::VsInvalid(msg) = err else {
-        return None;
-    };
-    if !msg.starts_with("Cyclic reference detected when excluding ") {
-        return None;
-    }
-    let body = json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "extension": [{
-                "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
-                "valueString": "VALUESET_CIRCULAR_REFERENCE"
-            }],
-            "severity": "error",
-            "code": "processing",
-            "details": {
-                "coding": [{
-                    "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
-                    "code": "vs-invalid"
-                }],
-                "text": msg
-            },
-            "diagnostics": msg
-        }]
-    });
-    Some((StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response())
 }
 
 /// Honour the `X-TOO-COSTLY-THRESHOLD` request header from the IG
@@ -5213,10 +5404,10 @@ pub async fn expand_by_id_post<B: TerminologyBackend>(
     let instance = InstanceValueSet { id, resource };
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    Ok(expand_bytes_respond(
-        process_expand_target(&state, params, Some(&instance)).await?,
+    expand_result_respond(
+        process_expand_target(&state, params, Some(&instance)).await,
         format,
-    ))
+    )
 }
 
 /// `GET /ValueSet/{id}/$expand?filter=<text>&count=<n>`
@@ -5245,45 +5436,16 @@ pub async fn get_expand_by_id<B: TerminologyBackend>(
     let instance = InstanceValueSet { id, resource };
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    Ok(expand_bytes_respond(
-        process_expand_target(&state, params, Some(&instance)).await?,
+    expand_result_respond(
+        process_expand_target(&state, params, Some(&instance)).await,
         format,
-    ))
+    )
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
-
-    #[tokio::test]
-    async fn bounded_lookups_keep_their_order_and_limit() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let running = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-        let lookups = (0..100usize).map(|i| {
-            let (running, peak) = (&running, &peak);
-            async move {
-                peak.fetch_max(
-                    running.fetch_add(1, Ordering::Relaxed) + 1,
-                    Ordering::Relaxed,
-                );
-                // Later lookups finish first within a window.
-                for _ in 0..(8 - i % 8) {
-                    tokio::task::yield_now().await;
-                }
-                running.fetch_sub(1, Ordering::Relaxed);
-                i
-            }
-        });
-        let results = super::join_bounded(lookups).await;
-        assert_eq!(results, (0..100).collect::<Vec<_>>());
-        assert_eq!(
-            peak.load(Ordering::Relaxed),
-            super::MAX_CONCURRENT_SYSTEM_LOOKUPS
-        );
-    }
 
     #[test]
     fn negative_cache_does_not_remember_an_oversized_key() {
@@ -6971,6 +7133,180 @@ mod tests {
         assert_eq!(params.len(), 1);
     }
 
+    // ── Request limits ────────────────────────────────────────────────────────
+
+    /// The app of a backend seeded with `sql`, with every `$expand` route.
+    fn app_seeded(sql: &str) -> Router {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        backend.pool().get().unwrap().execute_batch(sql).unwrap();
+        Router::new()
+            .route(
+                "/ValueSet/$expand",
+                post(expand_handler::<SqliteTerminologyBackend>)
+                    .get(get_expand_handler::<SqliteTerminologyBackend>),
+            )
+            .route(
+                "/ValueSet/{id}/$expand",
+                post(expand_by_id_post::<SqliteTerminologyBackend>)
+                    .get(get_expand_by_id::<SqliteTerminologyBackend>),
+            )
+            .with_state(AppState::new(backend))
+    }
+
+    #[tokio::test]
+    async fn an_inline_value_set_past_the_compose_limit_is_too_costly() {
+        let max = super::super::params::MAX_COMPOSE_ENTRIES;
+        for (n, status) in [(max, 200), (max + 1, 422)] {
+            let include = json!({"system": "http://example.org/cs", "concept": [{"code": "A"}]});
+            let body = json!({"resourceType": "Parameters", "parameter": [{
+                "name": "valueSet",
+                "resource": {
+                    "resourceType": "ValueSet",
+                    "status": "active",
+                    "compose": {"include": vec![include; n]}
+                }
+            }]});
+            let resp = post_json(make_app_with_data(), "/ValueSet/$expand", body).await;
+            assert_eq!(resp.status(), status, "{n} includes");
+            let json = body_json(resp).await;
+            if status == 422 {
+                assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+            } else {
+                let contains = json["expansion"]["contains"].as_array().unwrap();
+                assert!(!contains.is_empty(), "{json}");
+            }
+        }
+    }
+
+    /// Few codes, each with a very long display: the code limit does not
+    /// apply, the byte limit does.
+    #[tokio::test]
+    async fn an_expansion_past_the_byte_limit_is_too_costly() {
+        let display = 4 * 1024 * 1024;
+        let codes = MAX_EXPANSION_BYTES / display;
+        let app = app_seeded(&format!(
+            "INSERT INTO code_systems
+                 (id, url, version, name, status, content, created_at, updated_at)
+             VALUES ('cs', 'http://example.org/big', '1.0', 'Big',
+                     'active', 'complete', '2024-01-01', '2024-01-01');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {codes})
+             INSERT INTO concepts (system_id, code, display)
+             SELECT 'cs', 'C' || i, replace(hex(zeroblob({display} / 2)), '0', 'x') FROM n;
+             INSERT INTO value_sets
+                 (id, url, name, status, compose_json, created_at, updated_at)
+             VALUES ('vs', 'http://example.org/big-vs', 'Big', 'active',
+                     '{{\"include\":[{{\"system\":\"http://example.org/big\"}}]}}',
+                     '2024-01-01', '2024-01-01');"
+        ));
+        let request = |count: usize| {
+            json!({"resourceType": "Parameters", "parameter": [
+                {"name": "url", "valueUri": "http://example.org/big-vs"},
+                {"name": "count", "valueInteger": count}
+            ]})
+        };
+
+        let resp = post_json(app.clone(), "/ValueSet/$expand", request(codes)).await;
+        assert_eq!(resp.status(), 422);
+        let json = body_json(resp).await;
+        assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+
+        let resp = post_json(app, "/ValueSet/$expand", request(1)).await;
+        assert_eq!(resp.status(), 200, "a page of it is served");
+    }
+
+    /// A URL whose 80th byte falls inside a character is an ordinary miss.
+    #[tokio::test]
+    async fn a_long_url_with_multibyte_characters_is_not_found() {
+        let body = json!({"resourceType": "Parameters", "parameter": [
+            {"name": "url", "valueUri": format!("http://example.org/{}", "€".repeat(40))}
+        ]});
+        let resp = post_json(make_app_with_data(), "/ValueSet/$expand", body).await;
+        assert_eq!(resp.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn the_instance_routes_answer_a_version_error_like_the_direct_one() {
+        let app = app_seeded(
+            "INSERT INTO code_systems
+                 (id, url, version, name, status, content, created_at, updated_at)
+             VALUES ('cs1', 'http://example.org/cs', '1.0', 'TestCS',
+                     'active', 'complete', '2024-01-01', '2024-01-01');
+             INSERT INTO concepts (id, system_id, code, display)
+             VALUES (1, 'cs1', 'A', 'Alpha');
+             INSERT INTO value_sets
+                 (id, url, name, status, compose_json, resource_json, created_at, updated_at)
+             SELECT id, 'http://example.org/' || id, id, 'active', compose,
+                    json_object('resourceType', 'ValueSet', 'id', id,
+                                'url', 'http://example.org/' || id, 'status', 'active',
+                                'compose', json(compose)),
+                    '2024-01-01', '2024-01-01'
+               FROM (SELECT 'pinned' AS id,
+                            '{\"include\":[{\"system\":\"http://example.org/cs\",\"version\":\"1.0\"}]}' AS compose
+                     UNION ALL
+                     SELECT 'unknown-version',
+                            '{\"include\":[{\"system\":\"http://example.org/cs\",\"version\":\"9\"}]}');",
+        );
+        for (id, message_id, extra) in [
+            ("unknown-version", "UNKNOWN_CODESYSTEM_VERSION_EXP", None),
+            (
+                "pinned",
+                "VALUESET_VERSION_CHECK",
+                Some(("check-system-version", "http://example.org/cs|2.0")),
+            ),
+        ] {
+            let mut parameter: Vec<Value> = extra
+                .iter()
+                .map(|(name, value)| json!({"name": name, "valueCanonical": value}))
+                .collect();
+            let by_id = json!({"resourceType": "Parameters", "parameter": parameter.clone()});
+            parameter.push(json!({"name": "url", "valueUri": format!("http://example.org/{id}")}));
+            let direct = json!({"resourceType": "Parameters", "parameter": parameter});
+
+            let direct = post_json(app.clone(), "/ValueSet/$expand", direct).await;
+            assert_eq!(direct.status(), 400);
+            let direct = body_json(direct).await;
+            assert_eq!(
+                direct["issue"][0]["extension"][0]["valueString"], message_id,
+                "{direct}"
+            );
+
+            let uri = format!("/ValueSet/{id}/$expand");
+            let posted = post_json(app.clone(), &uri, by_id).await;
+            let query = extra.map_or(String::new(), |(name, value)| {
+                format!("?{name}={}", value.replace('|', "%7C"))
+            });
+            let request = Request::builder()
+                .uri(format!("{uri}{query}"))
+                .body(Body::empty())
+                .unwrap();
+            let got = app.clone().oneshot(request).await.unwrap();
+            for resp in [posted, got] {
+                assert_eq!(resp.status(), 400);
+                assert_eq!(body_json(resp).await, direct);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_per_system_queries_run_a_few_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let running = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let queries = (0..100).map(|i| {
+            let (running, most) = (&running, &most);
+            async move {
+                most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                running.fetch_sub(1, Ordering::SeqCst);
+                i
+            }
+        });
+        let mut results = fan_out(queries).await;
+        results.sort_unstable();
+        assert_eq!(results, (0..100).collect::<Vec<_>>());
+        assert_eq!(most.load(Ordering::SeqCst), PER_SYSTEM_FAN_OUT);
+    }
+
     fn designation(
         language: Option<&str>,
         usage: Option<(&str, &str)>,
@@ -7106,7 +7442,7 @@ mod tests {
         let mut contains = vec![ExpansionContains::for_test("s", "a"); 1000];
         assert!(matches!(
             merge_compose_concepts(&mut contains, &concepts, &mut 0),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
         merge_compose_concepts(&mut contains[..10], &concepts, &mut 0).unwrap();
         assert_eq!(contains[9].designations.len(), 1);
@@ -7124,4 +7460,3 @@ mod tests {
         assert!(contains.iter().all(|c| c.designations.len() == 1));
     }
 }
-// rebuild marker

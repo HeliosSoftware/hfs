@@ -44,7 +44,10 @@
 //! most [`MAX_SCOPE_CHECKS`] maps, the codes of at most
 //! [`MAX_TARGET_SYSTEMS_CHECKED`] target code systems, at most
 //! [`MAX_EXPANSIONS`] value set expansions of [`MAX_VALUE_SET_CODES`] codes,
-//! and at most [`MAX_DELEGATIONS`] `other-map` references.
+//! and at most [`MAX_DELEGATIONS`] `other-map` references. The storage
+//! backends bound the group and element rows of one read, and the matches of
+//! an answer are bounded in number and, since a map's comments and
+//! `dependsOn` / `product` are repeated in every match, in bytes.
 //!
 //! Every one of these limits is the request's, not the coding's: the
 //! codings of a CodeableConcept are translated with one [`Reader`], which
@@ -59,15 +62,21 @@
 //! well (`HTS_MAX_COMPOSE_ROWS`); a request that spends it is refused as
 //! `too-costly`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use helios_persistence::tenant::TenantContext;
 use serde::Deserialize;
 
 use crate::backends::request_rows;
+use crate::backends::{
+    MAX_TRANSLATE_CONTENT_BYTES, MAX_TRANSLATE_MATCHES, ensure_translate_within,
+};
 use crate::error::HtsError;
+use crate::operations::format::json_bytes;
 use crate::traits::{CodeSystemOperations, ConceptMapOperations, ValueSetOperations};
 use crate::types::{
     ExpandRequest, MapGroupQuery, StoredMap, StoredMapElement, StoredMapGroup, TranslateIssue,
@@ -321,9 +330,75 @@ struct Answer {
     matches: Vec<TranslationMatch>,
     used_concept_maps: Vec<String>,
     messages: Vec<String>,
+    /// [`content_bytes`] of `matches`.
+    content_bytes: usize,
+    /// Those of the request's earlier codings, when every match added here is
+    /// also returned: the request can then be refused at the first match too
+    /// many. Zero when a target scope may still drop some of them.
+    earlier_bytes: usize,
+}
+
+/// The bytes of a match that depend on what the map holds: its texts and its
+/// `dependsOn` / `product` as JSON, which is counted and not built.
+fn content_bytes(found: &TranslationMatch) -> usize {
+    let optional = [
+        &found.concept_display,
+        &found.concept_version,
+        &found.source,
+        &found.map_version,
+        &found.source_system,
+        &found.source_code,
+        &found.source_version,
+        &found.source_comment,
+        &found.target_comment,
+    ];
+    let mut bytes = found.equivalence.len()
+        + found.concept_system.len()
+        + found.concept_code.len()
+        + optional
+            .into_iter()
+            .flatten()
+            .chain(&found.via)
+            .map(String::len)
+            .sum::<usize>();
+    for attributes in [&found.depends_on, &found.product] {
+        if !attributes.is_empty() {
+            bytes = bytes.saturating_add(json_bytes(attributes));
+        }
+    }
+    bytes
+}
+
+fn ensure_content_within(bytes: usize) -> Result<(), HtsError> {
+    ensure_translate_within(bytes, MAX_TRANSLATE_CONTENT_BYTES, "bytes of match content")
 }
 
 impl Answer {
+    /// An empty answer to `ask`, one of the codings of the request.
+    fn of_request<B: TranslateStore>(reader: &Reader<'_, B>, ask: &Ask) -> Self {
+        Self {
+            earlier_bytes: match ask.target_scope {
+                Some(_) => 0,
+                None => reader.content_bytes,
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Adds a match, refusing the request past [`MAX_TRANSLATE_MATCHES`]
+    /// matches or [`MAX_TRANSLATE_CONTENT_BYTES`] of content: a map that
+    /// names a value set in place of a code stands for up to
+    /// [`MAX_VALUE_SET_CODES`] targets per element, each with a copy of the
+    /// element's comments, `dependsOn` and `product`.
+    fn push(&mut self, found: TranslationMatch) -> Result<(), HtsError> {
+        ensure_translate_within(self.matches.len() + 1, MAX_TRANSLATE_MATCHES, "matches")?;
+        let bytes = self.content_bytes.saturating_add(content_bytes(&found));
+        ensure_content_within(self.earlier_bytes.saturating_add(bytes))?;
+        self.content_bytes = bytes;
+        self.matches.push(found);
+        Ok(())
+    }
+
     fn note(&mut self, message: String) {
         if !self.messages.contains(&message) {
             self.messages.push(message);
@@ -356,7 +431,7 @@ pub struct Reader<'a, B: TranslateStore> {
     /// Failed lookups per value set that did not settle the above.
     failures: HashMap<String, usize>,
     /// Value set → its codes, `None` when it could not be expanded.
-    expansions: HashMap<String, Option<Vec<ExpandedCode>>>,
+    expansions: HashMap<String, Option<Arc<Vec<ExpandedCode>>>>,
     /// The map scopes concepts were checked against.
     scopes_checked: HashSet<String>,
     /// Map scope (without version) → whether it resolves to a value set
@@ -374,6 +449,9 @@ pub struct Reader<'a, B: TranslateStore> {
     delegations: usize,
     /// Calls of `ValueSet/$validate-code` made.
     value_set_lookups: usize,
+    /// Bytes of match content in the answers given so far (see
+    /// [`Reader::add_content`]).
+    content_bytes: usize,
 }
 
 impl<'a, B: TranslateStore> Reader<'a, B> {
@@ -393,7 +471,17 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
             confirmations: 0,
             delegations: 0,
             value_set_lookups: 0,
+            content_bytes: 0,
         }
+    }
+
+    /// Counts the `bytes` of match content one coding is answered with,
+    /// refusing the request when its codings together have more than
+    /// [`MAX_TRANSLATE_CONTENT_BYTES`]. Only what is returned counts, so an
+    /// answer from a cache counts the same as one worked out now.
+    fn add_content(&mut self, bytes: usize) -> Result<(), HtsError> {
+        self.content_bytes = self.content_bytes.saturating_add(bytes);
+        ensure_content_within(self.content_bytes)
     }
 
     /// How often the request asked `ValueSet/$validate-code` whether a code
@@ -404,7 +492,8 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
 
     /// Whether `system#code` is in the value set `canonical`. `None` when
     /// this server cannot tell (the value set is not stored, or cannot be
-    /// evaluated): a server fault is still an error.
+    /// evaluated): a server fault is still an error, and so is a server too
+    /// busy to evaluate it now, which says nothing about the value set.
     ///
     /// That a value set cannot be evaluated is remembered for the request,
     /// so it is found out once and not once per code. "This code is not in
@@ -441,7 +530,7 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
         let member = match ValueSetOperations::validate_code(self.backend, self.ctx, request).await
         {
             Ok(response) => Some(response.result),
-            Err(error) if fails_the_request(&error) => return Err(error),
+            Err(error) if is_not_an_answer(&error) => return Err(error),
             Err(error) => {
                 // These say the value set is the reason, whatever the code.
                 // Any other refusal could be about this code: it is taken
@@ -452,6 +541,8 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
                         | HtsError::Gone(_)
                         | HtsError::NotSupported(_)
                         | HtsError::VsInvalid(_)
+                        | HtsError::CyclicValueSet(_)
+                        | HtsError::ExpansionTooCostly(_)
                         | HtsError::TooCostly(_)
                         | HtsError::UnknownModifier(..)
                         | HtsError::StoredExpansionRefused { .. }
@@ -474,13 +565,14 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
     /// still look up in vain. With fewer, each is simply looked up.
     async fn learn_scopes(&mut self, scopes: &[&str]) -> Result<(), HtsError> {
         let mut unknown: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for scope in scopes {
             let url = split_canonical(scope).0;
             if !self.scopes_checked.contains(*scope)
                 && !self.unevaluable.contains(*scope)
                 && !self.scopes_resolvable.contains_key(url)
                 && !needs_no_stored_row(url)
-                && !unknown.iter().any(|known| known == url)
+                && seen.insert(url)
             {
                 unknown.push(url.to_owned());
             }
@@ -574,7 +666,10 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
     /// The codes of the value set `canonical`, as `(system, code, display)`;
     /// `None` when it cannot be expanded or has more than
     /// [`MAX_VALUE_SET_CODES`] codes.
-    async fn codes_of(&mut self, canonical: &str) -> Result<Option<Vec<ExpandedCode>>, HtsError> {
+    async fn codes_of(
+        &mut self,
+        canonical: &str,
+    ) -> Result<Option<Arc<Vec<ExpandedCode>>>, HtsError> {
         if let Some(known) = self.expansions.get(canonical) {
             return Ok(known.clone());
         }
@@ -596,16 +691,16 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
                         .total
                         .is_none_or(|total| total <= MAX_VALUE_SET_CODES) =>
             {
-                Some(
+                Some(Arc::new(
                     expansion
                         .contains
                         .into_iter()
                         .map(|entry| (entry.system, entry.code, entry.display))
                         .collect(),
-                )
+                ))
             }
             Ok(_) => None,
-            Err(error) if fails_the_request(&error) => return Err(error),
+            Err(error) if is_not_an_answer(&error) => return Err(error),
             Err(_) => None,
         };
         self.expansions.insert(canonical.to_owned(), codes.clone());
@@ -613,26 +708,43 @@ impl<'a, B: TranslateStore> Reader<'a, B> {
     }
 }
 
-/// Whether a failed evaluation of a value set fails the translation, rather
-/// than saying that this server cannot evaluate the value set: a server
-/// fault, or the request's total of rows spent (see
-/// [`request_rows::with_total`]). Ignoring the latter would answer with maps
-/// whose scope was never checked.
-fn fails_the_request(error: &HtsError) -> bool {
-    error.is_server_fault() || (matches!(error, HtsError::TooCostly(_)) && request_rows::spent())
+/// Whether a failed read says nothing about what was read: a server fault, a
+/// server too busy to do it now, or the request's total of rows spent (see
+/// [`request_rows::with_total`]). It ends the request, where any other failure
+/// is taken as "cannot be evaluated" and kept. Ignoring a spent total would
+/// answer with maps whose scope was never checked.
+fn is_not_an_answer(error: &HtsError) -> bool {
+    error.is_server_fault()
+        || matches!(error, HtsError::Busy(_))
+        || (matches!(error, HtsError::ExpansionTooCostly(_)) && request_rows::spent())
 }
 
-/// A map that applies, with the groups and element rows that concern the
-/// concept asked for.
+/// A map that applies, with its groups that concern the concept asked for
+/// and the element rows of each, in the order the map lists them.
 struct Candidate<'m> {
     map: &'m StoredMap,
-    groups: Vec<&'m StoredMapGroup>,
-    elements: Vec<&'m StoredMapElement>,
+    groups: Vec<(&'m StoredMapGroup, &'m [&'m StoredMapElement])>,
 }
 
-impl Candidate<'_> {
+impl<'m> Candidate<'m> {
+    fn new(map: &'m StoredMap, groups: Vec<&'m StoredMapGroup>, rows: &'m RowsByGroup<'m>) -> Self {
+        Self {
+            map,
+            groups: groups
+                .into_iter()
+                .map(|group| (group, rows.of(map, group)))
+                .collect(),
+        }
+    }
+
+    fn has_elements(&self) -> bool {
+        self.groups.iter().any(|(_, rows)| !rows.is_empty())
+    }
+
     fn has_unmapped(&self) -> bool {
-        self.groups.iter().any(|group| group.unmapped.is_some())
+        self.groups
+            .iter()
+            .any(|(group, _)| group.unmapped.is_some())
     }
 
     fn canonical(&self) -> String {
@@ -666,25 +778,74 @@ fn groups_for<'m>(map: &'m StoredMap, ask: &Ask) -> Vec<&'m StoredMapGroup> {
         .collect()
 }
 
-/// Whether the element row `row` is of the group `group`: the same systems,
-/// in the same versions. One map may hold a group per version of a code
-/// system, and each has its own elements and `unmapped`.
-fn row_in_group(row: &StoredMapElement, group: &StoredMapGroup) -> bool {
-    if group.source_system != row.source_system || group.target_system != row.target_system {
-        return false;
-    }
-    let extra = ElementExtra::of(row);
-    extra.source_version == group.source_version && extra.target_version == group.target_version
+/// The versions an element row repeats of its group: the part of
+/// [`ElementExtra`] that says which group the row is of. The rest of the
+/// JSON is skipped over and not built, so the rows of maps that turn out not
+/// to apply cost no memory.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RowVersions {
+    source_version: Option<String>,
+    target_version: Option<String>,
 }
 
-fn elements_for<'m>(
-    map: &StoredMap,
-    groups: &[&StoredMapGroup],
-    rows: &'m [StoredMapElement],
-) -> Vec<&'m StoredMapElement> {
-    rows.iter()
-        .filter(|row| row.map_id == map.id && groups.iter().any(|group| row_in_group(row, group)))
-        .collect()
+/// What tells a group apart: its map, its systems and their versions.
+#[derive(PartialEq, Eq, Hash)]
+struct GroupKey<'k> {
+    map_id: &'k str,
+    source_system: &'k str,
+    target_system: &'k str,
+    source_version: Option<Cow<'k, str>>,
+    target_version: Option<Cow<'k, str>>,
+}
+
+/// Element rows by the group they are of: the same systems, in the same
+/// versions. One map may hold a group per version of a code system, and each
+/// has its own elements and `unmapped`.
+///
+/// Built in one pass over the rows, so what a request costs grows with the
+/// rows plus the groups and not with their product.
+struct RowsByGroup<'m>(HashMap<GroupKey<'m>, Vec<&'m StoredMapElement>>);
+
+impl<'m> RowsByGroup<'m> {
+    fn new(rows: &'m [StoredMapElement]) -> Self {
+        let mut by_group: HashMap<GroupKey<'m>, Vec<&'m StoredMapElement>> = HashMap::new();
+        for row in rows {
+            let versions: RowVersions = row
+                .extra
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_default();
+            by_group
+                .entry(GroupKey {
+                    map_id: &row.map_id,
+                    source_system: &row.source_system,
+                    target_system: &row.target_system,
+                    source_version: versions.source_version.map(Cow::Owned),
+                    target_version: versions.target_version.map(Cow::Owned),
+                })
+                .or_default()
+                .push(row);
+        }
+        Self(by_group)
+    }
+
+    /// The rows of the group `group` of `map`.
+    fn of<'s>(
+        &'s self,
+        map: &'s StoredMap,
+        group: &'s StoredMapGroup,
+    ) -> &'s [&'m StoredMapElement] {
+        self.0
+            .get(&GroupKey {
+                map_id: &map.id,
+                source_system: &group.source_system,
+                target_system: &group.target_system,
+                source_version: group.source_version.as_deref().map(Cow::Borrowed),
+                target_version: group.target_version.as_deref().map(Cow::Borrowed),
+            })
+            .map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Translate one concept. See the module documentation.
@@ -704,10 +865,28 @@ pub async fn translate_all<B: TranslateStore>(
     ctx: &TenantContext,
     requests: &[TranslateRequest],
 ) -> Result<Vec<TranslateResponse>, HtsError> {
+    translate_all_cached(backend, ctx, requests, |_| None).await
+}
+
+/// [`translate_all`], taking the answer of a concept from `cached` when it
+/// has one. Such an answer counts towards the limit on match content as if it
+/// had been worked out here.
+pub(crate) async fn translate_all_cached<B: TranslateStore>(
+    backend: &B,
+    ctx: &TenantContext,
+    requests: &[TranslateRequest],
+    cached: impl Fn(&TranslateRequest) -> Option<Arc<TranslateResponse>>,
+) -> Result<Vec<TranslateResponse>, HtsError> {
     let mut reader = Reader::new(backend, ctx);
     let mut answers = Vec::with_capacity(requests.len());
     for request in requests {
-        answers.push(translate_with(&mut reader, request).await?);
+        answers.push(match cached(request) {
+            Some(answer) => {
+                reader.add_content(answer.matches.iter().map(content_bytes).sum())?;
+                (*answer).clone()
+            }
+            None => translate_with(&mut reader, request).await?,
+        });
     }
     Ok(answers)
 }
@@ -860,12 +1039,16 @@ async fn infer_system<B: TranslateStore>(
         };
         if !systems.contains(&system) {
             systems.push(system);
+            // No more than these are looked at, however many groups there are.
+            if systems.len() == MAX_OTHER_MAP_DEPTH {
+                break;
+            }
         }
     }
     if systems.len() <= 1 {
         return Ok(systems.first().map(|system| (*system).to_owned()));
     }
-    for system in systems.into_iter().take(MAX_OTHER_MAP_DEPTH) {
+    for system in systems {
         let rows = backend
             .translate_elements(ctx, system, &ask.code, ask.reverse, Some(&map.id))
             .await?;
@@ -960,6 +1143,7 @@ async fn forward<B: TranslateStore>(
         .filter_map(|map| map.source_scope.as_deref())
         .collect();
     reader.learn_scopes(&scopes).await?;
+    let rows = RowsByGroup::new(rows);
     for map in maps {
         let groups = groups_for(map, ask);
         let name = versioned(&map.url, map.version.as_deref());
@@ -980,14 +1164,10 @@ async fn forward<B: TranslateStore>(
             }
             continue;
         }
-        let candidate = Candidate {
-            map,
-            elements: elements_for(map, &groups, rows),
-            groups,
-        };
+        let candidate = Candidate::new(map, groups, &rows);
         // A map with nothing to say about the code is not asked whether the
         // code is in its scope, unless it is the one the request names.
-        if !named && candidate.elements.is_empty() && !candidate.has_unmapped() {
+        if !named && !candidate.has_elements() && !candidate.has_unmapped() {
             continue;
         }
         let in_scope = match map.source_scope.as_deref() {
@@ -1019,11 +1199,8 @@ async fn forward<B: TranslateStore>(
         // `unmapped` says what a map does with a code it has no element for.
         // When the server chooses the maps, a map that has an element for the
         // code answers before any map that only has a fallback.
-        if candidates
-            .iter()
-            .any(|candidate| !candidate.elements.is_empty())
-        {
-            candidates.retain(|candidate| !candidate.elements.is_empty());
+        if candidates.iter().any(Candidate::has_elements) {
+            candidates.retain(Candidate::has_elements);
         }
         crate::backends::retain_strongest_rank(&mut candidates, |candidate| {
             candidate.map.authority_rank
@@ -1033,7 +1210,7 @@ async fn forward<B: TranslateStore>(
         let deferred_to: HashSet<String> = candidates
             .iter()
             .flat_map(|candidate| candidate.groups.iter())
-            .filter_map(|group| unmapped_of(group))
+            .filter_map(|(group, _)| unmapped_of(group))
             .filter_map(|unmapped| unmapped.other_map)
             .map(|reference| split_canonical(&reference).0.to_owned())
             .collect();
@@ -1046,7 +1223,7 @@ async fn forward<B: TranslateStore>(
         return no_maps(reader.backend, reader.ctx, ask, true, issues).await;
     }
 
-    let mut answer = Answer::default();
+    let mut answer = Answer::of_request(reader, ask);
     if unchecked > 0 {
         answer.note(too_many_scopes(unchecked));
     }
@@ -1070,6 +1247,7 @@ async fn forward<B: TranslateStore>(
         Some(scope) => hold_to_target_scope(reader, scope, &mut answer).await?,
         None => Vec::new(),
     };
+    reader.add_content(answer.content_bytes)?;
     let errors = check_targets(reader, &mut answer.matches).await?;
 
     let result = answer.matches.iter().any(TranslationMatch::is_translation);
@@ -1196,7 +1374,7 @@ fn consult<'f, B: TranslateStore>(
         let origin = chain[0].clone();
         let (origin_url, origin_version) = split_canonical(&origin);
         let mut said = false;
-        for group in &candidate.groups {
+        for (group, rows) in &candidate.groups {
             let base = TranslationMatch {
                 source: Some(origin_url.to_owned()),
                 map_version: origin_version.map(str::to_owned),
@@ -1209,11 +1387,7 @@ fn consult<'f, B: TranslateStore>(
                 ..Default::default()
             };
             let mut group_said = false;
-            for row in candidate
-                .elements
-                .iter()
-                .filter(|row| row_in_group(row, group))
-            {
+            for row in rows.iter() {
                 let extra = ElementExtra::of(row);
                 let stated = TranslationMatch {
                     source_comment: extra.source_comment.clone(),
@@ -1221,10 +1395,10 @@ fn consult<'f, B: TranslateStore>(
                 };
                 if extra.no_map {
                     group_said = true;
-                    answer.matches.push(TranslationMatch {
+                    answer.push(TranslationMatch {
                         no_map: true,
                         ..stated
-                    });
+                    })?;
                     continue;
                 }
                 let targets = if !row.target_code.is_empty() {
@@ -1236,7 +1410,7 @@ fn consult<'f, B: TranslateStore>(
                 };
                 for (code, display) in targets {
                     group_said = true;
-                    answer.matches.push(TranslationMatch {
+                    answer.push(TranslationMatch {
                         equivalence: row.equivalence.clone(),
                         concept_code: code,
                         concept_display: display,
@@ -1244,7 +1418,7 @@ fn consult<'f, B: TranslateStore>(
                         depends_on: extra.depends_on.clone(),
                         product: extra.product.clone(),
                         ..stated.clone()
-                    });
+                    })?;
                 }
             }
             if !group_said && let Some(unmapped) = unmapped_of(group) {
@@ -1267,9 +1441,9 @@ async fn value_set_targets<B: TranslateStore>(
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
     match reader.codes_of(value_set).await? {
         Some(codes) => Ok(codes
-            .into_iter()
+            .iter()
             .filter(|(code_system, _, _)| code_system == system)
-            .map(|(_, code, _)| (code, None))
+            .map(|(_, code, _)| (code.clone(), None))
             .collect()),
         None => {
             answer.note(format!(
@@ -1295,28 +1469,28 @@ async fn use_unmapped<B: TranslateStore>(
     let origin = chain[0].clone();
     let relationship = unmapped.relationship.clone().unwrap_or_default();
     let add = |answer: &mut Answer, code: String, display: Option<String>| {
-        answer.matches.push(TranslationMatch {
+        answer.push(TranslationMatch {
             equivalence: relationship.clone(),
             concept_code: code,
             concept_display: display,
             ..base.clone()
-        });
+        })
     };
     match unmapped.mode.as_str() {
         "use-source-code" => {
-            add(answer, ask.code.clone(), None);
+            add(answer, ask.code.clone(), None)?;
             Ok(true)
         }
         "fixed" => {
             if let Some(code) = unmapped.code.clone() {
-                add(answer, code, unmapped.display.clone());
+                add(answer, code, unmapped.display.clone())?;
                 Ok(true)
             } else if let Some(value_set) = unmapped.value_set.as_deref() {
                 let targets =
                     value_set_targets(reader, value_set, &group.target_system, answer).await?;
                 let any = !targets.is_empty();
                 for (code, display) in targets {
-                    add(answer, code, display);
+                    add(answer, code, display)?;
                 }
                 Ok(any)
             } else {
@@ -1388,12 +1562,8 @@ async fn use_unmapped<B: TranslateStore>(
                 .backend
                 .translate_elements(reader.ctx, &ask.system, &ask.code, false, Some(&other.id))
                 .await?;
-            let groups = groups_for(other, ask);
-            let candidate = Candidate {
-                map: other,
-                elements: elements_for(other, &groups, &rows),
-                groups,
-            };
+            let rows = RowsByGroup::new(&rows);
+            let candidate = Candidate::new(other, groups_for(other, ask), &rows);
             chain.push(canonical);
             let said = consult(reader, ask, &candidate, chain, answer).await;
             chain.pop();
@@ -1489,7 +1659,7 @@ async fn check_targets<B: TranslateStore>(
             .await
             {
                 Ok(response) => response.result,
-                Err(error) if error.is_server_fault() => return Err(error),
+                Err(error) if is_not_an_answer(&error) => return Err(error),
                 Err(_) => continue,
             };
             if !valid {
@@ -1541,7 +1711,10 @@ async fn hold_to_target_scope<B: TranslateStore>(
         let concept = format!("{}#{}", found.concept_system, found.concept_code);
         match verdicts.get(&key).copied().flatten() {
             Some(true) => kept.push(found),
-            Some(false) => dropped.push((origin_of(&found), concept)),
+            Some(false) => {
+                answer.content_bytes -= content_bytes(&found);
+                dropped.push((origin_of(&found), concept));
+            }
             None => {
                 found.note = Some(format!(
                     "'{concept}' could not be checked against the target scope '{scope}'"
@@ -1569,14 +1742,10 @@ async fn reverse<B: TranslateStore>(
         .filter_map(|map| map.target_scope.as_deref())
         .collect();
     reader.learn_scopes(&scopes).await?;
+    let rows = RowsByGroup::new(rows);
     for map in maps {
-        let groups = groups_for(map, ask);
-        let candidate = Candidate {
-            map,
-            elements: elements_for(map, &groups, rows),
-            groups,
-        };
-        if candidate.elements.is_empty() {
+        let candidate = Candidate::new(map, groups_for(map, ask), &rows);
+        if !candidate.has_elements() {
             continue;
         }
         // The concept named is a target concept, so the target scope of the
@@ -1604,12 +1773,19 @@ async fn reverse<B: TranslateStore>(
         });
     }
 
-    let mut answer = Answer::default();
+    let mut answer = Answer::of_request(reader, ask);
     if unchecked > 0 {
         answer.note(too_many_scopes(unchecked));
     }
     for candidate in &candidates {
-        for row in &candidate.elements {
+        // In the order the map lists its elements, whatever their group.
+        let mut elements: Vec<&StoredMapElement> = candidate
+            .groups
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().copied())
+            .collect();
+        elements.sort_unstable_by_key(|row| row.seq);
+        for row in elements {
             let extra = ElementExtra::of(row);
             if extra.no_map || row.target_code.is_empty() {
                 continue;
@@ -1627,7 +1803,7 @@ async fn reverse<B: TranslateStore>(
                 Vec::new()
             };
             for source_code in sources {
-                answer.matches.push(TranslationMatch {
+                answer.push(TranslationMatch {
                     equivalence: row.equivalence.clone(),
                     concept_system: row.target_system.clone(),
                     concept_code: row.target_code.clone(),
@@ -1642,10 +1818,11 @@ async fn reverse<B: TranslateStore>(
                     depends_on: extra.depends_on.clone(),
                     product: extra.product.clone(),
                     ..Default::default()
-                });
+                })?;
             }
         }
     }
+    reader.add_content(answer.content_bytes)?;
 
     if answer.matches.is_empty() && answer.messages.is_empty() {
         if maps.iter().all(|map| groups_for(map, ask).is_empty()) || any_scoped_out {
@@ -1717,6 +1894,88 @@ mod tests {
         assert!(!found("not-related-to", false).is_translation());
         assert!(!found("disjoint", false).is_translation());
         assert!(!found("", true).is_translation());
+    }
+
+    /// The content of the matches is bounded, whatever their number, and an
+    /// attribute counts as the JSON it is.
+    #[test]
+    fn an_answer_is_refused_past_its_byte_budget() {
+        let attribute = serde_json::json!({
+            "attribute": "http://t.example/p",
+            "valueString": "x".repeat(MAX_TRANSLATE_CONTENT_BYTES / 4)
+        });
+        let found = TranslationMatch {
+            depends_on: vec![attribute.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            content_bytes(&found),
+            serde_json::to_string(&found.depends_on).unwrap().len()
+        );
+        assert_eq!(content_bytes(&TranslationMatch::default()), 0);
+
+        let with_product = TranslationMatch {
+            product: vec![attribute],
+            ..Default::default()
+        };
+        let with_comment = TranslationMatch {
+            source_comment: Some("x".repeat(MAX_TRANSLATE_CONTENT_BYTES / 4 + 1)),
+            ..Default::default()
+        };
+        for found in [found, with_product, with_comment] {
+            let mut answer = Answer::default();
+            for _ in 0..3 {
+                answer.push(found.clone()).unwrap();
+            }
+            let over = answer.push(found);
+            assert!(matches!(over, Err(HtsError::TooCostly(_))), "{over:?}");
+            assert_eq!(answer.matches.len(), 3);
+        }
+    }
+
+    /// Rows are told apart by the versions in their `extra`, and keep their
+    /// order within a group.
+    #[test]
+    fn rows_are_found_by_the_systems_and_versions_of_their_group() {
+        let row = |seq: i64, map_id: &str, extra: Option<&str>| StoredMapElement {
+            seq,
+            map_id: map_id.into(),
+            source_system: "s".into(),
+            target_system: "t".into(),
+            extra: extra.map(str::to_owned),
+            ..Default::default()
+        };
+        let rows = [
+            row(1, "m", None),
+            row(
+                2,
+                "m",
+                Some(r#"{"sourceVersion":"1","dependsOn":[{"a":1}]}"#),
+            ),
+            row(3, "m", Some(r#"{"targetVersion":"1"}"#)),
+            row(4, "m", Some(r#"{"sourceComment":"c"}"#)),
+            row(5, "other", None),
+        ];
+        let by_group = RowsByGroup::new(&rows);
+        let map = StoredMap {
+            id: "m".into(),
+            ..Default::default()
+        };
+        let seqs = |source_version: Option<&str>, target_version: Option<&str>| {
+            let group = StoredMapGroup {
+                source_system: "s".into(),
+                target_system: "t".into(),
+                source_version: source_version.map(str::to_owned),
+                target_version: target_version.map(str::to_owned),
+                unmapped: None,
+            };
+            let found = by_group.of(&map, &group);
+            found.iter().map(|row| row.seq).collect::<Vec<_>>()
+        };
+        assert_eq!(seqs(None, None), [1, 4]);
+        assert_eq!(seqs(Some("1"), None), [2]);
+        assert_eq!(seqs(None, Some("1")), [3]);
+        assert!(seqs(Some("1"), Some("1")).is_empty());
     }
 
     #[test]

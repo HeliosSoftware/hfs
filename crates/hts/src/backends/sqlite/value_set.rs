@@ -57,6 +57,8 @@ use crate::backends::expansion_restriction::{
     DroppedCodes, ExpansionRestriction, count_kept, dedupe_expansion, retain_kept, splice_dropped,
 };
 use crate::backends::hierarchy::ConceptKey;
+use crate::backends::holds_a_code_in_two_versions;
+use crate::backends::sha256_hex;
 use crate::ecl;
 use crate::error::HtsError;
 use crate::traits::ValueSetOperations;
@@ -68,6 +70,7 @@ use crate::types::{
 
 use super::SqliteTerminologyBackend;
 use super::concept_index_cache::{CONCEPT_INDEX_CACHE_MAX_KEYS, ConceptIndexCache, now_ms};
+use super::schema::ensure_closure_usable;
 use crate::backends::truncate_url_for_probe;
 
 // ─── Process-wide CodeSystem URL → (system_id, version) cache ───────────────
@@ -380,7 +383,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     let compose = &vs["compose"];
                     let base = format!(
                         "inline-compose:{}",
-                        compose_cache_hash(compose.to_string().as_bytes())
+                        sha256_hex(compose.to_string().as_bytes())
                     );
                     if restriction.any() {
                         restriction.variant_key(&base)
@@ -423,7 +426,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             if req.filter.is_some() && req.hierarchical != Some(true) && !restriction.any() {
                 let prop_key = format!(
                     "prop-result:{}",
-                    compose_cache_hash(vs["compose"].to_string().as_bytes())
+                    sha256_hex(vs["compose"].to_string().as_bytes())
                 );
                 {
                     if let Some(concept_idx) = self.property_result_cache.get(&prop_key) {
@@ -539,6 +542,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             // the IG enum-* fixtures want a flat expansion even with
             // excludeNested=false.
             let compose_is_enumerated: bool;
+            // True when `all_codes` are in the order of an in-memory index
+            // that answers the other pages of the same request.
+            let mut index_order = false;
             // Set once the text filter has been applied: how many codes it
             // leaves, if that is known. The codes at hand may then be no more
             // than the page needs.
@@ -621,7 +627,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 let codes = if let Some(filter) = req.filter.as_deref().filter(|_| text_filter_fast)
                 {
                     let compose_str = compose.to_string();
-                    let prop_key = format!("prop-result:{}", compose_cache_hash(compose_str.as_bytes()));
+                    let prop_key = format!("prop-result:{}", sha256_hex(compose_str.as_bytes()));
                     let found = expand_with_text_filter(
                         &conn,
                         compose,
@@ -643,7 +649,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     // Key format: "inline-compose:<sha256-hex>" — stored in the same
                     // implicit_expansion_cache table used for ?fhir_vs expansions.
                     let cache_key =
-                        format!("inline-compose:{}", compose_cache_hash(compose_str.as_bytes()));
+                        format!("inline-compose:{}", sha256_hex(compose_str.as_bytes()));
 
                     // The cache has no version column: a compose with two
                     // versions of a code system is neither read from it nor
@@ -693,7 +699,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 "SELECT system_url, code, display \
                                  FROM implicit_expansion_cache \
                                  WHERE url = ?1 \
-                                 ORDER BY system_url, code",
+                                 ORDER BY rowid",
                             )
                             .map_err(|e| HtsError::StorageError(e.to_string()))?;
                         let rows = stmt
@@ -1025,7 +1031,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                         );
                                         let prop_key = format!(
                                             "prop-result:{}",
-                                            compose_cache_hash(compose.to_string().as_bytes())
+                                            sha256_hex(compose.to_string().as_bytes())
                                         );
                                         let found = expand_with_text_filter(
                                             &conn,
@@ -1100,6 +1106,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             // Cached entries reflect the default (unforced)
                             // expansion; ignore the cache when the request
                             // pins specific CS / VS versions and recompute.
+                            // (Never a multi-version compose: `cached` holds
+                            // codes here.)
                             compute_expansion_with_versions(
                                 &backend,
                                 &conn,
@@ -1254,7 +1262,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                     resolve_implicit_vs(&conn, url, req.date.as_deref())?;
                                 let n = implicit_vs_size(&conn, &system_id, &pattern)?;
                                 if n > i64::from(cap) {
-                                    return Err(HtsError::expansion_too_costly(n, cap));
+                                    return Err(HtsError::expansion_too_costly("ValueSet expansion", n, cap));
                                 }
                             }
                         }
@@ -1273,6 +1281,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             // restricts it before counting and paging, and
                             // keeps the restricted form next to this index.
                             compose_is_enumerated = false;
+                            // In the order of the index, so that a filtered
+                            // page is the same once the restricted form is
+                            // kept there.
+                            index_order = true;
                             restricted_index =
                                 Some((restriction.variant_key(url), implicit_index.clone()));
                             page_in_memory(&concept_idx, None, 0, -1)
@@ -1316,7 +1328,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     retain_text_matches(&mut hits, filter);
                     dedupe_expansion(&mut hits);
                     // Rank cached full expansions for typeahead UX.
-                    sort_typeahead_candidates(&mut hits, filter);
+                    if !index_order {
+                        sort_typeahead_candidates(&mut hits, filter);
+                    }
                     hits
                 }
                 _ => all_codes,
@@ -1706,11 +1720,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 .system
                                 .as_deref()
                                 .and_then(|s| cs_version_for_msg(&backend, &conn,s));
-                            let cs_is_fragment = req
+                            let cs_content = req
                                 .system
                                 .as_deref()
-                                .map(|s| cs_content_for_url(&backend, &conn,s).as_deref() == Some("fragment"))
-                                .unwrap_or(false);
+                                .and_then(|s| cs_content_for_url(&backend, &conn, s));
                             let vs_version_owned = selected_vs_version.clone();
                             return finish_validate_code_response(
                                 found,
@@ -1727,7 +1740,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 cs_version.as_deref(),
                                 req.version.as_deref(),
                                 req.lenient_display_validation.unwrap_or(false),
-                                cs_is_fragment,
+                                cs_content.as_deref(),
                                 None, // cs_display_lookup — only used by the URL path below
                                 None, // normalized_code — case-insensitive fallback only fires on the explicit-VS path
                             );
@@ -1769,11 +1782,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             .system
                             .as_deref()
                             .and_then(|s| cs_version_for_msg(&backend, &conn,s));
-                        let cs_is_fragment = req
+                        let cs_content = req
                             .system
                             .as_deref()
-                            .map(|s| cs_content_for_url(&backend, &conn,s).as_deref() == Some("fragment"))
-                            .unwrap_or(false);
+                            .and_then(|s| cs_content_for_url(&backend, &conn, s));
                         let vs_version_owned = selected_vs_version.clone();
                         return finish_validate_code_response(
                             found,
@@ -1790,7 +1802,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             cs_version.as_deref(),
                             req.version.as_deref(),
                             req.lenient_display_validation.unwrap_or(false),
-                            cs_is_fragment,
+                            cs_content.as_deref(),
                             None, // cs_display_lookup — only used by the URL path below
                             None, // normalized_code — case-insensitive fallback only fires on the explicit-VS path
                         );
@@ -2275,10 +2287,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     .or_else(|| cs_version_for_msg(&backend, &conn,s))
             });
             let vs_version_owned = selected_vs_version.clone();
-            let cs_is_fragment = system_for_msg
+            let cs_content = system_for_msg
                 .as_deref()
-                .map(|s| cs_content_for_url(&backend, &conn,s).as_deref() == Some("fragment"))
-                .unwrap_or(false);
+                .and_then(|s| cs_content_for_url(&backend, &conn, s));
             // When the caller didn't supply a display and we still need to
             // echo one (the code is in the underlying CS, just not in this
             // VS — the IG `overload/validate-bad-enum-code1` and
@@ -2288,17 +2299,27 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             // parameter — never substituted into the not-in-vs message text
             // so the IG message stays "code 'system#code' was not found"
             // (without a parenthetical display).
-            let echo_display_lookup: Option<String> = if req.display.is_some()
-                || code_unknown_in_cs
+            //
+            // A display the caller supplied is not echoed for a code that is
+            // not in the value set: it has not been checked, so the code
+            // system's display is looked up for that case as well.
+            let echo_display_lookup: Option<String> = if code_unknown_in_cs
+                || (found.is_some() && req.display.is_some())
             {
                 None
             } else if let (Some(sys), Some(ver)) =
                 (system_for_msg.as_deref(), cs_version.as_deref())
             {
                 lookup_display_at_version(&conn, sys, ver, &req.code)
+            } else if let Some(sys) = system_for_msg.as_deref() {
+                // A code system stored without a version has a display to
+                // echo too, as on PostgreSQL (`pg_lookup_cs_display`).
+                lookup_display_in_preferred_version(&conn, sys, &req.code)
             } else {
                 None
             };
+            let unchecked_display =
+                found.is_none() && !code_unknown_in_cs && req.display.is_some();
             let mut response = finish_validate_code_response(
                 found,
                 &req.code,
@@ -2314,12 +2335,15 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 cs_version.as_deref(),
                 req.version.as_deref(),
                 req.lenient_display_validation.unwrap_or(false),
-                cs_is_fragment,
+                cs_content.as_deref(),
                 echo_display_lookup.as_deref(),
                 normalized_code.as_deref(),
             )?;
             if inactive_in_cs && !left_out_as_inactive {
                 crate::backends::forget_not_active_rule(&mut response);
+            }
+            if unchecked_display {
+                response.display = echo_display_lookup;
             }
             Ok(response)
             };
@@ -2626,7 +2650,10 @@ fn resolve_value_set_versioned(
 
 /// Fetch all cached expansion entries for `vs_id`.
 ///
-/// Returns an empty vec when no cached entries exist (cache miss).
+/// Returns an empty vec when no cached entries exist (cache miss). The rows
+/// were inserted in the order the expansion was computed in, and `rowid`
+/// keeps it: the first page of a ValueSet comes from the computed list and the
+/// next ones from here.
 ///
 /// The `version` column is read alongside (system, code, display) so the
 /// validate-code path can return the correct CodeSystem version when echoing
@@ -2639,7 +2666,7 @@ fn fetch_cache(conn: &Connection, vs_id: &str) -> Result<Vec<ExpansionContains>,
         "SELECT system_url, code, display, version
              FROM value_set_expansions
              WHERE value_set_id = ?1
-             ORDER BY system_url, code",
+             ORDER BY rowid",
     ) {
         Ok(s) => s,
         // Legacy schema without the `version` column: silently fall back to
@@ -2681,7 +2708,7 @@ fn fetch_cache_legacy(conn: &Connection, vs_id: &str) -> Result<Vec<ExpansionCon
             "SELECT system_url, code, display
              FROM value_set_expansions
              WHERE value_set_id = ?1
-             ORDER BY system_url, code",
+             ORDER BY rowid",
         )
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -2842,7 +2869,11 @@ fn expand_with_text_filter(
             req.max_expansion_size,
         ) {
             let found = format_args!("at least {found}");
-            return Err(HtsError::expansion_too_costly(found, limit));
+            return Err(HtsError::expansion_too_costly(
+                "ValueSet expansion",
+                found,
+                limit,
+            ));
         }
         // The first lookup has given any warning there is.
         let every = TextMatchLimit::All {
@@ -2977,7 +3008,11 @@ fn expand_subtrees(
                 match req.max_expansion_size {
                     Some(limit) if req.check_expansion_size(ranking.total, tree).is_err() => {
                         let total = format_args!("at least {}", ranking.total);
-                        Err(HtsError::expansion_too_costly(total, limit))
+                        Err(HtsError::expansion_too_costly(
+                            "ValueSet expansion",
+                            total,
+                            limit,
+                        ))
                     }
                     _ => Ok(()),
                 }
@@ -3856,16 +3891,9 @@ struct InlineResolutionContext<'a> {
     /// read count on their own, in `budget`.
     work: Rc<RefCell<ExpansionBudget>>,
     visited: std::collections::BTreeSet<Rc<str>>,
-    /// State carried while resolving an `exclude.valueSet[]` reference.
-    /// `Some((origin, chain))` once an exclude resolution has started:
-    /// `origin` is the URL the caller asked to exclude (target of the
-    /// outermost `exclude.valueSet[]` ref) and `chain` records the
-    /// in-order list of URLs traversed since then.  When a cycle is
-    /// detected anywhere inside this resolution we surface the failure
-    /// as a `VsInvalid` error matching the FHIR IG `big/expand-circle`
-    /// `VALUESET_CIRCULAR_REFERENCE` outcome instead of swallowing it
-    /// as a warning.  `None` outside any exclude path.
-    exclude_chain: Option<(Rc<str>, Vec<Rc<str>>)>,
+    /// The references followed to get here, in order, for the message of
+    /// a circular reference.
+    chain: Vec<Rc<str>>,
     /// `Some` while a code is being validated: a clause that pins a code
     /// system version nobody has loaded then contributes no codes and adds
     /// its `system|version` here, instead of failing the whole walk as it
@@ -3905,7 +3933,7 @@ impl<'a> InlineResolutionContext<'a> {
             request: Rc::new(request),
             work: Rc::default(),
             visited: std::collections::BTreeSet::new(),
-            exclude_chain: None,
+            chain: Vec::new(),
             unknown_cs_versions: None,
             budget,
         }
@@ -4057,10 +4085,6 @@ fn compute_expansion_with_ctx(
 /// [`expand_vs_reference`] those in other arrays and at other levels. A repeat
 /// answered by `memo` counts against both budgets like one answered there, but
 /// once per clause: a repeat within the clause adds no codes.
-///
-/// `excluding` starts an exclude chain, so that a cycle met below becomes an
-/// error with the path that led to it instead of a warning.
-#[allow(clippy::too_many_arguments)]
 fn expand_clause_refs<'r>(
     backend: &SqliteTerminologyBackend,
     conn: &Connection,
@@ -4069,26 +4093,14 @@ fn expand_clause_refs<'r>(
     depth: u8,
     ctx: &InlineResolutionContext<'_>,
     memo: &mut RefMemo<'r>,
-    excluding: bool,
 ) -> Result<Vec<Arc<RefExpansion>>, HtsError> {
     let missing = memo.missing(clause);
     for &ref_url in &missing {
         super::request_scope::check()?;
         ctx.work.borrow_mut().charge_reference()?;
-        let mut ref_ctx = ctx.clone();
-        if excluding && ref_ctx.exclude_chain.is_none() {
-            // The origin is the URL the caller asked to exclude.
-            ref_ctx.exclude_chain = Some((Rc::from(ref_url), Vec::new()));
-        }
         let mut expansion = RefExpansion::default();
-        let codes = expand_vs_reference(
-            backend,
-            conn,
-            ref_url,
-            &mut expansion.warnings,
-            depth,
-            &ref_ctx,
-        )?;
+        let codes =
+            expand_vs_reference(backend, conn, ref_url, &mut expansion.warnings, depth, ctx)?;
         expansion.codes = codes;
         memo.store(ref_url, expansion);
     }
@@ -4114,13 +4126,13 @@ fn expand_clause_refs<'r>(
 /// `tx-resource` map, and finally the local `value_sets` table.
 ///
 /// The visited-URL set guards against cycles (e.g. `vsA` references `vsB`
-/// which references `vsA`); a re-entry pushes a `vs-invalid` warning instead
-/// of recursing.
+/// which references `vsA`); a re-entry is an
+/// [`HtsError::CyclicValueSet`].
 ///
 /// A reference resolved before in the same evaluation is answered from
 /// `ctx.budget`, without reading its rows again; its codes still count against
 /// `ctx.work`. One that added a warning is resolved each time, so that the
-/// warning is repeated and a cycle is judged from where the reference is made.
+/// warning is repeated.
 fn expand_vs_reference(
     backend: &SqliteTerminologyBackend,
     conn: &Connection,
@@ -4130,35 +4142,11 @@ fn expand_vs_reference(
     ctx: &InlineResolutionContext<'_>,
 ) -> Result<Arc<Vec<ExpansionContains>>, HtsError> {
     if ctx.visited.contains(ref_url) {
-        // When the cycle is detected while resolving an `exclude.valueSet[]`
-        // reference, the FHIR IG `big/expand-circle` outcome fixture expects a
-        // hard 4xx error (issue.code=processing, message-id
-        // VALUESET_CIRCULAR_REFERENCE) rather than a silent warning. Honour
-        // that contract here and surface a typed error with the chain that
-        // led to the cycle so the operations layer can include it in the
-        // OperationOutcome diagnostics.
-        if let Some((origin, chain)) = ctx.exclude_chain.as_ref() {
-            // Build the chain string: the URLs traversed since the exclude
-            // resolution started, plus the current ref_url that closed the
-            // loop.  Format mirrors the FHIR IG `big/expand-circle` outcome:
-            // "Cyclic reference detected when excluding <origin> via [a, b]".
-            let mut full_chain: Vec<&str> = chain.iter().map(|url| &**url).collect();
-            full_chain.push(ref_url);
-            let chain_str = full_chain.join(", ");
-            // Use VsInvalid as the carrier error; the operations layer
-            // recognises the "Cyclic reference detected when excluding"
-            // prefix and rebuilds the OperationOutcome with the
-            // FHIR-spec-compliant issue code (`processing`) and the
-            // VALUESET_CIRCULAR_REFERENCE message-id extension.
-            return Err(HtsError::VsInvalid(format!(
-                "Cyclic reference detected when excluding {origin} via [{chain_str}]"
-            )));
-        }
-        warnings.push(format!(
-            "Cyclic ValueSet reference detected for {ref_url}; excluded from expansion (vs-invalid)"
-        ));
-        ctx.budget.charge(0)?;
-        return Ok(Arc::default());
+        // Value sets that import or exclude each other define nothing: the
+        // request is refused, whichever kind of reference closes the loop.
+        let mut chain: Vec<&str> = ctx.chain.iter().map(|url| &**url).collect();
+        chain.push(ref_url);
+        return Err(HtsError::circular_reference(&chain));
     }
 
     if let Some(known) = ctx.budget.reuse_reference(ref_url, depth)? {
@@ -4192,11 +4180,7 @@ fn resolve_vs_reference(
     let mut child_ctx = ctx.clone();
     let ref_shared: Rc<str> = Rc::from(ref_url);
     child_ctx.visited.insert(Rc::clone(&ref_shared));
-    // Extend the exclude chain (if any) so a downstream cycle detected during
-    // a deeper recursion can report the full path it traversed.
-    if let Some((_, chain)) = child_ctx.exclude_chain.as_mut() {
-        chain.push(ref_shared);
-    }
+    child_ctx.chain.push(ref_shared);
 
     if let Some(compose_str) = ctx.lookup_compose(ref_url) {
         return compute_expansion_depth_inner(
@@ -4353,36 +4337,8 @@ fn compute_expansion_depth_inner(
     // expansion-parameter extension on `compose`, exclude clauses that pin
     // a specific `version` only remove codes from *that* version. The
     // IG `overload-expand-exclude-versioned` fixture depends on this.
-    let versions_match_false = compose
-        .get("extension")
-        .and_then(|e| e.as_array())
-        .map(|exts| {
-            exts.iter().any(|ext| {
-                let url_match = ext.get("url").and_then(|u| u.as_str())
-                    == Some("http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter");
-                if !url_match {
-                    return false;
-                }
-                let inner = ext.get("extension").and_then(|e| e.as_array());
-                let mut name = None;
-                let mut value = None;
-                if let Some(arr) = inner {
-                    for sub in arr {
-                        match sub.get("url").and_then(|u| u.as_str()) {
-                            Some("name") => {
-                                name = sub.get("valueCode").and_then(|v| v.as_str());
-                            }
-                            Some("value") => {
-                                value = sub.get("valueString").and_then(|v| v.as_str());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                name == Some("versionsMatch") && value == Some("false")
-            })
-        })
-        .unwrap_or(false);
+    let versions_match = crate::backends::compose_parameters::versions_match(&compose);
+    let versions_match_false = versions_match == Some(false);
 
     let excludes = compose["exclude"].as_array().unwrap_or(&empty_arr);
     if !excludes.is_empty() {
@@ -4397,6 +4353,13 @@ fn compute_expansion_depth_inner(
         // version-blind `denied` set.
         if !versions_match_false {
             for (sys, _ver, code) in &denied_whole_versioned {
+                denied.insert((sys.clone(), code.clone()));
+            }
+        }
+        // A value set that says `versionsMatch=true` asks for every exclude
+        // to apply whatever the version, a listed code included.
+        if versions_match == Some(true) {
+            for (sys, _ver, code) in &denied_concept_versioned {
                 denied.insert((sys.clone(), code.clone()));
             }
         }
@@ -4492,7 +4455,7 @@ fn expand_includes_per_clause(
             let mut first_ref_seen: HashSet<(String, String)> = HashSet::new();
 
             let expansions =
-                expand_clause_refs(backend, conn, inc, warnings, depth, ctx, &mut memo, false)?;
+                expand_clause_refs(backend, conn, inc, warnings, depth, ctx, &mut memo)?;
             for (idx, expansion) in expansions.iter().enumerate() {
                 let mut set: HashSet<(String, String)> = HashSet::new();
                 for c in expansion.codes.iter() {
@@ -4672,7 +4635,8 @@ fn expand_single_include_local(
         // exist in the concepts table — the IG `simple-expand-enum-bad`
         // fixture explicitly asserts that an unknown code in
         // compose.include[].concept[] is silently filtered out of the
-        // expansion rather than appearing as a phantom entry.
+        // expansion rather than appearing as a phantom entry. In the order of
+        // the list, which is also the order of `compose_page_fast`.
         let codes_json: serde_json::Value = explicit_codes
             .iter()
             .filter_map(|e| e["code"].as_str())
@@ -4684,8 +4648,9 @@ fn expand_single_include_local(
             .prepare_cached(
                 "SELECT c.code, c.display
                  FROM json_each(?1) je
-                 JOIN concepts c
-                     ON c.system_id = ?2 AND c.code = je.value",
+                 CROSS JOIN concepts c
+                     ON c.system_id = ?2 AND c.code = je.value
+                 ORDER BY je.key",
             )
             .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -4820,7 +4785,7 @@ fn build_exclude_sets(
             }
             let mut ref_sets: Vec<HashSet<(String, String)>> = Vec::new();
             let expansions =
-                expand_clause_refs(backend, conn, exc, warnings, depth, ctx, &mut memo, true)?;
+                expand_clause_refs(backend, conn, exc, warnings, depth, ctx, &mut memo)?;
             for resolved in &expansions {
                 let mut set = HashSet::new();
                 for c in resolved.codes.iter() {
@@ -5277,6 +5242,27 @@ fn apply_compose_filters(
             continue;
         }
 
+        // `descendent-leaf`: the descendants of `value` that have no
+        // children. Like `child-of`, it has no ECL equivalent.
+        if is_concept_prop(property) && op == "descendent-leaf" {
+            if value.is_empty() {
+                return Err(HtsError::VsInvalid(
+                    "ValueSet compose filter with op='descendent-leaf' is missing a value"
+                        .to_string(),
+                ));
+            }
+            any_filter_seen = true;
+            let leaves = query_leaf_descendants(conn, system_url, system_id, value)?;
+            match result.as_mut() {
+                Some(prev) => {
+                    let keep: HashSet<&str> = leaves.iter().map(|c| c.code.as_str()).collect();
+                    prev.retain(|c| keep.contains(c.code.as_str()));
+                }
+                None => result = Some(leaves),
+            }
+            continue;
+        }
+
         // `is-not-a`: every concept of the system outside the closure of
         // `value` (the root itself is excluded too).
         if is_concept_prop(property) && op == "is-not-a" {
@@ -5301,6 +5287,14 @@ fn apply_compose_filters(
             .map(|c| c.code)
             .collect();
             budget.charge(closure.len())?;
+            // The closure of a code holds the code itself. An empty one
+            // means the code system does not have the code: what is not
+            // below it is not defined, and the filter selects nothing, as
+            // `is-a` does.
+            if closure.is_empty() {
+                result = Some(Vec::new());
+                continue;
+            }
             match result.as_mut() {
                 Some(prev) => prev.retain(|c| !closure.contains(&c.code)),
                 None => {
@@ -5933,6 +5927,7 @@ fn query_subtree_with_property(
     //
     // A text filter is applied to each row as it is read, so that no other is
     // copied (EX08 optimisation).
+    ensure_closure_usable(conn, system_id)?;
     let include_self_i = i64::from(include_self);
     let mut text = TextFilter::new(text_filter.unwrap_or_default());
     let pairs = with_closure(
@@ -6130,6 +6125,7 @@ fn batch_descendants_in_set(
     if candidates.is_empty() {
         return Ok(HashSet::new());
     }
+    ensure_closure_usable(conn, system_id)?;
     let json_candidates =
         serde_json::to_string(candidates).map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -6170,6 +6166,7 @@ fn batch_ancestors_in_set(
     if candidates.is_empty() {
         return Ok(HashSet::new());
     }
+    ensure_closure_usable(conn, system_id)?;
     let json_candidates =
         serde_json::to_string(candidates).map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -6205,6 +6202,7 @@ fn query_ancestors_full(
     system_id: &str,
     value_code: &str,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
+    ensure_closure_usable(conn, system_id)?;
     let make = |r: &rusqlite::Row<'_>| {
         Ok(ExpansionContains {
             system: system_url.to_owned(),
@@ -6414,6 +6412,31 @@ fn query_regex_match(
     }
 }
 
+/// The display of `code` in the stored version of `system_url` that a
+/// request without a version resolves to. For a code system stored without
+/// a version, which [`lookup_display_at_version`] cannot name.
+fn lookup_display_in_preferred_version(
+    conn: &Connection,
+    system_url: &str,
+    code: &str,
+) -> Option<String> {
+    let sql = format!(
+        "SELECT c.display FROM concepts c \
+         JOIN code_systems s ON s.id = c.system_id \
+         WHERE s.url = ?1 AND c.code = ?2 \
+         ORDER BY {} LIMIT 1",
+        crate::backends::cs_precedence_order_by("s")
+    );
+    conn.prepare_cached(&sql)
+        .and_then(|mut stmt| {
+            stmt.query_row(rusqlite::params![system_url, code], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+        })
+        .ok()
+        .flatten()
+}
+
 /// Evaluate a `child-of` compose filter — returns the **direct** children of
 /// `parent_code` in `system_id`.  Per FHIR R5 §4.9.5 `child-of` selects only
 /// concepts whose immediate parent (one level) is the supplied value, never
@@ -6436,6 +6459,54 @@ fn query_direct_children(
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
     let rows = stmt
         .query_map([system_id, parent_code], |r| {
+            Ok(ExpansionContains {
+                system: system_url.to_owned(),
+                version: None,
+                code: r.get(0)?,
+                display: r.get(1)?,
+                is_abstract: None,
+                inactive: None,
+                designations: vec![],
+                properties: vec![],
+                extensions: vec![],
+                contains: vec![],
+            })
+        })
+        .map_err(|e| HtsError::StorageError(e.to_string()))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    Ok(rows)
+}
+
+/// Evaluate a `descendent-leaf` compose filter: the concepts below
+/// `root_code` (never `root_code` itself) that have no children.
+///
+/// One range of the closure, and for each row in it one probe for a child.
+fn query_leaf_descendants(
+    conn: &Connection,
+    system_url: &str,
+    system_id: &str,
+    root_code: &str,
+) -> Result<Vec<ExpansionContains>, HtsError> {
+    ensure_closure_usable(conn, system_id)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT c.code, c.display
+             FROM   concept_closure cc
+             JOIN   concepts c ON c.system_id = ?1 AND c.code = cc.descendant_code
+             WHERE  cc.system_id = ?1
+               AND  cc.ancestor_code = ?2
+               AND  cc.descendant_code != ?2
+               AND  NOT EXISTS (
+                        SELECT 1 FROM concept_hierarchy h
+                        WHERE  h.system_id = ?1
+                          AND  h.parent_code = cc.descendant_code
+                          AND  h.child_code != cc.descendant_code
+                    )",
+        )
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    let rows = stmt
+        .query_map([system_id, root_code], |r| {
             Ok(ExpansionContains {
                 system: system_url.to_owned(),
                 version: None,
@@ -6617,6 +6688,14 @@ fn sort_typeahead_candidates(candidates: &mut [ExpansionContains], filter: &str)
     });
 }
 
+/// Where a hit goes in the order of [`sort_typeahead_candidates`]. `query` is
+/// in lower case.
+fn typeahead_rank<'c>(query: &str, code: &'c str, display: Option<&str>) -> (i32, usize, &'c str) {
+    let display = display.unwrap_or("");
+    let score = typeahead_match_score(query.trim(), &code.to_lowercase(), &display.to_lowercase());
+    (score, display.len(), code)
+}
+
 /// Scores a hit for the query `q`, both in lower case.
 fn typeahead_match_score(q: &str, code: &str, display: &str) -> i32 {
     if q.is_empty() {
@@ -6760,7 +6839,26 @@ fn apply_compose_filters_to_candidates(
             ("concept", "is-not-a") => {
                 let codes: Vec<String> = candidates.iter().map(|c| c.code.clone()).collect();
                 let closure = batch_descendants_in_set(conn, system_id, value, true, &codes)?;
+                // No candidate below the code: either none is, or the code
+                // system does not have the code, and then nothing is
+                // selected (one lookup, in this case only).
+                if closure.is_empty() && !concept_is_stored(conn, system_id, value)? {
+                    candidates.clear();
+                }
                 candidates.retain(|c| !closure.contains(&c.code));
+            }
+            ("concept", "descendent-leaf") => {
+                if value.is_empty() {
+                    return Err(HtsError::VsInvalid(
+                        "ValueSet compose filter with op='descendent-leaf' is missing a value"
+                            .to_string(),
+                    ));
+                }
+                let leaves: HashSet<String> = query_leaf_descendants(conn, "", system_id, value)?
+                    .into_iter()
+                    .map(|c| c.code)
+                    .collect();
+                candidates.retain(|c| leaves.contains(&c.code));
             }
             (_, "=") => {
                 let codes: Vec<String> = candidates.iter().map(|c| c.code.clone()).collect();
@@ -6814,6 +6912,13 @@ fn apply_compose_filters_to_candidates(
         }
     }
     Ok(candidates)
+}
+
+/// Whether the code system `system_id` has the concept `code`.
+fn concept_is_stored(conn: &Connection, system_id: &str, code: &str) -> Result<bool, HtsError> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM concepts WHERE system_id = ?1 AND code = ?2)")
+        .and_then(|mut stmt| stmt.query_row(rusqlite::params![system_id, code], |row| row.get(0)))
+        .map_err(|e| HtsError::StorageError(e.to_string()))
 }
 
 /// Check which of `candidates` have `(property = value)` in `concept_properties`.
@@ -7045,7 +7150,7 @@ fn compose_page_fast(
     // two versions of one code apart. A compose that names more than one
     // version of a code system takes the general path, which keeps a code of
     // each version, so that a paged request lists what an unpaged one does.
-    if compose_has_multi_version_pins(compose_json) {
+    if compose_value_has_multi_version_pins(&compose) {
         return Ok(None);
     }
 
@@ -7069,11 +7174,11 @@ fn compose_page_fast(
     // Using the compose-embedded display avoids per-code DB lookups for systems
     // not in the DB (e.g. VSAC ValueSets with RxNorm codes) and also enables
     // filter matching against embedded display names.
-    let mut all_triples: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut all_triples: Vec<(&str, &str, Option<&str>)> = Vec::new();
     let mut listed = HashSet::new();
     for inc in includes {
         let system_url = match inc["system"].as_str() {
-            Some(s) if !s.is_empty() => s.to_owned(),
+            Some(s) if !s.is_empty() => s,
             _ => continue,
         };
         if let Some(concepts) = inc["concept"].as_array() {
@@ -7083,39 +7188,35 @@ fn compose_page_fast(
                     if !listed.insert((inc["system"].as_str(), version, code)) {
                         continue;
                     }
-                    let display = c["display"].as_str().map(|s| s.to_owned());
-                    all_triples.push((system_url.clone(), code.to_owned(), display));
+                    all_triples.push((system_url, code, c["display"].as_str()));
                 }
             }
         }
-    }
-
-    // A code listed by two includes is in the expansion once. (One version
-    // per code system here: see the check above.)
-    {
-        let mut seen: HashSet<(String, String)> = HashSet::with_capacity(all_triples.len());
-        all_triples.retain(|(sys, code, _)| seen.insert((sys.clone(), code.clone())));
     }
 
     // Apply exclusions (purely code-based).
     let excludes = compose["exclude"].as_array();
     if let Some(excl) = excludes {
         if !excl.is_empty() {
-            let mut exclude_set: HashSet<(String, String)> = HashSet::new();
+            let mut exclude_set: HashSet<(&str, &str)> = HashSet::new();
             for exc in excl {
-                let sys = exc["system"].as_str().unwrap_or("").to_owned();
+                let sys = exc["system"].as_str().unwrap_or("");
                 if let Some(concepts) = exc["concept"].as_array() {
                     for c in concepts {
                         if let Some(code) = c["code"].as_str() {
-                            exclude_set.insert((sys.clone(), code.to_owned()));
+                            exclude_set.insert((sys, code));
                         }
                     }
                 }
             }
-            all_triples
-                .retain(|(sys, code, _)| !exclude_set.contains(&(sys.clone(), code.clone())));
+            all_triples.retain(|(sys, code, _)| !exclude_set.contains(&(*sys, *code)));
         }
     }
+
+    // Each code once, the first one, as in the full expansion.
+    // (One version per code system here: see the check above.)
+    let mut seen = HashSet::with_capacity(all_triples.len());
+    all_triples.retain(|(sys, code, _)| seen.insert((*sys, *code)));
 
     // Apply text filter against compose-embedded code and display — pure in-memory,
     // no DB required.  This makes filtered requests on large extensional ValueSets
@@ -7125,17 +7226,16 @@ fn compose_page_fast(
         let lower = f.to_lowercase();
         all_triples.retain(|(_, code, display)| {
             code.to_lowercase().contains(&lower)
-                || display
-                    .as_deref()
-                    .map(|d| d.to_lowercase().contains(&lower))
-                    .unwrap_or(false)
+                || display.is_some_and(|d| d.to_lowercase().contains(&lower))
         });
+        // Ranked, as the pages cut from the stored expansion are.
+        all_triples.sort_by_cached_key(|&(_, code, display)| typeahead_rank(&lower, code, display));
     }
 
     let total = all_triples.len() as u32;
 
     // Paginate: take only the slice we need.
-    let page_triples: Vec<(String, String, Option<String>)> =
+    let page_triples: Vec<(&str, &str, Option<&str>)> =
         all_triples.into_iter().skip(offset).take(limit).collect();
 
     if page_triples.is_empty() {
@@ -7145,14 +7245,14 @@ fn compose_page_fast(
     // Use compose-embedded display; fall back to DB lookup only when the
     // embedded display is absent (rare — VSAC always includes display names).
     let mut result = Vec::with_capacity(page_triples.len());
-    let mut system_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut system_cache: HashMap<&str, Option<String>> = HashMap::new();
 
-    for (system_url, code, embedded_display) in &page_triples {
-        let display = if embedded_display.is_some() {
-            embedded_display.clone()
+    for (system_url, code, embedded_display) in page_triples {
+        let display = if let Some(display) = embedded_display {
+            Some(display.to_owned())
         } else {
             let system_id: Option<String> = system_cache
-                .entry(system_url.clone())
+                .entry(system_url)
                 .or_insert_with(|| resolve_system_id_cached(conn, system_url).ok().flatten())
                 .clone();
 
@@ -7171,9 +7271,9 @@ fn compose_page_fast(
         };
 
         result.push(ExpansionContains {
-            system: system_url.clone(),
+            system: system_url.to_owned(),
             version: None,
-            code: code.clone(),
+            code: code.to_owned(),
             display,
             is_abstract: None,
 
@@ -7395,6 +7495,7 @@ fn bfs_isa_page(
     limit: usize,
     filter_lower: Option<&str>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
+    ensure_closure_usable(conn, system_id)?;
     let sql_limit = limit as i64;
     let sql_offset = offset as i64;
     // 1 = include root (is-a), 0 = exclude (descendent-of)
@@ -8311,20 +8412,6 @@ fn compose_has_multi_version_pins(compose_json: Option<&str>) -> bool {
     }
 }
 
-/// Whether `codes` lists one code of a code system more than once, which it
-/// only does when the entries differ in code system version.
-///
-/// [`compose_has_multi_version_pins`] sees the versions a compose names
-/// itself; the versions can also come from the value sets it imports, and
-/// then only the result shows them. The caches keyed on `(system, code)`
-/// cannot hold such a result, so it is not written to them.
-fn holds_a_code_in_two_versions(codes: &[ExpansionContains]) -> bool {
-    let mut seen: HashSet<(&str, &str)> = HashSet::with_capacity(codes.len());
-    codes
-        .iter()
-        .any(|c| !seen.insert((c.system.as_str(), c.code.as_str())))
-}
-
 /// [`compose_has_multi_version_pins`] for a parsed compose.
 fn compose_value_has_multi_version_pins(compose: &serde_json::Value) -> bool {
     let mut by_system: std::collections::HashMap<String, std::collections::HashSet<String>> =
@@ -8917,10 +9004,14 @@ fn finish_validate_code_response(
     cs_version_for_msg: Option<&str>,
     req_version_hint: Option<&str>,
     lenient_display: bool,
-    cs_is_fragment: bool,
+    // `CodeSystem.content` of the code system the code was looked for in;
+    // `None` when that code system is not stored.
+    cs_content: Option<&str>,
     cs_display_lookup: Option<&str>,
     normalized_code: Option<&str>,
 ) -> Result<ValidateCodeResponse, HtsError> {
+    let cs_is_fragment = cs_content == Some("fragment");
+    let cs_is_stored = cs_content.is_some();
     // When the caller pinned an exact version (req_version_hint) and the
     // code wasn't found, the IG fixtures qualify the code as
     // `system|version#code` so it's clear *which* version's view was checked.
@@ -9027,13 +9118,22 @@ fn finish_validate_code_response(
             // is itself unknown — the operations layer already adds a
             // `not-found` / `not-found` issue for that case, and double-emitting
             // would inflate the issue count.
-            if code_unknown_in_cs && cs_version_for_msg.is_some() {
+            //
+            // A code system stored without a version is as much loaded as
+            // one with: the issue then names no version (#4131).
+            if code_unknown_in_cs && (cs_version_for_msg.is_some() || cs_is_stored) {
                 if let Some(sys) = system_for_msg {
-                    let cs_text = match cs_version_for_msg {
-                        Some(v) => {
-                            format!("Unknown code '{code}' in the CodeSystem '{sys}' version '{v}'")
-                        }
-                        None => format!("Unknown code '{code}' in the CodeSystem '{sys}'"),
+                    let (cs_text, message_id) = match cs_version_for_msg {
+                        Some(v) => (
+                            format!(
+                                "Unknown code '{code}' in the CodeSystem '{sys}' version '{v}'"
+                            ),
+                            "Unknown_Code_in_Version",
+                        ),
+                        None => (
+                            format!("Unknown code '{code}' in the CodeSystem '{sys}'"),
+                            "Unknown_Code_in",
+                        ),
                     };
                     issues.push(crate::types::ValidationIssue {
                         severity: "error".into(),
@@ -9042,7 +9142,7 @@ fn finish_validate_code_response(
                         text: cs_text,
                         expression: Some("Coding.code".into()),
                         location: None,
-                        message_id: Some("Unknown_Code_in_Version".into()),
+                        message_id: Some(message_id.into()),
                     });
                 }
             }
@@ -9405,6 +9505,7 @@ fn validate_fhir_vs_as_written(
             }))
         }
         FhirVsPattern::IsA(root_code) => {
+            ensure_closure_usable(conn, &system_id)?;
             // O(1) closure lookup: is root_code an ancestor-or-self of code?
             let is_member: bool = with_closure(
                 conn,
@@ -9468,20 +9569,6 @@ const IMPLICIT_INDEX_MAX_CONCEPTS: i64 = 500_000;
 /// is dropped; the request that asked for it has already been answered and a
 /// later one asks again.
 const IMPLICIT_FILL_QUEUE_DEPTH: usize = 64;
-
-/// Hex SHA-256 of an inline compose body, used in the keys of the caches that
-/// hold its expansion. The key is all that identifies a cached expansion, so
-/// the hash must not let a caller craft a second body with the same key.
-fn compose_cache_hash(data: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
-    let digest = Sha256::digest(data);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
 
 fn storage_err(e: rusqlite::Error) -> HtsError {
     HtsError::StorageError(e.to_string())
@@ -9678,6 +9765,9 @@ fn resolve_implicit_vs(
     };
     let system_id = resolve_system_id_cached(conn, &cs_url)?
         .ok_or_else(|| HtsError::NotFound(format!("CodeSystem not found: {cs_url}")))?;
+    if matches!(pattern, FhirVsPattern::IsA(_)) {
+        ensure_closure_usable(conn, &system_id)?;
+    }
     Ok((cs_url, system_id, pattern))
 }
 
@@ -10536,7 +10626,10 @@ fn implicit_cache_count(
     Ok(n as u32)
 }
 
-/// Return a paginated page of cached entries for an implicit VS URL.
+/// Return a paginated page of cached entries for an inline compose.
+///
+/// Without a filter the rows come in the order they were written, which is
+/// the order of the computed expansion and of the in-memory index.
 ///
 /// When `filter_lower` is ≥ 3 characters the FTS5 trigram index is used;
 /// shorter filters fall back to a LIKE scan; no filter queries the plain cache.
@@ -10630,7 +10723,7 @@ fn implicit_cache_page(
                     "SELECT system_url, code, display
                      FROM implicit_expansion_cache
                      WHERE url = ?1
-                     ORDER BY system_url, code
+                     ORDER BY rowid
                      LIMIT ?2 OFFSET ?3",
                 )
                 .map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -10965,7 +11058,7 @@ pub(crate) fn prebuild_inline_compose_index(conn: &Connection, index: &super::In
             "SELECT system_url, code, display \
              FROM implicit_expansion_cache \
              WHERE url = ?1 \
-             ORDER BY system_url, code",
+             ORDER BY rowid",
         );
         let mut stmt = match entries_result {
             Ok(s) => s,
@@ -11060,7 +11153,7 @@ fn plain_fts_cache_key<'a>(
     systems.sort_unstable();
     systems.dedup();
     let systems = serde_json::json!(systems).to_string();
-    format!("plain-fts:{}", compose_cache_hash(systems.as_bytes()))
+    format!("plain-fts:{}", sha256_hex(systems.as_bytes()))
 }
 
 /// The stored ones of the systems that `includes` name.
@@ -11341,29 +11434,6 @@ mod tests {
         ask("http://example.org/cs");
         assert_eq!(lens(&backend), [1; 7], "a request that is awaited does");
         with_immediate_txn(&conn, |_| Ok(())).expect("a fill runs again");
-    }
-
-    #[test]
-    fn truncate_url_for_probe_is_char_safe() {
-        // Short and exactly-80-char inputs pass through unchanged.
-        assert_eq!(truncate_url_for_probe("http://x/vs"), "http://x/vs");
-        let exactly_80 = "a".repeat(80);
-        assert_eq!(truncate_url_for_probe(&exactly_80), exactly_80);
-
-        // Longer input is truncated to 80 chars with an ellipsis.
-        let long = "a".repeat(81);
-        assert_eq!(
-            truncate_url_for_probe(&long),
-            format!("{}…", "a".repeat(80))
-        );
-
-        // A multibyte character straddling byte 80: the old `&u[..80]` byte slice
-        // panicked here; the char-based truncation keeps 80 chars safely.
-        let multibyte = "€".repeat(100); // 3 bytes each → byte 80 falls mid-char
-        assert_eq!(
-            truncate_url_for_probe(&multibyte),
-            format!("{}…", "€".repeat(80))
-        );
     }
 
     fn ctx() -> TenantContext {
@@ -11668,8 +11738,8 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            matches!(err, HtsError::TooCostly(_)),
-            "expected TooCostly, got: {err:?}"
+            matches!(err, HtsError::ExpansionTooCostly(_)),
+            "expected ExpansionTooCostly, got: {err:?}"
         );
     }
 
@@ -12207,6 +12277,225 @@ mod tests {
 
     // ── hierarchical expansion ────────────────────────────────────────────────
 
+    /// The first page of a stored ValueSet is cut from the computed expansion
+    /// and the next ones from the stored rows: one order, no code twice.
+    #[tokio::test]
+    async fn the_pages_of_a_stored_value_set_share_one_order() {
+        let b = backend();
+        let include = serde_json::json!({"system": "http://x/cs"});
+        let bundle = serde_json::json!({"resourceType": "Bundle", "type": "collection", "entry": [
+            {"resource": {"resourceType": "CodeSystem", "url": "http://x/cs", "status": "active",
+                "content": "complete", "concept": [{"code": "z"}, {"code": "a"}, {"code": "m"}]}},
+            {"resource": {"resourceType": "ValueSet", "url": "http://x/vs", "status": "active",
+                "compose": {"include": [include, include]}}}
+        ]});
+        b.import_bundle(&ctx(), bundle.to_string().as_bytes())
+            .await
+            .unwrap();
+        let mut codes = Vec::new();
+        for offset in 0..4 {
+            let page = b
+                .expand(
+                    &ctx(),
+                    ExpandRequest {
+                        url: Some("http://x/vs".into()),
+                        count: Some(1),
+                        offset: Some(offset),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.total, Some(3), "offset {offset}");
+            codes.extend(page.contains.into_iter().map(|c| c.code));
+        }
+        assert_eq!(codes, ["z", "a", "m"]);
+    }
+
+    /// The pages of one inline compose come from the computed expansion, the
+    /// in-memory index, the persisted rows, or the index a restart rebuilds
+    /// from those rows: one order everywhere, no code twice.
+    #[tokio::test]
+    async fn the_pages_of_an_inline_compose_share_one_order() {
+        async fn expand_inline(
+            b: &SqliteTerminologyBackend,
+            compose: &serde_json::Value,
+            page: Option<u32>,
+        ) -> Vec<(String, String)> {
+            b.expand(
+                &ctx(),
+                ExpandRequest {
+                    value_set: Some(
+                        serde_json::json!({"resourceType": "ValueSet", "compose": compose}),
+                    ),
+                    count: page.map(|_| 1),
+                    offset: page,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .contains
+            .into_iter()
+            .map(|c| (c.system, c.code))
+            .collect()
+        }
+        fn forget_rows(b: &SqliteTerminologyBackend) {
+            b.pool()
+                .get()
+                .unwrap()
+                .execute_batch(
+                    "DELETE FROM implicit_expansion_cache; \
+                     DELETE FROM implicit_expansion_cache_keys;",
+                )
+                .unwrap();
+        }
+
+        let b = backend();
+        let bundle = serde_json::json!({"resourceType": "Bundle", "type": "collection", "entry": [
+            {"resource": {"resourceType": "CodeSystem", "url": "http://x/b", "status": "active",
+                "content": "complete", "concept": [
+                    {"code": "z", "concept": [{"code": "y"}, {"code": "a"}, {"code": "m"}]},
+                    {"code": "c"}]}},
+            {"resource": {"resourceType": "CodeSystem", "url": "http://x/a", "status": "active",
+                "content": "complete", "concept": [
+                    {"code": "z", "concept": [{"code": "k"}, {"code": "a"}]}]}}
+        ]});
+        b.import_bundle(&ctx(), bundle.to_string().as_bytes())
+            .await
+            .unwrap();
+
+        let whole = |system: &str| serde_json::json!({"system": system});
+        let tree = |system: &str, op: &str, code: &str| {
+            serde_json::json!({"system": system,
+                "filter": [{"property": "concept", "op": op, "value": code}]})
+        };
+        let cases = [
+            ("whole system", vec![whole("http://x/b")], 5),
+            (
+                "the same system twice",
+                vec![whole("http://x/b"), whole("http://x/b")],
+                5,
+            ),
+            (
+                "two systems",
+                vec![whole("http://x/b"), whole("http://x/a")],
+                8,
+            ),
+            ("one subtree", vec![tree("http://x/b", "is-a", "z")], 4),
+            (
+                "two subtrees",
+                vec![
+                    tree("http://x/b", "descendent-of", "z"),
+                    tree("http://x/b", "is-a", "z"),
+                ],
+                4,
+            ),
+            (
+                "subtrees of two systems",
+                vec![
+                    tree("http://x/b", "is-a", "z"),
+                    tree("http://x/a", "is-a", "z"),
+                ],
+                7,
+            ),
+            (
+                "a subtree and the ancestors of a code",
+                vec![
+                    tree("http://x/b", "is-a", "a"),
+                    tree("http://x/b", "generalizes", "y"),
+                ],
+                3,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, include, total) in cases {
+            let compose = serde_json::json!({ "include": include });
+            forget_rows(&b);
+            b.inline_compose_index.clear();
+            let mut walks = Vec::new();
+            for source in [
+                "nothing cached",
+                "after the first walk",
+                "index evicted",
+                "restarted",
+                "after a full expansion",
+                "index evicted after a full expansion",
+                "restarted after a full expansion",
+            ] {
+                match source {
+                    "index evicted" | "index evicted after a full expansion" => {
+                        b.inline_compose_index.clear();
+                    }
+                    "restarted" | "restarted after a full expansion" => {
+                        b.inline_compose_index.clear();
+                        prebuild_inline_compose_index(
+                            &b.pool().get().unwrap(),
+                            &b.inline_compose_index,
+                        );
+                    }
+                    "after a full expansion" => {
+                        forget_rows(&b);
+                        b.inline_compose_index.clear();
+                        walks.push(("full", expand_inline(&b, &compose, None).await));
+                    }
+                    _ => {}
+                }
+                let mut codes = Vec::new();
+                for offset in 0..total + 2 {
+                    codes.extend(expand_inline(&b, &compose, Some(offset)).await);
+                    if source.starts_with("index evicted") {
+                        b.inline_compose_index.clear();
+                    }
+                }
+                walks.push((source, codes));
+            }
+            let first = walks[0].1.clone();
+            for (source, codes) in walks {
+                if codes != first || codes.len() != total as usize {
+                    wrong.push(format!("{name}, {source}: {codes:?}, first {first:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The caches keep one entry per system and code, so a compose that pins
+    /// two versions of one system is computed again on every request.
+    #[tokio::test]
+    async fn an_inline_compose_of_two_versions_keeps_both_when_repeated() {
+        let b = backend();
+        for version in ["1", "2"] {
+            let bundle = serde_json::json!({"resourceType": "Bundle", "type": "collection",
+                "entry": [{"resource": {"resourceType": "CodeSystem", "id": format!("v{version}"),
+                    "url": "http://x/cs", "version": version, "status": "active",
+                    "content": "complete", "concept": [{"code": "a", "display": version}]}}]});
+            b.import_bundle(&ctx(), bundle.to_string().as_bytes())
+                .await
+                .unwrap();
+        }
+        let value_set = serde_json::json!({"resourceType": "ValueSet", "compose": {"include": [
+            {"system": "http://x/cs", "version": "1"}, {"system": "http://x/cs", "version": "2"}]}});
+        for attempt in 0..2 {
+            let answer = b
+                .expand(
+                    &ctx(),
+                    ExpandRequest {
+                        value_set: Some(value_set.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let displays: Vec<_> = answer.contains.iter().map(|c| c.display.clone()).collect();
+            assert_eq!(
+                displays,
+                [Some("1".into()), Some("2".into())],
+                "attempt {attempt}"
+            );
+        }
+    }
+
     /// Bundle with a CodeSystem that has a 2-level hierarchy (parent → child1, child2).
     fn bundle_with_hierarchy() -> &'static str {
         r#"{
@@ -12316,7 +12605,7 @@ mod tests {
         };
 
         let err = b.expand(&ctx(), request(Some(true))).await.unwrap_err();
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err}");
 
         let flat = b.expand(&ctx(), request(None)).await.unwrap();
         assert_eq!(flat.total, Some(400));
@@ -12641,7 +12930,7 @@ mod tests {
 
         // Four concepts, limit two, no page size: refused.
         let err = b.expand(&ctx(), request(None)).await.unwrap_err();
-        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err}");
 
         // The limit applies to what the filter leaves, as it always has.
         let resp = b.expand(&ctx(), request(Some("child"))).await.unwrap();
@@ -12838,12 +13127,12 @@ mod tests {
     #[test]
     fn compose_cache_keys_use_sha_256() {
         assert_eq!(
-            compose_cache_hash(b"abc"),
+            sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         // Longer than any key under the superseded 64-bit hash, which is how
         // startup tells the two apart.
-        assert!(format!("inline-compose:{}", compose_cache_hash(b"")).len() >= 79);
+        assert!(format!("inline-compose:{}", sha256_hex(b"")).len() >= 79);
     }
 
     #[tokio::test]
@@ -13616,7 +13905,10 @@ mod tests {
                 "{compose}"
             );
             let err = compose_within(&b, compose.clone(), reads - 1).unwrap_err();
-            assert!(matches!(err, HtsError::TooCostly(_)), "{compose}: {err:?}");
+            assert!(
+                matches!(err, HtsError::ExpansionTooCostly(_)),
+                "{compose}: {err:?}"
+            );
         }
     }
 
@@ -13659,7 +13951,7 @@ mod tests {
             );
             let err = compose_within(&b, compose.clone(), reads - 1).map(|_| ());
             assert!(
-                reads == 1 || matches!(err, Err(HtsError::TooCostly(_))),
+                reads == 1 || matches!(err, Err(HtsError::ExpansionTooCostly(_))),
                 "{compose}: {err:?}"
             );
         }
@@ -13733,8 +14025,14 @@ mod tests {
         assert_eq!(filtered(&RowBudget::new(4)).unwrap().codes.len(), 1);
 
         budget.charge(2).unwrap();
-        assert!(matches!(page(&budget), Err(HtsError::TooCostly(_))));
-        assert!(matches!(filtered(&budget), Err(HtsError::TooCostly(_))));
+        assert!(matches!(
+            page(&budget),
+            Err(HtsError::ExpansionTooCostly(_))
+        ));
+        assert!(matches!(
+            filtered(&budget),
+            Err(HtsError::ExpansionTooCostly(_))
+        ));
     }
 
     /// Multi-include with AND semantics within each include (EX06 AND pattern).
@@ -14401,13 +14699,13 @@ mod tests {
         let mut concepts = vec![regex_test_concept("aa"), regex_test_concept(&long)];
         assert!(matches!(
             retain_regex_code_matches(&mut concepts, &regex),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
 
         let values = vec![("c1".to_owned(), "aa".to_owned()), ("c2".to_owned(), long)];
         assert!(matches!(
             codes_with_regex_value_match(values, &regex),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::ExpansionTooCostly(_))
         ));
     }
 
@@ -15183,9 +15481,9 @@ mod tests {
             ]
         });
 
-        // Returns Ok rather than hanging. The non-cyclic include still
-        // resolves so the response is non-empty.
-        let resp = b
+        // Refused rather than hanging, with the references in the order
+        // they were followed.
+        let err = b
             .expand(
                 &ctx(),
                 ExpandRequest {
@@ -15194,15 +15492,14 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap_err();
 
-        let codes: Vec<&str> = resp.contains.iter().map(|c| c.code.as_str()).collect();
-        assert!(codes.contains(&"code1"));
-        assert!(
-            resp.warnings.iter().any(|w| w.contains("Cyclic")),
-            "expected a vs-invalid cycle warning, got {:?}",
-            resp.warnings
-        );
+        match err {
+            HtsError::CyclicValueSet(message) => {
+                assert!(message.contains("#a, #b, #a"), "{message}");
+            }
+            other => panic!("expected a circular reference, got {other:?}"),
+        }
     }
 
     /// `compose.exclude[].valueSet[]` intersected with explicit codes —
@@ -15404,7 +15701,7 @@ mod tests {
         let count = || hits_if_fewer(&conn, "sys1", "c1", &fts5_quote("all"), &budget);
         assert_eq!(count().unwrap(), None);
         assert_eq!(count().unwrap(), None);
-        assert!(matches!(count(), Err(HtsError::TooCostly(_))));
+        assert!(matches!(count(), Err(HtsError::ExpansionTooCostly(_))));
     }
 
     /// Keeping the best matches while reading gives what sorting them all does.
@@ -15507,7 +15804,7 @@ mod tests {
         assert_eq!((found.codes.len(), found.cut), (5_200, false));
         let budget = RowBudget::new(5_199);
         let refused = find(all(5_199), &budget);
-        assert!(matches!(refused, Err(HtsError::TooCostly(_))));
+        assert!(matches!(refused, Err(HtsError::ExpansionTooCostly(_))));
         // The first lookup for a flat expansion is bounded, and says so.
         let found = find(TextMatchLimit::Unpaged, &budget).unwrap();
         assert_eq!((found.codes.len(), found.cut), (5_000, true));
