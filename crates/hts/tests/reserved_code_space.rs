@@ -1178,6 +1178,157 @@ async fn assert_matched_codes_contract(app: App) {
     assert_eq!(entries(&response), ["A1 Code A1"], "{response}");
 }
 
+// ── Two versions of a code system, one of which reserves the space ──────────
+
+/// Version 1 reserves `X.+`, version 2 defines `X1`. A value set that lists
+/// `X1` and `A1` of each holds four codes: the defined `X1` of version 2 is
+/// not the reserved `X1` of version 1.
+async fn assert_two_versions_contract(app: App) {
+    let names = Canonicals::new();
+    let system = names.url("mv");
+    let mut first = code_system(&system);
+    first["version"] = json!("1");
+    first["concept"] = json!([{"code": "A1", "display": "A1 v1"}]);
+    let mut second = code_system(&system);
+    second["version"] = json!("2");
+    second.as_object_mut().unwrap().remove("extension");
+    second["concept"] = json!([
+        {"code": "A1", "display": "A1 v2"},
+        {"code": "X1", "display": "Defined X1 v2"}
+    ]);
+    app.import(bundle(vec![first, second])).await;
+    let compose = json!({"include": [
+        {"system": system, "version": "1", "concept": [{"code": "X1"}, {"code": "A1"}]},
+        {"system": system, "version": "2", "concept": [{"code": "X1"}, {"code": "A1"}]}
+    ]});
+    // `code display|version` in the order of the answer.
+    let listed = |response: &Value, versions: bool| -> Vec<String> {
+        response["expansion"]["contains"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                let text = |name: &str| entry[name].as_str().unwrap_or_default().to_string();
+                if versions {
+                    format!("{} {}|{}", text("code"), text("display"), text("version"))
+                } else {
+                    format!("{} {}", text("code"), text("display"))
+                }
+            })
+            .collect()
+    };
+    let sorted = |mut entries: Vec<String>| {
+        entries.sort();
+        entries
+    };
+    let all = [
+        "A1 A1 v1|1",
+        "A1 A1 v2|2",
+        "X1 Defined X1 v2|2",
+        "X1 User-assigned|1",
+    ];
+    let with_x = ["X1 Defined X1 v2|2", "X1 User-assigned|1"];
+
+    // Each form is asked for with a value set of its own, so that the first
+    // request for it is the one under test.
+    let mut made = 0;
+    let mut source = |stored: bool| -> (Vec<Value>, Option<Value>) {
+        made += 1;
+        let url = names.url(&format!("vs-mv-{made}"));
+        if stored {
+            (
+                vec![json!({"name": "url", "valueUri": url})],
+                Some(value_set(&url, compose.clone())),
+            )
+        } else {
+            (
+                vec![json!({"name": "valueSet", "resource": {
+                    "resourceType": "ValueSet", "url": url, "status": "active",
+                    "compose": compose.clone()}})],
+                None,
+            )
+        }
+    };
+    for stored in [true, false] {
+        for (filter, expected) in [(None, &all[..]), (Some("X"), &with_x[..])] {
+            let what = format!("stored {stored}, filter {filter:?}");
+            let mut fresh = async || {
+                let (mut entries, resource) = source(stored);
+                if let Some(resource) = resource {
+                    app.import(bundle(vec![resource])).await;
+                }
+                if let Some(text) = filter {
+                    entries.push(json!({"name": "filter", "valueString": text}));
+                }
+                entries
+            };
+            let ask = |mut entries: Vec<Value>, paging: Option<(usize, usize)>| {
+                if let Some((offset, count)) = paging {
+                    entries.push(json!({"name": "offset", "valueInteger": offset}));
+                    entries.push(json!({"name": "count", "valueInteger": count}));
+                }
+                app.post_ok("/ValueSet/$expand", parameters(json!(entries)))
+            };
+
+            // The whole expansion, as the first request.
+            let whole_source = fresh().await;
+            let whole = ask(whole_source.clone(), None).await;
+            assert_eq!(sorted(listed(&whole, true)), expected, "{what}: {whole}");
+            assert_eq!(whole["expansion"]["total"], expected.len(), "{what}");
+            let order = listed(&whole, false);
+            assert_eq!(order.last().unwrap(), "X1 User-assigned", "{what}: {whole}");
+
+            // One page that holds all of it, as the first request.
+            let response = ask(fresh().await, Some((0, 10))).await;
+            assert_eq!(
+                sorted(listed(&response, true)),
+                expected,
+                "{what}: {response}"
+            );
+            assert_eq!(
+                listed(&response, false).last(),
+                order.last(),
+                "{what}: {response}"
+            );
+            assert_eq!(response["expansion"]["total"], expected.len(), "{what}");
+
+            // Pages of one, two and three, the first of them the first
+            // request; then the same pages of the value set expanded above.
+            for size in 1..=3usize {
+                for entries in [fresh().await, whole_source.clone()] {
+                    let mut paged: Vec<String> = Vec::new();
+                    for offset in (0..expected.len() + size).step_by(size) {
+                        let response = ask(entries.clone(), Some((offset, size))).await;
+                        assert_eq!(
+                            response["expansion"]["total"],
+                            expected.len(),
+                            "{what}, pages of {size}, offset {offset}: {response}"
+                        );
+                        let found = listed(&response, false);
+                        let left = expected.len().saturating_sub(offset).min(size);
+                        assert_eq!(
+                            found.len(),
+                            left,
+                            "{what}, pages of {size}, offset {offset}: {response}"
+                        );
+                        paged.extend(found);
+                    }
+                    // The codes the code systems define come first, in the
+                    // order of the store's route (which is not the same for
+                    // every route when two versions are expanded); the
+                    // reserved code follows them.
+                    assert_eq!(paged.last(), order.last(), "{what}, pages of {size}");
+                    assert_eq!(
+                        sorted(paged),
+                        sorted(order.clone()),
+                        "{what}, pages of {size}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 // ── The codings of a CodeableConcept, in any order ──────────────────────────
 
 async fn assert_codeable_concept_order_contract(app: App) {
@@ -1525,6 +1676,11 @@ mod sqlite {
     }
 
     #[tokio::test]
+    async fn two_versions() {
+        assert_two_versions_contract(app()).await;
+    }
+
+    #[tokio::test]
     async fn unknown_code_version() {
         assert_unknown_code_version_contract(app()).await;
     }
@@ -1591,6 +1747,11 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn matched_codes() {
         assert_matched_codes_contract(app().await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_versions() {
+        assert_two_versions_contract(app().await).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
