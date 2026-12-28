@@ -506,6 +506,10 @@ pub struct SqliteTerminologyBackend {
     /// [`crate::backends::supplement_filters`].
     pub(crate) property_supplements_cache:
         Arc<RwLock<Option<crate::backends::supplement_filters::SharedPropertySupplements>>>,
+    /// The reserved code spaces of the stored code systems
+    /// (`CodeSystemOperations::reserved_code_spaces`), per version.
+    pub(crate) reserved_code_spaces_cache:
+        Arc<crate::backends::reserved_code_spaces::ReservedCodeSpaceCache>,
 }
 
 impl SqliteTerminologyBackend {
@@ -746,6 +750,7 @@ impl SqliteTerminologyBackend {
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
             property_supplements_cache: Arc::new(RwLock::new(None)),
+            reserved_code_spaces_cache: Arc::default(),
         })
     }
 
@@ -921,6 +926,7 @@ impl SqliteTerminologyBackend {
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
             property_supplements_cache: Arc::new(RwLock::new(None)),
+            reserved_code_spaces_cache: Arc::default(),
         })
     }
 
@@ -1183,6 +1189,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
             refused_index,
             global_supplements_cache,
             property_supplements_cache,
+            reserved_code_spaces_cache,
         } = self;
         store_generation.fetch_add(1, Ordering::SeqCst);
 
@@ -1224,6 +1231,7 @@ impl TerminologyCaches for SqliteTerminologyBackend {
         if let Ok(mut guard) = property_supplements_cache.write() {
             *guard = None;
         }
+        reserved_code_spaces_cache.clear();
 
         // Process-global caches shared by every backend instance in this
         // process. CodeSystem writes and deletes already drop these on the

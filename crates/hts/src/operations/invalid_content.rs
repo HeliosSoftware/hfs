@@ -21,14 +21,13 @@
 //! (`codesystem-reservedCodeSpace`) is not unknown: a value set may list it.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use helios_persistence::tenant::TenantContext;
-use regex::Regex;
 use serde_json::Value;
 
-use crate::backends::regex_filter;
-use crate::traits::{CodeSystemOperations, TerminologyBackend};
-use crate::types::{ResourceSearchQuery, ValidateCodeRequest};
+use crate::traits::{CodeSystemOperations, ReservedCodeSpaces, TerminologyBackend};
+use crate::types::ValidateCodeRequest;
 
 /// Most `system|version` pairs of one ValueSet whose codes are looked up.
 pub(super) const MAX_CHECKED_SYSTEMS: usize = 16;
@@ -41,13 +40,6 @@ pub(super) const MAX_REPORTED_CODES: usize = 10;
 /// When that many have been confirmed the check ends: what it found so far
 /// is reported, and the rest of the definition is not looked at.
 pub(super) const MAX_CONFIRMED_CODES: usize = 20;
-
-/// Most reserved code spaces of one code system that are honoured; a code
-/// system with more is not checked.
-const MAX_RESERVED_CODE_SPACES: usize = 16;
-
-const RESERVED_CODE_SPACE: &str =
-    "http://hl7.org/fhir/StructureDefinition/codesystem-reservedCodeSpace";
 
 /// Where the definition refers to the code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,59 +166,28 @@ fn referenced_codes<'a>(value_set: &'a Value, only_system: Option<&str>) -> Refe
 }
 
 /// The code spaces the code system reserves for codes it does not define
-/// (`codesystem-reservedCodeSpace`), as patterns a whole code matches.
+/// (`codesystem-reservedCodeSpace`): what `$lookup`, `$validate-code` and
+/// `$expand` go by, see [`super::reserved_code_space`].
 ///
 /// A value set may list a code in one: it is a member, not an unknown code.
-/// `None` when the code system cannot be read or a pattern cannot be used,
-/// in which case nothing can be said about its codes.
+/// `None` when the code system cannot be read, or when one of its code
+/// spaces is not used (a pattern that cannot be used, more than
+/// [`crate::traits::MAX_RESERVED_CODE_SPACES`] of them), in which case
+/// nothing can be said about its codes. One statement the first time a code
+/// system version is asked about, none after that until the next write.
 async fn reserved_code_spaces<B: TerminologyBackend>(
     backend: &B,
     ctx: &TenantContext,
     system: &str,
     version: Option<&str>,
-) -> Option<Vec<Regex>> {
-    let code_system = CodeSystemOperations::search(
-        backend,
-        ctx,
-        ResourceSearchQuery {
-            url: Some(system.to_string()),
-            version: version.map(str::to_string),
-            count: Some(1),
-            ..Default::default()
-        },
-    )
-    .await
-    .ok()?
-    .pop()?;
-    reserved_code_space_patterns(&code_system)
-}
-
-fn reserved_code_space_patterns(code_system: &Value) -> Option<Vec<Regex>> {
-    let patterns: Vec<&str> = code_system
-        .get("extension")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|extension| {
-            extension.get("url").and_then(Value::as_str) == Some(RESERVED_CODE_SPACE)
-        })
-        .filter_map(|extension| {
-            extension
-                .get("extension")?
-                .as_array()?
-                .iter()
-                .find(|part| part.get("url").and_then(Value::as_str) == Some("reservedCodeSpace"))?
-                .get("valueString")?
-                .as_str()
-        })
-        .collect();
-    if patterns.len() > MAX_RESERVED_CODE_SPACES {
-        return None;
-    }
-    patterns
-        .into_iter()
-        .map(|pattern| regex_filter::compile(pattern).ok())
-        .collect()
+) -> Option<Arc<ReservedCodeSpaces>> {
+    // A code system that reserves nothing answers with no spaces; `None` is
+    // one that is not stored, which `concept_codes_present` has ruled out.
+    backend
+        .reserved_code_spaces(ctx, system, version)
+        .await
+        .ok()?
+        .filter(|spaces| spaces.complete)
 }
 
 /// The codes the definition of `value_set` refers to that their code system
@@ -283,25 +244,30 @@ pub(super) async fn unknown_codes<B: TerminologyBackend>(
         if !present.system_known || present.content.as_deref().unwrap_or("complete") != "complete" {
             continue;
         }
-        // Looked up once, when the store first lacks a code.
-        let mut reserved: Option<Vec<Regex>> = None;
-        for (reference, code) in unseen {
-            if present.present.contains(code) {
-                continue;
-            }
-            if reserved.is_none() {
-                reserved = Some(
-                    match reserved_code_spaces(backend, ctx, system, version.as_deref()).await {
-                        Some(spaces) => spaces,
-                        None => break,
-                    },
-                );
-            }
-            if reserved
-                .iter()
-                .flatten()
-                .any(|space| regex_filter::is_match(space, code).unwrap_or(true))
-            {
+        // The codes the store lacks. Whether one is in a code space the code
+        // system reserves is asked for all of them together: the code system
+        // is read once, when the store first lacks a code, and a long list is
+        // matched off the async threads and given up with the request.
+        let missing: Vec<(Reference, &str)> = unseen
+            .into_iter()
+            .filter(|(_, code)| !present.present.contains(*code))
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let Some(spaces) = reserved_code_spaces(backend, ctx, system, version.as_deref()).await
+        else {
+            continue;
+        };
+        let codes: Vec<String> = missing
+            .iter()
+            .map(|(_, code)| (*code).to_string())
+            .collect();
+        let Ok(reserved) = super::reserved_code_space::held_by(&spaces, codes).await else {
+            return found;
+        };
+        for ((reference, code), reserved) in missing.into_iter().zip(reserved) {
+            if reserved {
                 continue;
             }
             if confirmations == 0 {
@@ -374,34 +340,5 @@ mod tests {
             ]
         );
         assert!(referenced_codes(&value_set, Some("other")).is_empty());
-    }
-
-    #[test]
-    fn reserved_code_spaces_match_a_whole_code() {
-        let reserving = |patterns: &[&str]| {
-            json!({"extension": patterns.iter().map(|pattern| json!({
-                "url": RESERVED_CODE_SPACE,
-                "extension": [
-                    {"url": "reservedCodeSpace", "valueString": pattern},
-                    {"url": "description", "valueMarkdown": "reserved"}
-                ]
-            })).collect::<Vec<_>>()})
-        };
-        let spaces = reserved_code_space_patterns(&reserving(&["X.+", "Z.+"])).expect("usable");
-        let reserved = |code: &str| {
-            spaces
-                .iter()
-                .any(|space| regex_filter::is_match(space, code).unwrap())
-        };
-        assert!(reserved("X99") && reserved("Z1"));
-        assert!(!reserved("A1") && !reserved("AX9") && !reserved("X"));
-        assert_eq!(
-            reserved_code_space_patterns(&json!({})).map(|s| s.len()),
-            Some(0)
-        );
-        // A pattern that cannot be used: nothing can be said.
-        assert!(reserved_code_space_patterns(&reserving(&["X("])).is_none());
-        let many: Vec<&str> = vec!["X.+"; MAX_RESERVED_CODE_SPACES + 1];
-        assert!(reserved_code_space_patterns(&reserving(&many)).is_none());
     }
 }

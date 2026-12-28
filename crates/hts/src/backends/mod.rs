@@ -73,6 +73,9 @@ pub(crate) mod request_scope;
 
 pub(crate) mod request_rows;
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod reserved_code_spaces;
+
 pub(crate) mod resource_identity;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
