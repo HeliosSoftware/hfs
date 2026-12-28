@@ -1161,6 +1161,46 @@ async fn assert_limits_contract(app: App) {
 
 // ── is-not-a on a code system with no hierarchy ──────────────────────────────
 
+/// `version` in the answer for a bare code says which version the code is a
+/// code of: a code in a reserved code space has one, a code that is in none
+/// does not, unless the request named the version it asked about.
+async fn assert_unknown_code_version_contract(app: App) {
+    let Fixture { system, .. } = fixture(&app).await;
+    let version = || json!({"name": "version", "valueString": "1.0.0"});
+    let pin = || json!({"name": "system-version", "valueCanonical": format!("{system}|1.0.0")});
+
+    for code in ["A1", "X1"] {
+        let response = validate_cs(&app, vec![], &system, code).await;
+        assert_eq!(value(&response, "result"), true, "{code}: {response}");
+        assert_eq!(value(&response, "version"), "1.0.0", "{code}: {response}");
+    }
+
+    let response = validate_cs(&app, vec![], &system, "Y1").await;
+    assert_eq!(value(&response, "result"), false, "{response}");
+    assert_eq!(
+        issues(&response),
+        [(
+            "error".to_string(),
+            "invalid-code".to_string(),
+            "Unknown_Code_in_Version".to_string()
+        )],
+        "{response}"
+    );
+    assert!(values(&response, "version").is_empty(), "{response}");
+    assert!(
+        value(&response, "message")
+            .as_str()
+            .is_some_and(|message| message.contains("1.0.0")),
+        "the message names the version that was looked in: {response}"
+    );
+
+    for named in [version(), pin()] {
+        let response = validate_cs(&app, vec![named.clone()], &system, "Y1").await;
+        assert_eq!(value(&response, "result"), false, "{named}: {response}");
+        assert_eq!(value(&response, "version"), "1.0.0", "{named}: {response}");
+    }
+}
+
 /// `is-not-a` leaves out the code it names and what is below it. In a code
 /// system with no hierarchy nothing is below it, and the code itself is
 /// still left out. No reserved code is selected either.
@@ -1305,6 +1345,11 @@ mod sqlite {
     async fn limits() {
         assert_limits_contract(app()).await;
     }
+
+    #[tokio::test]
+    async fn unknown_code_version() {
+        assert_unknown_code_version_contract(app()).await;
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -1358,5 +1403,10 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn limits() {
         assert_limits_contract(app().await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unknown_code_version() {
+        assert_unknown_code_version_contract(app().await).await;
     }
 }

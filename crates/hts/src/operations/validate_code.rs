@@ -2934,6 +2934,9 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             no_version_path.is_none(),
             RequestPath::BareCode,
         );
+        if req_version.is_none() {
+            omit_version_of_unknown_code(&mut value);
+        }
         append_used_supplements(&mut value, &supplements);
         return Ok(value);
     }
@@ -3794,6 +3797,37 @@ async fn resolve_cs_effective_version<B: TerminologyBackend>(
     }
 
     None
+}
+
+/// Leave `version` out of the answer for a bare code the code system does not
+/// define, when the request named no version of the code system.
+///
+/// `version` says which version the code is a code of. A code that is in no
+/// version is a code of none; the version that was looked in is named in the
+/// `Unknown_Code_in_Version` message. A request that names a version (through
+/// `version`, `systemVersion` or a `system-version` pin) gets it back as the
+/// version it asked about.
+fn omit_version_of_unknown_code(value: &mut Value) {
+    let Some(parameters) = value.get_mut("parameter").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let named = |p: &Value, name: &str| p.get("name").and_then(Value::as_str) == Some(name);
+    let invalid = parameters
+        .iter()
+        .any(|p| named(p, "result") && p.get("valueBoolean") == Some(&Value::Bool(false)));
+    let unknown_code = parameters
+        .iter()
+        .filter(|p| named(p, "issues"))
+        .filter_map(|p| p.pointer("/resource/issue").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|issue| issue.get("extension").and_then(Value::as_array))
+        .flatten()
+        .any(|ext| {
+            ext.get("valueString").and_then(Value::as_str) == Some("Unknown_Code_in_Version")
+        });
+    if invalid && unknown_code {
+        parameters.retain(|p| !named(p, "version"));
+    }
 }
 
 /// Resolve a (possibly wildcard) version pattern against the set of stored
