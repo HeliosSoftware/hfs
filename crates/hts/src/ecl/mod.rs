@@ -111,6 +111,19 @@ pub fn evaluate_hierarchy(
     evaluator::evaluate(conn, system_id, &expr)
 }
 
+/// The code of an expression that is just `<< code` or `< code`, and whether it
+/// includes the code itself. `None` for any other expression, valid or not.
+#[cfg(feature = "sqlite")]
+pub fn as_subtree(ecl: &str) -> Option<(String, bool)> {
+    match parser::parse(ecl).ok()? {
+        EclExpr::Focus {
+            op: Some(op @ (ConceptOperator::DescendantOrSelf | ConceptOperator::DescendantOf)),
+            concept: FocusConcept::Id(code),
+        } => Some((code, op == ConceptOperator::DescendantOrSelf)),
+        _ => None,
+    }
+}
+
 /// The most hierarchy terms the filters of one `compose` may carry in total.
 ///
 /// [`parser::MAX_FOCUS_CONCEPTS`] bounds one expression; a compose can carry

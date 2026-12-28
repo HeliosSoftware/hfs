@@ -419,8 +419,7 @@ impl HtsError {
 
     /// The `too-costly` error for an expansion of `total` codes over `limit`.
     ///
-    /// `subject` names what was expanded (`"ValueSet expansion"`,
-    /// `"Implicit ValueSet expansion"`). The limit in force is
+    /// The limit in force is
     /// `HTS_MAX_EXPANSION_SIZE` unless the request moved it with the
     /// `X-TOO-COSTLY-THRESHOLD` header, which can raise it no further than
     /// `HTS_MAX_EXPANSION_SIZE_CEILING`, so the message names both settings.

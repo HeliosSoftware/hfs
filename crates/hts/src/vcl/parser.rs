@@ -38,6 +38,10 @@ use std::fmt;
 /// Longest accepted expression, in bytes.
 pub const MAX_EXPRESSION_LEN: usize = 64 * 1024;
 
+/// Longest accepted code system URI, `|version` included, in bytes. The
+/// translated ValueSet repeats it in every `include` and `exclude`.
+pub const MAX_SYSTEM_URI_LEN: usize = 2048;
+
 /// Deepest accepted nesting of `( … )` groups and `{ … }` lists.
 pub const MAX_NESTING_DEPTH: usize = 32;
 
@@ -395,7 +399,8 @@ fn lex(input: &str) -> Result<Vec<Tok>, VclError> {
 ///
 /// Returns a [`VclError`] with the 1-based column of the first problem:
 /// lexical errors, grammar violations, an empty expression, input longer than
-/// [`MAX_EXPRESSION_LEN`], or nesting deeper than [`MAX_NESTING_DEPTH`].
+/// [`MAX_EXPRESSION_LEN`], a code system URI longer than
+/// [`MAX_SYSTEM_URI_LEN`], or nesting deeper than [`MAX_NESTING_DEPTH`].
 pub fn parse(input: &str) -> Result<Expr, VclError> {
     if input.len() > MAX_EXPRESSION_LEN {
         return Err(VclError::new(
@@ -593,6 +598,14 @@ impl Parser {
             let Kind::Uri(raw) = t.kind else {
                 unreachable!("checked above")
             };
+            if raw.len() > MAX_SYSTEM_URI_LEN {
+                return Err(VclError::new(
+                    t.pos,
+                    format!(
+                        "code system URI exceeds the maximum length of {MAX_SYSTEM_URI_LEN} bytes"
+                    ),
+                ));
+            }
             Some(uri_ref(&raw, t.pos))
         } else {
             None
@@ -1236,6 +1249,26 @@ mod tests {
         let e = err(&long);
         assert_eq!(e.pos, MAX_EXPRESSION_LEN + 1);
         ok(&"A".repeat(MAX_EXPRESSION_LEN));
+    }
+
+    #[test]
+    fn code_system_uri_length_limit() {
+        // `len` bytes in total, 'é' being two of them.
+        let bare = |len: usize| format!("http://{}", "s".repeat(len - 7));
+        let versioned = |len: usize| format!("http://s|é{}", "1".repeat(len - 11));
+        for uri in [bare, versioned] as [fn(usize) -> String; 2] {
+            let at_limit = uri(MAX_SYSTEM_URI_LEN);
+            assert_eq!(at_limit.len(), MAX_SYSTEM_URI_LEN);
+            ok(&format!("({at_limit})A"));
+
+            let e = err(&format!("(http://t)B;({})A", uri(MAX_SYSTEM_URI_LEN + 1)));
+            assert_eq!(e.pos, 14);
+            assert!(e.message.contains("2048 bytes"), "{}", e.message);
+        }
+        // A value set reference may be an implicit VCL URL, which is long.
+        let long = bare(MAX_SYSTEM_URI_LEN + 1);
+        ok(&format!("^({long})"));
+        ok(&format!("^{long}"));
     }
 
     #[test]
