@@ -1087,37 +1087,6 @@ pub(super) fn code_system_version_is_short(ver: &str) -> bool {
     !ver.contains('.') && ver.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Pick the highest-version row that matches `pattern`.
-///
-/// Each `x` segment in the pattern is a wildcard.  Bare numeric prefixes
-/// (e.g. `"1"`) match any version starting with that segment.  Returns
-/// `None` when no candidate matches.
-pub(super) fn code_system_select_version_match(
-    candidates: &[(String, Option<String>)],
-    pattern: &str,
-) -> Option<(String, Option<String>)> {
-    let segments: Vec<&str> = pattern.split('.').collect();
-    candidates
-        .iter()
-        .filter(|(_, v)| match v {
-            Some(actual) => code_system_version_matches(actual, &segments),
-            None => false,
-        })
-        .max_by(|a, b| a.1.cmp(&b.1))
-        .cloned()
-}
-
-fn code_system_version_matches(actual: &str, pattern_segments: &[&str]) -> bool {
-    let actual_segments: Vec<&str> = actual.split('.').collect();
-    if pattern_segments.len() > actual_segments.len() {
-        return false;
-    }
-    pattern_segments
-        .iter()
-        .zip(actual_segments.iter())
-        .all(|(p, a)| *p == "x" || *p == *a)
-}
-
 // ── BundleImportBackend ────────────────────────────────────────────────────────
 
 impl TerminologyCaches for SqliteTerminologyBackend {

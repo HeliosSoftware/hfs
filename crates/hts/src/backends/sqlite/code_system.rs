@@ -2344,10 +2344,10 @@ fn resolve_code_system_uncached(
                 .iter()
                 .map(|(id, _, v)| (id.clone(), v.clone()))
                 .collect();
-            let (matched_id, _) = super::code_system_select_version_match(&id_ver, ver)
-                .ok_or_else(|| {
-                    HtsError::NotFound(format!("CodeSystem not found: {url} (version {ver})"))
-                })?;
+            let (matched_id, _) =
+                crate::backends::validate_answer::select_version_match(&id_ver, ver).ok_or_else(
+                    || HtsError::NotFound(format!("CodeSystem not found: {url} (version {ver})")),
+                )?;
             candidates
                 .into_iter()
                 .find(|(id, _, _)| id == &matched_id)

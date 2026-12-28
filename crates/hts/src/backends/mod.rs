@@ -67,6 +67,8 @@ pub(crate) fn forget_not_active_rule(response: &mut crate::types::ValidateCodeRe
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod compose_parameters;
 pub(crate) mod regex_filter;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod validate_answer;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod request_scope;
