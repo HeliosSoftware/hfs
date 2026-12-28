@@ -1680,6 +1680,12 @@ Limits, all fixed. A request that exceeds one is refused as `too-costly` (HTTP 4
 | Concept designations in all of them together | 200,000 |
 | Concept visits spent answering from them (filters, hierarchy steps, codes listed) | 2,000,000 |
 | Reads of the store made on their behalf (which versions of a supplied url it holds, reading stored value sets, expanding the stored part) | 64 |
+| Requests that supply more than 10,000 concepts, properties and designations together, answered at once | 4 |
+
+The last one is not refused as `too-costly`: a fifth such request waits up to 5 seconds for one
+of the four to finish and is then answered `503` with `Retry-After: 5` and an OperationOutcome
+`throttled`. What a request supplies is copied into memory for the time of the request (about
+as much again as reading its body takes), so the large ones are held a few at a time.
 
 The bytes are bounded by `HTS_MAX_BODY_SIZE`, the nesting depth of concepts by the JSON
 parser (127 levels of JSON, about 60 of concepts), and the size of an expansion by
