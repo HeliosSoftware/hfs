@@ -2400,6 +2400,7 @@ enum Computed<'k> {
 /// Compute an expansion from the raw `compose_json`. Entry point used by
 /// `expand` and `validate_code` callers — sets up the recursion context
 /// (depth 0, a fresh [`ExpansionWalk`]).
+#[allow(clippy::too_many_arguments)]
 async fn compute_expansion(
     client: &tokio_postgres::Client,
     compose_json: Option<&str>,
