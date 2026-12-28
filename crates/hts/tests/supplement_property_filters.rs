@@ -424,6 +424,29 @@ async fn assert_filter_contract(app: App) {
         );
     }
 
+    // A value set written in VCL is a compose like any other: its filters
+    // read the supplements the request asks for, and the global ones.
+    let vcl = |expression: String| format!("http://fhir.org/VCL?v1={expression}");
+    assert_eq!(
+        app.expand(json!([
+            {"name": "url", "valueUri": vcl(format!("({base})band=urgent"))},
+            asking
+        ]))
+        .await,
+        codes(&["c1", "c5"]),
+        "VCL, the request asks"
+    );
+    assert_eq!(
+        app.expand_url(&vcl(format!("({base})band=urgent"))).await,
+        codes(&[]),
+        "VCL, nobody asks"
+    );
+    assert_eq!(
+        app.expand_url(&vcl(format!("({base})tier=gold"))).await,
+        codes(&["c4"]),
+        "VCL, a global supplement"
+    );
+
     // A value set in the request.
     let inline = |asks: &[&str]| filtered(&vs("inline"), &base, urgent(), asks);
     assert_eq!(
@@ -523,6 +546,286 @@ async fn assert_filter_contract(app: App) {
     }
 }
 
+/// A value set cannot put a supplement in use by writing, on a filter, the
+/// note the server keeps there for itself: such a key is an unknown element.
+/// Every shape a compose arrives in, with and without a text `filter`, paged
+/// and not, on the first request and on the next.
+async fn assert_forged_marks_are_ignored(app: App) {
+    let root = format!("http://example.org/forged-marks/{}", uuid::Uuid::new_v4());
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let base = format!("{root}/base");
+    let display = [
+        ("c1", "Alpha one"),
+        ("c2", "Alpha two"),
+        ("c3", "Alpha three"),
+        ("c4", "Beta four"),
+        ("c5", "Beta five"),
+        ("c6", "Alpha six"),
+    ];
+    let kind_a = ["c1", "c5"];
+    let concept = |code: &str, text: &str, urgent: bool| {
+        let mut property = Vec::new();
+        if kind_a.contains(&code) || urgent {
+            property.push(json!({"code": "kind", "valueCode": "a"}));
+        }
+        if urgent {
+            property.push(json!({"code": "band", "valueCode": "urgent"}));
+        }
+        json!({"code": code, "display": text, "property": property})
+    };
+    // Stored, declares `band` and `kind`, and nobody asks for it.
+    let mut unasked = supplement(
+        &format!("{root}/supp"),
+        &base,
+        "band",
+        &[("c1", "urgent"), ("c3", "urgent")],
+    );
+    unasked["id"] = json!(format!("supp-{tag}"));
+    unasked["property"] =
+        json!([{"code": "band", "type": "code"}, {"code": "kind", "type": "code"}]);
+    unasked["concept"][1]["property"] = json!([
+        {"code": "band", "valueCode": "urgent"},
+        {"code": "kind", "valueCode": "a"}
+    ]);
+    app.import(json!([
+        {"resource": {
+            "resourceType": "CodeSystem", "id": format!("base-{tag}"), "url": base,
+            "version": "1.0.0", "status": "active", "content": "complete",
+            "caseSensitive": true,
+            "property": [{"code": "kind", "type": "code"}],
+            "concept": display.iter().map(|(code, text)| concept(code, text, false)).collect::<Vec<_>>()
+        }},
+        {"resource": unasked},
+        // Not a supplement at all: another code system with the same codes.
+        {"resource": {
+            "resourceType": "CodeSystem", "id": format!("other-{tag}"),
+            "url": format!("{root}/other"), "version": "0.1.0", "status": "active",
+            "content": "complete", "caseSensitive": true,
+            "property": [{"code": "kind", "type": "code"}, {"code": "band", "type": "code"}],
+            "concept": [concept("c2", "Two", true), concept("c6", "Six", true)]
+        }}
+    ]))
+    .await;
+
+    let filters: [(Value, &[&str]); 4] = [
+        (filter("band", "=", "urgent"), &[]),
+        (filter("kind", "=", "a"), &["c1", "c5"]),
+        (filter("kind", "!=", "a"), &["c2", "c3", "c4", "c6"]),
+        (filter("band", "exists", "true"), &[]),
+    ];
+    let extras: [(&str, Vec<Value>, Option<&str>); 5] = [
+        ("", vec![], None),
+        (
+            "filter",
+            vec![json!({"name": "filter", "valueString": "alpha"})],
+            Some("alpha"),
+        ),
+        (
+            "short filter",
+            vec![json!({"name": "filter", "valueString": "alp"})],
+            Some("alp"),
+        ),
+        (
+            "count",
+            vec![json!({"name": "count", "valueInteger": 5})],
+            None,
+        ),
+        (
+            "filter and count",
+            vec![
+                json!({"name": "filter", "valueString": "alpha"}),
+                json!({"name": "count", "valueInteger": 5}),
+            ],
+            Some("alpha"),
+        ),
+    ];
+    let mut number = 0;
+    for target in ["supp", "other"] {
+        // The row ids a client could guess, under the key names it could.
+        let ids = [format!("{target}-{tag}|0.1.0"), format!("{target}-{tag}")];
+        for key in ["hts-supplements", "hts-supplements-"] {
+            for (plain, selects) in &filters {
+                let mut forged = plain.clone();
+                forged[key] = ids.iter().map(|id| json!({"id": id})).collect();
+                for (what, extra, text) in &extras {
+                    let expected: Vec<String> = selects
+                        .iter()
+                        .filter(|code| {
+                            text.is_none_or(|text| {
+                                display
+                                    .iter()
+                                    .any(|(c, d)| c == *code && d.to_lowercase().contains(text))
+                            })
+                        })
+                        .map(|code| (*code).to_string())
+                        .collect();
+                    number += 1;
+                    let url = format!("{root}/vs-{number}");
+                    let value_set = filtered(&url, &base, forged.clone(), &[]);
+                    let with = |first: Value| {
+                        let mut parameter = vec![first];
+                        parameter.extend(extra.iter().cloned());
+                        Value::Array(parameter)
+                    };
+                    let case = format!("{target} {key} {plain} {what}");
+                    for turn in ["first", "again"] {
+                        assert_eq!(
+                            app.expand(with(json!({"name": "valueSet", "resource": value_set})))
+                                .await,
+                            expected,
+                            "inline, {turn}: {case}"
+                        );
+                    }
+                    let mut parameter = vec![
+                        json!({"name": "url", "valueUri": url}),
+                        json!({"name": "tx-resource", "resource": value_set}),
+                    ];
+                    parameter.extend(extra.iter().cloned());
+                    assert_eq!(
+                        app.expand(Value::Array(parameter)).await,
+                        expected,
+                        "tx-resource: {case}"
+                    );
+                    let stored_url = format!("{url}-stored");
+                    app.import(
+                        json!([{"resource": filtered(&stored_url, &base, forged.clone(), &[])}]),
+                    )
+                    .await;
+                    for turn in ["first", "again"] {
+                        assert_eq!(
+                            app.expand(with(json!({"name": "url", "valueUri": stored_url})))
+                                .await,
+                            expected,
+                            "stored, {turn}: {case}"
+                        );
+                    }
+                    assert_eq!(
+                        app.expand_url(&stored_url).await,
+                        codes(selects),
+                        "stored, in full afterwards: {case}"
+                    );
+                    if extra.is_empty() {
+                        assert_eq!(
+                            app.members(
+                                &stored_url,
+                                &base,
+                                &["c1", "c2", "c3", "c4", "c5", "c6"],
+                                &[]
+                            )
+                            .await,
+                            codes(selects),
+                            "$validate-code, stored: {case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A `regex` filter matches every value the supplements have for the
+/// property, so those values bound the work: 100,000 are read, one more is
+/// refused, whatever number of them match. The same on both stores.
+async fn assert_regex_bound_counts_values_read(app: App) {
+    let root = format!("http://example.org/regex-bound/{}", uuid::Uuid::new_v4());
+    let base = format!("{root}/base");
+    // One concept can hold many values, and the bound is on the values of
+    // all the supplements a filter reads: five supplements of 20,000 values
+    // are at the bound, a sixth with one value is over it. (One import per
+    // supplement keeps each write short.)
+    let part = |number: usize, values: usize| {
+        json!({
+            "resourceType": "CodeSystem", "url": format!("{root}/supp-{number}"),
+            "version": "0.1.0", "status": "active", "content": "supplement",
+            "supplements": base,
+            "property": [{"code": "note", "type": "string"}],
+            "concept": [{
+                "code": "c1",
+                "property": (0..values).map(|i| json!({
+                    "code": "note",
+                    "valueString": if number == 1 && i == 0 {
+                        "match".to_string()
+                    } else {
+                        format!("v{number}-{i}")
+                    }
+                })).collect::<Vec<_>>()
+            }]
+        })
+    };
+    let asks = |through: usize| -> Vec<String> {
+        (1..=through)
+            .map(|number| format!("{root}/supp-{number}"))
+            .collect()
+    };
+    let asking = |name: &str, filter: Value, through: usize| {
+        let asked = asks(through);
+        let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+        json!({"resource": filtered(&format!("{root}/{name}"), &base, filter, &asked)})
+    };
+    app.import(json!([
+        {"resource": {
+            "resourceType": "CodeSystem", "url": base, "version": "1.0.0",
+            "status": "active", "content": "complete", "caseSensitive": true,
+            "concept": [{"code": "c1", "display": "One"}, {"code": "c2", "display": "Two"}]
+        }}
+    ]))
+    .await;
+    for number in 1..=5 {
+        app.import(json!([{"resource": part(number, 20_000)}]))
+            .await;
+    }
+    app.import(json!([
+        {"resource": part(6, 1)},
+        asking("vs-at", filter("note", "regex", "mat.*"), 5),
+        asking("vs-over", filter("note", "regex", "mat.*"), 6),
+        // The other operators do not read every value.
+        asking("vs-over-equals", filter("note", "=", "match"), 6),
+        asking("vs-over-exists", filter("note", "exists", "true"), 6)
+    ]))
+    .await;
+
+    assert_eq!(
+        app.expand_url(&format!("{root}/vs-at")).await,
+        codes(&["c1"])
+    );
+    for name in ["vs-over-equals", "vs-over-exists"] {
+        assert_eq!(
+            app.expand_url(&format!("{root}/{name}")).await,
+            codes(&["c1"]),
+            "{name}"
+        );
+    }
+    for path in ["/ValueSet/$expand", "/ValueSet/$validate-code"] {
+        let (status, response) = app
+            .post(
+                path,
+                json!({"resourceType": "Parameters", "parameter": [
+                    {"name": "url", "valueUri": format!("{root}/vs-over")},
+                    {"name": "system", "valueUri": base},
+                    {"name": "code", "valueCode": "c1"}
+                ]}),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}: {response}"
+        );
+        assert_eq!(
+            response["issue"][0]["code"], "too-costly",
+            "{path}: {response}"
+        );
+        let text = response["issue"][0]["details"]["text"]
+            .as_str()
+            .or_else(|| response["issue"][0]["diagnostics"].as_str())
+            .unwrap_or_default();
+        assert!(
+            text.contains("would read more than 100000 values"),
+            "{path}: {response}"
+        );
+    }
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn supplement_property_filters_sqlite() {
@@ -535,4 +838,30 @@ async fn supplement_property_filters_postgres() {
     // A database of its own: writing a supplement that declares properties
     // drops every stored expansion of the database.
     assert_filter_contract(App::Postgres(common::TestAppPg::new_isolated().await)).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn forged_marks_are_ignored_sqlite() {
+    assert_forged_marks_are_ignored(App::Sqlite(common::TestApp::with_resource_store())).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_marks_are_ignored_postgres() {
+    assert_forged_marks_are_ignored(App::Postgres(common::TestAppPg::new_isolated().await)).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn regex_bound_counts_values_read_sqlite() {
+    assert_regex_bound_counts_values_read(App::Sqlite(common::TestApp::with_resource_store()))
+        .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn regex_bound_counts_values_read_postgres() {
+    assert_regex_bound_counts_values_read(App::Postgres(common::TestAppPg::new_isolated().await))
+        .await;
 }
