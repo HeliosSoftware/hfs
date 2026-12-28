@@ -1137,6 +1137,47 @@ async fn assert_filtered_expansion_contract(app: App) {
     }
 }
 
+// ── How many listed codes an expansion matches ──────────────────────────────
+
+/// The listed codes of a code system that reserves code spaces are matched
+/// against them, in a space or not, and an expansion matches 20,000 at most.
+/// A code system that reserves nothing has no such limit.
+async fn assert_matched_codes_contract(app: App) {
+    let Fixture { system, names, .. } = fixture(&app).await;
+    let plain = names.url("plain-cs-many");
+    let mut without = code_system(&plain);
+    without.as_object_mut().unwrap().remove("extension");
+    app.import(bundle(vec![without])).await;
+
+    // Codes in no space (`Q…`), with one reserved code and one defined code.
+    let expand = |system: &str, listed: usize| {
+        let mut concepts: Vec<Value> = vec![json!({"code": "A1"}), json!({"code": "X1"})];
+        concepts.extend((concepts.len()..listed).map(|at| json!({"code": format!("Q{at}")})));
+        app.post(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "valueSet", "resource": {
+                "resourceType": "ValueSet", "status": "active",
+                "compose": {"include": [{"system": system, "concept": concepts}]}}}])),
+        )
+    };
+
+    let (status, response) = expand(&system, 20_000).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        entries(&response),
+        ["A1 Code A1", "X1 User-assigned"],
+        "{response}"
+    );
+
+    let (status, response) = expand(&system, 20_001).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+    assert_eq!(response["issue"][0]["code"], "too-costly", "{response}");
+
+    let (status, response) = expand(&plain, 20_001).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(entries(&response), ["A1 Code A1"], "{response}");
+}
+
 // ── The codings of a CodeableConcept, in any order ──────────────────────────
 
 async fn assert_codeable_concept_order_contract(app: App) {
@@ -1479,6 +1520,11 @@ mod sqlite {
     }
 
     #[tokio::test]
+    async fn matched_codes() {
+        assert_matched_codes_contract(app()).await;
+    }
+
+    #[tokio::test]
     async fn unknown_code_version() {
         assert_unknown_code_version_contract(app()).await;
     }
@@ -1540,6 +1586,11 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn filtered_expansion() {
         assert_filtered_expansion_contract(app().await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matched_codes() {
+        assert_matched_codes_contract(app().await).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

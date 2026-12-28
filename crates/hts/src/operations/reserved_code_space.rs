@@ -60,6 +60,15 @@ pub(crate) const MAX_IMPORT_DEPTH: usize = 16;
 /// refused.
 pub(crate) const MAX_LISTED_CODES: usize = 10_000;
 
+/// The most listed codes one `$expand` matches against reserved code spaces,
+/// whether or not they are in one. Only the codes of code systems that
+/// reserve a code space count: a code is matched against nothing else.
+///
+/// This bounds the matching of an expansion by count: at about 0.6 ms for a
+/// code against the 16 most expensive spaces that can be stored (see
+/// [`crate::traits::MAX_MATCHED_CODE_LEN`]), 12 s.
+pub(crate) const MAX_MATCHED_CODES: usize = 20_000;
+
 /// Most codes in one statement that reads what the code system or the
 /// supplements say about the listed codes.
 const CODES_PER_STATEMENT: usize = 500;
@@ -1095,7 +1104,8 @@ fn matches_filter(entry: &ExpansionContains, filter: &str) -> bool {
 /// # Errors
 ///
 /// [`HtsError::TooCostly`] when the value set lists more than
-/// [`MAX_LISTED_CODES`] codes in reserved code spaces.
+/// [`MAX_LISTED_CODES`] codes in reserved code spaces, or more than
+/// [`MAX_MATCHED_CODES`] codes of code systems that reserve code spaces.
 pub(crate) async fn expansion_additions<B: TerminologyBackend>(
     backend: &B,
     ctx: &TenantContext,
@@ -1137,6 +1147,7 @@ pub(crate) async fn expansion_additions<B: TerminologyBackend>(
 
     let mut additions = ExpansionAdditions::default();
     let mut budget = MAX_LISTED_CODES;
+    let mut to_match = MAX_MATCHED_CODES;
     for ((system, version), listed, whole) in named {
         let Some(code_system) = backend
             .reserved_code_spaces(ctx, &system, version.as_deref())
@@ -1171,6 +1182,12 @@ pub(crate) async fn expansion_additions<B: TerminologyBackend>(
             .filter(|code| seen.insert(code))
             .map(str::to_string)
             .collect();
+        to_match = to_match.checked_sub(listed.len()).ok_or_else(|| {
+            HtsError::TooCostly(format!(
+                "The value set lists more than {MAX_MATCHED_CODES} codes of code systems that \
+                 reserve code spaces; expand it in parts"
+            ))
+        })?;
         let held = held_by(&code_system, listed.clone()).await?;
         let mut candidates: Vec<String> = Vec::new();
         for (code, _) in listed.into_iter().zip(held).filter(|(_, held)| *held) {
