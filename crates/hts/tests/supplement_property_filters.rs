@@ -1148,6 +1148,41 @@ async fn assert_paths_with_other_supplements_differ(app: App) {
     }
 }
 
+/// Of two stored versions of a supplement the server reads the one it
+/// prefers: one with concepts before a later one without.
+async fn assert_the_populated_version_of_a_supplement_is_read(app: App) {
+    let root = format!("http://example.org/versions/{}", uuid::Uuid::new_v4());
+    let base = format!("{root}/base");
+    let version = |name: &str, version: &str, values: &[(&str, &str)]| {
+        let mut supp = supplement(&format!("{root}/{name}"), &base, name, values);
+        supp["version"] = json!(version);
+        supp["extension"] = json!([{"url": GLOBAL, "valueBoolean": true}]);
+        json!({"resource": supp})
+    };
+    let mut entries = vec![
+        json!({"resource": {
+            "resourceType": "CodeSystem", "url": base, "version": "1.0.0",
+            "status": "active", "content": "complete", "caseSensitive": true,
+            "concept": [{"code": "c1"}, {"code": "c2"}]
+        }}),
+        version("band", "1", &[("c1", "x")]),
+        version("band", "2", &[]),
+        version("tier", "1", &[("c1", "x")]),
+        version("tier", "2", &[("c2", "x")]),
+    ];
+    for name in ["band", "tier"] {
+        let url = format!("{root}/vs-{name}");
+        entries.push(json!({
+            "resource": filtered(&url, &base, filter(name, "=", "x"), &[])
+        }));
+    }
+    app.import(json!(entries)).await;
+    for (name, expected) in [("band", "c1"), ("tier", "c2")] {
+        let url = format!("{root}/vs-{name}");
+        assert_eq!(app.expand_url(&url).await, codes(&[expected]), "{name}");
+    }
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn shared_imports_are_evaluated_once_sqlite() {
@@ -1172,6 +1207,20 @@ async fn paths_with_other_supplements_differ_sqlite() {
 #[tokio::test]
 async fn paths_with_other_supplements_differ_postgres() {
     assert_paths_with_other_supplements_differ(App::Postgres(common::TestAppPg::new().await)).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn the_populated_version_of_a_supplement_is_read_sqlite() {
+    let app = App::Sqlite(common::TestApp::new());
+    assert_the_populated_version_of_a_supplement_is_read(app).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn the_populated_version_of_a_supplement_is_read_postgres() {
+    let app = App::Postgres(common::TestAppPg::new().await);
+    assert_the_populated_version_of_a_supplement_is_read(app).await;
 }
 
 #[cfg(feature = "sqlite")]

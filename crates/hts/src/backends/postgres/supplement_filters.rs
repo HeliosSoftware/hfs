@@ -46,21 +46,39 @@ impl PostgresTerminologyBackend {
 
 /// Read the supplements that declare properties; rows of one URL come in
 /// the server's order of preference.
+///
+/// That order asks whether a row has concepts, which only matters between
+/// rows of one URL, so only those are asked. And it is asked in a form that
+/// reads one entry of the index on `(system_id, code)` whatever the planner
+/// expects: with statistics older than an import of many supplements, a
+/// plain `EXISTS` became a scan of `concepts` for each of them (#4320).
 async fn load(client: &tokio_postgres::Client) -> Result<PropertySupplements, HtsError> {
     let sql = format!(
-        "SELECT id, url, version, resource_json->>'supplements', \
-                resource_json->>'caseSensitive', \
-                resource_json->'property', \
+        "WITH declaring AS MATERIALIZED ( \
+         SELECT id, url, version, content, authority_rank, \
+                resource_json->>'supplements' AS supplements, \
+                resource_json->>'caseSensitive' AS case_sensitive, \
+                resource_json->'property' AS properties, \
                 (use_refusal IS NULL OR use_refusal = '') \
                 AND resource_json @> jsonb_build_object('extension', jsonb_build_array( \
                         jsonb_build_object('url', $1::text, 'valueBoolean', true))) \
+                AS usable_and_global, \
+                COUNT(*) OVER (PARTITION BY url) AS rows_of_url \
          FROM code_systems \
          WHERE content = 'supplement' \
            AND jsonb_typeof(resource_json->'property') = 'array' \
-           AND jsonb_array_length(resource_json->'property') > 0 \
+           AND jsonb_array_length(resource_json->'property') > 0) \
+         SELECT id, url, version, supplements, case_sensitive, properties, \
+                usable_and_global \
+         FROM declaring \
          ORDER BY url, {} \
          LIMIT {}",
-        crate::backends::cs_precedence_order_by("code_systems"),
+        crate::backends::cs_precedence_order_by_where(
+            "declaring",
+            "(CASE WHEN declaring.rows_of_url = 1 THEN TRUE ELSE \
+                (SELECT TRUE FROM concepts hc WHERE hc.system_id = declaring.id \
+                 ORDER BY hc.code LIMIT 1) END)",
+        ),
         MAX_PROPERTY_SUPPLEMENTS + 1
     );
     let mut rows = client
