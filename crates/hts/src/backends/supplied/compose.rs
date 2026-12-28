@@ -1,4 +1,4 @@
-//! `$expand` of a value set that includes a supplied code system.
+//! Evaluating a value set that includes a supplied code system.
 //!
 //! A value set that names no supplied code system, directly or through the
 //! value sets it imports, is expanded by the stored backend exactly as
@@ -16,20 +16,41 @@
 //! The codes selected in memory before the first stored clause come first,
 //! then the stored part, then the rest. `total` counts all three and
 //! `count` / `offset` page through them in that order.
+//!
+//! # Excludes
+//!
+//! `compose.exclude` applies to the result of all the includes together. An
+//! exclude the request evaluates is handed to the store as a list of codes,
+//! for the stored part; one the store evaluates is also applied to the codes
+//! that were selected here ([`Evaluation::deny_what_the_store_excludes`]).
+//! What an exclude means for the versions of a code is what it means to the
+//! stored backends; see [`Denied`].
+//!
+//! # Every value set once
+//!
+//! The value sets that lead to one another are walked once and without
+//! recursion ([`Evaluation::explore`]), which tells those that use a supplied
+//! code system. Each of those is evaluated at most once for the request
+//! ([`Memo`]). A mention is charged [`REFERENCE_WORK`](super::REFERENCE_WORK)
+//! when the walk meets it, and the codes it brings in every time they are
+//! used, so a request cannot grow its cost without spending its budget.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use helios_persistence::tenant::TenantContext;
 use serde_json::{Value, json};
 
+use super::REFERENCE_WORK;
 use super::model::MemoryCodeSystem;
 use super::overlay::Overlay;
+use super::validate::{Members, Requested};
 use crate::backends::compose_parameters;
-use crate::backends::expansion_restriction::{ExpansionRestriction, dedupe_expansion};
+use crate::backends::expansion_restriction::ExpansionRestriction;
 use crate::backends::hierarchy::{ConceptKey, nest_expansion};
+use crate::backends::validate_answer::select_version_match;
 use crate::error::HtsError;
 use crate::traits::{CodeSystemOperations, TerminologyBackend};
 use crate::tx_resources::TxValueSets;
@@ -39,24 +60,177 @@ use crate::types::{ExpandRequest, ExpandResponse, ExpansionContains};
 /// The stored backend has its own bound for the imports it follows.
 const MAX_IMPORT_DEPTH: usize = 8;
 
+/// How the refusal of a code system version nobody has starts, until the
+/// operations layer words it.
+pub(super) const UNKNOWN_VERSION: &str = "__UNKNOWN_CS_VERSION_EXP__:";
+
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = Result<T, HtsError>> + Send + 'a>>;
 
-/// What one request has found out about the value sets it met.
-#[derive(Default)]
-struct Memo {
-    /// Value sets by the reference that names them.
-    refs: HashMap<String, Option<Arc<Value>>>,
-    /// Whether the value set a reference names uses a supplied code system.
-    touches: HashMap<String, bool>,
+// ── Codes ───────────────────────────────────────────────────────────────────
+
+/// One code of an evaluated value set. A supplied one is its place in the
+/// code system: only what is returned is copied out.
+#[derive(Clone)]
+pub(super) enum Code {
+    Supplied(Arc<MemoryCodeSystem>, u32),
+    Stored(Arc<ExpansionContains>),
 }
 
-/// How one compose clause is answered.
-enum Part {
-    /// By the codes selected in the request.
-    Memory(Vec<ExpansionContains>),
-    /// By the stored backend.
-    Stored,
+impl Code {
+    pub(super) fn system(&self) -> &str {
+        match self {
+            Code::Supplied(code_system, _) => &code_system.url,
+            Code::Stored(entry) => &entry.system,
+        }
+    }
+
+    pub(super) fn version(&self) -> Option<&str> {
+        match self {
+            Code::Supplied(code_system, _) => code_system.version.as_deref(),
+            Code::Stored(entry) => entry.version.as_deref(),
+        }
+    }
+
+    pub(super) fn code(&self) -> &str {
+        match self {
+            Code::Supplied(code_system, index) => code_system.code(*index),
+            Code::Stored(entry) => &entry.code,
+        }
+    }
+
+    pub(super) fn display(&self) -> Option<&str> {
+        match self {
+            Code::Supplied(code_system, index) => code_system.display(*index),
+            Code::Stored(entry) => entry.display.as_deref(),
+        }
+    }
+
+    pub(super) fn entry(&self) -> ExpansionContains {
+        match self {
+            Code::Supplied(code_system, index) => code_system.entry(*index),
+            Code::Stored(entry) => (**entry).clone(),
+        }
+    }
+
+    fn key(&self) -> (&str, &str) {
+        (self.system(), self.code())
+    }
 }
+
+fn stored_codes(entries: Vec<ExpansionContains>) -> Vec<Code> {
+    entries
+        .into_iter()
+        .map(|entry| Code::Stored(Arc::new(entry)))
+        .collect()
+}
+
+/// Codes listed once each, by the rule of
+/// [`dedupe_expansion`](crate::backends::expansion_restriction::dedupe_expansion):
+/// two versions of one code are two entries, and an entry without a version
+/// stands for whichever version the others name.
+#[derive(Default)]
+struct Distinct {
+    seen: HashMap<String, HashMap<String, Vec<Option<String>>>>,
+}
+
+impl Distinct {
+    /// True the first time `code` comes by.
+    fn first(&mut self, code: &Code) -> bool {
+        let version = code.version();
+        let codes = match self.seen.get_mut(code.system()) {
+            Some(codes) => codes,
+            None => self.seen.entry(code.system().to_string()).or_default(),
+        };
+        match codes.get_mut(code.code()) {
+            Some(versions) => {
+                let repeat = versions
+                    .iter()
+                    .any(|v| v.is_none() || version.is_none() || v.as_deref() == version);
+                if !repeat {
+                    versions.push(version.map(str::to_string));
+                }
+                !repeat
+            }
+            None => {
+                codes.insert(code.code().to_string(), vec![version.map(str::to_string)]);
+                true
+            }
+        }
+    }
+}
+
+/// What the excludes of a value set leave out.
+///
+/// As in the stored backends: a code goes whatever version of its code system
+/// it is from, except that a clause that lists codes of one version takes out
+/// those of that version (unless the value set says `versionsMatch=true`),
+/// and so does any clause that names a version when it says
+/// `versionsMatch=false`.
+#[derive(Default)]
+struct Denied {
+    /// Codes by system, of any version.
+    any: HashMap<String, HashSet<String>>,
+    /// Codes by system and version.
+    at: HashMap<String, HashMap<String, HashSet<String>>>,
+}
+
+impl Denied {
+    /// Leaves out `code`; of `version` only, when one is given.
+    fn add(&mut self, system: &str, version: Option<&str>, code: &str) {
+        let codes = match version {
+            None => self.any.entry(system.to_string()).or_default(),
+            Some(version) => self
+                .at
+                .entry(system.to_string())
+                .or_default()
+                .entry(version.to_string())
+                .or_default(),
+        };
+        codes.insert(code.to_string());
+    }
+
+    fn denies(&self, code: &Code) -> bool {
+        self.any
+            .get(code.system())
+            .is_some_and(|codes| codes.contains(code.code()))
+            || code.version().is_some_and(|version| {
+                self.at
+                    .get(code.system())
+                    .and_then(|versions| versions.get(version))
+                    .is_some_and(|codes| codes.contains(code.code()))
+            })
+    }
+
+    fn len(&self) -> usize {
+        self.any.values().map(HashSet::len).sum::<usize>()
+            + self
+                .at
+                .values()
+                .flat_map(HashMap::values)
+                .map(HashSet::len)
+                .sum::<usize>()
+    }
+
+    /// The same as exclude clauses that list the codes, for the systems
+    /// `wanted` accepts.
+    fn clauses(&self, wanted: impl Fn(&str) -> bool) -> Vec<Value> {
+        let listed = |codes: &HashSet<String>| -> Vec<Value> {
+            codes.iter().map(|code| json!({"code": code})).collect()
+        };
+        let mut out = Vec::new();
+        for (system, codes) in self.any.iter().filter(|(system, _)| wanted(system)) {
+            out.push(json!({"system": system, "concept": listed(codes)}));
+        }
+        for (system, versions) in self.at.iter().filter(|(system, _)| wanted(system)) {
+            for (version, codes) in versions {
+                out.push(json!({"system": system, "version": version, "concept": listed(codes)}));
+            }
+        }
+        out
+    }
+}
+
+// ── What the clauses say ────────────────────────────────────────────────────
 
 fn clauses<'v>(value_set: &'v Value, name: &str) -> &'v [Value] {
     value_set["compose"][name]
@@ -65,120 +239,360 @@ fn clauses<'v>(value_set: &'v Value, name: &str) -> &'v [Value] {
         .unwrap_or_default()
 }
 
-fn references(clause: &Value) -> Vec<&str> {
+fn references(clause: &Value) -> impl Iterator<Item = &str> {
     clause["valueSet"]
         .as_array()
-        .map(|refs| refs.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
-}
-
-fn key(entry: &ExpansionContains) -> (String, String) {
-    (entry.system.clone(), entry.code.clone())
-}
-
-/// A request for all the codes of a value set, flat and unrestricted.
-fn all_codes_request(req: &ExpandRequest, value_set: Value) -> ExpandRequest {
-    ExpandRequest {
-        url: None,
-        value_set_version: None,
-        selected_value_set_id: None,
-        value_set: Some(value_set),
-        filter: None,
-        count: None,
-        offset: None,
-        active_only: false,
-        exclude_not_for_ui: false,
-        hierarchical: None,
-        hierarchical_explicit: false,
-        ..req.clone()
-    }
-}
-
-/// `value_set` with only what an expansion of other clauses needs: the
-/// compose with `include` and `exclude` replaced, and what the clauses may
-/// refer to.
-fn with_clauses(value_set: &Value, include: Vec<Value>, exclude: Vec<Value>) -> Value {
-    let mut compose = value_set["compose"].clone();
-    if !compose.is_object() {
-        compose = json!({});
-    }
-    compose["include"] = Value::Array(include);
-    if exclude.is_empty() {
-        if let Some(object) = compose.as_object_mut() {
-            object.remove("exclude");
-        }
-    } else {
-        compose["exclude"] = Value::Array(exclude);
-    }
-    let mut out = json!({"resourceType": "ValueSet", "compose": compose});
-    for kept in ["contained", "extension", "status"] {
-        if let Some(value) = value_set.get(kept) {
-            out[kept] = value.clone();
-        }
-    }
-    out
-}
-
-/// Exclude clauses that list `codes`, one per code system.
-fn listing(codes: impl IntoIterator<Item = (String, String)>) -> Vec<Value> {
-    let mut by_system: Vec<(String, Vec<Value>)> = Vec::new();
-    for (system, code) in codes {
-        let concept = json!({"code": code});
-        match by_system.iter_mut().find(|(s, _)| *s == system) {
-            Some((_, concepts)) => concepts.push(concept),
-            None => by_system.push((system, vec![concept])),
-        }
-    }
-    by_system
         .into_iter()
-        .map(|(system, concept)| json!({"system": system, "concept": concept}))
-        .collect()
+        .flatten()
+        .filter_map(Value::as_str)
 }
 
-/// A code system url and the version of it an expansion entry is from.
-type SystemVersion<'a> = (&'a str, Option<&'a str>);
+fn has_references(clause: &Value) -> bool {
+    references(clause).next().is_some()
+}
 
-impl<B: TerminologyBackend> Overlay<B> {
-    /// True when the request uses `system` from memory.
-    fn in_memory(&self, system: &str) -> bool {
-        self.supplied_with_request(system)
+fn text<'v>(clause: &'v Value, name: &str) -> Option<&'v str> {
+    clause[name].as_str().filter(|text| !text.is_empty())
+}
+
+fn filled(clause: &Value, name: &str) -> bool {
+    clause[name].as_array().is_some_and(|a| !a.is_empty())
+}
+
+/// `compose` for the store, which gets the codes of an exclude listed by
+/// version: with `versionsMatch=true` it would take them out in every
+/// version. What the parameter says is written into the clauses instead.
+fn without_versions_match(compose: &mut Value) {
+    if compose_parameters::versions_match(compose) != Some(true) {
+        return;
+    }
+    if let Some(extensions) = compose["extension"].as_array_mut() {
+        extensions.retain(|extension| {
+            let of_one = json!({"extension": [extension]});
+            compose_parameters::texts(&of_one, "versionsMatch")
+                .next()
+                .is_none()
+        });
+    }
+    for clause in compose["exclude"].as_array_mut().into_iter().flatten() {
+        if filled(clause, "concept")
+            && !has_references(clause)
+            && let Some(object) = clause.as_object_mut()
+        {
+            object.remove("version");
+        }
+    }
+}
+
+// ── What the request has found out ──────────────────────────────────────────
+
+/// A value set met on the way, by the resource it is in.
+struct Node {
+    root: Arc<Value>,
+    /// Where in `root` it is: positions in `contained`, outermost first.
+    path: Vec<usize>,
+    /// The value set that contains this one.
+    container: Option<usize>,
+    /// What the messages call it.
+    name: String,
+    /// The value sets it contains, by id. Filled when first asked for.
+    contained: Option<HashMap<String, usize>>,
+    /// The `system-version` defaults its compose declares, by system.
+    system_versions: Arc<HashMap<String, String>>,
+    explored: bool,
+    /// It uses a supplied code system from memory, itself or through what it
+    /// imports. Known once it is explored.
+    touches: bool,
+    /// The value sets that import it.
+    importers: Vec<usize>,
+    codes: Evaluated,
+    /// Known once it is evaluated; see [`Memo::unknown_pins`].
+    unknown_pins: BTreeSet<String>,
+}
+
+#[derive(Clone)]
+enum Evaluated {
+    NotYet,
+    /// Its codes are being put together: coming here again is a cycle.
+    Now,
+    Done {
+        codes: Arc<Vec<Code>>,
+        /// The longest chain of imports below it that lead to a supplied code
+        /// system.
+        height: usize,
+    },
+}
+
+fn part_of<'v>(root: &'v Value, path: &[usize]) -> &'v Value {
+    path.iter()
+        .fold(root, |value, &index| &value["contained"][index])
+}
+
+/// What the evaluations of one request with the same parameters share.
+#[derive(Default)]
+pub(super) struct Memo {
+    nodes: Vec<Node>,
+    /// The value set each canonical reference names.
+    canonical: HashMap<String, Option<usize>>,
+    /// The value sets evaluated as they are, by [`Self::root`].
+    roots: HashMap<String, usize>,
+    /// Whether the store has a code system.
+    stored_systems: HashMap<String, bool>,
+    /// Of the value set being evaluated: `system|version` of the clauses, its
+    /// own and those of what it imports, that pin a version nobody has.
+    unknown_pins: BTreeSet<String>,
+    /// The stored value sets codes are validated against, by what the request
+    /// names them with.
+    pub(super) requested: HashMap<String, Option<Arc<Requested>>>,
+    pub(super) members: HashMap<String, Arc<Members>>,
+}
+
+impl Memo {
+    fn add(
+        &mut self,
+        root: Arc<Value>,
+        path: Vec<usize>,
+        container: Option<usize>,
+        name: String,
+    ) -> usize {
+        let value = part_of(&root, &path);
+        let mut system_versions = HashMap::new();
+        for (system, version) in compose_parameters::system_version_defaults(&value["compose"]) {
+            system_versions.entry(system).or_insert(version);
+        }
+        self.nodes.push(Node {
+            root,
+            path,
+            container,
+            name,
+            contained: None,
+            system_versions: Arc::new(system_versions),
+            explored: false,
+            touches: false,
+            importers: Vec::new(),
+            codes: Evaluated::NotYet,
+            unknown_pins: BTreeSet::new(),
+        });
+        self.nodes.len() - 1
+    }
+
+    /// The node of `value_set`, which the request calls `name`.
+    pub(super) fn root(&mut self, name: &str, value_set: impl FnOnce() -> Arc<Value>) -> usize {
+        if let Some(&node) = self.roots.get(name) {
+            return node;
+        }
+        let value_set = value_set();
+        let label = value_set["url"].as_str().unwrap_or("(inline)").to_string();
+        let node = self.add(value_set, Vec::new(), None, label);
+        self.roots.insert(name.to_string(), node);
+        node
+    }
+
+    /// The contained value set `id` for a clause of `holder`: the one it
+    /// contains itself, else that of the resource it is contained in.
+    fn contained(&mut self, holder: usize, id: &str) -> Option<usize> {
+        let mut at = Some(holder);
+        while let Some(node) = at {
+            if self.nodes[node].contained.is_none() {
+                let (root, path) = self.place(node);
+                let mut by_id: HashMap<String, usize> = HashMap::new();
+                let resources = part_of(&root, &path)["contained"].as_array();
+                for (index, resource) in resources.into_iter().flatten().enumerate() {
+                    if resource["resourceType"].as_str() != Some("ValueSet") {
+                        continue;
+                    }
+                    let Some(resource_id) = resource["id"].as_str() else {
+                        continue;
+                    };
+                    if by_id.contains_key(resource_id) {
+                        continue;
+                    }
+                    let mut inner = path.clone();
+                    inner.push(index);
+                    let child = self.add(
+                        Arc::clone(&root),
+                        inner,
+                        Some(node),
+                        format!("#{resource_id}"),
+                    );
+                    by_id.insert(resource_id.to_string(), child);
+                }
+                self.nodes[node].contained = Some(by_id);
+            }
+            let known = self.nodes[node].contained.as_ref();
+            if let Some(&child) = known.and_then(|by_id| by_id.get(id)) {
+                return Some(child);
+            }
+            at = self.nodes[node].container;
+        }
+        None
+    }
+
+    /// Where the value set of `node` is; see [`part_of`].
+    fn place(&self, node: usize) -> (Arc<Value>, Vec<usize>) {
+        (
+            Arc::clone(&self.nodes[node].root),
+            self.nodes[node].path.clone(),
+        )
+    }
+
+    pub(super) fn touches(&self, node: usize) -> bool {
+        self.nodes[node].touches
+    }
+
+    /// The clauses that pin a version nobody has, of an evaluated `node`.
+    pub(super) fn unknown_pins(&self, node: usize) -> Vec<String> {
+        self.nodes[node].unknown_pins.iter().cloned().collect()
+    }
+}
+
+/// The parameters of a request that decide what a value set holds. Value sets
+/// are evaluated once for those that agree on them.
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
+pub(super) struct Scope {
+    /// Codes are validated: a clause on a version nobody has is noted and
+    /// selects nothing, as in the stored backends.
+    validating: bool,
+    value_set_versions: BTreeMap<String, String>,
+    force_system_versions: BTreeMap<String, String>,
+    system_versions: BTreeMap<String, String>,
+}
+
+impl Scope {
+    pub(super) fn of(req: &ExpandRequest, validating: bool) -> Self {
+        let sorted = |map: &HashMap<String, String>| -> BTreeMap<String, String> {
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        Self {
+            validating,
+            value_set_versions: sorted(&req.default_value_set_versions),
+            force_system_versions: sorted(&req.force_system_versions),
+            system_versions: sorted(&req.system_version_defaults),
+        }
+    }
+}
+
+/// The [`Memo`] of each [`Scope`] of a request.
+#[derive(Default)]
+pub(crate) struct Memos(Mutex<HashMap<Scope, Arc<tokio::sync::Mutex<Memo>>>>);
+
+impl Memos {
+    pub(super) fn of(&self, scope: Scope) -> Arc<tokio::sync::Mutex<Memo>> {
+        match self.0.lock() {
+            Ok(mut memos) => Arc::clone(memos.entry(scope).or_default()),
+            Err(_) => Arc::default(),
+        }
+    }
+}
+
+// ── Evaluation ──────────────────────────────────────────────────────────────
+
+/// How one compose clause is answered.
+enum Part {
+    /// By the codes selected in the request.
+    Memory(Vec<Code>),
+    /// By the stored backend.
+    Stored,
+}
+
+/// The clauses of a value set, evaluated as far as the request can.
+#[derive(Default)]
+struct Parts {
+    /// The codes selected here before the first stored clause, and after it,
+    /// each listed once and without what the excludes leave out.
+    before: Vec<Code>,
+    after: Vec<Code>,
+    /// What the store has to add, as a value set of its own.
+    stored: Option<Value>,
+    warnings: Vec<String>,
+    height: usize,
+}
+
+/// One evaluation for a request that supplies code systems. Runs on a
+/// request thread ([`Overlay::on_request_thread`]).
+pub(super) struct Evaluation<'a, B> {
+    overlay: &'a Overlay<B>,
+    ctx: &'a TenantContext,
+    req: &'a ExpandRequest,
+    tx: TxValueSets<'a>,
+    /// What a request to the store has in common with `req`.
+    base: ExpandRequest,
+    scope: Scope,
+    pub(super) memo: &'a mut Memo,
+}
+
+impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
+    pub(super) fn new(
+        overlay: &'a Overlay<B>,
+        ctx: &'a TenantContext,
+        req: &'a ExpandRequest,
+        scope: Scope,
+        memo: &'a mut Memo,
+    ) -> Self {
+        Self {
+            overlay,
+            ctx,
+            req,
+            tx: TxValueSets::new(&req.tx_resources),
+            base: ExpandRequest {
+                url: None,
+                value_set_version: None,
+                selected_value_set_id: None,
+                value_set: None,
+                filter: None,
+                count: None,
+                offset: None,
+                active_only: false,
+                exclude_not_for_ui: false,
+                max_expansion_size: None,
+                persisted_expansion_limit: req.persisted_expansion_limit.or(req.max_expansion_size),
+                hierarchical: None,
+                hierarchical_explicit: false,
+                tx_resources: Vec::new(),
+                ..req.clone()
+            },
+            scope,
+            memo,
+        }
+    }
+
+    fn charge(&self, visits: usize) -> Result<(), HtsError> {
+        self.overlay.supplied.budget.charge(visits)
     }
 
     /// The supplied code system the clause is on, if it is on one.
-    async fn clause_memory(
+    async fn clause_system(
         &self,
-        ctx: &TenantContext,
         clause: &Value,
-        compose: &Value,
-        req: &ExpandRequest,
-    ) -> Result<Option<Arc<MemoryCodeSystem>>, HtsError> {
-        let Some(system) = clause["system"].as_str().filter(|s| !s.is_empty()) else {
-            return Ok(None);
+        system_versions: &HashMap<String, String>,
+    ) -> Result<ClauseSystem, HtsError> {
+        let Some(system) = text(clause, "system") else {
+            return Ok(ClauseSystem::NotSupplied { unknown: false });
         };
-        if !self.supplied.names(system) {
-            return Ok(None);
+        if !self.overlay.supplied.names(system) {
+            return Ok(ClauseSystem::NotSupplied { unknown: false });
         }
         // As the stored backend reads it: `force-system-version` over the
         // version of the clause over `system-version`.
-        let compose_default = || {
-            compose_parameters::system_version_defaults(compose)
-                .into_iter()
-                .find(|(url, _)| url == system)
-                .map(|(_, version)| version)
-        };
-        let version: Option<String> = req
+        let version: Option<&str> = self
+            .req
             .force_system_versions
             .get(system)
-            .cloned()
-            .or_else(|| clause["version"].as_str().map(str::to_string))
-            .or_else(|| req.system_version_defaults.get(system).cloned())
-            .or_else(compose_default);
-        if let Some(code_system) = self.memory(ctx, system, version.as_deref()).await? {
-            return Ok(Some(code_system));
+            .map(String::as_str)
+            .or_else(|| clause["version"].as_str())
+            .or_else(|| {
+                self.req
+                    .system_version_defaults
+                    .get(system)
+                    .map(String::as_str)
+            })
+            .or_else(|| system_versions.get(system).map(String::as_str));
+        if let Some(code_system) = self.overlay.memory(self.ctx, system, version).await? {
+            return Ok(ClauseSystem::Supplied(code_system));
         }
         // Supplied, but not in this version, and nothing stored to fall back
         // to: the version is what is unknown, not the code system.
-        if let (Some(version), Some(state)) = (version, self.supplied.state(system))
+        if let (Some(version), Some(state)) = (version, self.overlay.supplied.state(system))
             && !state.stored
             && !state.memory.is_empty()
         {
@@ -188,58 +602,997 @@ impl<B: TerminologyBackend> Overlay<B> {
                 .filter_map(|cs| cs.version.as_deref())
                 .collect();
             versions.sort_unstable();
-            return Err(HtsError::NotFound(format!(
-                "__UNKNOWN_CS_VERSION_EXP__:A definition for CodeSystem '{system}' version \
-                 '{version}' could not be found, so the value set cannot be expanded. Valid \
-                 versions: {}",
-                versions.join(", ")
-            )));
+            return Ok(ClauseSystem::UnknownVersion {
+                pin: format!("{system}|{version}"),
+                message: format!(
+                    "{UNKNOWN_VERSION}A definition for CodeSystem '{system}' version \
+                     '{version}' could not be found, so the value set cannot be expanded. \
+                     Valid versions: {}",
+                    versions.join(", ")
+                ),
+            });
         }
-        Ok(None)
+        // In a version neither has, the store is asked and says so. An answer
+        // about a code names the versions there are, the supplied ones too.
+        let unknown = match (version, self.overlay.supplied.state(system)) {
+            (Some(version), Some(state)) if !state.memory.is_empty() => self
+                .version_the_store_reads(system, Some(version))
+                .await?
+                .is_none(),
+            _ => false,
+        };
+        Ok(ClauseSystem::NotSupplied { unknown })
     }
 
     /// The value set `reference` names for a clause of `holder`.
     async fn referenced(
-        &self,
-        ctx: &TenantContext,
+        &mut self,
+        holder: usize,
         reference: &str,
-        holder: &Value,
-        req: &ExpandRequest,
-        memo: &mut Memo,
-    ) -> Result<Option<Arc<Value>>, HtsError> {
+    ) -> Result<Option<usize>, HtsError> {
         if let Some(id) = reference.strip_prefix('#') {
-            let contained = holder["contained"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            return Ok(
-                crate::backends::expansion_budget::contained_value_sets(contained)
-                    .find(|(contained_id, _)| *contained_id == id)
-                    .map(|(_, value_set)| Arc::new(value_set.clone())),
-            );
+            return Ok(self.memo.contained(holder, id));
         }
-        if let Some(known) = memo.refs.get(reference) {
-            return Ok(known.clone());
+        if let Some(&known) = self.memo.canonical.get(reference) {
+            return Ok(known);
         }
         let (url, version) = match reference.split_once('|') {
-            Some((url, version)) if !version.is_empty() => (url, Some(version.to_string())),
+            Some((url, version)) if !version.is_empty() => (url, Some(version)),
             Some((url, _)) => (url, None),
             None => (reference, None),
         };
-        let version = version.or_else(|| req.default_value_set_versions.get(url).cloned());
-        let found = match TxValueSets::new(&req.tx_resources).get(url, version.as_deref()) {
-            Some(value_set) => Some(Arc::new(value_set.clone())),
-            None => self
-                .stored_value_set(ctx, url, version.as_deref())
-                .await?
-                .map(Arc::new),
+        let version = version.or_else(|| {
+            self.req
+                .default_value_set_versions
+                .get(url)
+                .map(String::as_str)
+        });
+        let found = match self.tx.get(url, version) {
+            Some(value_set) => Some(value_set.clone()),
+            None => {
+                self.overlay
+                    .stored_value_set(self.ctx, url, version)
+                    .await?
+            }
         };
-        memo.refs.insert(reference.to_string(), found.clone());
-        Ok(found)
+        let node = found.map(|value_set| {
+            self.memo
+                .add(Arc::new(value_set), Vec::new(), None, reference.to_string())
+        });
+        self.memo.canonical.insert(reference.to_string(), node);
+        Ok(node)
     }
 
+    /// Walks from `start` along the imports and notes for every value set
+    /// whether it uses a supplied code system. Each is looked at once.
+    pub(super) async fn explore(&mut self, start: usize) -> Result<(), HtsError> {
+        if self.memo.nodes[start].explored {
+            return Ok(());
+        }
+        self.memo.nodes[start].explored = true;
+        let mut visited: Vec<usize> = vec![start];
+        let outcome = self.walk(&mut visited).await;
+        if outcome.is_err() {
+            // What was not finished is looked at again when it is met again.
+            for &node in &visited {
+                self.memo.nodes[node].explored = false;
+                self.memo.nodes[node].importers.clear();
+            }
+        }
+        outcome
+    }
+
+    async fn walk(&mut self, visited: &mut Vec<usize>) -> Result<(), HtsError> {
+        // Those known to use one, from which it spreads to what imports them.
+        let mut using: Vec<usize> = Vec::new();
+        let mut next = 0;
+        while let Some(&node) = visited.get(next) {
+            next += 1;
+            let (root, path) = self.memo.place(node);
+            let value_set = part_of(&root, &path);
+            let system_versions = Arc::clone(&self.memo.nodes[node].system_versions);
+            for name in ["include", "exclude"] {
+                for clause in clauses(value_set, name) {
+                    self.charge(1)?;
+                    match self.clause_system(clause, &system_versions).await? {
+                        ClauseSystem::NotSupplied { unknown } => {
+                            if unknown && self.scope.validating {
+                                using.push(node);
+                            }
+                        }
+                        ClauseSystem::Supplied(_) => using.push(node),
+                        ClauseSystem::UnknownVersion { .. } if self.scope.validating => {
+                            using.push(node);
+                        }
+                        ClauseSystem::UnknownVersion { message, .. } => {
+                            return Err(HtsError::NotFound(message));
+                        }
+                    }
+                    for reference in references(clause) {
+                        self.charge(REFERENCE_WORK)?;
+                        let Some(imported) = self.referenced(node, reference).await? else {
+                            continue;
+                        };
+                        if self.memo.nodes[imported].explored && self.memo.nodes[imported].touches {
+                            using.push(node);
+                        }
+                        self.memo.nodes[imported].importers.push(node);
+                        if !self.memo.nodes[imported].explored {
+                            self.memo.nodes[imported].explored = true;
+                            visited.push(imported);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(node) = using.pop() {
+            if !std::mem::replace(&mut self.memo.nodes[node].touches, true) {
+                using.extend_from_slice(&self.memo.nodes[node].importers);
+            }
+        }
+        Ok(())
+    }
+
+    /// The codes of `imported` for a clause of a value set `depth` imports
+    /// below the one the request names.
+    async fn imported(
+        &mut self,
+        imported: usize,
+        depth: usize,
+    ) -> Result<(Arc<Vec<Code>>, usize), HtsError> {
+        let touches = self.memo.touches(imported);
+        let (codes, height) = self.codes(imported, depth + 1).await?;
+        let height = if touches { height + 1 } else { 0 };
+        if depth + height > MAX_IMPORT_DEPTH {
+            return Err(too_deep());
+        }
+        Ok((codes, height))
+    }
+
+    /// All the codes of a value set, each once, and how far below it the
+    /// supplied code systems are ([`Evaluated::Done`]).
+    pub(super) fn codes(
+        &mut self,
+        node: usize,
+        depth: usize,
+    ) -> Boxed<'_, (Arc<Vec<Code>>, usize)> {
+        Box::pin(async move {
+            match &self.memo.nodes[node].codes {
+                Evaluated::Done { codes, height } => {
+                    let answer = (Arc::clone(codes), *height);
+                    let pins = self.memo.nodes[node].unknown_pins.clone();
+                    self.charge(1 + pins.len())?;
+                    self.memo.unknown_pins.extend(pins);
+                    return Ok(answer);
+                }
+                Evaluated::Now => {
+                    let chain: Vec<&str> = self
+                        .memo
+                        .nodes
+                        .iter()
+                        .filter(|n| matches!(n.codes, Evaluated::Now))
+                        .map(|n| n.name.as_str())
+                        .collect();
+                    return Err(HtsError::circular_reference(&chain));
+                }
+                Evaluated::NotYet => {}
+            }
+            self.memo.nodes[node].codes = Evaluated::Now;
+            let around = std::mem::take(&mut self.memo.unknown_pins);
+            let outcome = self.evaluate(node, depth).await;
+            let pins = std::mem::replace(&mut self.memo.unknown_pins, around);
+            self.memo.unknown_pins.extend(pins.iter().cloned());
+            self.memo.nodes[node].unknown_pins = pins;
+            self.memo.nodes[node].codes = match &outcome {
+                Ok((codes, height)) => Evaluated::Done {
+                    codes: Arc::clone(codes),
+                    height: *height,
+                },
+                Err(_) => Evaluated::NotYet,
+            };
+            outcome
+        })
+    }
+
+    async fn evaluate(
+        &mut self,
+        node: usize,
+        depth: usize,
+    ) -> Result<(Arc<Vec<Code>>, usize), HtsError> {
+        if !self.memo.touches(node) {
+            let (root, path) = self.memo.place(node);
+            let value_set = part_of(&root, &path);
+            let whole = self.for_store(
+                node,
+                value_set,
+                clauses(value_set, "include").to_vec(),
+                clauses(value_set, "exclude").to_vec(),
+            )?;
+            let codes = self.stored_codes(whole).await?;
+            return Ok((Arc::new(codes), 0));
+        }
+        let parts = self.parts(node, depth).await?;
+        let mut codes = parts.before;
+        if let Some(value_set) = parts.stored {
+            codes.extend(self.stored_codes(value_set).await?);
+        }
+        codes.extend(parts.after);
+        Ok((Arc::new(codes), parts.height))
+    }
+
+    /// A request to the store for all the codes of `value_set`, flat and
+    /// unrestricted. The rows it may read are bounded by the store, for the
+    /// request as a whole.
+    fn store_request(&self, value_set: Value) -> ExpandRequest {
+        let supplied_value_sets = if ["include", "exclude"]
+            .iter()
+            .any(|name| clauses(&value_set, name).iter().any(has_references))
+        {
+            self.req
+                .tx_resources
+                .iter()
+                .filter(|r| r["resourceType"].as_str() == Some("ValueSet"))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        ExpandRequest {
+            value_set: Some(value_set),
+            tx_resources: supplied_value_sets,
+            ..self.base.clone()
+        }
+    }
+
+    async fn ask_store(&self, value_set: Value) -> Result<Vec<Code>, HtsError> {
+        self.overlay.supplied.budget.charge_store_read()?;
+        let versions = clause_versions(self.req, &value_set);
+        let request = self.store_request(value_set);
+        let mut entries = self
+            .overlay
+            .stored
+            .expand(self.ctx, request)
+            .await?
+            .contains;
+        self.charge(entries.len())?;
+        // The store does not always say which version a code is from.
+        let mut unsaid: HashMap<String, Option<String>> = HashMap::new();
+        for entry in entries.iter_mut().filter(|entry| entry.version.is_none()) {
+            let version = match unsaid.get(&entry.system) {
+                Some(version) => version.clone(),
+                None => {
+                    let version = match versions.get(&entry.system) {
+                        Some(Some(asked)) => {
+                            self.version_the_store_reads(&entry.system, asked.as_deref())
+                                .await?
+                        }
+                        _ => None,
+                    };
+                    unsaid.insert(entry.system.clone(), version.clone());
+                    version
+                }
+            };
+            entry.version = version;
+        }
+        Ok(stored_codes(entries))
+    }
+
+    /// The version of the stored code system `system` a clause that names
+    /// `asked` reads.
+    async fn version_the_store_reads(
+        &self,
+        system: &str,
+        asked: Option<&str>,
+    ) -> Result<Option<String>, HtsError> {
+        let versions = self.overlay.stored_versions(self.ctx, system).await?;
+        let Some(asked) = asked.filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("current"))
+        else {
+            return Ok(versions.first().cloned().flatten());
+        };
+        if versions.iter().any(|v| v.as_deref() == Some(asked)) {
+            return Ok(Some(asked.to_string()));
+        }
+        let rows: Vec<(String, Option<String>)> = versions
+            .iter()
+            .map(|version| (String::new(), version.clone()))
+            .collect();
+        Ok(select_version_match(&rows, asked).and_then(|(_, version)| version))
+    }
+
+    /// All the codes of `value_set`, which needs nothing supplied.
+    async fn stored_codes(&mut self, value_set: Value) -> Result<Vec<Code>, HtsError> {
+        let includes = clauses(&value_set, "include").to_vec();
+        if includes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.scope.validating {
+            return self.ask_store(value_set).await;
+        }
+        // To validate a code, a clause on a version of a stored code system
+        // that nobody has selects nothing and is noted. The store refuses
+        // the whole value set then, so the clauses are asked one by one.
+        let refused = match self.ask_store(value_set.clone()).await {
+            Err(e) if is_unknown_version(&e) => e,
+            outcome => return outcome,
+        };
+        let mut readable: Vec<Value> = Vec::new();
+        for clause in &includes {
+            let mut alone = value_set.clone();
+            alone["compose"]["include"] = json!([clause]);
+            if let Some(compose) = alone["compose"].as_object_mut() {
+                compose.remove("exclude");
+            }
+            match self.ask_store(alone).await {
+                Ok(_) => readable.push(clause.clone()),
+                Err(e) if is_unknown_version(&e) => {
+                    if let (Some(system), Some(version)) =
+                        (text(clause, "system"), text(clause, "version"))
+                    {
+                        self.memo.unknown_pins.insert(format!("{system}|{version}"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if readable.is_empty() {
+            return Ok(Vec::new());
+        }
+        if readable.len() == includes.len() {
+            // It is an exclude that cannot be read.
+            return Err(refused);
+        }
+        let mut rest = value_set;
+        rest["compose"]["include"] = Value::Array(readable);
+        self.ask_store(rest).await
+    }
+
+    /// `value_set` (of `node`) with only what an expansion of other clauses
+    /// needs: the compose with `include` and `exclude` replaced, and the
+    /// contained value sets when the clauses refer to them.
+    fn for_store(
+        &mut self,
+        node: usize,
+        value_set: &Value,
+        include: Vec<Value>,
+        exclude: Vec<Value>,
+    ) -> Result<Value, HtsError> {
+        self.charge(include.len() + exclude.len())?;
+        let refers_inside = include
+            .iter()
+            .chain(&exclude)
+            .flat_map(references)
+            .any(|reference| reference.starts_with('#'));
+        let mut compose = serde_json::Map::new();
+        for (key, value) in value_set["compose"].as_object().into_iter().flatten() {
+            if key != "include" && key != "exclude" {
+                compose.insert(key.clone(), value.clone());
+            }
+        }
+        compose.insert("include".into(), Value::Array(include));
+        if !exclude.is_empty() {
+            compose.insert("exclude".into(), Value::Array(exclude));
+        }
+        let mut out = json!({"resourceType": "ValueSet", "compose": compose});
+        for kept in ["extension", "status"] {
+            if let Some(value) = value_set.get(kept) {
+                out[kept] = value.clone();
+            }
+        }
+        if refers_inside {
+            // The nearest first: the store takes the first with an id.
+            let mut contained: Vec<Value> = Vec::new();
+            let mut at = Some(node);
+            while let Some(holder) = at {
+                let (root, path) = self.memo.place(holder);
+                contained.extend(
+                    part_of(&root, &path)["contained"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+                at = self.memo.nodes[holder].container;
+            }
+            self.charge(contained.len())?;
+            out["contained"] = Value::Array(contained);
+        }
+        Ok(out)
+    }
+
+    /// How `clause` of `holder` is answered, and by which codes when that is
+    /// in the request.
+    async fn part(
+        &mut self,
+        holder: usize,
+        value_set: &Value,
+        clause: &Value,
+        depth: usize,
+        height: &mut usize,
+    ) -> Result<Part, HtsError> {
+        self.charge(1)?;
+        let system_versions = Arc::clone(&self.memo.nodes[holder].system_versions);
+        let own = match self.clause_system(clause, &system_versions).await? {
+            ClauseSystem::Supplied(code_system) => Some(code_system),
+            ClauseSystem::NotSupplied { .. } => None,
+            ClauseSystem::UnknownVersion { pin, .. } if self.scope.validating => {
+                self.memo.unknown_pins.insert(pin);
+                return Ok(Part::Memory(Vec::new()));
+            }
+            ClauseSystem::UnknownVersion { message, .. } => {
+                return Err(HtsError::NotFound(message));
+            }
+        };
+        let mut imports: Vec<(&str, Option<usize>)> = Vec::new();
+        for reference in references(clause) {
+            imports.push((reference, self.referenced(holder, reference).await?));
+        }
+        let uses_supplied = own.is_some()
+            || imports
+                .iter()
+                .any(|(_, node)| node.is_some_and(|node| self.memo.touches(node)));
+        if !uses_supplied {
+            return Ok(Part::Stored);
+        }
+        let budget = &self.overlay.supplied.budget;
+        let select = |code_system: Arc<MemoryCodeSystem>| -> Result<Vec<Code>, HtsError> {
+            Ok(code_system
+                .select(clause, budget)?
+                .into_iter()
+                .map(|index| Code::Supplied(Arc::clone(&code_system), index))
+                .collect())
+        };
+        if imports.is_empty() {
+            return Ok(match own {
+                Some(code_system) => Part::Memory(select(code_system)?),
+                None => Part::Stored,
+            });
+        }
+        if depth >= MAX_IMPORT_DEPTH {
+            return Err(too_deep());
+        }
+        // The codes that are in every value set the clause names, and, when
+        // it names a code system too, that its own selection has.
+        let mut codes: Option<Vec<Code>> = None;
+        let keep_common = |codes: &mut Option<Vec<Code>>, list: &[Code]| {
+            *codes = Some(match codes.take() {
+                None => list.to_vec(),
+                Some(mut kept) => {
+                    let also: HashSet<(&str, &str)> = list.iter().map(Code::key).collect();
+                    kept.retain(|code| also.contains(&code.key()));
+                    kept
+                }
+            });
+        };
+        for (reference, node) in imports {
+            let node = node.ok_or_else(|| {
+                HtsError::NotFound(format!(
+                    "A definition for the value Set '{reference}' could not be found"
+                ))
+            })?;
+            let (list, below) = self.imported(node, depth).await?;
+            *height = (*height).max(below);
+            self.charge(1 + list.len() + codes.as_ref().map_or(0, Vec::len))?;
+            keep_common(&mut codes, &list);
+        }
+        if text(clause, "system").is_some() {
+            let selection = match own {
+                Some(code_system) => select(code_system)?,
+                None => {
+                    let mut local = clause.clone();
+                    if let Some(object) = local.as_object_mut() {
+                        object.remove("valueSet");
+                    }
+                    let only = self.for_store(holder, value_set, vec![local], Vec::new())?;
+                    self.stored_codes(only).await?
+                }
+            };
+            self.charge(selection.len() + codes.as_ref().map_or(0, Vec::len))?;
+            keep_common(&mut codes, &selection);
+        }
+        Ok(Part::Memory(codes.unwrap_or_default()))
+    }
+
+    /// Evaluates the clauses of `node`, which uses a supplied code system, as
+    /// far as that needs one, and puts what is left into one value set for
+    /// the store.
+    async fn parts(&mut self, node: usize, depth: usize) -> Result<Parts, HtsError> {
+        let (root, path) = self.memo.place(node);
+        let value_set = part_of(&root, &path);
+        let mut parts = Parts::default();
+        let mut stored_includes: Vec<Value> = Vec::new();
+        let mut listed = Distinct::default();
+        for clause in clauses(value_set, "include") {
+            match self
+                .part(node, value_set, clause, depth, &mut parts.height)
+                .await?
+            {
+                Part::Memory(codes) => {
+                    self.charge(codes.len())?;
+                    let into = if stored_includes.is_empty() {
+                        &mut parts.before
+                    } else {
+                        &mut parts.after
+                    };
+                    into.extend(codes.into_iter().filter(|code| listed.first(code)));
+                }
+                Part::Stored => stored_includes.push(clause.clone()),
+            }
+        }
+        drop(listed);
+
+        let mut denied = Denied::default();
+        let mut stored_excludes: Vec<Value> = Vec::new();
+        let versions_match = compose_parameters::versions_match(&value_set["compose"]);
+        for clause in clauses(value_set, "exclude") {
+            // Listed codes are taken as they are written, whoever has the
+            // code system.
+            if !has_references(clause) && filled(clause, "concept") {
+                let system = clause["system"].as_str().unwrap_or("");
+                let version = text(clause, "version").filter(|_| versions_match != Some(true));
+                let codes = clause["concept"].as_array().into_iter().flatten();
+                self.charge(clause["concept"].as_array().map_or(0, Vec::len))?;
+                for code in codes.filter_map(|c| c["code"].as_str()) {
+                    denied.add(system, version, code);
+                }
+            }
+            match self
+                .part(node, value_set, clause, depth, &mut parts.height)
+                .await?
+            {
+                Part::Stored => stored_excludes.push(clause.clone()),
+                Part::Memory(codes) => {
+                    self.charge(codes.len())?;
+                    let of_version = by_version(clause, versions_match);
+                    for code in &codes {
+                        denied.add(
+                            code.system(),
+                            code.version().filter(|_| of_version),
+                            code.code(),
+                        );
+                    }
+                }
+            }
+        }
+        self.deny_what_the_store_excludes(
+            node,
+            value_set,
+            &stored_excludes,
+            versions_match,
+            [&parts.before, &parts.after],
+            &mut denied,
+        )
+        .await?;
+        self.charge(parts.before.len() + parts.after.len())?;
+        parts.before.retain(|code| !denied.denies(code));
+        parts.after.retain(|code| !denied.denies(code));
+
+        // The stored part: the clauses that need nothing supplied, as one
+        // value set. A stored code system this server does not have is left
+        // out with a warning, as the stored backend does when it has some of
+        // the code systems of a value set.
+        let mut usable: Vec<Value> = Vec::new();
+        for clause in stored_includes {
+            match text(&clause, "system") {
+                Some(system) if !has_references(&clause) && !self.store_has(system).await? => {
+                    parts.warnings.push(format!(
+                        "CodeSystem {system} was not found and has been excluded from the \
+                         expansion"
+                    ));
+                }
+                _ => usable.push(clause),
+            }
+        }
+        if usable.is_empty() {
+            return Ok(parts);
+        }
+        // What the request leaves out, or has already, of the stored code
+        // systems is not to come back from the store.
+        let supplied_only = |system: &str| {
+            self.overlay
+                .supplied
+                .state(system)
+                .is_some_and(|state| !state.stored)
+        };
+        self.charge(denied.len() + parts.before.len() + parts.after.len())?;
+        let mut held = Denied::default();
+        for code in parts.before.iter().chain(&parts.after) {
+            if !supplied_only(code.system()) {
+                held.add(code.system(), code.version(), code.code());
+            }
+        }
+        let mut stored = self.for_store(node, value_set, usable, stored_excludes)?;
+        without_versions_match(&mut stored["compose"]);
+        let mut listings = denied.clauses(|system| !supplied_only(system));
+        listings.extend(held.clauses(|_| true));
+        if !listings.is_empty() {
+            match stored["compose"]["exclude"].as_array_mut() {
+                Some(excludes) => excludes.extend(listings),
+                None => stored["compose"]["exclude"] = Value::Array(listings),
+            }
+        }
+        parts.stored = Some(stored);
+        Ok(parts)
+    }
+
+    /// Adds to `denied` those of `codes`, selected in the request, that the
+    /// `excludes` the store evaluates leave out: an exclude applies to the
+    /// value set as a whole, not to what the store adds to it.
+    ///
+    /// The codes a clause lists are in `denied` already.
+    async fn deny_what_the_store_excludes(
+        &mut self,
+        node: usize,
+        value_set: &Value,
+        excludes: &[Value],
+        versions_match: Option<bool>,
+        codes: [&Vec<Code>; 2],
+        denied: &mut Denied,
+    ) -> Result<(), HtsError> {
+        if excludes.is_empty() {
+            return Ok(());
+        }
+        // The codes the store may know, by system. A code system only the
+        // request has is in none of its value sets.
+        let mut known: HashMap<&str, Vec<&str>> = HashMap::new();
+        self.charge(codes[0].len() + codes[1].len())?;
+        for code in codes[0].iter().chain(codes[1]) {
+            let may_be_stored = match code {
+                Code::Stored(_) => true,
+                Code::Supplied(code_system, _) => self
+                    .overlay
+                    .supplied
+                    .state(&code_system.url)
+                    .is_some_and(|state| state.stored),
+            };
+            if may_be_stored {
+                known.entry(code.system()).or_default().push(code.code());
+            }
+        }
+        if known.is_empty() {
+            return Ok(());
+        }
+        // Clauses with the same effect on the versions are asked together.
+        let mut together: [Vec<Value>; 2] = [Vec::new(), Vec::new()];
+        for clause in excludes {
+            let of_version = by_version(clause, versions_match);
+            if has_references(clause) {
+                together[0].push(clause.clone());
+                continue;
+            }
+            if filled(clause, "concept") {
+                continue;
+            }
+            let Some(system) = text(clause, "system") else {
+                continue;
+            };
+            let Some(asked) = known.get(system) else {
+                continue;
+            };
+            if filled(clause, "filter") {
+                together[usize::from(of_version)].push(clause.clone());
+                continue;
+            }
+            // A whole code system: which of the codes it has, not all its
+            // codes.
+            let asked: Vec<String> = asked.iter().map(|code| code.to_string()).collect();
+            let version = self
+                .req
+                .force_system_versions
+                .get(system)
+                .map(String::as_str)
+                .or_else(|| text(clause, "version"))
+                .or_else(|| {
+                    self.req
+                        .system_version_defaults
+                        .get(system)
+                        .map(String::as_str)
+                });
+            let system_versions = Arc::clone(&self.memo.nodes[node].system_versions);
+            let version = version.or_else(|| system_versions.get(system).map(String::as_str));
+            self.overlay.supplied.budget.charge_store_read()?;
+            self.charge(asked.len())?;
+            let present = self
+                .overlay
+                .stored
+                .concept_codes_present(self.ctx, system, version, &asked)
+                .await?;
+            for code in &present.present {
+                denied.add(system, version.filter(|_| of_version), code);
+            }
+        }
+        for (of_version, clauses) in [(false, 0), (true, 1)] {
+            let clauses = std::mem::take(&mut together[clauses]);
+            if clauses.is_empty() {
+                continue;
+            }
+            let excluded = self.for_store(node, value_set, clauses, Vec::new())?;
+            for code in self.stored_codes(excluded).await? {
+                if known.contains_key(code.system()) {
+                    denied.add(
+                        code.system(),
+                        code.version().filter(|_| of_version),
+                        code.code(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the store has the code system `system`. Asked once.
+    async fn store_has(&mut self, system: &str) -> Result<bool, HtsError> {
+        if let Some(&known) = self.memo.stored_systems.get(system) {
+            return Ok(known);
+        }
+        self.charge(REFERENCE_WORK)?;
+        let known = self
+            .overlay
+            .stored
+            .code_system_exists(self.ctx, system)
+            .await?;
+        self.memo.stored_systems.insert(system.to_string(), known);
+        Ok(known)
+    }
+
+    /// Leaves out of `codes` what the request's restrictions leave out.
+    async fn restrict(
+        &self,
+        codes: &mut Vec<Code>,
+        restriction: ExpansionRestriction,
+    ) -> Result<(), HtsError> {
+        if !restriction.any() || codes.is_empty() {
+            return Ok(());
+        }
+        self.charge(codes.len())?;
+        let mut by_system: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for code in codes.iter() {
+            match by_system.get_mut(code.system()) {
+                Some(list) => list.push(code.code().to_string()),
+                None => {
+                    by_system.insert(code.system().to_string(), vec![code.code().to_string()]);
+                }
+            }
+        }
+        let mut dropped = Denied::default();
+        for (system, list) in by_system {
+            if !self.overlay.supplied_with_request(&system) {
+                self.overlay.supplied.budget.charge_store_read()?;
+            }
+            let flags = self
+                .overlay
+                .concept_expansion_flags(self.ctx, &system, &list)
+                .await?;
+            for (code, flags) in flags {
+                if restriction.drops(flags) {
+                    dropped.add(&system, None, &code);
+                }
+            }
+        }
+        codes.retain(|code| !dropped.denies(code));
+        Ok(())
+    }
+
+    /// The expansion the request asks for, of `node`, which uses a supplied
+    /// code system.
+    async fn expansion(&mut self, node: usize) -> Result<ExpandResponse, HtsError> {
+        let req = self.req;
+        let Parts {
+            mut before,
+            mut after,
+            stored,
+            mut warnings,
+            ..
+        } = self.parts(node, 0).await?;
+        if let Some(needle) = req.filter.as_deref().filter(|f| !f.is_empty()) {
+            self.charge(before.len() + after.len())?;
+            let needle = needle.to_lowercase();
+            let matches = |code: &Code| {
+                code.code().to_lowercase().contains(&needle)
+                    || code
+                        .display()
+                        .is_some_and(|d| d.to_lowercase().contains(&needle))
+            };
+            before.retain(matches);
+            after.retain(matches);
+        }
+        let restriction = ExpansionRestriction::of(req);
+        self.restrict(&mut before, restriction).await?;
+        self.restrict(&mut after, restriction).await?;
+
+        let (root, path) = self.memo.place(node);
+        let includes = clauses(part_of(&root, &path), "include");
+        let enumerated = !includes.is_empty()
+            && includes.iter().all(|clause| {
+                filled(clause, "concept")
+                    && !filled(clause, "filter")
+                    && !filled(clause, "valueSet")
+            });
+        let want_tree = req.hierarchical == Some(true) && !enumerated;
+        let paged = !want_tree && req.count.is_some();
+        let memory_total = before.len() + after.len();
+        let offset = req.offset.unwrap_or(0) as usize;
+
+        let mut stored_total = 0usize;
+        let mut from_store: Vec<ExpansionContains> = Vec::new();
+        if let Some(value_set) = stored {
+            let mut request = ExpandRequest {
+                filter: req.filter.clone(),
+                count: req.count,
+                active_only: req.active_only,
+                exclude_not_for_ui: req.exclude_not_for_ui,
+                max_expansion_size: req.max_expansion_size,
+                persisted_expansion_limit: req.persisted_expansion_limit,
+                hierarchical: req.hierarchical,
+                hierarchical_explicit: req.hierarchical_explicit,
+                ..self.store_request(value_set)
+            };
+            if paged {
+                let count = req.count.unwrap_or(0) as usize;
+                let from_before = count.min(before.len().saturating_sub(offset));
+                request.offset = Some(offset.saturating_sub(before.len()) as u32);
+                request.count = Some((count - from_before) as u32);
+            }
+            self.overlay.supplied.budget.charge_store_read()?;
+            let response = self.overlay.stored.expand(self.ctx, request).await?;
+            stored_total = response
+                .total
+                .map_or(response.contains.len(), |total| total as usize);
+            from_store = response.contains;
+            warnings.extend(response.warnings);
+        }
+
+        let total = memory_total + stored_total;
+        if !paged
+            && let Some(limit) = req.max_expansion_size
+            && total > limit as usize
+        {
+            return Err(HtsError::expansion_too_costly(
+                "ValueSet expansion",
+                total,
+                limit,
+            ));
+        }
+        let total = Some(u32::try_from(total).unwrap_or(u32::MAX));
+
+        if want_tree {
+            before.extend(after);
+            let mut edges: HashMap<ConceptKey, Vec<ConceptKey>> = HashMap::new();
+            let mut groups: HashMap<
+                *const MemoryCodeSystem,
+                (Arc<MemoryCodeSystem>, HashSet<&str>),
+            > = HashMap::new();
+            for code in &before {
+                if let Code::Supplied(code_system, _) = code {
+                    groups
+                        .entry(Arc::as_ptr(code_system))
+                        .or_insert_with(|| (Arc::clone(code_system), HashSet::new()))
+                        .1
+                        .insert(code.code());
+                }
+            }
+            for (code_system, codes) in groups.values() {
+                code_system.edges_among(codes, &self.overlay.supplied.budget, &mut edges)?;
+            }
+            let flat: Vec<ExpansionContains> = before.iter().map(Code::entry).collect();
+            let mut contains = nest_expansion(flat, &edges, req.max_expansion_size)?;
+            contains.extend(from_store);
+            return Ok(ExpandResponse {
+                total,
+                offset: None,
+                contains,
+                warnings,
+            });
+        }
+
+        let contains = if paged {
+            let count = req.count.unwrap_or(0) as usize;
+            let mut page: Vec<ExpansionContains> = before
+                .iter()
+                .skip(offset)
+                .take(count)
+                .map(Code::entry)
+                .collect();
+            page.extend(from_store);
+            let room = count.saturating_sub(page.len());
+            let skip = offset.saturating_sub(before.len() + stored_total);
+            page.extend(after.iter().skip(skip).take(room).map(Code::entry));
+            page
+        } else {
+            before
+                .iter()
+                .map(Code::entry)
+                .chain(from_store)
+                .chain(after.iter().map(Code::entry))
+                .skip(offset)
+                .collect()
+        };
+        Ok(ExpandResponse {
+            total,
+            offset: req.offset,
+            contains,
+            warnings,
+        })
+    }
+}
+
+/// The code system a clause is on.
+enum ClauseSystem {
+    /// None, or one the store answers for. `unknown` when the request supplies
+    /// the code system too, and neither has the version.
+    NotSupplied { unknown: bool },
+    /// One the request supplies.
+    Supplied(Arc<MemoryCodeSystem>),
+    /// One only the request supplies, in a version it does not.
+    UnknownVersion { pin: String, message: String },
+}
+
+/// The version the include clauses of `value_set` name for each code system:
+/// `Some(None)` when they name none, and `None` when they differ, or when the
+/// codes may come from an imported value set.
+fn clause_versions(
+    req: &ExpandRequest,
+    value_set: &Value,
+) -> HashMap<String, Option<Option<String>>> {
+    let includes = clauses(value_set, "include");
+    let mut versions: HashMap<String, Option<Option<String>>> = HashMap::new();
+    if includes.iter().any(has_references) {
+        return versions;
+    }
+    let defaults: HashMap<String, String> =
+        compose_parameters::system_version_defaults(&value_set["compose"])
+            .into_iter()
+            .collect();
+    for clause in includes {
+        let Some(system) = text(clause, "system") else {
+            continue;
+        };
+        let version = req
+            .force_system_versions
+            .get(system)
+            .map(String::as_str)
+            .or_else(|| text(clause, "version"))
+            .or_else(|| req.system_version_defaults.get(system).map(String::as_str))
+            .or_else(|| defaults.get(system).map(String::as_str))
+            .map(str::to_string);
+        match versions.get_mut(system) {
+            Some(known) => {
+                if known.as_ref() != Some(&version) {
+                    *known = None;
+                }
+            }
+            None => {
+                versions.insert(system.to_string(), Some(version));
+            }
+        }
+    }
+    versions
+}
+
+/// Whether an exclude clause takes out its codes in the version they are
+/// selected from only; see [`Denied`].
+fn by_version(clause: &Value, versions_match: Option<bool>) -> bool {
+    !has_references(clause)
+        && text(clause, "version").is_some()
+        && match versions_match {
+            Some(matching) => !matching,
+            None => filled(clause, "concept"),
+        }
+}
+
+fn is_unknown_version(error: &HtsError) -> bool {
+    matches!(error, HtsError::NotFound(message) if message.starts_with(UNKNOWN_VERSION))
+}
+
+fn too_deep() -> HtsError {
+    HtsError::TooCostly(format!(
+        "The value set imports value sets more than {MAX_IMPORT_DEPTH} levels deep on the way \
+         to a code system supplied with the request"
+    ))
+}
+
+impl<B: TerminologyBackend> Overlay<B> {
     /// The stored value set a reference to `url` (and `version`) means.
-    async fn stored_value_set(
+    pub(super) async fn stored_value_set(
         &self,
         ctx: &TenantContext,
         url: &str,
@@ -255,443 +1608,28 @@ impl<B: TerminologyBackend> Overlay<B> {
         Ok(hits.pop())
     }
 
-    /// Whether `value_set` uses a supplied code system from memory, itself
-    /// or through what it imports.
-    fn touches<'a>(
-        &'a self,
-        ctx: &'a TenantContext,
-        value_set: &'a Value,
-        req: &'a ExpandRequest,
-        memo: &'a mut Memo,
-        depth: usize,
-    ) -> Boxed<'a, bool> {
-        Box::pin(async move {
-            let compose = &value_set["compose"];
-            for name in ["include", "exclude"] {
-                for clause in clauses(value_set, name) {
-                    if self
-                        .clause_memory(ctx, clause, compose, req)
-                        .await?
-                        .is_some()
-                    {
-                        return Ok(true);
-                    }
-                    for reference in references(clause) {
-                        if self
-                            .reference_touches(ctx, reference, value_set, req, memo, depth)
-                            .await?
-                        {
-                            return Ok(true);
-                        }
-                    }
-                }
-            }
-            Ok(false)
-        })
-    }
-
-    async fn reference_touches(
+    /// The implicit value set `url` (`<code system>?fhir_vs…`) of a supplied
+    /// code system: all its codes, or those below one of them.
+    pub(super) async fn implicit_value_set(
         &self,
         ctx: &TenantContext,
-        reference: &str,
-        holder: &Value,
-        req: &ExpandRequest,
-        memo: &mut Memo,
-        depth: usize,
-    ) -> Result<bool, HtsError> {
-        if let Some(&known) = memo.touches.get(reference) {
-            return Ok(known);
-        }
-        // Past the depth followed here, and on a cycle, the stored backend
-        // decides what the reference is worth.
-        if depth >= MAX_IMPORT_DEPTH {
-            return Ok(false);
-        }
-        let Some(imported) = self.referenced(ctx, reference, holder, req, memo).await? else {
-            return Ok(false);
+        url: &str,
+    ) -> Result<Option<Value>, HtsError> {
+        let Some((system, query)) = url.split_once("?fhir_vs") else {
+            return Ok(None);
         };
-        let contained = reference.starts_with('#');
-        if !contained {
-            // A reference that leads back to itself does not touch by that.
-            memo.touches.insert(reference.to_string(), false);
+        if self.memory(ctx, system, None).await?.is_none() {
+            return Ok(None);
         }
-        let touches = self.touches(ctx, &imported, req, memo, depth + 1).await?;
-        if !contained {
-            memo.touches.insert(reference.to_string(), touches);
-        }
-        Ok(touches)
-    }
-
-    /// All the codes of `value_set`, flat: from the stored backend when it
-    /// uses nothing supplied, else put together here.
-    fn all_codes<'a>(
-        &'a self,
-        ctx: &'a TenantContext,
-        value_set: &'a Value,
-        req: &'a ExpandRequest,
-        memo: &'a mut Memo,
-        depth: usize,
-    ) -> Boxed<'a, Vec<ExpansionContains>> {
-        Box::pin(async move {
-            let request = all_codes_request(req, value_set.clone());
-            if self.touches(ctx, value_set, req, memo, depth).await? {
-                return Ok(self
-                    .evaluate(ctx, value_set, &request, memo, depth)
-                    .await?
-                    .contains);
-            }
-            self.supplied.budget.charge_store_read()?;
-            Ok(self.stored.expand(ctx, request).await?.contains)
-        })
-    }
-
-    /// How `clause` of `holder` is answered, and by which codes when that is
-    /// in the request.
-    async fn part(
-        &self,
-        ctx: &TenantContext,
-        clause: &Value,
-        holder: &Value,
-        req: &ExpandRequest,
-        memo: &mut Memo,
-        depth: usize,
-    ) -> Result<Part, HtsError> {
-        let budget = &self.supplied.budget;
-        let own = self
-            .clause_memory(ctx, clause, &holder["compose"], req)
-            .await?;
-        let refs = references(clause);
-        if refs.is_empty() {
-            return Ok(match own {
-                Some(code_system) => Part::Memory(code_system.select(clause, budget)?),
-                None => Part::Stored,
-            });
-        }
-        let mut touching = own.is_some();
-        for reference in &refs {
-            if touching {
-                break;
-            }
-            touching = self
-                .reference_touches(ctx, reference, holder, req, memo, depth)
-                .await?;
-        }
-        if !touching {
-            return Ok(Part::Stored);
-        }
-        if depth >= MAX_IMPORT_DEPTH {
-            return Err(HtsError::TooCostly(format!(
-                "The value set imports value sets more than {MAX_IMPORT_DEPTH} levels deep \
-                 on the way to a code system supplied with the request"
-            )));
-        }
-        // The codes that are in every value set the clause names, and, when
-        // it names a code system too, that its own selection has.
-        let mut codes: Option<Vec<ExpansionContains>> = None;
-        for reference in &refs {
-            let imported = self
-                .referenced(ctx, reference, holder, req, memo)
-                .await?
-                .ok_or_else(|| {
-                    HtsError::NotFound(format!(
-                        "A definition for the value Set '{reference}' could not be found"
-                    ))
-                })?;
-            let list = self.all_codes(ctx, &imported, req, memo, depth + 1).await?;
-            budget.charge(list.len())?;
-            codes = Some(match codes {
-                None => list,
-                Some(mut kept) => {
-                    let also: HashSet<(String, String)> = list.iter().map(key).collect();
-                    kept.retain(|entry| also.contains(&key(entry)));
-                    kept
-                }
-            });
-        }
-        let mut codes = codes.unwrap_or_default();
-        if clause["system"].as_str().is_some_and(|s| !s.is_empty()) {
-            let mut local = clause.clone();
-            if let Some(object) = local.as_object_mut() {
-                object.remove("valueSet");
-            }
-            let selection = match own {
-                Some(code_system) => code_system.select(&local, budget)?,
-                None => {
-                    let only = with_clauses(holder, vec![local], Vec::new());
-                    budget.charge_store_read()?;
-                    self.stored
-                        .expand(ctx, all_codes_request(req, only))
-                        .await?
-                        .contains
-                }
-            };
-            budget.charge(selection.len())?;
-            let also: HashSet<(String, String)> = selection.iter().map(key).collect();
-            codes.retain(|entry| also.contains(&key(entry)));
-        }
-        Ok(Part::Memory(codes))
-    }
-
-    /// Leaves out of `codes` what the request's restrictions leave out.
-    async fn restrict(
-        &self,
-        ctx: &TenantContext,
-        codes: &mut Vec<ExpansionContains>,
-        restriction: ExpansionRestriction,
-    ) -> Result<(), HtsError> {
-        if !restriction.any() || codes.is_empty() {
-            return Ok(());
-        }
-        let mut by_system: Vec<(&str, Vec<String>)> = Vec::new();
-        for entry in codes.iter() {
-            match by_system.iter_mut().find(|(s, _)| *s == entry.system) {
-                Some((_, list)) => list.push(entry.code.clone()),
-                None => by_system.push((&entry.system, vec![entry.code.clone()])),
-            }
-        }
-        let mut dropped: HashSet<(String, String)> = HashSet::new();
-        for (system, list) in by_system {
-            if !self.in_memory(system) {
-                self.supplied.budget.charge_store_read()?;
-            }
-            let flags = self.concept_expansion_flags(ctx, system, &list).await?;
-            dropped.extend(
-                flags
-                    .into_iter()
-                    .filter(|(_, flags)| restriction.drops(*flags))
-                    .map(|(code, _)| (system.to_string(), code)),
-            );
-        }
-        codes.retain(|entry| !dropped.contains(&key(entry)));
-        Ok(())
-    }
-
-    /// The expansion of `value_set`, which uses a supplied code system.
-    fn evaluate<'a>(
-        &'a self,
-        ctx: &'a TenantContext,
-        value_set: &'a Value,
-        req: &'a ExpandRequest,
-        memo: &'a mut Memo,
-        depth: usize,
-    ) -> Boxed<'a, ExpandResponse> {
-        Box::pin(async move {
-            let budget = &self.supplied.budget;
-            let compose = &value_set["compose"];
-            let includes = clauses(value_set, "include");
-            let mut before: Vec<ExpansionContains> = Vec::new();
-            let mut after: Vec<ExpansionContains> = Vec::new();
-            let mut stored_includes: Vec<Value> = Vec::new();
-            for clause in includes {
-                match self.part(ctx, clause, value_set, req, memo, depth).await? {
-                    Part::Memory(codes) if stored_includes.is_empty() => before.extend(codes),
-                    Part::Memory(codes) => after.extend(codes),
-                    Part::Stored => stored_includes.push(clause.clone()),
-                }
-            }
-
-            // Excludes. As in the stored backend, a clause removes its codes
-            // whatever their version, unless it lists codes of one version.
-            let versions_match = compose_parameters::versions_match(compose);
-            let mut denied: HashSet<(String, String)> = HashSet::new();
-            let mut denied_versioned: HashSet<(String, String, String)> = HashSet::new();
-            let mut stored_excludes: Vec<Value> = Vec::new();
-            for clause in clauses(value_set, "exclude") {
-                match self.part(ctx, clause, value_set, req, memo, depth).await? {
-                    Part::Stored => stored_excludes.push(clause.clone()),
-                    Part::Memory(codes) => {
-                        let listed_version =
-                            clause["concept"].as_array().is_some_and(|c| !c.is_empty())
-                                && clause["version"].is_string()
-                                && versions_match != Some(true);
-                        for entry in codes {
-                            match (listed_version, entry.version.clone()) {
-                                (true, Some(version)) => {
-                                    denied_versioned.insert((entry.system, version, entry.code));
-                                }
-                                _ => {
-                                    denied.insert((entry.system, entry.code));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let keep = |entry: &ExpansionContains| {
-                !denied.contains(&key(entry))
-                    && !entry.version.as_ref().is_some_and(|version| {
-                        denied_versioned.contains(&(
-                            entry.system.clone(),
-                            version.clone(),
-                            entry.code.clone(),
-                        ))
-                    })
-            };
-            before.retain(keep);
-            after.retain(keep);
-            dedupe_expansion(&mut before);
-            dedupe_expansion(&mut after);
-            if !before.is_empty() && !after.is_empty() {
-                let first: HashSet<(String, String, Option<String>)> = before
-                    .iter()
-                    .map(|e| (e.system.clone(), e.code.clone(), e.version.clone()))
-                    .collect();
-                after.retain(|e| {
-                    !first.contains(&(e.system.clone(), e.code.clone(), e.version.clone()))
-                });
-            }
-
-            if let Some(text) = req.filter.as_deref().filter(|f| !f.is_empty()) {
-                let needle = text.to_lowercase();
-                let matches = |entry: &ExpansionContains| {
-                    entry.code.to_lowercase().contains(&needle)
-                        || entry
-                            .display
-                            .as_deref()
-                            .is_some_and(|d| d.to_lowercase().contains(&needle))
-                };
-                before.retain(matches);
-                after.retain(matches);
-            }
-            let restriction = ExpansionRestriction::of(req);
-            self.restrict(ctx, &mut before, restriction).await?;
-            self.restrict(ctx, &mut after, restriction).await?;
-
-            let enumerated = !includes.is_empty()
-                && includes.iter().all(|clause| {
-                    let filled =
-                        |name: &str| clause[name].as_array().is_some_and(|a| !a.is_empty());
-                    filled("concept") && !filled("filter") && !filled("valueSet")
-                });
-            let want_tree = req.hierarchical == Some(true) && !enumerated;
-            let paged = !want_tree && req.count.is_some();
-            let memory_total = before.len() + after.len();
-            let offset = req.offset.unwrap_or(0) as usize;
-
-            // The stored part: the clauses that need nothing supplied, as one
-            // value set. A stored code system this server does not have is
-            // left out with a warning, as the stored backend does when it
-            // has some of the code systems of a value set.
-            let mut warnings: Vec<String> = Vec::new();
-            let mut usable: Vec<Value> = Vec::new();
-            for clause in stored_includes {
-                let system = clause["system"].as_str().filter(|s| !s.is_empty());
-                match system {
-                    Some(system)
-                        if references(&clause).is_empty()
-                            && !self.stored.code_system_exists(ctx, system).await? =>
-                    {
-                        warnings.push(format!(
-                            "CodeSystem {system} was not found and has been excluded from the \
-                             expansion"
-                        ));
-                    }
-                    _ => usable.push(clause),
-                }
-            }
-            let mut stored_total = 0usize;
-            let mut stored_codes: Vec<ExpansionContains> = Vec::new();
-            if !usable.is_empty() {
-                // What the request already has, or leaves out, of the stored
-                // code systems is not to come back from the store.
-                let listed = before
-                    .iter()
-                    .chain(&after)
-                    .map(key)
-                    .chain(denied.iter().cloned())
-                    .filter(|(system, _)| !self.in_memory(system));
-                stored_excludes.extend(listing(listed));
-                let mut request = ExpandRequest {
-                    url: None,
-                    value_set_version: None,
-                    selected_value_set_id: None,
-                    value_set: Some(with_clauses(value_set, usable, stored_excludes)),
-                    ..req.clone()
-                };
-                request.offset = None;
-                if paged {
-                    let count = req.count.unwrap_or(0) as usize;
-                    let from_before = count.min(before.len().saturating_sub(offset));
-                    request.offset = Some(offset.saturating_sub(before.len()) as u32);
-                    request.count = Some((count - from_before) as u32);
-                }
-                budget.charge_store_read()?;
-                let response = self.stored.expand(ctx, request).await?;
-                stored_total = response
-                    .total
-                    .map_or(response.contains.len(), |total| total as usize);
-                stored_codes = response.contains;
-                warnings.extend(response.warnings);
-            }
-
-            let total = memory_total + stored_total;
-            if !paged
-                && let Some(limit) = req.max_expansion_size
-                && total > limit as usize
-            {
-                return Err(HtsError::expansion_too_costly(
-                    "ValueSet expansion",
-                    total,
-                    limit,
-                ));
-            }
-            let total = Some(u32::try_from(total).unwrap_or(u32::MAX));
-
-            if want_tree {
-                before.extend(after);
-                let mut edges: HashMap<ConceptKey, Vec<ConceptKey>> = HashMap::new();
-                let mut groups: Vec<(SystemVersion<'_>, HashSet<&str>)> = Vec::new();
-                for entry in &before {
-                    let group = (entry.system.as_str(), entry.version.as_deref());
-                    match groups.iter_mut().find(|(g, _)| *g == group) {
-                        Some((_, codes)) => {
-                            codes.insert(&entry.code);
-                        }
-                        None => groups.push((group, HashSet::from([entry.code.as_str()]))),
-                    }
-                }
-                for ((system, version), codes) in &groups {
-                    if let Some(code_system) = self
-                        .supplied
-                        .state(system)
-                        .and_then(|state| state.pick(*version).cloned())
-                        .filter(|cs| cs.version.as_deref() == *version)
-                    {
-                        budget.charge(code_system.len())?;
-                        code_system.edges_among(codes, &mut edges);
-                    }
-                }
-                let mut contains = nest_expansion(before, &edges, req.max_expansion_size)?;
-                contains.extend(stored_codes);
-                return Ok(ExpandResponse {
-                    total,
-                    offset: None,
-                    contains,
-                    warnings,
-                });
-            }
-
-            let contains = if paged {
-                let count = req.count.unwrap_or(0) as usize;
-                let mut page: Vec<ExpansionContains> =
-                    before.into_iter().skip(offset).take(count).collect();
-                page.extend(stored_codes);
-                let room = count.saturating_sub(page.len());
-                let skip = offset.saturating_sub(memory_total - after.len() + stored_total);
-                page.extend(after.into_iter().skip(skip).take(room));
-                page
-            } else {
-                before.extend(stored_codes);
-                before.extend(after);
-                before.into_iter().skip(offset).collect()
-            };
-            Ok(ExpandResponse {
-                total,
-                offset: req.offset,
-                contains,
-                warnings,
-            })
-        })
+        let clause = match query.strip_prefix("=isa/") {
+            Some(code) => json!({"system": system, "filter": [
+                {"property": "concept", "op": "is-a", "value": code}]}),
+            None if query.is_empty() => json!({"system": system}),
+            None => return Ok(None),
+        };
+        Ok(Some(
+            json!({"resourceType": "ValueSet", "compose": {"include": [clause]}}),
+        ))
     }
 
     /// The value set the request expands, when it can be read here: the
@@ -711,21 +1649,8 @@ impl<B: TerminologyBackend> Overlay<B> {
         let Some(url) = req.url.as_deref() else {
             return Ok(None);
         };
-        // The implicit value set of a supplied code system: all its codes,
-        // or those below one of them.
-        if let Some((system, query)) = url.split_once("?fhir_vs") {
-            if self.memory(ctx, system, None).await?.is_none() {
-                return Ok(None);
-            }
-            let clause = match query.strip_prefix("=isa/") {
-                Some(code) => json!({"system": system, "filter": [
-                    {"property": "concept", "op": "is-a", "value": code}]}),
-                None if query.is_empty() => json!({"system": system}),
-                None => return Ok(None),
-            };
-            return Ok(Some(
-                json!({"resourceType": "ValueSet", "compose": {"include": [clause]}}),
-            ));
+        if url.contains("?fhir_vs") {
+            return self.implicit_value_set(ctx, url).await;
         }
         let (url, version) = match url.split_once('|') {
             Some((url, version)) if !version.is_empty() => (url, Some(version.to_string())),
@@ -740,7 +1665,8 @@ impl<B: TerminologyBackend> Overlay<B> {
         if let Some(value_set) = TxValueSets::new(&req.tx_resources).get(url, version.as_deref()) {
             return Ok(Some(value_set.clone()));
         }
-        self.stored_value_set(ctx, url, version.as_deref()).await
+        let found = self.stored_value_set(ctx, url, version.as_deref()).await?;
+        Ok(found.filter(|value_set| in_force(value_set, req.date.as_deref())))
     }
 
     /// `ValueSetOperations::expand` of the overlay.
@@ -749,61 +1675,217 @@ impl<B: TerminologyBackend> Overlay<B> {
         ctx: &TenantContext,
         req: ExpandRequest,
     ) -> Result<ExpandResponse, HtsError> {
-        if self.supplied.has_code_systems()
-            && let Some(value_set) = self.requested_value_set(ctx, &req).await?
-        {
-            let mut memo = Memo::default();
-            if self.touches(ctx, &value_set, &req, &mut memo, 0).await? {
-                return self.evaluate(ctx, &value_set, &req, &mut memo, 0).await;
-            }
+        if !self.supplied.has_code_systems() {
+            return self.stored.expand(ctx, req).await;
         }
-        self.stored.expand(ctx, req).await
+        let Some(value_set) = self.requested_value_set(ctx, &req).await? else {
+            return self.stored.expand(ctx, req).await;
+        };
+        let work = {
+            let overlay = self.clone();
+            let ctx = ctx.clone();
+            let req = req.clone();
+            move || async move {
+                let mut memo = Memo::default();
+                let scope = Scope::of(&req, false);
+                let mut evaluation = Evaluation::new(&overlay, &ctx, &req, scope, &mut memo);
+                let node = evaluation.memo.root("", || Arc::new(value_set));
+                evaluation.explore(node).await?;
+                if !evaluation.memo.touches(node) {
+                    return Ok(None);
+                }
+                evaluation.expansion(node).await.map(Some)
+            }
+        };
+        match self.on_request_thread(work).await? {
+            Some(response) => Ok(response),
+            None => self.stored.expand(ctx, req).await,
+        }
+    }
+}
+
+/// Whether a stored value set is one the stored backends use at `date`: they
+/// read the resources whose own date is not later.
+pub(super) fn in_force(value_set: &Value, date: Option<&str>) -> bool {
+    date.is_none_or(|date| {
+        value_set["date"]
+            .as_str()
+            .is_some_and(|stated| stated <= date)
+    })
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use crate::backends::SqliteTerminologyBackend;
+    use crate::backends::supplied::{MAX_SUPPLIED_WORK, Supplied};
+    use crate::traits::ValueSetOperations;
+
+    const SYSTEM: &str = "http://cs";
+
+    fn overlay(concepts: Value) -> Overlay<SqliteTerminologyBackend> {
+        let code_system = json!({"resourceType": "CodeSystem", "url": SYSTEM, "version": "1",
+                                 "content": "complete", "concept": concepts});
+        let supplied =
+            Supplied::from_params(&[json!({"name": "tx-resource", "resource": code_system})])
+                .unwrap()
+                .unwrap();
+        let store = SqliteTerminologyBackend::in_memory().unwrap();
+        Overlay::new(Arc::new(store), supplied)
     }
 
-    /// `ValueSetOperations::value_set_answered_in_request` of the overlay:
-    /// the stored value set `url`, when a code of one of `systems` can only
-    /// be validated against it with a supplied code system.
-    pub(super) async fn stored_value_set_using_supplied(
-        &self,
-        ctx: &TenantContext,
-        url: &str,
-        version: Option<&str>,
-        systems: &[String],
-    ) -> Result<Option<Value>, HtsError> {
-        if !self.supplied.has_code_systems() || url.contains("?fhir_vs") {
-            return Ok(None);
+    fn value_set(url: &str, include: Value) -> Value {
+        json!({"resourceType": "ValueSet", "url": url, "compose": {"include": include}})
+    }
+
+    fn codes(response: &ExpandResponse) -> Vec<&str> {
+        response.contains.iter().map(|c| c.code.as_str()).collect()
+    }
+
+    /// `width` clauses that import the next level, `depth` levels down to the
+    /// supplied code system.
+    fn levels(width: usize, depth: usize) -> Vec<Value> {
+        (0..=depth)
+            .map(|at| {
+                let clause = if at == depth {
+                    json!({"system": SYSTEM})
+                } else {
+                    json!({"valueSet": [format!("http://vs/{}", at + 1)]})
+                };
+                value_set(
+                    &format!("http://vs/{at}"),
+                    Value::Array(vec![clause; width]),
+                )
+            })
+            .collect()
+    }
+
+    /// The cost of a value set is what it says, not the number of ways
+    /// through it: each level is evaluated once.
+    #[tokio::test]
+    async fn the_work_grows_with_the_references_not_with_the_paths() {
+        let ctx = TenantContext::system();
+        let mut spent = Vec::new();
+        let (width, depths) = (6, [2, 4, 8]);
+        for depth in depths {
+            let overlay = overlay(json!([{"code": "a"}, {"code": "b"}]));
+            let mut value_sets = levels(width, depth);
+            let request = ExpandRequest {
+                value_set: Some(value_sets.remove(0)),
+                tx_resources: value_sets,
+                ..Default::default()
+            };
+            let response = overlay.expand(&ctx, request).await.unwrap();
+            assert_eq!(codes(&response), ["a", "b"]);
+            spent.push(overlay.supplied.budget.spent());
         }
-        let Some(mut value_set) = self.stored_value_set(ctx, url, version).await? else {
-            return Ok(None);
+        for (spent, depth) in spent.iter().zip(depths) {
+            let references = width * depth;
+            assert!(*spent >= references * REFERENCE_WORK, "{spent}");
+            assert!(*spent < 2 * references * REFERENCE_WORK, "{spent}");
+        }
+    }
+
+    /// Deeper than the limit is refused whatever was evaluated before.
+    #[tokio::test]
+    async fn a_chain_of_imports_has_a_limit() {
+        let ctx = TenantContext::system();
+        for (depth, allowed) in [(MAX_IMPORT_DEPTH, true), (MAX_IMPORT_DEPTH + 1, false)] {
+            // The second clause starts one level down: what is below it is
+            // evaluated already when the first one gets there, or not.
+            for order in [[1, 2], [2, 1]] {
+                let overlay = overlay(json!([{"code": "a"}]));
+                let mut value_sets = levels(1, depth);
+                value_sets[0]["compose"]["include"] = order
+                    .iter()
+                    .map(|at| json!({"valueSet": [format!("http://vs/{at}")]}))
+                    .collect();
+                let request = ExpandRequest {
+                    value_set: Some(value_sets.remove(0)),
+                    tx_resources: value_sets,
+                    ..Default::default()
+                };
+                match overlay.expand(&ctx, request).await {
+                    Ok(response) => assert!(allowed && codes(&response) == ["a"], "{depth}"),
+                    Err(e) => assert!(!allowed && matches!(e, HtsError::TooCostly(_)), "{e}"),
+                }
+            }
+        }
+    }
+
+    /// A `#id` names what the value set itself contains before what the
+    /// resource around it contains, and one id in two places is two value
+    /// sets.
+    #[tokio::test]
+    async fn a_contained_reference_is_resolved_where_it_stands() {
+        let ctx = TenantContext::system();
+        let overlay = overlay(json!([{"code": "a"}, {"code": "b"}, {"code": "c"}]));
+        let contained = |id: &str, include: Value, inner: Value| {
+            json!({"resourceType": "ValueSet", "id": id, "contained": inner,
+                   "compose": {"include": include}})
         };
-        let req = ExpandRequest::default();
-        let mut memo = Memo::default();
-        if !self.touches(ctx, &value_set, &req, &mut memo, 0).await? {
-            return Ok(None);
+        let one = |code: &str| json!([{"system": SYSTEM, "concept": [{"code": code}]}]);
+        let mut top = value_set(
+            "http://vs",
+            json!([{"valueSet": ["#x"]}, {"valueSet": ["#inner"]}, {"valueSet": ["#sibling"]}]),
+        );
+        top["contained"] = json!([
+            contained("x", one("a"), json!([])),
+            contained(
+                "inner",
+                json!([{"valueSet": ["#x"]}]),
+                json!([contained("x", one("b"), json!([]))])
+            ),
+            contained("sibling", json!([{"valueSet": ["#y"]}]), json!([])),
+            contained("y", one("c"), json!([])),
+        ]);
+        let request = ExpandRequest {
+            value_set: Some(top),
+            ..Default::default()
+        };
+        let response = overlay.expand(&ctx, request).await.unwrap();
+        assert_eq!(codes(&response), ["a", "b", "c"]);
+    }
+
+    /// The evaluation does not run on the thread that polls the request, and
+    /// ends when the request is dropped.
+    #[tokio::test]
+    async fn a_dropped_request_is_not_evaluated_to_its_end() {
+        let ctx = TenantContext::system();
+        let concepts: Value = (0..2_000)
+            .map(|i| json!({"code": format!("c{i}")}))
+            .collect();
+        let filter = json!({"property": "concept", "op": "regex", "value": "c[0-9]+"});
+        let clause = json!({"system": SYSTEM, "filter": [filter]});
+        let request = ExpandRequest {
+            value_set: Some(value_set("http://vs", Value::Array(vec![clause; 900]))),
+            ..Default::default()
+        };
+        // Over the limit: a request that is not dropped spends all of it.
+        let whole = overlay(concepts.clone());
+        assert!(matches!(
+            whole.expand(&ctx, request.clone()).await,
+            Err(HtsError::TooCostly(_))
+        ));
+        assert!(whole.supplied.budget.spent() > MAX_SUPPLIED_WORK);
+
+        let overlay = overlay(concepts);
+        let supplied = Arc::clone(&overlay.supplied);
+        let mut pending = Box::pin(overlay.expand(&ctx, request));
+        // 900 clauses are explored first; dropped once codes are selected.
+        while supplied.budget.spent() < 1_000 {
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("answered on the thread that polls"),
+                () = tokio::task::yield_now() => {}
+            }
         }
-        if systems.is_empty() {
-            return Ok(Some(value_set));
+        drop(pending);
+        drop(overlay);
+        // The work holds what is supplied until it ends.
+        while Arc::strong_count(&supplied) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        // A code of a stored code system is validated by the stored backend
-        // as before: what is supplied cannot change whether it is in the
-        // value set.
-        let mut supplied = false;
-        for system in systems {
-            supplied |= self.url_state(ctx, system).await?.is_some() && self.in_memory(system);
-        }
-        if !supplied {
-            return Ok(None);
-        }
-        // Only the clauses that can hold a code of these systems are
-        // expanded: a large stored code system beside them is not.
-        if let Some(includes) = value_set["compose"]["include"].as_array_mut() {
-            includes.retain(|clause| {
-                !references(clause).is_empty()
-                    || clause["system"]
-                        .as_str()
-                        .is_none_or(|system| systems.iter().any(|s| s == system))
-            });
-        }
-        Ok(Some(value_set))
+        assert!(supplied.budget.spent() < MAX_SUPPLIED_WORK);
     }
 }

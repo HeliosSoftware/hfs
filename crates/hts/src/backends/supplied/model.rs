@@ -15,7 +15,7 @@ use super::Budget;
 use crate::backends::RequestedProperties;
 use crate::backends::code_case;
 use crate::backends::known_properties::{KnownPropertyCodes, PropertyPredicate};
-use crate::backends::regex_filter;
+use crate::backends::{regex_filter, request_scope};
 use crate::error::HtsError;
 use crate::import::bundle_parser::parse_code_system_concepts;
 use crate::traits::{ConceptDesignation, ConceptExpansionFlags};
@@ -38,6 +38,12 @@ struct Concept {
     children: Vec<u32>,
 }
 
+/// Concept visits one filter counts as beyond the concepts it looks at: what
+/// it takes to read it, and to compile it when it is a regular expression.
+const FILTER_WORK: usize = 100;
+/// Bytes a regular expression is matched against for one more concept visit.
+const REGEX_BYTES_PER_VISIT: usize = 64;
+
 /// A supplied CodeSystem that is not a supplement.
 pub(crate) struct MemoryCodeSystem {
     pub(crate) url: String,
@@ -57,9 +63,12 @@ pub(crate) struct MemoryCodeSystem {
     concepts: Vec<Concept>,
     by_code: HashMap<String, u32>,
     /// Codes by their folded spelling; filled for a code system that is not
-    /// case sensitive only.
-    by_fold: HashMap<String, Vec<u32>>,
+    /// case sensitive only. `None` for a spelling several codes fold to: none
+    /// of them is then the one a request means.
+    by_fold: HashMap<String, Option<u32>>,
     known: KnownPropertyCodes,
+    /// Properties of all the concepts together.
+    property_count: usize,
     has_edges: bool,
 }
 
@@ -134,13 +143,13 @@ impl MemoryCodeSystem {
             concepts[parent as usize].children.push(child);
             concepts[child as usize].parents.push(parent);
         }
-        let mut by_fold: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_fold: HashMap<String, Option<u32>> = HashMap::new();
         if case_insensitive {
             for (index, concept) in concepts.iter().enumerate() {
                 by_fold
                     .entry(code_case::fold(&concept.code).into_owned())
-                    .or_default()
-                    .push(index as u32);
+                    .and_modify(|unique| *unique = None)
+                    .or_insert(Some(index as u32));
             }
         }
         let header = match &*resource {
@@ -163,6 +172,7 @@ impl MemoryCodeSystem {
             known: KnownPropertyCodes::from_declarations(cs.get("property")),
             url,
             case_insensitive,
+            property_count: concepts.iter().map(|c| c.properties.len()).sum(),
             concepts,
             by_code,
             by_fold,
@@ -170,10 +180,6 @@ impl MemoryCodeSystem {
             refusal: crate::modifiers::find_refusal(&resource),
             resource,
         }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.concepts.len()
     }
 
     /// `url|version`, or the url of a code system without a version.
@@ -192,21 +198,33 @@ impl MemoryCodeSystem {
 
     /// The concept `code` names, and whether the code system writes it in
     /// another case.
-    fn find(&self, code: &str) -> Option<(u32, bool)> {
+    pub(crate) fn find(&self, code: &str) -> Option<(u32, bool)> {
         if let Some(&index) = self.by_code.get(code) {
             return Some((index, false));
         }
         if !self.case_insensitive || !code_case::can_differ_by_case(code) {
             return None;
         }
-        let candidates = self.by_fold.get(code_case::fold(code).as_ref())?;
-        let stored = code_case::stored_spelling(
-            code,
-            candidates
-                .iter()
-                .map(|&i| self.concepts[i as usize].code.as_str()),
-        )?;
-        self.by_code.get(stored).map(|&index| (index, true))
+        let index = (*self.by_fold.get(code_case::fold(code).as_ref())?)?;
+        Some((index, true))
+    }
+
+    pub(crate) fn code(&self, index: u32) -> &str {
+        &self.concepts[index as usize].code
+    }
+
+    pub(crate) fn display(&self, index: u32) -> Option<&str> {
+        self.concepts[index as usize].display.as_deref()
+    }
+
+    pub(crate) fn flags(&self, index: u32) -> ConceptExpansionFlags {
+        self.flags_of(&self.concepts[index as usize])
+    }
+
+    /// Charges the reading of the properties of one concept: every property
+    /// is compared with the names the code system gives the built-in ones.
+    fn charge_properties(&self, concept: &Concept, budget: &Budget) -> Result<(), HtsError> {
+        budget.charge(1 + concept.properties.len() * (1 + self.known.names() / 16) / 4)
     }
 
     fn pairs(concept: &Concept) -> impl Iterator<Item = (&str, &str)> {
@@ -226,12 +244,24 @@ impl MemoryCodeSystem {
 
     // ── $lookup ─────────────────────────────────────────────────────────────
 
-    pub(crate) fn lookup(&self, req: &LookupRequest) -> Result<LookupResponse, HtsError> {
+    pub(crate) fn lookup(
+        &self,
+        req: &LookupRequest,
+        budget: &Budget,
+    ) -> Result<LookupResponse, HtsError> {
         let (index, _) = self
             .find(&req.code)
             .ok_or_else(|| HtsError::NotFound(format!("Concept not found: {}", req.code)))?;
         let concept = &self.concepts[index as usize];
+        budget.charge(
+            concept.properties.len()
+                + concept.designations.len()
+                + concept.parents.len()
+                + concept.children.len(),
+        )?;
         let requested = RequestedProperties::new(&req.properties);
+        let named: HashSet<&str> = req.properties.iter().map(String::as_str).collect();
+        let all_named = named.is_empty() || named.contains("*");
         let stored = &concept.properties;
 
         let mut synthesised: Vec<PropertyValue> = Vec::new();
@@ -241,8 +271,12 @@ impl MemoryCodeSystem {
             value: other.code.clone(),
             description: other.display.clone(),
         };
-        let already =
-            |code: &str, value: &str| stored.iter().any(|p| p.code == code && p.value == value);
+        let stated: HashSet<(&str, &str)> = stored
+            .iter()
+            .filter(|p| matches!(p.code.as_str(), "parent" | "child"))
+            .map(|p| (p.code.as_str(), p.value.as_str()))
+            .collect();
+        let already = |code: &str, value: &str| stated.contains(&(code, value));
         if requested.wants("parent") {
             let mut parents: Vec<&Concept> = concept
                 .parents
@@ -288,8 +322,9 @@ impl MemoryCodeSystem {
                 let Some(&other) = self.by_code.get(&property.value) else {
                     continue;
                 };
-                let rows: Vec<(String, Option<String>, String)> = self.concepts[other as usize]
-                    .designations
+                let designations = &self.concepts[other as usize].designations;
+                budget.charge(designations.len())?;
+                let rows: Vec<(String, Option<String>, String)> = designations
                     .iter()
                     .filter(|d| d.language.is_some())
                     .map(|d| (property.value.clone(), d.language.clone(), d.value.clone()))
@@ -306,7 +341,7 @@ impl MemoryCodeSystem {
             .any(|p| p.code == "notSelectable" && p.value == "true");
         let mut properties: Vec<PropertyValue> = stored
             .iter()
-            .filter(|p| requested.wants(&p.code))
+            .filter(|p| all_named || named.contains(p.code.as_str()))
             .cloned()
             .collect();
         properties.extend(synthesised);
@@ -520,11 +555,14 @@ impl MemoryCodeSystem {
     pub(crate) fn designations(
         &self,
         codes: &[String],
+        budget: &Budget,
         out: &mut HashMap<String, Vec<ConceptDesignation>>,
-    ) {
+    ) -> Result<(), HtsError> {
         for code in codes {
+            budget.charge(1)?;
             if let Some(&index) = self.by_code.get(code) {
                 let designations = &self.concepts[index as usize].designations;
+                budget.charge(designations.len())?;
                 if !designations.is_empty() {
                     out.entry(code.clone())
                         .or_default()
@@ -532,6 +570,7 @@ impl MemoryCodeSystem {
                 }
             }
         }
+        Ok(())
     }
 
     /// What this code system, as a supplement, adds to the designations of
@@ -540,14 +579,17 @@ impl MemoryCodeSystem {
     pub(crate) fn supplement_designations(
         &self,
         codes: &[String],
+        budget: &Budget,
         out: &mut HashMap<String, Vec<ConceptDesignation>>,
-    ) {
+    ) -> Result<(), HtsError> {
         let source = Some(self.canonical());
         for code in codes {
+            budget.charge(1)?;
             let Some((index, _)) = self.find(code) else {
                 continue;
             };
             let concept = &self.concepts[index as usize];
+            budget.charge(concept.designations.len())?;
             let entry = out.entry(code.clone()).or_default();
             entry.extend(concept.designations.iter().map(|d| ConceptDesignation {
                 source: source.clone(),
@@ -569,25 +611,31 @@ impl MemoryCodeSystem {
                 out.remove(code);
             }
         }
+        Ok(())
     }
 
     pub(crate) fn property_values(
         &self,
         codes: &[String],
         properties: &[String],
+        budget: &Budget,
         out: &mut HashMap<String, Vec<PropertyValue>>,
-    ) {
-        let every = properties.iter().any(|p| p == "*");
-        let definition = properties.iter().any(|p| p == "definition");
+    ) -> Result<(), HtsError> {
+        budget.charge(properties.len())?;
+        let named: HashSet<&str> = properties.iter().map(String::as_str).collect();
+        let every = named.contains("*");
+        let definition = named.contains("definition");
         for code in codes {
+            budget.charge(1)?;
             let Some(&index) = self.by_code.get(code) else {
                 continue;
             };
             let concept = &self.concepts[index as usize];
+            budget.charge(concept.properties.len())?;
             let mut values: Vec<PropertyValue> = concept
                 .properties
                 .iter()
-                .filter(|p| every || properties.contains(&p.code))
+                .filter(|p| every || named.contains(p.code.as_str()))
                 .cloned()
                 .collect();
             if definition
@@ -605,16 +653,21 @@ impl MemoryCodeSystem {
                 out.entry(code.clone()).or_default().extend(values);
             }
         }
+        Ok(())
     }
 
     pub(crate) fn expansion_flags(
         &self,
         codes: &[String],
+        budget: &Budget,
         out: &mut HashMap<String, ConceptExpansionFlags>,
-    ) {
+    ) -> Result<(), HtsError> {
         for code in codes {
+            budget.charge(1)?;
             if let Some(&index) = self.by_code.get(code) {
-                let flags = self.flags_of(&self.concepts[index as usize]);
+                let concept = &self.concepts[index as usize];
+                self.charge_properties(concept, budget)?;
+                let flags = self.flags_of(concept);
                 if flags.is_abstract || flags.inactive {
                     let entry = out.entry(code.clone()).or_default();
                     entry.is_abstract |= flags.is_abstract;
@@ -622,12 +675,18 @@ impl MemoryCodeSystem {
                 }
             }
         }
+        Ok(())
     }
 
     /// Which of `codes` the code system lists; one written in another case is
     /// returned as it was asked.
-    pub(crate) fn codes_present(&self, codes: &[String]) -> CodesPresent {
-        CodesPresent {
+    pub(crate) fn codes_present(
+        &self,
+        codes: &[String],
+        budget: &Budget,
+    ) -> Result<CodesPresent, HtsError> {
+        budget.charge(codes.len())?;
+        Ok(CodesPresent {
             system_known: true,
             content: Some(self.content.clone()),
             present: codes
@@ -635,7 +694,7 @@ impl MemoryCodeSystem {
                 .filter(|code| self.find(code).is_some())
                 .cloned()
                 .collect(),
-        }
+        })
     }
 
     /// The `concept` entries of the resource for `codes`, as written. The
@@ -681,7 +740,7 @@ impl MemoryCodeSystem {
 
     // ── compose ─────────────────────────────────────────────────────────────
 
-    fn entry(&self, index: u32) -> ExpansionContains {
+    pub(crate) fn entry(&self, index: u32) -> ExpansionContains {
         let concept = &self.concepts[index as usize];
         ExpansionContains {
             system: self.url.clone(),
@@ -700,12 +759,8 @@ impl MemoryCodeSystem {
     /// The codes one `compose.include` (or `exclude`) clause selects from
     /// this code system, in the order the SQL backends give them: the
     /// filters when the clause has any, else the codes it lists, else every
-    /// code, in definition order.
-    pub(crate) fn select(
-        &self,
-        clause: &Value,
-        budget: &Budget,
-    ) -> Result<Vec<ExpansionContains>, HtsError> {
+    /// code, in definition order. The answer is the positions of the concepts.
+    pub(crate) fn select(&self, clause: &Value, budget: &Budget) -> Result<Vec<u32>, HtsError> {
         let filters = clause["filter"]
             .as_array()
             .map(Vec::as_slice)
@@ -718,11 +773,10 @@ impl MemoryCodeSystem {
                     *keep &= matches;
                 }
             }
-            return Ok(selected
-                .iter()
-                .enumerate()
-                .filter(|(_, keep)| **keep)
-                .map(|(index, _)| self.entry(index as u32))
+            return Ok((0u32..)
+                .zip(selected)
+                .filter(|(_, keep)| *keep)
+                .map(|(index, _)| index)
                 .collect());
         }
         if let Some(listed) = clause["concept"].as_array() {
@@ -731,13 +785,11 @@ impl MemoryCodeSystem {
                 .iter()
                 .filter_map(|c| c["code"].as_str())
                 .filter_map(|code| self.find(code))
-                .map(|(index, _)| self.entry(index))
+                .map(|(index, _)| index)
                 .collect());
         }
         budget.charge(self.concepts.len())?;
-        Ok((0..self.concepts.len() as u32)
-            .map(|index| self.entry(index))
-            .collect())
+        Ok((0..self.concepts.len() as u32).collect())
     }
 
     /// For each concept, whether one filter selects it.
@@ -751,8 +803,17 @@ impl MemoryCodeSystem {
             )));
         };
         let total = self.concepts.len();
-        budget.charge(total)?;
+        // What the filter reads, before it is read: a visit for each concept,
+        // and for its properties when the filter is on those.
+        budget.charge(FILTER_WORK + total + value.len() / 16)?;
+        // An ECL expression is evaluated by the store only.
+        if property == "constraint" {
+            return Err(self.unsupported(property, op));
+        }
         let on_code = matches!(property, "concept" | "code");
+        if !on_code {
+            budget.charge(self.property_count * (1 + self.known.names() / 16) / 4)?;
+        }
         let listed = || -> HashSet<&str> {
             value
                 .split(',')
@@ -764,7 +825,13 @@ impl MemoryCodeSystem {
             self.concepts.iter().map(test).collect()
         };
         if let Some(predicate) = PropertyPredicate::new(&self.known, property, op, value)? {
-            return Ok(by(&|c| predicate.matches(Self::pairs(c))));
+            let matcher = predicate.matcher();
+            let mut out = Vec::with_capacity(total);
+            for concept in &self.concepts {
+                request_scope::check()?;
+                out.push(matcher.matches(Self::pairs(concept)));
+            }
+            return Ok(out);
         }
         let from_set = |set: HashSet<u32>, wanted: bool| -> Vec<bool> {
             (0..total as u32)
@@ -790,6 +857,7 @@ impl MemoryCodeSystem {
                     let regex = regex_filter::compile(value)?;
                     let mut out = Vec::with_capacity(total);
                     for concept in &self.concepts {
+                        budget.charge(concept.code.len() / REGEX_BYTES_PER_VISIT)?;
                         out.push(regex_filter::is_match(&regex, &concept.code)?);
                     }
                     return Ok(out);
@@ -852,6 +920,7 @@ impl MemoryCodeSystem {
                     for concept in &self.concepts {
                         let mut matched = false;
                         for p in concept.properties.iter().filter(|p| p.code == property) {
+                            budget.charge(p.value.len() / REGEX_BYTES_PER_VISIT)?;
                             matched |= regex_filter::is_match(&regex, &p.value)?;
                         }
                         out.push(matched);
@@ -861,11 +930,15 @@ impl MemoryCodeSystem {
                 _ => {}
             }
         }
-        Err(HtsError::VsInvalid(format!(
+        Err(self.unsupported(property, op))
+    }
+
+    fn unsupported(&self, property: &str, op: &str) -> HtsError {
+        HtsError::VsInvalid(format!(
             "The system {} filter with property = {property}, op = {op} is not supported for a \
              code system that is supplied with the request",
             self.url
-        )))
+        ))
     }
 
     /// The parent → children edges among `codes`, for
@@ -874,16 +947,19 @@ impl MemoryCodeSystem {
     pub(crate) fn edges_among(
         &self,
         codes: &HashSet<&str>,
+        budget: &Budget,
         out: &mut HashMap<
             crate::backends::hierarchy::ConceptKey,
             Vec<crate::backends::hierarchy::ConceptKey>,
         >,
-    ) {
+    ) -> Result<(), HtsError> {
+        budget.charge(self.concepts.len())?;
         let key = |c: &Concept| (self.url.clone(), c.code.clone(), self.version.clone());
         for concept in &self.concepts {
             if concept.children.is_empty() || !codes.contains(concept.code.as_str()) {
                 continue;
             }
+            budget.charge(concept.children.len())?;
             let children: Vec<_> = concept
                 .children
                 .iter()
@@ -895,5 +971,6 @@ impl MemoryCodeSystem {
                 out.insert(key(concept), children);
             }
         }
+        Ok(())
     }
 }

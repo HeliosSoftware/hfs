@@ -57,3 +57,11 @@ pub(crate) fn spent() -> bool {
 pub(super) fn current() -> Option<Arc<RequestTotal>> {
     TOTAL.try_with(Arc::clone).ok()
 }
+
+/// Runs `work` with `total` as its row total, or with one of its own when
+/// there is none: for work that moves to another thread, where the total of
+/// the request is not known. See [`current`].
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(super) async fn within<F: Future>(total: Option<Arc<RequestTotal>>, work: F) -> F::Output {
+    TOTAL.scope(total.unwrap_or_default(), work).await
+}

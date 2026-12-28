@@ -43,8 +43,14 @@
 //! anything is built), [`MAX_SUPPLIED_WORK`] concept visits while it is
 //! answered, and [`MAX_SUPPLIED_STORE_READS`] reads of the store made on its
 //! behalf. No transitive closure is built: a hierarchy question walks the
-//! edges, each concept once. The body size limit bounds the bytes, and the
-//! JSON parser the nesting depth.
+//! edges, each concept once. A value set is evaluated once for the request,
+//! however many clauses name it, and every mention of one counts as
+//! [`REFERENCE_WORK`] visits even when it brings nothing in. The body size
+//! limit bounds the bytes, and the JSON parser the nesting depth.
+//!
+//! What loops over concepts, clauses or references runs on a blocking
+//! thread, not on one that serves other requests, and ends when the request
+//! is dropped: [`Budget::charge`] is also where that is noticed.
 //!
 //! [`AppState`]: crate::state::AppState
 //! [`AppState::for_request`]: crate::state::AppState::for_request
@@ -52,6 +58,7 @@
 pub(crate) mod compose;
 pub(crate) mod model;
 mod overlay;
+mod validate;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -75,6 +82,9 @@ pub const MAX_SUPPLIED_DESIGNATIONS: usize = 200_000;
 /// Most concept visits (filter evaluations, hierarchy steps, codes listed)
 /// spent on the supplied code systems of one request.
 pub const MAX_SUPPLIED_WORK: usize = 2_000_000;
+/// Concept visits one mention of a value set (`compose.include.valueSet`)
+/// counts as, whatever that value set holds.
+pub const REFERENCE_WORK: usize = 100;
 /// Most reads of the store one request causes beyond those the same request
 /// would make without supplied code systems: comparing a supplied resource
 /// with the stored one, reading a stored value set to see what it includes,
@@ -96,8 +106,10 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    /// Charges `visits` concept visits.
+    /// Charges `visits` concept visits, and fails when the request has been
+    /// dropped in the meantime.
     pub(crate) fn charge(&self, visits: usize) -> Result<(), HtsError> {
+        crate::backends::request_scope::check()?;
         let spent = self.work.fetch_add(visits, Ordering::Relaxed) + visits;
         if spent > MAX_SUPPLIED_WORK {
             return Err(HtsError::TooCostly(format!(
@@ -107,6 +119,12 @@ impl Budget {
             )));
         }
         Ok(())
+    }
+
+    /// The concept visits charged so far.
+    #[cfg(test)]
+    pub(crate) fn spent(&self) -> usize {
+        self.work.load(Ordering::Relaxed)
     }
 
     /// Charges one read of the store.
@@ -143,6 +161,9 @@ pub(crate) struct UrlState {
     pub(crate) memory: Vec<Arc<MemoryCodeSystem>>,
     /// Whether the store has a code system with the url.
     pub(crate) stored: bool,
+    /// The versions the store has under the url, the one an unversioned
+    /// reference means there first.
+    pub(crate) stored_versions: Vec<Option<String>>,
 }
 
 impl UrlState {
@@ -160,6 +181,14 @@ impl UrlState {
             .find(|cs| cs.version.as_deref() == Some(version))
         {
             return Some(exact);
+        }
+        // The very version is a stored one, whatever pattern it also reads as.
+        if self
+            .stored_versions
+            .iter()
+            .any(|stored| stored.as_deref() == Some(version))
+        {
+            return None;
         }
         // `1.x`, `1.0.x`, and a bare number as the first segment: the
         // highest supplied version the pattern matches.
@@ -187,12 +216,21 @@ pub struct Supplied {
     code_systems: Vec<SuppliedResource>,
     supplements: Vec<SuppliedResource>,
     code_system_urls: HashSet<String>,
-    states: Mutex<HashMap<String, Arc<UrlState>>>,
+    /// What each url used so far means, or why it cannot be used.
+    states: Mutex<HashMap<String, Result<Arc<UrlState>, HtsError>>>,
+    /// The versions the store has of the code systems asked about so far.
+    stored_versions: Mutex<HashMap<String, Arc<Vec<Option<String>>>>>,
+    /// The value sets evaluated so far; see [`compose::Memos`].
+    pub(crate) memos: compose::Memos,
     /// The version the request's `useSupplement` names for a supplement url.
     supplement_pins: HashMap<String, String>,
     /// For each supplement url resolved: the supplied supplement used from
     /// memory, or `None` when the stored one answers.
     supplement_states: Mutex<HashMap<String, Option<Arc<MemoryCodeSystem>>>>,
+    /// What those used from memory supplement, or why one cannot be used.
+    supplement_infos: Mutex<HashMap<String, Result<Option<SupplementInfo>, HtsError>>>,
+    /// The urls of the supplements that are marked global.
+    global_supplements: Vec<String>,
     pub(crate) budget: Budget,
     /// Concepts, properties and designations supplied, together.
     weight: usize,
@@ -287,11 +325,13 @@ impl Supplied {
         if code_systems.is_empty() && supplements.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Self {
+        let mut supplied = Self {
             code_system_urls: code_systems.iter().map(|r| r.url.clone()).collect(),
             code_systems,
             supplements,
             states: Mutex::default(),
+            stored_versions: Mutex::default(),
+            memos: compose::Memos::default(),
             supplement_pins: params
                 .iter()
                 .filter(|p| p.get("name").and_then(Value::as_str) == Some("useSupplement"))
@@ -302,10 +342,14 @@ impl Supplied {
                 .map(|(url, version)| (url.to_string(), version.to_string()))
                 .collect(),
             supplement_states: Mutex::default(),
+            supplement_infos: Mutex::default(),
+            global_supplements: Vec::new(),
             budget: Budget::default(),
             weight: concepts + properties + designations,
             slot: None,
-        }))
+        };
+        supplied.global_supplements = supplied.find_global_supplements();
+        Ok(Some(supplied))
     }
 
     /// Takes one of `slots` for the time of the request when it is a large
@@ -375,13 +419,29 @@ impl Supplied {
         Ok(out)
     }
 
+    /// What `url` means, when that is known by now and can be used.
     pub(crate) fn state(&self, url: &str) -> Option<Arc<UrlState>> {
+        self.known_state(url)?.ok()
+    }
+
+    /// What `url` means, or why it cannot be used, when that is known by now.
+    pub(crate) fn known_state(&self, url: &str) -> Option<Result<Arc<UrlState>, HtsError>> {
         self.states.lock().ok()?.get(url).cloned()
     }
 
-    pub(crate) fn remember(&self, url: &str, state: Arc<UrlState>) {
+    pub(crate) fn remember(&self, url: &str, state: Result<Arc<UrlState>, HtsError>) {
         if let Ok(mut states) = self.states.lock() {
             states.insert(url.to_string(), state);
+        }
+    }
+
+    pub(crate) fn known_stored_versions(&self, url: &str) -> Option<Arc<Vec<Option<String>>>> {
+        self.stored_versions.lock().ok()?.get(url).cloned()
+    }
+
+    pub(crate) fn remember_stored_versions(&self, url: &str, versions: Arc<Vec<Option<String>>>) {
+        if let Ok(mut known) = self.stored_versions.lock() {
+            known.insert(url.to_string(), versions);
         }
     }
 
@@ -412,8 +472,29 @@ impl Supplied {
         }
     }
 
-    /// The supplied supplements that are marked global, one per url.
-    pub(crate) fn global_supplements(&self) -> Vec<&SuppliedResource> {
+    pub(crate) fn supplement_info(
+        &self,
+        url: &str,
+    ) -> Option<Result<Option<SupplementInfo>, HtsError>> {
+        self.supplement_infos.lock().ok()?.get(url).cloned()
+    }
+
+    pub(crate) fn remember_supplement_info(
+        &self,
+        url: &str,
+        info: Result<Option<SupplementInfo>, HtsError>,
+    ) {
+        if let Ok(mut infos) = self.supplement_infos.lock() {
+            infos.insert(url.to_string(), info);
+        }
+    }
+
+    /// The urls of the supplied supplements that are marked global.
+    pub(crate) fn global_supplements(&self) -> &[String] {
+        &self.global_supplements
+    }
+
+    fn find_global_supplements(&self) -> Vec<String> {
         let mut urls: Vec<&str> = Vec::new();
         for supplement in &self.supplements {
             if !urls.contains(&supplement.url.as_str()) {
@@ -430,6 +511,7 @@ impl Supplied {
                     })
                 })
             })
+            .map(|s| s.url.clone())
             .collect()
     }
 }

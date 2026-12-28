@@ -126,10 +126,116 @@ where
     handle.await
 }
 
+/// Most evaluations [`request_blocking_on`] runs at once in this process.
+///
+/// Each keeps a blocking thread while it waits for the statements it issues,
+/// which need blocking threads of their own: were every thread of the pool to
+/// wait like that, none would be left to run them.
+const MAX_WAITING_THREADS: usize = 32;
+
+static WAITING_THREADS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_WAITING_THREADS);
+
+/// Whether this thread works for a request that can be abandoned: it is one
+/// that [`request_blocking`] or [`request_blocking_on`] runs on, so what
+/// computes for long may do it right here.
+pub(crate) fn on_request_thread() -> bool {
+    CANCEL.with(|cell| cell.borrow().is_some())
+}
+
+/// [`request_blocking`] for work that computes for long and awaits in
+/// between: the future `work` makes is driven on one blocking thread.
+///
+/// Dropping the returned future ends the work: at the next [`check`] while
+/// it computes, and at once while it waits.
+///
+/// Not to be called from inside such work: it could wait for a place
+/// that the work around it holds.
+pub(crate) async fn request_blocking_on<F, Fut, T>(work: F) -> Result<T, HtsError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, HtsError>>,
+    T: Send + 'static,
+{
+    debug_assert!(!on_request_thread());
+    let place = WAITING_THREADS
+        .acquire()
+        .await
+        .map_err(|e| HtsError::Internal(format!("evaluation threads: {e}")))?;
+    let runtime = tokio::runtime::Handle::current();
+    let span = tracing::Span::current();
+    // Dropped with the returned future, which tells the thread to stop.
+    let (_awaited, abandoned) = tokio::sync::oneshot::channel::<()>();
+    request_blocking(move || {
+        let _place = place;
+        let _span = span.enter();
+        runtime.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = abandoned => Err(HtsError::TooCostly(
+                    "the request was abandoned before it was answered".to_string(),
+                )),
+                outcome = work() => outcome,
+            }
+        })
+    })
+    .await
+    .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Work that awaits runs off the caller's thread, and what it returns
+    /// comes back.
+    #[tokio::test]
+    async fn work_that_awaits_runs_on_a_request_thread() {
+        let caller = std::thread::current().id();
+        assert!(!on_request_thread());
+        let (thread, inside) = request_blocking_on(move || async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            // A statement of such work has a thread of its own.
+            request_blocking(|| ()).await.expect("join");
+            Ok((std::thread::current().id(), on_request_thread()))
+        })
+        .await
+        .unwrap();
+        assert_ne!(thread, caller);
+        assert!(inside);
+    }
+
+    /// Dropping the request ends work that computes without awaiting, and
+    /// work that awaits something that never comes.
+    #[tokio::test]
+    async fn dropping_the_request_ends_work_that_awaits() {
+        for computes in [true, false] {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let mut request = Box::pin(request_blocking_on(move || async move {
+                // Dropped when the work ends, however it ends.
+                let _done = done_tx;
+                let _ = started_tx.send(());
+                if computes {
+                    loop_until_abandoned(Duration::from_secs(30))?;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }));
+            tokio::select! {
+                _ = &mut request => panic!("the work should still be running"),
+                started = started_rx => started.expect("the work should have started"),
+            }
+            drop(request);
+            let ended =
+                tokio::task::spawn_blocking(move || done_rx.recv_timeout(Duration::from_secs(20)))
+                    .await
+                    .expect("join");
+            assert_eq!(ended, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        }
+    }
 
     #[tokio::test]
     async fn a_blocking_thread_keeps_no_flag_after_its_request() {

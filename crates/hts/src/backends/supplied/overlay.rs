@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::model::MemoryCodeSystem;
 use super::{Supplied, UrlState, supplement_info};
+use crate::backends::{request_rows, request_scope};
 use crate::error::HtsError;
 use crate::traits::{
     CodeSystemOperations, ConceptDesignation, ConceptExpansionFlags, ConceptMapOperations,
@@ -33,6 +34,15 @@ pub struct Overlay<B> {
     pub(super) supplied: Arc<Supplied>,
 }
 
+impl<B> Clone for Overlay<B> {
+    fn clone(&self) -> Self {
+        Self {
+            stored: Arc::clone(&self.stored),
+            supplied: Arc::clone(&self.supplied),
+        }
+    }
+}
+
 impl<B: TerminologyBackend> Overlay<B> {
     /// The backend for a request that supplies `supplied`.
     pub fn new(stored: Arc<B>, supplied: Supplied) -> Self {
@@ -40,6 +50,34 @@ impl<B: TerminologyBackend> Overlay<B> {
             stored,
             supplied: Arc::new(supplied),
         }
+    }
+
+    /// Runs `work`, which computes over what is supplied, on a blocking
+    /// thread that stops working when the request is dropped. Work that is
+    /// part of an evaluation is on such a thread already.
+    async fn compute<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Supplied) -> Result<T, HtsError> + Send + 'static,
+    ) -> Result<T, HtsError> {
+        if request_scope::on_request_thread() {
+            return work(&self.supplied);
+        }
+        let supplied = Arc::clone(&self.supplied);
+        request_scope::request_blocking(move || work(&supplied))
+            .await
+            .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+
+    /// [`Self::compute`] for an evaluation, which also asks the store. The
+    /// rows it reads there count towards the total of the request.
+    pub(super) async fn on_request_thread<F, Fut, T>(&self, work: F) -> Result<T, HtsError>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, HtsError>>,
+        T: Send + 'static,
+    {
+        let total = request_rows::current();
+        request_scope::request_blocking_on(move || request_rows::within(total, work())).await
     }
 
     /// One read of a stored resource made for the supplied code systems.
@@ -66,13 +104,17 @@ impl<B: TerminologyBackend> Overlay<B> {
     }
 
     /// The versions of the code systems the store holds under `url` (`None`
-    /// for one without a version). One read of the store's index, whatever
-    /// the number of versions the request supplies.
-    async fn stored_versions(
+    /// for one without a version), the one an unversioned reference means
+    /// first. Read once for the request, from the store's index, whatever the
+    /// number of versions the request supplies.
+    pub(super) async fn stored_versions(
         &self,
         ctx: &TenantContext,
         url: &str,
-    ) -> Result<Vec<Option<String>>, HtsError> {
+    ) -> Result<Arc<Vec<Option<String>>>, HtsError> {
+        if let Some(known) = self.supplied.known_stored_versions(url) {
+            return Ok(known);
+        }
         self.supplied.budget.charge_store_read()?;
         let query = ResourceSearchQuery {
             url: Some(url.to_string()),
@@ -80,15 +122,28 @@ impl<B: TerminologyBackend> Overlay<B> {
             summary: Some("true".into()),
             ..Default::default()
         };
-        Ok(CodeSystemOperations::search(&*self.stored, ctx, query)
-            .await?
-            .iter()
-            .map(|hit| hit["version"].as_str().map(str::to_string))
-            .collect())
+        let mut versions: Vec<Option<String>> =
+            CodeSystemOperations::search(&*self.stored, ctx, query)
+                .await?
+                .iter()
+                .map(|hit| hit["version"].as_str().map(str::to_string))
+                .collect();
+        versions.sort_by(|a, b| b.cmp(a));
+        if versions.len() > 1 {
+            let preferred = self.stored.code_system_version_for_url(ctx, url).await?;
+            if let Some(at) = versions.iter().position(|version| *version == preferred) {
+                versions[..=at].rotate_right(1);
+            }
+        }
+        let versions = Arc::new(versions);
+        self.supplied
+            .remember_stored_versions(url, Arc::clone(&versions));
+        Ok(versions)
     }
 
     /// What `url` means for this request: `None` when the request supplies
-    /// no code system with the url.
+    /// no code system with the url. Found out once for the request, also when
+    /// it is that the url cannot be used.
     pub(super) async fn url_state(
         &self,
         ctx: &TenantContext,
@@ -97,30 +152,40 @@ impl<B: TerminologyBackend> Overlay<B> {
         if !self.supplied.names(url) {
             return Ok(None);
         }
-        if let Some(state) = self.supplied.state(url) {
-            return Ok(Some(state));
+        if let Some(state) = self.supplied.known_state(url) {
+            return state.map(Some);
         }
         let stored = self.stored.code_system_exists(ctx, url).await?;
-        let mut memory: Vec<Arc<MemoryCodeSystem>> = Vec::new();
-        let candidates = self.supplied.versions_of(url)?;
         // The store answers for a url and version it holds: what the request
         // supplies under the same two is not used.
         let held = if stored {
             self.stored_versions(ctx, url).await?
         } else {
-            Vec::new()
+            Arc::default()
         };
-        for candidate in candidates {
-            if held.contains(&candidate.version) {
-                continue;
-            }
-            memory.push(Arc::new(MemoryCodeSystem::build(Arc::clone(
-                &candidate.resource,
-            ))));
-        }
-        let state = Arc::new(UrlState { memory, stored });
-        self.supplied.remember(url, Arc::clone(&state));
-        Ok(Some(state))
+        let state = {
+            let url = url.to_string();
+            self.compute(move |supplied| {
+                let mut memory: Vec<Arc<MemoryCodeSystem>> = Vec::new();
+                for candidate in supplied.versions_of(&url)? {
+                    if held.contains(&candidate.version) {
+                        continue;
+                    }
+                    request_scope::check()?;
+                    memory.push(Arc::new(MemoryCodeSystem::build(Arc::clone(
+                        &candidate.resource,
+                    ))));
+                }
+                Ok(Arc::new(UrlState {
+                    memory,
+                    stored,
+                    stored_versions: held.to_vec(),
+                }))
+            })
+            .await
+        };
+        self.supplied.remember(url, state.clone());
+        state.map(Some)
     }
 
     /// The supplied code system a reference to `url` and `version` means,
@@ -191,9 +256,9 @@ impl<B: TerminologyBackend> Overlay<B> {
                 {
                     None
                 } else {
-                    Some(Arc::new(MemoryCodeSystem::build(Arc::clone(
-                        &candidate.resource,
-                    ))))
+                    let resource = Arc::clone(&candidate.resource);
+                    let build = move |_: &Supplied| Ok(MemoryCodeSystem::build(resource));
+                    Some(Arc::new(self.compute(build).await?))
                 }
             }
         };
@@ -219,8 +284,23 @@ impl<B: TerminologyBackend> Overlay<B> {
         Ok((memory, stored))
     }
 
-    /// What the supplied supplement `supplement` supplements.
+    /// What the supplied supplement `supplement` supplements. Found out once
+    /// for the request.
     async fn memory_supplement_info(
+        &self,
+        ctx: &TenantContext,
+        supplement: &MemoryCodeSystem,
+    ) -> Result<Option<SupplementInfo>, HtsError> {
+        if let Some(known) = self.supplied.supplement_info(&supplement.url) {
+            return known;
+        }
+        let info = self.find_supplement_info(ctx, supplement).await;
+        self.supplied
+            .remember_supplement_info(&supplement.url, info.clone());
+        info
+    }
+
+    async fn find_supplement_info(
         &self,
         ctx: &TenantContext,
         supplement: &MemoryCodeSystem,
@@ -327,7 +407,8 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
                 .memory(ctx, &req.system, req.version.as_deref())
                 .await?
             {
-                return code_system.lookup(&req);
+                let work = move |supplied: &Supplied| code_system.lookup(&req, &supplied.budget);
+                return self.compute(work).await;
             }
         }
         self.stored.lookup(ctx, req).await
@@ -415,7 +496,10 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
             .await?
         {
             Some(code_system) => {
-                code_system.subsumes(&req.code_a, &req.code_b, &self.supplied.budget)
+                self.compute(move |supplied| {
+                    code_system.subsumes(&req.code_a, &req.code_b, &supplied.budget)
+                })
+                .await
             }
             None => self.stored.subsumes(ctx, req).await,
         }
@@ -460,6 +544,7 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
         self.supplied
             .state(url)
             .is_some_and(|state| !state.memory.is_empty())
+            || matches!(self.supplied.supplement_state(url), Some(Some(_)))
     }
 
     async fn code_system_language(
@@ -509,11 +594,17 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
         codes: &[String],
     ) -> Result<HashMap<String, Vec<ConceptDesignation>>, HtsError> {
         let (memory, stored) = self.all_versions(ctx, system_url).await?;
-        let mut out = HashMap::new();
-        for code_system in &memory {
-            self.supplied.budget.charge(codes.len())?;
-            code_system.designations(codes, &mut out);
-        }
+        let mut out = {
+            let codes = codes.to_vec();
+            self.compute(move |supplied| {
+                let mut out = HashMap::new();
+                for code_system in &memory {
+                    code_system.designations(&codes, &supplied.budget, &mut out)?;
+                }
+                Ok(out)
+            })
+            .await?
+        };
         if stored {
             merge(
                 &mut out,
@@ -533,11 +624,17 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
         properties: &[String],
     ) -> Result<HashMap<String, Vec<PropertyValue>>, HtsError> {
         let (memory, stored) = self.all_versions(ctx, system_url).await?;
-        let mut out = HashMap::new();
-        for code_system in &memory {
-            self.supplied.budget.charge(codes.len())?;
-            code_system.property_values(codes, properties, &mut out);
-        }
+        let mut out = {
+            let (codes, properties) = (codes.to_vec(), properties.to_vec());
+            self.compute(move |supplied| {
+                let mut out = HashMap::new();
+                for code_system in &memory {
+                    code_system.property_values(&codes, &properties, &supplied.budget, &mut out)?;
+                }
+                Ok(out)
+            })
+            .await?
+        };
         if stored {
             merge(
                 &mut out,
@@ -558,8 +655,9 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
     ) -> Result<CodesPresent, HtsError> {
         match self.memory(ctx, system_url, version).await? {
             Some(code_system) => {
-                self.supplied.budget.charge(codes.len())?;
-                Ok(code_system.codes_present(codes))
+                let codes = codes.to_vec();
+                self.compute(move |supplied| code_system.codes_present(&codes, &supplied.budget))
+                    .await
             }
             None => {
                 self.stored
@@ -583,11 +681,14 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
         } else {
             HashMap::new()
         };
-        for code_system in &memory {
-            self.supplied.budget.charge(codes.len())?;
-            code_system.expansion_flags(codes, &mut out);
-        }
-        Ok(out)
+        let codes = codes.to_vec();
+        self.compute(move |supplied| {
+            for code_system in &memory {
+                code_system.expansion_flags(&codes, &supplied.budget, &mut out)?;
+            }
+            Ok(out)
+        })
+        .await
     }
 
     async fn refused_resources(
@@ -624,11 +725,11 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
         }
         let mut all: Vec<SupplementInfo> = Vec::new();
         let mut replaced: Vec<String> = Vec::new();
-        for candidate in supplied {
-            if let Some(supplement) = self.memory_supplement(ctx, &candidate.url).await?
+        for url in supplied {
+            if let Some(supplement) = self.memory_supplement(ctx, url).await?
                 && let Some(info) = self.memory_supplement_info(ctx, &supplement).await?
             {
-                replaced.push(candidate.url.clone());
+                replaced.push(url.clone());
                 all.push(info);
             }
         }
@@ -658,11 +759,14 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
                 .supplement_designations(ctx, &stored, codes)
                 .await?
         };
-        for supplement in &memory {
-            self.supplied.budget.charge(codes.len())?;
-            supplement.supplement_designations(codes, &mut out);
-        }
-        Ok(out)
+        let codes = codes.to_vec();
+        self.compute(move |supplied| {
+            for supplement in &memory {
+                supplement.supplement_designations(&codes, &supplied.budget, &mut out)?;
+            }
+            Ok(out)
+        })
+        .await
     }
 
     async fn supplement_property_values(
@@ -681,17 +785,19 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
                 .await?
         };
         // An empty list asks for every property, as in the store.
-        let every = [String::from("*")];
         let properties = if properties.is_empty() {
-            &every[..]
+            vec![String::from("*")]
         } else {
-            properties
+            properties.to_vec()
         };
-        for supplement in &memory {
-            self.supplied.budget.charge(codes.len())?;
-            supplement.property_values(codes, properties, &mut out);
-        }
-        Ok(out)
+        let codes = codes.to_vec();
+        self.compute(move |supplied| {
+            for supplement in &memory {
+                supplement.property_values(&codes, &properties, &supplied.budget, &mut out)?;
+            }
+            Ok(out)
+        })
+        .await
     }
 
     async fn concept_resource_entries(
@@ -702,9 +808,13 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
     ) -> Result<HashMap<String, Value>, HtsError> {
         match self.memory(ctx, system_url, None).await? {
             Some(code_system) => {
-                let mut out = HashMap::new();
-                code_system.resource_entries(codes, &self.supplied.budget, &mut out)?;
-                Ok(out)
+                let codes = codes.to_vec();
+                self.compute(move |supplied| {
+                    let mut out = HashMap::new();
+                    code_system.resource_entries(&codes, &supplied.budget, &mut out)?;
+                    Ok(out)
+                })
+                .await
             }
             None => {
                 self.stored
@@ -728,14 +838,18 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
                 .supplement_concept_entries(ctx, &stored, codes)
                 .await?
         };
-        for supplement in &memory {
-            let mut local = HashMap::new();
-            supplement.resource_entries(codes, &self.supplied.budget, &mut local)?;
-            for (code, entry) in local {
-                out.entry(code).or_default().push(entry);
+        let codes = codes.to_vec();
+        self.compute(move |supplied| {
+            for supplement in &memory {
+                let mut local = HashMap::new();
+                supplement.resource_entries(&codes, &supplied.budget, &mut local)?;
+                for (code, entry) in local {
+                    out.entry(code).or_default().push(entry);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
+        .await
     }
 }
 
@@ -778,18 +892,7 @@ impl<B: TerminologyBackend> ValueSetOperations for Overlay<B> {
         ctx: &TenantContext,
         req: ValidateCodeRequest,
     ) -> Result<ValidateCodeResponse, HtsError> {
-        ValueSetOperations::validate_code(&*self.stored, ctx, req).await
-    }
-
-    async fn value_set_answered_in_request(
-        &self,
-        ctx: &TenantContext,
-        url: &str,
-        version: Option<&str>,
-        systems: &[String],
-    ) -> Result<Option<Value>, HtsError> {
-        self.stored_value_set_using_supplied(ctx, url, version, systems)
-            .await
+        self.validate_with_supplied(ctx, req).await
     }
 }
 

@@ -9,7 +9,9 @@
 mod common;
 
 use axum::http::StatusCode;
-use helios_hts::backends::supplied::{MAX_SUPPLIED_CODE_SYSTEMS, MAX_SUPPLIED_CONCEPTS};
+use helios_hts::backends::supplied::{
+    MAX_SUPPLIED_CODE_SYSTEMS, MAX_SUPPLIED_CONCEPTS, MAX_SUPPLIED_WORK, REFERENCE_WORK,
+};
 use serde_json::{Value, json};
 
 /// What the scenarios need of a test application.
@@ -908,6 +910,517 @@ async fn reserved_code_spaces_are_those_of_stored_code_systems(app: &impl App, b
     assert_eq!(valid(supplied_url, true).await, Some(false));
 }
 
+/// `$validate-code` of a value set: the status and `result`.
+async fn valid(app: &impl App, entries: Vec<Value>) -> (StatusCode, Option<bool>, Value) {
+    let (status, body) = app
+        .post("/ValueSet/$validate-code", parameters(entries))
+        .await;
+    (status, result(&body), body)
+}
+
+fn concepts(codes: &[&str]) -> Value {
+    codes.iter().map(|code| json!({"code": code})).collect()
+}
+
+/// An exclude applies to the codes of all the includes, also to codes of a
+/// stored code system that come in through a value set that uses a supplied
+/// one.
+async fn an_exclude_applies_to_the_whole_value_set(app: &impl App, base: &str) {
+    let stored = format!("{base}/stored");
+    let supplied = format!("{base}/supplied");
+    let imported = format!("{base}/imported");
+    let banned = format!("{base}/banned");
+    let mut old = code_system(&stored, "1");
+    old["concept"] = json!([
+        {"code": "keep"}, {"code": "banned", "property": [{"code": "weight", "valueString": "x"}]},
+    ]);
+    let mut new = code_system(&supplied, "1");
+    new["concept"] = concepts(&["n1", "n2"]);
+
+    let excludes: [(&str, Value, &[&str]); 7] = [
+        (
+            "listed",
+            json!({"system": stored, "concept": [{"code": "banned"}]}),
+            &["keep", "n1", "n2"],
+        ),
+        (
+            "listed-version",
+            json!({"system": stored, "version": "1", "concept": [{"code": "banned"}]}),
+            &["keep", "n1", "n2"],
+        ),
+        (
+            "listed-other-version",
+            json!({"system": stored, "version": "2", "concept": [{"code": "banned"}]}),
+            &["keep", "banned", "n1", "n2"],
+        ),
+        (
+            "filtered",
+            json!({"system": stored, "filter": [
+                {"property": "weight", "op": "=", "value": "x"}]}),
+            &["keep", "n1", "n2"],
+        ),
+        (
+            "imported",
+            json!({"valueSet": [banned]}),
+            &["keep", "n1", "n2"],
+        ),
+        ("whole", json!({"system": stored}), &["n1", "n2"]),
+        (
+            "supplied",
+            json!({"system": supplied, "concept": [{"code": "n2"}]}),
+            &["keep", "banned", "n1"],
+        ),
+    ];
+    let mut resources = vec![
+        old,
+        value_set(
+            &banned,
+            json!([{"system": stored, "concept": [{"code": "banned"}]}]),
+        ),
+        value_set(&imported, json!([{"system": stored}, {"system": supplied}])),
+    ];
+    let mut value_sets = Vec::new();
+    for (name, exclude, left) in &excludes {
+        // Alone, and next to the stored code system itself.
+        for (shape, include) in [
+            ("import", json!([{"valueSet": [imported]}])),
+            (
+                "both",
+                json!([{"system": stored}, {"valueSet": [imported]}]),
+            ),
+            (
+                "both-after",
+                json!([{"valueSet": [imported]}, {"system": stored}]),
+            ),
+        ] {
+            let mut top = value_set(&format!("{base}/{name}-{shape}"), include);
+            top["compose"]["exclude"] = json!([exclude]);
+            resources.push(top.clone());
+            value_sets.push((top, *left));
+        }
+    }
+    app.import(&bundle(&resources)).await;
+
+    for (top, left) in value_sets {
+        let url = top["url"].as_str().unwrap();
+        for target in [
+            uri("url", url),
+            json!({"name": "valueSet", "resource": top}),
+        ] {
+            let ask = |mut entries: Vec<Value>| {
+                entries.extend([target.clone(), tx(&new)]);
+                entries
+            };
+            let flat = json!({"name": "excludeNested", "valueBoolean": true});
+            let (status, body) = app
+                .post("/ValueSet/$expand", parameters(ask(vec![flat.clone()])))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{url} {body}");
+            let mut found = codes(&body);
+            found.sort_unstable();
+            let mut expected = left.to_vec();
+            expected.sort_unstable();
+            assert_eq!(found, expected, "{url} {body}");
+            assert_eq!(body["expansion"]["total"], left.len(), "{url} {body}");
+
+            // The same codes, a page at a time.
+            let mut paged = Vec::new();
+            for offset in 0..=left.len() {
+                let (status, body) = app
+                    .post(
+                        "/ValueSet/$expand",
+                        parameters(ask(vec![
+                            flat.clone(),
+                            json!({"name": "offset", "valueInteger": offset}),
+                            json!({"name": "count", "valueInteger": 1}),
+                        ])),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{url} {body}");
+                paged.extend(codes(&body));
+            }
+            paged.sort_unstable();
+            assert_eq!(paged, expected, "{url}");
+
+            for (system, asked) in [
+                (&stored, "keep"),
+                (&stored, "banned"),
+                (&supplied, "n1"),
+                (&supplied, "n2"),
+            ] {
+                let member = left.contains(&asked);
+                for entries in [
+                    vec![uri("system", system), code("code", asked)],
+                    vec![
+                        code("code", asked),
+                        json!({"name": "inferSystem", "valueBoolean": true}),
+                    ],
+                    vec![
+                        json!({"name": "codeableConcept", "valueCodeableConcept": {"coding": [
+                            {"system": system, "code": asked}]}}),
+                    ],
+                ] {
+                    let (status, result, body) = valid(app, ask(entries)).await;
+                    assert_eq!(status, StatusCode::OK, "{url} {asked} {body}");
+                    assert_eq!(result, Some(member), "{url} {asked} {body}");
+                }
+            }
+            // No coding of the concept is in the value set.
+            if !left.contains(&"banned") {
+                let concept = json!({"name": "codeableConcept", "valueCodeableConcept": {"coding": [
+                    {"system": stored, "code": "banned"}, {"system": supplied, "code": "zz"}]}});
+                let (status, result, body) = valid(app, ask(vec![concept])).await;
+                assert_eq!(status, StatusCode::OK, "{url} {body}");
+                assert_eq!(result, Some(false), "{url} {body}");
+            }
+        }
+    }
+}
+
+/// Whatever a `$validate-code` says about versions, abstract and inactive
+/// codes, or several codings, a stored value set over a supplied code system
+/// gives the answer it gives once that code system is stored.
+/// `whole` compares the answers in every word.
+async fn a_supplied_version_is_validated_like_a_stored_one(
+    app: &impl App,
+    base: &str,
+    whole: bool,
+) {
+    let mut resources = Vec::new();
+    let mut names = Vec::new();
+    for side in ["by-request", "by-store"] {
+        let cs = |name: &str| format!("{base}/{side}/{name}");
+        // `x` has the versions 1 and 2 in the store; `y` has none there.
+        for version in ["1.0.0", "2.0.0"] {
+            resources.push(code_system(&cs("x"), version));
+        }
+        if side == "by-store" {
+            resources.push(third(&cs("x")));
+            resources.push(third(&cs("y")));
+        }
+        for system in ["x", "y"] {
+            let url = cs(system);
+            let mut shapes = vec![
+                ("plain", json!([{"system": url}])),
+                ("three", json!([{"system": url, "version": "3.0.0"}])),
+                ("wild", json!([{"system": url, "version": "3.x"}])),
+                ("nine", json!([{"system": url, "version": "9.0.0"}])),
+                (
+                    "listed",
+                    json!([{"system": url, "concept": [{"code": "a"}]}]),
+                ),
+                (
+                    "import",
+                    json!([{"valueSet": [cs(&format!("{system}-plain"))]}]),
+                ),
+                (
+                    "import-nine",
+                    json!([{"valueSet": [cs(&format!("{system}-nine"))]}]),
+                ),
+                (
+                    "three-nine",
+                    json!([{"system": url, "version": "3.0.0", "concept": [{"code": "a"}]},
+                           {"system": url, "version": "9.0.0"}]),
+                ),
+            ];
+            if system == "x" {
+                shapes.push(("one", json!([{"system": url, "version": "1.0.0"}])));
+                shapes.push((
+                    "one-three",
+                    json!([{"system": url, "version": "1.0.0"},
+                           {"system": url, "version": "3.0.0"}]),
+                ));
+            }
+            for (shape, include) in shapes {
+                for active in [false, true] {
+                    if active && !matches!(shape, "plain" | "import") {
+                        continue;
+                    }
+                    let name = format!("{system}-{shape}{}", if active { "-active" } else { "" });
+                    let mut resource = value_set(&cs(&name), include.clone());
+                    if active {
+                        resource["compose"]["inactive"] = json!(false);
+                    }
+                    resources.push(resource);
+                    if side == "by-store" {
+                        names.push((system, name));
+                    }
+                }
+            }
+        }
+    }
+    app.import(&bundle(&resources)).await;
+
+    let mut wrong = Vec::new();
+    let mut trues = 0;
+    for (system, name) in names {
+        let mut questions: Vec<(String, Vec<Value>)> = Vec::new();
+        let system_url = format!("{base}/SIDE/{system}");
+        for asked in ["a", "A", "b", "c", "only3", "nope"] {
+            let plain = json!({"system": system_url, "code": asked});
+            for version in ["1.0.0", "3.0.0", "9.0.0", "3.x", "1"] {
+                if version == "3.x" && name == "x-one" {
+                    continue; // on which the backends disagree
+                }
+                let mut coding = plain.clone();
+                coding["version"] = json!(version);
+                questions.push((
+                    format!("{asked} at {version}"),
+                    vec![json!({"name": "coding", "valueCoding": coding})],
+                ));
+            }
+            let coding = json!({"name": "coding", "valueCoding": plain});
+            questions.push((asked.into(), vec![coding.clone()]));
+            questions.push((
+                format!("{asked} display"),
+                vec![json!({"name": "coding", "valueCoding":
+                    {"system": system_url, "code": asked, "display": "Alpha"}})],
+            ));
+            questions.push((
+                format!("{asked} infer"),
+                vec![
+                    code("code", asked),
+                    json!({"name": "inferSystem", "valueBoolean": true}),
+                ],
+            ));
+            for (parameter, versions) in [
+                ("system-version", ["1.0.0", "3.0.0", "9.0.0"]),
+                ("force-system-version", ["1.0.0", "3.0.0", "9.0.0"]),
+                ("check-system-version", ["1.0.0", "3.0.0", "9.0.0"]),
+            ] {
+                for version in versions {
+                    let pin = json!({"name": parameter,
+                                     "valueCanonical": format!("{system_url}|{version}")});
+                    questions.push((
+                        format!("{asked} {parameter} {version}"),
+                        vec![coding.clone(), pin],
+                    ));
+                }
+            }
+            for (flag, value) in [("abstract", false), ("activeOnly", true)] {
+                questions.push((
+                    format!("{asked} {flag}={value}"),
+                    vec![coding.clone(), json!({"name": flag, "valueBoolean": value})],
+                ));
+            }
+            for other in ["a", "nope"] {
+                let concept = json!({"coding": [plain, {"system": system_url, "code": other},
+                    {"system": system_url, "version": "9.0.0", "code": "a"}]});
+                questions.push((
+                    format!("{asked} with {other}"),
+                    vec![json!({"name": "codeableConcept", "valueCodeableConcept": concept})],
+                ));
+            }
+        }
+        for (question, entries) in questions {
+            let mut answers = Vec::new();
+            for side in ["by-request", "by-store"] {
+                let mut entries = entries.clone();
+                entries.push(uri("url", &format!("{base}/SIDE/{name}")));
+                let mut body = parameters(entries).replace("/SIDE/", &format!("/{side}/"));
+                if side == "by-request" {
+                    // Appended as text: the code system is the same for all.
+                    let own = tx(&third(&format!("{base}/{side}/{system}"))).to_string();
+                    body = body.replace("\"parameter\":[", &format!("\"parameter\":[{own},"));
+                }
+                let (status, answer) = app.post("/ValueSet/$validate-code", body).await;
+                if side == "by-store" && result(&answer) == Some(true) {
+                    trues += 1;
+                }
+                let answer = answer.to_string().replace(&format!("/{side}/"), "/SIDE/");
+                answers.push((status, answer));
+            }
+            // The value set that names a stored version is the store's to
+            // answer for, and the store does not know of the third version;
+            // the two backends word some answers in their own way.
+            let same = if whole && !name.starts_with("x-one") {
+                answers[0] == answers[1]
+            } else {
+                let outcome = |(status, body): &(StatusCode, String)| {
+                    let body: Value = serde_json::from_str(body).unwrap();
+                    (*status, result(&body))
+                };
+                outcome(&answers[0]) == outcome(&answers[1])
+            };
+            if !same {
+                wrong.push(format!(
+                    "{name}, {question}:\n  supplied {:?}\n  stored   {:?}",
+                    answers[0], answers[1]
+                ));
+            }
+        }
+    }
+    assert!(trues > 50, "the questions have answers: {trues}");
+    assert!(
+        wrong.is_empty(),
+        "{} differ, among them\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(12)].join("\n")
+    );
+}
+
+/// Version 3 of a code system, with a code of its own.
+fn third(url: &str) -> Value {
+    let mut resource = code_system(url, "3.0.0");
+    resource["concept"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"code": "only3", "display": "Third"}));
+    resource
+}
+
+/// A value set is evaluated once for the request, however many clauses lead
+/// to it: `width` imports of the next one, `depth` levels down, are not
+/// `width ^ depth` evaluations. Mentions that bring nothing in count too.
+async fn imports_are_bounded_by_count(app: &impl App, base: &str) {
+    let (width, depth) = (8, 8);
+    let supplied = code_system(&format!("{base}/cs"), "1.0.0");
+    let level = |reference: &dyn Fn(usize) -> String, at: usize| -> Value {
+        if at == depth {
+            return json!([{"system": format!("{base}/cs"), "concept": [{"code": "a"}]}]);
+        }
+        let clause = json!({"valueSet": [reference(at + 1)]});
+        Value::Array(vec![clause; width])
+    };
+    // As tx-resource value sets, and as contained ones.
+    let by_url = |at: usize| format!("{base}/level-{at}");
+    let by_id = |at: usize| format!("#level-{at}");
+    let mut entries = vec![tx(&supplied)];
+    for at in 1..=depth {
+        entries.push(tx(&value_set(&by_url(at), level(&by_url, at))));
+    }
+    entries.push(json!({"name": "valueSet",
+                        "resource": value_set(&by_url(0), level(&by_url, 0))}));
+    let mut holder = value_set(&by_url(0), level(&by_id, 0));
+    holder["contained"] = (1..=depth)
+        .map(|at| {
+            let mut inner = value_set(&by_url(at), level(&by_id, at));
+            inner["id"] = json!(format!("level-{at}"));
+            inner
+        })
+        .collect();
+    for entries in [
+        entries,
+        vec![
+            tx(&supplied),
+            json!({"name": "valueSet", "resource": holder}),
+        ],
+    ] {
+        let (status, body) = app.post("/ValueSet/$expand", parameters(entries)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(codes(&body), ["a"], "{body}");
+        assert_eq!(body["expansion"]["total"], 1, "{body}");
+    }
+
+    // A mention of an empty value set is work as well.
+    let mentions = |count: usize| {
+        let empty = json!({"resourceType": "ValueSet", "id": "empty", "status": "active",
+                           "compose": {"include": [
+                               {"system": format!("{base}/cs"), "concept": [{"code": "zz"}]}]}});
+        // Up to 64 to a clause: the clauses of an inline value set are counted.
+        let include: Vec<Value> = (0..count)
+            .step_by(64)
+            .map(|at| json!({"valueSet": vec!["#empty"; 64.min(count - at)]}))
+            .collect();
+        parameters(vec![
+            tx(&supplied),
+            json!({"name": "valueSet", "resource": {
+                "resourceType": "ValueSet", "status": "active", "contained": [empty],
+                "compose": {"include": include}}}),
+        ])
+    };
+    let limit = MAX_SUPPLIED_WORK / REFERENCE_WORK;
+    let (status, body) = app.post("/ValueSet/$expand", mentions(limit / 2)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = app.post("/ValueSet/$expand", mentions(limit + 1)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["issue"][0]["code"], "too-costly", "{body}");
+}
+
+/// Value sets that import each other are refused as the store refuses them,
+/// also when one of them uses a supplied code system.
+async fn a_cycle_through_a_supplied_code_system_is_refused(app: &impl App, base: &str) {
+    let (first, second) = (format!("{base}/first"), format!("{base}/second"));
+    let supplied = code_system(&format!("{base}/cs"), "1.0.0");
+    let body = parameters(vec![
+        tx(&supplied),
+        tx(&value_set(&first, json!([{"valueSet": [second]}]))),
+        tx(&value_set(
+            &second,
+            json!([{"system": format!("{base}/cs")}, {"valueSet": [first]}]),
+        )),
+        uri("url", &first),
+    ]);
+    let (status, body) = app.post("/ValueSet/$expand", body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("Cyclic reference"), "{body}");
+}
+
+/// Many codes, and codes of a large code system, are validated against one
+/// stored value set: it is evaluated once for the request.
+async fn a_batch_evaluates_the_value_set_once(app: &impl App, base: &str) {
+    let cs_url = format!("{base}/cs");
+    let vs_url = format!("{base}/vs");
+    let stored = format!("{base}/stored");
+    app.import(&bundle(&[
+        code_system(&stored, "1.0.0"),
+        value_set(
+            &format!("{base}/part"),
+            json!([{"system": stored}, {"system": cs_url}]),
+        ),
+        value_set(
+            &vs_url,
+            json!([{"system": cs_url}, {"valueSet": [format!("{base}/part")]}]),
+        ),
+    ]))
+    .await;
+    // More than one expansion may return.
+    let mut large = code_system(&cs_url, "1.0.0");
+    large["concept"] = (0..4_000)
+        .map(|i| json!({"code": format!("c{i}")}))
+        .collect();
+    let mut entries = vec![tx(&large)];
+    let count = 200;
+    for i in 0..count {
+        let coding = json!({"system": cs_url, "code": format!("c{}", i * 21)});
+        entries.push(json!({"name": "validation", "resource": {
+            "resourceType": "Parameters",
+            "parameter": [uri("url", &vs_url), {"name": "coding", "valueCoding": coding}]}}));
+    }
+    let (status, body) = app
+        .post("/ValueSet/$batch-validate-code", parameters(entries))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answers = body["parameter"].as_array().unwrap();
+    assert_eq!(answers.len(), count);
+    for (i, answer) in answers.iter().enumerate() {
+        let expected = i * 21 < 4_000;
+        assert_eq!(result(&answer["resource"]), Some(expected), "{i} {answer}");
+    }
+}
+
+/// An ECL expression is not evaluated on a supplied code system. Selecting
+/// nothing would look like an answer.
+async fn an_ecl_filter_on_a_supplied_code_system_is_refused(app: &impl App, base: &str) {
+    let cs_url = format!("{base}/cs");
+    let filter = json!([{"property": "constraint", "op": "=", "value": "< c"}]);
+    let resource = value_set(
+        &format!("{base}/vs"),
+        json!([{"system": cs_url, "filter": filter}]),
+    );
+    let (status, body) = app
+        .post(
+            "/ValueSet/$expand",
+            parameters(vec![
+                tx(&code_system(&cs_url, "1.0.0")),
+                json!({"name": "valueSet", "resource": resource}),
+            ]),
+        )
+        .await;
+    assert!(status.is_client_error(), "{status} {body}");
+    assert!(body.to_string().contains("is not supported"), "{body}");
+}
+
 macro_rules! scenarios {
     ($app:expr, $tag:literal) => {
         #[tokio::test]
@@ -1006,6 +1519,67 @@ macro_rules! scenarios {
             an_unusable_supplied_code_system_is_refused(
                 &app,
                 concat!("http://hts.test/supplied/", $tag, "/modifier"),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn an_exclude_takes_codes_out_wherever_they_come_from() {
+            let app = $app;
+            an_exclude_applies_to_the_whole_value_set(
+                &app,
+                concat!("http://hts.test/supplied/", $tag, "/exclude"),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn validating_against_a_supplied_version_is_as_against_a_stored_one() {
+            let app = $app;
+            a_supplied_version_is_validated_like_a_stored_one(
+                &app,
+                concat!("http://hts.test/supplied/", $tag, "/validate"),
+                $tag == "sqlite",
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn the_imports_of_a_value_set_are_bounded_by_count() {
+            let app = $app;
+            imports_are_bounded_by_count(
+                &app,
+                concat!("http://hts.test/supplied/", $tag, "/imports"),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn value_sets_that_import_each_other_are_refused() {
+            let app = $app;
+            a_cycle_through_a_supplied_code_system_is_refused(
+                &app,
+                concat!("http://hts.test/supplied/", $tag, "/cycle"),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn many_codes_are_validated_against_one_evaluation() {
+            let app = $app;
+            a_batch_evaluates_the_value_set_once(
+                &app,
+                concat!("http://hts.test/supplied/", $tag, "/batch"),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn an_ecl_filter_is_refused() {
+            let app = $app;
+            an_ecl_filter_on_a_supplied_code_system_is_refused(
+                &app,
+                concat!("http://hts.test/supplied/", $tag, "/ecl"),
             )
             .await;
         }
