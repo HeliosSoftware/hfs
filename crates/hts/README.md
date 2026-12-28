@@ -1280,9 +1280,56 @@ is not added when the language only comes from the `Accept-Language` header.
 warning is added only when none of the listed languages has a display, and
 never when the list holds the wildcard `*`.
 
-Not supported: supplements passed in `tx-resource`, compose filters on a
-property that only a supplement defines, and `extension-codes` supplements
-(codes in a code system's reserved code space).
+#### Compose filters on a supplement's properties
+
+A supplement can give concepts values for properties, including properties
+the code system itself does not have. A `compose.include.filter` (or
+`exclude.filter`) reads those values together with the code system's own when
+all of this holds:
+
+- The supplement declares the property (`CodeSystem.property`). Values of a
+  property the supplement does not declare are returned by `$lookup` but are
+  not read by filters.
+- The supplement is in use where the filter is evaluated: it is global, the
+  request names it with `useSupplement`, or the value set that holds the
+  filter, or a value set that imports that one, names it with
+  `valueset-supplement`. What a value set asks for applies to it and to the
+  value sets it imports, not to a value set that imports it.
+- The supplement applies to the version of the code system the clause uses.
+- The filter's `op` is `=`, `in`, `not-in`, `!=`, `exists` or `regex`, and the
+  property is not `concept`/`code` nor one with a built-in meaning (`status`,
+  `inactive`, `notSelectable`, `deprecated`...): those are read from the code
+  system alone.
+
+`=`, `in`, `exists` = `true` and `regex` then select a concept when the code
+system or a supplement has a matching value; `!=`, `not-in` and `exists` =
+`false` leave out a concept for which a supplement has one. `$expand` and
+`$validate-code` agree, on both backends.
+
+Cost: a server on which no stored supplement declares a property does none of
+this, and runs no extra statement. Otherwise the list of such supplements is
+read once (one statement) and kept in memory until terminology content is
+written; a filter that reads supplements costs up to four statements more
+than the same filter without them, plus one for each stored value set on the
+way to it (to read what it asks for), and a filter on any other property costs
+nothing more. The supplements may select at most 100,000 codes for one filter
+(`too-costly`, 422, beyond that), and at most 4,096 supplements that declare
+properties are tracked (the rest are not read for filters; a warning is
+logged).
+
+Expansions the server keeps: an expansion that a supplement contributed to
+depends on who asked for the supplement, so it is computed for each request
+and never stored (the persisted expansion of a value set, and the in-process
+and persisted caches of expansions of inline value sets, are not read or
+written for it). Writing a supplement that declares properties drops every
+persisted expansion, so that an expansion computed before the supplement
+existed is not served afterwards; since no persisted expansion holds what a
+supplement contributed, changing or deleting one leaves nothing stale. Value
+sets whose filters read no supplement keep their stored expansions and fast
+paths.
+
+Not supported: supplements passed in `tx-resource`, and `extension-codes`
+supplements (codes in a code system's reserved code space).
 
 ### Code systems that are not case sensitive
 
@@ -1520,7 +1567,9 @@ declarations, on both storage backends:
 `exists` also works on any other property stored for the concepts.
 `ValueSet/$validate-code` applies the same rules. A deprecated code stays
 valid: the answer has a `DEPRECATED_CONCEPT_FOUND` warning and no `inactive`
-parameter, and `status` = `deprecated` when that is the concept's status as
+parameter (for a concept deprecated by its `structuredefinition-standards-status`
+extension and validated as a `coding`, the warning's `expression` is `Coding`,
+as for an inactive code), and `status` = `deprecated` when that is the concept's status as
 the expansion reports it (not when the concept states another status, or is
 inactive by its `inactive` flag as well).
 
