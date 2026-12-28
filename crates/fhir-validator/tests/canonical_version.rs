@@ -276,11 +276,14 @@ fn bundle(entries: Vec<Value>) -> Value {
 }
 
 fn observation(code: &str, claims: &[&str]) -> Value {
-    json!({
+    let mut resource = json!({
         "resourceType": "Observation", "status": "final",
-        "meta": { "profile": claims },
         "code": { "coding": [{ "system": "http://example.org/cs", "code": code }] }
-    })
+    });
+    if !claims.is_empty() {
+        resource["meta"] = json!({ "profile": claims });
+    }
+    resource
 }
 
 fn bundle_errors(slot_profile: &str, entries: Vec<Value>) -> Vec<ValidationError> {
