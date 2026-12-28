@@ -2,7 +2,7 @@
 //! supplements that declare properties, what stored value sets ask for, and
 //! the codes a supplement selects for one filter.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -109,6 +109,9 @@ fn load(conn: &Connection) -> Result<PropertySupplements, HtsError> {
         );
     }
     let mut found: Vec<PropertySupplement> = Vec::with_capacity(rows.len());
+    // `caseSensitive` of the supplemented code systems, read once for each:
+    // many supplements of one code system cost one statement.
+    let mut stated_by_target: HashMap<String, Option<Option<bool>>> = HashMap::new();
     for (system_id, url, version, target, case_sensitive, properties, global) in rows {
         let Some(target) = target else { continue };
         let properties: Vec<String> = properties
@@ -125,13 +128,18 @@ fn load(conn: &Connection) -> Result<PropertySupplements, HtsError> {
             .unwrap_or_default();
         found.push(PropertySupplement {
             system_id,
-            info: super::code_system::supplement_info(
-                conn,
-                &target,
-                &url,
-                version.as_deref(),
-                case_sensitive,
-            ),
+            info: {
+                let info = SupplementInfo::from_canonical(&target, &url, version.as_deref());
+                let code_system_states = case_sensitive.and_then(|_| {
+                    *stated_by_target
+                        .entry(target.clone())
+                        .or_insert_with(|| code_case::supplemented_case_sensitive(conn, &target))
+                });
+                match code_system_states {
+                    Some(states) => info.with_case_sensitivity(case_sensitive, states),
+                    None => info,
+                }
+            },
             global,
             properties,
         });

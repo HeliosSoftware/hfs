@@ -1980,7 +1980,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
 /// supplements read, to tell whether the two agree
 /// ([`SupplementInfo::with_case_sensitivity`]); a supplement whose code
 /// system is not stored has nothing to disagree with.
-pub(super) fn supplement_info(
+fn supplement_info(
     conn: &rusqlite::Connection,
     supplements: &str,
     supplement_url: &str,

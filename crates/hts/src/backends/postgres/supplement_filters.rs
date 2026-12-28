@@ -75,6 +75,9 @@ async fn load(client: &tokio_postgres::Client) -> Result<PropertySupplements, Ht
         );
     }
     let mut found: Vec<PropertySupplement> = Vec::with_capacity(rows.len());
+    // `caseSensitive` of the supplemented code systems, read once for each:
+    // many supplements of one code system cost one statement.
+    let mut stated_by_target: HashMap<String, Option<Option<bool>>> = HashMap::new();
     for row in rows {
         let Some(target) = row.get::<_, Option<String>>(3) else {
             continue;
@@ -93,16 +96,28 @@ async fn load(client: &tokio_postgres::Client) -> Result<PropertySupplements, Ht
                 })
             })
             .unwrap_or_default();
+        let mut info = SupplementInfo::from_canonical(&target, &url, version.as_deref());
+        let case_sensitive = match row.get::<_, Option<String>>(4).as_deref() {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        };
+        if let Some(case_sensitive) = case_sensitive {
+            let code_system_states = match stated_by_target.get(&target) {
+                Some(states) => *states,
+                None => {
+                    let states = code_case::supplemented_case_sensitive(client, &target).await;
+                    stated_by_target.insert(target.clone(), states);
+                    states
+                }
+            };
+            if let Some(states) = code_system_states {
+                info = info.with_case_sensitivity(Some(case_sensitive), states);
+            }
+        }
         found.push(PropertySupplement {
             system_id: row.get(0),
-            info: super::code_system::supplement_info(
-                client,
-                &target,
-                &url,
-                version.as_deref(),
-                row.get::<_, Option<String>>(4).as_deref(),
-            )
-            .await,
+            info,
             global: row.get::<_, Option<bool>>(6).unwrap_or(false),
             properties,
         });

@@ -1667,7 +1667,7 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
 /// states something is the code system it supplements read, to tell whether
 /// the two agree ([`SupplementInfo::with_case_sensitivity`]); a supplement
 /// whose code system is not stored has nothing to disagree with.
-pub(super) async fn supplement_info(
+async fn supplement_info(
     client: &tokio_postgres::Client,
     supplements: &str,
     supplement_url: &str,
