@@ -440,6 +440,22 @@ impl<B: TerminologyBackend> CodeSystemOperations for Overlay<B> {
         }
     }
 
+    /// The reserved code spaces of a stored code system. A code system that
+    /// comes with the request reserves nothing here: the expressions of its
+    /// `codesystem-reservedCodeSpace` extensions are the caller's, and are
+    /// not run.
+    async fn reserved_code_spaces(
+        &self,
+        ctx: &TenantContext,
+        url: &str,
+        version: Option<&str>,
+    ) -> Result<Option<Arc<crate::traits::ReservedCodeSpaces>>, HtsError> {
+        match self.memory(ctx, url, version).await? {
+            Some(_) => Ok(None),
+            None => self.stored.reserved_code_spaces(ctx, url, version).await,
+        }
+    }
+
     fn supplied_with_request(&self, url: &str) -> bool {
         self.supplied
             .state(url)
