@@ -36,6 +36,16 @@ impl App {
         }
     }
 
+    async fn put(&self, path: &str, body: &Value) -> StatusCode {
+        let body = body.to_string();
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(app) => app.put_fhir(path, body).await.0,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(app) => app.put_fhir(path, &body, None).await.0,
+        }
+    }
+
     async fn delete(&self, path: &str) -> StatusCode {
         match self {
             #[cfg(feature = "sqlite")]
@@ -1183,6 +1193,94 @@ async fn assert_the_populated_version_of_a_supplement_is_read(app: App) {
     }
 }
 
+/// What a test reads from the database itself.
+enum Rows {
+    #[cfg(feature = "sqlite")]
+    Sqlite(std::path::PathBuf),
+    #[cfg(feature = "postgres")]
+    Postgres(String),
+}
+
+impl Rows {
+    /// Rows of stored expansions, of every value set.
+    async fn stored_expansions(&self) -> i64 {
+        let sql = "SELECT COUNT(*) FROM value_set_expansions";
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(path) => rusqlite::Connection::open(path)
+                .and_then(|db| db.query_row(sql, [], |row| row.get(0)))
+                .expect("count stored expansions"),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(url) => {
+                let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+                    .await
+                    .expect("connect");
+                tokio::spawn(connection);
+                client
+                    .query_one(sql, &[])
+                    .await
+                    .expect("count stored expansions")
+                    .get(0)
+            }
+        }
+    }
+}
+
+/// Writing a supplement again as it is stored keeps the stored expansions;
+/// any other write of it drops them.
+async fn assert_an_identical_put_keeps_stored_expansions(app: App, rows: Rows) {
+    let root = "http://example.org/identical-put";
+    let base = format!("{root}/base");
+    let value_set = format!("{root}/vs");
+    app.import(json!([
+        {"resource": {
+            "resourceType": "CodeSystem", "url": base, "version": "1.0.0",
+            "status": "active", "content": "complete", "caseSensitive": true,
+            "concept": [{"code": "c1"}, {"code": "c2"}]
+        }},
+        {"resource": {
+            "resourceType": "ValueSet", "url": value_set, "version": "1.0.0",
+            "status": "active", "compose": {"include": [{"system": base}]}
+        }}
+    ]))
+    .await;
+    let mut supp = supplement(&format!("{root}/supp"), &base, "score", &[]);
+    supp["id"] = json!("identical-put-supp");
+    supp["property"] = json!([{"code": "score", "type": "decimal"}]);
+    supp["concept"] = json!([
+        {"code": "c1", "property": [{"code": "score", "valueDecimal": 1.0}]}
+    ]);
+    supp["meta"] = json!({"source": "http://example.org/a"});
+    let put = async |resource: &Value| {
+        let status = app.put("/CodeSystem/identical-put-supp", resource).await;
+        assert!(status.is_success(), "PUT: {status}");
+    };
+    let expand = async || {
+        assert_eq!(app.expand_url(&value_set).await, codes(&["c1", "c2"]));
+        assert_eq!(rows.stored_expansions().await, 2);
+    };
+
+    put(&supp).await;
+    expand().await;
+    put(&supp).await;
+    assert_eq!(rows.stored_expansions().await, 2, "written again");
+    // The version a client read back and sends is the server's, too.
+    let mut read_back = supp.clone();
+    read_back["meta"]["versionId"] = json!("1");
+    read_back["meta"]["lastUpdated"] = json!("2026-12-28T00:00:00Z");
+    put(&read_back).await;
+    assert_eq!(rows.stored_expansions().await, 2, "written as read");
+
+    let mut changed = supp.clone();
+    changed["meta"]["source"] = json!("http://example.org/b");
+    put(&changed).await;
+    assert_eq!(rows.stored_expansions().await, 0, "other meta content");
+    expand().await;
+    changed["concept"][0]["property"][0]["valueDecimal"] = json!(2.0);
+    put(&changed).await;
+    assert_eq!(rows.stored_expansions().await, 0, "another property value");
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn shared_imports_are_evaluated_once_sqlite() {
@@ -1221,6 +1319,23 @@ async fn the_populated_version_of_a_supplement_is_read_sqlite() {
 async fn the_populated_version_of_a_supplement_is_read_postgres() {
     let app = App::Postgres(common::TestAppPg::new().await);
     assert_the_populated_version_of_a_supplement_is_read(app).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn an_identical_put_keeps_stored_expansions_sqlite() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("hts.db");
+    let app = common::TestApp::with_resource_store_at(&path, |backend| backend);
+    assert_an_identical_put_keeps_stored_expansions(App::Sqlite(app), Rows::Sqlite(path)).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn an_identical_put_keeps_stored_expansions_postgres() {
+    // Counts the rows of the whole database.
+    let (app, url) = common::TestAppPg::new_isolated_with_url().await;
+    assert_an_identical_put_keeps_stored_expansions(App::Postgres(app), Rows::Postgres(url)).await;
 }
 
 #[cfg(feature = "sqlite")]

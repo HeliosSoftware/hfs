@@ -1251,6 +1251,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                 &mut stats,
                 parsed.fresh_load,
                 parsed.defer_closure,
+                false,
             )
             .await
             {
@@ -1509,14 +1510,29 @@ pub(crate) async fn write_resource_in_transaction(
             "Resource id already identifies an imported resource".into(),
         ));
     }
+    // Asked before the row is deleted. A write holds one resource.
+    let mut replaces_same_supplement = false;
     if let Some(id) = replace_id {
+        if let [cs] = parsed.code_systems.as_slice() {
+            replaces_same_supplement =
+                supplement_stored_as(client, cs, Some(&cs.resource_json)).await?;
+        }
         delete_resource_in_transaction(client, kind, id).await?;
     }
     // Read after the delete: a replacement may reuse the identity it frees.
     let mut identities = resource_identity::ImportIdentities::load(client, &parsed, true).await?;
     let mut stats = ImportStats::default();
     for cs in &parsed.code_systems {
-        write_code_system(client, cs, &mut identities, &mut stats, false, false).await?;
+        write_code_system(
+            client,
+            cs,
+            &mut identities,
+            &mut stats,
+            false,
+            false,
+            replaces_same_supplement,
+        )
+        .await?;
         let row = client
             .query_one(
                 "SELECT id FROM code_systems WHERE url = $1 AND \
@@ -1633,6 +1649,32 @@ fn utc_now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// True when `cs` is a supplement that declares properties and is stored as
+/// `resource_json`, which is what it is written as now (a periodic re-import,
+/// an identical `PUT`): the write then changes nothing a stored expansion
+/// could depend on. The version id and time that a REST write is given are
+/// not content. One statement, for such supplements only.
+async fn supplement_stored_as(
+    client: &impl GenericClient,
+    cs: &ParsedCodeSystem,
+    resource_json: Option<&serde_json::Value>,
+) -> Result<bool, HtsError> {
+    if !crate::backends::supplement_filters::declares_properties(&cs.resource_json) {
+        return Ok(false);
+    }
+    Ok(client
+        .query_opt(
+            "SELECT 1 FROM code_systems
+             WHERE url = $1 AND COALESCE(version, '') = COALESCE($2, '')
+               AND resource_json #- '{meta,versionId}' #- '{meta,lastUpdated}'
+                 = $3::jsonb #- '{meta,versionId}' #- '{meta,lastUpdated}'",
+            &[&cs.url, &cs.version, &resource_json],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+        .is_some())
+}
+
 async fn write_code_system(
     client: &impl GenericClient,
     cs: &ParsedCodeSystem,
@@ -1647,6 +1689,9 @@ async fn write_code_system(
     // already has is kept and marked stale instead of dropped. See
     // [`crate::import::bundle_parser::ParsedBundle::defer_closure`].
     defer_closure: bool,
+    // `true` when the caller has just deleted the row this write replaces and
+    // [`supplement_stored_as`] was true for it.
+    replaces_same_supplement: bool,
 ) -> Result<(), HtsError> {
     let now = utc_now();
 
@@ -1679,23 +1724,11 @@ async fn write_code_system(
     let mut stored_resource = cs.resource_json.clone();
     stored_resource["id"] = serde_json::Value::String(public_id);
     let resource_json = Some(stored_resource);
-    // A supplement that declares properties and is stored as it is written
-    // again (a periodic re-import) changes nothing a stored expansion could
-    // depend on. Asked before the row is written; one statement, for such
-    // supplements only.
-    let declares_properties =
-        crate::backends::supplement_filters::declares_properties(&cs.resource_json);
-    let stored_as_written = declares_properties
-        && client
-            .query_opt(
-                "SELECT 1 FROM code_systems
-                 WHERE url = $1 AND COALESCE(version, '') = COALESCE($2, '')
-                   AND resource_json = $3::jsonb",
-                &[&cs.url, &cs.version, &resource_json],
-            )
-            .await
-            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
-            .is_some();
+    // Asked before the row is written.
+    let drops_expansions =
+        crate::backends::supplement_filters::declares_properties(&cs.resource_json)
+            && !replaces_same_supplement
+            && !supplement_stored_as(client, cs, resource_json.as_ref()).await?;
 
     // Upsert keyed on (url, version). The composite UNIQUE index
     // `idx_code_systems_url_version` is the conflict arbiter; the legacy
@@ -1932,7 +1965,7 @@ async fn write_code_system(
     }
 
     invalidate_expansion_cache_for_system(client, &cs.url).await?;
-    if declares_properties && !stored_as_written {
+    if drops_expansions {
         // Compose filters read the property values of the supplements in
         // use. An expansion such a filter contributed to is never stored,
         // but one stored before this supplement was written may lack the
