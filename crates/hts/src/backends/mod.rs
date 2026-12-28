@@ -20,7 +20,14 @@ pub(crate) mod closure;
 pub(crate) mod code_case;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod closure_table;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod compose_budget;
+
 pub(crate) mod concept_closure;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod duplicates;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod expansion_budget;
@@ -63,6 +70,8 @@ pub(crate) mod regex_filter;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod request_scope;
+
+pub(crate) mod request_rows;
 
 pub(crate) mod resource_identity;
 
@@ -209,20 +218,6 @@ impl CacheKeyBytes for i32 {
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) fn cache_key_fits<K: CacheKeyBytes>(key: &K) -> bool {
     key.key_bytes() <= BACKEND_CACHE_MAX_KEY_BYTES
-}
-
-/// Drops the repeats of a code that several includes select, as storing the
-/// expansion does: the pages and the total must not depend on whether it was
-/// computed or read back.
-pub(crate) fn keep_first_of_each_code(codes: &mut Vec<crate::types::ExpansionContains>) {
-    let mut seen: std::collections::HashSet<(&str, &str)> =
-        std::collections::HashSet::with_capacity(codes.len());
-    let first: Vec<bool> = codes
-        .iter()
-        .map(|c| seen.insert((&c.system, &c.code)))
-        .collect();
-    let mut first = first.into_iter();
-    codes.retain(|_| first.next().unwrap_or(true));
 }
 
 /// Whether `codes` lists one code of a code system more than once, which it
