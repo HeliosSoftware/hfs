@@ -3132,7 +3132,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // the call count to one per system on the cache-miss path.
     let mut cs_by_url: HashMap<String, Option<Value>> = HashMap::new();
     {
-        // Collect systems from expansion items first.
+        // Collect systems from expansion items first. The set also bounds the
+        // cost of removing duplicates: an inline compose can name a different
+        // system in each of its clauses.
         let mut systems: BTreeSet<&str> = resp.contains.iter().map(|c| c.system.as_str()).collect();
         // Also add systems from compose.include[] so that empty expansions
         // (e.g. count=0 or filter matched nothing) still populate cs_by_url,

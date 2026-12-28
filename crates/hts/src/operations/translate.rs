@@ -268,7 +268,13 @@ pub(crate) async fn process_translate<B: TerminologyBackend>(
     // One call for all the codings: they share what is read and the budgets
     // of the engine (see `crate::translate_engine::Reader`).
     let ctx = TenantContext::system();
-    let answers = ConceptMapOperations::translate_all(state.backend(), &ctx, distinct).await?;
+    // Every value set evaluated on the way counts towards one total of rows.
+    let answers = crate::backends::request_rows::with_total(ConceptMapOperations::translate_all(
+        state.backend(),
+        &ctx,
+        distinct,
+    ))
+    .await?;
     let answer = combine(answers);
     // Each coding is held to the limit by the engine; so is what they add up
     // to.
