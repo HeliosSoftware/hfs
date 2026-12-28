@@ -20,7 +20,7 @@ mod value_set;
 use async_trait::async_trait;
 use deadpool_postgres::{Config, GenericClient, Pool, Runtime};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::info;
@@ -259,11 +259,19 @@ where
 #[derive(Clone)]
 pub struct PostgresTerminologyBackend {
     pub(super) pool: Pool,
+    /// Most rows one evaluation of a ValueSet `compose` may read.
+    pub(super) max_compose_rows: usize,
+    /// Advanced by every `invalidate_caches`. Part of the key under which a
+    /// request keeps the expansion of a stored value set, so that a write made
+    /// meanwhile is seen.
+    pub(super) store_generation: Arc<AtomicU64>,
     /// How many [`MaintenanceGuard`]s are alive. While any is, imports and
     /// closure rebuilds run without the statement timeout.
     maintenance: Arc<AtomicUsize>,
     /// Bounds how many pooled connections uncached ValueSet expansions hold.
     pub(super) expansion_slots: RequestSlots,
+    /// Bounds how many text filters over large expansions run at once.
+    pub(super) filter_slots: RequestSlots,
     /// Least number of concepts one expansion may load; see
     /// [`Self::with_expansion_load_limit`].
     pub(super) expansion_load_limit: usize,
@@ -381,12 +389,15 @@ impl PostgresTerminologyBackend {
 
         Ok(Self {
             pool,
+            max_compose_rows: crate::config::DEFAULT_MAX_COMPOSE_ROWS,
+            store_generation: Arc::default(),
             maintenance: Arc::new(AtomicUsize::new(0)),
             expansion_slots: RequestSlots::new(
                 EXPANSION_SLOTS,
                 SLOT_WAIT,
                 "Too many ValueSet expansions are being computed; retry shortly",
             ),
+            filter_slots: RequestSlots::new(FILTER_SLOTS, SLOT_WAIT, FILTERS_BUSY),
             expansion_load_limit: crate::backends::expansion_budget::MAX_EXPANSION_WORK,
             max_closure_rows: MAX_CLOSURE_ROWS,
             inline_compose_cache: ExpansionCache::new(),
@@ -400,6 +411,14 @@ impl PostgresTerminologyBackend {
             property_supplements_cache: Arc::new(RwLock::new(None)),
             code_case_flags: Arc::default(),
         })
+    }
+
+    /// Sets how many rows one evaluation of a ValueSet `compose` may read
+    /// (`HTS_MAX_COMPOSE_ROWS`). The default is
+    /// [`DEFAULT_MAX_COMPOSE_ROWS`](crate::config::DEFAULT_MAX_COMPOSE_ROWS).
+    pub fn with_max_compose_rows(mut self, rows: usize) -> Self {
+        self.max_compose_rows = rows;
+        self
     }
 
     /// Borrow the underlying `deadpool-postgres` connection pool.
@@ -452,6 +471,14 @@ impl PostgresTerminologyBackend {
     /// with [`HtsError::Busy`]. The default is a quarter of the pool and 5 s.
     pub fn with_expansion_slots(mut self, slots: usize, wait: Duration) -> Self {
         self.expansion_slots = self.expansion_slots.resized(slots, wait);
+        self
+    }
+
+    /// Replaces the slots text filters over large expansions run in: `slots`
+    /// of them at once, each waiting up to `wait` for one before it is refused
+    /// with [`HtsError::Busy`]. The default is 8 and 5 s.
+    pub fn with_filter_slots(mut self, slots: usize, wait: Duration) -> Self {
+        self.filter_slots = self.filter_slots.resized(slots, wait);
         self
     }
 
@@ -653,8 +680,14 @@ impl TerminologyCaches for PostgresTerminologyBackend {
         let Self {
             // Not a cache: the connection pool itself.
             pool: _,
+            // Not a cache: a configured limit.
+            max_compose_rows: _,
+            // Not a cache: advanced below.
+            store_generation,
             // Not a cache: the slots uncached expansions run in.
             expansion_slots: _,
+            // Not a cache: a limit.
+            filter_slots: _,
             // Not a cache: a limit.
             expansion_load_limit: _,
             // Not a cache: a limit.
@@ -672,6 +705,7 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             property_supplements_cache,
             code_case_flags,
         } = self;
+        store_generation.fetch_add(1, Ordering::SeqCst);
         refused_index.clear();
         code_case_flags.clear();
 
@@ -781,6 +815,17 @@ pub(crate) const EXPANSION_SLOTS: usize = POOL_SIZE / 4;
 
 const _: () = assert!(EXPANSION_SLOTS >= 1 && EXPANSION_SLOTS * 2 <= POOL_SIZE);
 
+/// How many text filters over large expansions run at once, each on a blocking
+/// thread. They need a processor and no connection, so they have slots of their
+/// own: a filter over a cached set does not wait for slow expansions.
+///
+/// Wait for one of these with no [`EXPANSION_SLOTS`] slot in hand, or waiting
+/// filters would keep other expansions out.
+const FILTER_SLOTS: usize = 8;
+
+/// What a text filter that finds no slot in time is refused with.
+const FILTERS_BUSY: &str =
+    "Too many text filters over large ValueSet expansions are running; retry shortly";
 /// Builds the pool, with the TLS connector the URL's `sslmode`, `sslrootcert`,
 /// `sslcert` and `sslkey` ask for (#2746), its `channel_binding` and its other
 /// TLS parameters (see [`tls`]). They are read here and taken off the URL,
@@ -1833,8 +1878,8 @@ async fn write_code_system(
 
     // A plain write drops the closure; the caller rebuilds it once the
     // transaction commits. A deferred (chunked) write keeps the closure the
-    // system already has and marks it stale, so readers keep answering from
-    // it until the load's finalize or the next startup rebuilds it. Mirrors
+    // system already has and marks it stale, so readers use the hierarchy
+    // edges until the load's finalize or the next startup rebuilds it. Mirrors
     // sqlite/import/fhir_bundle.rs.
     if defer_closure {
         client

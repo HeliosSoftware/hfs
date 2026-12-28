@@ -722,12 +722,11 @@ async fn import_non_bundle_returns_400() {
 }
 
 /// A chunked import into a running server with `?defer_closure=true` leaves
-/// `concept_closure` empty, and `?finalize=true` rebuilds it. Same scenario as the SQLite test in
-/// `operations::import_bundle`, but the symptom differs per backend: PostgreSQL
-/// answers `$subsumes` from a recursive CTE over `concept_hierarchy`, so it is
-/// unaffected there; what reads the closure on PostgreSQL is the `is-a`
-/// ValueSet path, so the implicit `?fhir_vs=isa/A` expansion is what goes
-/// empty. `$subsumes` is asserted alongside to document that difference.
+/// `concept_closure` outdated, and `?finalize=true` rebuilds it. Same scenario as
+/// the SQLite test in `operations::import_bundle`. PostgreSQL answers `$subsumes`
+/// from a recursive CTE over `concept_hierarchy`, and the implicit
+/// `?fhir_vs=isa/A` expansion does the same until the closure is rebuilt, so
+/// neither misses the last chunk in the meantime.
 #[tokio::test(flavor = "multi_thread")]
 async fn import_finalize_rebuilds_closure_dropped_by_a_chunked_import() {
     // Own database: any other test's `TestAppPg::new` would rebuild the
@@ -802,11 +801,10 @@ async fn import_finalize_rebuilds_closure_dropped_by_a_chunked_import() {
 
     assert_eq!(
         isa_members(&app, &sys).await,
-        ["A", "A.0"],
-        "the closure chunk 2 built is kept until finalize; A.1 is not in it yet"
+        ["A", "A.0", "A.1"],
+        "A.1 is not in the closure yet, which is kept until finalize"
     );
-    // Unaffected on PostgreSQL: walks concept_hierarchy, not the closure.
-    assert_eq!(subsumes(&app, &sys, "A", "A.0").await, "subsumes");
+    assert_eq!(subsumes(&app, &sys, "A", "A.1").await, "subsumes");
 
     let (status, body) = app.post_fhir("/import?finalize=true", chunk("")).await;
     assert_eq!(status, StatusCode::OK, "{body}");

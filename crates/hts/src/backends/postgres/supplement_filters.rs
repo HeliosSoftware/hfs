@@ -200,6 +200,15 @@ impl SupplementWalk {
         Ok(())
     }
 
+    /// The key under which the expansion of the reference `reference`, made
+    /// where the walk is, may be kept and reused within one evaluation:
+    /// the reference with the supplements asked for there. `None` when no
+    /// stored supplement declares a property: the reference alone will do.
+    pub(super) fn reference_key(&self, reference: &str) -> Option<String> {
+        self.active()
+            .then(|| format!("{reference}\u{0}{}", self.scope.fingerprint()))
+    }
+
     /// Mark the filters of `compose` that read supplements in scope (and
     /// remove marks that arrived with it). True when one was marked.
     pub(super) async fn mark(

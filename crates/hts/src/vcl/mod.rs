@@ -181,9 +181,10 @@ mod tests {
             at_limit["compose"]["include"].as_array().unwrap().len(),
             max
         );
+        // The translator refuses it before the compose is built.
         assert!(matches!(
             value_set_from_vcl_url(&url(max + 1)),
-            Err(HtsError::TooCostly(_))
+            Err(HtsError::VsInvalid(_))
         ));
     }
 

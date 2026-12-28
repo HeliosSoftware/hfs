@@ -173,6 +173,20 @@ impl Scope {
         !self.asked.is_empty()
     }
 
+    /// The same text for two scopes that ask for the same supplements:
+    /// those asked for, and the stored value sets whose asks are not read
+    /// yet, each sorted. For telling apart expansions of one value set
+    /// reached where different supplements are asked for.
+    pub(crate) fn fingerprint(&self) -> String {
+        let sorted = |list: &[String]| {
+            let mut list: Vec<&str> = list.iter().map(String::as_str).collect();
+            list.sort_unstable();
+            list.dedup();
+            list.join("\u{1}")
+        };
+        format!("{}\u{2}{}", sorted(&self.asked), sorted(&self.unread))
+    }
+
     /// Enter a value set whose resource is at hand.
     pub(crate) fn enter_resource(&mut self, value_set: &Value) {
         let asked = asked_for(value_set);
