@@ -244,24 +244,30 @@ pub(super) async fn unknown_codes<B: TerminologyBackend>(
         if !present.system_known || present.content.as_deref().unwrap_or("complete") != "complete" {
             continue;
         }
-        // Looked up once, when the store first lacks a code.
-        let mut reserved: Option<Arc<ReservedCodeSpaces>> = None;
-        for (reference, code) in unseen {
-            if present.present.contains(code) {
-                continue;
-            }
-            if reserved.is_none() {
-                reserved = Some(
-                    match reserved_code_spaces(backend, ctx, system, version.as_deref()).await {
-                        Some(spaces) => spaces,
-                        None => break,
-                    },
-                );
-            }
-            if reserved
-                .as_ref()
-                .is_some_and(|spaces| spaces.space_of(code).is_some())
-            {
+        // The codes the store lacks. Whether one is in a code space the code
+        // system reserves is asked for all of them together: the code system
+        // is read once, when the store first lacks a code, and a long list is
+        // matched off the async threads and given up with the request.
+        let missing: Vec<(Reference, &str)> = unseen
+            .into_iter()
+            .filter(|(_, code)| !present.present.contains(*code))
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let Some(spaces) = reserved_code_spaces(backend, ctx, system, version.as_deref()).await
+        else {
+            continue;
+        };
+        let codes: Vec<String> = missing
+            .iter()
+            .map(|(_, code)| (*code).to_string())
+            .collect();
+        let Ok(reserved) = super::reserved_code_space::held_by(&spaces, codes).await else {
+            return found;
+        };
+        for ((reference, code), reserved) in missing.into_iter().zip(reserved) {
+            if reserved {
                 continue;
             }
             if confirmations == 0 {

@@ -1014,6 +1014,77 @@ async fn assert_paged_expansion_contract(app: App) {
 
 // ── Limits ───────────────────────────────────────────────────────────────────
 
+/// A code is matched against the code spaces only up to 128 bytes, which is
+/// what bounds the cost of a match: a longer code is in no space, for every
+/// operation, with the costliest pattern there is as with a plain one.
+async fn assert_limits_contract(app: App) {
+    let names = Canonicals::new();
+    let system = names.url("cs");
+    let mut costly = code_system(&system);
+    costly["extension"] = json!([space("[ab]*a[ab]{0,2000}", None), space("X.+", None)]);
+    let listed = names.url("vs-long");
+    let at_limit = format!("X{}", "a".repeat(127));
+    let past_limit = format!("X{}", "a".repeat(128));
+    // More codes than are matched in one go, most of them past the limit.
+    let mut codes: Vec<String> = (0..60).map(|i| format!("{past_limit}{i}")).collect();
+    codes.push(at_limit.clone());
+    codes.push("A1".to_string());
+    app.import(bundle(vec![
+        costly,
+        value_set(
+            &listed,
+            json!({"include": [{"system": system, "concept":
+                codes.iter().map(|code| json!({"code": code})).collect::<Vec<_>>()}]}),
+        ),
+    ]))
+    .await;
+    for (code, valid) in [
+        (&at_limit, true),
+        (&past_limit, false),
+        (&"a".repeat(128), true),
+        (&"a".repeat(129), false),
+    ] {
+        let response = app
+            .post_ok(
+                "/CodeSystem/$validate-code",
+                parameters(json!([
+                    {"name": "url", "valueUri": system},
+                    {"name": "code", "valueCode": code}
+                ])),
+            )
+            .await;
+        assert_eq!(
+            value(&response, "result"),
+            valid,
+            "{} bytes: {response}",
+            code.len()
+        );
+        let (status, _) = lookup(&app, vec![], &system, code).await;
+        let expected = if valid {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(status, expected, "{} bytes", code.len());
+    }
+    // In an expansion: the one listed code within the limit, and `A1`.
+    let response = app
+        .post_ok(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": listed}])),
+        )
+        .await;
+    assert_eq!(response["expansion"]["total"], 2, "{response}");
+    let mut found: Vec<&str> = response["expansion"]["contains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["code"].as_str().unwrap())
+        .collect();
+    found.sort();
+    assert_eq!(found, ["A1", at_limit.as_str()], "{response}");
+}
+
 // ── is-not-a on a code system with no hierarchy ──────────────────────────────
 
 /// `is-not-a` leaves out the code it names and what is below it. In a code
@@ -1150,6 +1221,11 @@ mod sqlite {
     async fn paged_expansion() {
         assert_paged_expansion_contract(app()).await;
     }
+
+    #[tokio::test]
+    async fn limits() {
+        assert_limits_contract(app()).await;
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -1193,5 +1269,10 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn paged_expansion() {
         assert_paged_expansion_contract(app().await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limits() {
+        assert_limits_contract(app().await).await;
     }
 }

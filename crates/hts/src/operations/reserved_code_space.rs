@@ -26,7 +26,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use helios_persistence::tenant::TenantContext;
 use serde_json::Value;
@@ -34,8 +34,8 @@ use serde_json::Value;
 use super::supplements::supplements_in_use;
 use crate::error::HtsError;
 use crate::traits::{
-    CodeSystemOperations, ConceptDesignation, ReservedCodeSpaces, SupplementInfo,
-    TerminologyBackend, ValueSetOperations,
+    CodeSystemOperations, ConceptDesignation, MATCHES_PER_CHECK, ReservedCodeSpaces,
+    SupplementInfo, TerminologyBackend, ValueSetOperations,
 };
 use crate::tx_resources::tx_value_set_in_params;
 use crate::types::{
@@ -222,6 +222,37 @@ pub(crate) async fn resolve<B: TerminologyBackend>(
         designations,
         &global,
     )))
+}
+
+/// For each of `codes`, whether it is in a code space `code_system` reserves.
+///
+/// One match is bounded (see [`crate::traits::ReservedCodeSpaces`]), a list
+/// of codes is as long as a value set makes it. A list of more than
+/// [`MATCHES_PER_CHECK`] codes is therefore matched on a blocking thread, as
+/// the stores do their work, and given up within that many matches once the
+/// request is no longer waited for (client gone, request timeout).
+pub(super) async fn held_by(
+    code_system: &Arc<ReservedCodeSpaces>,
+    codes: Vec<String>,
+) -> Result<Vec<bool>, HtsError> {
+    if codes.len() <= MATCHES_PER_CHECK {
+        return Ok(codes
+            .iter()
+            .map(|code| code_system.space_of(code).is_some())
+            .collect());
+    }
+    let code_system = code_system.clone();
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    {
+        use crate::backends::request_scope;
+        request_scope::request_blocking(move || code_system.hold_each(&codes, request_scope::check))
+            .await
+            .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))?
+    }
+    #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+    {
+        code_system.hold_each(&codes, || Ok(()))
+    }
 }
 
 // ── $lookup ──────────────────────────────────────────────────────────────────
@@ -460,57 +491,125 @@ pub(crate) async fn rescue_value_set_answer<B: TerminologyBackend>(
     given_display: Option<&str>,
     resp: &mut ValidateCodeResponse,
 ) -> Result<bool, HtsError> {
-    if resp.result || !resp.issues.iter().any(is_unknown_code) {
-        return Ok(false);
-    }
-    let version = resp.cs_version.clone();
-    let Some(reserved) =
-        resolve(backend, ctx, system, version.as_deref(), code, supplements).await?
-    else {
-        return Ok(false);
-    };
-    let scope = ImportScope {
-        params: value_set.params,
-        default_versions: value_set.default_versions,
-    };
-    let loaded;
-    let root = match value_set.resource {
-        Some(resource) => Some(resource),
-        None => {
-            loaded = load_value_set(backend, ctx, &scope, value_set.url, value_set.version).await?;
-            loaded.as_ref()
-        }
-    };
-    let member = match root {
-        Some(root) => {
-            let definitions = Definitions::read(backend, ctx, root, &scope).await?;
-            definitions.selects(&Target {
-                system,
-                version: reserved.code_system.version.as_deref(),
-                code: Some(code),
-                any_case: reserved.code_system.any_case,
-            })
-        }
-        None => false,
-    };
-    if member {
-        accept(system, code, given_display, &reserved, true, resp);
-    } else {
-        // Not in the value set, and a valid code: only the first is said.
-        resp.issues.retain(|issue| !is_unknown_code(issue));
-        resp.display = Some(reserved.display.clone());
-        resp.inactive = Some(false);
-        let errors: Vec<&str> = resp
-            .issues
-            .iter()
-            .filter(|issue| issue.severity == "error")
-            .map(|issue| issue.text.as_str())
-            .collect();
-        if !errors.is_empty() {
-            resp.message = Some(errors.join("; "));
+    ReservedInValueSet::new(value_set, supplements)
+        .rescue(backend, ctx, system, code, given_display, resp)
+        .await
+}
+
+/// The reserved codes of one value set, for one request: the definition of
+/// the value set and of the value sets it imports is read once, at the first
+/// code that is in a reserved code space, however many codings the request
+/// has. A request with no such code reads nothing.
+pub(crate) struct ReservedInValueSet<'a> {
+    value_set: ValueSetSource<'a>,
+    supplements: &'a [SupplementInfo],
+    /// `Some(None)` when the value set could not be read.
+    definitions: Option<Option<Definitions>>,
+}
+
+impl<'a> ReservedInValueSet<'a> {
+    pub(crate) fn new(value_set: ValueSetSource<'a>, supplements: &'a [SupplementInfo]) -> Self {
+        Self {
+            value_set,
+            supplements,
+            definitions: None,
         }
     }
-    Ok(true)
+
+    /// `code` as a code in a reserved code space of `system`, and whether
+    /// the value set holds it; `None` for a code that is in no such space.
+    /// `version` is the version of the code system in use, when it is known.
+    pub(crate) async fn member<B: TerminologyBackend>(
+        &mut self,
+        backend: &B,
+        ctx: &TenantContext,
+        system: &str,
+        version: Option<&str>,
+        code: &str,
+    ) -> Result<Option<(ReservedCode, bool)>, HtsError> {
+        let Some(reserved) = resolve(backend, ctx, system, version, code, self.supplements).await?
+        else {
+            return Ok(None);
+        };
+        if self.definitions.is_none() {
+            let scope = ImportScope {
+                params: self.value_set.params,
+                default_versions: self.value_set.default_versions,
+            };
+            let loaded;
+            let root = match self.value_set.resource {
+                Some(resource) => Some(resource),
+                None => {
+                    loaded = load_value_set(
+                        backend,
+                        ctx,
+                        &scope,
+                        self.value_set.url,
+                        self.value_set.version,
+                    )
+                    .await?;
+                    loaded.as_ref()
+                }
+            };
+            self.definitions = Some(match root {
+                Some(root) => Some(Definitions::read(backend, ctx, root, &scope).await?),
+                None => None,
+            });
+        }
+        let member = self
+            .definitions
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|definitions| {
+                definitions.selects(&Target {
+                    system,
+                    version: reserved.code_system.version.as_deref(),
+                    code: Some(code),
+                    any_case: reserved.code_system.any_case,
+                })
+            });
+        Ok(Some((reserved, member)))
+    }
+
+    /// See [`rescue_value_set_answer`].
+    pub(crate) async fn rescue<B: TerminologyBackend>(
+        &mut self,
+        backend: &B,
+        ctx: &TenantContext,
+        system: &str,
+        code: &str,
+        given_display: Option<&str>,
+        resp: &mut ValidateCodeResponse,
+    ) -> Result<bool, HtsError> {
+        if resp.result || !resp.issues.iter().any(is_unknown_code) {
+            return Ok(false);
+        }
+        let version = resp.cs_version.clone();
+        let Some((reserved, member)) = self
+            .member(backend, ctx, system, version.as_deref(), code)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if member {
+            accept(system, code, given_display, &reserved, true, resp);
+        } else {
+            // Not in the value set, and a valid code: only the first is said.
+            resp.issues.retain(|issue| !is_unknown_code(issue));
+            resp.display = Some(reserved.display.clone());
+            resp.inactive = Some(false);
+            let errors: Vec<&str> = resp
+                .issues
+                .iter()
+                .filter(|issue| issue.severity == "error")
+                .map(|issue| issue.text.as_str())
+                .collect();
+            if !errors.is_empty() {
+                resp.message = Some(errors.join("; "));
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// `ValueSet/$validate-code` against a value set the request supplies, which
@@ -610,6 +709,11 @@ struct Clause {
     filtered: bool,
     /// The codes the clause lists (`concept`), when it lists any.
     listed: Option<Vec<String>>,
+    /// The same codes for looking one up, made at the first lookup in a long
+    /// list: as written, and in lower case for a code system that is not
+    /// case sensitive.
+    exact: OnceLock<HashSet<String>>,
+    folded: OnceLock<HashSet<String>>,
     /// The value sets the clause imports, as written.
     value_sets: Vec<String>,
 }
@@ -646,9 +750,45 @@ impl Clause {
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect(),
+            exact: OnceLock::new(),
+            folded: OnceLock::new(),
         }
     }
+
+    /// Whether the clause lists `code`, in any case when `any_case`. A list
+    /// of more than [`LINEAR_LIST`] codes is indexed at the first question,
+    /// so that asking about every code of a long list is not quadratic.
+    fn lists(&self, code: &str, any_case: bool) -> bool {
+        let Some(listed) = &self.listed else {
+            return false;
+        };
+        if listed.len() <= LINEAR_LIST {
+            return listed
+                .iter()
+                .any(|listed| listed == code || (any_case && listed.eq_ignore_ascii_case(code)));
+        }
+        if self
+            .exact
+            .get_or_init(|| listed.iter().cloned().collect())
+            .contains(code)
+        {
+            return true;
+        }
+        any_case
+            && self
+                .folded
+                .get_or_init(|| {
+                    listed
+                        .iter()
+                        .map(|code| code.to_ascii_lowercase())
+                        .collect()
+                })
+                .contains(&code.to_ascii_lowercase())
+    }
 }
+
+/// Longest list of codes that is searched as it is.
+const LINEAR_LIST: usize = 16;
 
 /// The `compose` of one value set.
 #[derive(Debug, Default)]
@@ -812,9 +952,7 @@ impl Definitions {
                 let holds = match (&clause.listed, target.code) {
                     (None, _) => true,
                     (Some(_), None) => false,
-                    (Some(listed), Some(code)) => listed.iter().any(|listed| {
-                        listed == code || (target.any_case && listed.eq_ignore_ascii_case(code))
-                    }),
+                    (Some(_), Some(code)) => clause.lists(code, target.any_case),
                 };
                 if !holds {
                     return false;
@@ -1003,11 +1141,14 @@ pub(crate) async fn expansion_additions<B: TerminologyBackend>(
         // The listed codes that are in a reserved code space and in the
         // value set, once each.
         let mut seen: HashSet<&str> = HashSet::new();
+        let listed: Vec<String> = listed
+            .into_iter()
+            .filter(|code| seen.insert(code))
+            .map(str::to_string)
+            .collect();
+        let held = held_by(&code_system, listed.clone()).await?;
         let mut candidates: Vec<String> = Vec::new();
-        for code in listed {
-            if !seen.insert(code) || code_system.space_of(code).is_none() {
-                continue;
-            }
+        for (code, _) in listed.into_iter().zip(held).filter(|(_, held)| *held) {
             if budget == 0 {
                 return Err(HtsError::TooCostly(format!(
                     "The value set lists more than {MAX_LISTED_CODES} codes in reserved code \
@@ -1018,10 +1159,10 @@ pub(crate) async fn expansion_additions<B: TerminologyBackend>(
             if definitions.selects(&Target {
                 system: &system,
                 version: used,
-                code: Some(code),
+                code: Some(&code),
                 any_case: code_system.any_case,
             }) {
-                candidates.push(code.to_string());
+                candidates.push(code);
             }
         }
         if candidates.is_empty() {

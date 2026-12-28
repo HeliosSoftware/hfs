@@ -28,8 +28,9 @@ pub use code_system::{
 pub use concept_map::ConceptMapOperations;
 pub use metadata::TerminologyMetadata;
 pub use reserved_code_space::{
-    DEFAULT_RESERVED_CODE_DISPLAY, MAX_RESERVED_CODE_SPACES, RESERVED_CODE_SPACE_EXTENSION_URL,
-    ReservedCodeSpace, ReservedCodeSpaces,
+    DEFAULT_RESERVED_CODE_DISPLAY, MATCHES_PER_CHECK, MAX_MATCHED_CODE_LEN,
+    MAX_RESERVED_CODE_SPACES, RESERVED_CODE_SPACE_EXTENSION_URL, ReservedCodeSpace,
+    ReservedCodeSpaces,
 };
 pub use value_set::ValueSetOperations;
 

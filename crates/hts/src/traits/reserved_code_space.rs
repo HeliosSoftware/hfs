@@ -36,8 +36,23 @@ pub const MAX_PATTERN_LEN: usize = 512;
 /// as long as the code system is cached.
 pub const PATTERN_SIZE_LIMIT: usize = 1 << 18;
 
-/// Longest code, in bytes, that is matched against the patterns.
-pub const MAX_MATCHED_CODE_LEN: usize = 4096;
+/// Longest code, in bytes, that is matched against the patterns. A longer
+/// code is in no space.
+///
+/// This is what bounds the cost of one match. The engine is linear in the
+/// code, but a pattern can be written so that every byte of the code costs a
+/// step for every position the pattern may be in (`[ab]*a[ab]{0,2000}`),
+/// and how many positions can be alive is limited by the length of the code.
+/// Measured with the costliest patterns that compile within
+/// [`PATTERN_SIZE_LIMIT`]: 0.04 ms for a code of this length that matches
+/// nothing (26 to 32 ms for one of 4096 bytes), so 0.7 ms for a code against
+/// [`MAX_RESERVED_CODE_SPACES`] such spaces.
+pub const MAX_MATCHED_CODE_LEN: usize = 128;
+
+/// How many codes [`ReservedCodeSpaces::hold_each`] matches between two
+/// calls of its check: a list of codes that is no longer wanted is given up
+/// after at most this many matches.
+pub const MATCHES_PER_CHECK: usize = 16;
 
 /// One reserved code space of a code system.
 #[derive(Debug, Clone)]
@@ -174,6 +189,25 @@ impl ReservedCodeSpaces {
     pub fn space_of(&self, code: &str) -> Option<&ReservedCodeSpace> {
         self.spaces.iter().find(|space| space.holds(code))
     }
+
+    /// For each of `codes`, whether it is in one of the spaces.
+    ///
+    /// `check` is called before the first code and again after every
+    /// [`MATCHES_PER_CHECK`] codes; its error ends the work and is returned.
+    /// A caller with many codes passes a check that fails once the request
+    /// is no longer waited for, and runs this off the async threads.
+    pub fn hold_each<E>(
+        &self,
+        codes: &[String],
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<bool>, E> {
+        let mut held = Vec::with_capacity(codes.len());
+        for batch in codes.chunks(MATCHES_PER_CHECK) {
+            check()?;
+            held.extend(batch.iter().map(|code| self.space_of(code).is_some()));
+        }
+        Ok(held)
+    }
 }
 
 /// Compiles a `reservedCodeSpace` pattern into a matcher of the whole code.
@@ -309,5 +343,60 @@ mod tests {
         let spaces =
             ReservedCodeSpaces::from_code_system(&code_system(vec![space("X.+", Some(""))]));
         assert_eq!(spaces.space_of("X1").unwrap().display(), "User-assigned");
+    }
+
+    #[test]
+    fn a_list_of_codes_is_given_up_at_the_next_check() {
+        let spaces = ReservedCodeSpaces::from_code_system(&code_system(vec![space("X.+", None)]));
+        let codes: Vec<String> = (0..100).map(|i| format!("X{i}")).collect();
+        // Checked before the first code and after every batch.
+        let mut checks = 0;
+        let held = spaces
+            .hold_each(&codes, || {
+                checks += 1;
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(held, vec![true; 100]);
+        assert_eq!(checks, 100usize.div_ceil(MATCHES_PER_CHECK));
+        // A check that fails ends the work: no code is matched after it.
+        let mut checks = 0;
+        let stopped = spaces.hold_each(&codes, || {
+            checks += 1;
+            if checks > 2 { Err("gone") } else { Ok(()) }
+        });
+        assert_eq!(stopped, Err("gone"));
+        assert_eq!(checks, 3);
+        // A check that fails at once matches nothing, even for one code.
+        assert!(spaces.hold_each(&codes[..1], || Err::<(), ()>(())).is_err());
+        assert_eq!(spaces.hold_each(&[], || Err::<(), ()>(())), Ok(vec![]));
+    }
+
+    /// The limits that bound what one match can cost. A change to either is
+    /// a change to the worst case of every request that matches codes: see
+    /// [`MAX_MATCHED_CODE_LEN`].
+    #[test]
+    fn the_cost_of_a_match_is_bounded_by_the_length_of_the_code() {
+        const {
+            assert!(MAX_MATCHED_CODE_LEN <= 128);
+            assert!(PATTERN_SIZE_LIMIT <= 1 << 18);
+            assert!(MAX_RESERVED_CODE_SPACES <= 16);
+        }
+        // The pattern that costs most per byte is used, and a code past the
+        // limit is not matched against it at all.
+        let costly = "[ab]*a[ab]{0,2000}";
+        let spaces = ReservedCodeSpaces::from_code_system(&code_system(vec![space(costly, None)]));
+        assert!(spaces.complete);
+        assert!(spaces.space_of(&"a".repeat(MAX_MATCHED_CODE_LEN)).is_some());
+        assert!(
+            spaces
+                .space_of(&"a".repeat(MAX_MATCHED_CODE_LEN + 1))
+                .is_none()
+        );
+        // One that compiles to more than the limit is not used.
+        let huge = "[ab]*a[ab]{0,4000}";
+        let spaces = ReservedCodeSpaces::from_code_system(&code_system(vec![space(huge, None)]));
+        assert!(!spaces.complete);
+        assert!(spaces.is_empty());
     }
 }
