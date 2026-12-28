@@ -116,6 +116,9 @@ pub(super) struct RootPrefix {
 /// other callers while keeping the cold prefix fetch and memory bounded.
 const CLOSURE_PREFIX_LEN: usize = 4096;
 
+/// How many listed codes of an enumerated include one statement looks up.
+const ENUMERATED_CODES_PER_STATEMENT: usize = 1000;
+
 static CLOSURE_PREFIX_CACHE: OnceLock<ResponseCache<RootPrefix>> = OnceLock::new();
 
 pub(super) fn root_prefix_cache() -> &'static ResponseCache<RootPrefix> {
@@ -555,7 +558,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 let page_offset = req.offset.unwrap_or(0) as usize;
                                 if let Some((page, total)) = compose_page_fast_pg(
                                     &client,
-                                    &self.code_case_flags,
+                                    self,
                                     compose_json.as_deref(),
                                     page_offset,
                                     count as usize,
@@ -717,7 +720,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         let page_offset = req.offset.unwrap_or(0) as usize;
                         if let Some((page, total)) = compose_page_fast_pg(
                             &client,
-                            &self.code_case_flags,
+                            self,
                             Some(&compose_str),
                             page_offset,
                             count as usize,
@@ -2813,31 +2816,41 @@ async fn compute_expansion_inner_body(
         // by enumerating the whole CodeSystem.
         let mut candidates: Vec<ExpansionContains> =
             if let Some(explicit_codes) = inc["concept"].as_array() {
-                let mut out = Vec::with_capacity(explicit_codes.len());
-                for entry in explicit_codes {
-                    let code = match entry["code"].as_str() {
-                        Some(c) => c.to_owned(),
-                        None => continue,
-                    };
-
-                    // Drop codes that don't actually exist in the CS — the
-                    // IG `simple-expand-enum-bad` fixture asserts that an
-                    // unknown code in compose.include[].concept[] is
-                    // silently filtered out of the expansion rather than
-                    // surfacing as a phantom entry. Mirrors the SQLite
-                    // INNER JOIN at sqlite/value_set.rs:3441-3470.
-                    let row = match client
-                        .query_opt(
-                            "SELECT display FROM concepts WHERE system_id = $1 AND code = $2",
-                            &[&system_id, &code],
+                // Drop codes that don't actually exist in the CS — the
+                // IG `simple-expand-enum-bad` fixture asserts that an
+                // unknown code in compose.include[].concept[] is
+                // silently filtered out of the expansion rather than
+                // surfacing as a phantom entry. Mirrors the SQLite
+                // INNER JOIN at sqlite/value_set.rs:3441-3470.
+                //
+                // One statement per `ENUMERATED_CODES_PER_STATEMENT` listed
+                // codes, not one per code: a value set that lists 5,000
+                // codes is 5 statements.
+                let listed: Vec<&str> = explicit_codes
+                    .iter()
+                    .filter_map(|entry| entry["code"].as_str())
+                    .collect();
+                let mut displays: HashMap<String, Option<String>> =
+                    HashMap::with_capacity(listed.len());
+                for codes in listed.chunks(ENUMERATED_CODES_PER_STATEMENT) {
+                    let rows = client
+                        .query(
+                            "SELECT code, display FROM concepts \
+                             WHERE system_id = $1 AND code = ANY($2)",
+                            &[&system_id, &codes],
                         )
                         .await
-                        .map_err(|e| HtsError::StorageError(error_chain(&e)))?
-                    {
-                        Some(r) => r,
-                        None => continue,
+                        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+                    for row in rows {
+                        displays.insert(row.get(0), row.get(1));
+                    }
+                }
+                let mut out = Vec::with_capacity(listed.len());
+                for code in listed {
+                    let Some(display) = displays.get(code).cloned() else {
+                        continue;
                     };
-                    let display: Option<String> = row.get(0);
+                    let code = code.to_owned();
 
                     out.push(ExpansionContains {
                         system: system_url.to_owned(),
@@ -6460,12 +6473,13 @@ fn build_implicit_compose_value(cs_url: &str, pattern: &FhirVsPattern) -> serde_
 /// so the typical fast path makes zero DB calls.
 async fn compose_page_fast_pg(
     client: &tokio_postgres::Client,
-    case_flags: &super::code_case::CaseFlags,
+    backend: &PostgresTerminologyBackend,
     compose_json: Option<&str>,
     offset: usize,
     limit: usize,
     filter: Option<&str>,
 ) -> Result<Option<(Vec<ExpansionContains>, u32)>, HtsError> {
+    let case_flags = &backend.code_case_flags;
     let compose: serde_json::Value = match compose_json {
         Some(s) => match serde_json::from_str(s) {
             Ok(v) => v,
@@ -6510,6 +6524,25 @@ async fn compose_page_fast_pg(
             return Ok(None);
         }
         if inc["valueSet"].as_array().is_some_and(|v| !v.is_empty()) {
+            return Ok(None);
+        }
+    }
+
+    // A code system that reserves code spaces has valid codes it does not
+    // define, with displays that supplements give them. A page of the codes
+    // as the compose lists them is not a page of that expansion (#4138), so
+    // the general path answers. One remembered answer per code system.
+    for (system, version) in crate::backends::reserved_code_spaces::enumerated_systems(&compose) {
+        if super::code_system::reserved_code_spaces_on(
+            client,
+            &backend.reserved_code_spaces_cache,
+            &backend.cs_resolved_meta_cache,
+            system,
+            version,
+        )
+        .await?
+        .is_some_and(|spaces| !spaces.is_empty())
+        {
             return Ok(None);
         }
     }

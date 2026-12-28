@@ -623,7 +623,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 // go through the general path and the text filter is applied
                 // afterwards over the full result.
                 let text_filter_fast = !compose_needs_general_path(compose)
-                    && inline_ctx.request.contained_count == 0;
+                    && inline_ctx.request.contained_count == 0
+                    && !lists_codes_of_a_reserving_code_system(&backend, &conn, compose)?;
                 let codes = if let Some(filter) = req.filter.as_deref().filter(|_| text_filter_fast)
                 {
                     let compose_str = compose.to_string();
@@ -1001,6 +1002,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 let page_offset = req.offset.unwrap_or(0) as usize;
                                 if let Some((page, total)) = compose_page_fast(
                                     &conn,
+                                    &backend,
                                     compose_json.as_deref(),
                                     page_offset,
                                     count as usize,
@@ -1023,6 +1025,14 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                         serde_json::from_str::<serde_json::Value>(compose_str)
                                             .ok()
                                             .filter(|c| !compose_needs_general_path(c))
+                                            // A failed read declines too: the
+                                            // general path reports it.
+                                            .filter(|c| {
+                                                !lists_codes_of_a_reserving_code_system(
+                                                    &backend, &conn, c,
+                                                )
+                                                .unwrap_or(true)
+                                            })
                                     {
                                         pin_system_versions(
                                             &mut compose,
@@ -7133,6 +7143,7 @@ fn parse_fhir_vs_url(url: &str) -> Option<(String, FhirVsPattern)> {
 /// requiring a full DB scan that can exceed the 30 s request timeout.
 fn compose_page_fast(
     conn: &Connection,
+    backend: &SqliteTerminologyBackend,
     compose_json: Option<&str>,
     offset: usize,
     limit: usize,
@@ -7168,6 +7179,14 @@ fn compose_page_fast(
         if inc["filter"].as_array().is_some_and(|f| !f.is_empty()) {
             return Ok(None);
         }
+    }
+
+    // A code system that reserves code spaces has valid codes it does not
+    // define, with displays that supplements give them. A page of the codes
+    // as the compose lists them is not a page of that expansion (#4138), so
+    // the general path answers. One remembered answer per code system.
+    if lists_codes_of_a_reserving_code_system(backend, conn, &compose)? {
+        return Ok(None);
     }
 
     // Collect (system_url, code, embedded_display) triples in compose order.
@@ -7288,6 +7307,31 @@ fn compose_page_fast(
     }
 
     Ok(Some((result, total)))
+}
+
+/// True when the compose lists codes (`include[].concept`) of a code system
+/// that reserves code spaces.
+///
+/// The routes that answer with the codes as the compose writes them
+/// ([`compose_page_fast`], [`expand_inline_filtered`]) must not answer for
+/// such a compose: the listed codes in a reserved code space are added to the
+/// expansion by the operation, with the display a supplement gives them, after
+/// the codes the code system defines (#4138). One remembered answer per code
+/// system.
+fn lists_codes_of_a_reserving_code_system(
+    backend: &SqliteTerminologyBackend,
+    conn: &Connection,
+    compose: &serde_json::Value,
+) -> Result<bool, HtsError> {
+    for (system, version) in crate::backends::reserved_code_spaces::enumerated_systems(compose) {
+        if backend
+            .reserved_code_spaces_on(conn, system, version)?
+            .is_some_and(|spaces| !spaces.is_empty())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// True when the compose uses `exclude` or `include[].valueSet`, which the

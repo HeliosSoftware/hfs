@@ -53,6 +53,7 @@ mod language_search;
 pub mod lookup;
 pub mod metadata;
 pub mod params;
+pub(crate) mod reserved_code_space;
 pub mod search;
 pub(crate) mod stored_expansion;
 pub mod subsumes;

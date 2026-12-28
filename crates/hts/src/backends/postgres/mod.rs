@@ -306,6 +306,10 @@ pub struct PostgresTerminologyBackend {
     /// (`CodeSystemOperations::global_supplements`), asked for on every
     /// `$lookup`, `$expand` and `$validate-code`.
     pub(super) global_supplements_cache: Arc<RwLock<Option<crate::traits::GlobalSupplements>>>,
+    /// The reserved code spaces of the stored code systems
+    /// (`CodeSystemOperations::reserved_code_spaces`), per version.
+    pub(super) reserved_code_spaces_cache:
+        Arc<crate::backends::reserved_code_spaces::ReservedCodeSpaceCache>,
     /// Which stored code systems are not case sensitive, see
     /// [`code_case::CaseFlags`]. Cleared by `invalidate_caches`.
     pub(super) code_case_flags: Arc<code_case::CaseFlags>,
@@ -402,6 +406,7 @@ impl PostgresTerminologyBackend {
             translate_response_cache: response_cache(RESPONSE_CACHE_MAX),
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            reserved_code_spaces_cache: Arc::default(),
             code_case_flags: Arc::default(),
         })
     }
@@ -695,6 +700,7 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             translate_response_cache,
             refused_index,
             global_supplements_cache,
+            reserved_code_spaces_cache,
             code_case_flags,
         } = self;
         store_generation.fetch_add(1, Ordering::SeqCst);
@@ -704,6 +710,7 @@ impl TerminologyCaches for PostgresTerminologyBackend {
         if let Ok(mut guard) = global_supplements_cache.write() {
             *guard = None;
         }
+        reserved_code_spaces_cache.clear();
 
         // Clear one `RwLock`-guarded map, ignoring a poisoned lock: a poisoned
         // cache is already unusable, and failing a write because some unrelated

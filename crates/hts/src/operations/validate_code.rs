@@ -43,6 +43,7 @@ use super::params::{
     find_codeable_concept_param, find_coding_param, find_resource_param, find_str_param,
     parse_query_string, query_params_to_fhir_params, shared_param_bytes, split_versioned_canonical,
 };
+use super::reserved_code_space;
 use super::validate_input::{
     CodingInput, CodingProblem, cc_coding_path, codeable_concept_codings,
     ensure_version_params_agree, is_problem_issue, problem_issue,
@@ -770,6 +771,16 @@ async fn apply_language_display_validation<B: TerminologyBackend>(
     // A code with no display of its own was not checked by the backend at
     // all (there is nothing to compare with), so it is checked here against
     // its designations, whether or not it is in the value set.
+    // Nothing defines a code in a reserved code space that only has the
+    // default display of the space: no display is wrong for it, which the
+    // answer already says.
+    if resp
+        .issues
+        .iter()
+        .any(|i| i.message_id.as_deref() == Some(reserved_code_space::DISPLAY_NOT_FIXED))
+    {
+        return;
+    }
     let has_existing_invalid_display = resp.issues.iter().any(|i| i.tx_code == "invalid-display");
     let only_designations = default_display.is_none() && !displays_for_lang.is_empty();
     if display_language.is_none() && !has_existing_invalid_display && !only_designations {
@@ -2865,6 +2876,18 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             &system,
             resp.cs_version.as_deref(),
         )?;
+        // A code the code system does not define may be in a code space it
+        // reserves, and is then a valid code.
+        reserved_code_space::rescue_code_system_answer(
+            state.backend(),
+            &ctx,
+            &supplements,
+            &system,
+            &code,
+            display.as_deref(),
+            &mut resp,
+        )
+        .await?;
         rescue_via_supplements(
             state.backend(),
             &ctx,
@@ -2911,6 +2934,9 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             no_version_path.is_none(),
             RequestPath::BareCode,
         );
+        if req_version.is_none() {
+            omit_version_of_unknown_code(&mut value);
+        }
         append_used_supplements(&mut value, &supplements);
         return Ok(value);
     }
@@ -2991,6 +3017,18 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
             &system,
             resp.cs_version.as_deref(),
         )?;
+        // A code the code system does not define may be in a code space it
+        // reserves, and is then a valid code.
+        reserved_code_space::rescue_code_system_answer(
+            state.backend(),
+            &ctx,
+            &supplements,
+            &system,
+            &code,
+            display.as_deref(),
+            &mut resp,
+        )
+        .await?;
         rescue_via_supplements(
             state.backend(),
             &ctx,
@@ -3229,7 +3267,7 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
     // Bad-supplement rejection still applies — we don't yet know which
     // coding's system will win, so verify each supplement is *known* (no
     // target enforcement until we know the matched coding's system).
-    let _ = resolve_supplements(state.backend(), ctx, params, None).await?;
+    let supplements = resolve_supplements(state.backend(), ctx, params, None).await?;
     let explicit_version = find_str_param(params, "version");
     let lenient = params
         .iter()
@@ -3243,8 +3281,13 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
 
     // Issues of codings that cannot be validated at all.
     let mut problems: Vec<ValidationIssue> = Vec::new();
-    // The first valid coding and its answer.
-    let mut winner: Option<(&CodingInput, ValidateCodeResponse)> = None;
+    // The first valid coding and its answer, and what the code is when it is
+    // in a code space its code system reserves.
+    let mut winner: Option<(
+        &CodingInput,
+        ValidateCodeResponse,
+        Option<reserved_code_space::ReservedCode>,
+    )> = None;
     // Codings of code systems the server does not have.
     let mut unknown: Vec<&CodingInput> = Vec::new();
     let mut unknown_systems: Vec<String> = Vec::new();
@@ -3293,9 +3336,21 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
             default_value_set_versions: std::collections::HashMap::new(),
         };
         let mut resp = CodeSystemOperations::validate_code(state.backend(), ctx, req).await?;
+        // A code in a code space the code system reserves is valid. Its
+        // display is judged with the winner's, below.
+        let reserved = reserved_code_space::rescue_code_system_answer(
+            state.backend(),
+            ctx,
+            &supplements,
+            system,
+            code,
+            None,
+            &mut resp,
+        )
+        .await?;
         if resp.result {
             if winner.is_none() {
-                winner = Some((input, resp));
+                winner = Some((input, resp, reserved));
             }
             continue;
         }
@@ -3326,7 +3381,7 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
         }
     }
 
-    if let Some((input, mut resp)) = winner {
+    if let Some((input, mut resp, reserved)) = winner {
         point_issues_at_coding(&mut resp.issues, input.index);
         // The code system of this coding is known, so the others are not why
         // anything fails: they could not be checked, which is a warning.
@@ -3355,7 +3410,17 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
         // and judged against all the displays of the code (designations,
         // languages) when the response is built.
         let claimed_display = input.display.as_deref().filter(|d| !d.is_empty());
-        if let (Some(claimed), Some(actual)) = (claimed_display, resp.display.as_deref()) {
+        if let Some(reserved) = &reserved {
+            // What a display that differs amounts to depends on what defines
+            // the code.
+            reserved_code_space::judge_display(
+                input.system.as_deref().unwrap_or_default(),
+                input.code.as_deref().unwrap_or_default(),
+                claimed_display,
+                reserved,
+                &mut resp,
+            );
+        } else if let (Some(claimed), Some(actual)) = (claimed_display, resp.display.as_deref()) {
             if !actual.eq_ignore_ascii_case(claimed) {
                 resp.issues.push(ValidationIssue {
                     severity: if lenient_display_validation {
@@ -3732,6 +3797,37 @@ async fn resolve_cs_effective_version<B: TerminologyBackend>(
     }
 
     None
+}
+
+/// Leave `version` out of the answer for a bare code the code system does not
+/// define, when the request named no version of the code system.
+///
+/// `version` says which version the code is a code of. A code that is in no
+/// version is a code of none; the version that was looked in is named in the
+/// `Unknown_Code_in_Version` message. A request that names a version (through
+/// `version`, `systemVersion` or a `system-version` pin) gets it back as the
+/// version it asked about.
+fn omit_version_of_unknown_code(value: &mut Value) {
+    let Some(parameters) = value.get_mut("parameter").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let named = |p: &Value, name: &str| p.get("name").and_then(Value::as_str) == Some(name);
+    let invalid = parameters
+        .iter()
+        .any(|p| named(p, "result") && p.get("valueBoolean") == Some(&Value::Bool(false)));
+    let unknown_code = parameters
+        .iter()
+        .filter(|p| named(p, "issues"))
+        .filter_map(|p| p.pointer("/resource/issue").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|issue| issue.get("extension").and_then(Value::as_array))
+        .flatten()
+        .any(|ext| {
+            ext.get("valueString").and_then(Value::as_str) == Some("Unknown_Code_in_Version")
+        });
+    if invalid && unknown_code {
+        parameters.retain(|p| !named(p, "version"));
+    }
 }
 
 /// Resolve a (possibly wildcard) version pattern against the set of stored
@@ -5357,6 +5453,25 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             }
         }
 
+        // The expansion has the codes code systems define. A code in a code
+        // space its code system reserves is in the value set when the
+        // definition holds it. Looked at only for a code that was not found.
+        let reserved_entry = match (matched, in_system.as_deref()) {
+            (None, Some(system)) if !answered_from_stored => {
+                reserved_code_space::member_of_definition(
+                    state.backend(),
+                    &ctx,
+                    &value_set.resource,
+                    params,
+                    system,
+                    &in_code,
+                )
+                .await?
+            }
+            _ => None,
+        };
+        let matched = matched.or(reserved_entry.as_ref());
+
         let resolved_system: Option<String> = matched
             .map(|c| c.system.clone())
             .or_else(|| in_system.clone());
@@ -5403,6 +5518,18 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             } else {
                 from_entry()
             };
+            if reserved_entry.is_some() {
+                reserved_code_space::rescue_code_system_answer(
+                    state.backend(),
+                    &ctx,
+                    &[],
+                    &concept.system,
+                    &in_code,
+                    in_display.as_deref(),
+                    &mut cs_resp,
+                )
+                .await?;
+            }
             if answered_from_stored && cs_resp.cs_version.is_none() {
                 cs_resp.cs_version = concept.version.clone();
             }
@@ -6491,6 +6618,26 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
             }
         }
         if let Some(sys) = system.as_deref() {
+            // A code the code system does not define may be in a code space
+            // it reserves: a valid code, and in the value set when the
+            // definition holds it.
+            reserved_code_space::rescue_value_set_answer(
+                state.backend(),
+                &ctx,
+                &supplements,
+                reserved_code_space::ValueSetSource {
+                    resource: source_vs.as_ref().or(instance),
+                    url: &url,
+                    version: effective_vs_version.as_deref(),
+                    params: &params,
+                    default_versions: &default_value_set_versions,
+                },
+                sys,
+                &code,
+                display.as_deref(),
+                &mut resp,
+            )
+            .await?;
             rescue_via_supplements(
                 state.backend(),
                 &ctx,
@@ -6801,6 +6948,23 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 .await;
             }
         }
+        reserved_code_space::rescue_value_set_answer(
+            state.backend(),
+            &ctx,
+            &supplements,
+            reserved_code_space::ValueSetSource {
+                resource: source_vs.as_ref().or(instance),
+                url: &url,
+                version: effective_vs_version.as_deref(),
+                params: &params,
+                default_versions: &default_value_set_versions,
+            },
+            &system,
+            &code,
+            display.as_deref(),
+            &mut resp,
+        )
+        .await?;
         rescue_via_supplements(
             state.backend(),
             &ctx,
@@ -6977,6 +7141,20 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         // `Unknown_Code_in_Version` as the value set reported it for a coding.
         let mut unknown_in_version: std::collections::HashMap<(String, String), String> =
             std::collections::HashMap::new();
+        // The codings whose code is in a code space its code system
+        // reserves: valid codes that the code system does not define.
+        let mut reserved_codings: HashSet<(String, String)> = HashSet::new();
+        // Read once for the request, at the first such coding.
+        let mut reserved_in_value_set = reserved_code_space::ReservedInValueSet::new(
+            reserved_code_space::ValueSetSource {
+                resource: source_vs.as_ref().or(instance),
+                url: &url,
+                version: effective_vs_version.as_deref(),
+                params: &params,
+                default_versions: &default_value_set_versions,
+            },
+            &supplements,
+        );
         for (system, code) in codings.clone().into_iter() {
             // Prefer the per-coding version (embedded in the CC) over the
             // top-level `version` parameter so that version-mismatch detection
@@ -7025,6 +7203,22 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
             let mut resp = ValueSetOperations::validate_code(state.backend(), &ctx, req)
                 .await
                 .map_err(rewrite)?;
+            // As for a `code` or a `coding`: a code in a code space its code
+            // system reserves is a valid code. Read only for a coding the
+            // backend did not find.
+            let reserved = reserved_in_value_set
+                .rescue(
+                    state.backend(),
+                    &ctx,
+                    &system,
+                    &code,
+                    coding_display_for_req.as_deref(),
+                    &mut resp,
+                )
+                .await?;
+            if reserved {
+                reserved_codings.insert((system.clone(), code.clone()));
+            }
             // When force-system-version was active for this system, suppress
             // the backend's VS-pin mismatch issues for this coding.
             if let Some(forced) = per_coding_version.as_deref() {
@@ -7285,40 +7479,66 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                             .await
                             .map(|r| r.result)
                             .unwrap_or(false);
-                    if code_in_cs {
+                    // A code in a code space its code system reserves is a
+                    // code of it, wherever the coding stands, and whether
+                    // the value set holds it is read from the definition.
+                    let reserved_member = if code_in_cs {
+                        None
+                    } else {
+                        reserved_in_value_set
+                            .member(
+                                state.backend(),
+                                &ctx,
+                                other_system,
+                                coding_versions
+                                    .get(&(other_system.clone(), other_code.clone()))
+                                    .map(String::as_str),
+                                other_code,
+                            )
+                            .await?
+                            .map(|(_, member)| member)
+                    };
+                    if let Some(true) = reserved_member {
+                        continue;
+                    }
+                    if code_in_cs || reserved_member.is_some() {
                         // A code of its code system that the value set does
                         // not have: the concept is in the value set through
                         // another coding, so this is a note on this coding.
                         // The codings before the one that was found have
                         // been looked for already; the ones after it have
                         // not.
-                        let in_value_set = other_idx > success_idx && {
-                            let req = ValidateCodeRequest {
-                                selected_value_set_id: instance
-                                    .and_then(|resource| resource.get("id").and_then(Value::as_str))
-                                    .map(str::to_owned),
-                                url: Some(url.clone()),
-                                value_set_version: effective_vs_version.clone(),
-                                system: Some(other_system.clone()),
-                                code: other_code.clone(),
-                                version: coding_versions
-                                    .get(&(other_system.clone(), other_code.clone()))
-                                    .cloned(),
-                                display: None,
-                                date: find_str_param(&params, "date"),
-                                include_abstract: None,
-                                input_form: Some("codeableConcept".into()),
-                                lenient_display_validation: None,
-                                default_value_set_versions: default_value_set_versions.clone(),
+                        let in_value_set =
+                            reserved_member.is_none() && other_idx > success_idx && {
+                                let req = ValidateCodeRequest {
+                                    selected_value_set_id: instance
+                                        .and_then(|resource| {
+                                            resource.get("id").and_then(Value::as_str)
+                                        })
+                                        .map(str::to_owned),
+                                    url: Some(url.clone()),
+                                    value_set_version: effective_vs_version.clone(),
+                                    system: Some(other_system.clone()),
+                                    code: other_code.clone(),
+                                    version: coding_versions
+                                        .get(&(other_system.clone(), other_code.clone()))
+                                        .cloned(),
+                                    display: None,
+                                    date: find_str_param(&params, "date"),
+                                    include_abstract: None,
+                                    input_form: Some("codeableConcept".into()),
+                                    lenient_display_validation: None,
+                                    default_value_set_versions: default_value_set_versions.clone(),
+                                };
+                                // A failure to answer is not a finding.
+                                ValueSetOperations::validate_code(state.backend(), &ctx, req)
+                                    .await
+                                    .map(|r| {
+                                        r.result
+                                            || !r.issues.iter().any(|i| i.tx_code == "not-in-vs")
+                                    })
+                                    .unwrap_or(true)
                             };
-                            // A failure to answer is not a finding.
-                            ValueSetOperations::validate_code(state.backend(), &ctx, req)
-                                .await
-                                .map(|r| {
-                                    r.result || !r.issues.iter().any(|i| i.tx_code == "not-in-vs")
-                                })
-                                .unwrap_or(true)
-                        };
                         if !in_value_set {
                             let code_path =
                                 format!("{}.code", cc_coding_path(positions[other_idx]));
@@ -7687,7 +7907,9 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 .ok()
                 .flatten();
             // Per-coding lookup: does the code exist in the CS at all?
-            let code_in_cs = if cs_exists {
+            let code_in_cs = if reserved_codings.contains(&(system.clone(), code.clone())) {
+                true
+            } else if cs_exists {
                 let req = ValidateCodeRequest {
                     selected_value_set_id: None,
                     url: None,
