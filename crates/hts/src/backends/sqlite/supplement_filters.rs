@@ -147,19 +147,19 @@ fn load(conn: &Connection) -> Result<PropertySupplements, HtsError> {
     Ok(PropertySupplements::new(found))
 }
 
-/// The supplements the stored value sets `value_set_ids` ask for with
-/// `valueset-supplement`, as canonicals. One statement.
+/// The supplements each of the stored value sets `value_set_ids` asks for
+/// with `valueset-supplement`, as canonicals, by storage id. One statement.
 pub(super) fn asked_by_value_sets(
     conn: &Connection,
     value_set_ids: &[String],
-) -> Result<Vec<String>, HtsError> {
+) -> Result<HashMap<String, Vec<String>>, HtsError> {
     if value_set_ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(HashMap::new());
     }
     let ids = serde_json::Value::from(value_set_ids.to_vec()).to_string();
     let mut stmt = conn
         .prepare_cached(
-            "SELECT json_extract(resource_json, '$.extension'), \
+            "SELECT id, json_extract(resource_json, '$.extension'), \
                     json_extract(resource_json, '$.compose.extension') FROM value_sets \
              WHERE id IN (SELECT value FROM json_each(?1))",
         )
@@ -167,8 +167,9 @@ pub(super) fn asked_by_value_sets(
     let rows = stmt
         .query_map([ids], |row| {
             Ok((
-                row.get::<_, Option<String>>(0)?,
+                row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
             ))
         })
         .map_err(storage)?
@@ -177,8 +178,9 @@ pub(super) fn asked_by_value_sets(
     let parsed = |json: Option<String>| json.and_then(|json| serde_json::from_str(&json).ok());
     Ok(rows
         .into_iter()
-        .flat_map(|(extensions, compose_extensions)| {
-            asked_for_in(parsed(extensions), parsed(compose_extensions))
+        .map(|(id, extensions, compose_extensions)| {
+            let asked = asked_for_in(parsed(extensions), parsed(compose_extensions));
+            (id, asked)
         })
         .collect())
 }

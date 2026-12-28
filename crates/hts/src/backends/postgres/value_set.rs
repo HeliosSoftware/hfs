@@ -2619,7 +2619,7 @@ async fn compute_expansion_inner_body(
     // Filters on a property that a supplement in use declares are marked:
     // `apply_compose_filters_pg` evaluates those over the code system and
     // the supplement. With no such supplement this reads nothing.
-    walk.supplements.mark(client, &mut compose).await?;
+    walk.supplements.mark(client, &mut compose, budget).await?;
     let compose = compose;
 
     let empty_arr = vec![];
@@ -3305,11 +3305,31 @@ async fn pg_expand_clause_refs<'r>(
         .filter(|r| seen.insert(*r));
     let missing: HashSet<&str> = missing.into_iter().collect();
     for (ref_url, expansion) in references.zip(&expansions) {
-        if !missing.contains(ref_url) && budget.reuse_reference(ref_url, depth)?.is_none() {
+        if !missing.contains(ref_url)
+            && pg_reuse_vs_reference(client, ref_url, depth, walk, budget)
+                .await?
+                .is_none()
+        {
             budget.charge(expansion.codes.len())?;
         }
     }
     Ok(expansions)
+}
+
+/// The expansion of the reference `ref_url` when this evaluation has resolved
+/// it before, where the supplements that matter to it were asked for alike.
+/// What the value sets on the way ask for is read only when a filter below
+/// the reference could read a supplement.
+async fn pg_reuse_vs_reference(
+    client: &tokio_postgres::Client,
+    ref_url: &str,
+    depth: u8,
+    walk: &mut ExpansionWalk,
+    budget: &RowBudget,
+) -> Result<Option<Arc<Vec<ExpansionContains>>>, HtsError> {
+    let needed = budget.reuse_depends_on_supplements(ref_url);
+    let asked = walk.supplements.asked_here(client, needed).await?;
+    budget.reuse_reference(ref_url, depth, &asked)
 }
 
 /// Resolve a `compose.include[].valueSet[]` reference to its expansion.
@@ -3345,13 +3365,7 @@ async fn pg_expand_vs_reference(
         chain.push(ref_url);
         return Err(HtsError::circular_reference(&chain));
     }
-    // The codes of a reference depend on the supplements asked for where it
-    // is made, so an expansion is reused only where the same are asked for.
-    // With no stored supplement that declares a property the key is the
-    // reference itself.
-    let reuse_key = walk.supplements.reference_key(ref_url);
-    let ref_key = reuse_key.as_deref().unwrap_or(ref_url);
-    if let Some(known) = budget.reuse_reference(ref_key, depth)? {
+    if let Some(known) = pg_reuse_vs_reference(client, ref_url, depth, walk, budget).await? {
         // The caller gathers its codes again, along another path.
         walk.work.charge_codes(known.len())?;
         return Ok(known);
@@ -3382,7 +3396,11 @@ async fn pg_expand_vs_reference(
     if codes.is_empty() {
         budget.charge(0)?;
     }
-    budget.keep_reference(ref_key, depth, outer, &codes, true);
+    let asked = walk
+        .supplements
+        .asked_here(client, budget.consulted_supplements())
+        .await?;
+    budget.keep_reference(ref_url, depth, outer, &codes, true, &asked);
     Ok(codes)
 }
 

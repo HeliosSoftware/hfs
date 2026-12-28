@@ -261,7 +261,7 @@ impl SqliteTerminologyBackend {
         scope.asks_for_any()
             && self
                 .known_property_supplements()
-                .is_none_or(|catalog| catalog.asked_in(&scope))
+                .is_none_or(|catalog| !catalog.asked_in(&scope).is_empty())
     }
 }
 
@@ -4057,17 +4057,22 @@ impl SupplementWalk {
     fn asked(&self) -> bool {
         self.catalog
             .as_deref()
-            .is_some_and(|catalog| catalog.asked_in(&self.scope))
+            .is_some_and(|catalog| !catalog.asked_in(&self.scope).is_empty())
     }
 
-    /// The key under which the expansion of the reference `reference`, made
-    /// where the walk is, may be kept and reused within one evaluation: the
-    /// reference with the supplements asked for there. `None` when no stored
-    /// supplement declares a property: the reference alone will do.
-    fn reference_key(&self, reference: &str) -> Option<String> {
-        self.catalog
-            .is_some()
-            .then(|| format!("{reference}\u{0}{}", self.scope.fingerprint()))
+    /// The supplements asked for where the walk is, when `needed` (an empty
+    /// set otherwise, and then nothing is read).
+    fn asked_here(
+        &self,
+        conn: &Connection,
+        needed: bool,
+    ) -> Result<supplement_filters::SupplementSet, HtsError> {
+        let Some(catalog) = self.catalog.as_deref().filter(|_| needed) else {
+            return Ok(Default::default());
+        };
+        let mut here = self.clone();
+        here.settle(conn)?;
+        Ok(catalog.asked_in(&here.scope))
     }
 
     /// True once a filter was evaluated over a supplement.
@@ -4089,9 +4094,10 @@ impl SupplementWalk {
             .filter(|id| !asked_by.contains_key(*id))
             .cloned()
             .collect();
-        for id in &missing {
-            let asked = stored_supplements::asked_by_value_sets(conn, std::slice::from_ref(id))?;
-            asked_by.insert(id.clone(), asked);
+        let mut read = stored_supplements::asked_by_value_sets(conn, &missing)?;
+        for id in missing {
+            let asked = read.remove(&id).unwrap_or_default();
+            asked_by.insert(id, asked);
         }
         let asked: Vec<String> = self
             .scope
@@ -4107,11 +4113,13 @@ impl SupplementWalk {
     }
 
     /// Mark the filters of `compose` that read supplements in scope (and
-    /// remove marks that arrived with it). True when one was marked.
+    /// remove marks that arrived with it). True when one was marked. `budget`
+    /// learns which supplements the filters would read if asked for.
     fn mark(
         &mut self,
         conn: &Connection,
         compose: &mut serde_json::Value,
+        budget: &RowBudget,
     ) -> Result<bool, HtsError> {
         let Some(catalog) = self.catalog.clone() else {
             supplement_filters::unmark(compose);
@@ -4121,6 +4129,7 @@ impl SupplementWalk {
             supplement_filters::unmark(compose);
             return Ok(false);
         }
+        budget.note_supplements(&catalog.read_if_asked(compose));
         self.settle(conn)?;
         let marked = supplement_filters::mark(compose, &catalog, &self.scope);
         if marked {
@@ -4385,14 +4394,27 @@ fn expand_clause_refs<'r>(
         .filter(|r| seen.insert(*r));
     let missing: HashSet<&str> = missing.into_iter().collect();
     for (ref_url, expansion) in references.zip(&expansions) {
-        let reuse_key = ctx.supplements.reference_key(ref_url);
-        let ref_key = reuse_key.as_deref().unwrap_or(ref_url);
-        if !missing.contains(ref_url) && ctx.budget.reuse_reference(ref_key, depth)?.is_none() {
+        if !missing.contains(ref_url) && reuse_vs_reference(conn, ref_url, depth, ctx)?.is_none() {
             // `ctx.budget` keeps no expansion that gave a warning.
             ctx.budget.charge(expansion.codes.len())?;
         }
     }
     Ok(expansions)
+}
+
+/// The expansion of the reference `ref_url` when this evaluation has resolved
+/// it before, where the supplements that matter to it were asked for alike.
+/// What the value sets on the way ask for is read only when a filter below
+/// the reference could read a supplement.
+fn reuse_vs_reference(
+    conn: &Connection,
+    ref_url: &str,
+    depth: u8,
+    ctx: &InlineResolutionContext<'_>,
+) -> Result<Option<Arc<Vec<ExpansionContains>>>, HtsError> {
+    let needed = ctx.budget.reuse_depends_on_supplements(ref_url);
+    let asked = ctx.supplements.asked_here(conn, needed)?;
+    ctx.budget.reuse_reference(ref_url, depth, &asked)
 }
 
 /// Resolve a single `compose.include[].valueSet[]` reference to a flat code
@@ -4423,13 +4445,7 @@ fn expand_vs_reference(
         return Err(HtsError::circular_reference(&chain));
     }
 
-    // The codes of a reference depend on the supplements asked for where it
-    // is made, so an expansion is reused only where the same are asked for.
-    // With no stored supplement that declares a property the key is the
-    // reference itself.
-    let reuse_key = ctx.supplements.reference_key(ref_url);
-    let ref_key = reuse_key.as_deref().unwrap_or(ref_url);
-    if let Some(known) = ctx.budget.reuse_reference(ref_key, depth)? {
+    if let Some(known) = reuse_vs_reference(conn, ref_url, depth, ctx)? {
         ctx.work.borrow_mut().charge_codes(known.len())?;
         return Ok(known);
     }
@@ -4442,8 +4458,11 @@ fn expand_vs_reference(
         ctx.budget.charge(0)?;
     }
     let complete = warnings.len() == warnings_before;
+    let asked = ctx
+        .supplements
+        .asked_here(conn, ctx.budget.consulted_supplements())?;
     ctx.budget
-        .keep_reference(ref_key, depth, outer, &codes, complete);
+        .keep_reference(ref_url, depth, outer, &codes, complete, &asked);
     Ok(codes)
 }
 
@@ -4517,6 +4536,12 @@ fn resolve_vs_reference(
                 child_ctx.supplements.asked()
             };
             if !cached.is_empty() && !asked_above {
+                // It does not say whether a filter would read a supplement
+                // that is asked for elsewhere, so it is only reused where
+                // none is asked for, like here.
+                if let Some(catalog) = child_ctx.supplements.catalog.as_deref() {
+                    ctx.budget.note_supplements(&catalog.all());
+                }
                 ctx.budget.charge(cached.len())?;
                 ctx.work.borrow_mut().charge_codes(cached.len())?;
                 return Ok(cached);
@@ -4590,7 +4615,9 @@ fn compute_expansion_depth_inner(
     // Filters on a property that a supplement in use declares are marked:
     // `apply_compose_filters` evaluates those over the code system and the
     // supplement. With no such supplement this reads nothing.
-    ctx.supplements.clone().mark(conn, &mut compose)?;
+    ctx.supplements
+        .clone()
+        .mark(conn, &mut compose, &ctx.budget)?;
 
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);

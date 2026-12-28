@@ -78,12 +78,69 @@ pub(crate) struct PropertySupplement {
     pub(crate) properties: Vec<String>,
 }
 
+/// Supplements of one [`PropertySupplements`], by their number there. One
+/// bit each, so that sets are cheap to join and compare, and to use as keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct SupplementSet {
+    /// Never ends in a zero, so that equal sets are equal words.
+    words: Vec<u64>,
+}
+
+impl SupplementSet {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    fn insert(&mut self, member: usize) {
+        let word = member / 64;
+        if self.words.len() <= word {
+            self.words.resize(word + 1, 0);
+        }
+        self.words[word] |= 1 << (member % 64);
+    }
+
+    /// Add the members of `other`.
+    pub(crate) fn add(&mut self, other: &Self) {
+        if self.words.len() < other.words.len() {
+            self.words.resize(other.words.len(), 0);
+        }
+        for (mine, theirs) in self.words.iter_mut().zip(&other.words) {
+            *mine |= theirs;
+        }
+    }
+
+    /// The members this set and `other` share.
+    pub(crate) fn intersection(&self, other: &Self) -> Self {
+        let mut words: Vec<u64> = self
+            .words
+            .iter()
+            .zip(&other.words)
+            .map(|(mine, theirs)| mine & theirs)
+            .collect();
+        while words.last() == Some(&0) {
+            words.pop();
+        }
+        Self { words }
+    }
+}
+
+impl FromIterator<usize> for SupplementSet {
+    fn from_iter<I: IntoIterator<Item = usize>>(members: I) -> Self {
+        let mut set = Self::default();
+        for member in members {
+            set.insert(member);
+        }
+        set
+    }
+}
+
 /// The stored supplements that declare properties, one per supplement URL
 /// (the row the server prefers).
 #[derive(Debug, Default)]
 pub(crate) struct PropertySupplements {
     by_target: HashMap<String, Vec<PropertySupplement>>,
-    urls: HashSet<String>,
+    /// The number of each supplement in a [`SupplementSet`], by URL.
+    numbers: HashMap<String, usize>,
 }
 
 /// Shared, because backends cache the list.
@@ -95,10 +152,11 @@ impl PropertySupplements {
     pub(crate) fn new(rows: impl IntoIterator<Item = PropertySupplement>) -> Self {
         let mut out = Self::default();
         for row in rows {
-            if row.properties.is_empty() || !out.urls.insert(row.info.supplement_url().to_string())
-            {
+            let url = row.info.supplement_url();
+            if row.properties.is_empty() || out.numbers.contains_key(url) {
                 continue;
             }
+            out.numbers.insert(url.to_string(), out.numbers.len());
             out.by_target
                 .entry(row.info.target_url.clone())
                 .or_default()
@@ -110,12 +168,23 @@ impl PropertySupplements {
     /// True when no stored supplement declares a property: no filter can be
     /// affected by a supplement.
     pub(crate) fn is_empty(&self) -> bool {
-        self.urls.is_empty()
+        self.numbers.is_empty()
     }
 
-    /// True when `scope` asks for a supplement that declares properties.
-    pub(crate) fn asked_in(&self, scope: &Scope) -> bool {
-        !self.is_empty() && scope.asked.iter().any(|url| self.urls.contains(url))
+    /// The supplements among these that `scope` asks for. Those only an
+    /// unread value set asks for are not seen.
+    pub(crate) fn asked_in(&self, scope: &Scope) -> SupplementSet {
+        scope
+            .asked
+            .iter()
+            .filter_map(|url| self.numbers.get(url).copied())
+            .collect()
+    }
+
+    /// All of them.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn all(&self) -> SupplementSet {
+        (0..self.numbers.len()).collect()
     }
 
     /// The supplements of `system` that declare `property` and can be used.
@@ -132,20 +201,40 @@ impl PropertySupplements {
             .filter(move |s| s.properties.iter().any(|p| p == property))
     }
 
+    /// The supplements that declare the property of a filter of `compose`,
+    /// for the filter's code system: whether or not they are in use, one per
+    /// filter that could read it.
+    fn declaring_for<'a>(
+        &'a self,
+        compose: &'a Value,
+    ) -> impl Iterator<Item = &'a PropertySupplement> {
+        clauses(compose)
+            .filter(|_| !self.is_empty())
+            .filter_map(|clause| Some((clause.get("system")?.as_str()?, clause)))
+            .flat_map(|(system, clause)| {
+                filters(clause)
+                    .filter_map(eligible)
+                    .map(move |property| (system, property))
+            })
+            .flat_map(|(system, property)| self.declaring(system, property))
+    }
+
     /// True when a filter of `compose` is on a property that a supplement
     /// of its code system declares, whether or not that supplement is in
     /// use.
     pub(crate) fn has_candidates(&self, compose: &Value) -> bool {
-        !self.is_empty()
-            && clauses(compose).any(|clause| {
-                let Some(system) = clause.get("system").and_then(Value::as_str) else {
-                    return false;
-                };
-                filters(clause).any(|filter| {
-                    eligible(filter)
-                        .is_some_and(|property| self.declaring(system, property).next().is_some())
-                })
-            })
+        self.declaring_for(compose).next().is_some()
+    }
+
+    /// The supplements that a filter of `compose` itself reads where they
+    /// are asked for, and does not read elsewhere. All that [`mark`] looks
+    /// at in a [`Scope`] is which of these it asks for. (A global supplement
+    /// is read everywhere, so it is not one of them.)
+    pub(crate) fn read_if_asked(&self, compose: &Value) -> SupplementSet {
+        self.declaring_for(compose)
+            .filter(|s| !s.global)
+            .filter_map(|s| self.numbers.get(s.info.supplement_url()).copied())
+            .collect()
     }
 }
 
@@ -182,20 +271,6 @@ impl Scope {
     /// True when a supplement is asked for.
     pub(crate) fn asks_for_any(&self) -> bool {
         !self.asked.is_empty()
-    }
-
-    /// The same text for two scopes that ask for the same supplements:
-    /// those asked for, and the stored value sets whose asks are not read
-    /// yet, each sorted. For telling apart expansions of one value set
-    /// reached where different supplements are asked for.
-    pub(crate) fn fingerprint(&self) -> String {
-        let sorted = |list: &[String]| {
-            let mut list: Vec<&str> = list.iter().map(String::as_str).collect();
-            list.sort_unstable();
-            list.dedup();
-            list.join("\u{1}")
-        };
-        format!("{}\u{2}{}", sorted(&self.asked), sorted(&self.unread))
     }
 
     /// Enter a value set whose resource is at hand.
@@ -578,7 +653,7 @@ mod tests {
         // The request asks for it, with a version.
         let mut asked = compose(filters);
         let scope = Scope::of_request(&[format!("{SUPPLEMENT}|1")]);
-        assert!(catalog.asked_in(&scope));
+        assert!(!catalog.asked_in(&scope).is_empty());
         assert!(mark(&mut asked, &catalog, &scope));
         assert_eq!(
             marks(&asked),
@@ -588,6 +663,51 @@ mod tests {
                 Value::Null
             ]
         );
+    }
+
+    #[test]
+    fn a_compose_depends_on_the_supplements_its_filters_would_read() {
+        let second = "http://example.org/second";
+        let mut elsewhere = supplement("http://example.org/elsewhere", "s4", false, &["band"]);
+        elsewhere.info.target_url = "http://example.org/other".into();
+        let catalog = PropertySupplements::new([
+            supplement(SUPPLEMENT, "s0", false, &["band"]),
+            supplement("http://example.org/global", "s1", true, &["band"]),
+            supplement(second, "s2", false, &["other", "band"]),
+            supplement("http://example.org/third", "s3", false, &["other"]),
+            elsewhere,
+        ]);
+        let on = |property: &str| {
+            compose(json!([
+                {"property": "kind", "op": "=", "value": "x"},
+                {"property": property, "op": "=", "value": "x"}
+            ]))
+        };
+        let set = |members: &[usize]| members.iter().copied().collect::<SupplementSet>();
+        assert_eq!(catalog.read_if_asked(&on("band")), set(&[0, 2]));
+        assert_eq!(catalog.read_if_asked(&on("other")), set(&[2, 3]));
+        assert!(catalog.read_if_asked(&on("kind")).is_empty());
+
+        // Asked for with a version, twice, and one that is not stored.
+        let scope = Scope::of_request(&[
+            format!("{second}|3"),
+            second.to_string(),
+            "http://example.org/nowhere".to_string(),
+        ]);
+        assert_eq!(catalog.asked_in(&scope), set(&[2]));
+    }
+
+    #[test]
+    fn supplement_sets_are_equal_when_their_members_are() {
+        let set = |members: &[usize]| members.iter().copied().collect::<SupplementSet>();
+        let large = set(&[3, 64, 4095]);
+        assert_eq!(large.intersection(&set(&[3, 5])), set(&[3]));
+        assert!(large.intersection(&set(&[4, 65])).is_empty());
+        assert_eq!(large.intersection(&set(&[4, 65])), SupplementSet::default());
+        let mut joined = set(&[64]);
+        joined.add(&set(&[4095]));
+        joined.add(&set(&[3]));
+        assert_eq!(joined, large);
     }
 
     #[test]

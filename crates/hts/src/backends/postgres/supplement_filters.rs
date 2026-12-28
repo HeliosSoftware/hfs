@@ -7,10 +7,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{PostgresTerminologyBackend, code_case, error_chain};
+use crate::backends::compose_budget::RowBudget;
 use crate::backends::supplement_filters::{
     self, MAX_PROPERTY_SUPPLEMENTS, MAX_SUPPLEMENT_FILTER_CODES, MarkedFilter, PropertySupplement,
-    PropertySupplements, Scope, SharedPropertySupplements, Test, asked_for_in, too_many_codes,
-    too_many_values,
+    PropertySupplements, Scope, SharedPropertySupplements, SupplementSet, Test, asked_for_in,
+    too_many_codes, too_many_values,
 };
 use crate::error::HtsError;
 use crate::traits::SupplementInfo;
@@ -171,7 +172,7 @@ impl SupplementWalk {
     fn asked(&self) -> bool {
         self.catalog
             .as_deref()
-            .is_some_and(|catalog| catalog.asked_in(&self.scope))
+            .is_some_and(|catalog| !catalog.asked_in(&self.scope).is_empty())
     }
 
     /// Read what the stored value sets entered so far ask for: one
@@ -217,21 +218,28 @@ impl SupplementWalk {
         Ok(())
     }
 
-    /// The key under which the expansion of the reference `reference`, made
-    /// where the walk is, may be kept and reused within one evaluation:
-    /// the reference with the supplements asked for there. `None` when no
-    /// stored supplement declares a property: the reference alone will do.
-    pub(super) fn reference_key(&self, reference: &str) -> Option<String> {
-        self.active()
-            .then(|| format!("{reference}\u{0}{}", self.scope.fingerprint()))
+    /// The supplements asked for where the walk is, when `needed` (an empty
+    /// set otherwise, and then nothing is read).
+    pub(super) async fn asked_here(
+        &mut self,
+        client: &tokio_postgres::Client,
+        needed: bool,
+    ) -> Result<SupplementSet, HtsError> {
+        let Some(catalog) = self.catalog.clone().filter(|_| needed) else {
+            return Ok(SupplementSet::default());
+        };
+        self.settle(client).await?;
+        Ok(catalog.asked_in(&self.scope))
     }
 
     /// Mark the filters of `compose` that read supplements in scope (and
-    /// remove marks that arrived with it). True when one was marked.
+    /// remove marks that arrived with it). True when one was marked. `budget`
+    /// learns which supplements the filters would read if asked for.
     pub(super) async fn mark(
         &mut self,
         client: &tokio_postgres::Client,
         compose: &mut serde_json::Value,
+        budget: &RowBudget,
     ) -> Result<bool, HtsError> {
         let Some(catalog) = self.catalog.clone() else {
             supplement_filters::unmark(compose);
@@ -241,6 +249,7 @@ impl SupplementWalk {
             supplement_filters::unmark(compose);
             return Ok(false);
         }
+        budget.note_supplements(&catalog.read_if_asked(compose));
         self.settle(client).await?;
         let marked = supplement_filters::mark(compose, &catalog, &self.scope);
         self.applied |= marked;

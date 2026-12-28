@@ -10,6 +10,8 @@
 //! * `$expand` and `$validate-code` agree.
 //! * An expansion computed before a supplement was written, changed or
 //!   deleted is not served afterwards.
+//! * A value set reached along several paths is evaluated again only where
+//!   other supplements that it could read are asked for.
 
 mod common;
 
@@ -886,6 +888,290 @@ async fn assert_reserved_codes_are_not_selected(app: App) {
             "{name}, validate-code"
         );
     }
+}
+
+/// Levels of value sets that import each other, and how many on each.
+const LEVELS: usize = 4;
+const WIDTH: usize = 6;
+/// Rows a server of [`assert_shared_imports_are_evaluated_once`] may read for
+/// one evaluation: enough to evaluate each of the 24 value sets for a few
+/// combinations of supplements, far too few for each of the 1,296 paths.
+const LADDER_ROWS: usize = 400;
+
+/// `LEVELS` levels of `WIDTH` value sets, each importing all of the next
+/// level, and `{name}-top` that imports the first. Those of the last level
+/// hold `leaf`. `asks` gives what a value set asks for, by level (from 1) and
+/// place.
+fn ladder(name: &str, leaf: &Value, asks: impl Fn(usize, usize) -> Vec<String>) -> Value {
+    let level = |level: usize| -> Vec<String> {
+        (0..WIDTH).map(|i| format!("{name}-{level}-{i}")).collect()
+    };
+    let value_set = |url: &str, include: Value, asks: Vec<String>| {
+        json!({"resource": {
+            "resourceType": "ValueSet", "url": url, "version": "1.0.0", "status": "active",
+            "extension": asks.iter()
+                .map(|asked| json!({"url": VALUESET_SUPPLEMENT, "valueCanonical": asked}))
+                .chain([json!({"url": format!("{name}-note"), "valueString": "ladder"})])
+                .collect::<Vec<_>>(),
+            "compose": {"include": include}
+        }})
+    };
+    let imports = |of: usize| -> Value {
+        level(of)
+            .into_iter()
+            .map(|url| json!({"valueSet": [url]}))
+            .collect()
+    };
+    let mut entries = vec![value_set(&format!("{name}-top"), imports(1), vec![])];
+    for l in 1..=LEVELS {
+        for (i, url) in level(l).iter().enumerate() {
+            let include = if l == LEVELS {
+                json!([leaf])
+            } else {
+                imports(l + 1)
+            };
+            entries.push(value_set(url, include, asks(l, i)));
+        }
+    }
+    Value::Array(entries)
+}
+
+/// Value sets that share imports are evaluated once each, not once for every
+/// path, while supplements that declare properties are stored: counted by the
+/// rows read, on a server that allows [`LADDER_ROWS`].
+async fn assert_shared_imports_are_evaluated_once(app: App) {
+    let root = format!("http://example.org/ladder/{}", uuid::Uuid::new_v4());
+    let base = format!("{root}/base");
+    let other = format!("{root}/other");
+    let supp = format!("{root}/supp");
+    let second = format!("{root}/second");
+    let unrelated = |i: usize| format!("{root}/unrelated-{i}");
+    let entry = |resource: Value| json!({"resource": resource});
+    let code_system = |url: &str| {
+        json!({
+            "resourceType": "CodeSystem", "url": url, "version": "1.0.0",
+            "status": "active", "content": "complete", "caseSensitive": true,
+            "concept": [{"code": "c1"}, {"code": "c2"}, {"code": "c3"}]
+        })
+    };
+    let mut supplements = vec![
+        entry(code_system(&base)),
+        entry(code_system(&other)),
+        entry(supplement(&supp, &base, "band", &[("c1", "urgent")])),
+        entry(supplement(&second, &base, "band", &[("c2", "urgent")])),
+    ];
+    for i in 0..LEVELS * WIDTH {
+        // Of the other code system, and of this one with another property.
+        let (target, property) = if i % 2 == 0 {
+            (&other, "band")
+        } else {
+            (&base, "tier")
+        };
+        supplements.push(entry(supplement(
+            &unrelated(i),
+            target,
+            property,
+            &[("c3", "urgent")],
+        )));
+    }
+    app.import(json!(supplements)).await;
+
+    let listed = json!({"system": base, "concept": [{"code": "c1"}]});
+    let banded = json!({"system": base, "filter": [filter("band", "=", "urgent")]});
+    let none = |_: usize, _: usize| Vec::new();
+    let own = |level: usize, i: usize| vec![unrelated((level - 1) * WIDTH + i)];
+    // The first level asks for the supplement; on the second, every other
+    // value set asks for another one that declares the property too.
+    let mixed = |level: usize, i: usize| match level {
+        1 => vec![supp.clone()],
+        2 if i % 2 == 0 => vec![second.clone()],
+        _ => own(level, i),
+    };
+    let cases = [
+        // No value set asks for a supplement, and none could read one.
+        (
+            "unrelated",
+            ladder(&format!("{root}/unrelated-vs"), &listed, none),
+            &["c1"][..],
+        ),
+        // Each asks for a stored supplement that no filter below it reads.
+        (
+            "own",
+            ladder(&format!("{root}/own-vs"), &listed, own),
+            &["c1"],
+        ),
+        // The filters could read one, and nobody asks for it.
+        (
+            "unasked",
+            ladder(&format!("{root}/unasked-vs"), &banded, own),
+            &[],
+        ),
+        // The filters read one, the same or not on different paths.
+        (
+            "mixed",
+            ladder(&format!("{root}/mixed-vs"), &banded, mixed),
+            &["c1", "c2"],
+        ),
+    ];
+    for (name, entries, expected) in cases {
+        app.import(entries).await;
+        let top = format!("{root}/{name}-vs-top");
+        // `$validate-code` first: it finds no stored expansion then.
+        assert_eq!(
+            app.members(&top, &base, &["c1", "c2", "c3"], &[]).await,
+            codes(expected),
+            "$validate-code {name}"
+        );
+        assert_eq!(
+            app.expand_url(&top).await,
+            codes(expected),
+            "$expand {name}"
+        );
+        // Nothing is stored for a value set in the request, and the PostgreSQL
+        // server keeps no expansion in memory for it.
+        let first: Value = (0..WIDTH)
+            .map(|i| json!({"valueSet": [format!("{root}/{name}-vs-1-{i}")]}))
+            .collect();
+        assert_eq!(
+            app.expand(json!([{"name": "valueSet", "resource": {
+                "resourceType": "ValueSet", "status": "active", "compose": {"include": first}
+            }}]))
+            .await,
+            codes(expected),
+            "$expand {name}, inline"
+        );
+    }
+}
+
+/// One value set imported where different supplements are asked for, in one
+/// request: each import gives the codes of its own place, whichever comes
+/// first and whether or not the server holds a stored expansion of it.
+async fn assert_paths_with_other_supplements_differ(app: App) {
+    let root = format!("http://example.org/paths/{}", uuid::Uuid::new_v4());
+    let base = format!("{root}/base");
+    let vs = |name: &str| format!("{root}/vs-{name}");
+    let supp = |name: &str| format!("{root}/supp-{name}");
+    let entry = |resource: Value| json!({"resource": resource});
+    let importing = |name: &str, import: &str, asks: &[String]| {
+        entry(json!({
+            "resourceType": "ValueSet", "url": vs(name), "version": "1.0.0",
+            "status": "active",
+            "extension": asks.iter()
+                .map(|asked| json!({"url": VALUESET_SUPPLEMENT, "valueCanonical": asked}))
+                .chain([json!({"url": format!("{root}/note"), "valueString": "x"})])
+                .collect::<Vec<_>>(),
+            "compose": {"include": [{"valueSet": [vs(import)]}]}
+        }))
+    };
+    app.import(json!([
+        entry(json!({
+            "resourceType": "CodeSystem", "url": base, "version": "1.0.0",
+            "status": "active", "content": "complete", "caseSensitive": true,
+            "property": [{"code": "band", "type": "code"}],
+            "concept": [
+                {"code": "c1"}, {"code": "c2"}, {"code": "c4"}, {"code": "c5"},
+                {"code": "c3", "property": [{"code": "band", "valueCode": "urgent"}]}
+            ]
+        })),
+        entry(supplement(&supp("one"), &base, "band", &[("c1", "urgent")])),
+        entry(supplement(&supp("two"), &base, "band", &[("c2", "urgent")])),
+        entry(supplement(&supp("off"), &base, "tier", &[("c4", "urgent")])),
+        // The code system gives `c3` the value, so that this value set has a
+        // stored expansion once it was expanded by itself.
+        entry(filtered(
+            &vs("shared"),
+            &base,
+            filter("band", "=", "urgent"),
+            &[]
+        )),
+        importing("between", "shared", &[]),
+        importing("plain", "between", &[]),
+        importing("one", "between", &[supp("one")]),
+        importing("two", "between", &[supp("two")]),
+        importing("both", "between", &[supp("two"), supp("one")]),
+        importing("off", "between", &[supp("off")])
+    ]))
+    .await;
+    let places: [(&str, &[&str]); 5] = [
+        ("plain", &["c3"]),
+        ("one", &["c1", "c3"]),
+        ("two", &["c2", "c3"]),
+        ("both", &["c1", "c2", "c3"]),
+        ("off", &["c3"]),
+    ];
+    for stored in [false, true] {
+        if stored {
+            for name in ["shared", "between"] {
+                assert_eq!(app.expand_url(&vs(name)).await, codes(&["c3"]), "{name}");
+            }
+        }
+        for (first, first_codes) in places {
+            for (second, second_codes) in places {
+                let compose = |include: Value, exclude: Value| {
+                    json!([{"name": "valueSet", "resource": {
+                        "resourceType": "ValueSet", "status": "active",
+                        // The second round is not answered from the first.
+                        "name": format!("Stored-{stored}"),
+                        "compose": {"include": include, "exclude": exclude}
+                    }}])
+                };
+                let refer = |name: &str| json!({"valueSet": [vs(name)]});
+                let case = format!("{first}, {second}, stored: {stored}");
+                let pick = |keep: &dyn Fn(&&str) -> bool| -> Vec<String> {
+                    let all = ["c1", "c2", "c3", "c4", "c5"];
+                    codes(&all.into_iter().filter(keep).collect::<Vec<_>>())
+                };
+                // In both, in either, and in the first only.
+                assert_eq!(
+                    app.expand(compose(
+                        json!([{"valueSet": [vs(first), vs(second)]}]),
+                        json!([])
+                    ))
+                    .await,
+                    pick(&|c| first_codes.contains(c) && second_codes.contains(c)),
+                    "in both: {case}"
+                );
+                assert_eq!(
+                    app.expand(compose(json!([refer(first), refer(second)]), json!([])))
+                        .await,
+                    pick(&|c| first_codes.contains(c) || second_codes.contains(c)),
+                    "in either: {case}"
+                );
+                assert_eq!(
+                    app.expand(compose(json!([refer(first)]), json!([refer(second)])))
+                        .await,
+                    pick(&|c| first_codes.contains(c) && !second_codes.contains(c)),
+                    "in the first only: {case}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn shared_imports_are_evaluated_once_sqlite() {
+    let app = common::TestApp::with_max_compose_rows(LADDER_ROWS);
+    assert_shared_imports_are_evaluated_once(App::Sqlite(app)).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn shared_imports_are_evaluated_once_postgres() {
+    let app = common::TestAppPg::with_max_compose_rows(LADDER_ROWS).await;
+    assert_shared_imports_are_evaluated_once(App::Postgres(app)).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn paths_with_other_supplements_differ_sqlite() {
+    assert_paths_with_other_supplements_differ(App::Sqlite(common::TestApp::new())).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn paths_with_other_supplements_differ_postgres() {
+    assert_paths_with_other_supplements_differ(App::Postgres(common::TestAppPg::new().await)).await;
 }
 
 #[cfg(feature = "sqlite")]

@@ -1783,7 +1783,7 @@ curl -G http://localhost:8090/ValueSet/\$expand \
 These apply to any `compose`, whether it comes from VCL, an inline ValueSet or a stored one:
 
 - Evaluating one ValueSet may read at most `HTS_MAX_COMPOSE_ROWS` rows (default 3,000,000) across its `include`, `exclude` and referenced value sets; beyond that the answer is 422 `too-costly`, with or without `count`. The set read for each `filter` counts, not only what is left once all of them are combined, and a clause that matches nothing counts as one row.
-- A value set referenced several times in one evaluation is read, and counted, once. The rows its later uses add are held to the same number separately.
+- A value set referenced several times in one evaluation is read, and counted, once. The one exception: when a filter in it, or in a value set it imports, is on a property that a stored supplement declares, it is evaluated once for each different selection of such supplements asked for where it is referenced. The rows its later uses add are held to the same number separately.
 - `$validate-code` and `$batch-validate-code` may evaluate several value sets for one request. Together they may read 10 times `HTS_MAX_COMPOSE_ROWS`. A stored ValueSet that several of them use is loaded and counted once per request, as long as those kept for the request hold at most `HTS_MAX_COMPOSE_ROWS` rows together.
 - `$batch-validate-code` evaluates the ValueSet of the batch once for all the items that use it. When that is too costly, each of those items reports it (issue code `too-costly`); an item with a `url` or `valueSet` of its own is still answered, until the total above is spent.
 
