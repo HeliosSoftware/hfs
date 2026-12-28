@@ -510,6 +510,17 @@ pub(crate) fn clause_with_filter(clause: &Value, filter: &Value) -> Value {
     clause
 }
 
+/// The error for a `regex` filter for which the supplements have more
+/// values of the property than [`MAX_SUPPLEMENT_FILTER_CODES`]: every value
+/// has to be read and matched, so the values bound the work, whatever number
+/// of them match.
+pub(crate) fn too_many_values(property: &str) -> crate::error::HtsError {
+    crate::error::HtsError::ExpansionTooCostly(format!(
+        "The regex filter on property '{property}' would read more than \
+         {MAX_SUPPLEMENT_FILTER_CODES} values from the supplements in use"
+    ))
+}
+
 /// The error for a filter whose supplements select more codes than
 /// [`MAX_SUPPLEMENT_FILTER_CODES`].
 pub(crate) fn too_many_codes(property: &str) -> crate::error::HtsError {

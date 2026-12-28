@@ -10,8 +10,10 @@ use super::{PostgresTerminologyBackend, code_case, error_chain};
 use crate::backends::supplement_filters::{
     self, MAX_PROPERTY_SUPPLEMENTS, MAX_SUPPLEMENT_FILTER_CODES, MarkedFilter, PropertySupplement,
     PropertySupplements, Scope, SharedPropertySupplements, Test, asked_for_in, too_many_codes,
+    too_many_values,
 };
 use crate::error::HtsError;
+use crate::traits::SupplementInfo;
 
 fn storage(e: tokio_postgres::Error) -> HtsError {
     HtsError::StorageError(error_chain(&e))
@@ -332,7 +334,7 @@ pub(super) async fn supplement_codes(
         }
         Test::Exists => client
             .query(
-                "SELECT c.code FROM concepts c \
+                "SELECT DISTINCT c.code FROM concepts c \
                   WHERE c.system_id = ANY($2::text[]) \
                     AND EXISTS (SELECT 1 FROM concept_properties cp \
                                  WHERE cp.concept_id = c.id AND cp.property = $1) \
@@ -346,9 +348,10 @@ pub(super) async fn supplement_codes(
             .collect(),
         Test::Regex(pattern) => {
             let regex = crate::backends::regex_filter::compile(pattern)?;
-            // One row per value; a supplement with more values of the
-            // property than the limit on codes is refused like one that
-            // selects too many codes.
+            // One row per value. Every value is matched, so the values
+            // bound the work: more of them than the limit on codes is
+            // refused, whatever number would match. The same rule as
+            // SQLite.
             let rows = client
                 .query(
                     "SELECT c.code, cp.value FROM concepts c \
@@ -361,17 +364,17 @@ pub(super) async fn supplement_codes(
                 .await
                 .map_err(storage)?;
             if rows.len() > MAX_SUPPLEMENT_FILTER_CODES {
-                return Err(too_many_codes(property));
+                return Err(too_many_values(property));
             }
             crate::backends::request_scope::request_blocking(move || {
-                let mut matched: Vec<String> = Vec::new();
+                let mut matched: HashSet<String> = HashSet::new();
                 for row in &rows {
                     crate::backends::request_scope::check()?;
                     if crate::backends::regex_filter::is_match(&regex, row.get::<_, &str>(1))? {
-                        matched.push(row.get(0));
+                        matched.insert(row.get(0));
                     }
                 }
-                Ok::<_, HtsError>(matched)
+                Ok::<_, HtsError>(matched.into_iter().collect::<Vec<String>>())
             })
             .await
             .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??

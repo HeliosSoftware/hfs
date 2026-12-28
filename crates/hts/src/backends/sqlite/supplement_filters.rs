@@ -12,8 +12,10 @@ use super::code_case;
 use crate::backends::supplement_filters::{
     MAX_PROPERTY_SUPPLEMENTS, MAX_SUPPLEMENT_FILTER_CODES, MarkedFilter, PropertySupplement,
     PropertySupplements, SharedPropertySupplements, Test, asked_for_in, too_many_codes,
+    too_many_values,
 };
 use crate::error::HtsError;
+use crate::traits::SupplementInfo;
 use crate::types::ExpansionContains;
 
 fn storage(e: rusqlite::Error) -> HtsError {
@@ -245,7 +247,7 @@ pub(super) fn supplement_codes(
         Test::Exists => {
             // One index probe per concept of the supplements.
             let sql = format!(
-                "SELECT c.code FROM concepts c \
+                "SELECT DISTINCT c.code FROM concepts c \
                  WHERE c.system_id IN (SELECT value FROM json_each(?2)) \
                    AND EXISTS (SELECT 1 FROM concept_properties cp \
                                WHERE cp.concept_id = c.id AND cp.property = ?1) \
@@ -261,28 +263,35 @@ pub(super) fn supplement_codes(
         }
         Test::Regex(pattern) => {
             let regex = crate::backends::regex_filter::compile(pattern)?;
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT c.code, cp.value FROM concepts c \
-                     JOIN concept_properties cp ON cp.concept_id = c.id AND cp.property = ?1 \
-                     WHERE c.system_id IN (SELECT value FROM json_each(?2))",
-                )
-                .map_err(storage)?;
+            // One row per value. Every value is matched, so the values
+            // bound the work: more of them than the limit on codes is
+            // refused, whatever number would match. The same rule as
+            // PostgreSQL.
+            let sql = format!(
+                "SELECT c.code, cp.value FROM concepts c \
+                 JOIN concept_properties cp ON cp.concept_id = c.id AND cp.property = ?1 \
+                 WHERE c.system_id IN (SELECT value FROM json_each(?2)) \
+                 LIMIT {limit}"
+            );
+            let mut stmt = conn.prepare_cached(&sql).map_err(storage)?;
             let mut rows = stmt
                 .query(rusqlite::params![property, supplements])
                 .map_err(storage)?;
-            let mut matched: Vec<String> = Vec::new();
+            let mut values: Vec<(String, String)> = Vec::new();
             while let Some(row) = rows.next().map_err(storage)? {
+                values.push((row.get(0).map_err(storage)?, row.get(1).map_err(storage)?));
+            }
+            if values.len() > MAX_SUPPLEMENT_FILTER_CODES {
+                return Err(too_many_values(property));
+            }
+            let mut matched: HashSet<String> = HashSet::new();
+            for (code, value) in values {
                 super::request_scope::check()?;
-                let value: String = row.get(1).map_err(storage)?;
                 if crate::backends::regex_filter::is_match(&regex, &value)? {
-                    matched.push(row.get(0).map_err(storage)?);
-                    if matched.len() > MAX_SUPPLEMENT_FILTER_CODES {
-                        break;
-                    }
+                    matched.insert(code);
                 }
             }
-            matched
+            matched.into_iter().collect()
         }
     };
     if codes.len() > MAX_SUPPLEMENT_FILTER_CODES {
