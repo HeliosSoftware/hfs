@@ -826,6 +826,68 @@ async fn assert_regex_bound_counts_values_read(app: App) {
     }
 }
 
+/// A filter on a supplement's property never selects a code in a reserved
+/// code space, also when the supplement defines that code and gives it the
+/// value: the filter reads the codes the code system defines.
+async fn assert_reserved_codes_are_not_selected(app: App) {
+    let system = "http://example.org/4139/reserving";
+    let global = "http://example.org/4139/reserving-supplement";
+    let mut stated = supplement(
+        global,
+        system,
+        "band",
+        &[("c1", "urgent"), ("X9", "urgent")],
+    );
+    stated["extension"] = json!([{"url": GLOBAL, "valueBoolean": true}]);
+    stated["concept"][1]["display"] = json!("Local nine");
+    app.import(json!([
+        {"resource": {
+            "resourceType": "CodeSystem", "url": system, "status": "active",
+            "content": "complete", "caseSensitive": true,
+            "extension": [{
+                "url": "http://hl7.org/fhir/StructureDefinition/codesystem-reservedCodeSpace",
+                "extension": [{"url": "reservedCodeSpace", "valueString": "X.+"}]
+            }],
+            "concept": [{"code": "c1"}, {"code": "c2"}]
+        }},
+        {"resource": stated},
+    ]))
+    .await;
+
+    for (name, test) in [
+        ("equal", filter("band", "=", "urgent")),
+        ("exists", filter("band", "exists", "true")),
+        ("regex", filter("band", "regex", "urg.*")),
+        ("in", filter("band", "in", "urgent,other")),
+    ] {
+        let url = format!("http://example.org/4139/vs/reserving-{name}");
+        let value_set = filtered(&url, system, test, &[]);
+        assert_eq!(
+            app.expand(json!([{"name": "valueSet", "resource": value_set.clone()}]))
+                .await,
+            codes(&["c1"]),
+            "{name}, inline"
+        );
+        assert_eq!(
+            app.expand(json!([
+                {"name": "valueSet", "resource": value_set.clone()},
+                {"name": "filter", "valueString": "X"}
+            ]))
+            .await,
+            codes(&[]),
+            "{name}, inline with a text filter"
+        );
+        app.import(json!([{"resource": value_set}])).await;
+        assert_eq!(app.expand_url(&url).await, codes(&["c1"]), "{name}, stored");
+        assert_eq!(
+            app.members(&url, system, &["c1", "c2", "X9", "X10"], &[])
+                .await,
+            codes(&["c1"]),
+            "{name}, validate-code"
+        );
+    }
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn supplement_property_filters_sqlite() {
@@ -863,5 +925,19 @@ async fn regex_bound_counts_values_read_sqlite() {
 #[tokio::test(flavor = "multi_thread")]
 async fn regex_bound_counts_values_read_postgres() {
     assert_regex_bound_counts_values_read(App::Postgres(common::TestAppPg::new_isolated().await))
+        .await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn reserved_codes_are_not_selected_sqlite() {
+    assert_reserved_codes_are_not_selected(App::Sqlite(common::TestApp::with_resource_store()))
+        .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn reserved_codes_are_not_selected_postgres() {
+    assert_reserved_codes_are_not_selected(App::Postgres(common::TestAppPg::new_isolated().await))
         .await;
 }
