@@ -1312,15 +1312,23 @@ system or a supplement has a matching value; `!=`, `not-in` and `exists` =
 `$validate-code` agree, on both backends.
 
 Cost: a server on which no stored supplement declares a property does none of
-this, and runs no extra statement. Otherwise the list of such supplements is
-read once (one statement) and kept in memory until terminology content is
-written; a filter that reads supplements costs up to four statements more
-than the same filter without them, plus one for each stored value set on the
-way to it (to read what it asks for), and a filter on any other property costs
-nothing more. The supplements may select at most 100,000 codes for one filter
-(`too-costly`, 422, beyond that), and at most 4,096 supplements that declare
-properties are tracked (the rest are not read for filters; a warning is
-logged).
+this, and runs no extra statement beyond the one that finds that out.
+Otherwise the list of such supplements is read on the first value set request
+after terminology content is written, and kept in memory until the next write:
+one statement, plus one for each different code system supplemented by a
+supplement that states `caseSensitive`. A filter that reads supplements costs
+six to eight statements more than the same filter on a code system property
+(what the value sets on the way ask for, the supplement's codes, their
+spelling, the concepts, and the work the larger answer needs); a filter on any
+other property costs nothing more. The codes a supplement selects count
+towards `HTS_MAX_COMPOSE_ROWS` like the rows read from the code system.
+
+Bounds, the same on both stores (`too-costly`, 422, beyond them): the
+supplements may select at most 100,000 different codes for one filter; a
+`regex` filter matches every value the supplements have for the property, so
+there the bound is on the values read, 100,000, whatever number of them
+match. At most 4,096 supplements that declare properties are tracked (the
+rest are not read for filters; a warning is logged).
 
 Expansions the server keeps: an expansion that a supplement contributed to
 depends on who asked for the supplement, so it is computed for each request
@@ -1328,7 +1336,8 @@ and never stored (the persisted expansion of a value set, and the in-process
 and persisted caches of expansions of inline value sets, are not read or
 written for it). Writing a supplement that declares properties drops every
 persisted expansion, so that an expansion computed before the supplement
-existed is not served afterwards; since no persisted expansion holds what a
+existed is not served afterwards (not when the supplement is stored exactly
+as it is written again, as on a periodic re-import); since no persisted expansion holds what a
 supplement contributed, changing or deleting one leaves nothing stale. Value
 sets whose filters read no supplement keep their stored expansions and fast
 paths.
