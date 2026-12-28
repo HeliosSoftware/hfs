@@ -875,6 +875,39 @@ async fn filters_select_what_they_select_from_a_stored_code_system(app: &impl Ap
     assert!(differences.is_empty(), "{differences:#?}");
 }
 
+/// A stored code system keeps its reserved code spaces on a request that
+/// supplies code systems; a supplied code system reserves nothing.
+async fn reserved_code_spaces_are_those_of_stored_code_systems(app: &impl App, base: &str) {
+    let build = |url: &str| {
+        let mut cs = code_system(url, "1.0.0");
+        cs["extension"] = json!([{
+            "url": "http://hl7.org/fhir/StructureDefinition/codesystem-reservedCodeSpace",
+            "extension": [{"url": "reservedCodeSpace", "valueString": "X.+"}]}]);
+        cs
+    };
+    let stored_url = format!("{base}/stored");
+    let supplied_url = format!("{base}/cs");
+    app.import(&bundle(&[build(&stored_url)])).await;
+    let supplied = build(&supplied_url);
+    let valid = |url: String, with: bool| {
+        let supplied = supplied.clone();
+        async move {
+            let mut entries = vec![uri("url", &url), code("code", "X1")];
+            if with {
+                entries.push(tx(&supplied));
+            }
+            let (status, body) = app
+                .post("/CodeSystem/$validate-code", parameters(entries))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            result(&body)
+        }
+    };
+    assert_eq!(valid(stored_url.clone(), false).await, Some(true));
+    assert_eq!(valid(stored_url, true).await, Some(true));
+    assert_eq!(valid(supplied_url, true).await, Some(false));
+}
+
 macro_rules! scenarios {
     ($app:expr, $tag:literal) => {
         #[tokio::test]
@@ -953,6 +986,16 @@ macro_rules! scenarios {
             filters_select_what_they_select_from_a_stored_code_system(
                 &app,
                 concat!("http://hts.test/supplied/", $tag, "/filters"),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_stored_code_system_keeps_its_reserved_code_spaces() {
+            let app = $app;
+            reserved_code_spaces_are_those_of_stored_code_systems(
+                &app,
+                concat!("http://hts.test/supplied/", $tag, "/reserved"),
             )
             .await;
         }
