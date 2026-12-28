@@ -1738,7 +1738,9 @@ it:
 - `url|version` is otherwise the supplied code system with that url and version.
 - `url` alone is the highest version the request supplies for that url and the server has
   not stored (the first on a tie), else what the store resolves it to. A stored version
-  that is higher does not win over a version the request adds.
+  that is higher does not win over a version the request adds. The same goes for a version
+  with a wildcard or a prefix (`1.x`, `1.0`): among the supplied versions it matches the
+  highest is used, also when the server has stored a higher one that matches.
 - One url and version supplied twice must be the same content; a request that uses a code
   system supplied twice with different content is refused (`400`).
 - A supplement is resolved the same way: the version `useSupplement` names if the request
@@ -1747,7 +1749,8 @@ it:
   for the stored versions of its url for the request; it is not merged with them.
 - An instance operation (`/CodeSystem/{id}/$lookup`, …) addresses the stored resource.
 
-Nothing is stored and nothing is remembered. The request is answered on response caches of
+Nothing is stored and nothing is remembered: the expansions the database computes for the
+stored part are not written to its table of kept expansions either. The request is answered on response caches of
 its own, which are dropped with it, so an answer computed from a supplied resource is never
 served to another request, and a later request that supplies nothing gets exactly what it
 got before. Requests that supply no code system are not affected at all: they take the same

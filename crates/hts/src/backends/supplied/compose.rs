@@ -50,6 +50,7 @@ use super::{DefinitionKey, REFERENCE_WORK};
 use crate::backends::compose_parameters;
 use crate::backends::expansion_restriction::ExpansionRestriction;
 use crate::backends::hierarchy::{ConceptKey, nest_expansion};
+use crate::backends::request_rows;
 use crate::backends::validate_answer::resolve_ver_against_candidates;
 use crate::error::HtsError;
 use crate::traits::{CodeSystemOperations, TerminologyBackend};
@@ -217,9 +218,9 @@ impl Distinct {
 #[derive(Default)]
 struct Denied {
     /// Codes by system, of any version.
-    any: HashMap<String, HashSet<String>>,
+    any: BTreeMap<String, HashSet<String>>,
     /// Codes by system and version.
-    at: HashMap<String, HashMap<String, HashSet<String>>>,
+    at: BTreeMap<String, BTreeMap<String, HashSet<String>>>,
 }
 
 impl Denied {
@@ -254,15 +255,18 @@ impl Denied {
             + self
                 .at
                 .values()
-                .flat_map(HashMap::values)
+                .flat_map(BTreeMap::values)
                 .map(HashSet::len)
                 .sum::<usize>()
     }
 
     /// The same as exclude clauses that list the codes, for the systems
-    /// `wanted` accepts.
+    /// `wanted` accepts. In order, so that the same request asks the store
+    /// for the same value set.
     fn clauses(&self, wanted: impl Fn(&str) -> bool) -> Vec<Value> {
         let listed = |codes: &HashSet<String>| -> Vec<Value> {
+            let mut codes: Vec<&String> = codes.iter().collect();
+            codes.sort_unstable();
             codes.iter().map(|code| json!({"code": code})).collect()
         };
         let mut out = Vec::new();
@@ -1008,7 +1012,7 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         let versions = clause_versions(self.req, &value_set);
         let request = self.store_request(value_set);
         let expansion = self.overlay.stored.expand(self.ctx, request);
-        let mut entries = expansion.await?.contains;
+        let mut entries = request_rows::without_persisting(expansion).await?.contains;
         self.charge(entries.len())?;
         // The store does not always say which version a code is from.
         let mut unsaid: HashMap<String, Option<String>> = HashMap::new();
@@ -1588,7 +1592,7 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
             }
             self.overlay.supplied.budget.charge_store_read()?;
             let expansion = self.overlay.stored.expand(self.ctx, request);
-            let response = expansion.await?;
+            let response = request_rows::without_persisting(expansion).await?;
             stored_total = response
                 .total
                 .map_or(response.contains.len(), |total| total as usize);
@@ -1977,6 +1981,33 @@ mod tests {
             assert!(*spent >= references * REFERENCE_WORK, "{spent}");
             assert!(*spent < 2 * references * REFERENCE_WORK, "{spent}");
         }
+    }
+
+    /// The store keeps expansions by what it is asked for.
+    #[test]
+    fn excluded_codes_are_listed_in_order() {
+        let mut denied = Denied::default();
+        for at in (0..200).rev() {
+            let version = (at % 2 == 0).then_some("1");
+            denied.add(
+                &format!("http://cs/{}", at % 3),
+                version,
+                &format!("{at:03}"),
+            );
+        }
+        let clauses = denied.clauses(|_| true);
+        let listed: Vec<String> = clauses
+            .iter()
+            .flat_map(|clause| {
+                let codes = clause["concept"].as_array().unwrap();
+                codes.iter().map(move |code| {
+                    let version = clause.get("version").is_some();
+                    format!("{version} {} {}", clause["system"], code["code"])
+                })
+            })
+            .collect();
+        assert_eq!(listed.len(), 200);
+        assert!(listed.is_sorted());
     }
 
     /// Deeper than the limit is refused whatever was evaluated before.

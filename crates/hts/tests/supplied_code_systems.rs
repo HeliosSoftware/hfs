@@ -1704,6 +1704,48 @@ mod sqlite {
         common::TestApp::new_with_backend(),
         "sqlite"
     );
+
+    /// The value sets the store is asked for on behalf of a request that
+    /// supplies code systems are made of what that request says. Their
+    /// expansions are not written where those of others are kept.
+    #[tokio::test]
+    async fn a_supplying_request_writes_no_expansion() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hts.db");
+        let path = path.to_str().unwrap();
+        let app = common::TestApp::with_database(path);
+        let url = |name: &str| format!("http://hts.test/supplied/persist/{name}");
+        app.import(&bundle(&[code_system(&url("stored"), "1.0.0")]))
+            .await;
+        let written = || {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.query_row(
+                "SELECT COUNT(DISTINCT url) FROM implicit_expansion_cache",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let resource = json!({"resourceType": "ValueSet", "status": "active", "compose": {
+            "include": [{"system": url("stored")}, {"system": url("cs")}],
+            "exclude": [{"system": url("stored"), "concept": [{"code": "a"}, {"code": "d"}]}]}});
+        let mut entries = vec![json!({"name": "valueSet", "resource": resource})];
+        let nothing_supplied = parameters(entries.clone());
+        entries.push(tx(&code_system(&url("cs"), "1.0.0")));
+        for _ in 0..3 {
+            let (status, body) = app
+                .post("/ValueSet/$expand", parameters(entries.clone()))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(written(), 0);
+        }
+        // The stored part alone, as anyone may ask for it.
+        let nothing_supplied =
+            nothing_supplied.replace(&format!(",{}", json!({"system": url("cs")})), "");
+        let (status, body) = app.post("/ValueSet/$expand", nothing_supplied).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(written(), 1);
+    }
 }
 
 #[cfg(feature = "postgres")]

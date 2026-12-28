@@ -30,6 +30,22 @@ pub(super) struct StoredExpansions {
 
 tokio::task_local! {
     static TOTAL: Arc<RequestTotal>;
+    static OF_ONE_REQUEST: ();
+}
+
+/// Runs `work`, whose inline value sets were put together for one request:
+/// no other is likely to ask for them, so their expansions are not written to
+/// the store, where they would push out those that are.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(super) async fn without_persisting<F: Future>(work: F) -> F::Output {
+    OF_ONE_REQUEST.scope((), work).await
+}
+
+/// Whether the expansion of an inline value set may be written to the store.
+/// It belongs to the task, as [`current`] does.
+#[cfg(feature = "sqlite")]
+pub(super) fn may_persist() -> bool {
+    OF_ONE_REQUEST.try_with(|_| ()).is_err()
 }
 
 /// Runs `work` with one row total for all its value set evaluations. Work

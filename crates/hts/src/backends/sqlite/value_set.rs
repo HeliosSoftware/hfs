@@ -264,6 +264,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 "Missing required parameter: url (ValueSet canonical URL)".into(),
             ));
         }
+        let may_persist = crate::backends::request_rows::may_persist();
         // First of all, since the caches below are keyed by the compose.
         let value_set = req.value_set.as_mut();
         if let Some(compose) = value_set.and_then(|vs| vs.get_mut("compose")) {
@@ -847,7 +848,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             // memory alone, within the index's byte budget.
                             let persist_cap =
                                 req.persisted_expansion_limit.or(req.max_expansion_size);
-                            if persist_cap.is_none_or(|cap| codes.len() as u64 <= u64::from(cap)) {
+                            if may_persist
+                                && persist_cap.is_none_or(|cap| codes.len() as u64 <= u64::from(cap))
+                            {
                                 let _ = populate_implicit_cache(
                                     &conn,
                                     &cache_key,

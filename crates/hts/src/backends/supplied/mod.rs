@@ -856,6 +856,30 @@ mod tests {
         assert!(!same_content(&a, &c));
     }
 
+    /// A supplied version wins over a higher stored one that the same pin
+    /// matches, as it does for a url without a version.
+    #[test]
+    fn a_wildcard_pin_prefers_the_supplied_versions() {
+        let supplied = |version: &str| {
+            let mut resource = code_system("http://cs", version, 1);
+            resource["version"] = json!(version);
+            Arc::new(MemoryCodeSystem::build(Arc::new(resource)))
+        };
+        let state = UrlState {
+            memory: vec![supplied("1.4.0"), supplied("1.2.0")],
+            stored: true,
+            stored_versions: vec![Some("1.9.0".into()), Some("2.0.0".into())],
+        };
+        let picked = |version| {
+            let code_system = state.pick_for_clause(Some(version));
+            code_system.and_then(|cs| cs.version.clone())
+        };
+        assert_eq!(picked("1.x").as_deref(), Some("1.4.0"));
+        assert_eq!(picked("1.2").as_deref(), Some("1.2.0"));
+        assert_eq!(picked("1.9.0"), None);
+        assert_eq!(picked("2.x"), None);
+    }
+
     #[test]
     fn the_work_budget_refuses_past_its_limit() {
         let budget = Budget::default();
