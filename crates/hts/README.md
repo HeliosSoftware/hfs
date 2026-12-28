@@ -1759,7 +1759,14 @@ code system is still paged there), the clauses on supplied code systems in memor
 `total`, `count` and `offset` cover both. The codes selected in memory before the first
 stored clause come first, then the stored part, then the rest. Codes of a stored code system
 that arrive through an imported value set which itself needs a supplied code system are
-listed flat in a hierarchical expansion.
+listed flat in a hierarchical expansion. `exclude` applies to the result of all the includes
+together: it takes a code out whether the code came from the database, from a supplied code
+system or through an imported value set.
+
+A value set that needs a supplied code system is evaluated once for the request, however many
+clauses import it. Value sets that import each other are refused as the stored ones are (`422`,
+`Cyclic reference detected between ValueSets`), and so is a chain of more than 8 imports that
+leads to a supplied code system (`too-costly`).
 
 Limits, all fixed. A request that exceeds one is refused as `too-costly` (HTTP 422):
 
@@ -1769,7 +1776,7 @@ Limits, all fixed. A request that exceeds one is refused as `too-costly` (HTTP 4
 | Concepts in all of them together, at any nesting level | 100,000 |
 | Concept properties in all of them together | 200,000 |
 | Concept designations in all of them together | 200,000 |
-| Concept visits spent answering from them (filters, hierarchy steps, codes listed) | 2,000,000 |
+| Concept visits spent answering from them (filters, hierarchy steps, codes listed; every mention of a value set in a compose counts as 100, whatever it brings in) | 2,000,000 |
 | Reads of the store made on their behalf (which versions of a supplied url it holds, reading stored value sets, expanding the stored part) | 64 |
 | Requests that supply more than 10,000 concepts, properties and designations together, answered at once | 4 |
 
@@ -1782,25 +1789,29 @@ The bytes are bounded by `HTS_MAX_BODY_SIZE`, the nesting depth of concepts by t
 parser (127 levels of JSON, about 60 of concepts), and the size of an expansion by
 `HTS_MAX_EXPANSION_SIZE` as for stored code systems. No transitive closure is built for a
 supplied code system: `is-a`, `descendent-of`, `generalizes` and `$subsumes` walk its edges,
-each concept once.
+each concept once. The work is done on threads that serve no other request, and ends when the
+client goes away.
 
-`ValueSet/$validate-code` of a code in a supplied code system is answered as it is for a
-value set sent inline (`valueSet`), also when the value set is stored: the value set is
-expanded for the request and the code looked for in the expansion. Codes of stored code
-systems keep the path they had. The inline path does not produce everything the path for
-stored value sets and stored code systems does: the checks of a coding's own `version`
-against the version the value set uses, `check-system-version`, and the second issue that
-says a code is not in its code system at all are missing or differ, and a value set that
-pins an inactive-code rule or a supplement is evaluated as the inline path evaluates it.
-Where an exact `$validate-code` answer matters, store the code system.
+`ValueSet/$validate-code` against a **stored** value set (addressed by `url` or id) that uses a
+supplied code system follows the rules it follows when the code system is stored: the
+version of a coding, `system-version`, `force-system-version`, `check-system-version`,
+`abstract`, `activeOnly`, `inferSystem` and every coding of a `codeableConcept` count, and the
+answer is worded the same. A value set (or a request) that pins a version the server has
+stored is answered from the store. The value set is not expanded into an answer, so
+`HTS_MAX_EXPANSION_SIZE` does not apply, and `$batch-validate-code` evaluates it once for all
+its codes. A value set sent **inline** (`valueSet`) or as a `tx-resource` keeps the path such
+value sets have without supplied code systems: it is expanded and the code looked for in the
+expansion, with fewer checks (the version of a coding and the version parameters among them).
+Where an exact `$validate-code` answer matters, store the value set.
 
 Not supported for a supplied code system: `$translate` (a ConceptMap target is checked
 against stored code systems only), ECL `constraint` filters, SNOMED CT expressions, the
-cross-version designation fallback of `$lookup`, the `date` parameter, its reserved code
-spaces (the expressions of a `codesystem-reservedCodeSpace` extension in a supplied code
+cross-version designation fallback of `$lookup`, the `date` parameter (it still selects among
+stored value sets), its reserved code spaces (the expressions of a `codesystem-reservedCodeSpace` extension in a supplied code
 system are not run: only stored code systems reserve code spaces), and a `codeSystem`
 parameter (only `tx-resource` is read). A compose filter with an operator the server does
-not evaluate for a supplied code system is refused, not silently empty. `$closure` keeps
+not evaluate for a supplied code system, `constraint` included, is refused, not silently
+empty. `$closure` keeps
 its own use of `tx-resource` (see [Concept Hierarchy](#concept-hierarchy)).
 
 ### Expand a VCL expression
