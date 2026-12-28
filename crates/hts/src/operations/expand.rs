@@ -2755,7 +2755,8 @@ async fn process_expand_inner<B: TerminologyBackend>(
         .or_else(|| instance.map(|selected| &selected.resource));
     let active_only = active_only_request || compose_excludes_inactive(known_value_set);
     let value_set_known = known_value_set.is_some();
-    let req = ExpandRequest {
+    let declared_versions = known_value_set.map(declared_system_versions);
+    let mut req = ExpandRequest {
         url,
         value_set_version: effective_vs_version,
         selected_value_set_id: instance.map(|selected| selected.id.clone()),
@@ -2775,6 +2776,11 @@ async fn process_expand_inner<B: TerminologyBackend>(
         system_version_defaults,
         default_value_set_versions,
     };
+    // A value set that is in hand declares its `system-version` defaults
+    // before it is expanded.
+    if let Some(declared) = declared_versions {
+        add_system_version_defaults(declared, &mut req);
+    }
 
     let ctx = TenantContext::system();
     // EX_PROBE: measure the backend expand call only (excludes parse + later
@@ -2789,6 +2795,20 @@ async fn process_expand_inner<B: TerminologyBackend>(
     let probe_has_filter = req.filter.is_some();
     let probe_count = req.count;
     let unrestricted_retry = (!value_set_known && !active_only).then(|| req.clone());
+    // A text filter with languages asked for may have to be searched in
+    // another language than the code system's own (below). Not where the
+    // caller asked for a tree: the matches are returned as a list.
+    let tree_asked_for = hierarchical_param == Some(true) || exclude_nested == Some(false);
+    let asked_languages: Vec<String> = if req.filter.is_some() && !tree_asked_for {
+        crate::language::requested_languages(find_str_param(&params, "displayLanguage").as_deref())
+            .tags
+    } else {
+        Vec::new()
+    };
+    let language_search = (!asked_languages.is_empty()).then(|| req.clone());
+    // A value set the backend resolves by URL may declare `system-version`
+    // defaults on its compose, which is only seen once it is read (below).
+    let declared_versions_retry = (!value_set_known).then(|| req.clone());
     let mut resp = match ValueSetOperations::expand(state.backend(), &ctx, req).await {
         Ok(r) => {
             let backend_ms = probe_t_backend.elapsed().as_micros() as f64 / 1000.0;
@@ -2972,8 +2992,21 @@ async fn process_expand_inner<B: TerminologyBackend>(
         }
     }
 
+    // A stored value set that declares `system-version` defaults on its
+    // compose (`valueset-expansion-parameter`), found only now: where the
+    // request gives no version for the code system, expand again with the
+    // value set's own default.
+    if let (Some(mut retry), Some(vs)) = (declared_versions_retry, source_vs.as_ref()) {
+        if add_system_version_defaults(declared_system_versions(vs), &mut retry) {
+            retry.active_only = retry.active_only || compose_excludes_inactive(Some(vs));
+            resp = ValueSetOperations::expand(state.backend(), &ctx, retry).await?;
+            populate_concept_flags(state.backend(), &ctx, &mut resp.contains).await;
+        }
+    }
+
     // Pull additional supplements pinned by the source VS via the
-    // `valueset-supplement` extension (per HL7 IG `extensions/extensions-all`,
+    // `valueset-supplement` extension, or a `useSupplement` expansion
+    // parameter on its compose (per HL7 IG `extensions/extensions-all`,
     // which omits `useSupplement` from the request and relies on the VS to
     // declare which supplement applies). Resolve each via `supplement_target`.
     // Unknown supplements pinned via this extension are a hard error — the
@@ -2981,43 +3014,53 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // OperationOutcome whose text mentions both "supplement" and the missing
     // CS canonical URL (matching `$fragments:supplement|...$`).
     if let Some(vs) = source_vs.as_ref() {
-        if let Some(exts) = vs.get("extension").and_then(|e| e.as_array()) {
-            let mut known: HashSet<String> = supplement_inputs
+        let mut known: HashSet<String> = supplement_inputs
+            .iter()
+            .map(|s| s.split('|').next().unwrap_or(s).to_string())
+            .collect();
+        for raw in super::supplements::asked_for_by_value_set(vs) {
+            let bare = raw.split('|').next().unwrap_or(&raw).to_string();
+            if known.contains(&bare) {
+                continue;
+            }
+            match state.backend().supplement_target(&ctx, &bare).await {
+                Ok(Some(info)) => {
+                    info.usable()?;
+                    supplement_inputs.push(raw.clone());
+                    applied_supplements.push(info);
+                    known.insert(bare);
+                }
+                Ok(None) => {
+                    return Err(HtsError::NotFound(format!(
+                        "Required supplement not found: {bare}"
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    // The supplements the value sets it imports ask for, where they apply to
+    // every code of the supplemented code system that the value set has.
+    if let Some(vs) = source_vs.as_ref() {
+        let tx_value_set = |url: &str, version: Option<&str>| {
+            crate::tx_resources::tx_value_set_in_params(&params, url, version).cloned()
+        };
+        let through_imports = super::supplements::asked_for_through_imports(
+            state.backend(),
+            &ctx,
+            vs,
+            &tx_value_set,
+            &default_value_set_versions_for_echo,
+        )
+        .await?;
+        for info in through_imports {
+            let known = applied_supplements
                 .iter()
-                .map(|s| s.split('|').next().unwrap_or(s).to_string())
-                .collect();
-            for ext in exts {
-                if ext.get("url").and_then(|u| u.as_str())
-                    != Some("http://hl7.org/fhir/StructureDefinition/valueset-supplement")
-                {
-                    continue;
-                }
-                let raw = match ext
-                    .get("valueCanonical")
-                    .or_else(|| ext.get("valueUri"))
-                    .and_then(|v| v.as_str())
-                {
-                    Some(s) => s.to_string(),
-                    None => continue,
-                };
-                let bare = raw.split('|').next().unwrap_or(&raw).to_string();
-                if known.contains(&bare) {
-                    continue;
-                }
-                match state.backend().supplement_target(&ctx, &bare).await {
-                    Ok(Some(info)) => {
-                        info.usable()?;
-                        supplement_inputs.push(raw.clone());
-                        applied_supplements.push(info);
-                        known.insert(bare);
-                    }
-                    Ok(None) => {
-                        return Err(HtsError::NotFound(format!(
-                            "Required supplement not found: {bare}"
-                        )));
-                    }
-                    Err(e) => return Err(e),
-                }
+                .any(|have| have.supplement_canonical == info.supplement_canonical);
+            if !known {
+                info.usable()?;
+                supplement_inputs.push(info.supplement_canonical.clone());
+                applied_supplements.push(info);
             }
         }
     }
@@ -3206,6 +3249,37 @@ async fn process_expand_inner<B: TerminologyBackend>(
                 .map(|s| s.supplement_url().to_string()),
         )
         .collect();
+
+    // ── Text filter in the language asked for ────────────────────────────────
+    // The backend matched the filter against the code and the display of
+    // the code system. Where the request asks for a language that the codes
+    // have and that is not the code system's own, the designations in that
+    // language are what is searched: the value set is expanded without the
+    // filter and searched here, and that answer replaces the backend's.
+    if let (Some(mut all), Some(needle)) = (language_search, filter.as_deref()) {
+        if !super::language_search::own_language_is_asked_for(&asked_languages, &cs_lang_by_url) {
+            if let Some(vs) = source_vs.as_ref() {
+                all.active_only = all.active_only || compose_excludes_inactive(Some(vs));
+                add_system_version_defaults(declared_system_versions(vs), &mut all);
+            }
+            let found = super::language_search::search(
+                state.backend(),
+                &ctx,
+                all,
+                needle,
+                &asked_languages,
+                &cs_lang_by_url,
+                &bare_supplement_urls,
+            )
+            .await;
+            if let Some(found) = found {
+                resp.contains = found.contains;
+                resp.total = Some(found.total);
+                populate_concept_flags(state.backend(), &ctx, &mut resp.contains).await;
+                used_global_supplements.extend(found.supplements);
+            }
+        }
+    }
 
     // ── Populate designations (only if explicitly requested) ─────────────────
     let include_designations = params
@@ -3714,6 +3788,24 @@ async fn process_expand_inner<B: TerminologyBackend>(
                                     "valueBoolean": true,
                                 }));
                             }
+                        }
+                        continue;
+                    }
+                    // Consumed, as the request's `useSupplement` is: the
+                    // expansion reports the supplement as `used-supplement`.
+                    if n == "useSupplement" {
+                        continue;
+                    }
+                    // A version default is echoed as the request's would
+                    // be: only when it decided the version of an include
+                    // that names none, and as a `valueUri`.
+                    if n == "system-version" {
+                        let system = v.as_str().and_then(|s| s.split_once('|')).map(|(u, _)| u);
+                        if !system.is_some_and(|u| versionless_include_systems.contains(u)) {
+                            continue;
+                        }
+                        if emitted_names.insert(n.to_string()) {
+                            emitted_params.push(json!({ "name": n, "valueUri": v }));
                         }
                         continue;
                     }
@@ -4746,6 +4838,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
         }
     }
     response["expansion"] = expansion;
+    if let Some(vs) = source_vs.as_ref() {
+        attach_expansion_issues(state.backend(), &ctx, vs, &mut response).await;
+    }
 
     // ── R4 / R4B downconversion ──────────────────────────────────────────────
     // R4 and R4B `ValueSet.expansion` lack `property[]`, both at the
@@ -4925,6 +5020,131 @@ pub(super) fn downconvert_property_to_r4_extension(response: &mut Value) {
 
     if let Some(contains) = expansion.get_mut("contains") {
         walk_contains(contains);
+    }
+}
+
+/// The `system-version` defaults `value_set` declares on its compose
+/// (`valueset-expansion-parameter`): code system URL and version.
+fn declared_system_versions(value_set: &Value) -> Vec<(String, String)> {
+    value_set
+        .get("compose")
+        .map(crate::backends::compose_parameters::system_version_defaults)
+        .unwrap_or_default()
+}
+
+/// Adds the defaults a value set declares to `req`, for the code systems the
+/// request gives no version for. True when it added one.
+fn add_system_version_defaults(declared: Vec<(String, String)>, req: &mut ExpandRequest) -> bool {
+    let mut added = false;
+    for (system, version) in declared {
+        if req.force_system_versions.contains_key(&system)
+            || req.system_version_defaults.contains_key(&system)
+        {
+            continue;
+        }
+        req.system_version_defaults.insert(system, version);
+        added = true;
+    }
+    added
+}
+
+/// Says in the expansion which codes the definition of `value_set` refers
+/// to that the code system does not have (see
+/// [`super::invalid_content`]): a contained OperationOutcome with a warning
+/// for each, and an `expansion-issue` extension on the expansion that refers
+/// to it. Such a code adds nothing to the expansion, which is otherwise
+/// complete.
+///
+/// A code that is in the expansion is in the code system, so a value set
+/// whose listed codes all came back costs no lookup.
+async fn attach_expansion_issues<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    value_set: &Value,
+    response: &mut Value,
+) {
+    let mut versions: HashMap<String, String> = HashMap::new();
+    let mut expanded: HashSet<(String, String)> = HashSet::new();
+    {
+        let expansion = &response["expansion"];
+        for parameter in expansion["parameter"].as_array().into_iter().flatten() {
+            if parameter["name"] == "used-codesystem" {
+                if let Some((system, version)) = parameter["valueUri"]
+                    .as_str()
+                    .and_then(|uri| uri.split_once('|'))
+                {
+                    versions.insert(system.to_string(), version.to_string());
+                }
+            }
+        }
+        let mut pending: Vec<&Value> = expansion["contains"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        while let Some(entry) = pending.pop() {
+            if let (Some(system), Some(code)) = (entry["system"].as_str(), entry["code"].as_str()) {
+                expanded.insert((system.to_string(), code.to_ascii_lowercase()));
+            }
+            pending.extend(entry["contains"].as_array().into_iter().flatten());
+        }
+    }
+    let unknown = super::invalid_content::unknown_codes(
+        backend,
+        ctx,
+        value_set,
+        &versions,
+        None,
+        |system, code| expanded.contains(&(system.to_string(), code.to_ascii_lowercase())),
+    )
+    .await;
+    if unknown.is_empty() {
+        return;
+    }
+    let issues: Vec<Value> = unknown
+        .iter()
+        .map(|code| {
+            json!({
+                "extension": [{
+                    "url": "http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id",
+                    "valueString": code.expansion_message_id(),
+                }],
+                "severity": "warning",
+                "code": "code-invalid",
+                "details": {
+                    "coding": [{
+                        "system": "http://hl7.org/fhir/tools/CodeSystem/tx-issue-type",
+                        "code": "invalid-code",
+                    }],
+                    "text": code.expansion_text(),
+                },
+            })
+        })
+        .collect();
+    let taken = |id: &str| {
+        response["contained"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|resource| resource["id"] == id)
+    };
+    let id = (1..)
+        .map(|n| format!("oo{n}"))
+        .find(|id| !taken(id))
+        .unwrap_or_default();
+    let outcome = json!({"resourceType": "OperationOutcome", "id": id, "issue": issues});
+    match response.get_mut("contained").and_then(Value::as_array_mut) {
+        Some(contained) => contained.push(outcome),
+        None => response["contained"] = json!([outcome]),
+    }
+    let reference = json!({
+        "url": "http://hl7.org/fhir/StructureDefinition/expansion-issue",
+        "valueReference": {"reference": format!("#{id}")},
+    });
+    let expansion = &mut response["expansion"];
+    match expansion.get_mut("extension").and_then(Value::as_array_mut) {
+        Some(extensions) => extensions.push(reference),
+        None => expansion["extension"] = json!([reference]),
     }
 }
 

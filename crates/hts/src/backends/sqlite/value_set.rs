@@ -3602,36 +3602,8 @@ fn compute_expansion_depth_inner(
     // expansion-parameter extension on `compose`, exclude clauses that pin
     // a specific `version` only remove codes from *that* version. The
     // IG `overload-expand-exclude-versioned` fixture depends on this.
-    let versions_match_false = compose
-        .get("extension")
-        .and_then(|e| e.as_array())
-        .map(|exts| {
-            exts.iter().any(|ext| {
-                let url_match = ext.get("url").and_then(|u| u.as_str())
-                    == Some("http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter");
-                if !url_match {
-                    return false;
-                }
-                let inner = ext.get("extension").and_then(|e| e.as_array());
-                let mut name = None;
-                let mut value = None;
-                if let Some(arr) = inner {
-                    for sub in arr {
-                        match sub.get("url").and_then(|u| u.as_str()) {
-                            Some("name") => {
-                                name = sub.get("valueCode").and_then(|v| v.as_str());
-                            }
-                            Some("value") => {
-                                value = sub.get("valueString").and_then(|v| v.as_str());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                name == Some("versionsMatch") && value == Some("false")
-            })
-        })
-        .unwrap_or(false);
+    let versions_match = crate::backends::compose_parameters::versions_match(&compose);
+    let versions_match_false = versions_match == Some(false);
 
     let excludes = compose["exclude"].as_array().unwrap_or(&empty_arr);
     if !excludes.is_empty() {
@@ -3646,6 +3618,13 @@ fn compute_expansion_depth_inner(
         // version-blind `denied` set.
         if !versions_match_false {
             for (sys, _ver, code) in &denied_whole_versioned {
+                denied.insert((sys.clone(), code.clone()));
+            }
+        }
+        // A value set that says `versionsMatch=true` asks for every exclude
+        // to apply whatever the version, a listed code included.
+        if versions_match == Some(true) {
+            for (sys, _ver, code) in &denied_concept_versioned {
                 denied.insert((sys.clone(), code.clone()));
             }
         }
@@ -4562,6 +4541,14 @@ fn apply_compose_filters(
             .into_iter()
             .map(|c| c.code)
             .collect();
+            // The closure of a code holds the code itself. An empty one
+            // means the code system does not have the code: what is not
+            // below it is not defined, and the filter selects nothing, as
+            // `is-a` does.
+            if closure.is_empty() {
+                result = Some(Vec::new());
+                continue;
+            }
             match result.as_mut() {
                 Some(prev) => prev.retain(|c| !closure.contains(&c.code)),
                 None => {
@@ -6037,6 +6024,12 @@ fn apply_compose_filters_to_candidates(
             ("concept", "is-not-a") => {
                 let codes: Vec<String> = candidates.iter().map(|c| c.code.clone()).collect();
                 let closure = batch_descendants_in_set(conn, system_id, value, true, &codes)?;
+                // No candidate below the code: either none is, or the code
+                // system does not have the code, and then nothing is
+                // selected (one lookup, in this case only).
+                if closure.is_empty() && !concept_is_stored(conn, system_id, value)? {
+                    candidates.clear();
+                }
                 candidates.retain(|c| !closure.contains(&c.code));
             }
             ("concept", "descendent-leaf") => {
@@ -6102,6 +6095,13 @@ fn apply_compose_filters_to_candidates(
         }
     }
     Ok(candidates)
+}
+
+/// Whether the code system `system_id` has the concept `code`.
+fn concept_is_stored(conn: &Connection, system_id: &str, code: &str) -> Result<bool, HtsError> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM concepts WHERE system_id = ?1 AND code = ?2)")
+        .and_then(|mut stmt| stmt.query_row(rusqlite::params![system_id, code], |row| row.get(0)))
+        .map_err(|e| HtsError::StorageError(e.to_string()))
 }
 
 /// Check which of `candidates` have `(property = value)` in `concept_properties`.

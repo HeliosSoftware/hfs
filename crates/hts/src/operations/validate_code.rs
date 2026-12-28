@@ -1801,6 +1801,9 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
         // The value set the code is validated against: the first one read.
         let mut source: Option<StatusSource> = None;
         let mut source_read = false;
+        // The source, kept when the code is not in it: its definition is
+        // then checked for codes its code system does not have.
+        let mut invalid_source: Option<(String, serde_json::Value)> = None;
         while let Some(current_url) = to_visit.pop() {
             // Strip any `|version` suffix for the visited-set so a
             // versionless and a pinned reference to the same VS aren't
@@ -1843,6 +1846,9 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
             };
             if is_source {
                 source = Some(StatusSource::of(&vs, vs_uri.clone()));
+                if !resp.result {
+                    invalid_source = Some((lookup_url.clone(), vs.clone()));
+                }
                 // The code system's statuses, now that the source is known.
                 if let Some(cs_uri) = cs_uri.as_deref() {
                     let mut at = cs_status_at;
@@ -1898,6 +1904,18 @@ async fn build_validate_response_versioned<B: TerminologyBackend>(
                     }
                 }
             }
+        }
+        if let (Some((source_url, source_vs)), Some(sys)) = (invalid_source, effective_system) {
+            report_invalid_value_set(
+                backend,
+                ctx,
+                &source_url,
+                &source_vs,
+                sys,
+                version.as_deref(),
+                &mut resp,
+            )
+            .await;
         }
         // The value set is not a stored one (an inline `valueSet`, a
         // `tx-resource`), so there is no source to compare with.
@@ -2417,6 +2435,63 @@ fn apply_active_only_inactive(
     if !texts.is_empty() {
         resp.message = Some(texts.join("; "));
     }
+}
+
+/// Says that a code is not in a value set whose definition is not valid.
+///
+/// Called when `resp` is a failure. A definition that lists a code of
+/// `system`, or filters on the hierarchy of one, that the code system does
+/// not have (see [`super::invalid_content`]) gets a
+/// `VALUESET_INVALID_FOR_VALIDATION` error next to the reason the code is not
+/// in it, and `message` is rebuilt to carry it.
+async fn report_invalid_value_set<B: TerminologyBackend>(
+    backend: &B,
+    ctx: &TenantContext,
+    value_set_url: &str,
+    value_set: &serde_json::Value,
+    system: &str,
+    version: Option<&str>,
+    resp: &mut ValidateCodeResponse,
+) {
+    let versions: HashMap<String, String> = version
+        .map(|version| (system.to_string(), version.to_string()))
+        .into_iter()
+        .collect();
+    let unknown = super::invalid_content::unknown_codes(
+        backend,
+        ctx,
+        value_set,
+        &versions,
+        Some(system),
+        |_, _| false,
+    )
+    .await;
+    if unknown.is_empty() {
+        return;
+    }
+    let reasons: Vec<String> = unknown.iter().map(|code| code.describe()).collect();
+    resp.issues.push(ValidationIssue {
+        severity: "error".into(),
+        fhir_code: "invalid".into(),
+        tx_code: "vs-invalid".into(),
+        text: format!(
+            "The ValueSet '{value_set_url}' is not valid, so a code cannot be validated \
+             against it: {}",
+            reasons.join("; ")
+        ),
+        expression: None,
+        location: None,
+        message_id: Some("VALUESET_INVALID_FOR_VALIDATION".into()),
+    });
+    let mut texts: Vec<&str> = resp
+        .issues
+        .iter()
+        .filter(|issue| issue.severity == "error")
+        .map(|issue| issue.text.as_str())
+        .collect();
+    texts.sort_unstable();
+    texts.dedup();
+    resp.message = Some(texts.join("; "));
 }
 
 /// Build a CODESYSTEM_CS_NO_SUPPLEMENT failure response: when the caller's
@@ -4796,7 +4871,8 @@ async fn detect_bad_vs_import<B: TerminologyBackend>(
     None
 }
 
-/// Inspect the named ValueSet's `valueset-supplement` extensions and verify
+/// Inspect the supplements the named ValueSet asks for (`valueset-supplement`
+/// extensions, `useSupplement` expansion parameters on its compose) and verify
 /// every referenced supplement CodeSystem is loaded. Returns the resolved
 /// [`SupplementInfo`] list on success so callers can auto-apply the supplements
 /// (matches the IG `extensions/validate-coding-good-supplement` fixtures —
@@ -4810,6 +4886,8 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
     vs_url: &str,
     vs_version: Option<&str>,
     instance: Option<&Value>,
+    tx_value_set: &(dyn for<'u> Fn(&'u str, Option<&'u str>) -> Option<Value> + Sync),
+    default_value_set_versions: &HashMap<String, String>,
 ) -> Result<Vec<SupplementInfo>, HtsError> {
     let mut hits = match search_validation_value_set(
         instance,
@@ -4831,26 +4909,9 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
         Some(v) => v,
         None => return Ok(Vec::new()),
     };
-    let exts = match vs.get("extension").and_then(|e| e.as_array()) {
-        Some(a) => a,
-        None => return Ok(Vec::new()),
-    };
     let mut out: Vec<SupplementInfo> = Vec::new();
-    for ext in exts {
-        if ext.get("url").and_then(|u| u.as_str())
-            != Some("http://hl7.org/fhir/StructureDefinition/valueset-supplement")
-        {
-            continue;
-        }
-        let raw = match ext
-            .get("valueCanonical")
-            .or_else(|| ext.get("valueUri"))
-            .and_then(|v| v.as_str())
-        {
-            Some(s) => s,
-            None => continue,
-        };
-        let bare = raw.split('|').next().unwrap_or(raw);
+    for raw in super::supplements::asked_for_by_value_set(&vs) {
+        let bare = raw.split('|').next().unwrap_or(&raw);
         match backend.supplement_target(ctx, bare).await? {
             Some(info) => {
                 info.usable()?;
@@ -4861,6 +4922,25 @@ async fn enforce_vs_supplement_extensions<B: TerminologyBackend>(
                     "Required supplement not found: {bare}"
                 )));
             }
+        }
+    }
+    // And those the value sets it imports ask for, where they apply to every
+    // code of the supplemented code system that the value set has.
+    for info in super::supplements::asked_for_through_imports(
+        backend,
+        ctx,
+        &vs,
+        tx_value_set,
+        default_value_set_versions,
+    )
+    .await?
+    {
+        if !out
+            .iter()
+            .any(|have| have.supplement_canonical == info.supplement_canonical)
+        {
+            info.usable()?;
+            out.push(info);
         }
     }
     Ok(out)
@@ -6081,12 +6161,17 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
         None
     };
     if !url_is_implicit_fhir_vs {
+        let tx_value_set = |url: &str, version: Option<&str>| {
+            crate::tx_resources::tx_value_set_in_params(&params, url, version).cloned()
+        };
         let vs_ext_supplements = enforce_vs_supplement_extensions(
             state.backend(),
             &ctx,
             &url,
             vs_version.as_deref(),
             inferred_from.as_ref().or(instance),
+            &tx_value_set,
+            &default_value_set_versions_early,
         )
         .await?;
         for s in vs_ext_supplements {

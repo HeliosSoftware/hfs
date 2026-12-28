@@ -2895,36 +2895,8 @@ async fn compute_expansion_inner_body(
     // versionsMatch=false detection mirrors sqlite/value_set.rs:3140-3169 —
     // looks for a `valueset-expansion-parameter` extension on `compose` whose
     // inner `name=versionsMatch, value=false`.
-    let versions_match_false = compose
-        .get("extension")
-        .and_then(|e| e.as_array())
-        .map(|exts| {
-            exts.iter().any(|ext| {
-                let url_match = ext.get("url").and_then(|u| u.as_str())
-                    == Some("http://hl7.org/fhir/StructureDefinition/valueset-expansion-parameter");
-                if !url_match {
-                    return false;
-                }
-                let inner = ext.get("extension").and_then(|e| e.as_array());
-                let mut name: Option<&str> = None;
-                let mut value: Option<&str> = None;
-                if let Some(arr) = inner {
-                    for sub in arr {
-                        match sub.get("url").and_then(|u| u.as_str()) {
-                            Some("name") => {
-                                name = sub.get("valueCode").and_then(|v| v.as_str());
-                            }
-                            Some("value") => {
-                                value = sub.get("valueString").and_then(|v| v.as_str());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                name == Some("versionsMatch") && value == Some("false")
-            })
-        })
-        .unwrap_or(false);
+    let versions_match = crate::backends::compose_parameters::versions_match(&compose);
+    let versions_match_false = versions_match == Some(false);
 
     let excludes = compose["exclude"].as_array().unwrap_or(&empty_arr);
     let mut denied: HashSet<(String, String)> = HashSet::new();
@@ -3110,6 +3082,13 @@ async fn compute_expansion_inner_body(
         }
     }
 
+    // A value set that says `versionsMatch=true` asks for every exclude to
+    // apply whatever the version, a listed code included.
+    if versions_match == Some(true) {
+        for (system, _version, code) in &denied_versioned {
+            denied.insert((system.clone(), code.clone()));
+        }
+    }
     if !denied.is_empty()
         || !denied_versioned.is_empty()
         || (versions_match_false && !denied_whole_system_versioned.is_empty())
@@ -3834,8 +3813,9 @@ async fn pg_filter_is_a(
         .collect())
 }
 
-/// `is-not-a`: every concept in `system_id` except `root_code` and its
-/// descendants.
+/// `is-not-a`: every concept outside the closure of `root_code`. A code the
+/// code system does not have is no root of anything, and what is not below
+/// it is not defined: the filter selects nothing, as `is-a` does.
 async fn pg_filter_is_not_a(
     client: &tokio_postgres::Client,
     system_url: &str,
@@ -3854,6 +3834,10 @@ async fn pg_filter_is_not_a(
             "SELECT c.code, c.display
                FROM concepts c
               WHERE c.system_id = $1
+                AND EXISTS (
+                    SELECT 1 FROM concepts root
+                     WHERE root.system_id = $1 AND root.code = $2
+                )
                 AND NOT EXISTS (
                     SELECT 1 FROM concept_closure cc
                      WHERE cc.system_id = $1

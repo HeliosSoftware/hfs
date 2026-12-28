@@ -1106,6 +1106,23 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
             .into_iter()
             .map(|row| row.get(0))
             .collect();
+        let mut present: std::collections::HashSet<String> = present;
+        // A code system that is not case sensitive has a code in whatever
+        // case it is written.
+        let missing: Vec<&str> = codes
+            .iter()
+            .map(String::as_str)
+            .filter(|code| !present.contains(*code))
+            .collect();
+        present.extend(
+            super::code_case::written_in_another_case(
+                &client,
+                &self.code_case_flags,
+                &system_id,
+                &missing,
+            )
+            .await?,
+        );
         Ok(crate::types::CodesPresent {
             system_known: true,
             content,
