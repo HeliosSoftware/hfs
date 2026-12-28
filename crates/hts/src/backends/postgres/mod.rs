@@ -12,6 +12,7 @@ mod compact_expansion;
 mod concept_map;
 mod expansion_cache;
 pub(crate) mod resource_identity;
+mod supplement_filters;
 pub(crate) mod translate_store;
 pub(crate) mod use_refusal;
 mod value_set;
@@ -306,6 +307,11 @@ pub struct PostgresTerminologyBackend {
     /// (`CodeSystemOperations::global_supplements`), asked for on every
     /// `$lookup`, `$expand` and `$validate-code`.
     pub(super) global_supplements_cache: Arc<RwLock<Option<crate::traits::GlobalSupplements>>>,
+    /// The stored CodeSystem supplements that declare properties: the ones
+    /// whose values a compose filter may have to read. See
+    /// [`crate::backends::supplement_filters`].
+    pub(super) property_supplements_cache:
+        Arc<RwLock<Option<crate::backends::supplement_filters::SharedPropertySupplements>>>,
     /// The reserved code spaces of the stored code systems
     /// (`CodeSystemOperations::reserved_code_spaces`), per version.
     pub(super) reserved_code_spaces_cache:
@@ -406,6 +412,7 @@ impl PostgresTerminologyBackend {
             translate_response_cache: response_cache(RESPONSE_CACHE_MAX),
             refused_index: Arc::default(),
             global_supplements_cache: Arc::new(RwLock::new(None)),
+            property_supplements_cache: Arc::new(RwLock::new(None)),
             reserved_code_spaces_cache: Arc::default(),
             code_case_flags: Arc::default(),
         })
@@ -700,6 +707,7 @@ impl TerminologyCaches for PostgresTerminologyBackend {
             translate_response_cache,
             refused_index,
             global_supplements_cache,
+            property_supplements_cache,
             reserved_code_spaces_cache,
             code_case_flags,
         } = self;
@@ -708,6 +716,9 @@ impl TerminologyCaches for PostgresTerminologyBackend {
         code_case_flags.clear();
 
         if let Ok(mut guard) = global_supplements_cache.write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = property_supplements_cache.write() {
             *guard = None;
         }
         reserved_code_spaces_cache.clear();
@@ -1240,6 +1251,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                 &mut stats,
                 parsed.fresh_load,
                 parsed.defer_closure,
+                false,
             )
             .await
             {
@@ -1498,14 +1510,29 @@ pub(crate) async fn write_resource_in_transaction(
             "Resource id already identifies an imported resource".into(),
         ));
     }
+    // Asked before the row is deleted. A write holds one resource.
+    let mut replaces_same_supplement = false;
     if let Some(id) = replace_id {
+        if let [cs] = parsed.code_systems.as_slice() {
+            replaces_same_supplement =
+                supplement_stored_as(client, cs, Some(&cs.resource_json)).await?;
+        }
         delete_resource_in_transaction(client, kind, id).await?;
     }
     // Read after the delete: a replacement may reuse the identity it frees.
     let mut identities = resource_identity::ImportIdentities::load(client, &parsed, true).await?;
     let mut stats = ImportStats::default();
     for cs in &parsed.code_systems {
-        write_code_system(client, cs, &mut identities, &mut stats, false, false).await?;
+        write_code_system(
+            client,
+            cs,
+            &mut identities,
+            &mut stats,
+            false,
+            false,
+            replaces_same_supplement,
+        )
+        .await?;
         let row = client
             .query_one(
                 "SELECT id FROM code_systems WHERE url = $1 AND \
@@ -1622,6 +1649,32 @@ fn utc_now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// True when `cs` is a supplement that declares properties and is stored as
+/// `resource_json`, which is what it is written as now (a periodic re-import,
+/// an identical `PUT`): the write then changes nothing a stored expansion
+/// could depend on. The version id and time that a REST write is given are
+/// not content. One statement, for such supplements only.
+async fn supplement_stored_as(
+    client: &impl GenericClient,
+    cs: &ParsedCodeSystem,
+    resource_json: Option<&serde_json::Value>,
+) -> Result<bool, HtsError> {
+    if !crate::backends::supplement_filters::declares_properties(&cs.resource_json) {
+        return Ok(false);
+    }
+    Ok(client
+        .query_opt(
+            "SELECT 1 FROM code_systems
+             WHERE url = $1 AND COALESCE(version, '') = COALESCE($2, '')
+               AND resource_json #- '{meta,versionId}' #- '{meta,lastUpdated}'
+                 = $3::jsonb #- '{meta,versionId}' #- '{meta,lastUpdated}'",
+            &[&cs.url, &cs.version, &resource_json],
+        )
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+        .is_some())
+}
+
 async fn write_code_system(
     client: &impl GenericClient,
     cs: &ParsedCodeSystem,
@@ -1636,6 +1689,9 @@ async fn write_code_system(
     // already has is kept and marked stale instead of dropped. See
     // [`crate::import::bundle_parser::ParsedBundle::defer_closure`].
     defer_closure: bool,
+    // `true` when the caller has just deleted the row this write replaces and
+    // [`supplement_stored_as`] was true for it.
+    replaces_same_supplement: bool,
 ) -> Result<(), HtsError> {
     let now = utc_now();
 
@@ -1668,6 +1724,11 @@ async fn write_code_system(
     let mut stored_resource = cs.resource_json.clone();
     stored_resource["id"] = serde_json::Value::String(public_id);
     let resource_json = Some(stored_resource);
+    // Asked before the row is written.
+    let drops_expansions =
+        crate::backends::supplement_filters::declares_properties(&cs.resource_json)
+            && !replaces_same_supplement
+            && !supplement_stored_as(client, cs, resource_json.as_ref()).await?;
 
     // Upsert keyed on (url, version). The composite UNIQUE index
     // `idx_code_systems_url_version` is the conflict arbiter; the legacy
@@ -1904,6 +1965,18 @@ async fn write_code_system(
     }
 
     invalidate_expansion_cache_for_system(client, &cs.url).await?;
+    if drops_expansions {
+        // Compose filters read the property values of the supplements in
+        // use. An expansion such a filter contributed to is never stored,
+        // but one stored before this supplement was written may lack the
+        // codes its values now select, in a value set of the supplemented
+        // code system or in one that imports such a value set, and the rows
+        // do not say which. All of them go; they are a cache.
+        client
+            .execute("DELETE FROM value_set_expansions", &[])
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    }
     stats.code_systems += 1;
     Ok(())
 }

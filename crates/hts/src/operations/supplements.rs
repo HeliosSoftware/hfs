@@ -307,6 +307,21 @@ fn read_imports<'a, B: TerminologyBackend>(
     })
 }
 
+/// The supplements a request asks for with `useSupplement`, as the
+/// canonicals it gives.
+pub(crate) fn requested(params: &[serde_json::Value]) -> Vec<String> {
+    params
+        .iter()
+        .filter(|p| p.get("name").and_then(|v| v.as_str()) == Some("useSupplement"))
+        .filter_map(|p| {
+            p.get("valueCanonical")
+                .or_else(|| p.get("valueUri"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// The error for a supplement that the request or the value set requires and
 /// that cannot be used. The text names the supplement, as the IG expects.
 pub(crate) fn supplement_not_found(supplement_url: &str) -> HtsError {

@@ -1146,7 +1146,9 @@ async fn apply_concept_extension_status<B: TerminologyBackend>(
                         "CodeableConcept.coding[0].code".to_string(),
                         "CodeableConcept.coding[0].code".to_string(),
                     ),
-                    _ => ("Coding.code".to_string(), "Coding.code".to_string()),
+                    // About the coding, as the warning for an inactive code
+                    // is (IG `extensions/validate-supplement-prop-base-code5`).
+                    _ => ("Coding".to_string(), "Coding".to_string()),
                 };
                 resp.issues.push(ValidationIssue {
                     severity: "warning".into(),
@@ -2869,6 +2871,7 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
                 })
                 .and_then(|p| p.get("valueBoolean").and_then(|v| v.as_bool())),
             default_value_set_versions: std::collections::HashMap::new(),
+            use_supplements: Vec::new(),
         };
         let mut resp = CodeSystemOperations::validate_code(state.backend(), &ctx, req).await?;
         super::supplements::check_supplement_versions(
@@ -3010,6 +3013,7 @@ async fn process_validate_code_inner<B: TerminologyBackend>(
                 })
                 .and_then(|p| p.get("valueBoolean").and_then(|v| v.as_bool())),
             default_value_set_versions: std::collections::HashMap::new(),
+            use_supplements: Vec::new(),
         };
         let mut resp = CodeSystemOperations::validate_code(state.backend(), &ctx, req).await?;
         super::supplements::check_supplement_versions(
@@ -3334,6 +3338,7 @@ async fn validate_codeable_concept_in_code_systems<B: TerminologyBackend>(
             input_form: Some("codeableConcept".into()),
             lenient_display_validation: lenient,
             default_value_set_versions: std::collections::HashMap::new(),
+            use_supplements: Vec::new(),
         };
         let mut resp = CodeSystemOperations::validate_code(state.backend(), ctx, req).await?;
         // A code in a code space the code system reserves is valid. Its
@@ -4018,6 +4023,7 @@ async fn suppress_forced_version_mismatch<B: TerminologyBackend>(
             input_form: None,
             lenient_display_validation: None,
             default_value_set_versions: std::collections::HashMap::new(),
+            use_supplements: Vec::new(),
         };
         if let Ok(cs_resp) = CodeSystemOperations::validate_code(backend, ctx, cs_req).await {
             if cs_resp.result {
@@ -4076,6 +4082,7 @@ async fn suppress_default_versionless_mismatch<B: TerminologyBackend>(
             input_form: None,
             lenient_display_validation: None,
             default_value_set_versions: std::collections::HashMap::new(),
+            use_supplements: Vec::new(),
         };
         if let Ok(cs_resp) = CodeSystemOperations::validate_code(backend, ctx, cs_req).await {
             if cs_resp.result {
@@ -4170,6 +4177,7 @@ async fn transform_default_versionless_mismatch_to_changed<B: TerminologyBackend
         input_form: None,
         lenient_display_validation: None,
         default_value_set_versions: std::collections::HashMap::new(),
+        use_supplements: Vec::new(),
     };
     if let Ok(cs_resp) = CodeSystemOperations::validate_code(backend, ctx, cs_req).await {
         if cs_resp.result {
@@ -4238,6 +4246,7 @@ async fn apply_default_to_unknown_version_echo<B: TerminologyBackend>(
         input_form: None,
         lenient_display_validation: None,
         default_value_set_versions: std::collections::HashMap::new(),
+        use_supplements: Vec::new(),
     };
     if let Ok(cs_resp) = CodeSystemOperations::validate_code(backend, ctx, cs_req).await {
         if cs_resp.result {
@@ -4993,6 +5002,9 @@ pub(crate) struct InlineValueSet {
     tx_resources: Vec<Value>,
     /// The `default-valueset-version` pins of the request.
     default_value_set_versions: Vec<(String, String)>,
+    /// The supplements the request asks for (`useSupplement`): compose
+    /// filters read their property values.
+    use_supplements: Vec<String>,
     expansion: tokio::sync::OnceCell<Result<InlineExpansion, HtsError>>,
 }
 
@@ -5077,6 +5089,7 @@ impl InlineValueSet {
             mimetypes_url,
             tx_resources: Vec::new(),
             default_value_set_versions: Vec::new(),
+            use_supplements: Vec::new(),
             expansion: tokio::sync::OnceCell::new(),
         }
     }
@@ -5091,6 +5104,7 @@ impl InlineValueSet {
                 params,
                 "default-valueset-version",
             ),
+            use_supplements: super::supplements::requested(params),
             ..Self::new(resource)
         }
     }
@@ -5163,6 +5177,7 @@ impl InlineValueSet {
                     force_system_versions: HashMap::new(),
                     system_version_defaults: HashMap::new(),
                     default_value_set_versions: HashMap::new(),
+                    use_supplements: self.use_supplements.clone(),
                 };
                 match ValueSetOperations::expand(state.backend(), ctx, request).await {
                     Ok(response) => Ok(Ok(InlineExpansion::new(response.contains))),
@@ -5323,6 +5338,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 }),
                 lenient_display_validation: None,
                 default_value_set_versions: std::collections::HashMap::new(),
+                use_supplements: super::supplements::requested(params),
             };
             if let Some(resp) = crate::bcp13::validate_mimetypes_code(url, &req) {
                 if resp.result {
@@ -5364,6 +5380,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 input_form: None,
                 lenient_display_validation: None,
                 default_value_set_versions: std::collections::HashMap::new(),
+                use_supplements: super::supplements::requested(params),
             };
             if let Some(resp) = crate::bcp13::validate_mimetypes_code(url, &req) {
                 let value = build_validate_response_async(
@@ -5438,6 +5455,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                     input_form: None,
                     lenient_display_validation: None,
                     default_value_set_versions: std::collections::HashMap::new(),
+                    use_supplements: Vec::new(),
                 };
                 let stored = CodeSystemOperations::validate_code(state.backend(), &ctx, asked)
                     .await
@@ -5506,6 +5524,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 }),
                 lenient_display_validation: None,
                 default_value_set_versions: std::collections::HashMap::new(),
+                use_supplements: Vec::new(),
             };
             // A stored expansion can hold codes of a code system this server
             // does not have: the code is in the value set all the same, and
@@ -5745,6 +5764,7 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 })
                 .and_then(|p| p.get("valueBoolean").and_then(|v| v.as_bool())),
             default_value_set_versions: std::collections::HashMap::new(),
+            use_supplements: Vec::new(),
         };
         if let Ok(cs_resp) =
             CodeSystemOperations::validate_code(state.backend(), &ctx, cs_req).await
@@ -6479,6 +6499,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
             input_form: Some("code".into()),
             lenient_display_validation: lenient_display,
             default_value_set_versions: default_value_set_versions.clone(),
+            use_supplements: super::supplements::requested(&params),
         };
         let mut resp = ValueSetOperations::validate_code(state.backend(), &ctx, req)
             .await
@@ -6825,6 +6846,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
             input_form: Some("coding".into()),
             lenient_display_validation: lenient_display,
             default_value_set_versions: default_value_set_versions.clone(),
+            use_supplements: super::supplements::requested(&params),
         };
         let mut resp = ValueSetOperations::validate_code(state.backend(), &ctx, req)
             .await
@@ -7213,6 +7235,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 input_form: Some("codeableConcept".into()),
                 lenient_display_validation: lenient_display,
                 default_value_set_versions: default_value_set_versions.clone(),
+                use_supplements: super::supplements::requested(&params),
             };
             let mut resp = ValueSetOperations::validate_code(state.backend(), &ctx, req)
                 .await
@@ -7487,6 +7510,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                         input_form: None,
                         lenient_display_validation: None,
                         default_value_set_versions: std::collections::HashMap::new(),
+                        use_supplements: Vec::new(),
                     };
                     let code_in_cs =
                         CodeSystemOperations::validate_code(state.backend(), &ctx, req)
@@ -7543,6 +7567,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                                     input_form: Some("codeableConcept".into()),
                                     lenient_display_validation: None,
                                     default_value_set_versions: default_value_set_versions.clone(),
+                                    use_supplements: super::supplements::requested(&params),
                                 };
                                 // A failure to answer is not a finding.
                                 ValueSetOperations::validate_code(state.backend(), &ctx, req)
@@ -7937,6 +7962,7 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                     input_form: None,
                     lenient_display_validation: None,
                     default_value_set_versions: std::collections::HashMap::new(),
+                    use_supplements: Vec::new(),
                 };
                 CodeSystemOperations::validate_code(state.backend(), &ctx, req)
                     .await

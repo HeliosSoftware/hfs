@@ -287,6 +287,7 @@ pub(super) async fn unknown_codes<B: TerminologyBackend>(
                 input_form: None,
                 lenient_display_validation: None,
                 default_value_set_versions: HashMap::new(),
+                use_supplements: Vec::new(),
             };
             match CodeSystemOperations::validate_code(backend, ctx, request).await {
                 Ok(answer) if !answer.result && answer.caused_by_unknown_system.is_none() => {}

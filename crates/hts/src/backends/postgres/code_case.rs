@@ -402,11 +402,13 @@ pub(super) async fn written_in_another_case(
 /// stores in another case than written. Empty for a case sensitive one.
 pub(super) async fn system_spellings(
     client: &tokio_postgres::Client,
-    flags: &CaseFlags,
+    flags: Option<&CaseFlags>,
     system_id: &str,
     codes: &[&str],
 ) -> Result<HashMap<String, String>, HtsError> {
-    if codes.is_empty() || !is_case_insensitive(client, Some(flags), system_id).await {
+    if !codes.iter().any(|c| code_case::can_differ_by_case(c))
+        || !is_case_insensitive(client, flags, system_id).await
+    {
         return Ok(HashMap::new());
     }
     let stored = stored_codes_like(client, system_id, codes, true).await?;

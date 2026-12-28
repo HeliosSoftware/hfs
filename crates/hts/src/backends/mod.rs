@@ -43,6 +43,9 @@ pub(crate) mod known_properties;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub mod supplied;
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod supplement_filters;
+
 /// Take the "valid but is not active" rule violation out of a
 /// `ValueSet/$validate-code` answer.
 ///
@@ -331,6 +334,17 @@ pub(crate) fn cs_precedence_order_by(alias: &str) -> Cow<'static, str> {
 }
 
 fn build_cs_precedence_order_by(alias: &str) -> String {
+    cs_precedence_order_by_where(
+        alias,
+        &format!("EXISTS (SELECT 1 FROM concepts hc WHERE hc.system_id = {alias}.id)"),
+    )
+}
+
+/// [`cs_precedence_order_by`] with `has_concepts` as the SQL condition for
+/// tier 2, for a statement that can answer it in a better way for the rows it
+/// orders. It must hold for the same rows, or be the same for all rows of a
+/// URL that has only one.
+pub(crate) fn cs_precedence_order_by_where(alias: &str, has_concepts: &str) -> String {
     use crate::snomed_edition::{SNOMED_URL, default_edition, edition_uri};
     // `default_edition()` is a validated SCTID (digits only), so splicing it
     // into the SQL text is safe.
@@ -349,9 +363,7 @@ fn build_cs_precedence_order_by(alias: &str) -> String {
               WHEN 'example'     THEN 1 \
               WHEN 'not-present' THEN 2 \
               ELSE 1 END), \
-         (CASE WHEN EXISTS \
-             (SELECT 1 FROM concepts hc WHERE hc.system_id = {alias}.id) \
-             THEN 0 ELSE 1 END), \
+         (CASE WHEN {has_concepts} THEN 0 ELSE 1 END), \
          COALESCE({alias}.authority_rank, 0), \
          {other_edition}, \
          COALESCE({alias}.version, '') DESC, \
