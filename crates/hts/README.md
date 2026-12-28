@@ -462,7 +462,9 @@ parameter name or a scalar parameter value is longer than 8192 bytes; a number
 counts with every digit it is written with. This limit is fixed. It applies to
 POST bodies and query strings, and to the strings and numbers inside a
 `valueCoding`, `valueCodeableConcept` or `part`. Inline resources (`valueSet`,
-`tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a VCL implicit
+`tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead (`tx-resource`
+CodeSystems also by count, see
+[Code systems sent with a request](#code-systems-sent-with-a-request)), and a VCL implicit
 ValueSet `url` has its own limit (see
 [Expand a VCL expression](#expand-a-vcl-expression)).
 
@@ -741,9 +743,13 @@ by a `valueset-supplement` extension, it refuses the request.
 A `tx-resource` that travels with the request and is not named is ignored.
 A reference `url|version` selects that version; a reference without a version
 matches every stored version of the URL, so one refused version of a canonical
-refuses requests that do not pin another. HTS reads `tx-resource` ValueSets
-only, but it refuses a named `tx-resource` CodeSystem or ConceptMap all the
+refuses requests that do not pin another. HTS uses `tx-resource` ValueSets
+and CodeSystems (see
+[Code systems sent with a request](#code-systems-sent-with-a-request)); it
+does not read a `tx-resource` ConceptMap, but it refuses a named one all the
 same: answering from the stored copy would ignore what the client supplied.
+A `tx-resource` CodeSystem that a request reaches only through a stored
+ValueSet is refused as well.
 
 Storing is not use. `POST`, `PUT`, `POST /import`, `hts import` and the
 bootstrap sync accept these resources, and read, version read and search
@@ -1280,9 +1286,13 @@ is not added when the language only comes from the `Accept-Language` header.
 warning is added only when none of the listed languages has a display, and
 never when the list holds the wildcard `*`.
 
-Not supported: supplements passed in `tx-resource`, compose filters on a
-property that only a supplement defines, and `extension-codes` supplements
-(codes in a code system's reserved code space).
+A supplement sent with the request as `tx-resource` is used like a stored
+one: its displays, designations, properties and concept extensions (see
+[Code systems sent with a request](#code-systems-sent-with-a-request)).
+
+Not supported: compose filters on a property that only a supplement defines,
+and `extension-codes` supplements (codes in a code system's reserved code
+space).
 
 ### Code systems that are not case sensitive
 
@@ -1571,8 +1581,8 @@ both storage backends:
 
 `ValueSet/$validate-code` uses the same rule, and checks only what decides membership (not
 the language, designations, properties or supplements). The display and the inactive status
-come from the code system when the server has it, else from the stored expansion. A code
-system that the request supplies as a `tx-resource` is not reported as unknown.
+come from the code system when the server has it (stored, or supplied with the request as a
+`tx-resource`), else from the stored expansion.
 
 A ValueSet that imports such a value set (`compose.include[].valueSet`) is expanded from the
 imported stored expansions as a flat list, with `used-valueset` for each import: the codes
@@ -1595,8 +1605,99 @@ What one request reads and holds for this is bounded:
   100,000 codes together, each import counted once. Above that the request is refused as
   `too-costly`.
 
-A `CodeSystem` supplied as a `tx-resource` is not expanded from: a compose over a code system
-that is only supplied that way counts as one that cannot be used.
+A `CodeSystem` supplied as a `tx-resource` counts as one the server has: a compose over it can
+be used, and is expanded in place of the stored expansion (see
+[Code systems sent with a request](#code-systems-sent-with-a-request)).
+
+### Code systems sent with a request
+
+`TerminologyCapabilities` advertises `CodeSystemAsParameter`: a request may carry the code
+systems it wants used as `tx-resource` parameters, without storing them. `$expand`,
+`$validate-code` (CodeSystem and ValueSet), `$lookup`, `$subsumes` and
+`$batch-validate-code` use them, on SQLite and PostgreSQL alike, for value sets that are sent
+inline, sent as `tx-resource` or stored, and through the value sets those import. In a batch
+(`POST /`) each entry carries its own; in `$batch-validate-code` they are the `tx-resource`
+parameters of the batch, for all its validations.
+
+```bash
+curl -X POST http://localhost:8090/ValueSet/\$expand \
+  -H "Content-Type: application/fhir+json" \
+  -d '{"resourceType": "Parameters", "parameter": [
+        {"name": "valueSet", "resource": {"resourceType": "ValueSet", "status": "active",
+          "compose": {"include": [{"system": "http://example.org/cs"}]}}},
+        {"name": "tx-resource", "resource": {"resourceType": "CodeSystem",
+          "url": "http://example.org/cs", "version": "1.0.0", "content": "complete",
+          "concept": [{"code": "a", "display": "Alpha"}]}}]}'
+```
+
+What a reference resolves to — the store answers for what it holds, and the request adds to
+it:
+
+- A supplied code system whose url **and** version the server has stored is not used: the
+  stored one answers, as if it had not been sent, whether or not the two say the same. A
+  request cannot redefine stored content, and a client that sends what the server already
+  has gets the stored answers. (The tx-ecosystem IG lets a server reject a request that
+  redefines a url and version; HTS does not reject it, because clients routinely send
+  copies that differ only in representation.)
+- `url|version` is otherwise the supplied code system with that url and version.
+- `url` alone is the highest version the request supplies for that url and the server has
+  not stored (the first on a tie), else what the store resolves it to. A stored version
+  that is higher does not win over a version the request adds.
+- One url and version supplied twice must be the same content; a request that uses a code
+  system supplied twice with different content is refused (`400`).
+- A supplement is resolved the same way: the version `useSupplement` names if the request
+  supplies it, else the highest version supplied, and it is used unless the server has
+  stored that supplement url and version. A supplied supplement that is used stands in
+  for the stored versions of its url for the request; it is not merged with them.
+- An instance operation (`/CodeSystem/{id}/$lookup`, …) addresses the stored resource.
+
+Nothing is stored and nothing is remembered. The request is answered on response caches of
+its own, which are dropped with it, so an answer computed from a supplied resource is never
+served to another request, and a later request that supplies nothing gets exactly what it
+got before. Requests that supply no code system are not affected at all: they take the same
+path, run the same statements and use the same caches as before.
+
+A value set that mixes supplied and stored code systems is one expansion: the clauses on
+stored code systems are expanded by the database as a single value set (so a large stored
+code system is still paged there), the clauses on supplied code systems in memory, and
+`total`, `count` and `offset` cover both. The codes selected in memory before the first
+stored clause come first, then the stored part, then the rest. Codes of a stored code system
+that arrive through an imported value set which itself needs a supplied code system are
+listed flat in a hierarchical expansion.
+
+Limits, all fixed. A request that exceeds one is refused as `too-costly` (HTTP 422):
+
+| What | Limit |
+|---|---|
+| `tx-resource` CodeSystems (supplements included) in one request | 256 |
+| Concepts in all of them together, at any nesting level | 100,000 |
+| Concept properties in all of them together | 200,000 |
+| Concept designations in all of them together | 200,000 |
+| Concept visits spent answering from them (filters, hierarchy steps, codes listed) | 2,000,000 |
+| Reads of the store made on their behalf (which versions of a supplied url it holds, reading stored value sets, expanding the stored part) | 64 |
+
+The bytes are bounded by `HTS_MAX_BODY_SIZE`, the nesting depth of concepts by the JSON
+parser (127 levels of JSON, about 60 of concepts), and the size of an expansion by
+`HTS_MAX_EXPANSION_SIZE` as for stored code systems. No transitive closure is built for a
+supplied code system: `is-a`, `descendent-of`, `generalizes` and `$subsumes` walk its edges,
+each concept once.
+
+`ValueSet/$validate-code` of a code in a supplied code system is answered as it is for a
+value set sent inline (`valueSet`), also when the value set is stored: the value set is
+expanded for the request and the code looked for in the expansion. Codes of stored code
+systems keep the path they had. The inline path does not produce everything the path for
+stored value sets and stored code systems does: the checks of a coding's own `version`
+against the version the value set uses, `check-system-version`, and the second issue that
+says a code is not in its code system at all are missing or differ, and a value set that
+pins an inactive-code rule or a supplement is evaluated as the inline path evaluates it.
+Where an exact `$validate-code` answer matters, store the code system.
+
+Not supported for a supplied code system: `$translate` (a ConceptMap target is checked
+against stored code systems only), ECL `constraint` filters, SNOMED CT expressions, the
+cross-version designation fallback of `$lookup`, the `date` parameter, and a `codeSystem`
+parameter (only `tx-resource` is read). A compose filter with an operator the server does
+not evaluate for a supplied code system is refused, not silently empty. `$closure` keeps
+its own use of `tx-resource` (see [Concept Hierarchy](#concept-hierarchy)).
 
 ### Expand a VCL expression
 
