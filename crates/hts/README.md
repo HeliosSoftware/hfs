@@ -1292,8 +1292,73 @@ is not added when the language only comes from the `Accept-Language` header.
 warning is added only when none of the listed languages has a display, and
 never when the list holds the wildcard `*`.
 
-Not supported: supplements passed in `tx-resource`, and compose filters on a
-property that only a supplement defines.
+#### Compose filters on a supplement's properties
+
+A supplement can give concepts values for properties, including properties
+the code system itself does not have. A `compose.include.filter` (or
+`exclude.filter`) reads those values together with the code system's own when
+all of this holds:
+
+- The supplement declares the property (`CodeSystem.property`). Values of a
+  property the supplement does not declare are returned by `$lookup` but are
+  not read by filters.
+- The supplement is in use where the filter is evaluated: it is global, the
+  request names it with `useSupplement`, or the value set that holds the
+  filter, or a value set that imports that one, names it with
+  `valueset-supplement`. What a value set asks for applies to it and to the
+  value sets it imports, not to a value set that imports it.
+- The supplement applies to the version of the code system the clause uses.
+- The filter's `op` is `=`, `in`, `not-in`, `!=`, `exists` or `regex`, and the
+  property is not `concept`/`code` nor one with a built-in meaning (`status`,
+  `inactive`, `notSelectable`, `deprecated`...): those are read from the code
+  system alone.
+
+`=`, `in`, `exists` = `true` and `regex` then select a concept when the code
+system or a supplement has a matching value; `!=`, `not-in` and `exists` =
+`false` leave out a concept for which a supplement has one. `$expand` and
+`$validate-code` agree, on both backends.
+
+Cost: a server on which no stored supplement declares a property does none of
+this, and runs no extra statement beyond the one that finds that out.
+Otherwise the list of such supplements is read on the first value set request
+after terminology content is written, and kept in memory until the next write:
+one statement, plus one for each different code system supplemented by a
+supplement that states `caseSensitive`. A filter that reads supplements costs
+six to eight statements more than the same filter on a code system property
+(what the value sets on the way ask for, the supplement's codes, their
+spelling, the concepts, and the work the larger answer needs); a filter on any
+other property costs nothing more. The codes a supplement selects count
+towards `HTS_MAX_COMPOSE_ROWS` like the rows read from the code system.
+
+Bounds, the same on both stores (`too-costly`, 422, beyond them): the
+supplements may select at most 100,000 different codes for one filter; a
+`regex` filter matches every value the supplements have for the property, so
+there the bound is on the values read, 100,000, whatever number of them
+match. At most 4,096 supplements that declare properties are tracked (the
+rest are not read for filters; a warning is logged).
+
+Expansions the server keeps: an expansion that a supplement contributed to
+depends on who asked for the supplement, so it is never written to the
+database, and the persisted expansion of the value set is not read for it. On
+SQLite it is computed for each request (the in-process and persisted caches of
+expansions of inline value sets are not used for it either). On PostgreSQL the
+process keeps it in memory like any other expansion, under a key that holds
+the request's `useSupplement` and what an inline value set asks for itself, and
+answers later `$expand` requests from there until the next terminology write.
+Writing a supplement that declares properties drops every
+persisted expansion, so that an expansion computed before the supplement
+existed is not served afterwards (not when the supplement is stored exactly
+as it is written again, as on a periodic re-import or an identical `PUT`;
+`meta.versionId` and `meta.lastUpdated` are not compared); since no persisted
+expansion holds what a supplement contributed, changing or deleting one
+leaves nothing stale. Value
+sets whose filters read no supplement keep their stored expansions and fast
+paths.
+
+A code in a reserved code space (below) is never selected by a filter, on a
+supplement's property or on the code system's: it has no properties.
+
+Not supported: supplements passed in `tx-resource`.
 
 ### Reserved code spaces
 
@@ -1617,7 +1682,9 @@ declarations, on both storage backends:
 `exists` also works on any other property stored for the concepts.
 `ValueSet/$validate-code` applies the same rules. A deprecated code stays
 valid: the answer has a `DEPRECATED_CONCEPT_FOUND` warning and no `inactive`
-parameter, and `status` = `deprecated` when that is the concept's status as
+parameter (for a concept deprecated by its `structuredefinition-standards-status`
+extension and validated as a `coding`, the warning's `expression` is `Coding`,
+as for an inactive code), and `status` = `deprecated` when that is the concept's status as
 the expansion reports it (not when the concept states another status, or is
 inactive by its `inactive` flag as well).
 
@@ -1721,7 +1788,7 @@ curl -G http://localhost:8090/ValueSet/\$expand \
 These apply to any `compose`, whether it comes from VCL, an inline ValueSet or a stored one:
 
 - Evaluating one ValueSet may read at most `HTS_MAX_COMPOSE_ROWS` rows (default 3,000,000) across its `include`, `exclude` and referenced value sets; beyond that the answer is 422 `too-costly`, with or without `count`. The set read for each `filter` counts, not only what is left once all of them are combined, and a clause that matches nothing counts as one row.
-- A value set referenced several times in one evaluation is read, and counted, once. The rows its later uses add are held to the same number separately.
+- A value set referenced several times in one evaluation is read, and counted, once. The one exception: when a filter in it, or in a value set it imports, is on a property that a stored supplement declares, it is evaluated once for each different selection of such supplements asked for where it is referenced. The rows its later uses add are held to the same number separately.
 - `$validate-code` and `$batch-validate-code` may evaluate several value sets for one request. Together they may read 10 times `HTS_MAX_COMPOSE_ROWS`. A stored ValueSet that several of them use is loaded and counted once per request, as long as those kept for the request hold at most `HTS_MAX_COMPOSE_ROWS` rows together.
 - `$batch-validate-code` evaluates the ValueSet of the batch once for all the items that use it. When that is too costly, each of those items reports it (issue code `too-costly`); an item with a `url` or `valueSet` of its own is still answered, until the total above is spent.
 

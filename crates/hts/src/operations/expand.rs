@@ -2775,6 +2775,9 @@ async fn process_expand_inner<B: TerminologyBackend>(
         force_system_versions: force_system_versions.clone(),
         system_version_defaults,
         default_value_set_versions,
+        // The request's `useSupplement`s. Those the value set asks for are
+        // found by the backend, which reads the value sets it expands.
+        use_supplements: super::supplements::requested(&params),
     };
     // A value set that is in hand declares its `system-version` defaults
     // before it is expanded.

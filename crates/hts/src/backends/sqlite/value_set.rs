@@ -41,7 +41,7 @@ use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
@@ -59,6 +59,7 @@ use crate::backends::expansion_restriction::{
 use crate::backends::hierarchy::ConceptKey;
 use crate::backends::holds_a_code_in_two_versions;
 use crate::backends::sha256_hex;
+use crate::backends::supplement_filters::{self, SharedPropertySupplements};
 use crate::ecl;
 use crate::error::HtsError;
 use crate::traits::ValueSetOperations;
@@ -71,6 +72,7 @@ use crate::types::{
 use super::SqliteTerminologyBackend;
 use super::concept_index_cache::{CONCEPT_INDEX_CACHE_MAX_KEYS, ConceptIndexCache, now_ms};
 use super::schema::ensure_closure_usable;
+use super::supplement_filters as stored_supplements;
 use crate::backends::truncate_url_for_probe;
 
 // ─── Process-wide CodeSystem URL → (system_id, version) cache ───────────────
@@ -246,6 +248,23 @@ impl ImplicitConceptIndex {
     }
 }
 
+impl SqliteTerminologyBackend {
+    /// True when `req`, or the value set it carries, asks for a supplement
+    /// that declares properties. Also true when it asks for a supplement
+    /// and the list of those that declare properties is not loaded yet.
+    /// Reads no storage.
+    fn asks_for_property_supplement(&self, req: &ExpandRequest) -> bool {
+        let mut scope = supplement_filters::Scope::of_request(&req.use_supplements);
+        if let Some(value_set) = req.value_set.as_ref() {
+            scope.enter_resource(value_set);
+        }
+        scope.asks_for_any()
+            && self
+                .known_property_supplements()
+                .is_none_or(|catalog| !catalog.asked_in(&scope).is_empty())
+    }
+}
+
 #[async_trait]
 impl ValueSetOperations for SqliteTerminologyBackend {
     /// Expand a value set by URL, returning all contained codes.
@@ -287,6 +306,11 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         // its own key) or is skipped, so the request reaches the common
         // tail of this function, which restricts, then counts, then pages.
         let restriction = ExpansionRestriction::of(&req);
+        // A supplement that declares properties can change what a compose
+        // filter selects, and the in-memory indexes below are keyed by the
+        // compose alone. A request that asks for such a supplement, itself
+        // or with its value set, is answered from storage instead.
+        let asks_for_supplement = self.asks_for_property_supplement(&req);
         let probe_on = tracing::enabled!(target: "hts::probe", tracing::Level::DEBUG);
         let probe_url_short: String = if probe_on {
             req.url
@@ -377,6 +401,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         if let Some(ref vs) = req.value_set {
             if req.filter.is_none()
                 && req.hierarchical != Some(true)
+                && !asks_for_supplement
                 && !compose_value_has_multi_version_pins(&vs["compose"])
             {
                 let compose_cache_key = {
@@ -423,7 +448,11 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         // This eliminates pool contention for repeated EX08-style combined
         // property+text queries where only the text term changes between VUs.
         if let Some(ref vs) = req.value_set {
-            if req.filter.is_some() && req.hierarchical != Some(true) && !restriction.any() {
+            if req.filter.is_some()
+                && req.hierarchical != Some(true)
+                && !restriction.any()
+                && !asks_for_supplement
+            {
                 let prop_key = format!(
                     "prop-result:{}",
                     sha256_hex(vs["compose"].to_string().as_bytes())
@@ -610,7 +639,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                 // Build the inline-resolution context up front so every nested
                 // `compose.include[].valueSet[]` lookup can find `#contained`
                 // refs in the request body and `tx-resource` shadowed VS bodies.
-                let inline_ctx = InlineResolutionContext::new(
+                let mut inline_ctx = InlineResolutionContext::new(
                     Some(vs_resource),
                     &req.tx_resources,
                     &req.force_system_versions,
@@ -618,12 +647,27 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     &req.default_value_set_versions,
                     budget,
                 );
+                // The supplements whose property values the filters read:
+                // those the request and this value set ask for, and the
+                // global ones. When they change what the value set holds, it
+                // is computed by the general path and kept in no cache: the
+                // caches below are keyed by the compose alone.
+                inline_ctx.supplements = SupplementWalk::of_request(
+                    backend.property_supplements(&conn)?,
+                    &req.use_supplements,
+                );
+                if inline_ctx.supplements.catalog.is_some() {
+                    inline_ctx.supplements.scope.enter_resource(vs_resource);
+                }
+                let reads_supplements =
+                    inline_ctx.supplements.bypasses_caches(&conn, compose)?;
                 // `expand_inline_filtered` reads neither `exclude`, nor
                 // `include[].valueSet`, nor `contained`; composes that use them
                 // go through the general path and the text filter is applied
                 // afterwards over the full result.
                 let text_filter_fast = !compose_needs_general_path(compose)
                     && inline_ctx.request.contained_count == 0
+                    && !reads_supplements
                     && !lists_codes_of_a_reserving_code_system(&backend, &conn, compose)?;
                 let codes = if let Some(filter) = req.filter.as_deref().filter(|_| text_filter_fast)
                 {
@@ -657,6 +701,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     // written to it (see the hot path above).
                     let versionless_cache_ok = !compose_value_has_multi_version_pins(compose);
                     let exists_in_cache: bool = versionless_cache_ok
+                        && !reads_supplements
                         && conn
                             .query_row(
                                 "SELECT EXISTS(\
@@ -751,6 +796,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             .filter(|&c| c > 0)
                             .filter(|_| req.filter.is_none() && req.hierarchical != Some(true))
                             .filter(|_| !restriction.any())
+                            .filter(|_| !reads_supplements)
                         {
                             let bfs_offset = req.offset.unwrap_or(0) as usize;
 
@@ -828,6 +874,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         // would not encode those supplemental resources and a
                         // later request without them could hit the wrong row.
                         let safe_to_cache = versionless_cache_ok
+                            && !reads_supplements
+                            && !inline_ctx.supplements.applied()
                             && !holds_a_code_in_two_versions(&codes)
                             && warnings.is_empty()
                             && inline_ctx.request.contained_count == 0
@@ -976,7 +1024,24 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         // same code) and recompute inline.
                         let multi_version =
                             compose_has_multi_version_pins(compose_json.as_deref());
-                        let cached = if multi_version {
+                        // The supplements whose property values the filters
+                        // read: the request's, this value set's, and the
+                        // global ones. See the inline path above.
+                        let mut supplements = SupplementWalk::of_request(
+                            backend.property_supplements(&conn)?,
+                            &req.use_supplements,
+                        );
+                        let reads_supplements = supplements.catalog.is_some() && {
+                            supplements.scope.enter_stored(&vs_id);
+                            match compose_json
+                                .as_deref()
+                                .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                            {
+                                Some(compose) => supplements.bypasses_caches(&conn, &compose)?,
+                                None => false,
+                            }
+                        };
+                        let cached = if multi_version || reads_supplements {
                             Vec::new()
                         } else {
                             fetch_cache(&conn, &vs_id)?
@@ -996,8 +1061,9 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             // compose_page_fast now supports text filters by matching against
                             // compose-embedded display names — no DB lookup or full expansion
                             // needed even for filtered requests.
-                            if let Some(count) =
-                                req.count.filter(|&c| c > 0 && !restriction.any())
+                            if let Some(count) = req
+                                .count
+                                .filter(|&c| c > 0 && !restriction.any() && !reads_supplements)
                             {
                                 let page_offset = req.offset.unwrap_or(0) as usize;
                                 if let Some((page, total)) = compose_page_fast(
@@ -1024,7 +1090,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                     if let Some(mut compose) =
                                         serde_json::from_str::<serde_json::Value>(compose_str)
                                             .ok()
-                                            .filter(|c| !compose_needs_general_path(c))
+                                            .filter(|c| {
+                                                !reads_supplements
+                                                    && !compose_needs_general_path(c)
+                                            })
                                             // A failed read declines too: the
                                             // general path reports it.
                                             .filter(|c| {
@@ -1065,6 +1134,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                             &req.force_system_versions,
                                             &req.system_version_defaults,
                                             &req.default_value_set_versions,
+                                            &supplements,
                                             &budget,
                                         )?
                                     }
@@ -1077,6 +1147,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                         &req.force_system_versions,
                                         &req.system_version_defaults,
                                         &req.default_value_set_versions,
+                                        &supplements,
                                         &budget,
                                     )?
                                 }
@@ -1089,6 +1160,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                     &req.force_system_versions,
                                     &req.system_version_defaults,
                                     &req.default_value_set_versions,
+                                    &supplements,
                                     &budget,
                                 )?
                             };
@@ -1104,6 +1176,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 && req.system_version_defaults.is_empty()
                                 && req.default_value_set_versions.is_empty()
                                 && !multi_version
+                                && !reads_supplements
+                                && !supplements.applied()
                                 && !holds_a_code_in_two_versions(&codes)
                             {
                                 populate_cache(&conn, &vs_id, &codes)?;
@@ -1126,6 +1200,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 &req.force_system_versions,
                                 &req.system_version_defaults,
                                 &req.default_value_set_versions,
+                                &supplements,
                                 &budget,
                             )?
                         } else {
@@ -1483,7 +1558,10 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         // rare on the hot path.
         let cache_key: Option<String> = if req.default_value_set_versions.is_empty() {
             Some(format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                // What the request asks for with `useSupplement`: the
+                // supplements' property values decide what a filter selects.
+                req.use_supplements.join(" "),
                 req.selected_value_set_id.as_deref().unwrap_or(""),
                 url,
                 req.value_set_version.as_deref().unwrap_or(""),
@@ -1593,11 +1671,17 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             }
                         }
                         let saved = compose_json.clone();
-                        let stored_key = stored_expansion_key(
+                        // The supplements the request asks for decide what
+                        // a filter on a supplement's property selects.
+                        let mut stored_key = stored_expansion_key(
                             generation,
                             &vs_id,
                             &req.default_value_set_versions,
                         );
+                        for asked in &req.use_supplements {
+                            stored_key.push('\u{0}');
+                            stored_key.push_str(asked);
+                        }
                         let codes = if let Some(codes) = budget.stored(&stored_key) {
                             codes
                         } else {
@@ -1609,7 +1693,24 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                         // half the expansion. Recomputing inline is cheap for
                         // these (small) ValueSets.
                         let multi_version = compose_has_multi_version_pins(compose_json.as_deref());
-                        let cached = if multi_version {
+                        // The supplements whose property values the filters
+                        // read, as `expand` has them: a value set whose
+                        // codes they change is computed, and is not kept.
+                        let mut supplements = SupplementWalk::of_request(
+                            backend.property_supplements(&conn)?,
+                            &req.use_supplements,
+                        );
+                        let reads_supplements = supplements.catalog.is_some() && {
+                            supplements.scope.enter_stored(&vs_id);
+                            match compose_json
+                                .as_deref()
+                                .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                            {
+                                Some(compose) => supplements.bypasses_caches(&conn, &compose)?,
+                                None => false,
+                            }
+                        };
+                        let cached = if multi_version || reads_supplements {
                             Vec::new()
                         } else {
                             fetch_cache(&conn, &vs_id)?
@@ -1639,6 +1740,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                                 &conn,
                                 compose_json.as_deref(),
                                 &req.default_value_set_versions,
+                                &supplements,
                                 &budget,
                             ) {
                                 Ok(found) => found,
@@ -1653,6 +1755,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                             // not the whole set: it is not kept.
                             if !has_vs_pin
                                 && !multi_version
+                                && !reads_supplements
+                                && !supplements.applied()
                                 && unknown.is_empty()
                                 && !holds_a_code_in_two_versions(&codes)
                             {
@@ -3913,6 +4017,162 @@ struct InlineResolutionContext<'a> {
     /// Rows read so far and references resolved so far. Clones of the
     /// context share both.
     budget: RowBudget,
+    /// The supplements whose property values the filters read.
+    supplements: SupplementWalk,
+}
+
+/// What a walk down the references knows about the supplements whose
+/// property values compose filters read; see
+/// [`crate::backends::supplement_filters`].
+///
+/// Cloned for every nested reference with the rest of the context: `scope`
+/// then gains what the value set entered asks for, and the rest is shared.
+#[derive(Default, Clone)]
+struct SupplementWalk {
+    /// The stored supplements that declare properties; `None` when there
+    /// are none, and then filters are evaluated as if supplements did not
+    /// exist.
+    catalog: Option<SharedPropertySupplements>,
+    scope: supplement_filters::Scope,
+    /// What stored value sets ask for, by storage id, once read.
+    asked_by: Rc<RefCell<HashMap<String, Vec<String>>>>,
+    /// Set once a filter was evaluated over a supplement. The codes then
+    /// depend on that supplement and on who asked for it, so they are not
+    /// kept in a cache that is keyed by the value set alone.
+    applied: Rc<Cell<bool>>,
+}
+
+impl SupplementWalk {
+    /// For a request that asks for `use_supplements` (`useSupplement`).
+    fn of_request(catalog: SharedPropertySupplements, use_supplements: &[String]) -> Self {
+        Self {
+            catalog: (!catalog.is_empty()).then_some(catalog),
+            scope: supplement_filters::Scope::of_request(use_supplements),
+            ..Default::default()
+        }
+    }
+
+    /// True when the request, or a value set entered so far whose resource
+    /// was at hand, asks for a supplement that declares properties.
+    fn asked(&self) -> bool {
+        self.catalog
+            .as_deref()
+            .is_some_and(|catalog| !catalog.asked_in(&self.scope).is_empty())
+    }
+
+    /// The supplements asked for where the walk is, when `needed` (an empty
+    /// set otherwise, and then nothing is read).
+    fn asked_here(
+        &self,
+        conn: &Connection,
+        needed: bool,
+    ) -> Result<supplement_filters::SupplementSet, HtsError> {
+        let Some(catalog) = self.catalog.as_deref().filter(|_| needed) else {
+            return Ok(Default::default());
+        };
+        let mut here = self.clone();
+        here.settle(conn)?;
+        Ok(catalog.asked_in(&here.scope))
+    }
+
+    /// True once a filter was evaluated over a supplement.
+    fn applied(&self) -> bool {
+        self.applied.get()
+    }
+
+    /// Read what the stored value sets entered so far ask for: one
+    /// statement for those not read before in this request.
+    fn settle(&mut self, conn: &Connection) -> Result<(), HtsError> {
+        if self.scope.unread().is_empty() {
+            return Ok(());
+        }
+        let mut asked_by = self.asked_by.borrow_mut();
+        let missing: Vec<String> = self
+            .scope
+            .unread()
+            .iter()
+            .filter(|id| !asked_by.contains_key(*id))
+            .cloned()
+            .collect();
+        let mut read = stored_supplements::asked_by_value_sets(conn, &missing)?;
+        for id in missing {
+            let asked = read.remove(&id).unwrap_or_default();
+            asked_by.insert(id, asked);
+        }
+        let asked: Vec<String> = self
+            .scope
+            .unread()
+            .iter()
+            .filter_map(|id| asked_by.get(id))
+            .flatten()
+            .cloned()
+            .collect();
+        drop(asked_by);
+        self.scope.read(asked.iter().map(String::as_str));
+        Ok(())
+    }
+
+    /// Mark the filters of `compose` that read supplements in scope (and
+    /// remove marks that arrived with it). True when one was marked. `budget`
+    /// learns which supplements the filters would read if asked for.
+    fn mark(
+        &mut self,
+        conn: &Connection,
+        compose: &mut serde_json::Value,
+        budget: &RowBudget,
+    ) -> Result<bool, HtsError> {
+        let Some(catalog) = self.catalog.clone() else {
+            supplement_filters::unmark(compose);
+            return Ok(false);
+        };
+        if !catalog.has_candidates(compose) {
+            supplement_filters::unmark(compose);
+            return Ok(false);
+        }
+        budget.note_supplements(&catalog.read_if_asked(compose));
+        self.settle(conn)?;
+        let marked = supplement_filters::mark(compose, &catalog, &self.scope);
+        if marked {
+            self.applied.set(true);
+        }
+        Ok(marked)
+    }
+
+    /// Whether the codes of the value set a request names depend on
+    /// supplements in a way its caches do not record, so that it has to be
+    /// computed, and by the general path: one of its own filters reads a
+    /// supplement, or it imports value sets while a supplement that declares
+    /// properties is asked for (the request's apply to the imports too).
+    ///
+    /// Reads nothing when no stored supplement declares a property.
+    fn bypasses_caches(
+        &mut self,
+        conn: &Connection,
+        compose: &serde_json::Value,
+    ) -> Result<bool, HtsError> {
+        let Some(catalog) = self.catalog.clone() else {
+            return Ok(false);
+        };
+        if catalog.has_candidates(compose) {
+            self.settle(conn)?;
+            let mut probe = compose.clone();
+            if supplement_filters::mark(&mut probe, &catalog, &self.scope) {
+                return Ok(true);
+            }
+        }
+        Ok(self.asked() && compose_has_imports(compose))
+    }
+}
+
+/// True when a clause of `compose` refers to another value set.
+fn compose_has_imports(compose: &serde_json::Value) -> bool {
+    ["include", "exclude"].iter().any(|key| {
+        compose[*key].as_array().is_some_and(|clauses| {
+            clauses
+                .iter()
+                .any(|clause| clause["valueSet"].as_array().is_some_and(|a| !a.is_empty()))
+        })
+    })
 }
 
 impl<'a> InlineResolutionContext<'a> {
@@ -3946,6 +4206,7 @@ impl<'a> InlineResolutionContext<'a> {
             chain: Vec::new(),
             unknown_cs_versions: None,
             budget,
+            supplements: SupplementWalk::default(),
         }
     }
 
@@ -3965,9 +4226,18 @@ impl<'a> InlineResolutionContext<'a> {
     /// no exact match is found, return `None` so the caller falls through
     /// to the DB-backed `resolve_value_set_versioned` path.
     fn lookup_compose(&self, ref_str: &str) -> Option<String> {
+        self.lookup_value_set(ref_str)?
+            .get("compose")
+            .map(|c| c.to_string())
+    }
+
+    /// The value set a `valueSet[]` entry names, when the request carries
+    /// it: `#fragment` refs search the inline body's `contained[]`;
+    /// canonical URLs check `tx_resources`, as [`Self::lookup_compose`]
+    /// describes.
+    fn lookup_value_set(&self, ref_str: &str) -> Option<&'a serde_json::Value> {
         if let Some(id) = ref_str.strip_prefix('#') {
-            let value_set = self.request.contained.get(id)?;
-            return value_set.get("compose").map(|c| c.to_string());
+            return self.request.contained.get(id).copied();
         }
         // Non-fragment refs may carry a `|version` pin.  Compute the
         // effective desired version: explicit pipe pin > request-level
@@ -3983,10 +4253,7 @@ impl<'a> InlineResolutionContext<'a> {
                 .map(|s| s.as_str())
         });
 
-        self.request
-            .tx_value_sets
-            .get(bare, effective_version)
-            .and_then(|r| r.get("compose").map(|c| c.to_string()))
+        self.request.tx_value_sets.get(bare, effective_version)
     }
 }
 
@@ -4031,9 +4298,10 @@ fn compute_expansion_with_versions(
     force: &std::collections::HashMap<String, String>,
     defaults: &std::collections::HashMap<String, String>,
     default_vs_versions: &std::collections::HashMap<String, String>,
+    supplements: &SupplementWalk,
     budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
-    let ctx = InlineResolutionContext::new(
+    let mut ctx = InlineResolutionContext::new(
         None,
         &[],
         force,
@@ -4041,6 +4309,7 @@ fn compute_expansion_with_versions(
         default_vs_versions,
         budget.clone(),
     );
+    ctx.supplements = supplements.clone();
     compute_expansion_with_ctx(backend, conn, compose_json, warnings, &ctx)
 }
 
@@ -4053,12 +4322,14 @@ fn compute_expansion_for_validation(
     conn: &Connection,
     compose_json: Option<&str>,
     default_vs_versions: &std::collections::HashMap<String, String>,
+    supplements: &SupplementWalk,
     budget: &RowBudget,
 ) -> Result<(Vec<ExpansionContains>, Vec<String>), HtsError> {
     let none = std::collections::HashMap::new();
     let unknown = Rc::new(RefCell::new(Vec::new()));
     let mut ctx =
         InlineResolutionContext::new(None, &[], &none, &none, default_vs_versions, budget.clone());
+    ctx.supplements = supplements.clone();
     ctx.unknown_cs_versions = Some(Rc::clone(&unknown));
     let codes = compute_expansion_with_ctx(backend, conn, compose_json, &mut vec![], &ctx)?;
     let unknown = unknown.take();
@@ -4123,12 +4394,27 @@ fn expand_clause_refs<'r>(
         .filter(|r| seen.insert(*r));
     let missing: HashSet<&str> = missing.into_iter().collect();
     for (ref_url, expansion) in references.zip(&expansions) {
-        if !missing.contains(ref_url) && ctx.budget.reuse_reference(ref_url, depth)?.is_none() {
+        if !missing.contains(ref_url) && reuse_vs_reference(conn, ref_url, depth, ctx)?.is_none() {
             // `ctx.budget` keeps no expansion that gave a warning.
             ctx.budget.charge(expansion.codes.len())?;
         }
     }
     Ok(expansions)
+}
+
+/// The expansion of the reference `ref_url` when this evaluation has resolved
+/// it before, where the supplements that matter to it were asked for alike.
+/// What the value sets on the way ask for is read only when a filter below
+/// the reference could read a supplement.
+fn reuse_vs_reference(
+    conn: &Connection,
+    ref_url: &str,
+    depth: u8,
+    ctx: &InlineResolutionContext<'_>,
+) -> Result<Option<Arc<Vec<ExpansionContains>>>, HtsError> {
+    let needed = ctx.budget.reuse_depends_on_supplements(ref_url);
+    let asked = ctx.supplements.asked_here(conn, needed)?;
+    ctx.budget.reuse_reference(ref_url, depth, &asked)
 }
 
 /// Resolve a single `compose.include[].valueSet[]` reference to a flat code
@@ -4159,7 +4445,7 @@ fn expand_vs_reference(
         return Err(HtsError::circular_reference(&chain));
     }
 
-    if let Some(known) = ctx.budget.reuse_reference(ref_url, depth)? {
+    if let Some(known) = reuse_vs_reference(conn, ref_url, depth, ctx)? {
         ctx.work.borrow_mut().charge_codes(known.len())?;
         return Ok(known);
     }
@@ -4172,8 +4458,11 @@ fn expand_vs_reference(
         ctx.budget.charge(0)?;
     }
     let complete = warnings.len() == warnings_before;
+    let asked = ctx
+        .supplements
+        .asked_here(conn, ctx.budget.consulted_supplements())?;
     ctx.budget
-        .keep_reference(ref_url, depth, outer, &codes, complete);
+        .keep_reference(ref_url, depth, outer, &codes, complete, &asked);
     Ok(codes)
 }
 
@@ -4193,6 +4482,13 @@ fn resolve_vs_reference(
     child_ctx.chain.push(ref_shared);
 
     if let Some(compose_str) = ctx.lookup_compose(ref_url) {
+        // What the value set asks for applies to it and to what it imports.
+        if let Some(value_set) = ctx
+            .lookup_value_set(ref_url)
+            .filter(|_| ctx.supplements.catalog.is_some())
+        {
+            child_ctx.supplements.scope.enter_resource(value_set);
+        }
         return compute_expansion_depth_inner(
             backend,
             conn,
@@ -4231,10 +4527,27 @@ fn resolve_vs_reference(
     match resolve_value_set_versioned(conn, bare_url, effective_version.as_deref(), None) {
         Ok((ref_vs_id, ref_compose)) => {
             let cached = fetch_cache(conn, &ref_vs_id)?;
-            if !cached.is_empty() {
+            // The stored expansion is that of the value set on its own. Here
+            // a supplement asked for further up applies to it as well, so
+            // while one that declares properties is asked for, the codes
+            // are computed.
+            let asked_above = !cached.is_empty() && child_ctx.supplements.catalog.is_some() && {
+                child_ctx.supplements.settle(conn)?;
+                child_ctx.supplements.asked()
+            };
+            if !cached.is_empty() && !asked_above {
+                // It does not say whether a filter would read a supplement
+                // that is asked for elsewhere, so it is only reused where
+                // none is asked for, like here.
+                if let Some(catalog) = child_ctx.supplements.catalog.as_deref() {
+                    ctx.budget.note_supplements(&catalog.all());
+                }
                 ctx.budget.charge(cached.len())?;
                 ctx.work.borrow_mut().charge_codes(cached.len())?;
                 return Ok(cached);
+            }
+            if child_ctx.supplements.catalog.is_some() {
+                child_ctx.supplements.scope.enter_stored(&ref_vs_id);
             }
             // Recurse with the child context so further refs inside the
             // referenced ValueSet still see contained / tx-resource shadows.
@@ -4298,6 +4611,13 @@ fn compute_expansion_depth_inner(
     if let Some(respelled) = respelled_compose(conn, &compose)? {
         compose = respelled;
     }
+
+    // Filters on a property that a supplement in use declares are marked:
+    // `apply_compose_filters` evaluates those over the code system and the
+    // supplement. With no such supplement this reads nothing.
+    ctx.supplements
+        .clone()
+        .mark(conn, &mut compose, &ctx.budget)?;
 
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
@@ -4939,6 +5259,68 @@ fn build_exclude_sets(
 /// set each time a filter tests it. Once the intersection is empty the
 /// remaining filters read nothing; an invalid one is still reported.
 fn apply_compose_filters(
+    conn: &Connection,
+    system_url: &str,
+    system_id: &str,
+    inc: &serde_json::Value,
+    text_filter: Option<&str>,
+    budget: &RowBudget,
+) -> Result<Option<Vec<ExpansionContains>>, HtsError> {
+    let Some((rest, marked)) = supplement_filters::split_marked(inc) else {
+        return apply_code_system_filters(conn, system_url, system_id, inc, text_filter, budget);
+    };
+    // The filters that read supplements are evaluated one by one: what the
+    // code system selects for the filter, by the statements every filter
+    // uses, with the codes the supplements select added to it (or, for a
+    // filter that selects what does not match, taken out of it). The clause
+    // selects the codes that pass all of its filters.
+    let mut result: Option<Vec<ExpansionContains>> = match rest {
+        Some(rest) => {
+            apply_code_system_filters(conn, system_url, system_id, &rest, text_filter, budget)?
+        }
+        None => None,
+    };
+    for filter in &marked {
+        let alone = supplement_filters::clause_with_filter(inc, &filter.filter);
+        let mut selected =
+            apply_code_system_filters(conn, system_url, system_id, &alone, None, budget)?
+                .unwrap_or_default();
+        // An `exists` filter with a value that is no boolean was refused
+        // just above, so every filter here has a test.
+        if let Some((test, negated)) = filter.test() {
+            let by_supplements =
+                stored_supplements::supplement_codes(conn, system_id, filter, &test)?;
+            // Rows read for the filter, like those of the code system.
+            budget.charge(by_supplements.len())?;
+            if negated {
+                selected.retain(|c| !by_supplements.contains(&c.code));
+            } else {
+                let have: HashSet<&str> = selected.iter().map(|c| c.code.as_str()).collect();
+                let mut missing: Vec<&str> = by_supplements
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|code| !have.contains(code))
+                    .collect();
+                missing.sort_unstable();
+                let added = stored_supplements::concepts(conn, system_url, system_id, &missing)?;
+                selected.extend(added);
+            }
+        }
+        result = Some(match result {
+            Some(mut previous) => {
+                let keep: HashSet<&str> = selected.iter().map(|c| c.code.as_str()).collect();
+                previous.retain(|c| keep.contains(c.code.as_str()));
+                previous
+            }
+            None => selected,
+        });
+    }
+    Ok(result)
+}
+
+/// [`apply_compose_filters`] for a clause none of whose filters reads a
+/// supplement: the filters are evaluated over the code system alone.
+fn apply_code_system_filters(
     conn: &Connection,
     system_url: &str,
     system_id: &str,
@@ -5682,12 +6064,14 @@ fn is_property_only_include(inc: &serde_json::Value) -> bool {
     };
     // A filter on a built-in property is not a comparison of stored values
     // (see `backends::known_properties`), so it takes the general path.
+    // Nor is one that reads supplements (`backends::supplement_filters`).
     !filters.is_empty()
         && filters.iter().all(|f| {
             let property = f["property"].as_str().unwrap_or("");
             f["op"].as_str().unwrap_or("") == "="
                 && property != "constraint"
                 && !known_properties::filter_needs_declarations(property)
+                && f.get(supplement_filters::mark_key()).is_none()
         })
 }
 

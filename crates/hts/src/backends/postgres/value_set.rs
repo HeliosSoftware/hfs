@@ -34,7 +34,9 @@ use crate::types::{
 use super::code_system::build_synthetic_resource;
 use super::compact_expansion::CompactExpansion;
 use super::schema::ensure_closure_usable;
+use super::supplement_filters::{self as stored_supplements, SupplementWalk};
 use super::{PostgresTerminologyBackend, error_chain};
+use crate::backends::supplement_filters;
 use crate::slots::RequestSlots;
 
 // ── Iter 7k+: process-global cache for the closure COUNT(*) query ──────────
@@ -497,6 +499,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 // during a 30s vu=50 run, and a cold miss on SNOMED is heavy.
                 let compute = async {
                     let compose = build_implicit_compose_value(&cs_url, &pattern).to_string();
+                    // An implicit value set has no property filter.
                     compute_expansion(
                         &client,
                         Some(&compose),
@@ -504,6 +507,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         &req.system_version_defaults,
                         &req.default_value_set_versions,
                         load_limit,
+                        &mut SupplementWalk::default(),
                         budget,
                     )
                     .await
@@ -586,8 +590,30 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         // ID. Request version overrides must neither read its
                         // unpinned result nor replace it with a pinned result.
                         let has_vs_pin = !req.default_value_set_versions.is_empty();
+                        // The supplements whose property values the filters
+                        // read: the request's, this value set's, and the
+                        // global ones. When they change what the value set
+                        // holds, the stored expansion (keyed by the value
+                        // set alone) is neither read nor written.
+                        let mut supplements = SupplementWalk::of_request(
+                            self.property_supplements(&client).await?,
+                            &req.use_supplements,
+                        );
+                        let mut reads_supplements = false;
+                        if supplements.active() {
+                            supplements.scope.enter_stored(&vs_id);
+                            if let Some(compose) = compose_json
+                                .as_deref()
+                                .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                            {
+                                reads_supplements = supplements
+                                    .bypasses_stored_expansion(&client, &compose)
+                                    .await?;
+                            }
+                        }
                         let bypass_persistent_cache = multi_version
                             || has_vs_pin
+                            || reads_supplements
                             || !req.force_system_versions.is_empty()
                             || !req.system_version_defaults.is_empty();
 
@@ -612,6 +638,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 &req.system_version_defaults,
                                 &req.default_value_set_versions,
                                 load_limit,
+                                &mut supplements,
                                 budget,
                             )
                             .await?;
@@ -623,6 +650,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                     .is_ok();
                             if within_cap
                                 && !bypass_persistent_cache
+                                && !supplements.applied()
                                 && !holds_a_code_in_two_versions(&codes)
                             {
                                 populate_cache(client, &vs_id, &codes).await?;
@@ -656,6 +684,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             &req.system_version_defaults,
                             &req.default_value_set_versions,
                             load_limit,
+                            &mut SupplementWalk::default(),
                             budget,
                         )
                         .await?;
@@ -863,6 +892,15 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 // Shared by compose + version pins — EX02/05/06/07/08 POST
                 // identical inline composes per pool entry. `tx-resource`
                 // fixtures can change what the compose resolves to.
+                // The supplements whose property values the filters read:
+                // the request's, this value set's, and the global ones.
+                let mut supplements = SupplementWalk::of_request(
+                    self.property_supplements(&client).await?,
+                    &req.use_supplements,
+                );
+                if supplements.active() {
+                    supplements.scope.enter_resource(vs);
+                }
                 let compute = async {
                     compute_expansion_with_contained(
                         &client,
@@ -873,6 +911,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         &contained_vec,
                         &req.tx_resources,
                         load_limit,
+                        &mut supplements,
                         budget,
                     )
                     .await
@@ -1121,8 +1160,14 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                     }
                     let saved = compose_json.clone();
                     let budget = &RowBudget::new(self.max_compose_rows);
-                    let stored_key =
+                    // The supplements the request asks for decide what a
+                    // filter on a supplement's property selects.
+                    let mut stored_key =
                         stored_expansion_key(generation, &vs_id, &req.default_value_set_versions);
+                    for asked in &req.use_supplements {
+                        stored_key.push('\u{0}');
+                        stored_key.push_str(asked);
+                    }
                     let codes = if let Some(codes) = budget.stored(&stored_key) {
                         codes
                     } else {
@@ -1137,7 +1182,26 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         // refs (latest version), which would diverge from the
                         // pinned version's content. Mirrors sqlite/value_set.rs:1318-1324.
                         let has_vs_pin = !req.default_value_set_versions.is_empty();
-                        let cached = if multi_version || has_vs_pin {
+                        // The supplements whose property values the filters
+                        // read, as `expand` has them: a value set whose codes
+                        // they change is computed, and is not kept.
+                        let mut supplements = SupplementWalk::of_request(
+                            self.property_supplements(&client).await?,
+                            &req.use_supplements,
+                        );
+                        let mut reads_supplements = false;
+                        if supplements.active() {
+                            supplements.scope.enter_stored(&vs_id);
+                            if let Some(compose) = compose_json
+                                .as_deref()
+                                .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                            {
+                                reads_supplements = supplements
+                                    .bypasses_stored_expansion(&client, &compose)
+                                    .await?;
+                            }
+                        }
+                        let cached = if multi_version || has_vs_pin || reads_supplements {
                             Vec::new()
                         } else {
                             fetch_cache(&client, &vs_id).await?
@@ -1190,6 +1254,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                                 compose_json.as_deref(),
                                 &req.default_value_set_versions,
                                 self.load_limit(None),
+                                &mut supplements,
                                 budget,
                             )
                             .await
@@ -1206,6 +1271,8 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                             // not the whole set: it is not kept.
                             if !multi_version
                                 && !has_vs_pin
+                                && !reads_supplements
+                                && !supplements.applied()
                                 && unknown.is_empty()
                                 && !holds_a_code_in_two_versions(&codes)
                             {
@@ -2336,6 +2403,7 @@ enum Computed<'k> {
 /// Compute an expansion from the raw `compose_json`. Entry point used by
 /// `expand` and `validate_code` callers — sets up the recursion context
 /// (depth 0, a fresh [`ExpansionWalk`]).
+#[allow(clippy::too_many_arguments)]
 async fn compute_expansion(
     client: &tokio_postgres::Client,
     compose_json: Option<&str>,
@@ -2343,6 +2411,7 @@ async fn compute_expansion(
     system_version_defaults: &HashMap<String, String>,
     default_value_set_versions: &HashMap<String, String>,
     load_limit: usize,
+    supplements: &mut SupplementWalk,
     budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     compute_expansion_with_contained(
@@ -2354,6 +2423,7 @@ async fn compute_expansion(
         &[],
         &[],
         load_limit,
+        supplements,
         budget,
     )
     .await
@@ -2375,6 +2445,7 @@ async fn compute_expansion_with_contained(
     contained: &[serde_json::Value],
     tx_resources: &[serde_json::Value],
     load_limit: usize,
+    supplements: &mut SupplementWalk,
     budget: &RowBudget,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     budget.ensure_request_rows_left()?;
@@ -2416,8 +2487,9 @@ async fn compute_expansion_with_contained(
         chain: Vec::new(),
         work: ExpansionBudget::with_limit(load_limit),
         unknown_cs_versions: None,
+        supplements: std::mem::take(supplements),
     };
-    compute_expansion_inner(
+    let codes = compute_expansion_inner(
         client,
         compose_json,
         force_system_versions,
@@ -2428,7 +2500,9 @@ async fn compute_expansion_with_contained(
         &mut walk,
         budget,
     )
-    .await
+    .await;
+    *supplements = walk.supplements;
+    codes
 }
 
 /// The codes a stored compose selects, for validating a code against it, and
@@ -2440,6 +2514,7 @@ async fn compute_expansion_for_validation(
     compose_json: Option<&str>,
     default_value_set_versions: &HashMap<String, String>,
     load_limit: usize,
+    supplements: &mut SupplementWalk,
     budget: &RowBudget,
 ) -> Result<(Vec<ExpansionContains>, Vec<String>), HtsError> {
     budget.ensure_request_rows_left()?;
@@ -2449,6 +2524,7 @@ async fn compute_expansion_for_validation(
         chain: Vec::new(),
         work: ExpansionBudget::with_limit(load_limit),
         unknown_cs_versions: Some(Vec::new()),
+        supplements: std::mem::take(supplements),
     };
     let codes = compute_expansion_inner(
         client,
@@ -2461,8 +2537,9 @@ async fn compute_expansion_for_validation(
         &mut walk,
         budget,
     )
-    .await?;
-    Ok((codes, walk.unknown_cs_versions.unwrap_or_default()))
+    .await;
+    *supplements = walk.supplements;
+    Ok((codes?, walk.unknown_cs_versions.unwrap_or_default()))
 }
 
 /// State of one walk down the `valueSet[]` references of a compose.
@@ -2481,6 +2558,8 @@ struct ExpansionWalk {
     /// does for `$expand`. The clauses of a compose are a union, so the
     /// other clauses can still answer.
     unknown_cs_versions: Option<Vec<String>>,
+    /// The supplements whose property values the filters read.
+    supplements: SupplementWalk,
 }
 
 /// Recursive worker for `compute_expansion`. `depth` and `walk` thread
@@ -2534,9 +2613,14 @@ async fn compute_expansion_inner_body(
     };
 
     walk.work.charge_bytes(raw.len())?;
-    let compose: serde_json::Value = serde_json::from_str(raw)
+    let mut compose: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| HtsError::Internal(format!("Failed to parse compose_json: {e}")))?;
     ecl::check_compose_focus_budget(&compose)?;
+    // Filters on a property that a supplement in use declares are marked:
+    // `apply_compose_filters_pg` evaluates those over the code system and
+    // the supplement. With no such supplement this reads nothing.
+    walk.supplements.mark(client, &mut compose, budget).await?;
+    let compose = compose;
 
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
@@ -3221,11 +3305,31 @@ async fn pg_expand_clause_refs<'r>(
         .filter(|r| seen.insert(*r));
     let missing: HashSet<&str> = missing.into_iter().collect();
     for (ref_url, expansion) in references.zip(&expansions) {
-        if !missing.contains(ref_url) && budget.reuse_reference(ref_url, depth)?.is_none() {
+        if !missing.contains(ref_url)
+            && pg_reuse_vs_reference(client, ref_url, depth, walk, budget)
+                .await?
+                .is_none()
+        {
             budget.charge(expansion.codes.len())?;
         }
     }
     Ok(expansions)
+}
+
+/// The expansion of the reference `ref_url` when this evaluation has resolved
+/// it before, where the supplements that matter to it were asked for alike.
+/// What the value sets on the way ask for is read only when a filter below
+/// the reference could read a supplement.
+async fn pg_reuse_vs_reference(
+    client: &tokio_postgres::Client,
+    ref_url: &str,
+    depth: u8,
+    walk: &mut ExpansionWalk,
+    budget: &RowBudget,
+) -> Result<Option<Arc<Vec<ExpansionContains>>>, HtsError> {
+    let needed = budget.reuse_depends_on_supplements(ref_url);
+    let asked = walk.supplements.asked_here(client, needed).await?;
+    budget.reuse_reference(ref_url, depth, &asked)
 }
 
 /// Resolve a `compose.include[].valueSet[]` reference to its expansion.
@@ -3261,7 +3365,7 @@ async fn pg_expand_vs_reference(
         chain.push(ref_url);
         return Err(HtsError::circular_reference(&chain));
     }
-    if let Some(known) = budget.reuse_reference(ref_url, depth)? {
+    if let Some(known) = pg_reuse_vs_reference(client, ref_url, depth, walk, budget).await? {
         // The caller gathers its codes again, along another path.
         walk.work.charge_codes(known.len())?;
         return Ok(known);
@@ -3269,6 +3373,10 @@ async fn pg_expand_vs_reference(
     let outer = budget.enter_reference(depth);
     walk.visited.insert(ref_url.to_owned());
     walk.chain.push(ref_url.to_owned());
+    // What the value set entered asks for applies to it and to what it
+    // imports, not to the value set that imports it: the scope is put back
+    // on the way out.
+    let scope_outside = walk.supplements.scope.clone();
     let codes = pg_resolve_vs_reference(
         client,
         ref_url,
@@ -3281,13 +3389,18 @@ async fn pg_expand_vs_reference(
         budget,
     )
     .await;
+    walk.supplements.scope = scope_outside;
     walk.visited.remove(ref_url);
     walk.chain.pop();
     let codes = Arc::new(codes?);
     if codes.is_empty() {
         budget.charge(0)?;
     }
-    budget.keep_reference(ref_url, depth, outer, &codes, true);
+    let asked = walk
+        .supplements
+        .asked_here(client, budget.consulted_supplements())
+        .await?;
+    budget.keep_reference(ref_url, depth, outer, &codes, true, &asked);
     Ok(codes)
 }
 
@@ -3313,6 +3426,9 @@ async fn pg_resolve_vs_reference(
             .get(id)
             .and_then(|r| r.get("compose"))
             .map(|c| c.to_string());
+        if let (true, Some(value_set)) = (walk.supplements.active(), contained.get(id)) {
+            walk.supplements.scope.enter_resource(value_set);
+        }
         return if let Some(compose) = compose_str {
             compute_expansion_inner(
                 client,
@@ -3355,6 +3471,10 @@ async fn pg_resolve_vs_reference(
         .and_then(|r| r.get("compose"))
         .map(|c| c.to_string());
     if let Some(compose) = tx_compose {
+        if let (true, Some(value_set)) = (walk.supplements.active(), contained.get(tx_key.as_str()))
+        {
+            walk.supplements.scope.enter_resource(value_set);
+        }
         return compute_expansion_inner(
             client,
             Some(&compose),
@@ -3370,7 +3490,10 @@ async fn pg_resolve_vs_reference(
     }
 
     match resolve_value_set_versioned(client, bare_url, effective_version.as_deref(), None).await {
-        Ok((_ref_vs_id, ref_compose)) => {
+        Ok((ref_vs_id, ref_compose)) => {
+            if walk.supplements.active() {
+                walk.supplements.scope.enter_stored(&ref_vs_id);
+            }
             // Recurse — the bypass for the cache mirrors compute_expansion's
             // own multi-version handling implicitly; for ref expansion the
             // cache is fine but we pay re-compute cost here for simplicity.
@@ -3431,6 +3554,72 @@ async fn pg_resolve_vs_reference(
 /// is empty the remaining filters read nothing; an invalid one is still
 /// reported, and each distinct `regex` pattern is compiled only once for that.
 async fn apply_compose_filters_pg(
+    client: &tokio_postgres::Client,
+    system_url: &str,
+    system_id: &str,
+    inc: &serde_json::Value,
+    budget: &RowBudget,
+) -> Result<Option<Vec<ExpansionContains>>, HtsError> {
+    let Some((rest, marked)) = supplement_filters::split_marked(inc) else {
+        return apply_code_system_filters_pg(client, system_url, system_id, inc, budget).await;
+    };
+    // The filters that read supplements are evaluated one by one: what the
+    // code system selects for the filter, by the statements every filter
+    // uses, with the codes the supplements select added to it (or, for a
+    // filter that selects what does not match, taken out of it). The clause
+    // selects the codes that pass all of its filters.
+    let mut result: Option<Vec<ExpansionContains>> = match rest {
+        Some(rest) => {
+            apply_code_system_filters_pg(client, system_url, system_id, &rest, budget).await?
+        }
+        None => None,
+    };
+    for filter in &marked {
+        let alone = supplement_filters::clause_with_filter(inc, &filter.filter);
+        let mut selected =
+            apply_code_system_filters_pg(client, system_url, system_id, &alone, budget)
+                .await?
+                .unwrap_or_default();
+        // An `exists` filter with a value that is no boolean was refused
+        // just above, so every filter here has a test.
+        if let Some((test, negated)) = filter.test() {
+            let by_supplements =
+                stored_supplements::supplement_codes(client, system_id, filter, &test).await?;
+            // Rows read for the filter, like those of the code system.
+            budget.charge(by_supplements.len())?;
+            if negated {
+                selected.retain(|c| !by_supplements.contains(&c.code));
+            } else {
+                let have: HashSet<&str> = selected.iter().map(|c| c.code.as_str()).collect();
+                let missing: Vec<&str> = by_supplements
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|code| !have.contains(code))
+                    .collect();
+                let added = stored_supplements::concepts(client, system_id, &missing).await?;
+                selected.extend(
+                    added
+                        .into_iter()
+                        .map(|(code, display)| filter_match(system_url, code, display)),
+                );
+                selected.sort_by(|a, b| a.code.cmp(&b.code));
+            }
+        }
+        result = Some(match result {
+            Some(mut previous) => {
+                let keep: HashSet<&str> = selected.iter().map(|c| c.code.as_str()).collect();
+                previous.retain(|c| keep.contains(c.code.as_str()));
+                previous
+            }
+            None => selected,
+        });
+    }
+    Ok(result)
+}
+
+/// [`apply_compose_filters_pg`] for a clause none of whose filters reads a
+/// supplement: the filters are evaluated over the code system alone.
+async fn apply_code_system_filters_pg(
     client: &tokio_postgres::Client,
     system_url: &str,
     system_id: &str,
@@ -6409,7 +6598,21 @@ fn build_inline_cache_key(
     contained: &[serde_json::Value],
     req: &ExpandRequest,
 ) -> String {
-    cache_key(&("inline", compose_str, contained, version_pins(req)))
+    // The supplements the request and the value set ask for decide what a
+    // filter on a supplement's property selects.
+    let asked: Vec<String> = req
+        .value_set
+        .as_ref()
+        .map(supplement_filters::asked_for)
+        .unwrap_or_default();
+    cache_key(&(
+        "inline",
+        compose_str,
+        contained,
+        version_pins(req),
+        &req.use_supplements,
+        asked,
+    ))
 }
 
 /// Build a cache key for a stored / `?fhir_vs` ValueSet expansion. Same idea
@@ -6424,6 +6627,7 @@ fn build_url_cache_key(url: &str, req: &ExpandRequest) -> String {
         &req.value_set_version,
         &req.date,
         version_pins(req),
+        &req.use_supplements,
     ))
 }
 
@@ -6565,8 +6769,8 @@ async fn compose_page_fast_pg(
             continue;
         };
         let codes = crate::backends::code_case::compose_codes(&compose, &system);
-        let map =
-            super::code_case::system_spellings(client, case_flags, &system_id, &codes).await?;
+        let map = super::code_case::system_spellings(client, Some(case_flags), &system_id, &codes)
+            .await?;
         if !map.is_empty() {
             spellings.insert(system, map);
         }

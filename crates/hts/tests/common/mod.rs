@@ -211,11 +211,22 @@ impl TestApp {
     fn with_resource_store_and(
         configure: impl FnOnce(SqliteTerminologyBackend) -> SqliteTerminologyBackend,
     ) -> Self {
+        let directory = tempfile::tempdir().expect("temporary SQLite directory");
+        let mut app = Self::with_resource_store_at(&directory.path().join("hts.db"), configure);
+        app._directory = Some(directory);
+        app
+    }
+
+    /// [`Self::with_resource_store`] on the file `path`, for a test that
+    /// also reads the database itself.
+    #[cfg(feature = "sqlite")]
+    pub fn with_resource_store_at(
+        path: &std::path::Path,
+        configure: impl FnOnce(SqliteTerminologyBackend) -> SqliteTerminologyBackend,
+    ) -> Self {
         use helios_persistence::backends::sqlite::SqliteBackend;
 
-        let directory = tempfile::tempdir().expect("temporary SQLite directory");
-        let path = directory.path().join("hts.db");
-        let store = SqliteBackend::open(&path).expect("open resource store");
+        let store = SqliteBackend::open(path).expect("open resource store");
         store.init_schema().expect("initialize resource store");
         let backend = configure(
             SqliteTerminologyBackend::new(path.to_str().unwrap())
@@ -225,7 +236,7 @@ impl TestApp {
         let router = helios_hts::server::create_app(&HtsConfig::default(), state);
         TestApp {
             router,
-            _directory: Some(directory),
+            _directory: None,
         }
     }
 

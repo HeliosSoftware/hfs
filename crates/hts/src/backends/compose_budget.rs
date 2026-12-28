@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use super::supplement_filters::SupplementSet;
 use super::{request_rows, request_rows::RequestTotal, request_scope};
 use crate::error::HtsError;
 use crate::types::ExpansionContains;
@@ -47,9 +48,33 @@ struct Shared {
 /// The expansions of the `valueSet` references resolved so far.
 #[derive(Debug, Default)]
 struct References {
-    expansions: HashMap<String, ReferenceExpansion>,
+    expansions: HashMap<String, Vec<KeptExpansions>>,
     /// Deepest reference followed inside the reference being resolved.
     deepest: u8,
+    /// The supplements that the filters evaluated so far inside the
+    /// reference being resolved read when they are asked for.
+    consulted: SupplementSet,
+}
+
+/// The expansions of one reference that looked at the same supplements.
+///
+/// What a value set holds depends on where it is referred to only through
+/// the supplements asked for there, and of those only through the ones a
+/// filter in it, or in a value set it imports, would read. So two places
+/// that agree on `consulted` get the same codes, whatever else they ask for.
+#[derive(Debug)]
+struct KeptExpansions {
+    consulted: SupplementSet,
+    /// By the part of `consulted` that was asked for.
+    by_asked: HashMap<SupplementSet, ReferenceExpansion>,
+}
+
+/// What was known of the enclosing reference when another was entered; see
+/// [`RowBudget::enter_reference`].
+#[derive(Debug)]
+pub(crate) struct OuterReference {
+    deepest: u8,
+    consulted: SupplementSet,
 }
 
 #[derive(Debug)]
@@ -142,8 +167,20 @@ impl RowBudget {
         }
     }
 
+    /// True when [`Self::reuse_reference`] has to know which supplements are
+    /// asked for to answer for `reference`: an expansion of it is kept in
+    /// which a filter could have read one.
+    pub(crate) fn reuse_depends_on_supplements(&self, reference: &str) -> bool {
+        self.references()
+            .expansions
+            .get(reference)
+            .is_some_and(|kept| kept.iter().any(|k| !k.consulted.is_empty()))
+    }
+
     /// The expansion of `reference` when this evaluation has resolved it
-    /// before and it means the same `depth` levels down.
+    /// before and it means the same `depth` levels down, where the
+    /// supplements `asked` are asked for. (`asked` may be empty when
+    /// [`Self::reuse_depends_on_supplements`] is false.)
     ///
     /// Its rows are not charged again. They are copied into the result again,
     /// though, so the rows reused are held to the same limit on their own.
@@ -151,19 +188,34 @@ impl RowBudget {
         &self,
         reference: &str,
         depth: u8,
+        asked: &SupplementSet,
     ) -> Result<Option<Arc<Vec<ExpansionContains>>>, HtsError> {
         let codes = {
             let mut references = self.references();
-            let Some(known) = references.expansions.get(reference) else {
+            let References {
+                expansions,
+                deepest: deepest_so_far,
+                consulted,
+            } = &mut *references;
+            let known = expansions
+                .get(reference)
+                .into_iter()
+                .flatten()
+                .find_map(|k| {
+                    let known = k.by_asked.get(&asked.intersection(&k.consulted))?;
+                    Some((&k.consulted, known))
+                });
+            let Some((known_consulted, known)) = known else {
                 return Ok(None);
             };
             let deepest = depth + known.levels;
             if deepest >= MAX_REFERENCE_DEPTH {
                 return Ok(None);
             }
-            let codes = Arc::clone(&known.codes);
-            references.deepest = references.deepest.max(deepest);
-            codes
+            *deepest_so_far = (*deepest_so_far).max(deepest);
+            // The reference around this one depends on what this one does.
+            consulted.add(known_consulted);
+            Arc::clone(&known.codes)
         };
         request_scope::check()?;
         let rows = codes.len().max(1);
@@ -180,8 +232,24 @@ impl RowBudget {
 
     /// Starts resolving a reference of a compose at `depth`. Pass the result
     /// to [`Self::keep_reference`].
-    pub(crate) fn enter_reference(&self, depth: u8) -> u8 {
-        std::mem::replace(&mut self.references().deepest, depth)
+    pub(crate) fn enter_reference(&self, depth: u8) -> OuterReference {
+        let mut references = self.references();
+        OuterReference {
+            deepest: std::mem::replace(&mut references.deepest, depth),
+            consulted: std::mem::take(&mut references.consulted),
+        }
+    }
+
+    /// Records that the codes of the reference being resolved depend on which
+    /// of `supplements` are asked for.
+    pub(crate) fn note_supplements(&self, supplements: &SupplementSet) {
+        self.references().consulted.add(supplements);
+    }
+
+    /// True when [`Self::note_supplements`] was called with a supplement
+    /// inside the reference being resolved.
+    pub(crate) fn consulted_supplements(&self) -> bool {
+        !self.references().consulted.is_empty()
     }
 
     /// Records that a compose at `depth` has references, whether or not they
@@ -195,25 +263,43 @@ impl RowBudget {
     /// [`Self::reuse_reference`]. `complete` is false when the result depends
     /// on where the reference was made or has to be reported again (a cycle,
     /// a value set not found); so does one cut at [`MAX_REFERENCE_DEPTH`].
+    /// `asked` are the supplements asked for where the reference is made; it
+    /// may be empty when [`Self::consulted_supplements`] is false.
     pub(crate) fn keep_reference(
         &self,
         reference: &str,
         depth: u8,
-        outer_deepest: u8,
+        outer: OuterReference,
         codes: &Arc<Vec<ExpansionContains>>,
         complete: bool,
+        asked: &SupplementSet,
     ) {
         let mut references = self.references();
         let deepest = references.deepest;
-        references.deepest = deepest.max(outer_deepest);
+        references.deepest = deepest.max(outer.deepest);
+        let consulted = std::mem::replace(&mut references.consulted, outer.consulted);
+        references.consulted.add(&consulted);
         if complete && deepest < MAX_REFERENCE_DEPTH {
-            references.expansions.insert(
-                reference.to_owned(),
-                ReferenceExpansion {
-                    codes: Arc::clone(codes),
-                    levels: deepest.saturating_sub(depth),
-                },
-            );
+            let asked = asked.intersection(&consulted);
+            let expansion = ReferenceExpansion {
+                codes: Arc::clone(codes),
+                levels: deepest.saturating_sub(depth),
+            };
+            let kept = references
+                .expansions
+                .entry(reference.to_owned())
+                .or_default();
+            let at = match kept.iter().position(|k| k.consulted == consulted) {
+                Some(at) => at,
+                None => {
+                    kept.push(KeptExpansions {
+                        consulted,
+                        by_asked: HashMap::new(),
+                    });
+                    kept.len() - 1
+                }
+            };
+            kept[at].by_asked.insert(asked, expansion);
         }
     }
 
@@ -248,6 +334,10 @@ fn add(count: &AtomicUsize, rows: usize) -> usize {
 mod tests {
     use super::*;
     use crate::config::DEFAULT_MAX_COMPOSE_ROWS;
+
+    fn none() -> SupplementSet {
+        SupplementSet::default()
+    }
 
     fn codes(n: usize) -> Arc<Vec<ExpansionContains>> {
         Arc::new(
@@ -306,34 +396,111 @@ mod tests {
     #[test]
     fn a_known_reference_is_reused_within_the_limit_and_the_depth() {
         let budget = RowBudget::new(5);
-        assert!(budget.reuse_reference("a", 0).unwrap().is_none());
+        assert!(budget.reuse_reference("a", 0, &none()).unwrap().is_none());
         // "a" refers to "b", one level down.
         let outer = budget.enter_reference(0);
         let inner = budget.enter_reference(1);
-        budget.keep_reference("b", 1, inner, &codes(1), true);
-        budget.keep_reference("a", 0, outer, &codes(2), true);
+        budget.keep_reference("b", 1, inner, &codes(1), true, &none());
+        budget.keep_reference("a", 0, outer, &codes(2), true, &none());
 
-        assert_eq!(budget.reuse_reference("a", 2).unwrap().unwrap().len(), 2);
+        assert_eq!(
+            budget
+                .reuse_reference("a", 2, &none())
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
         // Three levels down, "b" would be at the depth where references stop.
-        assert!(budget.reuse_reference("a", 3).unwrap().is_none());
-        assert_eq!(budget.reuse_reference("b", 3).unwrap().unwrap().len(), 1);
+        assert!(budget.reuse_reference("a", 3, &none()).unwrap().is_none());
+        assert_eq!(
+            budget
+                .reuse_reference("b", 3, &none())
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
         // The reused rows did not touch the budget, and have their own limit.
         budget.charge(5).unwrap();
-        budget.reuse_reference("a", 0).unwrap().unwrap();
-        assert!(budget.reuse_reference("b", 0).is_err());
+        budget.reuse_reference("a", 0, &none()).unwrap().unwrap();
+        assert!(budget.reuse_reference("b", 0, &none()).is_err());
     }
 
     #[test]
     fn a_reference_cut_short_is_not_reused() {
         let budget = RowBudget::new(5);
         let outer = budget.enter_reference(0);
-        budget.keep_reference("cycle", 0, outer, &codes(1), false);
-        assert!(budget.reuse_reference("cycle", 0).unwrap().is_none());
+        budget.keep_reference("cycle", 0, outer, &codes(1), false, &none());
+        assert!(
+            budget
+                .reuse_reference("cycle", 0, &none())
+                .unwrap()
+                .is_none()
+        );
 
         let outer = budget.enter_reference(3);
         budget.note_reference_depth(MAX_REFERENCE_DEPTH);
-        budget.keep_reference("deep", 3, outer, &codes(1), true);
-        assert!(budget.reuse_reference("deep", 0).unwrap().is_none());
+        budget.keep_reference("deep", 3, outer, &codes(1), true, &none());
+        assert!(
+            budget
+                .reuse_reference("deep", 0, &none())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_reference_is_reused_where_the_supplements_it_consults_are_asked_for_alike() {
+        let set = |members: &[usize]| members.iter().copied().collect::<SupplementSet>();
+        let budget = RowBudget::new(100);
+        // "outer" imports "inner"; a filter in "inner" would read 1 or 70.
+        // Where they are made, 1 and 5 are asked for.
+        let outer = budget.enter_reference(0);
+        let inner = budget.enter_reference(1);
+        budget.note_supplements(&set(&[1, 70]));
+        assert!(budget.consulted_supplements());
+        budget.keep_reference("inner", 1, inner, &codes(1), true, &set(&[1, 5]));
+        budget.keep_reference("outer", 0, outer, &codes(2), true, &set(&[1, 5]));
+        // A reference beside them consults nothing.
+        let other = budget.enter_reference(0);
+        assert!(!budget.consulted_supplements());
+        budget.keep_reference("other", 0, other, &codes(3), true, &set(&[1]));
+
+        assert!(!budget.reuse_depends_on_supplements("other"));
+        assert!(!budget.reuse_depends_on_supplements("unknown"));
+        let reused = |reference, asked: &[usize]| {
+            let known = budget.reuse_reference(reference, 0, &set(asked)).unwrap();
+            known.map(|codes| codes.len())
+        };
+        for (reference, size) in [("inner", 1), ("outer", 2)] {
+            assert!(budget.reuse_depends_on_supplements(reference));
+            // Whatever else is asked for.
+            for asked in [&[1][..], &[1, 5], &[1, 2, 69]] {
+                assert_eq!(reused(reference, asked), Some(size), "{asked:?}");
+            }
+            for asked in [&[][..], &[70], &[1, 70], &[5]] {
+                assert_eq!(reused(reference, asked), None, "{asked:?}");
+            }
+        }
+        assert_eq!(reused("other", &[70]), Some(3));
+
+        // Each combination has its own expansion.
+        let outer = budget.enter_reference(0);
+        budget.note_supplements(&set(&[1, 70]));
+        budget.keep_reference("inner", 0, outer, &codes(4), true, &set(&[70, 3]));
+        assert_eq!(reused("inner", &[70]), Some(4));
+        assert_eq!(reused("inner", &[1]), Some(1));
+
+        // A reference that only reuses one depends on the same supplements.
+        let outer = budget.enter_reference(0);
+        budget
+            .reuse_reference("inner", 1, &set(&[1]))
+            .unwrap()
+            .unwrap();
+        budget.keep_reference("again", 0, outer, &codes(5), true, &set(&[1]));
+        assert_eq!(reused("again", &[1]), Some(5));
+        assert_eq!(reused("again", &[]), None);
     }
 
     #[tokio::test]
