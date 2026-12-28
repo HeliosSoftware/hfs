@@ -33,6 +33,9 @@ mod hierarchy;
 
 pub(crate) mod known_properties;
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub mod supplied;
+
 /// Take the "valid but is not active" rule violation out of a
 /// `ValueSet/$validate-code` answer.
 ///

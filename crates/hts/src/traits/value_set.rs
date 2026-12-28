@@ -76,4 +76,28 @@ pub trait ValueSetOperations: Send + Sync {
         ctx: &TenantContext,
         req: ValidateCodeRequest,
     ) -> Result<ValidateCodeResponse, HtsError>;
+
+    /// The stored ValueSet `url` (at `version`, when one is given), when
+    /// [`Self::validate_code`] cannot answer for it and the caller has to
+    /// validate against the returned resource as it does against an inline
+    /// `valueSet`.
+    ///
+    /// That is the case for the backend of a request that supplies code
+    /// systems ([`crate::backends::supplied::Overlay`]): a stored value set
+    /// that includes a supplied code system is not one the store can
+    /// evaluate. `systems` are the code systems of the codes to validate
+    /// (empty when they are not known); the resource returned may leave out
+    /// what cannot hold a code of those.
+    ///
+    /// The default is `None`: a stored backend answers for every stored
+    /// value set itself.
+    async fn value_set_answered_in_request(
+        &self,
+        _ctx: &TenantContext,
+        _url: &str,
+        _version: Option<&str>,
+        _systems: &[String],
+    ) -> Result<Option<serde_json::Value>, HtsError> {
+        Ok(None)
+    }
 }

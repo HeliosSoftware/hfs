@@ -101,6 +101,18 @@ pub trait CodeSystemOperations: Send + Sync {
         Ok(!hits.is_empty())
     }
 
+    /// True when the code system `url` is one the request supplies
+    /// (`tx-resource`) and this backend answers for from the request, not
+    /// from the store. Only the backend of such a request
+    /// ([`crate::backends::supplied::Overlay`]) ever says so, and only once
+    /// it has been asked about the code system ([`Self::code_system_exists`]).
+    ///
+    /// For the places that word an answer differently for a code system the
+    /// server does not hold itself.
+    fn supplied_with_request(&self, _url: &str) -> bool {
+        false
+    }
+
     /// Return the stored `language` value for the CodeSystem with the given URL.
     ///
     /// Hot-path helper for `$lookup`: previously this fact was extracted via a

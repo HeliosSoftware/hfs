@@ -5147,7 +5147,8 @@ pub async fn expand_handler<B: TerminologyBackend>(
     let mut params = extract_parameter_array(&body)?;
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    expand_result_respond(process_expand(&state, params).await, format)
+    let result = super::on_request_state!(&state, &params, |st| process_expand(st, params).await);
+    expand_result_respond(result, format)
 }
 
 /// `GET /ValueSet/$expand?url=<url>`
@@ -5166,7 +5167,8 @@ pub async fn get_expand_handler<B: TerminologyBackend>(
     let mut params = query_params_to_fhir_params(pairs);
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    expand_result_respond(process_expand(&state, params).await, format)
+    let result = super::on_request_state!(&state, &params, |st| process_expand(st, params).await);
+    expand_result_respond(result, format)
 }
 
 /// Sentinel marker prepended to a [`HtsError::VsInvalid`] when an $expand
@@ -5402,10 +5404,10 @@ pub async fn expand_by_id_post<B: TerminologyBackend>(
     let instance = InstanceValueSet { id, resource };
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    expand_result_respond(
-        process_expand_target(&state, params, Some(&instance)).await,
-        format,
-    )
+    let result = super::on_request_state!(&state, &params, |st| {
+        process_expand_target(st, params, Some(&instance)).await
+    });
+    expand_result_respond(result, format)
 }
 
 /// `GET /ValueSet/{id}/$expand?filter=<text>&count=<n>`
@@ -5434,10 +5436,10 @@ pub async fn get_expand_by_id<B: TerminologyBackend>(
     let instance = InstanceValueSet { id, resource };
     inject_accept_language(&headers, &mut params);
     inject_too_costly_threshold(&headers, &mut params, state.expansion_size_ceiling());
-    expand_result_respond(
-        process_expand_target(&state, params, Some(&instance)).await,
-        format,
-    )
+    let result = super::on_request_state!(&state, &params, |st| {
+        process_expand_target(st, params, Some(&instance)).await
+    });
+    expand_result_respond(result, format)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────

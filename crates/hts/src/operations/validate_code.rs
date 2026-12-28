@@ -3604,7 +3604,8 @@ pub async fn validate_code_handler<B: TerminologyBackend>(
     let mut params = super::params::take_parameter_array(body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_validate_code(&state, params).await?,
+        super::on_request_state!(&state, &params, |st| process_validate_code(st, params)
+            .await)?,
         format,
     ))
 }
@@ -3621,7 +3622,8 @@ pub async fn get_validate_code_handler<B: TerminologyBackend>(
     let mut params = query_params_to_fhir_params(pairs);
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_validate_code(&state, params).await?,
+        super::on_request_state!(&state, &params, |st| process_validate_code(st, params)
+            .await)?,
         format,
     ))
 }
@@ -5090,6 +5092,43 @@ pub(crate) async fn process_vs_validate_code_against<B: TerminologyBackend>(
     process_inline_vs_validate_code(state, params, value_set).await
 }
 
+/// The code systems of the codes a `$validate-code` request asks about: its
+/// `system`, that of its `coding`, those of its `codeableConcept`. Empty when
+/// the request names none (the system is then inferred).
+fn systems_of_the_codes(params: &[Value]) -> Vec<String> {
+    let mut systems: Vec<String> = Vec::new();
+    let mut note = |system: Option<&str>| {
+        if let Some(system) = system.filter(|s| !s.is_empty())
+            && !systems.iter().any(|known| known == system)
+        {
+            systems.push(system.to_string());
+        }
+    };
+    for param in params {
+        match param.get("name").and_then(Value::as_str) {
+            Some("system") => note(
+                param
+                    .get("valueUri")
+                    .or_else(|| param.get("valueString"))
+                    .or_else(|| param.get("valueCanonical"))
+                    .and_then(Value::as_str),
+            ),
+            Some("coding") => note(param["valueCoding"]["system"].as_str()),
+            Some("codeableConcept") => {
+                for coding in param["valueCodeableConcept"]["coding"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    note(coding["system"].as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    systems
+}
+
 /// `ValueSet/$validate-code` against an inline `valueSet` body.
 ///
 /// Drives the IG `validation/validate-contained-{good,bad}` fixtures: the
@@ -5370,7 +5409,13 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
                 value_set_version: None,
                 system: Some(concept.system.clone()),
                 code: in_code.clone(),
-                version: None,
+                // A code system that comes with the request is asked in the
+                // version the value set draws the code from: the request may
+                // supply several.
+                version: concept
+                    .version
+                    .clone()
+                    .filter(|_| state.backend().supplied_with_request(&concept.system)),
                 display: in_display.clone(),
                 date: None,
                 include_abstract: None,
@@ -5386,9 +5431,14 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
             // does not have: the code is in the value set all the same, and
             // there is no code system to check its display against.
             let code_system_known = !answered_from_stored
-                || CodeSystemOperations::code_system_exists(state.backend(), &ctx, &concept.system)
-                    .await
-                    .unwrap_or(false);
+                || (CodeSystemOperations::code_system_exists(
+                    state.backend(),
+                    &ctx,
+                    &concept.system,
+                )
+                .await
+                .unwrap_or(false)
+                    && !state.backend().supplied_with_request(&concept.system));
             let from_entry = || ValidateCodeResponse {
                 result: true,
                 display: concept.display.clone(),
@@ -5637,7 +5687,8 @@ async fn process_inline_vs_validate_code<B: TerminologyBackend>(
     if let (true, Some(system)) = (answered_from_stored, resolved_system.as_deref()) {
         let known = CodeSystemOperations::code_system_exists(state.backend(), &ctx, system)
             .await
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && !state.backend().supplied_with_request(system);
         let supplied = (!known)
             .then(|| super::stored_expansion::supplied_code_system(&tx_resources, system, None))
             .flatten();
@@ -5898,6 +5949,27 @@ async fn process_vs_validate_code_inner<B: TerminologyBackend>(
                 .await?;
         if let Some((resource, plan)) = answered {
             let value_set = InlineValueSet::answered_from_stored(resource, plan);
+            return process_inline_vs_validate_code(state, &params, &value_set).await;
+        }
+    }
+
+    // A stored value set that includes a code system the request supplies
+    // (`tx-resource`) is not one the store can evaluate: the backend of such
+    // a request hands the value set back, and the code is validated against
+    // it as against an inline one. A stored backend never does.
+    if instance.is_none() {
+        let systems = systems_of_the_codes(&params);
+        let version = find_str_param(&params, "valueSetVersion");
+        let (bare_url, version) = match url.split_once('|') {
+            Some((bare, pinned)) => (bare, version.or_else(|| Some(pinned.to_string()))),
+            None => (url.as_str(), version),
+        };
+        if let Some(resource) = state
+            .backend()
+            .value_set_answered_in_request(&ctx, bare_url, version.as_deref(), &systems)
+            .await?
+        {
+            let value_set = InlineValueSet::for_request(resource, &params);
             return process_inline_vs_validate_code(state, &params, &value_set).await;
         }
     }
@@ -8144,7 +8216,8 @@ pub async fn vs_validate_code_handler<B: TerminologyBackend>(
     let mut params = super::params::take_parameter_array(body)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code(&state, params).await?,
+        super::on_request_state!(&state, &params, |st| process_vs_validate_code(st, params)
+            .await)?,
         format,
     ))
 }
@@ -8161,7 +8234,8 @@ pub async fn get_vs_validate_code_handler<B: TerminologyBackend>(
     let mut params = query_params_to_fhir_params(pairs);
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code(&state, params).await?,
+        super::on_request_state!(&state, &params, |st| process_vs_validate_code(st, params)
+            .await)?,
         format,
     ))
 }
@@ -8220,7 +8294,9 @@ pub async fn vs_validate_by_id_post<B: TerminologyBackend>(
     let mut params = instance_validate_params(raw_params, &instance)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code_selected(&state, params, Some(&instance)).await?,
+        super::on_request_state!(&state, &params, |st| {
+            process_vs_validate_code_selected(st, params, Some(&instance)).await
+        })?,
         format,
     ))
 }
@@ -8244,7 +8320,9 @@ pub async fn get_vs_validate_by_id<B: TerminologyBackend>(
     let mut params = instance_validate_params(params, &instance)?;
     crate::operations::expand::inject_accept_language(&headers, &mut params);
     Ok(fhir_respond(
-        process_vs_validate_code_selected(&state, params, Some(&instance)).await?,
+        super::on_request_state!(&state, &params, |st| {
+            process_vs_validate_code_selected(st, params, Some(&instance)).await
+        })?,
         format,
     ))
 }

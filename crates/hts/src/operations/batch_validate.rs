@@ -389,7 +389,10 @@ pub async fn vs_batch_validate_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = take_parameter_array(body)?;
     inject_accept_language(&headers, &mut params);
-    process_vs_batch_validate(&state, params, format).await
+    super::on_request_state!(&state, &params, |st| process_vs_batch_validate(
+        st, params, format
+    )
+    .await)
 }
 
 /// `POST /CodeSystem/$batch-validate-code`
@@ -406,7 +409,10 @@ pub async fn cs_batch_validate_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = take_parameter_array(body)?;
     inject_accept_language(&headers, &mut params);
-    process_cs_batch_validate(&state, params, format).await
+    super::on_request_state!(&state, &params, |st| process_cs_batch_validate(
+        st, params, format
+    )
+    .await)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────

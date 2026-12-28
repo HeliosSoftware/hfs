@@ -566,6 +566,34 @@ impl<B: TerminologyBackend> AppState<B> {
         }
     }
 
+    /// The state one request runs on when it is answered by `backend` in
+    /// place of this state's backend: the backend of a request that supplies
+    /// its own code systems ([`crate::backends::supplied::Overlay`]).
+    ///
+    /// The configuration, the stores and the request slots are this state's.
+    /// The response caches are new and empty, and go when the request does:
+    /// an answer computed from what one request supplied must never be
+    /// served to another, and must not survive the request.
+    pub(crate) fn for_request<O: TerminologyBackend>(&self, backend: O) -> AppState<O> {
+        let mut state = AppState::new(backend);
+        #[cfg(feature = "sqlite")]
+        {
+            state.resource_store = self.resource_store.clone();
+        }
+        #[cfg(feature = "postgres")]
+        {
+            state.resource_store_pg = self.resource_store_pg.clone();
+        }
+        state.max_expansion_size = self.max_expansion_size;
+        state.max_expansion_size_ceiling = self.max_expansion_size_ceiling;
+        state.max_search_page_bytes = self.max_search_page_bytes;
+        state.closure_rebuild_lock = Arc::clone(&self.closure_rebuild_lock);
+        state.import_finalize_wait = self.import_finalize_wait;
+        state.closure_slots = self.closure_slots.clone();
+        state.batch_slots = self.batch_slots.clone();
+        state
+    }
+
     /// Evict all cached `$expand` results and negative-cache entries, plus the
     /// per-AppState `$lookup` and `$validate-code` handler-response caches.
     ///
