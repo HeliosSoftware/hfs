@@ -293,6 +293,23 @@ fn write_code_system(
     stored_resource["id"] = serde_json::Value::String(public_id);
     let resource_json = serde_json::to_string(&stored_resource)
         .map_err(|error| HtsError::StorageError(error.to_string()))?;
+    // A supplement that declares properties and is stored as it is written
+    // again (a periodic re-import) changes nothing a stored expansion could
+    // depend on. Asked before the row is written; one statement, for such
+    // supplements only.
+    let declares_properties =
+        crate::backends::supplement_filters::declares_properties(&cs.resource_json);
+    let stored_as_written = declares_properties
+        && conn
+            .query_row(
+                "SELECT resource_json = ?2 FROM code_systems WHERE id = ?1",
+                rusqlite::params![storage_id, resource_json],
+                |row| row.get::<_, Option<bool>>(0),
+            )
+            .optional()
+            .map_err(|e| HtsError::StorageError(e.to_string()))?
+            .flatten()
+            .unwrap_or(false);
 
     // Upsert keyed on (url, version): a re-import of the same version updates
     // the existing row rather than creating a new one or wiping sibling
@@ -546,7 +563,7 @@ fn write_code_system(
     );
 
     invalidate_expansion_cache_for_system(conn, &cs.url)?;
-    if crate::backends::supplement_filters::declares_properties(&cs.resource_json) {
+    if declares_properties && !stored_as_written {
         invalidate_expansions_for_property_supplement(conn)?;
     }
 

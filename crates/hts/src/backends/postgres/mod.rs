@@ -1672,6 +1672,23 @@ async fn write_code_system(
     let mut stored_resource = cs.resource_json.clone();
     stored_resource["id"] = serde_json::Value::String(public_id);
     let resource_json = Some(stored_resource);
+    // A supplement that declares properties and is stored as it is written
+    // again (a periodic re-import) changes nothing a stored expansion could
+    // depend on. Asked before the row is written; one statement, for such
+    // supplements only.
+    let declares_properties =
+        crate::backends::supplement_filters::declares_properties(&cs.resource_json);
+    let stored_as_written = declares_properties
+        && client
+            .query_opt(
+                "SELECT 1 FROM code_systems
+                 WHERE url = $1 AND COALESCE(version, '') = COALESCE($2, '')
+                   AND resource_json = $3::jsonb",
+                &[&cs.url, &cs.version, &resource_json],
+            )
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+            .is_some();
 
     // Upsert keyed on (url, version). The composite UNIQUE index
     // `idx_code_systems_url_version` is the conflict arbiter; the legacy
@@ -1908,7 +1925,7 @@ async fn write_code_system(
     }
 
     invalidate_expansion_cache_for_system(client, &cs.url).await?;
-    if crate::backends::supplement_filters::declares_properties(&cs.resource_json) {
+    if declares_properties && !stored_as_written {
         // Compose filters read the property values of the supplements in
         // use. An expansion such a filter contributed to is never stored,
         // but one stored before this supplement was written may lack the
