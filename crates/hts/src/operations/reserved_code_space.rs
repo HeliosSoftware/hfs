@@ -1024,6 +1024,31 @@ pub(crate) struct ExpansionAdditions {
 }
 
 impl ExpansionAdditions {
+    /// Takes the codes of `listed` out of `page`, the entries a backend
+    /// returned, and returns how many it took.
+    ///
+    /// A backend expands what code systems define, and `listed` holds only
+    /// codes their code systems do not define, so a backend that answered
+    /// from the general path returns none of them. A short cut that answers
+    /// with the codes as the compose writes them does (the paged and the
+    /// text-filter routes did, #4138). Those routes decline a compose that
+    /// lists codes of a code system with reserved code spaces; this is what
+    /// keeps a route that does not from listing a reserved code twice, once
+    /// as written and once as it is added here.
+    pub(crate) fn take_out_of(&self, page: &mut Vec<ExpansionContains>) -> usize {
+        if self.listed.is_empty() || page.is_empty() {
+            return 0;
+        }
+        let listed: HashSet<(&str, &str)> = self
+            .listed
+            .iter()
+            .map(|entry| (entry.system.as_str(), entry.code.as_str()))
+            .collect();
+        let before = page.len();
+        page.retain(|entry| !listed.contains(&(entry.system.as_str(), entry.code.as_str())));
+        before - page.len()
+    }
+
     /// The part of `listed` that belongs on the page `offset` / `count` of
     /// an expansion whose other entries number `total`, of which the page
     /// already holds `on_page`.
@@ -1575,5 +1600,43 @@ mod tests {
             "Wrong Display Name 'Other' for http://example.org/cs#X1. Valid display is one \
              of 2 choices: 'Local' (en) or 'Global' (en) (for the language(s) '--')"
         );
+    }
+    #[test]
+    fn listed_codes_a_backend_returned_are_taken_out_of_its_page() {
+        let entry = |system: &str, code: &str, display: Option<&str>| ExpansionContains {
+            system: system.to_string(),
+            version: None,
+            code: code.to_string(),
+            display: display.map(str::to_string),
+            is_abstract: None,
+            inactive: None,
+            designations: vec![],
+            properties: vec![],
+            extensions: vec![],
+            contains: vec![],
+        };
+        let additions = ExpansionAdditions {
+            listed: vec![
+                entry("s", "X1", Some("User-assigned")),
+                entry("s", "X2", Some("User-assigned")),
+            ],
+            ..ExpansionAdditions::default()
+        };
+        // The codes as a compose writes them: no display, another system.
+        let mut page = vec![
+            entry("s", "A1", Some("Code A1")),
+            entry("s", "X1", None),
+            entry("other", "X1", None),
+            entry("s", "X2", None),
+        ];
+        assert_eq!(additions.take_out_of(&mut page), 2);
+        let left: Vec<(&str, &str)> = page
+            .iter()
+            .map(|e| (e.system.as_str(), e.code.as_str()))
+            .collect();
+        assert_eq!(left, [("s", "A1"), ("other", "X1")]);
+        // Nothing to take out of a page of the general path.
+        assert_eq!(additions.take_out_of(&mut page), 0);
+        assert_eq!(ExpansionAdditions::default().take_out_of(&mut page), 0);
     }
 }

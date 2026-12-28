@@ -1010,6 +1010,133 @@ async fn assert_paged_expansion_contract(app: App) {
     assert_eq!(response["expansion"]["total"], 2, "{response}");
 }
 
+// ── An expansion with a text filter ─────────────────────────────────────────
+
+/// A text `filter` is answered by its own route on SQLite, which lists the
+/// codes as the compose writes them. The first request for each value set
+/// here is the filtered one, so nothing is remembered of it yet.
+async fn assert_filtered_expansion_contract(app: App) {
+    let Fixture { system, names, .. } = fixture(&app).await;
+    let listing = |codes: &[&str]| {
+        json!({"include": [{"system": system, "concept":
+            codes.iter().map(|code| json!({"code": code})).collect::<Vec<_>>()}]})
+    };
+    let filter = |text: &str| json!({"name": "filter", "valueString": text});
+    let check = |response: Value, expected: &[&str], what: &str| {
+        assert_eq!(entries(&response), expected, "{what}: {response}");
+        assert_eq!(
+            response["expansion"]["total"],
+            expected.len(),
+            "{what}: {response}"
+        );
+    };
+    let reserved = ["X1 User-assigned", "X2 User-assigned"];
+    let mixed = ["A1", "X1", "X2", "Q9"];
+
+    // By the code and by the display, a short filter and a long one.
+    for (at, text) in ["X", "user", "X1"].into_iter().enumerate() {
+        let expected = if text == "X1" {
+            &reserved[..1]
+        } else {
+            &reserved[..]
+        };
+
+        let stored = names.url(&format!("vs-filter-stored-{at}"));
+        app.import(bundle(vec![value_set(&stored, listing(&mixed))]))
+            .await;
+        let by_url = || {
+            app.post_ok(
+                "/ValueSet/$expand",
+                parameters(json!([{"name": "url", "valueUri": stored}, filter(text)])),
+            )
+        };
+        check(by_url().await, expected, &format!("stored, {text}"));
+        // With a page size, and again once the expansion has been made.
+        let paged = app
+            .post_ok(
+                "/ValueSet/$expand",
+                parameters(json!([
+                    {"name": "url", "valueUri": stored},
+                    filter(text),
+                    {"name": "count", "valueInteger": 10}
+                ])),
+            )
+            .await;
+        check(paged, expected, &format!("stored and paged, {text}"));
+        app.post_ok(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": stored}])),
+        )
+        .await;
+        check(by_url().await, expected, &format!("stored, again, {text}"));
+
+        let inline = json!({
+            "resourceType": "ValueSet",
+            "url": names.url(&format!("vs-filter-inline-{at}")),
+            "status": "active",
+            "compose": listing(&mixed)
+        });
+        let response = app
+            .post_ok(
+                "/ValueSet/$expand",
+                parameters(json!([{"name": "valueSet", "resource": inline}, filter(text)])),
+            )
+            .await;
+        check(response, expected, &format!("inline, {text}"));
+
+        let passed = names.url(&format!("vs-filter-tx-{at}"));
+        let response = app
+            .post_ok(
+                "/ValueSet/$expand",
+                parameters(json!([
+                    {"name": "url", "valueUri": passed},
+                    {"name": "tx-resource", "resource": value_set(&passed, listing(&mixed))},
+                    filter(text)
+                ])),
+            )
+            .await;
+        check(response, expected, &format!("tx-resource, {text}"));
+    }
+
+    // A value set that lists reserved codes only, before and after an
+    // expansion without a filter.
+    let only = names.url("vs-filter-only-reserved");
+    app.import(bundle(vec![value_set(&only, listing(&["X1", "X2"]))]))
+        .await;
+    for round in 0..2 {
+        let response = app
+            .post_ok(
+                "/ValueSet/$expand",
+                parameters(json!([{"name": "url", "valueUri": only}, filter("X")])),
+            )
+            .await;
+        check(
+            response,
+            &reserved,
+            &format!("only reserved, round {round}"),
+        );
+        app.post_ok(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": only}])),
+        )
+        .await;
+    }
+
+    // A filter that matches a defined code only, and one that matches none.
+    let stored = names.url("vs-filter-defined");
+    app.import(bundle(vec![value_set(&stored, listing(&mixed))]))
+        .await;
+    for (text, expected) in [("A1", &["A1 Code A1"][..]), ("zzz", &[][..])] {
+        let response = app
+            .post_ok(
+                "/ValueSet/$expand",
+                parameters(json!([{"name": "url", "valueUri": stored}, filter(text)])),
+            )
+            .await;
+        check(response, expected, text);
+    }
+}
+
 // ── The codings of a CodeableConcept, in any order ──────────────────────────
 
 async fn assert_codeable_concept_order_contract(app: App) {
@@ -1347,6 +1474,11 @@ mod sqlite {
     }
 
     #[tokio::test]
+    async fn filtered_expansion() {
+        assert_filtered_expansion_contract(app()).await;
+    }
+
+    #[tokio::test]
     async fn unknown_code_version() {
         assert_unknown_code_version_contract(app()).await;
     }
@@ -1403,6 +1535,11 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn limits() {
         assert_limits_contract(app().await).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn filtered_expansion() {
+        assert_filtered_expansion_contract(app().await).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

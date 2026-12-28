@@ -3089,6 +3089,19 @@ async fn process_expand_inner<B: TerminologyBackend>(
             .await?;
             let unclosed_by = additions.unclosed_by.clone();
             reserved_global_supplements.extend(additions.used_global_supplements.iter().cloned());
+            // The backend returns none of these codes: its routes that answer
+            // with the codes as the compose writes them decline such a value
+            // set. Should one not, the code is still listed once.
+            let echoed = additions.take_out_of(&mut resp.contains);
+            if echoed > 0 {
+                tracing::warn!(
+                    echoed,
+                    "an expansion route returned reserved codes as the compose lists them"
+                );
+                if let Some(total) = resp.total.as_mut() {
+                    *total = total.saturating_sub(echoed as u32);
+                }
+            }
             let on_page = resp.contains.len();
             let offset = resp.offset.or(offset).unwrap_or(0) as usize;
             // A backend that reports no total has returned all there is.
