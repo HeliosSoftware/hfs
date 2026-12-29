@@ -14,7 +14,9 @@
 //! includes) are absent from the map; for those the provider returns `Ok(true)`
 //! — "not disproved here" — so it never blocks on codes it cannot check.
 
-use crate::effects::{CodedValue, Deferred, TerminologyError, TerminologyProvider, coded_value};
+use crate::effects::{
+    CodedValue, Deferred, Membership, TerminologyError, TerminologyProvider, coded_value,
+};
 use crate::engine::{ErrorKind, ValidationError};
 use crate::resolver::strip_canonical_version as strip_version;
 use async_trait::async_trait;
@@ -278,6 +280,101 @@ impl TerminologyProvider for CoreTerminology {
         // Unknown value set / non-coded shape → not disproved here (`Ok(true)`);
         // only a definite `Some(false)` from `member` is a binding failure.
         Ok(self.member(value_set, coded).unwrap_or(true))
+    }
+
+    async fn membership(&self, value_set: &str, coded: &CodedValue) -> Membership {
+        match self.member(value_set, coded) {
+            Some(true) => Membership::InSet,
+            Some(false) => Membership::NotInSet,
+            None => Membership::Unknown(format!(
+                "the embedded core value sets cannot judge '{value_set}'"
+            )),
+        }
+    }
+}
+
+/// Terminology answers gathered before a validation walk, so the walk can
+/// read them synchronously.
+///
+/// Slice matching runs inside the synchronous walk and cannot wait on a
+/// terminology server. [`crate::Validator::validate`] first walks the
+/// resource to collect the coded values that matching asks about
+/// ([`TerminologyQuestions`]), asks `provider` about each, and walks again
+/// with the answers here. A question with no answer reads as unknown.
+pub struct AnsweredTerminology {
+    provider: std::sync::Arc<dyn TerminologyProvider>,
+    answers: std::sync::RwLock<std::collections::HashMap<String, Membership>>,
+}
+
+/// The coded values a walk asked about and had no answer for.
+#[derive(Default)]
+pub struct TerminologyQuestions {
+    asked: std::sync::Mutex<Vec<(String, CodedValue)>>,
+}
+
+impl TerminologyQuestions {
+    pub(crate) fn record(&self, value_set: &str, coded: &CodedValue) {
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        let question = (value_set.to_string(), coded.clone());
+        if !asked.contains(&question) {
+            asked.push(question);
+        }
+    }
+
+    pub(crate) fn take(&self) -> Vec<(String, CodedValue)> {
+        std::mem::take(&mut *self.asked.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+fn answer_key(value_set: &str, coded: &CodedValue) -> String {
+    format!("{value_set}|{coded:?}")
+}
+
+impl AnsweredTerminology {
+    pub fn new(provider: std::sync::Arc<dyn TerminologyProvider>) -> Self {
+        Self {
+            provider,
+            answers: std::sync::RwLock::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Ask `provider` about every question in `questions` that has no answer
+    /// yet. Returns how many were new.
+    pub async fn answer(&self, questions: &TerminologyQuestions) -> usize {
+        let mut new = 0;
+        for (value_set, coded) in questions.take() {
+            let key = answer_key(&value_set, &coded);
+            if self
+                .answers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key)
+            {
+                continue;
+            }
+            let answer = self.provider.membership(&value_set, &coded).await;
+            self.answers
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, answer);
+            new += 1;
+        }
+        new
+    }
+}
+
+impl SliceTerminology for AnsweredTerminology {
+    fn member(&self, value_set: &str, coded: &CodedValue) -> Option<bool> {
+        match self
+            .answers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&answer_key(value_set, coded))
+        {
+            Some(Membership::InSet) => Some(true),
+            Some(Membership::NotInSet) => Some(false),
+            Some(Membership::Unknown(_)) | None => None,
+        }
     }
 }
 

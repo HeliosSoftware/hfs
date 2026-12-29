@@ -4,7 +4,8 @@
 //! These fixtures pin behavior the upstream conformance suite leaves
 //! unspecified: `excluded`, numeric array cardinality messages, fixed/pattern
 //! messages, `maxLength` / `minValue` / `maxValue`, slicing rules
-//! (closed/openAtEnd/ordered/@default, prohibited `max: 0` slices),
+//! (closed/openAtEnd/ordered/@default, ambiguous matches, prohibited `max: 0`
+//! slices),
 //! primitive-extension sidecars (`_field`),
 //! `elementReference` recursion, required-satisfied-by-choice-branch, and
 //! slice matchers (`type` / `profile` / `binding` / `exists` / `extension`,

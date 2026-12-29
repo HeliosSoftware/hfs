@@ -91,6 +91,24 @@
         }
       }
     },
+    "OverlapProfile": {
+      "base": "Resource",
+      "elements": {
+        "address": {
+          "slicing": {
+            "slices": {
+              "home": {
+                "match": { "type": "pattern", "value": { "use": "home" } },
+                "schema": { "required": ["type"] }
+              },
+              "paris": {
+                "match": { "type": "pattern", "value": { "city": "Paris" } }
+              }
+            }
+          }
+        }
+      }
+    },
     "ProhibitProfile": {
       "base": "Resource",
       "elements": {
@@ -197,6 +215,29 @@
           "type": "slice-order",
           "path": "Resource.address.1",
           "message": "slice 'home' is out of order (ordered slicing)"
+        }
+      ]
+    },
+    {
+      "desc": "ambiguous: each item matches one slice",
+      "schemas": ["OverlapProfile"],
+      "data": {
+        "resourceType": "Resource",
+        "address": [{ "use": "home", "type": "postal" }, { "city": "Paris" }]
+      }
+    },
+    {
+      "desc": "ambiguous: item matching two slices is reported, without the slices' own errors",
+      "schemas": ["OverlapProfile"],
+      "data": {
+        "resourceType": "Resource",
+        "address": [{ "city": "Paris" }, { "use": "home", "city": "Paris" }]
+      },
+      "errors": [
+        {
+          "type": "slice-ambiguous",
+          "path": "Resource.address.1",
+          "message": "item matches more than one slice: 'home', 'paris'"
         }
       ]
     },

@@ -111,11 +111,29 @@ pub(super) struct WalkCtx<'a> {
     /// value set is unknown to `terminology`). The slicing pass clears it
     /// before each item/slice test and reads it after.
     pub(super) slice_undecided: Cell<bool>,
+    /// Set by a `profile` slice matcher that put an item in a slice without
+    /// knowing that it belongs there: it fits the profile structurally
+    /// ([`conforms_to`]) but does not claim it or, under `verify_claims`,
+    /// claims it but does not fit. Cleared and read together with
+    /// `slice_undecided`.
+    pub(super) slice_inferred: Cell<bool>,
+    /// Makes a `profile` slice matcher check a `meta.profile` claim against
+    /// the profile. Set only while the slicing pass re-tests an item that
+    /// matched several slices, so other items cost no extra walk.
+    pub(super) verify_claims: Cell<bool>,
     /// This walk is a [`conforms_to`] side walk.
     side_walk: bool,
     /// Pinned canonicals that resolved to another version. Side walks share
     /// the walk's list, so each canonical is reported once.
     version_notes: &'a RefCell<VersionNotes>,
+    /// Terminology answers gathered before this walk, asked first.
+    answered: Option<&'a dyn SliceTerminology>,
+    /// Where the walk records terminology questions `answered` has no
+    /// answer for.
+    questions: Option<&'a crate::terminology::TerminologyQuestions>,
+    /// Checks profile invariants during slice matching.
+    slice_constraints: Option<&'a dyn crate::effects::ConstraintEvaluator>,
+    fhir_version: helios_fhir::FhirVersion,
 }
 
 /// See [`WalkCtx::version_notes`].
@@ -151,6 +169,36 @@ impl WalkCtx<'_> {
         }
     }
 
+    /// Whether any terminology source is configured for slice matching.
+    /// With none, a binding discriminator keeps its literal-URL contract.
+    pub(super) fn has_terminology(&self) -> bool {
+        self.terminology.is_some() || self.answered.is_some() || self.questions.is_some()
+    }
+
+    /// Is `coded` in `value_set`? The offline terminology answers first;
+    /// otherwise the answers gathered before the walk. `None` when neither
+    /// can tell, and the question is recorded for the next round.
+    pub(super) fn member(
+        &self,
+        value_set: &str,
+        coded: &crate::effects::CodedValue,
+    ) -> Option<bool> {
+        if let Some(tx) = self.terminology.as_deref()
+            && let Some(answer) = tx.member(value_set, coded)
+        {
+            return Some(answer);
+        }
+        if let Some(answered) = self.answered
+            && let Some(answer) = answered.member(value_set, coded)
+        {
+            return Some(answer);
+        }
+        if let Some(questions) = self.questions {
+            questions.record(value_set, coded);
+        }
+        None
+    }
+
     pub(super) fn error(&mut self, kind: ErrorKind, message: String) {
         self.errors.push(ValidationError::new(
             kind,
@@ -175,6 +223,28 @@ pub(super) fn validate(
     resolver: &dyn SchemaResolver,
     resource: &Value,
     opts: &ValidationOptions,
+) -> SyncOutcome {
+    validate_with(resolver, resource, opts, None, None)
+}
+
+/// [`validate`] with terminology answers gathered before the walk; the
+/// questions it could not answer are recorded in `questions`.
+pub(super) fn validate_asking(
+    resolver: &dyn SchemaResolver,
+    resource: &Value,
+    opts: &ValidationOptions,
+    answered: &dyn SliceTerminology,
+    questions: &crate::terminology::TerminologyQuestions,
+) -> SyncOutcome {
+    validate_with(resolver, resource, opts, Some(answered), Some(questions))
+}
+
+fn validate_with(
+    resolver: &dyn SchemaResolver,
+    resource: &Value,
+    opts: &ValidationOptions,
+    answered: Option<&dyn SliceTerminology>,
+    questions: Option<&crate::terminology::TerminologyQuestions>,
 ) -> SyncOutcome {
     let resource_type = resource
         .get("resourceType")
@@ -201,8 +271,14 @@ pub(super) fn validate(
         check_extension_context: opts.check_extension_context,
         terminology,
         slice_undecided: Cell::new(false),
+        slice_inferred: Cell::new(false),
+        verify_claims: Cell::new(false),
         side_walk: false,
         version_notes: &version_notes,
+        answered,
+        questions,
+        slice_constraints: opts.slice_constraints.as_deref(),
+        fhir_version: opts.fhir_version,
     };
 
     // Root schema-set: resourceType, then meta.profile claims, then
@@ -238,11 +314,15 @@ pub(super) fn validate(
     }
 }
 
-/// Does `data` validate against the profile `schema` (canonical `profile`)
-/// with no error? Used by `profile` slice matchers.
+/// Does `data` conform to the profile `schema` (canonical `profile`)?
+/// Used by `profile` slice matchers.
 ///
-/// A side walk over `data`: its findings are discarded, and so are its
-/// deferred effects, so invariants and terminology bindings do not count.
+/// A side walk over `data` checks its structure; its findings are
+/// discarded. Its deferred effects are then judged: required bindings
+/// against the walk's terminology, and invariants by
+/// `slice_constraints`. A binding the terminology cannot judge, or an
+/// invariant with no evaluator to run it, leaves the answer
+/// [`Conformance::Unknown`].
 /// Inside a side walk the answer is `true` without a further walk (the type
 /// was checked by the caller): otherwise a profile that slices by a profile
 /// of its own type would walk a nested value once per enclosing level, twice
@@ -252,9 +332,9 @@ pub(super) fn conforms_to(
     schema: Arc<FhirSchema>,
     profile: &str,
     data: &Value,
-) -> bool {
+) -> Conformance {
     if ctx.side_walk {
-        return true;
+        return Conformance::Conforms;
     }
     let resource_type = data.get("resourceType").and_then(Value::as_str);
     let mut side = WalkCtx {
@@ -267,24 +347,119 @@ pub(super) fn conforms_to(
         check_extension_context: false,
         terminology: ctx.terminology.clone(),
         slice_undecided: Cell::new(false),
+        slice_inferred: Cell::new(false),
+        verify_claims: Cell::new(false),
         side_walk: true,
         version_notes: ctx.version_notes,
+        answered: ctx.answered,
+        questions: ctx.questions,
+        slice_constraints: ctx.slice_constraints,
+        fhir_version: ctx.fhir_version,
     };
     let mut set = SchemaSet::new();
     if let Some(resource_type) = resource_type {
         // A side walk discards its findings, so an unknown type has to fail
         // the conformance check here rather than as a reported error.
         let Some(base) = resource_type_schema(side.resolver, resource_type) else {
-            return false;
+            return Conformance::DoesNot;
         };
         add_schemas_to_set(&mut side, &mut set, base, resource_type);
     }
     add_schemas_to_set(&mut side, &mut set, schema, profile);
     validate_node(&mut side, &set, data);
-    !side
+    if side
         .errors
         .iter()
         .any(|error| error.severity == Severity::Error)
+    {
+        return Conformance::DoesNot;
+    }
+    judge_deferred(ctx, data, &side.deferred)
+}
+
+/// Whether an item conforms to a profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Conformance {
+    Conforms,
+    DoesNot,
+    /// Nothing checked says it does not, but a required binding or an
+    /// invariant could not be judged.
+    Unknown,
+}
+
+/// Judge the required bindings and invariants a side walk deferred.
+///
+/// A binding fails when the value carries no code, or when terminology
+/// places its code outside the ValueSet. An invariant fails when it fails.
+/// Either that terminology or the invariant evaluator cannot judge leaves
+/// the answer unknown; warnings and invariants that cannot be evaluated do
+/// not count against the item, as they do not fail validation.
+fn judge_deferred(ctx: &WalkCtx<'_>, data: &Value, deferred: &[Deferred]) -> Conformance {
+    use crate::effects::{ConstraintOutcome, DeferredConstraint};
+    let mut unknown = false;
+    let mut constraints = Vec::new();
+    for d in deferred {
+        match d {
+            Deferred::Binding {
+                binding,
+                value,
+                type_hint,
+                ..
+            } if binding.strength.as_deref() == Some("required") => {
+                let Some(coded) = crate::effects::coded_value(value, type_hint.as_deref()) else {
+                    continue;
+                };
+                if !super::slicing::carries_a_code(&coded) {
+                    return Conformance::DoesNot;
+                }
+                match ctx.member(&binding.value_set, &coded) {
+                    Some(true) => {}
+                    Some(false) => return Conformance::DoesNot,
+                    None => unknown = true,
+                }
+            }
+            Deferred::Binding { .. } => {}
+            Deferred::Constraint {
+                path,
+                id,
+                expression,
+                severity,
+                ..
+            } => {
+                if matches!(severity.as_deref(), None | Some("error")) {
+                    constraints.push(DeferredConstraint {
+                        path,
+                        id,
+                        expression,
+                    });
+                }
+            }
+        }
+    }
+    if !constraints.is_empty() {
+        match ctx.slice_constraints {
+            Some(evaluator) => {
+                for outcome in evaluator.evaluate_all(data, ctx.fhir_version, &constraints) {
+                    match outcome {
+                        ConstraintOutcome::Failed | ConstraintOutcome::EvaluationFailed(_) => {
+                            return Conformance::DoesNot;
+                        }
+                        ConstraintOutcome::ResourceNotLoaded(_)
+                        | ConstraintOutcome::BudgetExhausted(_) => unknown = true,
+                        ConstraintOutcome::Passed | ConstraintOutcome::NotEvaluable(_) => {}
+                    }
+                }
+            }
+            // Without an evaluator the invariants are not judged, so
+            // conformance stays unknown.
+            None => unknown = true,
+        }
+    }
+    if unknown {
+        Conformance::Unknown
+    } else {
+        Conformance::Conforms
+    }
 }
 
 /// Schema for a `resourceType` value, or `None` when the string is not the

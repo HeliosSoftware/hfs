@@ -60,8 +60,13 @@
 //!   caller must supply). R5/R6 `position` discriminators are not translated. A binding matcher
 //!   whose payload is a ValueSet URL consults
 //!   `ValidationOptions::slice_terminology` when set, otherwise the embedded
-//!   core pack for `slice_binding_version`. With neither set, that URL matches
-//!   only when the instance literally carries it. Mixed-kind discriminator
+//!   core pack for `slice_binding_version`, otherwise answers gathered from
+//!   `slice_terminology_provider` during [`Validator::validate`]. With none
+//!   of those, that URL matches only when the instance literally carries it.
+//!   A profile slice consults the same terminology for the profile's
+//!   required bindings, and `slice_constraints` for its invariants. A code
+//!   the terminology cannot judge is unknown: the item is not ruled out of
+//!   the slice, and the slice's `min` is not enforced. Mixed-kind discriminator
 //!   sets AND together as `type: "all"`.
 //! - `refers` (reference target types) is enforced only where the reference
 //!   names its target type (`Type/id`, an absolute URL ending in one, or
@@ -103,7 +108,7 @@ pub use editor::{
 };
 pub use effects::{
     CodedValue, ConstraintEvaluator, ConstraintOutcome, Deferred, DeferredConstraint,
-    EffectHandlers, TerminologyError, TerminologyProvider,
+    EffectHandlers, Membership, TerminologyError, TerminologyProvider,
 };
 pub use engine::{
     ErrorKind, Severity, SyncOutcome, UnknownProfilePolicy, ValidationError, ValidationOptions,
