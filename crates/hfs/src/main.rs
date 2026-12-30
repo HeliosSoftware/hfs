@@ -4282,7 +4282,11 @@ fn spawn_submit_workers(
                     "could not remove orphaned search-index rebuild checkpoints"
                 ),
             }
-            match jobs.list_manifests_awaiting_reindex(256).await {
+            match helios_persistence::core::bulk_submit_worker::all_manifests_awaiting_reindex(
+                jobs.as_ref(),
+            )
+            .await
+            {
                 Ok(pending) if !pending.is_empty() => {
                     info!(
                         manifests = pending.len(),
@@ -4298,6 +4302,7 @@ fn spawn_submit_workers(
                         if manifest.resource_types.is_empty() {
                             continue;
                         }
+                        hook.wait_for_room().await;
                         helios_persistence::core::fire_deferred_reindex(
                             jobs.as_ref(),
                             hook.as_ref(),

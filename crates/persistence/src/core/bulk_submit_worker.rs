@@ -536,6 +536,21 @@ pub struct PendingReindex {
     pub added_at: Option<DateTime<Utc>>,
 }
 
+/// Every manifest that still owes a rebuild, oldest first.
+pub async fn all_manifests_awaiting_reindex<J>(jobs: &J) -> StorageResult<Vec<PendingReindex>>
+where
+    J: SubmitWorkerStorage + ?Sized,
+{
+    let mut limit = 256_u32;
+    loop {
+        let pending = jobs.list_manifests_awaiting_reindex(limit).await?;
+        if pending.len() < limit as usize {
+            return Ok(pending);
+        }
+        limit = limit.saturating_mul(8);
+    }
+}
+
 /// Puts the manifests a stored checkpoint names ahead of their tenant's other
 /// pending manifests, keeping the order otherwise (#4342).
 ///
@@ -1413,6 +1428,11 @@ pub trait DeferredReindexHook: Send + Sync {
         self.reindex_types_with_context(tenant, types.into_iter().collect(), context)
             .await;
     }
+
+    /// Waits while so much named work is queued that more should not be read
+    /// yet. For a restarted server, which may find any number of manifests
+    /// pending; the worker never waits.
+    async fn wait_for_room(&self) {}
 }
 
 /// Turns each committed ingestion batch into [`WriteEvent::Counts`] for the
@@ -10544,6 +10564,38 @@ mod tests {
             deferred_reindex_since(added_at, StdDuration::from_secs(u64::MAX)),
             added_at
         );
+    }
+
+    /// #4342: a restart finds every pending manifest, however many there are.
+    #[tokio::test]
+    async fn every_pending_manifest_is_listed() {
+        let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+        backend.init_schema().unwrap();
+        let tenant = tenant();
+        let submission = SubmissionId::generate("many");
+        backend
+            .create_submission(&tenant, &submission, None)
+            .await
+            .unwrap();
+        for (added, total) in [(256, 256), (44, 300)] {
+            for _ in 0..added {
+                backend
+                    .add_manifest(&tenant, &submission, None, None)
+                    .await
+                    .unwrap();
+            }
+            backend
+                .get_connection()
+                .unwrap()
+                .execute("UPDATE bulk_manifests SET index_pending = 1", [])
+                .unwrap();
+            let pending = all_manifests_awaiting_reindex(backend.as_ref())
+                .await
+                .unwrap();
+            let distinct: std::collections::BTreeSet<_> =
+                pending.iter().map(|p| p.manifest_id.as_str()).collect();
+            assert_eq!((pending.len(), distinct.len()), (total, total));
+        }
     }
 
     /// #4342: a stop right before the marker is written must not leave the

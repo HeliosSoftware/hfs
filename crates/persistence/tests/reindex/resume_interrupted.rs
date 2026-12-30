@@ -38,7 +38,11 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct Reads {
     cursors: Mutex<Vec<Option<String>>>,
+    /// The ids asked for by name, one entry per read.
+    named: Mutex<Vec<Vec<String>>>,
     hang_on: Option<usize>,
+    /// The manifests name their resources, as small ones do.
+    by_id: bool,
     /// The rebuild has no time floor, so it walks its types whole.
     no_floor: bool,
     hung: tokio::sync::Notify,
@@ -111,6 +115,15 @@ impl ReindexSource for TrackedSource {
         resource_type: &str,
         ids: &[String],
     ) -> StorageResult<Vec<StoredResource>> {
+        let read = {
+            let mut named = self.reads.named.lock();
+            named.push(ids.to_vec());
+            named.len()
+        };
+        if self.reads.hang_on == Some(read) {
+            self.reads.hung.notify_one();
+            std::future::pending::<()>().await;
+        }
         self.inner
             .fetch_resources_by_ids(tenant, resource_type, ids)
             .await
@@ -327,6 +340,7 @@ async fn start_server<B>(
     ));
     let hook = ReindexOnFinish::new(operation)
         .with_batch_size(PAGE)
+        .with_max_resources(2 * PATIENTS)
         .with_ledger(ledger);
     backend.clear_orphaned_reindex_checkpoints().await.unwrap();
     let mut pending = Vec::new();
@@ -346,8 +360,13 @@ async fn start_server<B>(
             manifest.added_at.filter(|_| !reads.no_floor),
             DeferredReindexScoping {
                 since_margin: Duration::from_secs(60),
-                // By type and time, as a manifest too large to list its ids.
-                ids_max: 0,
+                // `0` is by type and time, as a manifest too large to list its
+                // ids.
+                ids_max: if reads.by_id {
+                    DeferredReindexScoping::default().ids_max
+                } else {
+                    0
+                },
             },
         )
         .await;
@@ -453,6 +472,78 @@ pub async fn assert_interrupted_rebuild_resumes<B>(
         );
         assert_eq!(found(&*backend, &tenant).await, PATIENTS);
     }
+}
+
+/// Small manifests name their resources and keep no checkpoint, so what a stop
+/// repeats is the generation it interrupted: the manifests of the ones before it
+/// are finished, whatever is still queued (#4342).
+pub async fn assert_a_restart_repeats_only_the_manifests_under_way<B>(
+    backend: Arc<B>,
+    registries: Arc<TenantSearchRegistries>,
+) where
+    B: StreamingBulkSubmitProvider
+        + SubmitClaimStrategy
+        + SubmitWorkerStorage
+        + SearchProvider
+        + ReindexSource
+        + ReindexTarget
+        + 'static,
+{
+    let writers: [Arc<dyn ReindexTarget>; 1] = [backend.clone()];
+    let tenant = tenant("resume-small");
+    let mut manifests = Vec::new();
+    for prefix in ["a", "b", "c", "d", "e"] {
+        manifests.push(seed_ids(&*backend, &tenant, prefix).await);
+    }
+    let all: Vec<&str> = manifests.iter().map(String::as_str).collect();
+
+    // A generation takes two manifests, so the last page is never in the first.
+    let first = Arc::new(Reads {
+        by_id: true,
+        hang_on: Some(5 * PATIENTS / PAGE as usize),
+        ..Default::default()
+    });
+    start_server(
+        &backend,
+        &registries,
+        &writers,
+        backend.clone(),
+        &first,
+        &all,
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, first.hung.notified())
+        .await
+        .expect("the first server reaches its last page");
+    let mut left = Vec::new();
+    for manifest_id in &all {
+        if !owed(&*backend, manifest_id).await.is_empty() {
+            left.push(*manifest_id);
+        }
+    }
+    assert!((1..=2).contains(&left.len()), "still owed: {left:?}");
+
+    let second = Arc::new(Reads {
+        by_id: true,
+        ..Default::default()
+    });
+    start_server(
+        &backend,
+        &registries,
+        &writers,
+        backend.clone(),
+        &second,
+        &left,
+    )
+    .await;
+    for manifest_id in &left {
+        wait_settled(&*backend, &tenant, manifest_id).await;
+    }
+    assert_eq!(
+        second.named.lock().iter().flatten().count(),
+        left.len() * PATIENTS
+    );
+    assert_eq!(found(&*backend, &tenant).await, 5 * PATIENTS);
 }
 
 /// Another manifest that is pending next to the interrupted rebuild, and which

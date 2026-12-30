@@ -218,8 +218,10 @@ from before this checkpoint existed (#4342) ran on the database in between,
 delete the rows of `search_reindex_checkpoints` before starting this one: that
 build may have cleared index rows the checkpoint counts, and searches would then
 miss those resources. A rebuild of up to
-`HFS_BULK_SUBMIT_REINDEX_IDS_MAX` resources goes by resource id, keeps no
-checkpoint and is repeated whole. The marker is cleared once the rebuild
+`HFS_BULK_SUBMIT_REINDEX_IDS_MAX` resources goes by resource id and keeps no
+checkpoint. Such manifests are rebuilt in groups of up to 50,000 resources, each
+finished before the next begins, so a stop repeats at most the group under way,
+however many manifests are pending. The marker is cleared once the rebuild
 finishes; one that failed twice or was cancelled keeps it, and the next start
 tries again. An S3 job store records neither, so there it needs a manual
 `POST /$reindex`.

@@ -3656,7 +3656,8 @@ them starts every interrupted rebuild over, and a wrapper store has to forward
 them. The progress is saved only after the index rows it describes, so it can lag
 behind the index but never lead it. `src/search/reindex_checkpoint.rs` states what
 a store must guarantee and when a checkpoint is discarded. Rebuilds by resource id
-and explicit `$reindex` jobs keep no checkpoint. An index kept outside the
+and explicit `$reindex` jobs keep no checkpoint; the former run in groups of whole
+manifests of up to 50,000 resources, and a restart repeats at most one group. An index kept outside the
 checkpoint's store (Elasticsearch) says which index it is and how far it was
 written through `ReindexTarget::index_state`, and a rebuild starts over when it is
 another index or went back.

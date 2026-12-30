@@ -3,7 +3,7 @@
 //! Provides the ability to rebuild search indexes for existing resources
 //! when new SearchParameters are added or when indexes need to be repaired.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -2201,7 +2201,18 @@ pub(crate) struct AutomaticRunOptions {
     pub(crate) batch_bytes: u64,
     /// `ReindexRequest::streams` for the runs the hook starts (`0` = auto).
     pub(crate) streams: u32,
+    /// Resources one generation takes from the manifests that named theirs. A
+    /// single manifest with more is still taken whole.
+    pub(crate) max_resources: usize,
 }
+
+/// As many as one manifest names at most by default
+/// (`HFS_BULK_SUBMIT_REINDEX_IDS_MAX`).
+const DEFAULT_MAX_GENERATION_RESOURCES: usize = 50_000;
+
+/// How many named resources may be queued before a restarted server waits with
+/// the next pending manifest, so that it does not hold every id in memory.
+const MAX_QUEUED_RESOURCES: usize = 1_000_000;
 
 impl Default for AutomaticRunOptions {
     fn default() -> Self {
@@ -2211,6 +2222,7 @@ impl Default for AutomaticRunOptions {
             bulk_index_rebuild_since: false,
             batch_bytes: 0,
             streams: 0,
+            max_resources: DEFAULT_MAX_GENERATION_RESOURCES,
         }
     }
 }
@@ -2275,22 +2287,29 @@ fn merged_type_request(requests: &TypeRequests) -> TypeRequest {
     merged
 }
 
+/// Resources to rebuild one by one: what a manifest's receipts named for its
+/// deferred rebuild (#945 L3), or what a finished generation failed on
+/// transiently (#1125).
+struct ResourceRequest {
+    /// The manifests that are not rebuilt until these resources are.
+    manifests: BTreeSet<String>,
+    resources: BTreeSet<ResourceRef>,
+    /// A manifest named these, so the generation gets the same one retry a
+    /// whole-type generation gets. A pure retry is not retried again.
+    first_attempt: bool,
+}
+
 #[derive(Default)]
 struct AutomaticTenantState {
     /// Merged into one generation when the driver takes them, not replaced like
     /// `context`. They are kept apart until then because a generation that
     /// continues a checkpoint takes only the manifests it names (#4342).
     type_requests: TypeRequests,
-    /// Resources a finished generation failed on transiently, queued for a
-    /// retry that covers only them (#1125) — or the resources a manifest's
-    /// receipts named for its deferred rebuild (#945 L3). A resource
-    /// generation that fails is not retried again.
-    pending_resources: BTreeSet<ResourceRef>,
-    /// Whether `pending_resources` holds resources a request named (a
-    /// manifest's receipts), not only the retry of a failed generation. Such
-    /// a resource generation is a first attempt and gets the same one retry
-    /// a whole-type generation gets; a pure retry is not retried again.
-    pending_resources_first_attempt: bool,
+    /// Individual resources, queued per manifest so that a generation takes
+    /// whole manifests, no more than [`AutomaticRunOptions::max_resources`],
+    /// and clears their markers when it ends: a stop then repeats one
+    /// generation, not every manifest that was pending (#4342).
+    resource_requests: VecDeque<ResourceRequest>,
     next_generation: u64,
     consecutive_failures: u8,
     /// The most recent request merged into the pending generation. Only its
@@ -2331,10 +2350,69 @@ impl AutomaticTenantState {
             self.request_types(context.manifest_id.clone(), types, context.ingested_since);
         }
         if !resources.is_empty() {
-            self.pending_resources_first_attempt = true;
+            let manifests: BTreeSet<String> = context.manifest_id.iter().cloned().collect();
+            match self
+                .resource_requests
+                .iter_mut()
+                .find(|request| request.first_attempt && request.manifests == manifests)
+            {
+                Some(request) => request.resources.extend(resources),
+                None => self.resource_requests.push_back(ResourceRequest {
+                    manifests,
+                    resources,
+                    first_attempt: true,
+                }),
+            }
         }
-        self.pending_resources.extend(resources);
         self.owe_manifest(context);
+    }
+
+    fn queued_resources(&self) -> usize {
+        self.resource_requests
+            .iter()
+            .map(|request| request.resources.len())
+            .sum()
+    }
+
+    /// Takes the resources of the next generation: whole requests, oldest
+    /// first, up to `max` resources, but at least one request. Retries are not
+    /// mixed with first attempts.
+    fn take_resource_requests(&mut self, max: usize) -> Option<ResourceRequest> {
+        let mut taken = self.resource_requests.pop_front()?;
+        while let Some(next) = self.resource_requests.pop_front_if(|next| {
+            next.first_attempt == taken.first_attempt
+                && taken.resources.len() + next.resources.len() <= max
+        }) {
+            taken.manifests.extend(next.manifests);
+            taken.resources.extend(next.resources);
+        }
+        Some(taken)
+    }
+
+    /// Queues the retry of `resources`, which a generation over `manifests`
+    /// failed on. It goes first, so that those manifests finish before others
+    /// begin.
+    fn retry_resources(&mut self, manifests: BTreeSet<String>, resources: Vec<ResourceRef>) {
+        self.resource_requests.push_front(ResourceRequest {
+            manifests,
+            resources: resources.into_iter().collect(),
+            first_attempt: false,
+        });
+    }
+
+    /// Takes the markers the generation about to start clears when it ends:
+    /// those of the manifests that have nothing else queued.
+    fn take_finishing_manifests(&mut self) -> BTreeSet<String> {
+        let owed = std::mem::take(&mut self.owed_manifests);
+        let (queued, finishing) = owed.into_iter().partition(|manifest| {
+            self.type_requests.contains_key(&Some(manifest.clone()))
+                || self
+                    .resource_requests
+                    .iter()
+                    .any(|request| request.manifests.contains(manifest))
+        });
+        self.owed_manifests = queued;
+        finishing
     }
 
     fn request_types(
@@ -3355,7 +3433,7 @@ impl AutomaticReindexCoordinator {
                     manifest = ?context.manifest_id,
                     types = ?merged_type_request(&state.type_requests).types,
                     since = ?merged_type_request(&state.type_requests).since.floor(),
-                    resources = state.pending_resources.len(),
+                    resources = state.queued_resources(),
                     "merged deferred reindex work into the pending generation"
                 );
                 return;
@@ -3423,6 +3501,27 @@ impl AutomaticReindexCoordinator {
         tokio::spawn(self.run_tenant(op, tenant, tenant_id, limits, resident_permit));
     }
 
+    /// Waits until fewer than [`MAX_QUEUED_RESOURCES`] named resources are
+    /// queued over all tenants.
+    async fn wait_for_room(&self) {
+        loop {
+            // Created before the count, so a generation that ends in between
+            // still wakes it.
+            let changed = self.tenant_changed.notified();
+            let queued: usize = self
+                .tenants
+                .lock()
+                .await
+                .values()
+                .map(AutomaticTenantState::queued_resources)
+                .sum();
+            if queued < MAX_QUEUED_RESOURCES {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     async fn run_tenant(
         self: Arc<Self>,
         op: Arc<ReindexOperation>,
@@ -3461,6 +3560,7 @@ impl AutomaticReindexCoordinator {
                 context,
                 covered_manifests,
                 owed_manifests,
+                worked,
                 options,
                 ledger,
             ) = {
@@ -3474,6 +3574,8 @@ impl AutomaticReindexCoordinator {
                 // queued resources may well predate its floor — so they stay
                 // queued for a resource generation of their own (#945 L3).
                 let mut first_attempt = false;
+                // Whose work this generation does, all of it or a part.
+                let mut worked: BTreeSet<String> = BTreeSet::new();
                 let mut requesters: BTreeSet<Option<String>> = BTreeSet::new();
                 let mut continues_first = false;
                 let scope = if !state.type_requests.is_empty() {
@@ -3489,21 +3591,28 @@ impl AutomaticReindexCoordinator {
                             "continuing the interrupted search index rebuild first; the other pending manifests are rebuilt after it"
                         );
                     } else if since.is_none() {
-                        state
-                            .pending_resources
-                            .retain(|resource| !types.contains(&resource.resource_type));
+                        state.resource_requests.retain_mut(|request| {
+                            let queued = request.resources.len();
+                            request
+                                .resources
+                                .retain(|resource| !types.contains(&resource.resource_type));
+                            if request.resources.len() < queued {
+                                worked.extend(request.manifests.iter().cloned());
+                            }
+                            !request.resources.is_empty()
+                        });
                     }
+                    worked.extend(requesters.iter().flatten().cloned());
                     GenerationScope::Types {
                         types: types.into_iter().collect(),
                         since,
                     }
-                } else if !state.pending_resources.is_empty() {
-                    first_attempt = std::mem::take(&mut state.pending_resources_first_attempt);
-                    GenerationScope::Resources(
-                        std::mem::take(&mut state.pending_resources)
-                            .into_iter()
-                            .collect(),
-                    )
+                } else if let Some(request) =
+                    state.take_resource_requests(state.options.max_resources)
+                {
+                    first_attempt = request.first_attempt;
+                    worked = request.manifests;
+                    GenerationScope::Resources(request.resources.into_iter().collect())
                 } else {
                     tenants.remove(&tenant_id);
                     return;
@@ -3527,21 +3636,12 @@ impl AutomaticReindexCoordinator {
                     } else {
                         state.owed_manifests.clone()
                     },
-                    // The generation covers every manifest merged into it, so
-                    // it takes all of their markers, as it takes their types.
-                    // While resources stay queued behind it (a time-scoped
-                    // generation leaves them, #945 L3), the markers stay too:
-                    // the manifests that queued them are not rebuilt until
-                    // the generation that drains the queue finishes, and a
-                    // restart in between must still resume them.
-                    if !state.pending_resources.is_empty() {
-                        BTreeSet::new()
-                    } else if continues_first {
-                        state.owed_manifests.retain(|id| !continued.contains(id));
-                        continued
-                    } else {
-                        std::mem::take(&mut state.owed_manifests)
-                    },
+                    // A manifest that stays queued in part (a time-scoped
+                    // generation leaves named resources, #945 L3) keeps its
+                    // marker until the generation that does the rest: a
+                    // restart in between must still resume it.
+                    state.take_finishing_manifests(),
+                    worked,
                     state.options,
                     state.ledger.clone(),
                 )
@@ -3566,9 +3666,9 @@ impl AutomaticReindexCoordinator {
             }
 
             // A generation of whole types stores its progress and continues
-            // an interrupted one's (#4342). Named resources are at most a few
-            // minutes' work and have no cursor; a generation that owes no
-            // marker would never be resumed.
+            // an interrupted one's (#4342). Named resources have no cursor, and
+            // a generation takes few enough of them to repeat it; one that owes
+            // no marker would never be resumed.
             let checkpoint = match (&ledger, &scope) {
                 (Some(ledger), GenerationScope::Types { since, .. })
                     if !covered_manifests.is_empty() =>
@@ -3686,7 +3786,7 @@ impl AutomaticReindexCoordinator {
                                     };
                                     if !retry_resources.is_empty() {
                                         retry = Some(Some(retry_resources.len()));
-                                        state.pending_resources.extend(retry_resources);
+                                        state.retry_resources(worked.clone(), retry_resources);
                                     }
                                 }
                                 state.consecutive_failures = 0;
@@ -3697,7 +3797,7 @@ impl AutomaticReindexCoordinator {
                             // — unless this generation already was the retry.
                             (GenerationScope::Types { .. }, RetryScope::Resources(resources)) => {
                                 if state.consecutive_failures == 0 {
-                                    state.pending_resources.extend(resources.iter().cloned());
+                                    state.retry_resources(worked.clone(), resources.clone());
                                     retry = Some(Some(resources.len()));
                                 }
                                 state.consecutive_failures = 0;
@@ -3736,10 +3836,18 @@ impl AutomaticReindexCoordinator {
                 // it owed go with the retry and are cleared when that ends. A
                 // failure that is not retried leaves them set for a restart to
                 // resume, as does a cancellation.
+                // Then no later generation may clear them either, if the manifest
+                // had more work queued.
                 if retry.is_some() {
                     state.owed_manifests.extend(owed_manifests.iter().cloned());
+                } else if matches!(
+                    outcome,
+                    AutomaticGenerationOutcome::Failed { .. }
+                        | AutomaticGenerationOutcome::Cancelled
+                ) {
+                    state.owed_manifests.retain(|id| !worked.contains(id));
                 }
-                if state.type_requests.is_empty() && state.pending_resources.is_empty() {
+                if state.type_requests.is_empty() && state.resource_requests.is_empty() {
                     tenants.remove(&tenant_id);
                     false
                 } else {
@@ -6630,6 +6738,13 @@ impl ReindexOnFinish {
         self
     }
 
+    /// Caps the resources one generation takes from the manifests that named
+    /// theirs, in whole manifests: what a restart repeats at most (#4342).
+    pub fn with_max_resources(mut self, max_resources: usize) -> Self {
+        self.options.max_resources = max_resources;
+        self
+    }
+
     /// The streams setting this hook's rebuild runs use (`0` = auto).
     pub fn streams(&self) -> u32 {
         self.options.streams
@@ -6700,6 +6815,10 @@ impl crate::core::DeferredReindexHook for ReindexOnFinish {
         context: DeferredReindexContext,
     ) {
         self.enqueue(tenant, Vec::new(), resources, context).await;
+    }
+
+    async fn wait_for_room(&self) {
+        self.op.automatic.wait_for_room().await;
     }
 }
 
@@ -13778,7 +13897,51 @@ mod tests {
             merged_type_request(&state.type_requests).since,
             PendingSince::Unbounded
         );
-        assert_eq!(state.pending_resources.len(), 1);
+        assert_eq!(state.queued_resources(), 1);
+    }
+
+    /// #4342: a generation takes whole manifests up to the cap, and the markers
+    /// of exactly those that have nothing else queued.
+    #[test]
+    fn a_resource_generation_takes_whole_manifests_and_their_markers() {
+        let ids = |manifest: &str, count: usize| -> BTreeSet<ResourceRef> {
+            (0..count)
+                .map(|i| ResourceRef::new("Patient", format!("{manifest}-{i}")))
+                .collect()
+        };
+        let named =
+            |ids: &[&str]| -> BTreeSet<String> { ids.iter().map(|i| i.to_string()).collect() };
+        let mut state = AutomaticTenantState::default();
+        for (manifest, count) in [("a", 3), ("b", 3), ("c", 9), ("d", 1)] {
+            let context = since_context(manifest, None);
+            state.merge_request(BTreeSet::new(), ids(manifest, count), &context);
+        }
+        // `d` also owes a whole type.
+        state.request_types(Some("d".to_string()), ["Patient".to_string()], None);
+
+        for (manifests, resources, finishing) in [
+            (&["a", "b"][..], 6, &["a", "b"][..]),
+            // More than the cap on its own.
+            (&["c"], 9, &["c"]),
+            (&["d"], 1, &[]),
+        ] {
+            let taken = state.take_resource_requests(7).unwrap();
+            assert_eq!(taken.manifests, named(manifests));
+            assert_eq!(taken.resources.len(), resources);
+            assert_eq!(state.take_finishing_manifests(), named(finishing));
+        }
+        assert!(state.take_resource_requests(7).is_none());
+        state.type_requests.clear();
+        assert_eq!(state.take_finishing_manifests(), named(&["d"]));
+
+        // A retry goes first, alone, and holds its manifests' markers.
+        let context = since_context("e", None);
+        state.merge_request(BTreeSet::new(), ids("e", 1), &context);
+        state.retry_resources(named(&["a"]), vec![ResourceRef::new("Patient", "a-0")]);
+        state.owed_manifests.insert("a".to_string());
+        assert!(!state.take_resource_requests(7).unwrap().first_attempt);
+        assert_eq!(state.take_finishing_manifests(), named(&["a"]));
+        assert!(state.take_resource_requests(7).unwrap().first_attempt);
     }
 
     #[test]
@@ -13788,7 +13951,7 @@ mod tests {
             bulk_index_rebuild: true,
             bulk_index_rebuild_since: false,
             batch_bytes: 1 << 20,
-            streams: 0,
+            ..AutomaticRunOptions::default()
         };
         let opt_in_options = AutomaticRunOptions {
             bulk_index_rebuild_since: true,
@@ -14204,7 +14367,7 @@ mod tests {
     /// A time-scoped generation leaves queued resources for a resource
     /// generation of their own, so it must not clear the markers of the
     /// manifests that queued them: a restart between the two would forget
-    /// that their resources still owe a rebuild.
+    /// that their resources still owe a rebuild. Its own manifest is done.
     #[tokio::test]
     async fn markers_stay_while_resources_are_queued_behind_a_time_scoped_generation() {
         let (backend, mut events) = ControlledBackend::new(Vec::new(), 0);
@@ -14244,7 +14407,7 @@ mod tests {
         // Generation 2 fetches the queued resource by id; generation 1 has
         // finished and cleared what it owned by now.
         await_controlled_retry_write(&mut events, "ledger-since", "Patient").await;
-        assert_eq!(ledger.cleared(), vec!["m-1"]);
+        assert_eq!(ledger.cleared(), vec!["m-1", "m-3"]);
         backend.write_gate.add_permits(1);
         await_automatic_idle(&op).await;
         assert_eq!(ledger.await_cleared(3).await, vec!["m-1", "m-2", "m-3"]);

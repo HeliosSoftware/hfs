@@ -23520,6 +23520,21 @@ async fn mongodb_reindex_checkpoint_survives_another_pending_manifest() {
 }
 
 #[tokio::test]
+async fn mongodb_reindex_restart_repeats_only_the_manifests_under_way() {
+    let Some(backend) = create_backend("restart_small_manifests").await else {
+        eprintln!(
+            "Skipping mongodb_reindex_restart_repeats_only_the_manifests_under_way \
+             (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let backend = Arc::new(backend);
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_a_restart_repeats_only_the_manifests_under_way(backend, registries)
+        .await;
+}
+
+#[tokio::test]
 async fn mongodb_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker() {
     let Some(backend) = create_backend("checkpoint_finished").await else {
         eprintln!(

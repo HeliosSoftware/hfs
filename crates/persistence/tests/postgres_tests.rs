@@ -2466,6 +2466,17 @@ mod postgres_integration {
     }
 
     #[tokio::test]
+    async fn postgres_reindex_restart_repeats_only_the_manifests_under_way() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_a_restart_repeats_only_the_manifests_under_way(
+            backend, registries,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn postgres_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker() {
         let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
         let backend = Arc::new(create_backend().await);
