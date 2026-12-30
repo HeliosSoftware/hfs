@@ -9780,6 +9780,10 @@ impl ReindexTarget for PostgresBackend {
         self.end_bulk_index_rebuild_pg().await
     }
 
+    async fn restore_bulk_indexes(&self) -> StorageResult<()> {
+        self.restore_bulk_indexes_pg().await
+    }
+
     async fn clear_search_index(&self, tenant: &TenantContext) -> StorageResult<u64> {
         self.clear_search_index_for_types(tenant, None).await
     }

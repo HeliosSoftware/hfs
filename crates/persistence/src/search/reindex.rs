@@ -793,6 +793,15 @@ pub trait ReindexTarget: Send + Sync {
         Ok(())
     }
 
+    /// Builds the indexes an earlier run dropped and could not build again,
+    /// without dropping any. For a run that asked for bulk index rebuild mode
+    /// and does not enter it: the retry of a run whose
+    /// [`Self::end_bulk_index_rebuild`] failed has no page left to write, and
+    /// must not complete over missing indexes (#4342).
+    async fn restore_bulk_indexes(&self) -> StorageResult<()> {
+        Ok(())
+    }
+
     /// Rebuilds a whole page of resources — delete each one's stale entries,
     /// write fresh ones — returning a per-resource result of entries written,
     /// in input order.
@@ -6520,6 +6529,24 @@ async fn run_reindex(
                 format!("Failed to leave bulk index rebuild: {e}"),
             );
             return;
+        }
+    } else if request.bulk_index_rebuild && outcome.is_ok() {
+        for writer in &writers {
+            if let Err(e) = writer.restore_bulk_indexes().await {
+                log_job_end(
+                    &shared.stats.lock(),
+                    &jobs,
+                    &tenant_label,
+                    &job_id,
+                    OUTCOME_FAILED,
+                );
+                mark_failed(
+                    &jobs,
+                    &job_id,
+                    format!("Failed to build the indexes an earlier rebuild dropped: {e}"),
+                );
+                return;
+            }
         }
     }
 
@@ -15671,6 +15698,7 @@ mod tests {
         dirty: Vec<i64>,
         cleared_dirty: parking_lot::Mutex<Vec<i64>>,
         bulk_begun: std::sync::atomic::AtomicUsize,
+        bulk_restored: std::sync::atomic::AtomicUsize,
         /// What it says about its index; `Err` when it cannot be asked.
         index: parking_lot::Mutex<Result<Option<IndexState>, ()>>,
     }
@@ -15684,6 +15712,7 @@ mod tests {
                 dirty: vec![100],
                 cleared_dirty: parking_lot::Mutex::default(),
                 bulk_begun: std::sync::atomic::AtomicUsize::new(0),
+                bulk_restored: std::sync::atomic::AtomicUsize::new(0),
                 index: parking_lot::Mutex::new(Ok(None)),
             }
         }
@@ -15760,6 +15789,11 @@ mod tests {
 
         async fn begin_bulk_index_rebuild(&self) -> StorageResult<()> {
             self.bulk_begun.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn restore_bulk_indexes(&self) -> StorageResult<()> {
+            self.bulk_restored.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -15989,7 +16023,8 @@ mod tests {
     }
 
     /// The marker's clear was lost with the power: the rebuild is recognized as
-    /// done, reads nothing, drops no index, and clears the marker.
+    /// done, reads nothing, drops no index, builds those an earlier run could
+    /// not, and clears the marker.
     #[tokio::test]
     async fn a_finished_rebuild_with_its_marker_still_set_only_clears_the_marker() {
         let ledger = Arc::new(CheckpointLedger::default());
@@ -16008,6 +16043,7 @@ mod tests {
         assert!(source.fetched().is_empty());
         assert!(target.written().is_empty());
         assert_eq!(target.bulk_begun.load(Ordering::SeqCst), 0);
+        assert_eq!(target.bulk_restored.load(Ordering::SeqCst), 1);
         assert!(
             ledger
                 .events()

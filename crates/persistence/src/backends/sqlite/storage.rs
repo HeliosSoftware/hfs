@@ -6544,6 +6544,23 @@ impl ReindexTarget for SqliteBackend {
         .map_err(|e| internal_error(format!("bulk index rebuild end task failed: {e}")))?
     }
 
+    async fn restore_bulk_indexes(&self) -> StorageResult<()> {
+        if self.is_search_offloaded() {
+            return Ok(());
+        }
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let active = BULK_INDEX_REBUILDS.lock();
+            // A run inside the window builds them when it leaves.
+            if *active == 0 {
+                build_search_value_indexes(&*this.get_connection()?)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| internal_error(format!("bulk index restore task failed: {e}")))?
+    }
+
     async fn clear_search_index(&self, tenant: &TenantContext) -> StorageResult<u64> {
         self.clear_search_index_for_types(tenant, None).await
     }
@@ -8255,7 +8272,15 @@ mod tests {
         backend.begin_bulk_index_rebuild().await.unwrap();
         backend.end_bulk_index_rebuild().await.unwrap();
         assert_eq!(index_names(&backend), kept);
+        // A run that only restores leaves them to the one inside the window.
+        backend.restore_bulk_indexes().await.unwrap();
+        assert_eq!(index_names(&backend), kept);
         backend.end_bulk_index_rebuild().await.unwrap();
+        assert_eq!(index_names(&backend), before);
+        // Once no run is inside, it builds what a failed end left out (#4342).
+        super::super::schema::drop_bulk_rebuild_indexes(&backend.get_connection().unwrap())
+            .unwrap();
+        backend.restore_bulk_indexes().await.unwrap();
         assert_eq!(index_names(&backend), before);
 
         // The whole run, through the driver, on a database whose rows were

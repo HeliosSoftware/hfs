@@ -45,6 +45,8 @@ struct Reads {
     by_id: bool,
     /// The rebuild has no time floor, so it walks its types whole.
     no_floor: bool,
+    /// The rebuild drops the value indexes and builds them at its end.
+    bulk_index_rebuild: bool,
     hung: tokio::sync::Notify,
     during_count: tokio::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
@@ -345,6 +347,7 @@ async fn start_server<B>(
     let hook = ReindexOnFinish::new(operation)
         .with_batch_size(PAGE)
         .with_max_resources(2 * PATIENTS)
+        .with_bulk_index_rebuild(reads.bulk_index_rebuild)
         .with_ledger(ledger);
     backend.clear_orphaned_reindex_checkpoints().await.unwrap();
     let mut pending = Vec::new();
@@ -653,6 +656,49 @@ pub async fn assert_finished_rebuild_is_not_repeated<B>(
     wait_settled(&*backend, &tenant, &manifest_id).await;
 
     assert_eq!(*second.cursors.lock(), [], "nothing was read again");
+    assert_eq!(found(&*backend, &tenant).await, PATIENTS);
+}
+
+/// The caller makes the index build at the end of a bulk index rebuild fail
+/// once. The retry finds every page written, so it reads none, and must still
+/// build the indexes before it clears the marker; the caller checks them.
+#[allow(dead_code)] // Only PostgreSQL can make an index build fail on demand.
+pub async fn assert_a_failed_index_build_is_retried<B>(
+    backend: Arc<B>,
+    registries: Arc<TenantSearchRegistries>,
+) where
+    B: StreamingBulkSubmitProvider
+        + SubmitClaimStrategy
+        + SubmitWorkerStorage
+        + SearchProvider
+        + ReindexSource
+        + ReindexTarget
+        + 'static,
+{
+    let writers: [Arc<dyn ReindexTarget>; 1] = [backend.clone()];
+    let tenant = tenant("resume-index-build");
+    let manifest_id = seed(&*backend, &tenant).await;
+    let reads = Arc::new(Reads {
+        no_floor: true,
+        bulk_index_rebuild: true,
+        ..Default::default()
+    });
+    start_server(
+        &backend,
+        &registries,
+        &writers,
+        backend.clone(),
+        &reads,
+        &[&manifest_id],
+    )
+    .await;
+    wait_settled(&*backend, &tenant, &manifest_id).await;
+
+    assert_eq!(
+        reads.cursors.lock().iter().filter(|c| c.is_none()).count(),
+        1,
+        "the retry reads nothing again"
+    );
     assert_eq!(found(&*backend, &tenant).await, PATIENTS);
 }
 

@@ -2557,6 +2557,44 @@ mod postgres_integration {
             .await;
     }
 
+    /// Its own database: the injected failure hits any `CREATE INDEX` in it.
+    #[tokio::test]
+    async fn postgres_reindex_retry_builds_the_indexes_the_first_run_could_not() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let (backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+        let before = search_index_definitions(&client).await;
+        // The rollback of the failed statement does not take the sequence back.
+        client
+            .batch_execute(
+                "CREATE SEQUENCE index_builds;
+                 CREATE FUNCTION fail_first_index_build() RETURNS event_trigger
+                 LANGUAGE plpgsql AS $$ BEGIN
+                     IF nextval('public.index_builds') = 1 THEN
+                         RAISE EXCEPTION 'injected index build failure';
+                     END IF;
+                 END $$;
+                 CREATE EVENT TRIGGER fail_first_index_build ON ddl_command_start
+                 WHEN TAG IN ('CREATE INDEX') EXECUTE FUNCTION fail_first_index_build()",
+            )
+            .await
+            .unwrap();
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_a_failed_index_build_is_retried(
+            Arc::new(backend),
+            registries,
+        )
+        .await;
+        let builds: i64 = client
+            .query_one("SELECT last_value FROM index_builds", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(builds > 1, "the first run dropped and built indexes");
+        assert_eq!(deferred_index_rows(&client).await, 0);
+        assert_eq!(search_index_definitions(&client).await, before);
+    }
+
     #[tokio::test]
     async fn postgres_reindex_checkpoint_invalidated_while_counting_is_not_resumed() {
         let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
