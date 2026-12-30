@@ -526,7 +526,16 @@ impl PageFailure {
                 if matches!(classification, BackendError::Internal { .. })
                     && (error.contains_label("RetryableWriteError")
                         || error.contains_label("RetryableError")
-                        || concern.is_some_and(|error| is_primary_change(error.code)))
+                        || concern.is_some_and(|error| is_transient_write_code(error.code))
+                        || matches!(
+                            error.kind.as_ref(),
+                            mongodb::error::ErrorKind::InsertMany(error)
+                                if error
+                                    .write_errors
+                                    .iter()
+                                    .flatten()
+                                    .any(|error| is_transient_write_code(error.code))
+                        ))
                 {
                     crate::error::mongodb_unavailable(context, error).into()
                 } else {
@@ -552,8 +561,13 @@ impl PageFailure {
                     .into()
                 } else if has_retryable_label(reply)
                     || concern.is_some_and(|error| {
-                        has_retryable_label(error)
-                            || error.get_i32("code").is_ok_and(is_primary_change)
+                        has_retryable_label(error) || is_refused_for_now(error)
+                    })
+                    || reply.get_array("writeErrors").is_ok_and(|errors| {
+                        errors
+                            .iter()
+                            .filter_map(Bson::as_document)
+                            .any(is_refused_for_now)
                     })
                 {
                     crate::error::mongodb_unavailable_detail(
@@ -673,12 +687,20 @@ fn copy_page_error(error: &Arc<StorageError>) -> StorageError {
     }
 }
 
-/// Whether a write-concern error's code says that the primary changed or went
-/// away while the write waited to be acknowledged. The server labels only some of
-/// those, and the write may be rolled back. The shared classifier leaves such an
-/// error `Internal` because the write was applied; a page can be written again.
-fn is_primary_change(code: i32) -> bool {
-    crate::error::TRANSIENT_READ_SERVER_CODES.contains(&code)
+/// `FailedToSatisfyReadPreference`: `mongos` found no primary in a shard.
+const NO_PRIMARY_IN_SHARD: i32 = 133;
+
+/// Whether the code of a write error or a write-concern error says that the
+/// primary changed or went away. The server labels only some of those, and a
+/// write that was applied may be rolled back. The shared classifier leaves such
+/// an error `Internal`; a page can be written again.
+pub(super) fn is_transient_write_code(code: i32) -> bool {
+    code == NO_PRIMARY_IN_SHARD || crate::error::TRANSIENT_READ_SERVER_CODES.contains(&code)
+}
+
+/// Whether an error in an update command's reply has such a code.
+fn is_refused_for_now(error: &Document) -> bool {
+    error.get_i32("code").is_ok_and(is_transient_write_code)
 }
 
 fn has_retryable_label(reply: &Document) -> bool {
@@ -699,6 +721,7 @@ fn metadata_update_result(
     updates: &[(usize, Document)],
 ) -> Result<(usize, HashMap<usize, String>), PageFailure> {
     let mut failures = HashMap::new();
+    let mut refused_for_now = false;
     if reply.contains_key("writeErrors") {
         let errors = reply
             .get_array("writeErrors")
@@ -707,6 +730,10 @@ fn metadata_update_result(
             let error = error
                 .as_document()
                 .ok_or("Invalid reindex metadata write error")?;
+            if is_refused_for_now(error) {
+                refused_for_now = true;
+                continue;
+            }
             let index = error
                 .get_i32("index")
                 .map_err(|_| "Missing reindex metadata error index")?;
@@ -717,7 +744,7 @@ fn metadata_update_result(
             failures.insert(owner, format!("Failed to update missing metadata: {error}"));
         }
     }
-    if reply.contains_key("writeConcernError") {
+    if refused_for_now || reply.contains_key("writeConcernError") {
         return Err(PageFailure {
             kind: Box::new(PageFailureKind::Metadata(reply.clone())),
             permanent: failures,
@@ -2692,6 +2719,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// As `mongos` reports a shard without a primary: per statement (#4342).
+    #[test]
+    fn a_metadata_update_a_shard_could_not_take_fails_the_page() {
+        let reply = doc! { "ok": 1.0, "n": 0, "writeErrors": [
+            { "index": 0, "code": 133, "errmsg": "Could not find host" },
+            { "index": 1, "code": 121, "errmsg": "invalid document" },
+        ] };
+        let outcomes = metadata_update_result(&reply, &[(0, doc! {}), (1, doc! {})])
+            .expect_err("the page fails")
+            .fan_out(2);
+        assert!(matches!(
+            outcomes[0],
+            Err(StorageError::Backend(BackendError::Unavailable { .. }))
+        ));
+        assert!(matches!(
+            outcomes[1],
+            Err(StorageError::Backend(BackendError::Internal { .. }))
+        ));
     }
 
     #[test]

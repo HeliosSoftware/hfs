@@ -12382,34 +12382,45 @@ pub(super) async fn insert_search_entries_chunk(
         stats.inserted_entries += chunk.len() as u64;
         match collection.insert_many(chunk).ordered(false).await {
             Ok(_) => {}
-            Err(e) => match e.kind.as_ref() {
-                MongoErrorKind::InsertMany(insert_many) => {
-                    for write_error in insert_many.write_errors.iter().flatten() {
-                        let owner = owners[offset + write_error.index];
-                        insert_failures
-                            .entry(owner)
-                            .or_insert_with(|| format!("{error_context}: {}", write_error.message));
-                    }
-                    if insert_many.write_concern_error.is_some()
-                        || insert_many.write_errors.as_ref().is_none_or(Vec::is_empty)
-                    {
-                        return Err(
-                            super::reindex_pipeline::PageFailure::driver(error_context, e)
-                                .with_permanent(insert_failures),
-                        );
-                    }
-                }
-                _ => {
+            Err(e) => {
+                if fails_insert_page(&e, &owners[offset..], error_context, &mut insert_failures) {
                     return Err(
                         super::reindex_pipeline::PageFailure::driver(error_context, e)
                             .with_permanent(insert_failures),
                     );
                 }
-            },
+            }
         }
         offset += chunk.len();
     }
     Ok(insert_failures)
+}
+
+/// Attributes the write errors of a failed insert to the resources in `owners`,
+/// and returns whether the page fails as a whole: also when a document was only
+/// refused for now, which says nothing about the document.
+fn fails_insert_page(
+    error: &MongoError,
+    owners: &[usize],
+    error_context: &str,
+    insert_failures: &mut HashMap<usize, String>,
+) -> bool {
+    let MongoErrorKind::InsertMany(insert_many) = error.kind.as_ref() else {
+        return true;
+    };
+    let mut refused_for_now = false;
+    for write_error in insert_many.write_errors.iter().flatten() {
+        if super::reindex_pipeline::is_transient_write_code(write_error.code) {
+            refused_for_now = true;
+            continue;
+        }
+        insert_failures
+            .entry(owners[write_error.index])
+            .or_insert_with(|| format!("{error_context}: {}", write_error.message));
+    }
+    refused_for_now
+        || insert_many.write_concern_error.is_some()
+        || insert_many.write_errors.as_ref().is_none_or(Vec::is_empty)
 }
 
 /// Most catch-up rounds one type's `$reindex` walk runs (#1403).
@@ -14576,6 +14587,29 @@ mod transient_abort_tests {
         // The replay decision needs the server's label, which a constructed
         // command error cannot carry: the code alone is not a transient abort.
         assert!(aborted_without_conflicting_writer(&stale).is_none());
+    }
+
+    /// `mongos` reports a shard without a primary once per document (#4342).
+    #[test]
+    fn an_insert_a_shard_could_not_take_fails_the_page_and_not_its_documents() {
+        use super::super::reindex_pipeline::PageFailure;
+
+        let mut failures = HashMap::new();
+        let error = insert_many_write_error(133);
+        assert!(fails_insert_page(&error, &[7], "insert", &mut failures));
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(matches!(
+            PageFailure::driver("insert", error).fan_out(1)[0],
+            Err(StorageError::Backend(BackendError::Unavailable { .. }))
+        ));
+
+        let error = insert_many_write_error(121);
+        assert!(!fails_insert_page(&error, &[7], "insert", &mut failures));
+        assert!(failures.contains_key(&7));
+        assert!(matches!(
+            PageFailure::driver("insert", error).fan_out(1)[0],
+            Err(StorageError::Backend(BackendError::Internal { .. }))
+        ));
     }
 
     #[test]
