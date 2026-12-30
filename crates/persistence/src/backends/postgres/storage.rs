@@ -7564,45 +7564,69 @@ impl ReindexSource for PostgresBackend {
         })
     }
 
-    /// `ANALYZE`s what searches read. A server that lost power also lost the
-    /// counters autovacuum decides by, so it does not do this by itself, and a
-    /// count over a rebuilt type outlived `statement_timeout`. The names resolve
-    /// through the connection's `search_path`, like every other statement's.
+    /// `ANALYZE`s what searches read, if it is due ([`ANALYZE_DUE_SQL`]). A
+    /// server that lost power also lost the counters autovacuum decides by, so it
+    /// may not do this by itself, and a count over a rebuilt type outlived
+    /// `statement_timeout`.
     async fn refresh_planner_statistics(&self) {
         // With search offloaded `search_index` is not used.
-        let tables = if self.is_search_offloaded() {
-            "resources"
+        let tables: &[&str] = if self.is_search_offloaded() {
+            &["resources"]
         } else {
-            "resources, search_index"
+            &["resources", "search_index"]
         };
-        let analyzed = async {
-            let mut client = self.get_client().await?;
-            let tx = client
-                .transaction()
-                .await
-                .or_query_error("Failed to begin ANALYZE")?;
-            // The request timeout does not apply; waiting for a VACUUM or a
-            // schema change to let go of the table does have a limit.
-            tx.batch_execute("SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = '30s'")
-                .await
-                .or_query_error("Failed to set the ANALYZE timeouts")?;
-            tx.batch_execute(&format!("ANALYZE {tables}"))
-                .await
-                .or_query_error("Failed to ANALYZE")?;
-            tx.commit().await.or_query_error("Failed to commit ANALYZE")
-        }
-        .await;
-        if let Err(error) = analyzed {
-            tracing::warn!(
-                tables,
-                error = %error,
-                "could not refresh the planner statistics after a search index rebuild; searches may be slow until ANALYZE runs"
-            );
+        for table in tables {
+            if let Err(error) = self.analyze_if_due(table).await {
+                tracing::warn!(
+                    table,
+                    error = %error,
+                    "could not refresh the planner statistics after a search index rebuild; searches may be slow until ANALYZE runs"
+                );
+            }
         }
     }
 }
 
+/// Whether the table `$1` has no statistics, or more than twice the pages it had
+/// when they were taken. Analyzing a large `search_index` takes longer than the
+/// rebuild of a small manifest, so one that has them is left to autovacuum. The
+/// name resolves through the connection's `search_path`, as in the `ANALYZE`.
+const ANALYZE_DUE_SQL: &str = "\
+    SELECT NOT EXISTS (SELECT 1 FROM pg_stats s \
+                       WHERE s.schemaname = n.nspname AND s.tablename = c.relname) \
+        OR pg_relation_size(c.oid) / current_setting('block_size')::bigint \
+           > 2 * greatest(c.relpages, 1)::bigint \
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+    WHERE c.oid = to_regclass($1::text)";
+
 impl PostgresBackend {
+    /// One transaction per table, so that the lock on one is not held while the
+    /// other is analyzed.
+    async fn analyze_if_due(&self, table: &str) -> StorageResult<()> {
+        let mut client = self.get_client().await?;
+        let due: bool = client
+            .query_one(ANALYZE_DUE_SQL, &[&table])
+            .await
+            .or_query_error("Failed to read the table's statistics")?
+            .get(0);
+        if !due {
+            return Ok(());
+        }
+        let tx = client
+            .transaction()
+            .await
+            .or_query_error("Failed to begin ANALYZE")?;
+        // The request timeout does not apply; waiting for a VACUUM or a schema
+        // change to let go of the table does have a limit.
+        tx.batch_execute("SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = '30s'")
+            .await
+            .or_query_error("Failed to set the ANALYZE timeouts")?;
+        tx.batch_execute(&format!("ANALYZE {table}"))
+            .await
+            .or_query_error("Failed to ANALYZE")?;
+        tx.commit().await.or_query_error("Failed to commit ANALYZE")
+    }
+
     /// Live resources of `resource_type` with an id in `range` (#1767),
     /// counted over `idx_resources_reindex_id`. The statement timeout is
     /// lifted for the count as in [`ReindexSource::count_resources`]: a

@@ -3665,17 +3665,21 @@ Elasticsearch default: what is lost with `async`, or by restoring an old snapsho
 or data directory, after a rebuild has finished is not detected. Repair it with
 `$reindex`.
 
-On PostgreSQL every rebuild, resumed or not, `$reindex` included, ends with
-`ANALYZE resources, search_index` (`ReindexSource::refresh_planner_statistics`;
-only `resources` when search is offloaded to Elasticsearch). Bulk-submit rebuilds
-that name their resources share one, after the last. A crash of PostgreSQL resets
-the counters autovacuum decides by, so it may not analyze the tables by itself,
-and `Observation?status=final&_summary=count` then ran into the 30 s
+On PostgreSQL every rebuild, resumed or not, `$reindex` included, ends by
+checking the statistics of `resources` and `search_index`
+(`ReindexSource::refresh_planner_statistics`; only `resources` when search is
+offloaded to Elasticsearch). It runs `ANALYZE` on a table that has none, or that
+has more than twice the pages it had when they were taken; otherwise autovacuum
+keeps them, because an `ANALYZE` of a large `search_index` takes far longer than a
+small manifest. Bulk-submit rebuilds that name their resources share one check,
+after the last. A crash of PostgreSQL resets the counters autovacuum decides by, so
+it may not analyze a new table by itself, and
+`Observation?status=final&_summary=count` then ran into the 30 s
 `statement_timeout` instead of taking 0.73 s. The `ANALYZE` has no
 `statement_timeout`, waits at most 30 s for a lock, and on failure only logs a
-warning. A crash
-that leaves no rebuild pending is **not** covered: nothing runs at that start, so
-if searches are slow after one, run `ANALYZE resources, search_index;` by hand.
+warning. A crash that leaves no rebuild pending is **not** covered: nothing runs at
+that start, so if searches are slow after one, run
+`ANALYZE resources, search_index;` by hand.
 
 > **Warning: going back to a build before #4342 and then upgrading again.** The
 > older build does not know `search_reindex_checkpoints` and leaves its rows in

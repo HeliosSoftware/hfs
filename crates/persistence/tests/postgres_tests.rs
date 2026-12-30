@@ -2455,10 +2455,12 @@ mod postgres_integration {
     }
 
     /// A power cut takes the counters autovacuum decides by, so the rebuild a
-    /// restart resumes ends with an `ANALYZE` (#4342). Its own database: every
-    /// other test's rebuild analyzes the shared tables.
+    /// restart resumes ends with an `ANALYZE` (#4342), but only of a table that
+    /// has no statistics or outgrew them: on a large one it costs more than a
+    /// small manifest. Its own database: every other test's rebuild analyzes the
+    /// shared tables.
     #[tokio::test]
-    async fn postgres_reindex_ends_with_an_analyze() {
+    async fn postgres_reindex_ends_with_an_analyze_when_one_is_due() {
         use helios_persistence::search::ReindexSource;
 
         /// How often `resources` and `search_index` were analyzed by command.
@@ -2480,21 +2482,48 @@ mod postgres_integration {
             counts
         }
 
+        /// Writes both tables whole `times` times over, in new pages.
+        async fn grow(backend: &PostgresBackend, times: u32) {
+            let sql = format!(
+                "DO $$ BEGIN FOR i IN 1..{times} LOOP
+                     UPDATE resources SET tenant_id = tenant_id;
+                     UPDATE search_index SET tenant_id = tenant_id;
+                 END LOOP; END $$"
+            );
+            let client = backend.get_client().await.unwrap();
+            client.batch_execute(&sql).await.unwrap();
+        }
+
         let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
         let backend = Arc::new(hfs1407_backend(false).await);
+        backend
+            .get_client()
+            .await
+            .unwrap()
+            .batch_execute(
+                "ALTER TABLE resources SET (autovacuum_enabled = false);
+                 ALTER TABLE search_index SET (autovacuum_enabled = false);",
+            )
+            .await
+            .unwrap();
         let registries = backend.tenant_registries().clone();
         let fresh = analyzed(&backend).await;
 
-        // Whole types: twice interrupted, twice resumed.
+        // No statistics yet. Whole types, resumed.
         super::resume_interrupted::assert_interrupted_rebuild_resumes(
             backend.clone(),
             registries.clone(),
         )
         .await;
         let resumed = analyzed(&backend).await;
-        assert_eq!(resumed, fresh.map(|count| count + 2));
+        assert!(
+            resumed[0] > fresh[0] && resumed[1] > fresh[1],
+            "{fresh:?} {resumed:?}"
+        );
 
-        // Named resources: not once per group of manifests.
+        // Far larger than when it was analyzed. Named resources: not once per
+        // group of manifests.
+        grow(&backend, 200).await;
         super::resume_interrupted::assert_a_restart_repeats_only_the_manifests_under_way(
             backend.clone(),
             registries,
@@ -2503,8 +2532,14 @@ mod postgres_integration {
         let named = analyzed(&backend).await;
         assert_eq!(named, resumed.map(|count| count + 1));
 
+        // Little new since then.
+        grow(&backend, 1).await;
+        backend.refresh_planner_statistics().await;
+        assert_eq!(analyzed(&backend).await, named);
+
         // The request timeout, which counts lock waits, does not apply. With
         // search offloaded `search_index` is left alone.
+        grow(&backend, 200).await;
         let mut offloaded = PostgresBackend::new(PostgresConfig {
             statement_timeout_ms: 300,
             ..backend.config().clone()
