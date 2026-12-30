@@ -31,6 +31,7 @@ pub(super) struct StoredExpansions {
 tokio::task_local! {
     static TOTAL: Arc<RequestTotal>;
     static OF_ONE_REQUEST: ();
+    static STATING_VERSIONS: ();
 }
 
 /// Runs `work`, whose inline value sets were put together for one request:
@@ -46,6 +47,20 @@ pub(super) async fn without_persisting<F: Future>(work: F) -> F::Output {
 #[cfg(feature = "sqlite")]
 pub(super) fn may_persist() -> bool {
     OF_ONE_REQUEST.try_with(|_| ()).is_err()
+}
+
+/// Runs `work`, whose expansions are to say which version of its code system
+/// every code is from. Kept expansions that do not are neither read nor made.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(super) async fn stating_versions<F: Future>(work: F) -> F::Output {
+    STATING_VERSIONS.scope((), work).await
+}
+
+/// Whether the versions are asked for ([`stating_versions`]). It belongs to
+/// the task, as [`current`] does.
+#[cfg(feature = "sqlite")]
+pub(super) fn states_versions() -> bool {
+    STATING_VERSIONS.try_with(|_| ()).is_ok()
 }
 
 /// Runs `work` with one row total for all its value set evaluations. Work

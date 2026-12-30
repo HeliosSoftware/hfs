@@ -407,6 +407,10 @@ struct Node {
     /// supplement: its codes depend on the supplements asked for. Known once
     /// it is explored.
     reads_supplements: bool,
+    /// It takes codes, itself or through what it imports, from a stored
+    /// version of a code system that the request also supplies, or can: it
+    /// imports a value set not found here. Known once it is explored.
+    beside_supplied: bool,
     /// The supplements it asks for that declare properties.
     asks: Option<Asked>,
     /// The value sets that import it.
@@ -499,6 +503,7 @@ impl Memo {
             explored: false,
             touches: false,
             reads_supplements: false,
+            beside_supplied: false,
             asks: None,
             importers: Vec::new(),
             evaluating: false,
@@ -864,7 +869,8 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         // about a code names the versions there are, the supplied ones too.
         let unknown = match (version, self.overlay.supplied.state(system)) {
             (Some(version), Some(state)) if !state.memory.is_empty() => self
-                .version_the_store_reads(system, Some(version))
+                .overlay
+                .version_the_store_reads(self.ctx, system, Some(version))
                 .await?
                 .is_none(),
             _ => false,
@@ -939,6 +945,9 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         let mut using: Vec<usize> = Vec::new();
         // The same for those whose filters can read supplements.
         let mut reading: Vec<usize> = Vec::new();
+        // The same for those with codes of a stored version of a supplied
+        // code system.
+        let mut beside: Vec<usize> = Vec::new();
         let mut next = 0;
         while let Some(&node) = visited.get(next) {
             next += 1;
@@ -955,6 +964,11 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
                             if unknown && self.scope.validating {
                                 using.push(node);
                             }
+                            if text(clause, "system")
+                                .is_some_and(|system| self.overlay.supplied.names(system))
+                            {
+                                beside.push(node);
+                            }
                         }
                         ClauseSystem::Supplied(_) => using.push(node),
                         ClauseSystem::UnknownVersion { .. } if self.scope.validating => {
@@ -967,10 +981,14 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
                     for reference in references(clause) {
                         self.charge(REFERENCE_WORK)?;
                         let Some(imported) = self.referenced(node, reference).await? else {
+                            beside.push(node);
                             continue;
                         };
                         if self.memo.nodes[imported].explored && self.memo.nodes[imported].touches {
                             using.push(node);
+                        }
+                        if self.memo.nodes[imported].beside_supplied {
+                            beside.push(node);
                         }
                         if self.memo.nodes[imported].reads_supplements {
                             reading.push(node);
@@ -992,6 +1010,11 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         while let Some(node) = reading.pop() {
             if !std::mem::replace(&mut self.memo.nodes[node].reads_supplements, true) {
                 reading.extend_from_slice(&self.memo.nodes[node].importers);
+            }
+        }
+        while let Some(node) = beside.pop() {
+            if !std::mem::replace(&mut self.memo.nodes[node].beside_supplied, true) {
+                beside.extend_from_slice(&self.memo.nodes[node].importers);
             }
         }
         Ok(())
@@ -1115,58 +1138,17 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
 
     async fn ask_store(&self, value_set: Value) -> Result<Vec<Code>, HtsError> {
         self.overlay.supplied.budget.charge_store_read()?;
-        let versions = clause_versions(self.req, &value_set);
+        let versions = StoredVersions::of(self.req, &value_set, |_| true);
         let request = self.store_request(value_set);
-        let expansion = self.overlay.stored.expand(self.ctx, request);
-        let mut entries = match request_rows::without_persisting(expansion).await {
+        let answer = self.overlay.ask_stored(self.ctx, request, &versions);
+        let entries = match request_rows::without_persisting(answer).await {
             Ok(response) => response.contains,
             // It is a part of what is evaluated, and that part is empty.
             Err(e) if found_nothing(&e) => Vec::new(),
             Err(e) => return Err(e),
         };
         self.charge(entries.len())?;
-        // The store does not always say which version a code is from.
-        let mut unsaid: HashMap<String, Option<String>> = HashMap::new();
-        for entry in entries.iter_mut().filter(|entry| entry.version.is_none()) {
-            let version = match unsaid.get(&entry.system) {
-                Some(version) => version.clone(),
-                None => {
-                    let version = match versions.get(&entry.system) {
-                        Some(Some(asked)) => {
-                            self.version_the_store_reads(&entry.system, asked.as_deref())
-                                .await?
-                        }
-                        _ => None,
-                    };
-                    unsaid.insert(entry.system.clone(), version.clone());
-                    version
-                }
-            };
-            entry.version = version;
-        }
         Ok(stored_codes(entries))
-    }
-
-    /// The version of the stored code system `system` a clause that names
-    /// `asked` reads.
-    async fn version_the_store_reads(
-        &self,
-        system: &str,
-        asked: Option<&str>,
-    ) -> Result<Option<String>, HtsError> {
-        let versions = self.overlay.stored_versions(self.ctx, system).await?;
-        let Some(asked) = asked.filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("current"))
-        else {
-            return Ok(versions.first().cloned().flatten());
-        };
-        if versions.iter().any(|v| v.as_deref() == Some(asked)) {
-            return Ok(Some(asked.to_string()));
-        }
-        let rows: Vec<(String, Option<String>)> = versions
-            .iter()
-            .map(|version| (String::new(), version.clone()))
-            .collect();
-        Ok(resolve_ver_against_candidates(&rows, asked))
     }
 
     /// All the codes of `value_set`, which needs nothing supplied.
@@ -1727,6 +1709,8 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         let mut stored_total = 0usize;
         let mut from_store: Vec<ExpansionContains> = Vec::new();
         if let Some(value_set) = stored {
+            let supplied = |system: &str| self.overlay.supplied.names(system);
+            let versions = StoredVersions::of(req, &value_set, supplied);
             let left = clauses(&value_set, "include");
             let asks_for_all = left.len() == includes.len();
             let unresolved: Vec<String> = left
@@ -1752,8 +1736,8 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
                 request.count = Some((count - from_before) as u32);
             }
             self.overlay.supplied.budget.charge_store_read()?;
-            let expansion = self.overlay.stored.expand(self.ctx, request);
-            let response = match request_rows::without_persisting(expansion).await {
+            let answer = self.overlay.ask_stored(self.ctx, request, &versions);
+            let response = match request_rows::without_persisting(answer).await {
                 // The clauses left to the store refer to value sets nobody
                 // has. The others were answered here, so it is no error, as
                 // it is none for the store that has all of them.
@@ -1855,6 +1839,43 @@ enum ClauseSystem {
     Supplied(Arc<MemoryCodeSystem>),
     /// One only the request supplies, in a version it does not.
     UnknownVersion { pin: String, message: String },
+}
+
+/// Code systems whose versions are looked up to complete an answer of the
+/// store. Beyond them the store is asked to state the versions.
+const MAX_VERSIONS_COMPLETED: usize = 8;
+
+/// How the version of its code system is known for a code the store answers
+/// with. The store does not always say it: SQLite keeps the expansions of
+/// inline value sets without the versions.
+struct StoredVersions {
+    /// What the clauses name for each code system; see [`clause_versions`].
+    asked: HashMap<String, Option<Option<String>>>,
+    /// That is not enough: two versions of a code system may be there, or a
+    /// value set is imported. The store has to read the codes anew.
+    unclear: bool,
+}
+
+impl StoredVersions {
+    /// For the codes of `value_set` that are of a code system `needed`.
+    fn of(req: &ExpandRequest, value_set: &Value, needed: impl Fn(&str) -> bool) -> Self {
+        let mut asked = clause_versions(req, value_set);
+        asked.retain(|system, _| needed(system));
+        Self {
+            unclear: clauses(value_set, "include").iter().any(has_references)
+                || asked.len() > MAX_VERSIONS_COMPLETED
+                || asked.values().any(Option::is_none),
+            asked,
+        }
+    }
+}
+
+/// How [`Overlay::expand_in`] leaves an expansion.
+enum Expanded {
+    Here(ExpandResponse),
+    /// It needs nothing supplied, so it is the store's. With the versions its
+    /// codes are from when the request supplies others of their code systems.
+    ByStore(Option<StoredVersions>),
 }
 
 /// The version the include clauses of `value_set` name for each code system:
@@ -2050,24 +2071,85 @@ impl<B: TerminologyBackend> Overlay<B> {
         Ok(found.filter(|value_set| in_force(value_set, req.date.as_deref())))
     }
 
-    /// The expansion `req` asks for, or `None` when it needs nothing supplied.
+    /// The version of the stored code system `system` a clause that names
+    /// `asked` reads.
+    async fn version_the_store_reads(
+        &self,
+        ctx: &TenantContext,
+        system: &str,
+        asked: Option<&str>,
+    ) -> Result<Option<String>, HtsError> {
+        let versions = self.stored_versions(ctx, system).await?;
+        let Some(asked) = asked.filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("current"))
+        else {
+            return Ok(versions.first().cloned().flatten());
+        };
+        if versions.iter().any(|v| v.as_deref() == Some(asked)) {
+            return Ok(Some(asked.to_string()));
+        }
+        let rows: Vec<(String, Option<String>)> = versions
+            .iter()
+            .map(|version| (String::new(), version.clone()))
+            .collect();
+        Ok(resolve_ver_against_candidates(&rows, asked))
+    }
+
+    /// What the store answers to `req`, the codes with the version they are
+    /// from.
+    async fn ask_stored(
+        &self,
+        ctx: &TenantContext,
+        req: ExpandRequest,
+        versions: &StoredVersions,
+    ) -> Result<ExpandResponse, HtsError> {
+        let answer = self.stored.expand(ctx, req);
+        let mut answer = if versions.unclear {
+            request_rows::stating_versions(answer).await?
+        } else {
+            answer.await?
+        };
+        let mut found: HashMap<String, Option<String>> = HashMap::new();
+        let mut pending: Vec<&mut ExpansionContains> = answer.contains.iter_mut().collect();
+        while let Some(entry) = pending.pop() {
+            if entry.version.is_none()
+                && let Some(Some(asked)) = versions.asked.get(&entry.system)
+            {
+                if !found.contains_key(&entry.system) {
+                    let version = self
+                        .version_the_store_reads(ctx, &entry.system, asked.as_deref())
+                        .await?;
+                    found.insert(entry.system.clone(), version);
+                }
+                entry.version = found.get(&entry.system).cloned().flatten();
+            }
+            pending.extend(entry.contains.iter_mut());
+        }
+        Ok(answer)
+    }
+
+    /// The expansion `req` asks for, unless it needs nothing supplied.
     async fn expand_in(
         &self,
         ctx: &TenantContext,
         req: &ExpandRequest,
         memo: &mut Memo,
-    ) -> Result<Option<ExpandResponse>, HtsError> {
+    ) -> Result<Expanded, HtsError> {
         let Some(value_set) = self.requested_value_set(ctx, req, memo).await? else {
-            return Ok(None);
+            return Ok(Expanded::ByStore(None));
         };
         let mut evaluation = Evaluation::new(self, ctx, req, Scope::of(req, false), memo);
         evaluation.begin().await?;
-        let node = evaluation.memo.root(value_set);
+        let node = evaluation.memo.root(Arc::clone(&value_set));
         evaluation.explore(node).await?;
-        if !evaluation.memo.touches(node) {
-            return Ok(None);
+        if evaluation.memo.touches(node) {
+            return evaluation.expansion(node).await.map(Expanded::Here);
         }
-        evaluation.expansion(node).await.map(Some)
+        let supplied = |system: &str| self.supplied.names(system);
+        Ok(Expanded::ByStore(
+            memo.nodes[node]
+                .beside_supplied
+                .then(|| StoredVersions::of(req, &value_set, supplied)),
+        ))
     }
 
     /// `ValueSetOperations::expand` of the overlay.
@@ -2085,30 +2167,44 @@ impl<B: TerminologyBackend> Overlay<B> {
             let req = req.clone();
             move || async move {
                 let supplied = &overlay.supplied;
-                let asked = serde_json::to_value(&req)
-                    .map_err(|e| HtsError::Internal(e.to_string()))?
-                    .to_string();
+                // With the fields that are not serialized.
+                let asked = serde_json::to_value((
+                    &req,
+                    &req.selected_value_set_id,
+                    req.max_expansion_size,
+                    req.persisted_expansion_limit,
+                ))
+                .map_err(|e| HtsError::Internal(e.to_string()))?
+                .to_string();
                 supplied.budget.charge(1 + asked.len() / BYTES_PER_VISIT)?;
                 let digest = sha256_hex(asked.as_bytes());
                 drop(asked);
                 if let Some(known) = supplied.known_expansion(&digest) {
                     supplied.budget.charge(known.contains.len())?;
-                    return Ok(Some(ExpandResponse::clone(&known)));
+                    return Ok((digest, Expanded::Here(ExpandResponse::clone(&known))));
                 }
                 let mut memo = Memo::default();
                 let outcome = overlay.expand_in(&ctx, &req, &mut memo).await;
                 supplied.budget.release(memo.kept);
                 drop(memo);
-                if let Ok(Some(expansion)) = &outcome {
-                    supplied.remember_expansion(digest, expansion);
+                if let Ok(Expanded::Here(expansion)) = &outcome {
+                    supplied.remember_expansion(digest.clone(), expansion);
                 }
-                outcome
+                outcome.map(|expanded| (digest, expanded))
             }
         };
-        match self.on_request_thread(work).await? {
-            Some(response) => Ok(response),
-            None => self.stored.expand(ctx, req).await,
+        let (digest, expanded) = self.on_request_thread(work).await?;
+        let versions = match expanded {
+            Expanded::Here(response) => return Ok(response),
+            Expanded::ByStore(None) => return self.stored.expand(ctx, req).await,
+            Expanded::ByStore(Some(versions)) => versions,
+        };
+        let response = self.ask_stored(ctx, req, &versions).await?;
+        if versions.unclear {
+            // The store does not keep it.
+            self.supplied.remember_expansion(digest, &response);
         }
+        Ok(response)
     }
 }
 

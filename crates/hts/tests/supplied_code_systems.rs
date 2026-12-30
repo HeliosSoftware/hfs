@@ -1300,6 +1300,142 @@ fn third(url: &str) -> Value {
     resource
 }
 
+/// A value set that names a stored version of a code system keeps to it in a
+/// request that supplies another version, however often it is asked: SQLite
+/// keeps the codes of an inline value set without the version they are from.
+async fn a_pinned_stored_version_is_kept_to_when_asked_again(app: &impl App, base: &str) {
+    let of = |url: &str, version: &str, concepts: &[(&str, &str)]| {
+        let concepts: Vec<Value> = concepts
+            .iter()
+            .map(|(code, display)| json!({"code": code, "display": display}))
+            .collect();
+        json!({"resourceType": "CodeSystem", "url": url, "version": version, "status": "active",
+               "content": "complete", "caseSensitive": true, "concept": concepts})
+    };
+    for supplied_version in ["3.0.0", "1.0.0"] {
+        for how in ["inline", "tx", "import", "two versions"] {
+            let base = format!("{base}/{supplied_version}/{}", how.replace(' ', "-"));
+            let cs_url = format!("{base}/cs");
+            let mut stored = vec![
+                of(&cs_url, "2.0.0", &[("a", "A two"), ("only2", "Only two")]),
+                value_set(
+                    &format!("{base}/two"),
+                    json!([{"system": cs_url, "version": "2.0.0"}]),
+                ),
+            ];
+            let include = match how {
+                "import" => json!([{"valueSet": [format!("{base}/two")]}]),
+                "two versions" => {
+                    // Each of them has a code the other has not.
+                    stored.push(of(&cs_url, "2.5.0", &[("a", "A half"), ("half", "Half")]));
+                    stored.push(value_set(
+                        &format!("{base}/half"),
+                        json!([{"system": cs_url, "version": "2.5.0",
+                                "concept": [{"code": "half"}]}]),
+                    ));
+                    json!([{"valueSet": [format!("{base}/two")]},
+                           {"valueSet": [format!("{base}/half")]}])
+                }
+                _ => json!([{"system": cs_url, "version": "2.0.0"}]),
+            };
+            app.import(&bundle(&stored)).await;
+            let asked = value_set(&format!("{base}/asked"), include);
+            let target = if how == "tx" {
+                vec![uri("url", &format!("{base}/asked")), tx(&asked)]
+            } else {
+                vec![json!({"name": "valueSet", "resource": asked})]
+            };
+            let supplied = tx(&of(
+                &cs_url,
+                supplied_version,
+                &[("a", "A other"), ("b", "B other")],
+            ));
+
+            let mut questions = vec![
+                ("only2", None, true),
+                ("only2", Some("Only two"), true),
+                ("a", Some("A two"), true),
+                ("a", Some("A other"), false),
+                ("b", None, false),
+            ];
+            if how == "two versions" {
+                questions.push(("half", Some("Half"), true));
+            }
+            for (code, display, expected) in questions {
+                let mut coding = json!({"system": cs_url, "code": code});
+                if let Some(display) = display {
+                    coding["display"] = json!(display);
+                }
+                for subject in [
+                    json!({"name": "coding", "valueCoding": coding}),
+                    json!({"name": "codeableConcept",
+                           "valueCodeableConcept": {"coding": [coding]}}),
+                ] {
+                    let mut entries = target.clone();
+                    entries.push(subject);
+                    let mut supplying = entries.clone();
+                    supplying.push(supplied.clone());
+                    // The last time after a request that supplies nothing.
+                    for (time, entries) in
+                        [&supplying, &supplying, &supplying, &entries, &supplying]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let (status, body) = app
+                            .post("/ValueSet/$validate-code", parameters(entries.clone()))
+                            .await;
+                        assert_eq!(status, StatusCode::OK, "{body}");
+                        if how == "two versions" && time == 3 {
+                            // With nothing supplied, the version of the
+                            // imported code is not told apart.
+                            continue;
+                        }
+                        assert_eq!(
+                            result(&body),
+                            Some(expected),
+                            "{how}, supplied {supplied_version}, time {time}: {coding} {body}"
+                        );
+                    }
+                }
+            }
+
+            // The expansion is the same every time, whole and in pages.
+            let expected: &[&str] = match how {
+                "two versions" => &["a", "only2", "half"],
+                _ => &["a", "only2"],
+            };
+            let expansion = async |extra: Vec<Value>| {
+                let mut entries = target.clone();
+                entries.push(supplied.clone());
+                entries.extend(extra);
+                let (status, mut body) = app.post("/ValueSet/$expand", parameters(entries)).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["expansion"]["total"], expected.len(), "{body}");
+                // What differs between any two expansions.
+                let expansion = body["expansion"].as_object_mut().unwrap();
+                expansion.remove("identifier");
+                expansion.remove("timestamp");
+                body
+            };
+            let mut first: Option<Value> = None;
+            for time in 0..3 {
+                let whole = expansion(Vec::new()).await;
+                assert_eq!(codes(&whole), expected, "{how}, time {time}: {whole}");
+                let first = first.get_or_insert_with(|| whole.clone());
+                assert_eq!(*first, whole, "{how}, time {time}");
+                for (offset, code) in expected.iter().enumerate() {
+                    let page = expansion(vec![
+                        json!({"name": "count", "valueInteger": 1}),
+                        json!({"name": "offset", "valueInteger": offset}),
+                    ])
+                    .await;
+                    assert_eq!(codes(&page), [*code], "{how}, time {time}: {page}");
+                }
+            }
+        }
+    }
+}
+
 /// A value set is evaluated once for the request, however many clauses lead
 /// to it: `width` imports of the next one, `depth` levels down, are not
 /// `width ^ depth` evaluations. Mentions that bring nothing in count too.
@@ -2001,6 +2137,16 @@ macro_rules! scenarios {
                 &app,
                 concat!("http://hts.test/supplied/", $tag, "/validate"),
                 $tag == "sqlite",
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_stored_version_is_kept_to_when_asked_again() {
+            let app = $app;
+            a_pinned_stored_version_is_kept_to_when_asked_again(
+                &app,
+                concat!("http://hts.test/supplied/", $tag, "/again"),
             )
             .await;
         }

@@ -284,6 +284,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             ));
         }
         let may_persist = crate::backends::request_rows::may_persist();
+        // The expansions of inline value sets are kept without versions.
+        let states_versions = crate::backends::request_rows::states_versions();
         // First of all, since the caches below are keyed by the compose.
         let value_set = req.value_set.as_mut();
         if let Some(compose) = value_set.and_then(|vs| vs.get_mut("compose")) {
@@ -404,6 +406,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             if req.filter.is_none()
                 && req.hierarchical != Some(true)
                 && !asks_for_supplement
+                && !states_versions
                 && !compose_value_has_multi_version_pins(&vs["compose"])
             {
                 let compose_cache_key = {
@@ -701,7 +704,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
                     // The cache has no version column: a compose with two
                     // versions of a code system is neither read from it nor
                     // written to it (see the hot path above).
-                    let versionless_cache_ok = !compose_value_has_multi_version_pins(compose);
+                    let versionless_cache_ok =
+                        !states_versions && !compose_value_has_multi_version_pins(compose);
                     let exists_in_cache: bool = versionless_cache_ok
                         && !reads_supplements
                         && conn
