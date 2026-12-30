@@ -11,7 +11,7 @@
 //! The code that reads rows charges them, so a set is counted where it is
 //! read and not again by its callers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -26,6 +26,13 @@ pub(crate) const MAX_REFERENCE_DEPTH: u8 = 4;
 /// A request that evaluates several value sets may read this many times the
 /// limit of one evaluation in total; see [`request_rows::with_total`].
 const REQUEST_TOTAL_FACTOR: usize = 10;
+
+/// The most reads one request may spend on evaluating references again for
+/// other supplements; see [`RowBudget::enter_reference`]. Each read is a few
+/// statements whatever number of rows it returns, so the row limit does not
+/// bound the time they take: on PostgreSQL this many take a few seconds, well
+/// inside the request timeout.
+pub(crate) const MAX_REPEATED_READS: usize = 5_000;
 
 /// Rows read by one evaluation. Clones share one count, so a clone passed to
 /// a nested value set spends the same budget.
@@ -42,6 +49,9 @@ struct Shared {
     read: AtomicUsize,
     /// Rows taken again from [`References`] instead of being read.
     reused: AtomicUsize,
+    /// Reads spent on evaluating references again, when the evaluation is not
+    /// part of a [`RequestTotal`], which counts them otherwise.
+    repeated_reads: AtomicUsize,
     references: Mutex<References>,
 }
 
@@ -49,6 +59,11 @@ struct Shared {
 #[derive(Debug, Default)]
 struct References {
     expansions: HashMap<String, Vec<KeptExpansions>>,
+    /// The references evaluated so far whose codes depend on the supplements
+    /// asked for, with or without an expansion kept for them.
+    supplement_dependent: HashSet<String>,
+    /// The reference being resolved is one of `supplement_dependent`.
+    repeating: bool,
     /// Deepest reference followed inside the reference being resolved.
     deepest: u8,
     /// The supplements that the filters evaluated so far inside the
@@ -73,6 +88,7 @@ struct KeptExpansions {
 /// [`RowBudget::enter_reference`].
 #[derive(Debug)]
 pub(crate) struct OuterReference {
+    repeating: bool,
     deepest: u8,
     consulted: SupplementSet,
 }
@@ -116,7 +132,30 @@ impl RowBudget {
                 self.limit
             )));
         }
+        if self.references().repeating {
+            self.charge_repeated_read()?;
+        }
         self.charge_request(rows.max(1))
+    }
+
+    /// Counts one read spent on evaluating a reference again, for the whole
+    /// request when it evaluates several value sets.
+    fn charge_repeated_read(&self) -> Result<(), HtsError> {
+        let reads = match &self.request_total {
+            Some(total) => &total.repeated_reads,
+            None => &self.shared.repeated_reads,
+        };
+        if add(reads, 1) <= MAX_REPEATED_READS {
+            return Ok(());
+        }
+        if let Some(total) = &self.request_total {
+            total.spent.store(true, Ordering::Relaxed);
+        }
+        Err(HtsError::ExpansionTooCostly(format!(
+            "the request evaluates the same value sets again for too many different selections \
+             of supplements (more than {MAX_REPEATED_READS} repeated reads); ask for fewer \
+             different supplements in the value sets that import them"
+        )))
     }
 
     /// Counts `rows` loaded from a stored expansion. They cost no evaluation,
@@ -196,6 +235,7 @@ impl RowBudget {
                 expansions,
                 deepest: deepest_so_far,
                 consulted,
+                ..
             } = &mut *references;
             let known = expansions
                 .get(reference)
@@ -230,14 +270,29 @@ impl RowBudget {
         Ok(Some(codes))
     }
 
-    /// Starts resolving a reference of a compose at `depth`. Pass the result
+    /// Starts resolving `reference` of a compose at `depth`. Pass the result
     /// to [`Self::keep_reference`].
-    pub(crate) fn enter_reference(&self, depth: u8) -> OuterReference {
+    ///
+    /// When it was evaluated before and its codes depend on the supplements
+    /// asked for, this evaluation repeats that one for another selection of
+    /// them. The number of selections can grow with the product of the value
+    /// sets on each level, so the repetition and each read made for it count
+    /// towards [`MAX_REPEATED_READS`], past which this fails.
+    pub(crate) fn enter_reference(
+        &self,
+        reference: &str,
+        depth: u8,
+    ) -> Result<OuterReference, HtsError> {
+        let repeating = self.references().supplement_dependent.contains(reference);
+        if repeating {
+            self.charge_repeated_read()?;
+        }
         let mut references = self.references();
-        OuterReference {
+        Ok(OuterReference {
+            repeating: std::mem::replace(&mut references.repeating, repeating),
             deepest: std::mem::replace(&mut references.deepest, depth),
             consulted: std::mem::take(&mut references.consulted),
-        }
+        })
     }
 
     /// Records that the codes of the reference being resolved depend on which
@@ -275,10 +330,14 @@ impl RowBudget {
         asked: &SupplementSet,
     ) {
         let mut references = self.references();
+        references.repeating = outer.repeating;
         let deepest = references.deepest;
         references.deepest = deepest.max(outer.deepest);
         let consulted = std::mem::replace(&mut references.consulted, outer.consulted);
         references.consulted.add(&consulted);
+        if !consulted.is_empty() && !references.supplement_dependent.contains(reference) {
+            references.supplement_dependent.insert(reference.to_owned());
+        }
         if complete && deepest < MAX_REFERENCE_DEPTH {
             let asked = asked.intersection(&consulted);
             let expansion = ReferenceExpansion {
@@ -398,8 +457,8 @@ mod tests {
         let budget = RowBudget::new(5);
         assert!(budget.reuse_reference("a", 0, &none()).unwrap().is_none());
         // "a" refers to "b", one level down.
-        let outer = budget.enter_reference(0);
-        let inner = budget.enter_reference(1);
+        let outer = budget.enter_reference("a", 0).unwrap();
+        let inner = budget.enter_reference("b", 1).unwrap();
         budget.keep_reference("b", 1, inner, &codes(1), true, &none());
         budget.keep_reference("a", 0, outer, &codes(2), true, &none());
 
@@ -430,7 +489,7 @@ mod tests {
     #[test]
     fn a_reference_cut_short_is_not_reused() {
         let budget = RowBudget::new(5);
-        let outer = budget.enter_reference(0);
+        let outer = budget.enter_reference("cycle", 0).unwrap();
         budget.keep_reference("cycle", 0, outer, &codes(1), false, &none());
         assert!(
             budget
@@ -439,7 +498,7 @@ mod tests {
                 .is_none()
         );
 
-        let outer = budget.enter_reference(3);
+        let outer = budget.enter_reference("deep", 3).unwrap();
         budget.note_reference_depth(MAX_REFERENCE_DEPTH);
         budget.keep_reference("deep", 3, outer, &codes(1), true, &none());
         assert!(
@@ -456,14 +515,14 @@ mod tests {
         let budget = RowBudget::new(100);
         // "outer" imports "inner"; a filter in "inner" would read 1 or 70.
         // Where they are made, 1 and 5 are asked for.
-        let outer = budget.enter_reference(0);
-        let inner = budget.enter_reference(1);
+        let outer = budget.enter_reference("outer", 0).unwrap();
+        let inner = budget.enter_reference("inner", 1).unwrap();
         budget.note_supplements(&set(&[1, 70]));
         assert!(budget.consulted_supplements());
         budget.keep_reference("inner", 1, inner, &codes(1), true, &set(&[1, 5]));
         budget.keep_reference("outer", 0, outer, &codes(2), true, &set(&[1, 5]));
         // A reference beside them consults nothing.
-        let other = budget.enter_reference(0);
+        let other = budget.enter_reference("other", 0).unwrap();
         assert!(!budget.consulted_supplements());
         budget.keep_reference("other", 0, other, &codes(3), true, &set(&[1]));
 
@@ -486,14 +545,14 @@ mod tests {
         assert_eq!(reused("other", &[70]), Some(3));
 
         // Each combination has its own expansion.
-        let outer = budget.enter_reference(0);
+        let outer = budget.enter_reference("inner", 0).unwrap();
         budget.note_supplements(&set(&[1, 70]));
         budget.keep_reference("inner", 0, outer, &codes(4), true, &set(&[70, 3]));
         assert_eq!(reused("inner", &[70]), Some(4));
         assert_eq!(reused("inner", &[1]), Some(1));
 
         // A reference that only reuses one depends on the same supplements.
-        let outer = budget.enter_reference(0);
+        let outer = budget.enter_reference("again", 0).unwrap();
         budget
             .reuse_reference("inner", 1, &set(&[1]))
             .unwrap()
@@ -501,6 +560,58 @@ mod tests {
         budget.keep_reference("again", 0, outer, &codes(5), true, &set(&[1]));
         assert_eq!(reused("again", &[1]), Some(5));
         assert_eq!(reused("again", &[]), None);
+    }
+
+    /// Evaluates `reference`, which consults supplement 1, with `reads` reads.
+    fn evaluate(budget: &RowBudget, reference: &str, reads: usize) -> Result<(), HtsError> {
+        let outer = budget.enter_reference(reference, 0)?;
+        budget.note_supplements(&[1].into_iter().collect());
+        for _ in 0..reads {
+            budget.charge(1)?;
+        }
+        budget.keep_reference(reference, 0, outer, &codes(1), true, &none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_reads_that_repeat_a_reference_for_other_supplements_are_bounded() {
+        let budget = RowBudget::new(usize::MAX);
+        // The first evaluation is free, and so is what is read outside.
+        evaluate(&budget, "a", 2 * MAX_REPEATED_READS).unwrap();
+        for _ in 0..2 * MAX_REPEATED_READS {
+            budget.charge(1).unwrap();
+        }
+        // A reference that consults no supplement may be evaluated again, as
+        // one that gave a warning is.
+        for _ in 0..2 * MAX_REPEATED_READS {
+            let outer = budget.enter_reference("plain", 0).unwrap();
+            budget.charge(1).unwrap();
+            budget.keep_reference("plain", 0, outer, &codes(1), false, &none());
+        }
+        // The repetition counts as well as its reads.
+        evaluate(&budget, "a", MAX_REPEATED_READS - 1).unwrap();
+        // One not seen before is still free.
+        evaluate(&budget, "b", 10).unwrap();
+        let err = evaluate(&budget, "a", 0).unwrap_err();
+        assert!(matches!(err, HtsError::ExpansionTooCostly(_)), "{err:?}");
+        assert!(err.to_string().contains("supplements"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_evaluations_of_one_request_share_the_repeated_reads() {
+        request_rows::with_total(async {
+            for _ in 0..2 {
+                let budget = RowBudget::new(usize::MAX);
+                evaluate(&budget, "a", 1).unwrap();
+                evaluate(&budget, "a", MAX_REPEATED_READS / 2 - 1).unwrap();
+            }
+            assert!(!request_rows::spent());
+            let budget = RowBudget::new(usize::MAX);
+            evaluate(&budget, "a", 1).unwrap();
+            assert!(evaluate(&budget, "a", 0).is_err());
+            assert!(request_rows::spent());
+        })
+        .await;
     }
 
     #[tokio::test]

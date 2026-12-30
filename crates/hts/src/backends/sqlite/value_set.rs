@@ -4457,7 +4457,7 @@ fn expand_vs_reference(
         return Ok(known);
     }
     let warnings_before = warnings.len();
-    let outer = ctx.budget.enter_reference(depth);
+    let outer = ctx.budget.enter_reference(ref_url, depth)?;
     let codes = Arc::new(resolve_vs_reference(
         backend, conn, ref_url, warnings, depth, ctx,
     )?);

@@ -21,9 +21,11 @@
 //!
 //! Match types: `pattern` (partial deep equality), `type` (the type a choice
 //! key names, `valueQuantity`, else a type inferred from the JSON shape),
-//! `profile` (meta.profile claim, or a value of the profile's type that
-//! validates against the profile with no error; a profile the resolver does
-//! not know leaves the slice undecided, as below), `binding` (coded value
+//! `profile` (meta.profile claim, compared without `|version`, or a value of
+//! the profile's type that validates against the profile with no error; a
+//! profile the resolver does not know leaves the slice undecided, as below;
+//! one it resolves at another version is applied and reported once per
+//! walk), `binding` (coded value
 //! equals the match payload when it is an inline code; a ValueSet canonical
 //! is expanded against `slice_terminology`, or the embedded core pack when
 //! only `slice_binding_version` is set; a value set that source cannot
@@ -45,6 +47,7 @@ use super::errors::{self, ErrorKind, Severity};
 use super::walk::{
     SchemaSet, WalkCtx, add_schemas_to_set, conforms_to, is_slice_match, validate_node,
 };
+use crate::resolver::strip_canonical_version;
 use crate::schema::{FhirSchema, Match, Slice, Slicing, kind};
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -903,18 +906,24 @@ fn profile_matches(
     profile: &str,
     reached: Reached<'_>,
 ) -> bool {
+    // Claims and urls are compared without their `|version`, the way the
+    // resolver looks canonicals up.
+    let bare = strip_canonical_version(profile);
     if let Some(profiles) = item
         .get("meta")
         .and_then(|m| m.get("profile"))
         .and_then(Value::as_array)
-        && profiles.iter().any(|p| p.as_str() == Some(profile))
+        && profiles
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|p| strip_canonical_version(p) == bare)
     {
         return true;
     }
     // Extension slices: match by url when the profile canonical is the
     // extension URL (common IG pattern).
     if let Some(url) = item.get("url").and_then(Value::as_str)
-        && url == profile
+        && strip_canonical_version(url) == bare
     {
         return true;
     }
@@ -931,6 +940,7 @@ fn profile_matches(
         ctx.slice_undecided.set(true);
         return false;
     };
+    ctx.note_version(profile, &schema);
     if !profile_type_fits(&schema, item, reached) {
         return false;
     }

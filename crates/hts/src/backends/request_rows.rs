@@ -16,7 +16,10 @@ use crate::types::ExpansionContains;
 #[derive(Debug, Default)]
 pub(super) struct RequestTotal {
     pub(super) rows: AtomicUsize,
-    /// An evaluation was refused because `rows` passed the total.
+    /// Reads spent on evaluating references again for other supplements.
+    pub(super) repeated_reads: AtomicUsize,
+    /// An evaluation was refused because `rows` or `repeated_reads` passed
+    /// its bound.
     pub(super) spent: AtomicBool,
     pub(super) stored: Mutex<StoredExpansions>,
 }

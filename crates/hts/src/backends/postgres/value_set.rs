@@ -3371,7 +3371,7 @@ async fn pg_expand_vs_reference(
         walk.work.charge_codes(known.len())?;
         return Ok(known);
     }
-    let outer = budget.enter_reference(depth);
+    let outer = budget.enter_reference(ref_url, depth)?;
     walk.visited.insert(ref_url.to_owned());
     walk.chain.push(ref_url.to_owned());
     // What the value set entered asks for applies to it and to what it

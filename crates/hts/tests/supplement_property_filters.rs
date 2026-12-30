@@ -908,13 +908,24 @@ const WIDTH: usize = 6;
 /// combinations of supplements, far too few for each of the 1,296 paths.
 const LADDER_ROWS: usize = 400;
 
-/// `LEVELS` levels of `WIDTH` value sets, each importing all of the next
+/// [`ladder_of`] `LEVELS` levels of `WIDTH` value sets.
+fn ladder(name: &str, leaf: &Value, asks: impl Fn(usize, usize) -> Vec<String>) -> Value {
+    ladder_of(WIDTH, LEVELS, name, leaf, asks)
+}
+
+/// `levels` levels of `width` value sets, each importing all of the next
 /// level, and `{name}-top` that imports the first. Those of the last level
 /// hold `leaf`. `asks` gives what a value set asks for, by level (from 1) and
 /// place.
-fn ladder(name: &str, leaf: &Value, asks: impl Fn(usize, usize) -> Vec<String>) -> Value {
+fn ladder_of(
+    width: usize,
+    levels: usize,
+    name: &str,
+    leaf: &Value,
+    asks: impl Fn(usize, usize) -> Vec<String>,
+) -> Value {
     let level = |level: usize| -> Vec<String> {
-        (0..WIDTH).map(|i| format!("{name}-{level}-{i}")).collect()
+        (0..width).map(|i| format!("{name}-{level}-{i}")).collect()
     };
     let value_set = |url: &str, include: Value, asks: Vec<String>| {
         json!({"resource": {
@@ -933,9 +944,9 @@ fn ladder(name: &str, leaf: &Value, asks: impl Fn(usize, usize) -> Vec<String>) 
             .collect()
     };
     let mut entries = vec![value_set(&format!("{name}-top"), imports(1), vec![])];
-    for l in 1..=LEVELS {
+    for l in 1..=levels {
         for (i, url) in level(l).iter().enumerate() {
-            let include = if l == LEVELS {
+            let include = if l == levels {
                 json!([leaf])
             } else {
                 imports(l + 1)
@@ -1050,6 +1061,73 @@ async fn assert_shared_imports_are_evaluated_once(app: App) {
             codes(expected),
             "$expand {name}, inline"
         );
+    }
+}
+
+/// Value sets that each ask for a supplement of their own, which the filters
+/// on the last level all read, are evaluated once for each path. A request
+/// with too many paths is refused; one with fewer is answered in full.
+async fn assert_too_many_supplement_selections_are_refused(app: App) {
+    // (value sets on a level, levels, whether the request is answered)
+    for (width, levels, answered) in [(20, 1, true), (20, 2, true), (20, 3, false), (12, 4, false)]
+    {
+        let case = format!("{width} x {levels}");
+        let root = format!("http://example.org/selections/{}", uuid::Uuid::new_v4());
+        let base = format!("{root}/base");
+        let supp = |level: usize, i: usize| format!("{root}/supp-{}", (level - 1) * width + i);
+        let all: Vec<String> = (0..width * levels).map(|i| format!("c{i:03}")).collect();
+        let mut entries = vec![json!({"resource": {
+            "resourceType": "CodeSystem", "url": base, "version": "1.0.0",
+            "status": "active", "content": "complete", "caseSensitive": true,
+            "concept": all.iter().map(|code| json!({"code": code})).collect::<Vec<_>>()
+        }})];
+        for (i, code) in all.iter().enumerate() {
+            let url = supp(i / width + 1, i % width);
+            let resource = supplement(&url, &base, "band", &[(code, "urgent")]);
+            entries.push(json!({"resource": resource}));
+        }
+        app.import(json!(entries)).await;
+        let leaf = json!({"system": base, "filter": [filter("band", "=", "urgent")]});
+        let name = format!("{root}/vs");
+        let value_sets = ladder_of(width, levels, &name, &leaf, |l, i| vec![supp(l, i)]);
+        app.import(value_sets).await;
+
+        let top = format!("{name}-top");
+        let validate = json!([
+            {"name": "url", "valueUri": top},
+            {"name": "system", "valueUri": base},
+            {"name": "code", "valueCode": all[0]}
+        ]);
+        let expand = json!([{"name": "url", "valueUri": top}]);
+        for (operation, parameter) in [("$validate-code", validate), ("$expand", expand)] {
+            let (status, body) = app
+                .post(
+                    &format!("/ValueSet/{operation}"),
+                    json!({"resourceType": "Parameters", "parameter": parameter}),
+                )
+                .await;
+            if answered {
+                assert_eq!(status, StatusCode::OK, "{operation} {case}: {body}");
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{operation} {case}: {body}"
+                );
+                assert_eq!(
+                    body["issue"][0]["code"], "too-costly",
+                    "{operation} {case}: {body}"
+                );
+                // By the bound on repeated evaluations, not the one on rows.
+                assert!(
+                    body.to_string().contains("selections of supplements"),
+                    "{operation} {case}: {body}"
+                );
+            }
+        }
+        if answered {
+            assert_eq!(app.expand_url(&top).await, all, "{case}");
+        }
     }
 }
 
@@ -1293,6 +1371,20 @@ async fn shared_imports_are_evaluated_once_sqlite() {
 async fn shared_imports_are_evaluated_once_postgres() {
     let app = common::TestAppPg::with_max_compose_rows(LADDER_ROWS).await;
     assert_shared_imports_are_evaluated_once(App::Postgres(app)).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn too_many_supplement_selections_are_refused_sqlite() {
+    let app = App::Sqlite(common::TestApp::new());
+    assert_too_many_supplement_selections_are_refused(app).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn too_many_supplement_selections_are_refused_postgres() {
+    let app = App::Postgres(common::TestAppPg::new().await);
+    assert_too_many_supplement_selections_are_refused(app).await;
 }
 
 #[cfg(feature = "sqlite")]
