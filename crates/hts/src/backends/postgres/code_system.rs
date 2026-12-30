@@ -1108,6 +1108,45 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         Ok(out)
     }
 
+    async fn supplements_with_properties(
+        &self,
+        _ctx: &TenantContext,
+        urls: &[String],
+    ) -> Result<Vec<String>, HtsError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        Ok(self.property_supplements(&client).await?.among(urls))
+    }
+
+    async fn codes_filtered_by_supplements(
+        &self,
+        _ctx: &TenantContext,
+        system_url: &str,
+        version: Option<&str>,
+        filter: &serde_json::Value,
+        use_supplements: &[String],
+    ) -> Result<Option<Vec<String>>, HtsError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        let supplements = self.property_supplements(&client).await?;
+        let Some((marked, test)) =
+            supplements.asked_by_filter(system_url, version, filter, use_supplements)
+        else {
+            return Ok(None);
+        };
+        // No stored code system is meant: the codes come as the supplements
+        // write them.
+        super::supplement_filters::supplement_codes(&client, "", &marked, &test)
+            .await
+            .map(|codes| Some(codes.into_iter().collect()))
+    }
+
     async fn concept_codes_present(
         &self,
         _ctx: &TenantContext,

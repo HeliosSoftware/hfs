@@ -492,13 +492,7 @@ fn parse_code_system(cs: &Value) -> Option<ParsedCodeSystem> {
         .map(str::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    let mut concepts: Vec<ParsedConcept> = Vec::new();
-    let hierarchy_properties = HierarchyProperties::of(cs);
-
-    if let Some(top_level) = cs["concept"].as_array() {
-        flatten_concepts(top_level, None, &hierarchy_properties, &mut concepts);
-    }
-    respell_edge_codes(&mut concepts, cs["caseSensitive"].as_bool());
+    let (concepts, hierarchy_properties) = parse_code_system_concepts(cs);
 
     Some(ParsedCodeSystem {
         id,
@@ -513,6 +507,24 @@ fn parse_code_system(cs: &Value) -> Option<ParsedCodeSystem> {
         resource_json: cs.clone(),
         authority_rank: AUTHORITY_UNKNOWN,
     })
+}
+
+/// The concepts of the CodeSystem `cs`, flattened, with their hierarchy edges
+/// marked, and the properties under which it states its hierarchy.
+///
+/// This is the reading of a CodeSystem's concepts that the import stores. A
+/// code system that is used without being stored (one a request supplies as
+/// `tx-resource`) is read with it too, so that the two cannot differ in what
+/// a concept, a property or an edge is.
+pub(crate) fn parse_code_system_concepts(cs: &Value) -> (Vec<ParsedConcept>, HierarchyProperties) {
+    let mut concepts: Vec<ParsedConcept> = Vec::new();
+    let hierarchy_properties = HierarchyProperties::of(cs);
+
+    if let Some(top_level) = cs["concept"].as_array() {
+        flatten_concepts(top_level, None, &hierarchy_properties, &mut concepts);
+    }
+    respell_edge_codes(&mut concepts, cs["caseSensitive"].as_bool());
+    (concepts, hierarchy_properties)
 }
 
 /// Recursively flatten a nested concept tree into a flat `Vec<ParsedConcept>`.

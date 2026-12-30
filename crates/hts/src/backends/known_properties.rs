@@ -156,6 +156,11 @@ impl KnownPropertyCodes {
         (!self.codes(known).is_empty()).then_some(known)
     }
 
+    /// How many local codes the built-in properties have.
+    pub(crate) fn names(&self) -> usize {
+        self.not_selectable.len() + self.status.len() + self.inactive.len() + self.deprecated.len()
+    }
+
     /// What the built-in properties say about a concept with these
     /// `(property code, value)` pairs.
     pub(crate) fn values<'a>(
@@ -261,6 +266,40 @@ pub(crate) struct PropertyPredicate {
     test: Test,
 }
 
+/// A [`PropertyPredicate`] with its values indexed, so that how many it lists
+/// does not count for each concept it is tried on.
+pub(crate) struct PropertyMatcher<'p> {
+    predicate: &'p PropertyPredicate,
+    listed: std::collections::HashSet<&'p str>,
+}
+
+impl PropertyMatcher<'_> {
+    /// Whether a concept with these `(property code, value)` pairs is
+    /// selected.
+    pub(crate) fn matches<'a>(
+        &self,
+        properties: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> bool {
+        let known_values;
+        let values: Vec<&str> = match &self.predicate.target {
+            Target::Known(known, codes) => {
+                known_values = codes.values(properties);
+                known_values.of(*known)
+            }
+            Target::Stored(code) => properties
+                .into_iter()
+                .filter(|(c, _)| c == code)
+                .map(|(_, v)| v)
+                .collect(),
+        };
+        match &self.predicate.test {
+            Test::In(_) => values.iter().any(|v| self.listed.contains(v)),
+            Test::NotIn(_) => !values.iter().any(|v| self.listed.contains(v)),
+            Test::Exists(wanted) => values.is_empty() != *wanted,
+        }
+    }
+}
+
 /// True when [`PropertyPredicate::new`] may answer a filter with this
 /// property and operator. A check on the filter alone, so a caller can skip
 /// reading the code system's property declarations for every other filter.
@@ -358,28 +397,24 @@ impl PropertyPredicate {
 
     /// Whether a concept with these `(property code, value)` pairs is
     /// selected.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn matches<'a>(
         &self,
         properties: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> bool {
-        let owned: Vec<(&str, &str)> = properties.into_iter().collect();
-        let known_values;
-        let values: Vec<&str> = match &self.target {
-            Target::Known(known, codes) => {
-                known_values = codes.values(owned.iter().copied());
-                known_values.of(*known)
-            }
-            Target::Stored(code) => owned
-                .iter()
-                .filter(|(c, _)| c == code)
-                .map(|(_, v)| *v)
-                .collect(),
-        };
-        match &self.test {
-            Test::In(wanted) => values.iter().any(|v| wanted.iter().any(|w| w == v)),
-            Test::NotIn(unwanted) => !values.iter().any(|v| unwanted.iter().any(|w| w == v)),
-            Test::Exists(wanted) => values.is_empty() != *wanted,
+        self.matcher().matches(properties)
+    }
+
+    /// The predicate, ready to be tried on many concepts.
+    pub(crate) fn matcher(&self) -> PropertyMatcher<'_> {
+        PropertyMatcher {
+            predicate: self,
+            listed: match &self.test {
+                Test::In(values) | Test::NotIn(values) => {
+                    values.iter().map(String::as_str).collect()
+                }
+                Test::Exists(_) => Default::default(),
+            },
         }
     }
 

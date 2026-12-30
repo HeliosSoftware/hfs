@@ -60,8 +60,9 @@ struct Shared {
 struct References {
     expansions: HashMap<String, Vec<KeptExpansions>>,
     /// The references evaluated so far whose codes depend on the supplements
-    /// asked for, with or without an expansion kept for them.
-    supplement_dependent: HashSet<String>,
+    /// asked for, with or without an expansion kept for them. Shared by the
+    /// parts of one evaluation ([`request_rows::as_part`]).
+    supplement_dependent: Arc<Mutex<HashSet<String>>>,
     /// The reference being resolved is one of `supplement_dependent`.
     repeating: bool,
     /// Deepest reference followed inside the reference being resolved.
@@ -100,14 +101,35 @@ struct ReferenceExpansion {
     levels: u8,
 }
 
+impl References {
+    fn dependent(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.supplement_dependent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `reference` is one of `supplement_dependent`.
+    fn depends_on_supplements(&self, reference: &str) -> bool {
+        self.dependent().contains(reference)
+    }
+}
+
 impl RowBudget {
     /// A budget of `limit` rows. Inside [`request_rows::with_total`] its rows
     /// also count towards the total of the request, so call this on the task
     /// of the request and not on a blocking thread.
     pub(crate) fn new(limit: usize) -> Self {
+        let part = request_rows::current_part().unwrap_or_default();
         Self {
             limit,
-            shared: Arc::default(),
+            shared: Arc::new(Shared {
+                references: Mutex::new(References {
+                    supplement_dependent: part.supplement_dependent,
+                    repeating: part.repeating,
+                    ..References::default()
+                }),
+                ..Shared::default()
+            }),
             request_total: request_rows::current(),
         }
     }
@@ -283,7 +305,7 @@ impl RowBudget {
         reference: &str,
         depth: u8,
     ) -> Result<OuterReference, HtsError> {
-        let repeating = self.references().supplement_dependent.contains(reference);
+        let repeating = self.references().depends_on_supplements(reference);
         if repeating {
             self.charge_repeated_read()?;
         }
@@ -335,8 +357,8 @@ impl RowBudget {
         references.deepest = deepest.max(outer.deepest);
         let consulted = std::mem::replace(&mut references.consulted, outer.consulted);
         references.consulted.add(&consulted);
-        if !consulted.is_empty() && !references.supplement_dependent.contains(reference) {
-            references.supplement_dependent.insert(reference.to_owned());
+        if !consulted.is_empty() && !references.depends_on_supplements(reference) {
+            references.dependent().insert(reference.to_owned());
         }
         if complete && deepest < MAX_REFERENCE_DEPTH {
             let asked = asked.intersection(&consulted);
@@ -612,6 +634,38 @@ mod tests {
             assert!(request_rows::spent());
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn the_parts_of_an_evaluation_know_what_the_others_resolved() {
+        let part = request_rows::EvaluationPart::default();
+        let budget = |repeating| {
+            let part = request_rows::EvaluationPart {
+                repeating,
+                ..part.clone()
+            };
+            request_rows::as_part(part, async { RowBudget::new(usize::MAX) })
+        };
+        let reads = |budget: &RowBudget| budget.shared.repeated_reads.load(Ordering::Relaxed);
+        let first = budget(false).await;
+        first.charge(1).unwrap();
+        evaluate(&first, "a", 3).unwrap();
+        assert_eq!(reads(&first), 0);
+        // Another part evaluates "a" again; what is new to it is free.
+        let second = budget(false).await;
+        evaluate(&second, "a", 3).unwrap();
+        evaluate(&second, "b", 3).unwrap();
+        assert_eq!(reads(&second), 4);
+        // All that is read directly for a value set evaluated again counts.
+        let again = budget(true).await;
+        again.charge(5).unwrap();
+        evaluate(&again, "c", 3).unwrap();
+        again.charge(5).unwrap();
+        assert_eq!(reads(&again), 2);
+        // An evaluation of its own starts anew.
+        let alone = RowBudget::new(usize::MAX);
+        evaluate(&alone, "a", 3).unwrap();
+        assert_eq!(reads(&alone), 0);
     }
 
     #[tokio::test]

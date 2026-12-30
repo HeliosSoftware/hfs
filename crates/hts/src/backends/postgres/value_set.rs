@@ -21,6 +21,7 @@ use crate::backends::expansion_restriction::{
 use crate::backends::hierarchy::ConceptKey;
 use crate::backends::holds_a_code_in_two_versions;
 use crate::backends::response_cache::{ResponseCache, cache_key, recall, remember, response_cache};
+use crate::backends::validate_answer::*;
 use crate::ecl;
 use crate::error::HtsError;
 use crate::state::CacheCost;
@@ -4903,7 +4904,7 @@ async fn resolve_compose_system_id(
         // surface UNKNOWN_CODESYSTEM_VERSION rather than alias to "1.x.x".
         // Mirrors sqlite/value_set.rs:resolve_ver_against_candidates rules.
         Some(v) if v.contains(".x") || v == "x" || v.contains('.') => {
-            compose_select_version(&candidates, v)
+            select_version_match(&candidates, v)
         }
         Some(v) => candidates
             .into_iter()
@@ -4911,32 +4912,6 @@ async fn resolve_compose_system_id(
         None => candidates.into_iter().next(),
     };
     Ok(chosen.map(|(id, _)| id))
-}
-
-fn compose_select_version(
-    candidates: &[(String, Option<String>)],
-    pattern: &str,
-) -> Option<(String, Option<String>)> {
-    let segments: Vec<&str> = pattern.split('.').collect();
-    candidates
-        .iter()
-        .filter(|(_, v)| match v {
-            Some(actual) => compose_version_matches(actual, &segments),
-            None => false,
-        })
-        .max_by(|a, b| a.1.cmp(&b.1))
-        .cloned()
-}
-
-fn compose_version_matches(actual: &str, pattern_segments: &[&str]) -> bool {
-    let actual_segments: Vec<&str> = actual.split('.').collect();
-    if pattern_segments.len() > actual_segments.len() {
-        return false;
-    }
-    pattern_segments
-        .iter()
-        .zip(actual_segments.iter())
-        .all(|(p, a)| *p == "x" || *p == *a)
 }
 
 /// Find the canonical URL of a CodeSystem whose `valueSet` property equals `vs_url`.
@@ -5730,148 +5705,25 @@ async fn cs_all_stored_versions(client: &tokio_postgres::Client, system_url: &st
         .collect()
 }
 
-/// Format a list of versions as "X", "X or Y", or "X, Y or Z".
-fn format_valid_versions_msg(versions: &[String]) -> String {
-    match versions {
-        [] => String::new(),
-        [only] => only.clone(),
-        [first, second] => format!("{first} or {second}"),
-        _ => {
-            let (last, rest) = versions.split_last().unwrap();
-            format!("{} or {}", rest.join(", "), last)
-        }
-    }
-}
-
-/// Return `Some(pin)` where `pin` is the version string (or `None` for a
-/// versionless include) when `system_url` appears in `compose.include[]`.
-/// Returns `None` when the system is not found in any include.
-fn vs_pinned_include_version(compose_json: &str, system_url: &str) -> Option<Option<String>> {
-    let compose: serde_json::Value = serde_json::from_str(compose_json).ok()?;
-    let includes = compose.get("include")?.as_array()?;
-    for inc in includes {
-        if inc.get("system").and_then(|v| v.as_str()) == Some(system_url) {
-            let ver = inc
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            return Some(ver);
-        }
-    }
-    None
-}
-
-/// `true` when a `compose.include[]` of `system_url` pins exactly `version`.
-fn include_pins_version(compose_json: Option<&str>, system_url: &str, version: &str) -> bool {
-    compose_json
-        .and_then(|compose| vs_all_pinned_include_versions(compose, system_url))
-        .is_some_and(|pins| pins.iter().any(|pin| pin.as_deref() == Some(version)))
-}
-
-/// Returns *all* `compose.include[].version` entries that target `system_url`.
-/// Used to detect the "overload" pattern where one VS includes multiple
-/// versions of the same CodeSystem — in that case a request whose version
-/// matches *any* included pin is acceptable, not just the first one.
-///
-/// Returns `Some(vec)` with one entry per matching include (`Some(version)` for
-/// pinned includes, `None` for versionless includes). Returns `None` when no
-/// include targets the given system at all.
-fn vs_all_pinned_include_versions(
-    compose_json: &str,
+/// The `(id, version)` rows of a code system in precedence order: the first one
+/// is the row the server resolves an unversioned reference to.
+async fn cs_versions_by_precedence(
+    client: &tokio_postgres::Client,
     system_url: &str,
-) -> Option<Vec<Option<String>>> {
-    let compose: serde_json::Value = serde_json::from_str(compose_json).ok()?;
-    let includes = compose.get("include")?.as_array()?;
-    let mut hits: Vec<Option<String>> = Vec::new();
-    for inc in includes {
-        if inc.get("system").and_then(|v| v.as_str()) == Some(system_url) {
-            let ver = inc
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            hits.push(ver);
-        }
-    }
-    if hits.is_empty() { None } else { Some(hits) }
+) -> Option<Vec<(String, Option<String>)>> {
+    let sql = format!(
+        "SELECT id, version FROM code_systems WHERE url = $1 ORDER BY {}",
+        crate::backends::cs_precedence_order_by("code_systems")
+    );
+    let rows = client.query(&sql, &[&system_url]).await.ok()?;
+    Some(
+        rows.into_iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
+            .collect(),
+    )
 }
 
-/// Resolve a version string against a set of `(id, version)` candidate pairs.
-/// Returns the matched full version string, or `None` when no candidate matches.
-///
-/// Rules:
-/// - Explicit `.x` wildcards or bare "x" → pattern matching.
-/// - Dot-containing versions ("1.0", "1.0.0") → prefix/pattern matching so
-///   "1.0" resolves to the best "1.0.x" stored version.
-/// - Single-integer versions ("1", "2") with no dot → EXACT match only.
-///   These are not resolved via prefix expansion because the IG test fixtures
-///   treat bare "1" as a distinct unrecognised version (producing
-///   UNKNOWN_CODESYSTEM_VERSION), not as an alias for "1.x.x".
-fn resolve_ver_against_candidates(
-    candidates: &[(String, Option<String>)],
-    ver: &str,
-) -> Option<String> {
-    // SNOMED CT edition URIs, edition-only URIs and bare release dates.
-    if let Some(chosen) = crate::snomed_edition::select(candidates, |(_, v)| v.as_deref(), ver) {
-        return chosen.and_then(|(_, v)| v.clone());
-    }
-    if ver.contains(".x") || ver == "x" || ver.contains('.') {
-        // Pattern/prefix matching: "1.0" → highest "1.0.x", "1.x" → highest "1.y.z".
-        // Reuses the same matcher the compose-resolution helper above uses.
-        compose_select_version(candidates, ver).and_then(|(_, v)| v)
-    } else {
-        // Single-segment or non-semver: EXACT match only
-        candidates
-            .iter()
-            .find(|(_, v)| v.as_deref() == Some(ver))
-            .and_then(|(_, v)| v.clone())
-    }
-}
-
-/// Returns true if `version` satisfies the wildcard `pattern`.
-/// "1.x" matches "1.0.0", "1.2.0", etc. "1.0.x" matches "1.0.0", "1.0.1".
-/// "1.x.x" matches "1.0.0", "1.2.3", etc. (segment-wise: each "x" is any segment).
-fn version_satisfies_wildcard(version: &str, pattern: &str) -> bool {
-    if pattern == "x" {
-        return true;
-    }
-    // Segment-wise comparison: each pattern segment of "x" matches any version segment.
-    // A trailing "x" segment also matches "any number of remaining segments" (greedy).
-    let pat_segs: Vec<&str> = pattern.split('.').collect();
-    let ver_segs: Vec<&str> = version.split('.').collect();
-
-    // If the pattern ends in "x", it can absorb extra version segments.
-    // Otherwise segment counts must match exactly.
-    let ends_with_x = pat_segs.last().is_some_and(|s| *s == "x");
-    if !ends_with_x && pat_segs.len() != ver_segs.len() {
-        return false;
-    }
-    if ends_with_x && ver_segs.len() < pat_segs.len() - 1 {
-        return false;
-    }
-
-    for (i, ps) in pat_segs.iter().enumerate() {
-        if *ps == "x" {
-            // matches any version segment (or "absorbs" trailing if last)
-            continue;
-        }
-        match ver_segs.get(i) {
-            Some(vs) if vs == ps => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// Check whether `req_ver` (caller-supplied CS version) conflicts with what is
-/// stored in the DB or pinned in the VS compose.
-///
-/// Returns `Some((issues, caused_by, echo_version))` when a mismatch is detected:
-/// - issues: validation issues to report
-/// - caused_by: `Some(url|ver)` canonical for the `x-caused-by-unknown-system`
-///   parameter (only when the requested version is missing from the DB).
-/// - echo_version: the CS version to echo in the response `version` parameter.
-///
-/// Returns `None` when there is no mismatch (caller should proceed normally).
+/// [`cs_version_mismatch`] for the stored versions of `system_url`.
 pub(super) async fn detect_cs_version_mismatch(
     client: &tokio_postgres::Client,
     system_url: &str,
@@ -5880,282 +5732,25 @@ pub(super) async fn detect_cs_version_mismatch(
     vs_version: Option<&str>,
     version_loc: &str,
     system_loc: &str,
-) -> Option<(
-    Vec<crate::types::ValidationIssue>,
-    Option<String>,
-    Option<String>,
-)> {
-    // Candidate (id, version) list in precedence order, so the first entry is the
-    // row the server would RESOLVE — not merely the highest version string. The
-    // reported version must name the row validation actually ran against.
-    let sql = format!(
-        "SELECT id, version FROM code_systems WHERE url = $1 ORDER BY {}",
-        crate::backends::cs_precedence_order_by("code_systems")
-    );
-    let rows = client.query(&sql, &[&system_url]).await.ok()?;
-    let candidates: Vec<(String, Option<String>)> = rows
-        .into_iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-        .collect();
-
-    if candidates.is_empty() {
-        return None; // CS not in DB — handled by the not-found path elsewhere
-    }
-
-    // Resolve req_ver (handles short-forms like "1.0" → "1.0.0")
-    let resolved_req = resolve_ver_against_candidates(&candidates, req_ver);
-
-    // Parse compose to find include pin for this system. A VS may pin the
-    // same system to multiple versions (the "overload" pattern). When the
-    // requested version matches *any* of those pins, there is no mismatch.
-    let all_include_pins: Option<Vec<Option<String>>> =
-        compose_json.and_then(|cj| vs_all_pinned_include_versions(cj, system_url));
-    let include_pin: Option<Option<String>> =
-        compose_json.and_then(|cj| vs_pinned_include_version(cj, system_url));
-
-    // Highest stored version (for use in warning text when req_ver is missing)
-    let actual_ver: Option<String> = candidates.iter().find_map(|(_, v)| v.clone());
-
-    if resolved_req.is_none() {
-        // req_ver does not match any stored CS version → UNKNOWN_CODESYSTEM_VERSION
-        let all_versions = cs_all_stored_versions(client, system_url).await;
-        let valid_str = format_valid_versions_msg(&all_versions);
-        let error_text = format!(
-            "A definition for CodeSystem '{system_url}' version '{req_ver}' could not be found, \
-             so the code cannot be validated. Valid versions: {valid_str}"
-        );
-
-        // Optionally supplement with a VALUESET_VALUE_MISMATCH when a VS include
-        // provides context about which version was expected.
-        // - VS pins a specific (known) version that differs → VALUESET_VALUE_MISMATCH (error)
-        // - VS is versionless (effective = latest) and latest differs → VALUESET_VALUE_MISMATCH_DEFAULT (warning)
-        // - No VS context → no supplement
-        let extra: Option<(String, &str, &str)> = match include_pin.as_ref() {
-            Some(Some(inc_ver)) => Some((
-                format!(
-                    "The code system '{system_url}' version '{inc_ver}' in the ValueSet include \
-                     is different to the one in the value ('{req_ver}')"
-                ),
-                "VALUESET_VALUE_MISMATCH",
-                "error",
-            )),
-            Some(None) => {
-                let latest = actual_ver.as_deref().unwrap_or(req_ver);
-                Some((
-                    format!(
-                        "The code system '{system_url}' version '{latest}' for the versionless \
-                         include in the ValueSet include is different to the one in the value ('{req_ver}')"
-                    ),
-                    "VALUESET_VALUE_MISMATCH_DEFAULT",
-                    "warning",
-                ))
-            }
-            // No VS context — just UNKNOWN_CODESYSTEM_VERSION, no mismatch supplement.
-            None => None,
-        };
-
-        // Echo version: use the VS-pinned resolved version when available,
-        // otherwise use the highest stored version.
-        let echo_version: Option<String> = match include_pin.as_ref() {
-            Some(Some(inc_ver)) => {
-                resolve_ver_against_candidates(&candidates, inc_ver).or_else(|| actual_ver.clone())
-            }
-            _ => actual_ver.clone(),
-        };
-
-        let unknown_issue = crate::types::ValidationIssue {
-            severity: "error".into(),
-            fhir_code: "not-found".into(),
-            tx_code: "not-found".into(),
-            text: error_text,
-            expression: Some(system_loc.into()),
-            location: Some(system_loc.into()),
-            message_id: Some("UNKNOWN_CODESYSTEM_VERSION".into()),
-        };
-        // Order: VALUESET_VALUE_MISMATCH (error) before UNKNOWN when present as error;
-        //        UNKNOWN before VALUESET_VALUE_MISMATCH_DEFAULT (warning).
-        let issues = match extra {
-            Some((mismatch_text, mismatch_id, "error")) => {
-                vec![
-                    crate::types::ValidationIssue {
-                        severity: "error".into(),
-                        fhir_code: "invalid".into(),
-                        tx_code: "vs-invalid".into(),
-                        text: mismatch_text,
-                        expression: Some(version_loc.into()),
-                        location: Some(version_loc.into()),
-                        message_id: Some(mismatch_id.into()),
-                    },
-                    unknown_issue,
-                ]
-            }
-            Some((warn_text, warn_id, warn_sev)) => {
-                vec![
-                    unknown_issue,
-                    crate::types::ValidationIssue {
-                        severity: warn_sev.into(),
-                        fhir_code: "invalid".into(),
-                        tx_code: "vs-invalid".into(),
-                        text: warn_text,
-                        expression: Some(version_loc.into()),
-                        location: Some(version_loc.into()),
-                        message_id: Some(warn_id.into()),
-                    },
-                ]
-            }
-            None => vec![unknown_issue],
-        };
-        let caused_by = Some(format!("{system_url}|{req_ver}"));
-        return Some((issues, caused_by, echo_version));
-    }
-
-    let req_full = resolved_req.as_deref().unwrap_or(req_ver);
-
-    // "Overload" pattern: when the VS pins the same system to multiple
-    // versions, accept the request if it matches *any* of those pins. Without
-    // this short-circuit, the legacy single-pin code below picks the first
-    // include and emits a spurious VALUESET_VALUE_MISMATCH for callers whose
-    // version matches a later include.
-    if let Some(pins) = all_include_pins.as_ref() {
-        if pins.len() > 1 {
-            let any_match = pins.iter().any(|p| match p {
-                Some(v) if v.contains(".x") || v == "x" => version_satisfies_wildcard(req_full, v),
-                Some(v) => resolve_ver_against_candidates(&candidates, v)
-                    .map(|rv| rv == req_full)
-                    .unwrap_or_else(|| v == req_full),
-                // Versionless include: the effective version is the latest
-                // stored, which we'll have already accepted as `req_full`
-                // when it matches; otherwise flag below.
-                None => actual_ver.as_deref() == Some(req_full),
-            });
-            if any_match {
-                return None;
-            }
-        }
-    }
-
-    // req_ver exists in the CS. Check if the VS include pins a conflicting version.
-    match include_pin {
-        Some(Some(ref inc_ver)) => {
-            // When inc_ver is a wildcard pattern (e.g. "1.x"), check whether
-            // req_full satisfies it. If so, no mismatch — "1.0.0" matches "1.x".
-            if inc_ver.contains(".x") || inc_ver.as_str() == "x" {
-                if version_satisfies_wildcard(req_full, inc_ver.as_str()) {
-                    return None;
-                }
-            }
-
-            let resolved_inc = resolve_ver_against_candidates(&candidates, inc_ver);
-            let inc_full = resolved_inc.as_deref().unwrap_or(inc_ver.as_str());
-            if inc_full != req_full {
-                let mismatch_text = format!(
-                    "The code system '{system_url}' version '{inc_full}' in the ValueSet include \
-                     is different to the one in the value ('{req_full}')"
-                );
-                // When the VS pin itself doesn't exist in the DB, add UNKNOWN for
-                // the pin version (e.g. VS include has version "1" but only "1.0.0"
-                // and "1.2.0" are stored).
-                if resolved_inc.is_none() {
-                    let all_versions = cs_all_stored_versions(client, system_url).await;
-                    let valid_str = format_valid_versions_msg(&all_versions);
-                    let unknown_text = format!(
-                        "A definition for CodeSystem '{system_url}' version '{inc_ver}' could not \
-                         be found, so the code cannot be validated. Valid versions: {valid_str}"
-                    );
-                    let issues = vec![
-                        crate::types::ValidationIssue {
-                            severity: "error".into(),
-                            fhir_code: "invalid".into(),
-                            tx_code: "vs-invalid".into(),
-                            text: mismatch_text,
-                            expression: Some(version_loc.into()),
-                            location: Some(version_loc.into()),
-                            message_id: Some("VALUESET_VALUE_MISMATCH".into()),
-                        },
-                        crate::types::ValidationIssue {
-                            severity: "error".into(),
-                            fhir_code: "not-found".into(),
-                            tx_code: "not-found".into(),
-                            text: unknown_text,
-                            expression: Some(system_loc.into()),
-                            location: Some(system_loc.into()),
-                            message_id: Some("UNKNOWN_CODESYSTEM_VERSION".into()),
-                        },
-                    ];
-                    let caused_by = Some(format!("{system_url}|{inc_ver}"));
-                    // Echo req_full (the code's existing version) when pin doesn't exist.
-                    return Some((issues, caused_by, Some(req_full.to_string())));
-                }
-                // Both versions exist but differ → VALUESET_VALUE_MISMATCH only.
-                let issues = vec![crate::types::ValidationIssue {
-                    severity: "error".into(),
-                    fhir_code: "invalid".into(),
-                    tx_code: "vs-invalid".into(),
-                    text: mismatch_text,
-                    expression: Some(version_loc.into()),
-                    location: Some(version_loc.into()),
-                    message_id: Some("VALUESET_VALUE_MISMATCH".into()),
-                }];
-                // Echo inc_full (the VS-pinned version), not the requested version.
-                return Some((issues, None, Some(inc_full.to_string())));
-            }
-        }
-        Some(None) => {
-            // Versionless VS include: the effective CS version is the latest stored.
-            // When the caller requested a different (but existing) version, emit
-            // VALUESET_VALUE_MISMATCH (error) — same form as a pinned-version conflict.
-            //
-            // Exception: when the VS itself carries a wildcard version (e.g. "1.x")
-            // and req_full satisfies it (e.g. "1.0.0" satisfies "1.x"), no mismatch.
-            if let Some(vs_ver) = vs_version {
-                if (vs_ver.contains(".x") || vs_ver == "x")
-                    && version_satisfies_wildcard(req_full, vs_ver)
-                {
-                    return None;
-                }
-            }
-            let latest = actual_ver.as_deref().unwrap_or(req_ver);
-            if latest != req_full {
-                let mismatch_text = format!(
-                    "The code system '{system_url}' version '{latest}' in the ValueSet include \
-                     is different to the one in the value ('{req_full}')"
-                );
-                let issues = vec![crate::types::ValidationIssue {
-                    severity: "error".into(),
-                    fhir_code: "invalid".into(),
-                    tx_code: "vs-invalid".into(),
-                    text: mismatch_text,
-                    expression: Some(version_loc.into()),
-                    location: Some(version_loc.into()),
-                    message_id: Some("VALUESET_VALUE_MISMATCH".into()),
-                }];
-                // Echo the stored version (latest), not the requested version.
-                return Some((issues, None, actual_ver.clone()));
-            }
-        }
-        None => {} // No VS context — req_ver was found, no mismatch to report.
-    }
-
-    None // No mismatch detected
+) -> Option<VersionConflict> {
+    let candidates = cs_versions_by_precedence(client, system_url).await?;
+    cs_version_mismatch(
+        &candidates,
+        system_url,
+        req_ver,
+        compose_json,
+        vs_version,
+        version_loc,
+        system_loc,
+    )
 }
 
 /// When the caller provides **no** version, check whether the value set
-/// pins a version of `system_url` that nobody has loaded.
+/// pins a version of `system_url` that nobody has loaded: [`unknown_vs_pins`]
+/// for the stored versions. A code the code system does not have at all is
+/// reported too (`Unknown_Code_in_Version`).
 ///
-/// The clauses of a compose are a union, so a code another clause selects
-/// (`found`) is in the value set whatever the unreadable clause would have
-/// said, and there is nothing to report. Otherwise whether the code is in the
-/// value set cannot be said: `UNKNOWN_CODESYSTEM_VERSION`, once for each
-/// version and not once for each clause, with the first as
-/// `x-caused-by-unknown-system`. A code the code system does not have at all
-/// is reported too (`Unknown_Code_in_Version`).
-///
-/// `unknown_pins` are the `system|version` pairs the walk over the compose
-/// met, imports included. When the walk did not run, the first clause of the
-/// compose that names the system is checked instead.
-///
-/// Returns `None` when there is no issue. Mirrors the SQLite function of the
-/// same name.
+/// Returns `None` when there is no issue.
 async fn detect_vs_pin_unknown(
     client: &tokio_postgres::Client,
     system_url: &str,
@@ -6164,64 +5759,14 @@ async fn detect_vs_pin_unknown(
     unknown_pins: &[String],
     found: bool,
     system_loc: &str,
-) -> Option<(
-    Vec<crate::types::ValidationIssue>,
-    Option<String>,
-    Option<String>,
-)> {
-    let mut versions: Vec<String> = unknown_pins
-        .iter()
-        .filter_map(|canonical| canonical.rsplit_once('|'))
-        .filter(|(system, _)| *system == system_url)
-        .map(|(_, version)| version.to_string())
-        .collect();
+) -> Option<VersionConflict> {
+    let versions = vs_pins_to_check(system_url, compose_json, unknown_pins, found);
     if versions.is_empty() {
-        let inc_ver = compose_json
-            .and_then(|cj| vs_pinned_include_version(cj, system_url))
-            .and_then(|pin| pin)?; // only when the include has an explicit version
-        versions.push(inc_ver);
-    } else if found {
         return None;
     }
-
-    // Build candidates for resolution
-    let sql = format!(
-        "SELECT id, version FROM code_systems WHERE url = $1 ORDER BY {}",
-        crate::backends::cs_precedence_order_by("code_systems")
-    );
-    let rows = client.query(&sql, &[&system_url]).await.ok()?;
-    let candidates: Vec<(String, Option<String>)> = rows
-        .into_iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-        .collect();
-
-    if candidates.is_empty() {
-        return None;
-    }
-
-    // A pin that resolves to a stored version is no issue.
-    versions.retain(|version| resolve_ver_against_candidates(&candidates, version).is_none());
-    let first = versions.first()?.clone();
-
-    let all_versions = cs_all_stored_versions(client, system_url).await;
-    let valid_str = format_valid_versions_msg(&all_versions);
-    let mut issues: Vec<crate::types::ValidationIssue> = versions
-        .iter()
-        .map(|version| crate::types::ValidationIssue {
-            severity: "error".into(),
-            fhir_code: "not-found".into(),
-            tx_code: "not-found".into(),
-            text: format!(
-                "A definition for CodeSystem '{system_url}' version '{version}' could not be \
-                 found, so the code cannot be validated. Valid versions: {valid_str}"
-            ),
-            expression: Some(system_loc.into()),
-            location: Some(system_loc.into()),
-            message_id: Some("UNKNOWN_CODESYSTEM_VERSION".into()),
-        })
-        .collect();
-    // The version shown when the pin doesn't exist: the default one.
-    let echo_version = candidates.iter().find_map(|(_, v)| v.clone());
+    let candidates = cs_versions_by_precedence(client, system_url).await?;
+    let (mut issues, caused_by, echo_version) =
+        unknown_vs_pins(&candidates, system_url, versions, system_loc)?;
     if !found && !is_code_in_cs(client, system_url, code).await {
         issues.insert(
             0,
@@ -6233,344 +5778,10 @@ async fn detect_vs_pin_unknown(
             ),
         );
     }
-    let caused_by = Some(format!("{system_url}|{first}"));
     Some((issues, caused_by, echo_version))
 }
 
 // ── Response builder ──────────────────────────────────────────────────────────
-
-// Keep all message-format inputs explicit so the IG-fixture text strings are
-// composed in one place — mirrors the SQLite helper at
-// `sqlite/value_set.rs:6977`. Pure function, no I/O.
-//
-// `is_inactive_in_underlying_cs` is set when the code is NOT in the expansion
-// (`found.is_none()`) but IS present in the underlying CodeSystem with an
-// inactive status. The IG fixtures (e.g. `inactive/validate-inactive-2a`)
-// expect three additional issues in that case: a business-rule "...is valid
-// but is not active" error, the not-in-vs error, and a code-comment "...has a
-// status of inactive..." warning.
-//
-// `code_unknown_in_cs` is the union signal: true when the code is unknown
-// either anywhere in the underlying CS or only at the requested version.
-// `code_unknown_at_version_only` is true when the code DOES exist in the CS
-// (just not at the caller's pinned version) — in that case the IG fixtures
-// still echo `system` and `version` (without `display`).
-#[allow(clippy::too_many_arguments)]
-fn finish_validate_code_response(
-    found: Option<ExpansionContains>,
-    code: &str,
-    url: &str,
-    expected_display: Option<&str>,
-    system_for_msg: Option<&str>,
-    is_abstract: bool,
-    is_inactive: bool,
-    vs_version: Option<&str>,
-    is_inactive_in_underlying_cs: bool,
-    code_unknown_in_cs: bool,
-    code_unknown_at_version_only: bool,
-    cs_version_for_msg: Option<&str>,
-    req_version_hint: Option<&str>,
-    lenient_display: bool,
-    // `CodeSystem.content` of the code system the code was looked for in;
-    // `None` when that code system is not stored.
-    cs_content: Option<&str>,
-    cs_display_lookup: Option<&str>,
-    normalized_code: Option<&str>,
-) -> Result<ValidateCodeResponse, HtsError> {
-    let cs_is_fragment = cs_content == Some("fragment");
-    let cs_is_stored = cs_content.is_some();
-    let qualifier_version: Option<&str> = if found.is_none() {
-        req_version_hint.filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
-    } else {
-        None
-    };
-    let qualified = match (system_for_msg, qualifier_version) {
-        (Some(s), Some(v)) => format!("{s}|{v}#{code}"),
-        (Some(s), None) => format!("{s}#{code}"),
-        (None, _) => code.to_string(),
-    };
-    let qualified_with_display = match (system_for_msg, expected_display, qualifier_version) {
-        (Some(s), Some(d), Some(v)) => format!("{s}|{v}#{code} ('{d}')"),
-        (Some(s), Some(d), None) => format!("{s}#{code} ('{d}')"),
-        _ => qualified.clone(),
-    };
-    let url_with_version = match vs_version {
-        Some(v) => format!("{url}|{v}"),
-        None => url.to_string(),
-    };
-    let mut issues: Vec<crate::types::ValidationIssue> = Vec::new();
-    match found {
-        None => {
-            // Fragment short-circuit: unknown code in a fragment CS becomes a
-            // single warning (result=true) per IG `fragment/validation-*-bad-code`.
-            if cs_is_fragment && code_unknown_in_cs {
-                if let Some(sys) = system_for_msg {
-                    let cs_text = match cs_version_for_msg {
-                        Some(v) => format!(
-                            "Unknown Code '{code}' in the CodeSystem '{sys}' version '{v}' - note that the code system is labeled as a fragment, so the code may be valid in some other fragment"
-                        ),
-                        None => format!(
-                            "Unknown Code '{code}' in the CodeSystem '{sys}' - note that the code system is labeled as a fragment, so the code may be valid in some other fragment"
-                        ),
-                    };
-                    return Ok(ValidateCodeResponse {
-                        result: true,
-                        message: None,
-                        display: None,
-                        system: Some(sys.to_string()),
-                        cs_version: cs_version_for_msg.map(|s| s.to_string()),
-                        inactive: None,
-                        issues: vec![crate::types::ValidationIssue {
-                            severity: "warning".into(),
-                            fhir_code: "code-invalid".into(),
-                            tx_code: "invalid-code".into(),
-                            text: cs_text,
-                            expression: Some("Coding.code".into()),
-                            location: Some("Coding.code".into()),
-                            message_id: Some("UNKNOWN_CODE_IN_FRAGMENT".into()),
-                        }],
-                        caused_by_unknown_system: None,
-                        concept_status: None,
-                        normalized_code: None,
-                    });
-                }
-            }
-            let not_in_vs_text = format!(
-                "The provided code '{qualified_with_display}' was not found in the value set '{url_with_version}'"
-            );
-            // Code is valid in underlying CS but inactive, and the VS filtered
-            // it out — emit the business-rule "valid but not active" error.
-            if is_inactive_in_underlying_cs {
-                issues.push(crate::types::ValidationIssue {
-                    severity: "error".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "code-rule".into(),
-                    text: format!("The concept '{code}' is valid but is not active"),
-                    expression: Some("Coding.code".into()),
-                    location: None,
-                    message_id: Some("STATUS_CODE_WARNING_CODE".into()),
-                });
-            }
-            issues.push(crate::types::ValidationIssue {
-                severity: "error".into(),
-                fhir_code: "code-invalid".into(),
-                tx_code: "not-in-vs".into(),
-                text: not_in_vs_text.clone(),
-                expression: Some("Coding.code".into()),
-                location: None,
-                message_id: Some("None_of_the_provided_codes_are_in_the_value_set_one".into()),
-            });
-            // Companion issue when the code is not in the underlying CS at all
-            // but the CS itself is loaded.
-            // A code system stored without a version is as much loaded as
-            // one with: the issue then names no version (#4131).
-            if code_unknown_in_cs && (cs_version_for_msg.is_some() || cs_is_stored) {
-                if let Some(sys) = system_for_msg {
-                    let (cs_text, message_id) = match cs_version_for_msg {
-                        Some(v) => (
-                            format!(
-                                "Unknown code '{code}' in the CodeSystem '{sys}' version '{v}'"
-                            ),
-                            "Unknown_Code_in_Version",
-                        ),
-                        None => (
-                            format!("Unknown code '{code}' in the CodeSystem '{sys}'"),
-                            "Unknown_Code_in",
-                        ),
-                    };
-                    issues.push(crate::types::ValidationIssue {
-                        severity: "error".into(),
-                        fhir_code: "code-invalid".into(),
-                        tx_code: "invalid-code".into(),
-                        text: cs_text,
-                        expression: Some("Coding.code".into()),
-                        location: None,
-                        message_id: Some(message_id.into()),
-                    });
-                }
-            }
-            if is_inactive_in_underlying_cs {
-                issues.push(crate::types::ValidationIssue {
-                    severity: "warning".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "code-comment".into(),
-                    text: format!(
-                        "The concept '{code}' has a status of inactive and its use should be reviewed"
-                    ),
-                    expression: Some("Coding".into()),
-                    location: Some("Coding".into()),
-                    message_id: Some("INACTIVE_CONCEPT_FOUND".into()),
-                });
-            }
-            let mut texts: Vec<&str> = issues.iter().map(|i| i.text.as_str()).collect();
-            texts.sort();
-            let message = texts.join("; ");
-            let (echo_display, echo_system) = if !code_unknown_in_cs {
-                let disp = expected_display
-                    .map(str::to_string)
-                    .or_else(|| cs_display_lookup.map(str::to_string));
-                (disp, system_for_msg.map(str::to_string))
-            } else if code_unknown_at_version_only {
-                (None, system_for_msg.map(str::to_string))
-            } else {
-                (None, None)
-            };
-            Ok(ValidateCodeResponse {
-                result: false,
-                message: Some(message),
-                display: echo_display,
-                system: echo_system,
-                cs_version: if !code_unknown_in_cs || code_unknown_at_version_only {
-                    cs_version_for_msg.map(|s| s.to_string())
-                } else {
-                    None
-                },
-                inactive: if is_inactive_in_underlying_cs {
-                    Some(true)
-                } else {
-                    None
-                },
-                issues,
-                caused_by_unknown_system: None,
-                concept_status: None,
-                normalized_code: None,
-            })
-        }
-        Some(concept) => {
-            // Abstract / notSelectable concepts: reject with the IG wording.
-            if is_abstract {
-                let abstract_text =
-                    format!("Code '{qualified}' is abstract, and not allowed in this context");
-                let not_in_vs_text = format!(
-                    "The provided code '{qualified}' was not found in the value set '{url_with_version}'"
-                );
-                issues.push(crate::types::ValidationIssue {
-                    severity: "error".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "code-rule".into(),
-                    text: abstract_text.clone(),
-                    expression: Some("Coding.code".into()),
-                    location: None,
-                    message_id: Some("ABSTRACT_CODE_NOT_ALLOWED".into()),
-                });
-                issues.push(crate::types::ValidationIssue {
-                    severity: "error".into(),
-                    fhir_code: "code-invalid".into(),
-                    tx_code: "not-in-vs".into(),
-                    text: not_in_vs_text,
-                    expression: Some("Coding.code".into()),
-                    location: None,
-                    message_id: Some("None_of_the_provided_codes_are_in_the_value_set_one".into()),
-                });
-                return Ok(ValidateCodeResponse {
-                    result: false,
-                    message: Some(abstract_text),
-                    display: concept.display,
-                    system: None,
-                    cs_version: concept
-                        .version
-                        .or_else(|| cs_version_for_msg.map(|s| s.to_string())),
-                    inactive: None,
-                    issues,
-                    caused_by_unknown_system: None,
-                    concept_status: None,
-                    normalized_code: None,
-                });
-            }
-            if is_inactive {
-                issues.push(crate::types::ValidationIssue {
-                    severity: "warning".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "code-comment".into(),
-                    text: format!(
-                        "The concept '{code}' has a status of inactive and its use should be reviewed"
-                    ),
-                    expression: Some("Coding".into()),
-                    location: Some("Coding".into()),
-                    message_id: Some("INACTIVE_CONCEPT_FOUND".into()),
-                });
-            }
-            // Case-insensitive normalisation note (IG `case/case-coding-insensitive-*`).
-            if let Some(canonical) = normalized_code {
-                // The version the answer names for the code system: the one
-                // asked for, else the one the concept was found in.
-                let version_validated = req_version_hint
-                    .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
-                    .or(concept.version.as_deref())
-                    .or(cs_version_for_msg);
-                let cs_qualifier: String = match (system_for_msg, version_validated) {
-                    (Some(s), Some(v)) => format!("{s}|{v}"),
-                    (Some(s), None) => s.to_string(),
-                    _ => String::new(),
-                };
-                let text = format!(
-                    "The code '{code}' differs from the correct code '{canonical}' by case. Although the code system '{cs_qualifier}' is case insensitive, implementers are strongly encouraged to use the correct case anyway"
-                );
-                issues.push(crate::types::ValidationIssue {
-                    severity: "information".into(),
-                    fhir_code: "business-rule".into(),
-                    tx_code: "code-rule".into(),
-                    text,
-                    expression: Some("Coding.code".into()),
-                    location: Some("Coding.code".into()),
-                    message_id: Some("CODE_CASE_DIFFERENCE".into()),
-                });
-            }
-            let mut display_message: Option<String> = None;
-            if let Some(expected) = expected_display {
-                if let Some(actual) = concept.display.as_deref() {
-                    if !actual.eq_ignore_ascii_case(expected) {
-                        let qualified = match system_for_msg {
-                            Some(s) => format!("{s}#{code}"),
-                            None => code.to_string(),
-                        };
-                        let text = format!(
-                            "Wrong Display Name '{expected}' for {qualified}. Valid display is '{actual}' (en) (for the language(s) '--')"
-                        );
-                        display_message = Some(text.clone());
-                        issues.push(crate::types::ValidationIssue {
-                            severity: if lenient_display { "warning" } else { "error" }.into(),
-                            fhir_code: "invalid".into(),
-                            tx_code: "invalid-display".into(),
-                            text,
-                            expression: Some("Coding.display".into()),
-                            location: None,
-                            message_id: Some(
-                                "Display_Name_for__should_be_one_of__instead_of".into(),
-                            ),
-                        });
-                    }
-                }
-            }
-            let has_error = issues.iter().any(|i| i.severity == "error");
-            let message = if !issues.is_empty() {
-                let mut sorted: Vec<&str> = issues.iter().map(|i| i.text.as_str()).collect();
-                sorted.sort();
-                Some(sorted.join("; "))
-            } else {
-                display_message
-            };
-            let req_version_owned = req_version_hint
-                .filter(|v| !v.is_empty() && !v.contains(".x") && *v != "x")
-                .map(|s| s.to_string());
-            let cs_version = req_version_owned
-                .or_else(|| concept.version.clone())
-                .or_else(|| cs_version_for_msg.map(|s| s.to_string()));
-            Ok(ValidateCodeResponse {
-                result: !has_error,
-                message,
-                display: concept.display,
-                system: Some(concept.system),
-                cs_version,
-                inactive: if is_inactive { Some(true) } else { None },
-                issues,
-                caused_by_unknown_system: None,
-                concept_status: None,
-                normalized_code: normalized_code.map(|s| s.to_string()),
-            })
-        }
-    }
-}
 
 // ── Inline-compose expansion cache helpers ───────────────────────────────────
 //

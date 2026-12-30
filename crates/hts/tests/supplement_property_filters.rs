@@ -1099,7 +1099,32 @@ async fn assert_too_many_supplement_selections_are_refused(app: App) {
             {"name": "code", "valueCode": all[0]}
         ]);
         let expand = json!([{"name": "url", "valueUri": top}]);
-        for (operation, parameter) in [("$validate-code", validate), ("$expand", expand)] {
+        // The same with a small code system in the request that no value set
+        // uses, and in a value set that does use it.
+        let supplied = json!({"name": "tx-resource", "resource": {
+            "resourceType": "CodeSystem", "url": format!("{root}/supplied"), "version": "1.0.0",
+            "status": "active", "content": "complete", "concept": [{"code": "x"}]}});
+        // The value sets on the first level, as deep as `top` has them.
+        let mut include: Vec<Value> = (0..width)
+            .map(|i| json!({"valueSet": [format!("{name}-1-{i}")]}))
+            .collect();
+        include.push(json!({"system": format!("{root}/supplied")}));
+        let beside = json!({"name": "valueSet", "resource": {
+            "resourceType": "ValueSet", "status": "active", "compose": {"include": include}}});
+        let with = |parameter: &Value| {
+            let mut parameter = parameter.as_array().unwrap().clone();
+            parameter.push(supplied.clone());
+            Value::Array(parameter)
+        };
+        let validate_beside = json!([beside, supplied, validate[1], validate[2]]);
+        for (operation, parameter) in [
+            ("$validate-code", with(&validate)),
+            ("$expand", with(&expand)),
+            ("$validate-code", validate_beside),
+            ("$expand", json!([beside, supplied])),
+            ("$validate-code", validate),
+            ("$expand", expand),
+        ] {
             let (status, body) = app
                 .post(
                     &format!("/ValueSet/{operation}"),
@@ -1108,6 +1133,16 @@ async fn assert_too_many_supplement_selections_are_refused(app: App) {
                 .await;
             if answered {
                 assert_eq!(status, StatusCode::OK, "{operation} {case}: {body}");
+                if operation == "$validate-code" {
+                    assert!(
+                        body.to_string().contains(r#""valueBoolean":true"#),
+                        "{body}"
+                    );
+                } else {
+                    let found = body["expansion"]["contains"].as_array().unwrap();
+                    let supplied = found.iter().filter(|c| c["code"] == "x").count();
+                    assert_eq!(found.len(), all.len() + supplied, "{case}: {body}");
+                }
             } else {
                 assert_eq!(
                     status,
@@ -1127,6 +1162,89 @@ async fn assert_too_many_supplement_selections_are_refused(app: App) {
         }
         if answered {
             assert_eq!(app.expand_url(&top).await, all, "{case}");
+        }
+    }
+}
+
+/// The value sets that use a supplied code system are put together in the
+/// request and what they import is asked of the store for each of them. What
+/// the store then evaluates again for other supplements is bounded as in one
+/// expansion.
+async fn assert_selections_beside_a_supplied_code_system_are_bounded(app: App) {
+    const PARENTS: usize = 40;
+    for (leaves, answered) in [(20, true), (100, false)] {
+        let root = format!("http://example.org/parts/{}", uuid::Uuid::new_v4());
+        let base = format!("{root}/base");
+        let supp = |i: usize| format!("{root}/supp-{i}");
+        let all: Vec<String> = (0..PARENTS).map(|i| format!("c{i:03}")).collect();
+        let concepts: Vec<Value> = all.iter().map(|code| json!({"code": code})).collect();
+        let mut entries = vec![json!({"resource": {
+            "resourceType": "CodeSystem", "url": base, "version": "1.0.0", "status": "active",
+            "content": "complete", "caseSensitive": true, "concept": concepts}})];
+        for (i, code) in all.iter().enumerate() {
+            let resource = supplement(&supp(i), &base, "band", &[(code, "urgent")]);
+            entries.push(json!({"resource": resource}));
+        }
+        app.import(json!(entries)).await;
+
+        let supplied = format!("{root}/supplied");
+        for uses_supplied in [false, true] {
+            let mut parameter = vec![json!({"name": "url", "valueUri": format!("{root}/top")})];
+            let mut send = |resource: Value| {
+                parameter.push(json!({"name": "tx-resource", "resource": resource}));
+            };
+            let value_set = |name: String, include: Vec<Value>| {
+                json!({"resourceType": "ValueSet", "url": format!("{root}/{name}"),
+                       "status": "active", "compose": {"include": include}})
+            };
+            let import = |name: String| json!({"valueSet": [format!("{root}/{name}")]});
+            let parents = (0..PARENTS).map(|i| import(format!("parent-{i}")));
+            send(value_set("top".into(), parents.collect()));
+            for i in 0..PARENTS {
+                let mut include: Vec<Value> = (0..leaves)
+                    .map(|leaf| import(format!("leaf-{leaf}")))
+                    .collect();
+                if uses_supplied {
+                    include.push(json!({"system": supplied}));
+                }
+                let mut parent = value_set(format!("parent-{i}"), include);
+                parent["extension"] =
+                    json!([{"url": VALUESET_SUPPLEMENT, "valueCanonical": supp(i)}]);
+                send(parent);
+            }
+            for leaf in 0..leaves {
+                let include = json!({"system": base, "filter": [filter("band", "=", "urgent")]});
+                send(value_set(format!("leaf-{leaf}"), vec![include]));
+            }
+            if uses_supplied {
+                send(
+                    json!({"resourceType": "CodeSystem", "url": supplied, "version": "1.0.0",
+                            "status": "active", "content": "complete",
+                            "concept": [{"code": "x"}]}),
+                );
+            }
+            let (status, body) = app
+                .post(
+                    "/ValueSet/$expand",
+                    json!({"resourceType": "Parameters", "parameter": parameter}),
+                )
+                .await;
+            let case = format!("{leaves} leaves, supplied: {uses_supplied}");
+            if answered {
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                let found = body["expansion"]["contains"].as_array().unwrap().len();
+                assert_eq!(
+                    found,
+                    PARENTS + usize::from(uses_supplied),
+                    "{case}: {body}"
+                );
+            } else {
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}: {body}");
+                assert!(
+                    body.to_string().contains("selections of supplements"),
+                    "{case}: {body}"
+                );
+            }
         }
     }
 }
@@ -1482,4 +1600,18 @@ async fn reserved_codes_are_not_selected_sqlite() {
 async fn reserved_codes_are_not_selected_postgres() {
     assert_reserved_codes_are_not_selected(App::Postgres(common::TestAppPg::new_isolated().await))
         .await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn selections_beside_a_supplied_code_system_are_bounded_sqlite() {
+    let app = App::Sqlite(common::TestApp::new());
+    assert_selections_beside_a_supplied_code_system_are_bounded(app).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn selections_beside_a_supplied_code_system_are_bounded_postgres() {
+    let app = App::Postgres(common::TestAppPg::new().await);
+    assert_selections_beside_a_supplied_code_system_are_bounded(app).await;
 }

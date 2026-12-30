@@ -219,6 +219,40 @@ impl PropertySupplements {
             .flat_map(|(system, property)| self.declaring(system, property))
     }
 
+    /// The supplements among these that the canonicals `urls` name, by URL.
+    pub(crate) fn among(&self, urls: &[String]) -> Vec<String> {
+        urls.iter()
+            .map(|url| url.split('|').next().unwrap_or(url))
+            .filter(|url| self.numbers.contains_key(*url))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// What the supplements in use are asked for `filter` on the code system
+    /// `system` in `version`, which need not be stored. `None` when none of
+    /// them has a say, or when the filter has no value to test for.
+    pub(crate) fn asked_by_filter(
+        &self,
+        system: &str,
+        version: Option<&str>,
+        filter: &Value,
+        use_supplements: &[String],
+    ) -> Option<(MarkedFilter, Test)> {
+        eligible(filter)?;
+        let mut compose = serde_json::json!({"include": [{"system": system, "filter": [filter]}]});
+        if !mark(&mut compose, self, &Scope::of_request(use_supplements)) {
+            return None;
+        }
+        let (_, marked) = split_marked(&compose["include"][0])?;
+        let mut marked = marked.into_iter().next()?;
+        marked.supplements.retain(|s| s.applies_to_version(version));
+        for supplement in &mut marked.supplements {
+            supplement.target_version = None;
+        }
+        let (test, _) = marked.test()?;
+        (!marked.supplements.is_empty()).then_some((marked, test))
+    }
+
     /// True when a filter of `compose` is on a property that a supplement
     /// of its code system declares, whether or not that supplement is in
     /// use.
@@ -362,6 +396,21 @@ fn eligible(filter: &Value) -> Option<&str> {
         return None;
     }
     matches!(op, "=" | "in" | "not-in" | "!=" | "exists" | "regex").then_some(property)
+}
+
+/// True when the result of a filter of `clause` can depend on supplements.
+pub(crate) fn can_read_supplements(clause: &Value) -> bool {
+    filters(clause).any(|filter| eligible(filter).is_some())
+}
+
+/// True when `filter` selects the concepts without a value that passes its
+/// test, so that a supplement's value takes a concept out.
+pub(crate) fn selects_the_others(filter: &Value) -> bool {
+    match filter.get("op").and_then(Value::as_str) {
+        Some("!=" | "not-in") => true,
+        Some("exists") => filter.get("value").and_then(Value::as_str) == Some("false"),
+        _ => false,
+    }
 }
 
 /// Remove every [`mark_key`] from `compose`. True when there was one.

@@ -735,7 +735,7 @@ pub async fn lookup_handler<B: TerminologyBackend>(
     let format = negotiate_format(raw.as_deref(), accept);
     let mut params = extract_parameter_array(&body)?;
     let language_from_header = inject_display_language(&headers, &mut params);
-    let value = process_lookup(&state, params).await?;
+    let value = super::on_request_state!(&state, &params, |st| process_lookup(st, params).await)?;
     Ok(fhir_respond(
         without_header_language_warning(value, language_from_header),
         format,
@@ -757,7 +757,7 @@ pub async fn get_lookup_handler<B: TerminologyBackend>(
     let pairs = parse_query_string(raw.as_deref().unwrap_or(""));
     let mut params = query_params_to_fhir_params(pairs);
     let language_from_header = inject_display_language(&headers, &mut params);
-    let value = process_lookup(&state, params).await?;
+    let value = super::on_request_state!(&state, &params, |st| process_lookup(st, params).await)?;
     Ok(fhir_respond(
         without_header_language_warning(value, language_from_header),
         format,
@@ -847,7 +847,9 @@ pub async fn lookup_by_id_post<B: TerminologyBackend>(
     let raw_params = super::params::optional_parameter_array(body.as_ref().map(|Json(v)| v))?;
     let mut params = inject_instance(raw_params, &instance);
     let language_from_header = inject_display_language(&headers, &mut params);
-    let value = process_lookup_selected(&state, params, Some(&instance)).await?;
+    let value = super::on_request_state!(&state, &params, |st| {
+        process_lookup_selected(st, params, Some(&instance)).await
+    })?;
     Ok(fhir_respond(
         without_header_language_warning(value, language_from_header),
         format,
@@ -878,7 +880,9 @@ pub async fn get_lookup_by_id<B: TerminologyBackend>(
     let params = query_params_to_fhir_params(pairs);
     let mut params = inject_instance(params, &instance);
     let language_from_header = inject_display_language(&headers, &mut params);
-    let value = process_lookup_selected(&state, params, Some(&instance)).await?;
+    let value = super::on_request_state!(&state, &params, |st| {
+        process_lookup_selected(st, params, Some(&instance)).await
+    })?;
     Ok(fhir_respond(
         without_header_language_warning(value, language_from_header),
         format,
