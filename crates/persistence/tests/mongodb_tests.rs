@@ -48,6 +48,9 @@ mod updated_since;
 #[path = "reindex/clear_interrupted.rs"]
 mod clear_interrupted;
 
+#[path = "reindex/resume_interrupted.rs"]
+mod resume_interrupted;
+
 #[cfg(feature = "R4")]
 #[path = "common/sof_pr410_views.rs"]
 mod sof_pr410_views;
@@ -4313,6 +4316,7 @@ async fn mongodb_integration_purge_tenant_data_leaves_no_tenant_rows() {
         "bulk_submit_files",
         "secondary_sync_failures",
         "search_layout",
+        "search_reindex_checkpoints",
     ];
     // Tenant-keyed collections that may legitimately be empty or absent here.
     const MAY_BE_EMPTY: &[&str] = &[
@@ -4369,6 +4373,10 @@ async fn mongodb_integration_purge_tenant_data_leaves_no_tenant_rows() {
                 "tenant_id": tenant,
                 "layout": "composite_tuple_code_v2",
             })
+            .await
+            .unwrap();
+        db.collection::<Document>("search_reindex_checkpoints")
+            .insert_one(doc! { "_id": { "tenant_id": tenant }, "run_id": "seed-run" })
             .await
             .unwrap();
     }
@@ -16226,6 +16234,19 @@ mod bulk_submit {
         .await;
     }
 
+    /// See `index_pending_contract::checkpoint_is_owned_isolated_and_invalidated` (#4342).
+    #[tokio::test]
+    async fn test_submit_checkpoint_is_owned_isolated_and_invalidated() {
+        let Some(backend) = create_backend("submit_checkpoint").await else {
+            return;
+        };
+        index_pending_contract::checkpoint_is_owned_isolated_and_invalidated(
+            &backend,
+            &create_tenant("submit-checkpoint"),
+        )
+        .await;
+    }
+
     mod claim_contract {
         use helios_persistence as persistence;
         include!(concat!(
@@ -23414,6 +23435,34 @@ async fn mongodb_reindex_clear_interrupted_completed_run_sweeps_orphans() {
     let backend = Arc::new(backend);
     let registries = backend.tenant_registries().clone();
     clear_interrupted::assert_completed_clear_existing_sweeps_orphans(backend, registries).await;
+}
+
+#[tokio::test]
+async fn mongodb_reindex_checkpoint_resumes_an_interrupted_rebuild() {
+    let Some(backend) = create_backend("checkpoint_resume").await else {
+        eprintln!(
+            "Skipping mongodb_reindex_checkpoint_resumes_an_interrupted_rebuild \
+             (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let backend = Arc::new(backend);
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_interrupted_rebuild_resumes(backend, registries).await;
+}
+
+#[tokio::test]
+async fn mongodb_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker() {
+    let Some(backend) = create_backend("checkpoint_finished").await else {
+        eprintln!(
+            "Skipping mongodb_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker \
+             (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let backend = Arc::new(backend);
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_finished_rebuild_is_not_repeated(backend, registries).await;
 }
 
 #[tokio::test]

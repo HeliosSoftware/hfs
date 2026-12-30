@@ -38,6 +38,7 @@ use crate::core::bulk_submit_publication::{ManifestPublicationResult, ManifestPu
 use crate::core::bulk_submit_receipts::{ReceiptSpools, SPOOL_BUFFER_BYTES, Spool};
 use crate::core::write_observer::{WriteEvent, WriteObserver, WriteOrigin};
 use crate::error::{BulkSubmitError, StorageError, StorageResult};
+use crate::search::reindex_checkpoint::{CheckpointProgress, ReindexCheckpoint};
 use crate::tenant::TenantContext;
 
 /// What pushing a manifest's ingested resources into the deployment's
@@ -472,8 +473,9 @@ pub trait SubmitClaimStrategy: Send + Sync {
 /// finishes: the marker lives on the manifest row it already owns (#1125).
 #[async_trait]
 impl<T: SubmitWorkerStorage> crate::search::reindex::DeferredReindexLedger for T {
-    async fn rebuild_finished(&self, tenant: &TenantContext, manifest_id: &str) {
-        if let Err(e) = self.clear_manifest_index_pending(tenant, manifest_id).await {
+    async fn rebuild_finished(&self, tenant: &TenantContext, manifest_id: &str) -> bool {
+        let cleared = self.clear_manifest_index_pending(tenant, manifest_id).await;
+        if let Err(e) = &cleared {
             tracing::warn!(
                 tenant = %tenant.tenant_id(),
                 manifest = %manifest_id,
@@ -481,6 +483,35 @@ impl<T: SubmitWorkerStorage> crate::search::reindex::DeferredReindexLedger for T
                 "search index rebuilt, but the marker that says it was owed could not be cleared; startup may run it again"
             );
         }
+        cleared.is_ok()
+    }
+
+    async fn load_checkpoint(
+        &self,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<ReindexCheckpoint>> {
+        self.load_reindex_checkpoint(tenant).await
+    }
+
+    async fn begin_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        checkpoint: &ReindexCheckpoint,
+    ) -> StorageResult<bool> {
+        self.begin_reindex_checkpoint(tenant, checkpoint).await
+    }
+
+    async fn save_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+        progress: &CheckpointProgress,
+    ) -> StorageResult<bool> {
+        self.save_reindex_checkpoint(tenant, run_id, progress).await
+    }
+
+    async fn clear_checkpoint(&self, tenant: &TenantContext, run_id: &str) -> StorageResult<()> {
+        self.clear_reindex_checkpoint(tenant, run_id).await
     }
 }
 
@@ -501,6 +532,59 @@ pub struct PendingReindex {
     /// that instant less the safety margin instead of walking the types
     /// whole (#945 L3). `None` when the row does not say.
     pub added_at: Option<DateTime<Utc>>,
+}
+
+/// Puts the manifests a stored checkpoint names ahead of their tenant's other
+/// pending manifests, keeping the order otherwise (#4342).
+///
+/// The first manifest re-fired for a tenant starts a rebuild of its own, and a
+/// rebuild can only continue from a checkpoint that names all of its manifests.
+/// An older manifest that was still waiting when the server stopped would
+/// otherwise go first and discard the progress of the rebuild that was running.
+pub async fn order_pending_reindexes<J>(
+    jobs: &J,
+    pending: Vec<PendingReindex>,
+) -> Vec<PendingReindex>
+where
+    J: SubmitWorkerStorage + ?Sized,
+{
+    let mut checkpoints: std::collections::HashMap<String, Option<ReindexCheckpoint>> =
+        std::collections::HashMap::new();
+    for manifest in &pending {
+        let tenant_id = manifest.tenant.tenant_id().as_str();
+        if checkpoints.contains_key(tenant_id) {
+            continue;
+        }
+        let checkpoint = jobs
+            .load_reindex_checkpoint(&manifest.tenant)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    tenant = %tenant_id,
+                    error = %e,
+                    "could not read the search index rebuild checkpoint"
+                );
+                None
+            });
+        checkpoints.insert(tenant_id.to_string(), checkpoint);
+    }
+    checkpointed_first(pending, |manifest| {
+        checkpoints
+            .get(manifest.tenant.tenant_id().as_str())
+            .and_then(Option::as_ref)
+            .is_some_and(|checkpoint| checkpoint.names_manifest(&manifest.manifest_id))
+    })
+}
+
+/// Moves the manifests `is_checkpointed` accepts to the front, keeping the
+/// order within both groups.
+fn checkpointed_first(
+    pending: Vec<PendingReindex>,
+    is_checkpointed: impl Fn(&PendingReindex) -> bool,
+) -> Vec<PendingReindex> {
+    let (mut first, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(is_checkpointed);
+    first.extend(rest);
+    first
 }
 
 /// Worker-owned mutations of manifest/submission state.
@@ -840,6 +924,61 @@ pub trait SubmitWorkerStorage: Send + Sync {
     ) -> StorageResult<Vec<PendingReindex>> {
         let _ = limit;
         Ok(Vec::new())
+    }
+
+    /// The progress of the tenant's automatic rebuild, if any is stored and
+    /// this build can read it (#4342). See
+    /// [`crate::search::reindex_checkpoint`] for what a store that overrides
+    /// the checkpoint methods has to guarantee. The defaults store nothing,
+    /// so an interrupted rebuild starts over.
+    async fn load_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<ReindexCheckpoint>> {
+        let _ = tenant;
+        Ok(None)
+    }
+
+    /// Replaces the tenant's checkpoint with `checkpoint`, whoever owned the
+    /// old one. The only checkpoint call that creates a row. Returns whether
+    /// this store keeps checkpoints at all.
+    async fn begin_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        checkpoint: &ReindexCheckpoint,
+    ) -> StorageResult<bool> {
+        let (_, _) = (tenant, checkpoint);
+        Ok(false)
+    }
+
+    /// Overwrites the progress of the tenant's checkpoint if `run_id` still
+    /// owns it. `false` means it does not (taken over, purged or invalidated)
+    /// and nothing was written; it must never insert.
+    async fn save_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+        progress: &CheckpointProgress,
+    ) -> StorageResult<bool> {
+        let (_, _, _) = (tenant, run_id, progress);
+        Ok(false)
+    }
+
+    /// Deletes the tenant's checkpoint if `run_id` still owns it.
+    async fn clear_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+    ) -> StorageResult<()> {
+        let (_, _) = (tenant, run_id);
+        Ok(())
+    }
+
+    /// Deletes the checkpoints of every tenant that has no manifest awaiting
+    /// a rebuild, and returns how many. Startup calls it: nothing will ever
+    /// resume those.
+    async fn clear_orphaned_reindex_checkpoints(&self) -> StorageResult<u64> {
+        Ok(0)
     }
 
     /// Records a transaction time on the submission when its status manifest is first
@@ -14916,5 +15055,32 @@ mod tests {
             manifests[0].status,
             crate::core::bulk_submit::ManifestStatus::Failed
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_order_tests {
+    use super::*;
+    use crate::tenant::{TenantId, TenantPermissions};
+
+    #[test]
+    fn checkpointed_manifests_are_fired_first_in_their_order() {
+        let pending = ["m-0", "m-1", "m-2", "m-3"]
+            .into_iter()
+            .map(|id| PendingReindex {
+                tenant: TenantContext::new(TenantId::new("t"), TenantPermissions::full_access()),
+                submission: SubmissionId::new("submitter", "submission"),
+                manifest_id: id.to_string(),
+                resource_types: vec!["Patient".to_string()],
+                added_at: None,
+            })
+            .collect();
+        let ordered: Vec<_> = checkpointed_first(pending, |m| {
+            ["m-1", "m-3"].contains(&m.manifest_id.as_str())
+        })
+        .into_iter()
+        .map(|m| m.manifest_id)
+        .collect();
+        assert_eq!(ordered, ["m-1", "m-3", "m-0", "m-2"]);
     }
 }

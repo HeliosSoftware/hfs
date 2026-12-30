@@ -1,14 +1,15 @@
 // Shared #1125 deferred-rebuild marker regressions (#1283), run against every
 // backend whose job store records it. The including module aliases the
 // library as `persistence`.
-use persistence::core::WorkerId;
 use persistence::core::bulk_submit::{BulkSubmitProvider, SubmissionId};
 use persistence::core::bulk_submit_worker::{
     ManifestLease, PendingReindex, SubmitClaimStrategy, SubmitWorkerStorage,
 };
 use persistence::core::{DeferredReindexScoping, fire_deferred_reindex};
+use persistence::core::{ResourceStorage, WorkerId};
 use persistence::search::{
-    ReindexOnFinish, ReindexOperation, ReindexableStorage, TenantSearchRegistries,
+    CheckpointProgress, CheckpointScope, CheckpointWalk, ReindexCheckpoint, ReindexOnFinish,
+    ReindexOperation, ReindexableStorage, StreamCheckpoint, TenantSearchRegistries,
 };
 use persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 use std::sync::Arc;
@@ -211,4 +212,154 @@ pub async fn finished_rebuild_clears_the_marker<B>(
     })
     .await
     .expect("a finished rebuild clears the marker it owed");
+}
+
+/// A checkpoint of `run_id` over `manifest_ids`, with one Patient stream.
+fn checkpoint(run_id: &str, manifest_ids: &[&str]) -> ReindexCheckpoint {
+    ReindexCheckpoint {
+        run_id: run_id.to_string(),
+        scope: CheckpointScope::new(
+            ["Patient".to_string()],
+            chrono::DateTime::from_timestamp(1_790_000_000, 123_456_000),
+            manifest_ids.iter().map(|id| id.to_string()).collect(),
+            "fingerprint".to_string(),
+            vec![vec![1, 2]],
+        ),
+        progress: progress("2026-01-01T00:00:00+00:00|p-1", 3),
+    }
+}
+
+fn progress(cursor: &str, processed: u64) -> CheckpointProgress {
+    let mut stream = StreamCheckpoint::new("Patient", 0, CheckpointWalk::Whole);
+    stream.cursor = Some(cursor.to_string());
+    stream.processed = processed;
+    CheckpointProgress {
+        streams: vec![stream],
+        ..Default::default()
+    }
+}
+
+/// What the rebuild driver relies on to resume (#4342): only the run that owns
+/// a tenant's checkpoint changes it, only `begin` creates it, no tenant touches
+/// another's, and whatever invalidates the progress deletes it.
+///
+/// It removes orphaned checkpoints store-wide, so nothing else may be using the
+/// store's checkpoints meanwhile.
+pub async fn checkpoint_is_owned_isolated_and_invalidated<B>(backend: &B, tenant: &TenantContext)
+where
+    B: BulkSubmitProvider + SubmitClaimStrategy + SubmitWorkerStorage + ResourceStorage,
+{
+    let other = TenantContext::new(
+        TenantId::new(format!("{}-other", tenant.tenant_id().as_str())),
+        TenantPermissions::full_access(),
+    );
+    let load =
+        async |tenant: &TenantContext| backend.load_reindex_checkpoint(tenant).await.unwrap();
+    let begin = async |tenant: &TenantContext, checkpoint: &ReindexCheckpoint| {
+        assert!(
+            backend
+                .begin_reindex_checkpoint(tenant, checkpoint)
+                .await
+                .unwrap(),
+            "this backend keeps checkpoints"
+        );
+    };
+    let save = async |run_id: &str, progress: &CheckpointProgress| {
+        backend
+            .save_reindex_checkpoint(tenant, run_id, progress)
+            .await
+            .unwrap()
+    };
+    let later = progress("2026-01-02T00:00:00+00:00|p-9", 9);
+
+    assert!(!save("run-1", &later).await);
+    assert_eq!(load(tenant).await, None, "a save never creates one");
+
+    // Round trip, then a takeover that fences the first owner out.
+    let theirs = checkpoint("run-other", &["m-1"]);
+    begin(&other, &theirs).await;
+    let first = checkpoint("run-1", &["m-1"]);
+    begin(tenant, &first).await;
+    assert_eq!(load(tenant).await, Some(first));
+    let second = checkpoint("run-2", &["m-1", "m-2"]);
+    begin(tenant, &second).await;
+    assert!(!save("run-1", &later).await, "run-1 lost it");
+    assert_eq!(load(tenant).await, Some(second.clone()));
+    assert!(save("run-2", &later).await);
+    assert_eq!(
+        load(tenant).await,
+        Some(ReindexCheckpoint {
+            progress: later.clone(),
+            ..second
+        })
+    );
+    backend
+        .clear_reindex_checkpoint(tenant, "run-1")
+        .await
+        .unwrap();
+    assert!(load(tenant).await.is_some(), "only its owner clears it");
+    backend
+        .clear_reindex_checkpoint(tenant, "run-2")
+        .await
+        .unwrap();
+    assert_eq!(load(tenant).await, None);
+    assert_eq!(load(&other).await, Some(theirs.clone()));
+
+    // Marking a manifest it names as pending again.
+    let submission = SubmissionId::generate("reindex-checkpoint");
+    backend
+        .create_submission(tenant, &submission, None)
+        .await
+        .unwrap();
+    let manifest_id = backend
+        .add_manifest(
+            tenant,
+            &submission,
+            Some("http://provider/reindex-checkpoint.json"),
+            None,
+        )
+        .await
+        .unwrap()
+        .manifest_id;
+    let worker = WorkerId::new(format!("reindex-checkpoint-{}", uuid::Uuid::new_v4()));
+    let lease = claim_manifest(backend, &worker, &submission, &manifest_id).await;
+    let types = ["Patient".to_string()];
+    let unrelated = checkpoint("run-3", &["m-1"]);
+    begin(tenant, &unrelated).await;
+    backend
+        .mark_manifest_index_pending(&lease, &types)
+        .await
+        .unwrap();
+    assert_eq!(load(tenant).await, Some(unrelated));
+    let named = checkpoint("run-4", &["m-1", &manifest_id]);
+    begin(tenant, &named).await;
+    begin(&other, &named).await;
+    backend
+        .mark_manifest_index_pending(&lease, &types)
+        .await
+        .unwrap();
+    assert_eq!(load(tenant).await, None, "its progress is void");
+    assert_eq!(load(&other).await, Some(named.clone()));
+
+    // Startup keeps the checkpoint of a tenant that still owes a rebuild.
+    begin(tenant, &named).await;
+    assert!(backend.clear_orphaned_reindex_checkpoints().await.unwrap() >= 1);
+    assert_eq!(load(tenant).await, Some(named.clone()));
+    assert_eq!(load(&other).await, None, "nothing would resume this one");
+    backend.release(lease).await.unwrap();
+
+    // A purge under a running rebuild, whose next save must not bring it back.
+    begin(&other, &theirs).await;
+    backend
+        .purge_tenant_data(tenant.tenant_id().as_str())
+        .await
+        .unwrap();
+    assert_eq!(load(tenant).await, None);
+    assert!(!save("run-4", &later).await);
+    assert_eq!(load(tenant).await, None);
+    assert_eq!(load(&other).await, Some(theirs));
+    backend
+        .clear_reindex_checkpoint(&other, "run-other")
+        .await
+        .unwrap();
 }

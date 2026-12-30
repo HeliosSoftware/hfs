@@ -23,6 +23,7 @@
 //! | `bulk_submission_changes` | the rollback change log |
 //! | `bulk_submit_files` | finalized status-manifest artifacts (`output` / `error` / `deleted`) |
 //! | `bulk_submit_locks` | short-lived single-document lease serializing cross-instance manifest claims |
+//! | `search_reindex_checkpoints` | at most one per tenant: how far its automatic search-index rebuild got |
 //!
 //! Values that are arbitrary JSON (resource payloads, `OperationOutcome`s,
 //! `fileEncryptionKey`, `countSeverity`) are stored as JSON **strings**, not as
@@ -73,8 +74,9 @@ use crate::tenant::{TenantContext, TenantId, TenantPermissions};
 
 use super::MongoBackend;
 use super::bulk_ingest::BatchOutcome;
-use super::retry::{BULK_INGEST_RETRY, or_exhausted, retry_transient_with};
+use super::retry::{BULK_INGEST_RETRY, or_exhausted, retry_transient, retry_transient_with};
 use crate::perf::{self, Phase};
+use crate::search::reindex_checkpoint::{CheckpointProgress, ReindexCheckpoint};
 
 /// Submissions: one document per `(tenant, submitter, submission_id)`.
 pub(crate) const SUBMISSIONS_COLLECTION: &str = "bulk_submissions";
@@ -88,6 +90,13 @@ pub(crate) const CHANGES_COLLECTION: &str = "bulk_submission_changes";
 pub(crate) const SUBMIT_FILES_COLLECTION: &str = "bulk_submit_files";
 /// Short-lived cross-instance lock document for serializing manifest claims.
 pub(crate) const SUBMIT_LOCKS_COLLECTION: &str = "bulk_submit_locks";
+/// Progress of each tenant's automatic search-index rebuild (#4342).
+///
+/// Keyed by a compound `_id`, like `secondary_sync_failures`, so the
+/// uniqueness comes from the collection itself: no extra index and no
+/// schema-version step, which would stop an older build from starting. Losing
+/// these documents only makes a rebuild start over.
+pub(crate) const REINDEX_CHECKPOINTS_COLLECTION: &str = "search_reindex_checkpoints";
 
 const CLAIM_LOCK_ID: &str = "claim_queue";
 const CLAIM_LOCK_TTL_SECS: i64 = 5;
@@ -348,6 +357,51 @@ fn fenced_filter(lease: &ManifestLease) -> Document {
     filter.insert("worker_id", lease.worker_id.as_str());
     filter.insert("fencing_token", lease.fencing_token as i64);
     filter
+}
+
+/// Selects the tenant's rebuild checkpoint. The compound `_id` is built only
+/// here.
+fn checkpoint_filter(tenant_id: &str) -> Document {
+    doc! { "_id": { "tenant_id": tenant_id } }
+}
+
+/// [`checkpoint_filter`], matching only while `run_id` owns the checkpoint.
+fn owned_checkpoint_filter(tenant_id: &str, run_id: &str) -> Document {
+    let mut filter = checkpoint_filter(tenant_id);
+    filter.insert("run_id", run_id);
+    filter
+}
+
+/// The checkpoint as it is stored. The two parts are JSON strings, like the
+/// other JSON of this module. `manifest_ids` repeats the scope's, so marking a
+/// manifest can delete the checkpoint that names it in one command, also when
+/// another build wrote the scope.
+fn checkpoint_document(tenant_id: &str, checkpoint: &ReindexCheckpoint) -> StorageResult<Document> {
+    let mut document = owned_checkpoint_filter(tenant_id, &checkpoint.run_id);
+    document.insert("scope", checkpoint.encode_scope()?);
+    document.insert(
+        "progress",
+        ReindexCheckpoint::encode_progress(&checkpoint.progress)?,
+    );
+    document.insert(
+        "manifest_ids",
+        checkpoint
+            .scope
+            .manifest_ids
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    Ok(document)
+}
+
+/// Reads back [`checkpoint_document`]. `None` when this build cannot read it.
+fn decode_checkpoint(document: &Document) -> Option<ReindexCheckpoint> {
+    ReindexCheckpoint::decode(
+        document.get_str("run_id").ok()?,
+        document.get_str("scope").ok()?,
+        document.get_str("progress").ok()?,
+    )
 }
 
 /// Rebuilds a full-access `TenantContext` from a stored `tenant_id`.
@@ -690,6 +744,31 @@ impl MongoBackend {
 
     async fn manifests(&self) -> StorageResult<Collection<Document>> {
         Ok(self.get_database().await?.collection(MANIFESTS_COLLECTION))
+    }
+
+    async fn reindex_checkpoints(&self) -> StorageResult<Collection<Document>> {
+        Ok(self
+            .get_database()
+            .await?
+            .collection(REINDEX_CHECKPOINTS_COLLECTION))
+    }
+
+    /// Deletes the tenant's rebuild checkpoint, whoever owns it, because its
+    /// progress no longer holds: the tenant or a type was purged, or index rows
+    /// were cleared. A running rebuild stops saving, since its next save matches
+    /// nothing.
+    pub(super) async fn discard_reindex_checkpoint(&self, tenant_id: &str) -> StorageResult<()> {
+        self.delete_reindex_checkpoint(checkpoint_filter(tenant_id))
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_reindex_checkpoint(&self, filter: Document) -> StorageResult<u64> {
+        let checkpoints = self.reindex_checkpoints().await?;
+        let deleted = retry_transient(|| async { checkpoints.delete_one(filter.clone()).await })
+            .await
+            .map_err(|e| internal_error(format!("delete reindex checkpoint: {e}")))?;
+        Ok(deleted.deleted_count)
     }
 
     async fn entry_results(&self) -> StorageResult<Collection<Document>> {
@@ -2501,6 +2580,12 @@ impl SubmitWorkerStorage for MongoBackend {
         lease: &ManifestLease,
         resource_types: &[String],
     ) -> StorageResult<()> {
+        // The manifest's resources may have been rewritten behind the cursor
+        // of a rebuild that covers it. The checkpoint goes first: a stop in
+        // between must not leave the marker next to progress that skips them.
+        let mut stale = checkpoint_filter(lease.tenant.tenant_id().as_str());
+        stale.insert("manifest_ids", lease.manifest_id.as_str());
+        self.delete_reindex_checkpoint(stale).await?;
         self.manifests()
             .await?
             .update_one(
@@ -2584,6 +2669,112 @@ impl SubmitWorkerStorage for MongoBackend {
                 })
             })
             .collect())
+    }
+
+    async fn load_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<ReindexCheckpoint>> {
+        let filter = checkpoint_filter(tenant.tenant_id().as_str());
+        let checkpoints = self.reindex_checkpoints().await?;
+        let document = retry_transient(|| async { checkpoints.find_one(filter.clone()).await })
+            .await
+            .map_err(|e| internal_error(format!("read reindex checkpoint: {e}")))?;
+        Ok(document.as_ref().and_then(decode_checkpoint))
+    }
+
+    async fn begin_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        checkpoint: &ReindexCheckpoint,
+    ) -> StorageResult<bool> {
+        let tenant_id = tenant.tenant_id().as_str();
+        let filter = checkpoint_filter(tenant_id);
+        let document = checkpoint_document(tenant_id, checkpoint)?;
+        let checkpoints = self.reindex_checkpoints().await?;
+        retry_transient(|| async {
+            checkpoints
+                .replace_one(filter.clone(), document.clone())
+                .upsert(true)
+                .await
+        })
+        .await
+        .map_err(|e| internal_error(format!("begin reindex checkpoint: {e}")))?;
+        Ok(true)
+    }
+
+    /// Never an upsert: a tenant purge that ran under the rebuild must stay
+    /// complete.
+    async fn save_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+        progress: &CheckpointProgress,
+    ) -> StorageResult<bool> {
+        let filter = owned_checkpoint_filter(tenant.tenant_id().as_str(), run_id);
+        let update = doc! { "$set": { "progress": ReindexCheckpoint::encode_progress(progress)? } };
+        let checkpoints = self.reindex_checkpoints().await?;
+        let result = retry_transient(|| async {
+            checkpoints.update_one(filter.clone(), update.clone()).await
+        })
+        .await
+        .map_err(|e| internal_error(format!("save reindex checkpoint: {e}")))?;
+        Ok(result.matched_count == 1)
+    }
+
+    async fn clear_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+    ) -> StorageResult<()> {
+        self.delete_reindex_checkpoint(owned_checkpoint_filter(
+            tenant.tenant_id().as_str(),
+            run_id,
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Reads the checkpoints before the markers, and deletes each only under
+    /// the run that owned it then. A manifest is marked before its rebuild
+    /// begins, so a rebuild another instance starts meanwhile is never taken
+    /// for an orphan.
+    async fn clear_orphaned_reindex_checkpoints(&self) -> StorageResult<u64> {
+        let cursor = self
+            .reindex_checkpoints()
+            .await?
+            .find(doc! {})
+            .projection(doc! { "run_id": 1_i32 })
+            .await
+            .map_err(|e| internal_error(format!("list reindex checkpoints: {e}")))?;
+        let checkpoints = collect(cursor).await?;
+        if checkpoints.is_empty() {
+            return Ok(0);
+        }
+        let owing = self
+            .manifests()
+            .await?
+            .distinct("tenant_id", doc! { "index_pending": true })
+            .await
+            .map_err(|e| internal_error(format!("list tenants awaiting reindex: {e}")))?;
+        let owing: HashSet<&str> = owing.iter().filter_map(Bson::as_str).collect();
+        let mut deleted = 0;
+        for checkpoint in &checkpoints {
+            let (Ok(id), Ok(run_id)) =
+                (checkpoint.get_document("_id"), checkpoint.get_str("run_id"))
+            else {
+                continue;
+            };
+            let Ok(tenant_id) = id.get_str("tenant_id") else {
+                continue;
+            };
+            if !owing.contains(tenant_id) {
+                deleted += self
+                    .delete_reindex_checkpoint(owned_checkpoint_filter(tenant_id, run_id))
+                    .await?;
+            }
+        }
+        Ok(deleted)
     }
 
     async fn get_manifest_for_worker(
@@ -3351,6 +3542,43 @@ async fn collect(mut cursor: mongodb::Cursor<Document>) -> StorageResult<Vec<Doc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::reindex_checkpoint::{CheckpointScope, CheckpointWalk, StreamCheckpoint};
+
+    #[test]
+    fn a_reindex_checkpoint_round_trips_through_its_document() {
+        let mut stream = StreamCheckpoint::new("Patient", 0, CheckpointWalk::Whole);
+        stream.cursor = Some("v2|i|0|p-1".to_string());
+        stream.processed = 7;
+        let checkpoint = ReindexCheckpoint {
+            run_id: "run-1".to_string(),
+            scope: CheckpointScope::new(
+                ["Patient".to_string()],
+                None,
+                ["m-1".to_string(), "m-2".to_string()].into(),
+                "fingerprint".to_string(),
+                vec![vec![3]],
+            ),
+            progress: CheckpointProgress {
+                streams: vec![stream],
+                ..Default::default()
+            },
+        };
+
+        let document = checkpoint_document("t", &checkpoint).unwrap();
+        assert_eq!(
+            document.get_document("_id").unwrap(),
+            &doc! { "tenant_id": "t" }
+        );
+        assert_eq!(
+            document.get_array("manifest_ids").unwrap(),
+            &vec![Bson::from("m-1"), Bson::from("m-2")]
+        );
+        assert_eq!(decode_checkpoint(&document), Some(checkpoint));
+
+        let mut unreadable = document;
+        unreadable.insert("scope", "{}");
+        assert_eq!(decode_checkpoint(&unreadable), None);
+    }
 
     #[test]
     fn bson_count_reads_every_numeric_width() {
@@ -3755,5 +3983,183 @@ mod tests {
             .expect("a hung write must not hold the answer back for ever")
             .expect("the waiter did not panic");
         drop(guard);
+    }
+}
+
+/// The rebuild checkpoint methods against a real server
+/// (`HFS_TEST_MONGODB_URL`; skipped without it unless
+/// `HFS_TEST_REQUIRE_MONGODB` is set).
+#[cfg(test)]
+mod reindex_checkpoint_tests {
+    use super::*;
+    use crate::backends::mongodb::MongoBackendConfig;
+    use crate::core::PurgableStorage;
+    use crate::search::ReindexTarget;
+    use crate::search::reindex_checkpoint::CheckpointScope;
+
+    async fn scratch_backend(label: &str) -> Option<MongoBackend> {
+        let Ok(connection_string) = std::env::var("HFS_TEST_MONGODB_URL") else {
+            if std::env::var("HFS_TEST_REQUIRE_MONGODB").is_ok_and(|value| !value.is_empty()) {
+                panic!("{label}: HFS_TEST_MONGODB_URL unset");
+            }
+            eprintln!("Skipping {label}: HFS_TEST_MONGODB_URL unset");
+            return None;
+        };
+        let backend = MongoBackend::new(MongoBackendConfig {
+            connection_string,
+            database_name: format!("hfs_reindex_ckpt_{}", Uuid::new_v4().simple()),
+            ..Default::default()
+        })
+        .unwrap();
+        backend.init_schema().await.unwrap();
+        Some(backend)
+    }
+
+    fn checkpoint(run_id: &str, manifest_ids: &[&str]) -> ReindexCheckpoint {
+        ReindexCheckpoint {
+            run_id: run_id.to_string(),
+            scope: CheckpointScope::new(
+                ["Patient".to_string()],
+                None,
+                manifest_ids.iter().map(|id| id.to_string()).collect(),
+                "fingerprint".to_string(),
+                Vec::new(),
+            ),
+            progress: CheckpointProgress::default(),
+        }
+    }
+
+    async fn owner(backend: &MongoBackend, tenant: &TenantContext) -> Option<String> {
+        backend
+            .load_reindex_checkpoint(tenant)
+            .await
+            .unwrap()
+            .map(|checkpoint| checkpoint.run_id)
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_saves_and_a_save_never_inserts() {
+        let Some(backend) = scratch_backend("only_the_owner_saves").await else {
+            return;
+        };
+        let (a, b) = (tenant_from_id("a"), tenant_from_id("b"));
+        let mut progress = CheckpointProgress::default();
+        progress.finished_manifests.insert("m-1".to_string());
+
+        assert!(
+            !backend
+                .save_reindex_checkpoint(&a, "run-1", &progress)
+                .await
+                .unwrap()
+        );
+        assert_eq!(owner(&backend, &a).await, None);
+
+        for (tenant, run) in [(&a, "run-1"), (&b, "run-b"), (&a, "run-2")] {
+            assert!(
+                backend
+                    .begin_reindex_checkpoint(tenant, &checkpoint(run, &["m-1"]))
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            !backend
+                .save_reindex_checkpoint(&a, "run-1", &progress)
+                .await
+                .unwrap()
+        );
+        // The second save changes nothing and must still report ownership.
+        for _ in 0..2 {
+            assert!(
+                backend
+                    .save_reindex_checkpoint(&a, "run-2", &progress)
+                    .await
+                    .unwrap()
+            );
+        }
+        let stored = backend.load_reindex_checkpoint(&a).await.unwrap().unwrap();
+        assert_eq!(stored.progress, progress);
+
+        backend.clear_reindex_checkpoint(&a, "run-1").await.unwrap();
+        assert_eq!(owner(&backend, &a).await.as_deref(), Some("run-2"));
+        backend.clear_reindex_checkpoint(&a, "run-2").await.unwrap();
+        assert_eq!(owner(&backend, &a).await, None);
+        assert_eq!(owner(&backend, &b).await.as_deref(), Some("run-b"));
+        backend.get_database().await.unwrap().drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn whatever_invalidates_the_progress_deletes_the_checkpoint() {
+        let Some(backend) = scratch_backend("whatever_invalidates_the_progress").await else {
+            return;
+        };
+        let (a, b) = (tenant_from_id("a"), tenant_from_id("b"));
+        let submission = SubmissionId::new("submitter", "s1");
+        backend
+            .create_submission(&a, &submission, None)
+            .await
+            .unwrap();
+        let manifest = backend
+            .add_manifest(&a, &submission, Some("http://example.org/m"), None)
+            .await
+            .unwrap()
+            .manifest_id;
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w"), StdDuration::from_secs(300))
+            .await
+            .unwrap()
+            .expect("the manifest is claimable");
+        let named = checkpoint("run", &["other", manifest.as_str()]);
+        let unnamed = checkpoint("run", &["other"]);
+        let types = ["Patient".to_string()];
+        backend.begin_reindex_checkpoint(&b, &named).await.unwrap();
+
+        // Marking a manifest takes only the checkpoint that names it.
+        backend
+            .begin_reindex_checkpoint(&a, &unnamed)
+            .await
+            .unwrap();
+        backend
+            .mark_manifest_index_pending(&lease, &types)
+            .await
+            .unwrap();
+        assert!(owner(&backend, &a).await.is_some());
+        backend.begin_reindex_checkpoint(&a, &named).await.unwrap();
+        backend
+            .mark_manifest_index_pending(&lease, &types)
+            .await
+            .unwrap();
+        assert_eq!(owner(&backend, &a).await, None);
+
+        // `a` owes a rebuild and `b` does not.
+        backend.begin_reindex_checkpoint(&a, &named).await.unwrap();
+        assert_eq!(
+            backend.clear_orphaned_reindex_checkpoints().await.unwrap(),
+            1
+        );
+        assert!(owner(&backend, &a).await.is_some());
+        assert_eq!(owner(&backend, &b).await, None);
+        backend.begin_reindex_checkpoint(&b, &named).await.unwrap();
+
+        backend
+            .clear_search_index_for_types(&a, Some(&[]))
+            .await
+            .unwrap();
+        assert!(owner(&backend, &a).await.is_some());
+        backend
+            .clear_search_index_for_types(&a, Some(&types))
+            .await
+            .unwrap();
+        assert_eq!(owner(&backend, &a).await, None);
+
+        backend.begin_reindex_checkpoint(&a, &named).await.unwrap();
+        backend.purge_all(&a, "Patient").await.unwrap();
+        assert_eq!(owner(&backend, &a).await, None);
+
+        backend.begin_reindex_checkpoint(&a, &named).await.unwrap();
+        backend.purge_tenant_data("a").await.unwrap();
+        assert_eq!(owner(&backend, &a).await, None);
+        assert!(owner(&backend, &b).await.is_some());
+        backend.get_database().await.unwrap().drop().await.unwrap();
     }
 }

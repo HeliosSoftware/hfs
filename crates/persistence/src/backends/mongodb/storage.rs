@@ -4027,6 +4027,9 @@ impl ResourceStorage for MongoBackend {
             .delete_many(doc! { "_id.tenant_id": id })
             .await
             .or_query_error("purge delete (secondary_sync_failures)")?;
+        // The progress of an automatic index rebuild (#4342), whose cursors hold
+        // resource ids. A rebuild still running only updates it, never inserts.
+        self.discard_reindex_checkpoint(id).await?;
         // SQL query terminology relations are tenant-keyed documents (#2185).
         self.purge_tenant_sof_terminology(id).await?;
         // The recorded authority of the tenant's Subscription writers (#3021).
@@ -9717,6 +9720,8 @@ impl PurgableStorage for MongoBackend {
     /// one.
     async fn purge_all(&self, tenant: &TenantContext, resource_type: &str) -> StorageResult<u64> {
         let db = self.get_database().await?;
+        self.discard_reindex_checkpoint(tenant.tenant_id().as_str())
+            .await?;
         let mut run = PurgeAllRun::new(tenant.tenant_id().as_str(), resource_type);
         match self.purge_all_batches(&db, &mut run).await {
             Ok(()) => Ok(run.finished()),
@@ -12118,6 +12123,12 @@ impl ReindexTarget for MongoBackend {
         if resource_types.is_some_and(|types| types.is_empty()) {
             return Ok(0);
         }
+        // A rebuild resumed from its checkpoint would skip the resources whose
+        // rows go here (#4342). First, so a stop in between is safe, and also
+        // when search is offloaded: the checkpoint then describes the secondary's
+        // index, which the same run clears.
+        self.discard_reindex_checkpoint(tenant.tenant_id().as_str())
+            .await?;
         if self.is_search_offloaded() {
             return Ok(0);
         }

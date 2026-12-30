@@ -94,6 +94,7 @@ use crate::core::bulk_submit_worker::{
 use crate::core::storage::ResourceStorage;
 use crate::core::{ActivityCell, DailyResourceCount, ResourceCountDelta, SofRunner, TenantRecord};
 use crate::error::{BackendError, StorageResult};
+use crate::search::reindex_checkpoint::{CheckpointProgress, ReindexCheckpoint};
 use crate::tenant::TenantContext;
 use crate::types::StoredResource;
 
@@ -1250,6 +1251,46 @@ impl SubmitWorkerStorage for CompositeSubmitJobs {
         limit: u32,
     ) -> StorageResult<Vec<PendingReindex>> {
         self.primary.list_manifests_awaiting_reindex(limit).await
+    }
+
+    async fn load_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<ReindexCheckpoint>> {
+        self.primary.load_reindex_checkpoint(tenant).await
+    }
+
+    async fn begin_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        checkpoint: &ReindexCheckpoint,
+    ) -> StorageResult<bool> {
+        self.primary
+            .begin_reindex_checkpoint(tenant, checkpoint)
+            .await
+    }
+
+    async fn save_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+        progress: &CheckpointProgress,
+    ) -> StorageResult<bool> {
+        self.primary
+            .save_reindex_checkpoint(tenant, run_id, progress)
+            .await
+    }
+
+    async fn clear_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+    ) -> StorageResult<()> {
+        self.primary.clear_reindex_checkpoint(tenant, run_id).await
+    }
+
+    async fn clear_orphaned_reindex_checkpoints(&self) -> StorageResult<u64> {
+        self.primary.clear_orphaned_reindex_checkpoints().await
     }
 }
 

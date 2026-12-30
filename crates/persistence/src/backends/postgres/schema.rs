@@ -205,6 +205,7 @@ async fn run_schema_init_locked(
     run_migrations(client).await?;
     ensure_legacy_composite_index(client).await?;
     ensure_search_index_dirty_table(client).await?;
+    ensure_reindex_checkpoints_table(client).await?;
     scrub_finished_manifest_fetch_secrets(client).await?;
     let patient_export_index_ready = if !options.build_patient_export_index {
         false
@@ -6827,6 +6828,28 @@ pub(super) async fn ensure_search_index_dirty_table(
         .await
         .map_err(|e| pg_error(format!("commit search_index_dirty table: {e}")))?;
     Ok(())
+}
+
+/// Ensures `search_reindex_checkpoints` exists: how far each tenant's automatic
+/// search-index rebuild got, so a restart continues it (#4342).
+///
+/// Created on every startup rather than by a migration. Losing a checkpoint
+/// only makes a rebuild start over, which does not warrant a `SCHEMA_VERSION`
+/// that older builds refuse to run on. Rows an older build leaves behind are
+/// removed by `clear_orphaned_reindex_checkpoints` at the next startup.
+async fn ensure_reindex_checkpoints_table(client: &deadpool_postgres::Client) -> StorageResult<()> {
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS search_reindex_checkpoints (
+                tenant_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                scope JSONB NOT NULL,
+                progress TEXT NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )",
+        )
+        .await
+        .map_err(|e| pg_error(format!("ensure search_reindex_checkpoints table: {e}")))
 }
 
 /// Writes one `'*'` (whole tenant, no lower time bound) marker into
@@ -14379,6 +14402,216 @@ mod postgres_integration_migrations {
             failing.on_demand_backoff_state().await,
             (1, true),
             "immediate retry during backoff must be suppressed without re-attempting the build"
+        );
+    }
+
+    /// #4342: startup creates the checkpoint table on a database that lacks it
+    /// without raising the version, and every statement that invalidates a
+    /// checkpoint reaches it. The shared contract covers the rest.
+    #[tokio::test]
+    async fn postgres_integration_reindex_checkpoints_are_created_and_invalidated() {
+        use crate::core::bulk_export_worker::WorkerId;
+        use crate::core::bulk_submit::SubmissionId;
+        use crate::core::bulk_submit_worker::{ManifestLease, SubmitWorkerStorage};
+        use crate::core::{PurgableStorage, ResourceStorage};
+        use crate::search::ReindexTarget;
+        use crate::search::reindex_checkpoint::{
+            CheckpointProgress, CheckpointScope, CheckpointWalk, ReindexCheckpoint,
+            StreamCheckpoint,
+        };
+        use crate::tenant::{TenantContext, TenantId, TenantPermissions};
+
+        let _guard = POSTGRES_TEST_LOCK.lock().await;
+        let backend = create_database(shared_pg().await, "reindex_checkpoints").await;
+        backend.init_schema().await.unwrap();
+        {
+            let client = backend.get_client().await.unwrap();
+            client
+                .batch_execute("DROP TABLE search_reindex_checkpoints")
+                .await
+                .unwrap();
+        }
+        backend.init_schema().await.unwrap();
+        backend.init_schema().await.unwrap();
+
+        let context =
+            |id: &str| TenantContext::new(TenantId::new(id), TenantPermissions::full_access());
+        let (tenant, other) = (context("cp-a"), context("cp-b"));
+        let checkpoint = |run_id: &str| ReindexCheckpoint {
+            run_id: run_id.to_string(),
+            scope: CheckpointScope::new(
+                ["Patient".to_string()],
+                Some(Utc::now()),
+                ["m-1".to_string()].into(),
+                "fp".to_string(),
+                vec![vec![1, i64::MAX], vec![]],
+            ),
+            progress: CheckpointProgress::default(),
+        };
+        let mut progress = CheckpointProgress::default();
+        progress.streams.push(StreamCheckpoint {
+            cursor: Some("2026-12-30T00:00:00.123456+00:00|p-1".to_string()),
+            processed: 7,
+            ..StreamCheckpoint::new("Patient", 0, CheckpointWalk::Whole)
+        });
+
+        // Only `begin` creates the row, and only its owner updates or clears it.
+        let first = checkpoint("run-1");
+        assert!(
+            !backend
+                .save_reindex_checkpoint(&tenant, "run-1", &progress)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            backend.load_reindex_checkpoint(&tenant).await.unwrap(),
+            None
+        );
+        assert!(
+            backend
+                .begin_reindex_checkpoint(&tenant, &first)
+                .await
+                .unwrap()
+        );
+        assert!(
+            backend
+                .save_reindex_checkpoint(&tenant, "run-1", &progress)
+                .await
+                .unwrap()
+        );
+        let stored = ReindexCheckpoint {
+            progress: progress.clone(),
+            ..first
+        };
+        assert_eq!(
+            backend.load_reindex_checkpoint(&tenant).await.unwrap(),
+            Some(stored)
+        );
+        assert_eq!(backend.load_reindex_checkpoint(&other).await.unwrap(), None);
+        backend
+            .begin_reindex_checkpoint(&tenant, &checkpoint("run-2"))
+            .await
+            .unwrap();
+        assert!(
+            !backend
+                .save_reindex_checkpoint(&tenant, "run-1", &progress)
+                .await
+                .unwrap()
+        );
+        backend
+            .clear_reindex_checkpoint(&tenant, "run-1")
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .load_reindex_checkpoint(&tenant)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Marking a manifest drops the checkpoint only if its scope names it.
+        {
+            let client = backend.get_client().await.unwrap();
+            client
+                .batch_execute(
+                    "INSERT INTO bulk_submissions (tenant_id, submitter, submission_id, created_at, updated_at)
+                     VALUES ('cp-a', 'sub', 'sid', NOW(), NOW());
+                     INSERT INTO bulk_manifests (tenant_id, submitter, submission_id, manifest_id, added_at)
+                     VALUES ('cp-a', 'sub', 'sid', 'm-1', NOW()), ('cp-a', 'sub', 'sid', 'm-2', NOW());",
+                )
+                .await
+                .unwrap();
+        }
+        let lease = |manifest_id: &str| ManifestLease {
+            tenant: tenant.clone(),
+            submission_id: SubmissionId::new("sub", "sid"),
+            manifest_id: manifest_id.to_string(),
+            worker_id: WorkerId::new("w"),
+            lease_expiry: Utc::now(),
+            lease_duration: Duration::from_secs(60),
+            fencing_token: 1,
+            attempt: 1,
+        };
+        let types = ["Patient".to_string()];
+        backend
+            .mark_manifest_index_pending(&lease("m-2"), &types)
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .load_reindex_checkpoint(&tenant)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        backend
+            .mark_manifest_index_pending(&lease("m-1"), &types)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.load_reindex_checkpoint(&tenant).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            backend
+                .list_manifests_awaiting_reindex(10)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // `cp-a` still owes a rebuild; `cp-b` owes none.
+        for t in [&tenant, &other] {
+            backend
+                .begin_reindex_checkpoint(t, &checkpoint("run-3"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            backend.clear_orphaned_reindex_checkpoints().await.unwrap(),
+            1
+        );
+        assert_eq!(backend.load_reindex_checkpoint(&other).await.unwrap(), None);
+        assert!(
+            backend
+                .load_reindex_checkpoint(&tenant)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Removing index rows, of any type, drops the tenant's checkpoint only.
+        backend
+            .begin_reindex_checkpoint(&other, &checkpoint("run-3"))
+            .await
+            .unwrap();
+        for step in ["clear", "purge_all", "purge_tenant"] {
+            backend
+                .begin_reindex_checkpoint(&tenant, &checkpoint("run-4"))
+                .await
+                .unwrap();
+            match step {
+                "clear" => backend
+                    .clear_search_index_for_types(&tenant, Some(&["Observation".to_string()]))
+                    .await
+                    .unwrap(),
+                "purge_all" => backend.purge_all(&tenant, "Observation").await.unwrap(),
+                _ => backend.purge_tenant_data("cp-a").await.unwrap(),
+            };
+            assert_eq!(
+                backend.load_reindex_checkpoint(&tenant).await.unwrap(),
+                None,
+                "{step} kept the checkpoint"
+            );
+        }
+        assert!(
+            backend
+                .load_reindex_checkpoint(&other)
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 }

@@ -21,6 +21,9 @@ mod updated_since;
 #[path = "reindex/clear_interrupted.rs"]
 mod clear_interrupted;
 
+#[path = "reindex/resume_interrupted.rs"]
+mod resume_interrupted;
+
 /// The backend-agnostic suite for quantity `Range` targets (#2602).
 #[path = "search/quantity_range_suite.rs"]
 mod quantity_range_suite;
@@ -6030,6 +6033,32 @@ async fn test_bulk_submit_finished_rebuild_clears_the_marker() {
         &create_tenant("submit-index-pending-ledger"),
     )
     .await;
+}
+
+/// See `index_pending_contract::checkpoint_is_owned_isolated_and_invalidated` (#4342).
+#[tokio::test]
+async fn test_bulk_submit_checkpoint_is_owned_isolated_and_invalidated() {
+    index_pending_contract::checkpoint_is_owned_isolated_and_invalidated(
+        &create_backend(),
+        &create_tenant("submit-checkpoint"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sqlite_reindex_checkpoint_resumes_an_interrupted_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_file_backend(&dir));
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_interrupted_rebuild_resumes(backend, registries).await;
+}
+
+#[tokio::test]
+async fn sqlite_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_file_backend(&dir));
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_finished_rebuild_is_not_repeated(backend, registries).await;
 }
 
 #[tokio::test]

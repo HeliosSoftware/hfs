@@ -36,7 +36,10 @@ use crate::types::SearchQuery;
 use crate::types::{CursorValue, Page, PageCursor, PageInfo, StoredResource, merge_update_meta};
 
 use super::SqliteBackend;
-use super::bulk_submit::{retry_bookkeeping_on_busy_async, retry_bookkeeping_read_on_busy_async};
+use super::bulk_submit::{
+    delete_reindex_checkpoint, retry_bookkeeping_on_busy_async,
+    retry_bookkeeping_read_on_busy_async,
+};
 use super::search::writer::{SqlValue, SqliteSearchIndexWriter};
 use super::search_impl::invalid_cursor;
 
@@ -1683,6 +1686,7 @@ impl ResourceStorage for SqliteBackend {
                     for sql in [
                         "DELETE FROM search_index WHERE tenant_id = ?1",
                         "DELETE FROM search_index_dirty WHERE tenant_id = ?1",
+                        "DELETE FROM search_reindex_checkpoints WHERE tenant_id = ?1",
                         "DELETE FROM resource_history WHERE tenant_id = ?1",
                         "DELETE FROM resources WHERE tenant_id = ?1",
                     ] {
@@ -4040,6 +4044,9 @@ impl PurgableStorage for SqliteBackend {
             params![tenant_id, resource_type],
         )
         .or_query_error("Failed to purge search index")?;
+        // Resources stored again under this type would be behind the cursor of
+        // an interrupted rebuild (#4342).
+        delete_reindex_checkpoint(&tx, tenant_id)?;
 
         // Delete the full-text rows: no cascade reaches an FTS5 virtual table.
         // See `purge_tenant_data` for why this is strict and ungated.
@@ -6578,6 +6585,9 @@ impl ReindexTarget for SqliteBackend {
                     rusqlite::params_from_iter(values.iter()),
                 )
                 .or_query_error("Failed to clear search index")?;
+            // An interrupted rebuild must not skip rows that are now gone
+            // (#4342).
+            delete_reindex_checkpoint(&conn, tenant_id)?;
 
             // Clear the full-text rows too, matching PostgreSQL. This is only
             // sound because `write_search_entries` above now repopulates them;
@@ -9248,6 +9258,48 @@ mod tests {
             params![tenant],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO search_reindex_checkpoints (tenant_id, run_id, scope, progress)
+             VALUES (?1, 'run', '{}', '{}')",
+            params![tenant],
+        )
+        .unwrap();
+    }
+
+    /// Clearing the index of any type, or purging a type, removes what an
+    /// interrupted rebuild would skip, so its checkpoint goes too (#4342).
+    #[tokio::test]
+    async fn clearing_the_index_or_purging_a_type_drops_the_reindex_checkpoint() {
+        let backend = create_test_backend();
+        let acme = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        let checkpoints = |tenant: &str| {
+            count_tenant_rows(
+                &backend.get_connection().unwrap(),
+                "search_reindex_checkpoints",
+                tenant,
+            )
+        };
+        seed_bulk_state(&backend.get_connection().unwrap(), "acme");
+        seed_bulk_state(&backend.get_connection().unwrap(), "other");
+
+        backend
+            .clear_search_index_for_types(&acme, Some(&["Patient".to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(checkpoints("acme"), 0);
+
+        backend
+            .get_connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO search_reindex_checkpoints (tenant_id, run_id, scope, progress)
+                 VALUES ('acme', 'run', '{}', '{}')",
+                [],
+            )
+            .unwrap();
+        backend.purge_all(&acme, "Observation").await.unwrap();
+        assert_eq!(checkpoints("acme"), 0);
+        assert_eq!(checkpoints("other"), 1, "another tenant's is untouched");
     }
 
     fn count_tenant_rows(conn: &rusqlite::Connection, table: &str, tenant: &str) -> i64 {

@@ -206,9 +206,18 @@ write slower. Measured on `postgres-elasticsearch` (PostgreSQL 16, Elasticsearch
   during-import pass overlapped only the end of a 100-bundle import.
 
 A manifest ingested with indexing deferred records that it still owes a
-rebuild, on its own row. If the server stops mid-rebuild, the next start
-re-fires it and logs `resuming search-index rebuilds left outstanding by an
-earlier run`; the marker is cleared once the rebuild has run.
+rebuild, on its own row. If the server stops mid-rebuild, even by a power loss,
+the next start re-fires it and logs `resuming search-index rebuilds left
+outstanding by an earlier run`. The rebuild then continues from its last stored
+checkpoint, at most a few seconds behind, and logs `search index rebuild resuming
+from checkpoint`. It starts over, and logs `search index rebuild checkpoint
+discarded; starting over` with the reason, when the progress no longer applies,
+for example after an upgrade or a change of search parameters. A rebuild of up to
+`HFS_BULK_SUBMIT_REINDEX_IDS_MAX` resources goes by resource id, keeps no
+checkpoint and is repeated whole. The marker is cleared once the rebuild
+finishes; one that failed twice or was cancelled keeps it, and the next start
+tries again. An S3 job store records neither, so there it needs a manual
+`POST /$reindex`.
 
 Set `HFS_BASE_URL` to the public address clients can reach. The value may
 contain a path prefix. It must be an absolute `http` or `https` URL without

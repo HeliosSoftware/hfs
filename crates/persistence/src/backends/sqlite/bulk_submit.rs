@@ -32,8 +32,10 @@ use crate::core::bulk_submit_worker::{
     SubmitClaimStrategy, SubmitFileRecord, SubmitFileRow, SubmitWorkerStorage,
 };
 use crate::error::{
-    BackendError, BulkSubmitError, StorageError, StorageResult, classify_sqlite_error,
+    BackendError, BulkSubmitError, QueryErrorExt, StorageError, StorageResult,
+    classify_sqlite_error,
 };
+use crate::search::reindex_checkpoint::{CheckpointProgress, ReindexCheckpoint};
 use crate::tenant::{TenantContext, TenantId, TenantPermissions};
 
 use super::SqliteBackend;
@@ -348,6 +350,87 @@ impl Drop for BusyTimeoutGuard<'_> {
             );
         }
     }
+}
+
+/// How long writes of the `index_pending` marker and the rebuild checkpoint may
+/// retry a lock conflict.
+const MARKER_RETRY_BUDGET: StdDuration = StdDuration::from_secs(5);
+
+/// `PRAGMA synchronous` levels, as SQLite reports them.
+const SYNCHRONOUS_FULL: i64 = 2;
+
+/// Raises a connection to `synchronous = FULL` and restores the previous level
+/// when dropped, on every path out (#4342). Connections run at `NORMAL` under
+/// WAL, where a power failure can take back the transactions committed since the
+/// last checkpoint; a commit at `FULL` syncs the WAL, and with it everything
+/// committed before. Left raised, every later commit on this pooled connection
+/// would pay for that sync. Must be taken outside a transaction, where SQLite
+/// ignores the change.
+struct SynchronousGuard<'c> {
+    conn: &'c rusqlite::Connection,
+    restore: i64,
+}
+
+impl<'c> SynchronousGuard<'c> {
+    fn full(conn: &'c rusqlite::Connection) -> rusqlite::Result<Self> {
+        let restore = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        if restore < SYNCHRONOUS_FULL {
+            conn.execute_batch("PRAGMA synchronous = FULL;")?;
+        }
+        Ok(Self { conn, restore })
+    }
+}
+
+impl Drop for SynchronousGuard<'_> {
+    fn drop(&mut self) {
+        if self.restore >= SYNCHRONOUS_FULL {
+            return;
+        }
+        if let Err(error) = self
+            .conn
+            .execute_batch(&format!("PRAGMA synchronous = {};", self.restore))
+        {
+            tracing::warn!(
+                %error,
+                restore = self.restore,
+                "could not restore a sqlite connection's synchronous level after raising it"
+            );
+        }
+    }
+}
+
+/// The checkpoint of `tenant_id`, or `None` when there is none this build can
+/// read.
+fn read_reindex_checkpoint(
+    conn: &rusqlite::Connection,
+    tenant_id: &str,
+) -> StorageResult<Option<ReindexCheckpoint>> {
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT run_id, scope, progress FROM search_reindex_checkpoints
+             WHERE tenant_id = ?1",
+            params![tenant_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .or_query_error("read reindex checkpoint")?;
+    Ok(row
+        .and_then(|(run_id, scope, progress)| ReindexCheckpoint::decode(run_id, &scope, &progress)))
+}
+
+/// Deletes the checkpoint of `tenant_id` whoever owns it, inside the caller's
+/// transaction. For whatever invalidates the progress; a run that finishes
+/// uses the fenced `clear_reindex_checkpoint`.
+pub(super) fn delete_reindex_checkpoint(
+    conn: &rusqlite::Connection,
+    tenant_id: &str,
+) -> StorageResult<()> {
+    conn.execute(
+        "DELETE FROM search_reindex_checkpoints WHERE tenant_id = ?1",
+        params![tenant_id],
+    )
+    .or_query_error("delete reindex checkpoint")?;
+    Ok(())
 }
 
 /// What one file-boundary WAL checkpoint did (#1127).
@@ -2467,43 +2550,211 @@ impl SubmitWorkerStorage for SqliteBackend {
     /// rebuild. It lives on the manifest row, so it survives a restart that
     /// loses the in-process job map. The types are not stored: the listing
     /// derives them from `bulk_entry_results`.
+    ///
+    /// A checkpoint that names the manifest goes in the same transaction: the
+    /// manifest may have rewritten resources behind its cursor (#4342).
     async fn mark_manifest_index_pending(
         &self,
         lease: &ManifestLease,
         _resource_types: &[String],
     ) -> StorageResult<()> {
-        let conn = self.get_connection()?;
-        conn.execute(
-            "UPDATE bulk_manifests SET index_pending = 1
-             WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3 AND manifest_id = ?4",
-            params![
-                lease.tenant.tenant_id().as_str(),
-                lease.submission_id.submitter,
-                lease.submission_id.submission_id,
-                lease.manifest_id,
-            ],
-        )
-        .map_err(|e| internal_error(format!("mark index pending: {e}")))?;
-        Ok(())
+        let tenant_id = lease.tenant.tenant_id().as_str().to_string();
+        let submission = lease.submission_id.clone();
+        let manifest_id = lease.manifest_id.clone();
+        retry_bookkeeping_on_busy_async(self, "mark index pending", MARKER_RETRY_BUDGET, || {
+            let tenant_id = tenant_id.clone();
+            let submission = submission.clone();
+            let manifest_id = manifest_id.clone();
+            move |conn: &rusqlite::Connection| {
+                let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+                    .or_query_error("mark index pending begin")?;
+                tx.execute(
+                    "UPDATE bulk_manifests SET index_pending = 1
+                     WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
+                       AND manifest_id = ?4",
+                    params![
+                        tenant_id,
+                        submission.submitter,
+                        submission.submission_id,
+                        manifest_id,
+                    ],
+                )
+                .or_query_error("mark index pending")?;
+                if read_reindex_checkpoint(&tx, &tenant_id)?
+                    .is_some_and(|checkpoint| checkpoint.names_manifest(&manifest_id))
+                {
+                    delete_reindex_checkpoint(&tx, &tenant_id)?;
+                }
+                tx.commit().or_query_error("mark index pending commit")
+            }
+        })
+        .await
     }
 
     fn records_index_pending(&self) -> bool {
         true
     }
 
+    /// Durable once it returns, unlike other writes here (see
+    /// [`SynchronousGuard`]): a power failure that took the clear back would
+    /// make the next start run a finished rebuild again (#4342).
     async fn clear_manifest_index_pending(
         &self,
         tenant: &TenantContext,
         manifest_id: &str,
     ) -> StorageResult<()> {
-        let conn = self.get_connection()?;
-        conn.execute(
-            "UPDATE bulk_manifests SET index_pending = 0
-             WHERE tenant_id = ?1 AND manifest_id = ?2",
-            params![tenant.tenant_id().as_str(), manifest_id],
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let manifest_id = manifest_id.to_string();
+        retry_bookkeeping_on_busy_async(self, "clear index pending", MARKER_RETRY_BUDGET, || {
+            let tenant_id = tenant_id.clone();
+            let manifest_id = manifest_id.clone();
+            move |conn: &rusqlite::Connection| {
+                let _full = SynchronousGuard::full(conn)
+                    .or_query_error("clear index pending synchronous")?;
+                conn.execute(
+                    "UPDATE bulk_manifests SET index_pending = 0
+                     WHERE tenant_id = ?1 AND manifest_id = ?2",
+                    params![tenant_id, manifest_id],
+                )
+                .or_query_error("clear index pending")?;
+                Ok(())
+            }
+        })
+        .await
+    }
+
+    async fn load_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<ReindexCheckpoint>> {
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        retry_bookkeeping_read_on_busy_async(
+            self,
+            "load reindex checkpoint",
+            MARKER_RETRY_BUDGET,
+            || {
+                let tenant_id = tenant_id.clone();
+                move |conn: &rusqlite::Connection| read_reindex_checkpoint(conn, &tenant_id)
+            },
         )
-        .map_err(|e| internal_error(format!("clear index pending: {e}")))?;
-        Ok(())
+        .await
+    }
+
+    async fn begin_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        checkpoint: &ReindexCheckpoint,
+    ) -> StorageResult<bool> {
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let run_id = checkpoint.run_id.clone();
+        let scope = checkpoint.encode_scope()?;
+        let progress = ReindexCheckpoint::encode_progress(&checkpoint.progress)?;
+        retry_bookkeeping_on_busy_async(
+            self,
+            "begin reindex checkpoint",
+            MARKER_RETRY_BUDGET,
+            || {
+                let tenant_id = tenant_id.clone();
+                let run_id = run_id.clone();
+                let scope = scope.clone();
+                let progress = progress.clone();
+                move |conn: &rusqlite::Connection| {
+                    conn.execute(
+                        "INSERT INTO search_reindex_checkpoints
+                             (tenant_id, run_id, scope, progress)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (tenant_id) DO UPDATE SET
+                             run_id = ?2, scope = ?3, progress = ?4",
+                        params![tenant_id, run_id, scope, progress],
+                    )
+                    .or_query_error("begin reindex checkpoint")?;
+                    Ok(true)
+                }
+            },
+        )
+        .await
+    }
+
+    async fn save_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+        progress: &CheckpointProgress,
+    ) -> StorageResult<bool> {
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let run_id = run_id.to_string();
+        let progress = ReindexCheckpoint::encode_progress(progress)?;
+        retry_bookkeeping_on_busy_async(
+            self,
+            "save reindex checkpoint",
+            MARKER_RETRY_BUDGET,
+            || {
+                let tenant_id = tenant_id.clone();
+                let run_id = run_id.clone();
+                let progress = progress.clone();
+                move |conn: &rusqlite::Connection| {
+                    let saved = conn
+                        .execute(
+                            "UPDATE search_reindex_checkpoints SET progress = ?3
+                             WHERE tenant_id = ?1 AND run_id = ?2",
+                            params![tenant_id, run_id, progress],
+                        )
+                        .or_query_error("save reindex checkpoint")?;
+                    Ok(saved == 1)
+                }
+            },
+        )
+        .await
+    }
+
+    async fn clear_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+    ) -> StorageResult<()> {
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let run_id = run_id.to_string();
+        retry_bookkeeping_on_busy_async(
+            self,
+            "clear reindex checkpoint",
+            MARKER_RETRY_BUDGET,
+            || {
+                let tenant_id = tenant_id.clone();
+                let run_id = run_id.clone();
+                move |conn: &rusqlite::Connection| {
+                    conn.execute(
+                        "DELETE FROM search_reindex_checkpoints
+                         WHERE tenant_id = ?1 AND run_id = ?2",
+                        params![tenant_id, run_id],
+                    )
+                    .or_query_error("clear reindex checkpoint")?;
+                    Ok(())
+                }
+            },
+        )
+        .await
+    }
+
+    async fn clear_orphaned_reindex_checkpoints(&self) -> StorageResult<u64> {
+        retry_bookkeeping_on_busy_async(
+            self,
+            "clear orphaned reindex checkpoints",
+            MARKER_RETRY_BUDGET,
+            || {
+                |conn: &rusqlite::Connection| {
+                    let removed = conn
+                        .execute(
+                            "DELETE FROM search_reindex_checkpoints
+                             WHERE tenant_id NOT IN
+                                 (SELECT tenant_id FROM bulk_manifests WHERE index_pending = 1)",
+                            [],
+                        )
+                        .or_query_error("clear orphaned reindex checkpoints")?;
+                    Ok(removed as u64)
+                }
+            },
+        )
+        .await
     }
 
     /// The resource types come from what the manifest actually ingested
@@ -6461,6 +6712,228 @@ mod tests {
                 .is_empty(),
             "a finished rebuild leaves nothing to resume"
         );
+    }
+
+    fn synchronous(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// #4342: on a WAL database the marker is cleared at `synchronous = FULL`,
+    /// so a power failure cannot take the clear back, and the pooled
+    /// connection returns to `NORMAL`.
+    #[tokio::test]
+    async fn the_marker_is_cleared_at_full_and_the_connection_returns_to_normal() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SqliteBackend::with_config(
+            dir.path().join("marker.db"),
+            // One connection, so the check below sees the one the clear used.
+            crate::backends::sqlite::SqliteBackendConfig {
+                max_connections: 1,
+                min_connections: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        backend.init_schema().unwrap();
+        let tenant = create_test_tenant();
+        seed_claimable(&backend, &tenant).await;
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .expect("a manifest should be claimable");
+        backend
+            .mark_manifest_index_pending(&lease, &[])
+            .await
+            .unwrap();
+        // Records the level in force while the clear runs.
+        backend
+            .get_connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE seen (level INTEGER);
+                 CREATE TRIGGER see_level AFTER UPDATE OF index_pending ON bulk_manifests
+                 BEGIN
+                     INSERT INTO seen SELECT synchronous FROM pragma_synchronous;
+                 END;",
+            )
+            .unwrap();
+
+        backend
+            .clear_manifest_index_pending(&tenant, &lease.manifest_id)
+            .await
+            .unwrap();
+
+        let conn = backend.get_connection().unwrap();
+        let seen: i64 = conn
+            .query_row("SELECT level FROM seen", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(seen, SYNCHRONOUS_FULL);
+        assert_eq!(synchronous(&conn), 1, "the pooled connection is at NORMAL");
+    }
+
+    #[test]
+    fn the_synchronous_guard_restores_the_level_it_found() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for (level, raised) in [(0, 2), (1, 2), (2, 2), (3, 3)] {
+            conn.execute_batch(&format!("PRAGMA synchronous = {level};"))
+                .unwrap();
+            let guard = SynchronousGuard::full(&conn).unwrap();
+            assert_eq!(synchronous(&conn), raised);
+            drop(guard);
+            assert_eq!(synchronous(&conn), level);
+        }
+    }
+
+    fn checkpoint(run_id: &str, manifest_id: &str) -> ReindexCheckpoint {
+        use crate::search::reindex_checkpoint::CheckpointScope;
+        ReindexCheckpoint {
+            run_id: run_id.to_string(),
+            scope: CheckpointScope::new(
+                ["Patient".to_string()],
+                Some(Utc::now()),
+                [manifest_id.to_string()].into(),
+                "fingerprint".to_string(),
+                vec![vec![1, 2]],
+            ),
+            progress: progress("c|0", 0),
+        }
+    }
+
+    fn progress(cursor: &str, processed: u64) -> CheckpointProgress {
+        use crate::search::reindex_checkpoint::{CheckpointWalk, StreamCheckpoint};
+        CheckpointProgress {
+            streams: vec![StreamCheckpoint {
+                cursor: Some(cursor.to_string()),
+                processed,
+                ..StreamCheckpoint::new("Patient", 0, CheckpointWalk::Whole)
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// #4342: a checkpoint comes back as stored, and only the run that owns it
+    /// can move or delete it. A save never brings a deleted one back.
+    #[tokio::test]
+    async fn a_reindex_checkpoint_round_trips_and_is_fenced_by_its_run() {
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        let other = TenantContext::new(TenantId::new("other"), TenantPermissions::full_access());
+        let later = progress("c|9", 9);
+
+        assert_eq!(
+            backend.load_reindex_checkpoint(&tenant).await.unwrap(),
+            None
+        );
+        assert!(
+            !backend
+                .save_reindex_checkpoint(&tenant, "run-1", &later)
+                .await
+                .unwrap(),
+            "a save must not insert"
+        );
+        assert_eq!(
+            backend.load_reindex_checkpoint(&tenant).await.unwrap(),
+            None
+        );
+
+        let mut stored = checkpoint("run-1", "m-1");
+        assert!(
+            backend
+                .begin_reindex_checkpoint(&tenant, &stored)
+                .await
+                .unwrap()
+        );
+        assert!(
+            backend
+                .save_reindex_checkpoint(&tenant, "run-1", &later)
+                .await
+                .unwrap()
+        );
+        stored.progress = later.clone();
+        assert_eq!(
+            backend.load_reindex_checkpoint(&tenant).await.unwrap(),
+            Some(stored)
+        );
+        assert_eq!(backend.load_reindex_checkpoint(&other).await.unwrap(), None);
+
+        // Another run takes it over.
+        let taken = checkpoint("run-2", "m-1");
+        backend
+            .begin_reindex_checkpoint(&tenant, &taken)
+            .await
+            .unwrap();
+        assert!(
+            !backend
+                .save_reindex_checkpoint(&tenant, "run-1", &later)
+                .await
+                .unwrap()
+        );
+        backend
+            .clear_reindex_checkpoint(&tenant, "run-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.load_reindex_checkpoint(&tenant).await.unwrap(),
+            Some(taken)
+        );
+        backend
+            .clear_reindex_checkpoint(&tenant, "run-2")
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.load_reindex_checkpoint(&tenant).await.unwrap(),
+            None
+        );
+    }
+
+    /// #4342: marking a manifest again drops the checkpoint that names it and
+    /// no other, and startup drops those of tenants that owe no rebuild.
+    #[tokio::test]
+    async fn marking_a_manifest_and_startup_drop_the_checkpoints_they_invalidate() {
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        let other = TenantContext::new(TenantId::new("other"), TenantPermissions::full_access());
+        seed_claimable(&backend, &tenant).await;
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w1"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .expect("a manifest should be claimable");
+
+        for (named, kept) in [("another-manifest", true), (&*lease.manifest_id, false)] {
+            backend
+                .begin_reindex_checkpoint(&tenant, &checkpoint("run", named))
+                .await
+                .unwrap();
+            backend
+                .mark_manifest_index_pending(&lease, &[])
+                .await
+                .unwrap();
+            let stored = backend.load_reindex_checkpoint(&tenant).await.unwrap();
+            assert_eq!(stored.is_some(), kept, "checkpoint naming {named}");
+        }
+
+        for owner in [&tenant, &other] {
+            backend
+                .begin_reindex_checkpoint(owner, &checkpoint("run", "m"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            backend.clear_orphaned_reindex_checkpoints().await.unwrap(),
+            1
+        );
+        assert!(
+            backend
+                .load_reindex_checkpoint(&tenant)
+                .await
+                .unwrap()
+                .is_some(),
+            "this tenant still owes its rebuild"
+        );
+        assert_eq!(backend.load_reindex_checkpoint(&other).await.unwrap(), None);
     }
 
     /// A tenant holding a live lease waits behind tenants holding none,

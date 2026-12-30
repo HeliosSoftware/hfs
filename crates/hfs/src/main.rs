@@ -4266,12 +4266,33 @@ fn spawn_submit_workers(
     if let Some(hook) = reindex_hook.clone() {
         let jobs = jobs.clone();
         tokio::spawn(async move {
+            // #4342: progress nothing will resume. A tenant that still owes a
+            // rebuild keeps its own.
+            match jobs.clear_orphaned_reindex_checkpoints().await {
+                Ok(0) => {}
+                Ok(checkpoints) => {
+                    info!(
+                        checkpoints,
+                        "removed search-index rebuild checkpoints no manifest is waiting on"
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "could not remove orphaned search-index rebuild checkpoints"
+                ),
+            }
             match jobs.list_manifests_awaiting_reindex(256).await {
                 Ok(pending) if !pending.is_empty() => {
                     info!(
                         manifests = pending.len(),
                         "resuming search-index rebuilds left outstanding by an earlier run"
                     );
+                    let pending =
+                        helios_persistence::core::bulk_submit_worker::order_pending_reindexes(
+                            jobs.as_ref(),
+                            pending,
+                        )
+                        .await;
                     for manifest in pending {
                         if manifest.resource_types.is_empty() {
                             continue;

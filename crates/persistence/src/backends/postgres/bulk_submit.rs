@@ -33,6 +33,7 @@ use crate::core::bulk_submit_worker::{
     SubmitClaimStrategy, SubmitFileRecord, SubmitFileRow, SubmitWorkerStorage,
 };
 use crate::error::{BackendError, BulkSubmitError, StorageError, StorageResult};
+use crate::search::reindex_checkpoint::{CheckpointProgress, ReindexCheckpoint};
 use crate::tenant::{TenantContext, TenantId, TenantPermissions};
 
 use super::PostgresBackend;
@@ -2989,27 +2990,46 @@ impl SubmitWorkerStorage for PostgresBackend {
     /// #1125: the marker that says this manifest still owes a search-index
     /// rebuild, with the types it covers (#1283). It lives on the manifest
     /// row, so it survives a restart that loses the in-process job map.
+    ///
+    /// The same transaction drops a rebuild checkpoint that names the manifest:
+    /// it may have been ingested again behind the checkpoint's cursor (#4342).
     async fn mark_manifest_index_pending(
         &self,
         lease: &ManifestLease,
         resource_types: &[String],
     ) -> StorageResult<()> {
-        let client = self.get_client().await?;
-        client
-            .execute(
-                "UPDATE bulk_manifests SET index_pending = TRUE, index_pending_types = $5
+        let mut client = self.guarded_client().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| internal_error(format!("begin mark index pending: {e}")))?;
+        tx.execute(
+            "UPDATE bulk_manifests SET index_pending = TRUE, index_pending_types = $5
                  WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
                    AND manifest_id = $4",
-                &[
-                    &lease.tenant.tenant_id().as_str(),
-                    &lease.submission_id.submitter,
-                    &lease.submission_id.submission_id,
-                    &lease.manifest_id,
-                    &resource_types,
-                ],
-            )
+            &[
+                &lease.tenant.tenant_id().as_str(),
+                &lease.submission_id.submitter,
+                &lease.submission_id.submission_id,
+                &lease.manifest_id,
+                &resource_types,
+            ],
+        )
+        .await
+        .map_err(|e| internal_error(format!("mark index pending: {e}")))?;
+        // A scope without a manifest list is one this build cannot judge, so it
+        // goes too.
+        tx.execute(
+            "DELETE FROM search_reindex_checkpoints
+             WHERE tenant_id = $1 AND COALESCE(scope -> 'manifest_ids' ? $2, TRUE)",
+            &[&lease.tenant.tenant_id().as_str(), &lease.manifest_id],
+        )
+        .await
+        .map_err(|e| internal_error(format!("invalidate reindex checkpoint: {e}")))?;
+        tx.commit()
             .await
-            .map_err(|e| internal_error(format!("mark index pending: {e}")))?;
+            .map_err(|e| internal_error(format!("commit mark index pending: {e}")))?;
+        client.mark_settled();
         Ok(())
     }
 
@@ -3066,6 +3086,100 @@ impl SubmitWorkerStorage for PostgresBackend {
                 }
             })
             .collect())
+    }
+
+    async fn load_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<ReindexCheckpoint>> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_opt(
+                "SELECT run_id, scope::text, progress FROM search_reindex_checkpoints
+                 WHERE tenant_id = $1",
+                &[&tenant.tenant_id().as_str()],
+            )
+            .await
+            .map_err(|e| internal_error(format!("load reindex checkpoint: {e}")))?;
+        Ok(row.and_then(|row| {
+            ReindexCheckpoint::decode(row.get::<_, String>(0), row.get(1), row.get(2))
+        }))
+    }
+
+    async fn begin_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        checkpoint: &ReindexCheckpoint,
+    ) -> StorageResult<bool> {
+        let scope = serde_json::to_value(&checkpoint.scope)?;
+        let progress = ReindexCheckpoint::encode_progress(&checkpoint.progress)?;
+        let client = self.get_client().await?;
+        client
+            .execute(
+                "INSERT INTO search_reindex_checkpoints (tenant_id, run_id, scope, progress)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (tenant_id) DO UPDATE SET
+                     run_id = EXCLUDED.run_id, scope = EXCLUDED.scope,
+                     progress = EXCLUDED.progress, updated_at = NOW()",
+                &[
+                    &tenant.tenant_id().as_str(),
+                    &checkpoint.run_id,
+                    &scope,
+                    &progress,
+                ],
+            )
+            .await
+            .map_err(|e| internal_error(format!("begin reindex checkpoint: {e}")))?;
+        Ok(true)
+    }
+
+    async fn save_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+        progress: &CheckpointProgress,
+    ) -> StorageResult<bool> {
+        let progress = ReindexCheckpoint::encode_progress(progress)?;
+        let client = self.get_client().await?;
+        let saved = client
+            .execute(
+                "UPDATE search_reindex_checkpoints SET progress = $3, updated_at = NOW()
+                 WHERE tenant_id = $1 AND run_id = $2",
+                &[&tenant.tenant_id().as_str(), &run_id, &progress],
+            )
+            .await
+            .map_err(|e| internal_error(format!("save reindex checkpoint: {e}")))?;
+        Ok(saved == 1)
+    }
+
+    async fn clear_reindex_checkpoint(
+        &self,
+        tenant: &TenantContext,
+        run_id: &str,
+    ) -> StorageResult<()> {
+        let client = self.get_client().await?;
+        client
+            .execute(
+                "DELETE FROM search_reindex_checkpoints WHERE tenant_id = $1 AND run_id = $2",
+                &[&tenant.tenant_id().as_str(), &run_id],
+            )
+            .await
+            .map_err(|e| internal_error(format!("clear reindex checkpoint: {e}")))?;
+        Ok(())
+    }
+
+    async fn clear_orphaned_reindex_checkpoints(&self) -> StorageResult<u64> {
+        let client = self.get_client().await?;
+        client
+            .execute(
+                "DELETE FROM search_reindex_checkpoints AS checkpoint
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM bulk_manifests AS manifest
+                     WHERE manifest.tenant_id = checkpoint.tenant_id AND manifest.index_pending)",
+                &[],
+            )
+            .await
+            .map_err(|e| internal_error(format!("clear orphaned reindex checkpoints: {e}")))
     }
 
     async fn get_manifest_for_worker(

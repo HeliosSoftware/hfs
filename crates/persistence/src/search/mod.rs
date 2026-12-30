@@ -79,6 +79,7 @@ pub mod numeric_value;
 pub mod range;
 pub mod registry;
 pub mod reindex;
+pub mod reindex_checkpoint;
 /// Shared by the writers that extract on a rayon pool; without either of
 /// them it is dead code, which the single-backend clippy matrix refuses.
 #[cfg(any(feature = "elasticsearch", feature = "mongodb"))]
@@ -146,6 +147,9 @@ pub use reindex::{
     ReindexIdRange, ReindexOnFinish, ReindexOperation, ReindexPageStats, ReindexProgress,
     ReindexProgressError, ReindexRequest, ReindexSource, ReindexStatus, ReindexTarget,
     ReindexableStorage, ResourcePage, ResourceRef, SkippedResource, auto_reindex_streams,
+};
+pub use reindex_checkpoint::{
+    CheckpointProgress, CheckpointScope, CheckpointWalk, ReindexCheckpoint, StreamCheckpoint,
 };
 pub use seeder::{
     SeedOutcome, seed_spec_compartment_definitions, seed_spec_search_parameters,

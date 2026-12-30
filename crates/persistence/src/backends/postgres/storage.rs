@@ -2868,6 +2868,9 @@ impl ResourceStorage for PostgresBackend {
             "DELETE FROM bulk_submit_files WHERE tenant_id = $1",
             "DELETE FROM bulk_manifests WHERE tenant_id = $1",
             "DELETE FROM bulk_submissions WHERE tenant_id = $1",
+            // After `bulk_manifests`: marking a manifest pending locks its row
+            // and then the checkpoint, so this order cannot deadlock with it.
+            "DELETE FROM search_reindex_checkpoints WHERE tenant_id = $1",
             "DELETE FROM secondary_sync_failures WHERE tenant_id = $1",
             // Export progress/files have no `tenant_id`; they hang off the job.
             "DELETE FROM bulk_export_files WHERE job_id IN \
@@ -5756,6 +5759,7 @@ impl PurgableStorage for PostgresBackend {
         )
         .await
         .or_query_error("Failed to purge search index")?;
+        delete_reindex_checkpoint_pg(&tx, tenant_id).await?;
 
         // See `purge`: blank prior bodies kept by the bulk-submit change log.
         tx.execute(
@@ -9771,6 +9775,7 @@ impl ReindexTarget for PostgresBackend {
             )
             .await
             .or_query_error("Failed to clear FTS index")?;
+        delete_reindex_checkpoint_pg(&transaction, tenant_id).await?;
         match resource_types {
             Some(types) => {
                 for rt in types {
@@ -9887,6 +9892,22 @@ impl ReindexTarget for PostgresBackend {
             );
         }
     }
+}
+
+/// Deletes the tenant's rebuild checkpoint inside the caller's transaction,
+/// because that transaction removes index rows the checkpoint counts as
+/// written. A rebuild that skipped them would leave them missing (#4342).
+async fn delete_reindex_checkpoint_pg(
+    tx: &deadpool_postgres::Transaction<'_>,
+    tenant_id: &str,
+) -> StorageResult<()> {
+    tx.execute(
+        "DELETE FROM search_reindex_checkpoints WHERE tenant_id = $1",
+        &[&tenant_id],
+    )
+    .await
+    .or_query_error("Failed to delete the search index rebuild checkpoint")?;
+    Ok(())
 }
 
 /// Appends a dirty marker to `search_index_dirty` inside the caller's active

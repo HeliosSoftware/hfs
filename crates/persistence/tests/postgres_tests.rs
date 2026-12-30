@@ -27,6 +27,9 @@ mod updated_since;
 #[path = "reindex/clear_interrupted.rs"]
 mod clear_interrupted;
 
+#[path = "reindex/resume_interrupted.rs"]
+mod resume_interrupted;
+
 use helios_persistence::backends::postgres::PostgresConfig;
 use helios_persistence::core::BackendKind;
 
@@ -2418,6 +2421,34 @@ mod postgres_integration {
             &create_tenant("submit-index-pending-ledger"),
         )
         .await;
+    }
+
+    /// See `index_pending_contract::checkpoint_is_owned_isolated_and_invalidated` (#4342).
+    #[tokio::test]
+    async fn postgres_bulk_submit_checkpoint_is_owned_isolated_and_invalidated() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        index_pending_contract::checkpoint_is_owned_isolated_and_invalidated(
+            &create_backend().await,
+            &create_tenant("submit-checkpoint"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn postgres_reindex_checkpoint_resumes_an_interrupted_rebuild() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_interrupted_rebuild_resumes(backend, registries).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_finished_rebuild_is_not_repeated(backend, registries)
+            .await;
     }
 
     mod claim_contract {
@@ -6289,6 +6320,8 @@ mod postgres_integration {
          VALUES ($1, 'Patient', 'seed-p', 'es', 'create', NOW(), NOW(), 'boom')",
         "INSERT INTO search_index_dirty (tenant_id, resource_type, min_affected_at) \
          VALUES ($1, 'Patient', NULL)",
+        "INSERT INTO search_reindex_checkpoints (tenant_id, run_id, scope, progress) \
+         VALUES ($1, 'seed-run', '{}'::jsonb, '{}')",
         "INSERT INTO bulk_export_jobs (id, tenant_id, level, request_json, transaction_time) \
          VALUES ($1 || '-job', $1, 'system', '{}', NOW())",
         "INSERT INTO bulk_export_progress (job_id, resource_type) VALUES ($1 || '-job', 'Patient')",

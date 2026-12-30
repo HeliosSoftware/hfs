@@ -3639,11 +3639,24 @@ resource). A SQLite row `fetch_resources_page` cannot parse is reported as a
 per-resource error and no longer ends the rebuild of its type.
 
 A manifest ingested with indexing deferred records that it still owes a
-rebuild, in `bulk_manifests.index_pending` (SQLite schema v30), inside the
-transaction that publishes it. `SubmitWorkerStorage::list_manifests_awaiting_reindex`
-is what a restarted server scans to re-fire those rebuilds, and the marker is
-cleared once a generation finishes; backends that do not implement the three
-defaulted methods simply never resume, as before #1125.
+rebuild, in `bulk_manifests.index_pending` (SQLite schema v30), in a separate
+write right after the transaction that publishes it.
+`SubmitWorkerStorage::list_manifests_awaiting_reindex` is what a restarted
+server scans to re-fire those rebuilds. The marker is cleared once a generation
+finishes clean or with only permanent errors, and kept when it failed twice or
+was cancelled. Backends that do not implement the three defaulted methods simply
+never resume, as before #1125.
+
+A re-fired rebuild continues where the interrupted one stopped (#4342). The
+automatic rebuild stores its progress in `search_reindex_checkpoints`, one row or
+document per tenant, through the `*_reindex_checkpoint` methods of
+`SubmitWorkerStorage`. Those are defaulted too: a store that does not implement
+them starts every interrupted rebuild over, and a wrapper store has to forward
+them. The progress is saved only after the index rows it describes, so it can lag
+behind the index but never lead it. `src/search/reindex_checkpoint.rs` states what
+a store must guarantee and when a checkpoint is discarded. Rebuilds by resource id
+and explicit `$reindex` jobs keep no checkpoint. With Elasticsearch as the index,
+the guarantee also needs `index.translog.durability` at its default, `request`.
 
 The `hfs` binary exposes these as `HFS_ELASTICSEARCH_REQUEST_TIMEOUT_MS`,
 `HFS_ELASTICSEARCH_BULK_MAX_BYTES`, `HFS_ELASTICSEARCH_BULK_CONCURRENCY`,
