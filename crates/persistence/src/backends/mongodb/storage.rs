@@ -105,6 +105,16 @@ fn read_driver_error(context: &str, err: MongoError) -> StorageError {
     StorageError::Backend(classify_mongodb_error(context, err))
 }
 
+/// [`read_driver_error`] for the reads of a search index rebuild, which also takes a shard
+/// without a primary (133) as `Unavailable`: the rebuild retries such a read, while a permanent
+/// error right after a resume discards the stored cursor (#4342).
+fn reindex_read_error(context: &str, err: MongoError) -> StorageError {
+    if driver_error_code(&err).is_some_and(super::reindex_pipeline::is_transient_write_code) {
+        return StorageError::Backend(mongodb_unavailable(context, &err));
+    }
+    read_driver_error(context, err)
+}
+
 /// A SearchParameter mutation staged during a bundle transaction. The variant
 /// records *that* a change occurred; the post-commit step only needs to know a
 /// tenant's SearchParameter overlay changed (to invalidate its cached registry),
@@ -10938,7 +10948,7 @@ impl MongoBackend {
             .projection(doc! { "_id": 0, "last_updated": 1 })
             .hint(Hint::Name(RESOURCES_TYPE_SCAN_INDEX.to_string()))
             .await
-            .map_err(|e| read_driver_error("Failed to probe newest resource", e))?;
+            .map_err(|e| reindex_read_error("Failed to probe newest resource", e))?;
         match found {
             Some(doc) => {
                 let ts = doc
@@ -10970,7 +10980,7 @@ impl MongoBackend {
             .projection(doc! { "_id": 0, "last_updated": 1 })
             .hint(Hint::Name(RESOURCES_TYPE_SCAN_INDEX.to_string()))
             .await
-            .map_err(|e| read_driver_error("Failed to probe oldest resource", e))?;
+            .map_err(|e| reindex_read_error("Failed to probe oldest resource", e))?;
         match found {
             Some(doc) => {
                 let ts = doc
@@ -11000,14 +11010,14 @@ impl MongoBackend {
             .limit(limit as i64)
             .hint(Hint::Name(hint.to_string()))
             .await
-            .or_query_error("Failed to fetch resources")?;
+            .map_err(|e| reindex_read_error("Failed to fetch resources", e))?;
         let mut docs: Vec<Document> = Vec::new();
         let mut bytes: u64 = 0;
         let mut capped = false;
         while stream
             .advance()
             .await
-            .or_query_error("Failed to advance cursor")?
+            .map_err(|e| reindex_read_error("Failed to advance cursor", e))?
         {
             let row_bytes = stream.current().as_bytes().len() as u64;
             if !reindex_page_admits(docs.len(), bytes, row_bytes, max_bytes) {
@@ -11926,11 +11936,11 @@ impl ReindexSource for MongoBackend {
                 .find(filter)
                 .hint(Hint::Name(RESOURCES_IDENTITY_INDEX.to_string()))
                 .await
-                .or_query_error("Failed to fetch resources by ids")?;
+                .map_err(|e| reindex_read_error("Failed to fetch resources by ids", e))?;
             while cursor
                 .advance()
                 .await
-                .or_query_error("Failed to advance cursor")?
+                .map_err(|e| reindex_read_error("Failed to advance cursor", e))?
             {
                 let doc: Document = cursor
                     .deserialize_current()
