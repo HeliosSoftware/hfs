@@ -541,12 +541,7 @@ impl TerminologyClient {
         display: Option<&str>,
         params: Option<HashMap<String, String>>,
     ) -> RequestResult<Value> {
-        let url = format!("{}/ValueSet/$validate-code", self.base_url);
-
-        let mut parameters = vec![json!({
-            "name": "url",
-            "valueUri": value_set_url
-        })];
+        let mut parameters = Vec::new();
 
         // If we have a system, use coding parameter, otherwise use code parameter
         if let Some(system) = system {
@@ -579,6 +574,45 @@ impl TerminologyClient {
                 }));
             }
         }
+
+        self.post_validate_vs(value_set_url, parameters, params)
+            .await
+    }
+
+    /// Validates a CodeableConcept against a ValueSet
+    ///
+    /// # Arguments
+    ///
+    /// * `value_set_url` - URL of the ValueSet
+    /// * `concept` - The CodeableConcept as FHIR JSON
+    /// * `params` - Additional parameters
+    pub async fn validate_vs_concept(
+        &self,
+        value_set_url: &str,
+        concept: Value,
+        params: Option<HashMap<String, String>>,
+    ) -> RequestResult<Value> {
+        let coded = vec![json!({
+            "name": "codeableConcept",
+            "valueCodeableConcept": concept
+        })];
+        self.post_validate_vs(value_set_url, coded, params).await
+    }
+
+    /// Posts `ValueSet/$validate-code` for the parameters that carry the coded value
+    async fn post_validate_vs(
+        &self,
+        value_set_url: &str,
+        coded: Vec<Value>,
+        params: Option<HashMap<String, String>>,
+    ) -> RequestResult<Value> {
+        let url = format!("{}/ValueSet/$validate-code", self.base_url);
+
+        let mut parameters = vec![json!({
+            "name": "url",
+            "valueUri": value_set_url
+        })];
+        parameters.extend(coded);
 
         // Add additional parameters if provided
         if let Some(params) = params {

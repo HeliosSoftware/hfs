@@ -11,6 +11,7 @@ use tokio::runtime::{Builder, Handle, Runtime, RuntimeFlavor};
 
 use serde_json::Value;
 
+use crate::document_functions::{children, is_codeable_concept, primitive};
 use crate::error::FhirPathError;
 use crate::evaluator::EvaluationContext;
 use crate::terminology_client::{RequestError, RequestResult, TerminologyClient, is_transient};
@@ -534,6 +535,9 @@ impl TerminologyFunctions {
 
     /// Validates a code against a ValueSet
     ///
+    /// `coded` is a code, a Coding or a CodeableConcept. A CodeableConcept is sent
+    /// whole, so the server decides over all its codings.
+    ///
     /// Usage: %terminologies.validateVS(valueSet, coded, params)
     pub fn validate_vs(
         &self,
@@ -551,11 +555,28 @@ impl TerminologyFunctions {
             }
         };
 
-        // Extract coding information
-        let (system, code, display) = extract_coding_with_display(coded)?;
-
         // Extract parameters
         let params_map = extract_params_map(params)?;
+
+        if is_codeable_concept(coded) {
+            let concept = codeable_concept_to_json(coded);
+            let key = LookupKey::new(
+                "validate_vs_concept",
+                &self.server_url,
+                self.fhir_version,
+                vec![Some(value_set_url.clone()), Some(concept.to_string())],
+                params_map.as_ref(),
+            );
+            let result = self.cached(key, move |client| async move {
+                client
+                    .validate_vs_concept(&value_set_url, concept, params_map)
+                    .await
+            })?;
+            return validate_vs_response(result);
+        }
+
+        // Extract coding information
+        let (system, code, display) = extract_coding_with_display(coded)?;
 
         let system_opt = if system.is_empty() {
             None
@@ -583,13 +604,7 @@ impl TerminologyFunctions {
                 .await
         })?;
 
-        match result {
-            Ok(value) => json_to_evaluation_result(value),
-            Err(e) => Err(EvaluationError::TerminologyError(format!(
-                "ValueSet validation failed: {}",
-                e
-            ))),
-        }
+        validate_vs_response(result)
     }
 
     /// Validates a code against a CodeSystem
@@ -800,7 +815,41 @@ pub(crate) fn terminologies_call_has_empty_coded_input(
         .any(|&i| args.get(i).is_some_and(is_empty_input))
 }
 
-/// Extracts system and code from a Coding or CodeableConcept
+/// Turns the answer to a ValueSet `$validate-code` into its Parameters
+fn validate_vs_response(
+    response: Result<Value, String>,
+) -> Result<EvaluationResult, EvaluationError> {
+    match response {
+        Ok(value) => json_to_evaluation_result(value),
+        Err(e) => Err(EvaluationError::TerminologyError(format!(
+            "ValueSet validation failed: {}",
+            e
+        ))),
+    }
+}
+
+/// The CodeableConcept as FHIR JSON, with the elements a terminology server uses
+fn codeable_concept_to_json(concept: &EvaluationResult) -> Value {
+    let mut json = serde_json::Map::new();
+    let codings: Vec<Value> = children(concept, "coding")
+        .map(|coding| {
+            ["system", "version", "code", "display"]
+                .into_iter()
+                .filter_map(|name| Some((name.to_string(), primitive(coding, name)?.into())))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        })
+        .collect();
+    if !codings.is_empty() {
+        json.insert("coding".to_string(), codings.into());
+    }
+    if let Some(text) = primitive(concept, "text") {
+        json.insert("text".to_string(), text.into());
+    }
+    json.into()
+}
+
+/// Extracts system and code from a Coding
 fn extract_coding(coded: &EvaluationResult) -> Result<(String, String), EvaluationError> {
     match coded {
         // Direct code string
@@ -1373,6 +1422,54 @@ mod tests {
         terminology.validate_cs(&cs, &shown, None).unwrap();
         terminology.validate_cs(&cs, &shown, None).unwrap();
         assert_eq!(request_count(&server).await, 6);
+    }
+
+    /// txTest05 and txTest07 in tests-fhir-r5.xml: a CodeableConcept goes to the server
+    /// whole, not as its first coding.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn validate_vs_sends_a_codeable_concept() {
+        let server = terminology_stub().await;
+        let mut ctx = context_for(&server);
+        ctx.set_terminology_session(Arc::new(TerminologySession::with_max_calls(None)));
+        let terminology = TerminologyFunctions::new(&ctx).unwrap();
+        let vs = EvaluationResult::string(VS.to_string());
+        let concept = |codings: Vec<EvaluationResult>| EvaluationResult::Object {
+            map: HashMap::from([
+                (
+                    "coding".to_string(),
+                    EvaluationResult::Collection {
+                        items: codings,
+                        has_undefined_order: false,
+                        type_info: None,
+                    },
+                ),
+                (
+                    "text".to_string(),
+                    EvaluationResult::string("Some text".to_string()),
+                ),
+            ]),
+            type_info: None,
+        };
+
+        let two = concept(vec![coding("a", None), coding("b", Some("Beta"))]);
+        terminology.validate_vs(&vs, &two, None).unwrap();
+        terminology.validate_vs(&vs, &two, None).unwrap();
+        assert_eq!(request_count(&server).await, 1);
+        // a concept with other codings is a different request
+        let one = concept(vec![coding("a", None)]);
+        terminology.validate_vs(&vs, &one, None).unwrap();
+        assert_eq!(request_count(&server).await, 2);
+
+        assert_eq!(
+            codeable_concept_to_json(&two),
+            serde_json::json!({
+                "coding": [
+                    {"system": "http://example.org/cs", "code": "a"},
+                    {"system": "http://example.org/cs", "code": "b", "display": "Beta"}
+                ],
+                "text": "Some text"
+            })
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
