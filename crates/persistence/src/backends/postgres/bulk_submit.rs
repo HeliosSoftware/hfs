@@ -3738,7 +3738,9 @@ impl SubmitWorkerStorage for PostgresBackend {
         // unfinished manifest. A submission with a `pending`/`processing`
         // manifest is live work even when `updated_at` is old (heartbeats do
         // not bump it), so it is never listed (#2280) -- `complete` included:
-        // it only means no further manifests will come. Stale `'purging'` rows
+        // it only means no further manifests will come. Nor is one, aborted or
+        // not, that still owes a search-index rebuild: its manifests are the
+        // only record of that (#4342). Stale `'purging'` rows
         // left by an interrupted chunked purge (which keep their original
         // `updated_at`) are always included so a flag-off restart or mixed
         // deployment still recovers them cleanly.
@@ -3756,6 +3758,12 @@ impl SubmitWorkerStorage for PostgresBackend {
                                   AND m.submitter = s.submitter
                                   AND m.submission_id = s.submission_id
                                   AND m.status IN ('pending', 'processing'))))
+                   AND (s.status = 'purging' OR NOT EXISTS (
+                       SELECT 1 FROM bulk_manifests m
+                       WHERE m.tenant_id = s.tenant_id
+                         AND m.submitter = s.submitter
+                         AND m.submission_id = s.submission_id
+                         AND m.index_pending))
                  ORDER BY s.updated_at LIMIT $2";
         let rows = client
             .query(sql, &[&cutoff, &(limit as i64)])
@@ -3801,7 +3809,7 @@ impl SubmitWorkerStorage for PostgresBackend {
             let client = self.get_client().await?;
             // One conditional DELETE re-checks "still terminal and idle" atomically
             // (a complete submission with a manifest still being ingested is not
-            // idle); manifests, entry receipts, changes, per-file progress and
+            // idle, nor is any that owes a search-index rebuild); manifests, entry receipts, changes, per-file progress and
             // submit files go with it through ON DELETE CASCADE.
             client
                 .execute(
@@ -3813,7 +3821,13 @@ impl SubmitWorkerStorage for PostgresBackend {
                            WHERE m.tenant_id = bulk_submissions.tenant_id
                              AND m.submitter = bulk_submissions.submitter
                              AND m.submission_id = bulk_submissions.submission_id
-                             AND m.status IN ('pending', 'processing')))",
+                             AND m.status IN ('pending', 'processing')))
+                       AND NOT EXISTS (
+                           SELECT 1 FROM bulk_manifests m
+                           WHERE m.tenant_id = bulk_submissions.tenant_id
+                             AND m.submitter = bulk_submissions.submitter
+                             AND m.submission_id = bulk_submissions.submission_id
+                             AND m.index_pending)",
                     &[
                         &tenant.tenant_id().as_str(),
                         &id.submitter.as_str(),
@@ -4309,7 +4323,13 @@ impl PostgresBackend {
                                  WHERE m.tenant_id = bulk_submissions.tenant_id
                                    AND m.submitter = bulk_submissions.submitter
                                    AND m.submission_id = bulk_submissions.submission_id
-                                   AND m.status IN ('pending', 'processing'))))
+                                   AND m.status IN ('pending', 'processing')))
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM bulk_manifests m
+                                 WHERE m.tenant_id = bulk_submissions.tenant_id
+                                   AND m.submitter = bulk_submissions.submitter
+                                   AND m.submission_id = bulk_submissions.submission_id
+                                   AND m.index_pending))
                             OR status = 'purging')
                      FOR UPDATE SKIP LOCKED
                  ),

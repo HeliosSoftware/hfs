@@ -3445,6 +3445,15 @@ impl SubmitWorkerStorage for MongoBackend {
             )
             .await
             .map_err(|e| internal_error(format!("list active manifests: {e}")))?;
+        // Nor any, aborted or not, that still owes a search-index rebuild: its
+        // manifests are the only record of that (#4342). Read through the
+        // partial `idx_bulk_manifests_index_pending`.
+        let owing_ids = self
+            .manifests()
+            .await?
+            .distinct("submission_id", doc! { "index_pending": true })
+            .await
+            .map_err(|e| internal_error(format!("list manifests awaiting reindex: {e}")))?;
         let options = FindOptions::builder()
             .sort(doc! { "updated_at": 1_i32 })
             .limit(Some(limit as i64))
@@ -3454,6 +3463,7 @@ impl SubmitWorkerStorage for MongoBackend {
             .await?
             .find(doc! {
                 "updated_at": { "$lt": to_bson_time(cutoff) },
+                "submission_id": { "$nin": owing_ids },
                 "$or": [
                     { "status": SubmissionStatus::Aborted.to_string() },
                     { "status": { "$in": [
@@ -3511,14 +3521,18 @@ impl SubmitWorkerStorage for MongoBackend {
             return Ok(false);
         }
         // A complete submission whose manifest is still being ingested is live
-        // work. Aborted ones have no such manifest: the abort failed them.
+        // work. Aborted ones have no such manifest: the abort failed them. One
+        // that owes a search-index rebuild keeps either kind.
         let mut unfinished = submission_filter(tenant, id);
         unfinished.insert(
-            "status",
-            doc! { "$in": [
-                ManifestStatus::Pending.to_string(),
-                ManifestStatus::Processing.to_string(),
-            ] },
+            "$or",
+            vec![
+                doc! { "status": { "$in": [
+                    ManifestStatus::Pending.to_string(),
+                    ManifestStatus::Processing.to_string(),
+                ] } },
+                doc! { "index_pending": true },
+            ],
         );
         if self
             .manifests()

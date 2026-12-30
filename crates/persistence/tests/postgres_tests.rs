@@ -2631,6 +2631,18 @@ mod postgres_integration {
     }
 
     #[tokio::test]
+    async fn postgres_expired_submission_waits_for_its_owed_rebuild() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = create_backend().await;
+        for chunked in [false, true] {
+            super::resume_interrupted::assert_an_expired_submission_waits_for_its_rebuild(
+                &backend.clone().with_bulk_submit_chunked_purge(chunked),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn postgres_reindex_checkpoint_invalidated_while_counting_is_not_resumed() {
         let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
         let backend = Arc::new(create_backend().await);

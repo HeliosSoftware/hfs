@@ -6091,6 +6091,13 @@ async fn sqlite_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker(
 }
 
 #[tokio::test]
+async fn sqlite_expired_submission_waits_for_its_owed_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = create_file_backend(&dir);
+    resume_interrupted::assert_an_expired_submission_waits_for_its_rebuild(&backend).await;
+}
+
+#[tokio::test]
 async fn sqlite_reindex_checkpoint_invalidated_while_counting_is_not_resumed() {
     let dir = tempfile::tempdir().unwrap();
     let backend = Arc::new(create_file_backend(&dir));

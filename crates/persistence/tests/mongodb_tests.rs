@@ -23549,6 +23549,18 @@ async fn mongodb_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker
 }
 
 #[tokio::test]
+async fn mongodb_expired_submission_waits_for_its_owed_rebuild() {
+    let Some(backend) = create_backend("expired_pending").await else {
+        eprintln!(
+            "Skipping mongodb_expired_submission_waits_for_its_owed_rebuild \
+             (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    resume_interrupted::assert_an_expired_submission_waits_for_its_rebuild(&backend).await;
+}
+
+#[tokio::test]
 async fn mongodb_reindex_checkpoint_invalidated_while_counting_is_not_resumed() {
     let Some(backend) = create_backend("checkpoint_invalidated").await else {
         eprintln!(

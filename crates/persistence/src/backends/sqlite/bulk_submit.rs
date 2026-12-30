@@ -3526,6 +3526,8 @@ impl SubmitWorkerStorage for SqliteBackend {
         // so a submission with pending/processing work is never listed --
         // `complete` included: it only means no further manifests will come,
         // and the ones already registered can ingest for longer than the TTL.
+        // Nor is one, aborted or not, that still owes a search-index rebuild:
+        // its manifests are the only record of that (#4342).
         // Unknown statuses are excluded in SQL: one corrupt row would otherwise
         // fail the parse below and with it every sweep pass.
         let mut stmt = conn
@@ -3541,6 +3543,12 @@ impl SubmitWorkerStorage for SqliteBackend {
                                   AND m.submitter = s.submitter
                                   AND m.submission_id = s.submission_id
                                   AND m.status IN ('pending', 'processing'))))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM bulk_manifests m
+                       WHERE m.tenant_id = s.tenant_id
+                         AND m.submitter = s.submitter
+                         AND m.submission_id = s.submission_id
+                         AND m.index_pending = 1)
                  ORDER BY s.updated_at LIMIT ?2",
             )
             .map_err(|e| internal_error(format!("prepare expired: {e}")))?;
@@ -3586,7 +3594,8 @@ impl SubmitWorkerStorage for SqliteBackend {
         let tenant_id = tenant.tenant_id().as_str();
         let cutoff = cutoff.to_rfc3339();
         // Re-check under the write lock: still terminal, still old enough, and
-        // no manifest of a complete submission still being ingested.
+        // no manifest of a complete submission still being ingested or of any
+        // still owing its rebuild.
         let eligible: bool = tx
             .query_row(
                 "SELECT 1 FROM bulk_submissions
@@ -3597,7 +3606,13 @@ impl SubmitWorkerStorage for SqliteBackend {
                        WHERE m.tenant_id = bulk_submissions.tenant_id
                          AND m.submitter = bulk_submissions.submitter
                          AND m.submission_id = bulk_submissions.submission_id
-                         AND m.status IN ('pending', 'processing')))",
+                         AND m.status IN ('pending', 'processing')))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM bulk_manifests m
+                       WHERE m.tenant_id = bulk_submissions.tenant_id
+                         AND m.submitter = bulk_submissions.submitter
+                         AND m.submission_id = bulk_submissions.submission_id
+                         AND m.index_pending = 1)",
                 params![tenant_id, id.submitter, id.submission_id, cutoff],
                 |_| Ok(()),
             )

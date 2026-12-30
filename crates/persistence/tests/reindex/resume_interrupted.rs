@@ -481,6 +481,60 @@ pub async fn assert_interrupted_rebuild_resumes<B>(
     }
 }
 
+/// The retention sweep deletes a submission with its manifests, and with them
+/// the only record that a rebuild is owed (#4342).
+pub async fn assert_an_expired_submission_waits_for_its_rebuild<B>(backend: &B)
+where
+    B: StreamingBulkSubmitProvider + SubmitClaimStrategy + SubmitWorkerStorage,
+{
+    for aborted in [false, true] {
+        let tenant = tenant("expired-pending");
+        let manifest_id = seed(backend, &tenant).await;
+        let submission = owed(backend, &manifest_id).await.remove(0).submission;
+        if aborted {
+            backend
+                .abort_submission(&tenant, &submission, "test")
+                .await
+                .unwrap();
+        } else {
+            backend
+                .complete_submission(&tenant, &submission)
+                .await
+                .unwrap();
+        }
+        let later = Utc::now() + chrono::Duration::hours(1);
+        let listed = async || {
+            backend
+                .list_expired_submissions(later, Duration::ZERO, 10_000)
+                .await
+                .unwrap()
+                .iter()
+                .any(|expired| expired.id == submission)
+        };
+
+        assert!(!listed().await, "aborted: {aborted}");
+        assert!(
+            !backend
+                .purge_submission(&tenant, &submission, later)
+                .await
+                .unwrap()
+        );
+        assert_eq!(owed(backend, &manifest_id).await.len(), 1);
+
+        backend
+            .clear_manifest_index_pending(&tenant, &manifest_id)
+            .await
+            .unwrap();
+        assert!(listed().await, "aborted: {aborted}");
+        assert!(
+            backend
+                .purge_submission(&tenant, &submission, later)
+                .await
+                .unwrap()
+        );
+    }
+}
+
 /// Small manifests name their resources and keep no checkpoint, so what a stop
 /// repeats is the generation it interrupted: the manifests of the ones before it
 /// are finished, whatever is still queued (#4342).
