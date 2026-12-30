@@ -66,6 +66,10 @@ fn internal_error(message: String) -> StorageError {
     })
 }
 
+/// How many times a reindex page waits for the write lock, `busy_timeout` each,
+/// before it is given up on.
+const REINDEX_BEGIN_ATTEMPTS: u32 = 5;
+
 /// The per-resource errors for a reindex page whose `BEGIN` or `COMMIT`
 /// failed. Busy/locked means another writer held the lock past
 /// `busy_timeout`: nothing was written and an unchanged retry usually
@@ -5901,9 +5905,19 @@ impl SqliteBackend {
         // A `BEGIN` that waits out `busy_timeout` behind another writer has
         // written nothing; the page comes back retryable
         // ([`reindex_page_errors`]) instead of falling to the row-by-row
-        // path, which would only wait out the same lock a second time.
-        if let Err(e) = conn.execute("BEGIN IMMEDIATE", []) {
-            return reindex_page_errors("Failed to begin reindex batch", &e, resources.len());
+        // path. Each attempt waits its own `busy_timeout`; a page given up on is
+        // written only when the run ends, and stops its stream's checkpoint.
+        let mut attempt = 1;
+        while let Err(e) = conn.execute("BEGIN IMMEDIATE", []) {
+            if attempt == REINDEX_BEGIN_ATTEMPTS || !crate::error::is_sqlite_busy_or_locked(&e) {
+                return reindex_page_errors("Failed to begin reindex batch", &e, resources.len());
+            }
+            tracing::warn!(
+                attempt,
+                max_attempts = REINDEX_BEGIN_ATTEMPTS,
+                "reindex page: another writer holds the database; waiting again"
+            );
+            attempt += 1;
         }
         match self.write_reindex_page_fast(&conn, tenant_id, resources, prepared) {
             Ok(results) => results,
@@ -7795,7 +7809,7 @@ mod tests {
             &db_path,
             SqliteBackendConfig {
                 max_connections: 2,
-                busy_timeout_ms: 20,
+                busy_timeout_ms: 200,
                 ..Default::default()
             },
         )
@@ -7846,6 +7860,18 @@ mod tests {
                 other => panic!("a busy page must stay retryable, got {other:?}"),
             }
         }
+
+        // One that lets go within a few waits costs the page nothing.
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            writer.execute_batch("ROLLBACK;").unwrap();
+        });
+        let results = backend
+            .write_search_entries_page(&tenant, &page.resources)
+            .await;
+        release.join().unwrap();
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
 
         // Once the lock is free the same page goes through.
         let results = backend
