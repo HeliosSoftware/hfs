@@ -35,6 +35,7 @@ on:
     paths:
       - .github/workflows/windows-nightly.yml
       - .github/scripts/docker-free-tests.py
+      - .github/scripts/run-tests-in-batches.py
 
 permissions:
   contents: read
@@ -216,27 +217,16 @@ jobs:
           python .github/scripts/docker-free-tests.py --list
           python .github/scripts/docker-free-tests.py > "$RUNNER_TEMP/test-args.txt"
 
-      # Built and run as separate steps so each gets its own timing.
-      - name: Build tests
+      # In batches, deleting each batch's test executables before the next is
+      # built. All 440 at once need over 140 GB, and some windows-latest hosts
+      # start with only 145 GB free on D: (run 52466329959 filled it). The
+      # script prints the time and the free space per batch.
+      - name: Build and run tests
         run: |
-          set -euo pipefail
-          mapfile -t args < <(tr -d '\r' < "$RUNNER_TEMP/test-args.txt")
-          # Everything before `--` selects targets; the rest is for the harness.
-          sel=()
-          for a in "${args[@]}"; do [ "$a" = "--" ] && break; sel+=("$a"); done
-          start=$(date +%s)
-          cargo test --workspace --all-features --no-run "${sel[@]}"
-          echo "build: $(( ($(date +%s) - start) / 60 )) min"
+          python .github/scripts/run-tests-in-batches.py "$RUNNER_TEMP/test-args.txt" \
+            --batch-size 60 -- --workspace --all-features
 
-      - name: Run tests
-        run: |
-          set -euo pipefail
-          mapfile -t args < <(tr -d '\r' < "$RUNNER_TEMP/test-args.txt")
-          start=$(date +%s)
-          cargo test --workspace --all-features "${args[@]}"
-          echo "tests: $(( ($(date +%s) - start) / 60 )) min"
-
-      - name: Disk after build
+      - name: Disk after tests
         if: always()
         shell: pwsh
         run: |
