@@ -149,7 +149,8 @@ pub use reindex::{
     ReindexableStorage, ResourcePage, ResourceRef, SkippedResource, auto_reindex_streams,
 };
 pub use reindex_checkpoint::{
-    CheckpointProgress, CheckpointScope, CheckpointWalk, ReindexCheckpoint, StreamCheckpoint,
+    CheckpointProgress, CheckpointScope, CheckpointWalk, IndexState, ReindexCheckpoint,
+    StreamCheckpoint,
 };
 pub use seeder::{
     SeedOutcome, seed_spec_compartment_definitions, seed_spec_search_parameters,

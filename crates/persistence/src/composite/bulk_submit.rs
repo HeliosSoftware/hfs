@@ -1050,11 +1050,12 @@ impl SubmitWorkerStorage for CompositeSubmitJobs {
         lease: &ManifestLease,
         files: &[SubmitFileRecord],
         terminal: ManifestPublicationStatus,
+        index_pending: Option<&[String]>,
     ) -> Result<ManifestPublicationResult, LeaseError> {
         // The worker calls `sync_ingested` itself, as an explicit step before
         // the receipt is built (#1007) — nothing left to do here but delegate.
         self.primary
-            .publish_manifest_artifacts(lease, files, terminal)
+            .publish_manifest_artifacts(lease, files, terminal, index_pending)
             .await
     }
 
@@ -1264,9 +1265,10 @@ impl SubmitWorkerStorage for CompositeSubmitJobs {
         &self,
         tenant: &TenantContext,
         checkpoint: &ReindexCheckpoint,
+        continues: Option<&str>,
     ) -> StorageResult<bool> {
         self.primary
-            .begin_reindex_checkpoint(tenant, checkpoint)
+            .begin_reindex_checkpoint(tenant, checkpoint, continues)
             .await
     }
 
@@ -2591,5 +2593,17 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        // #4342: the worker has the publication write it.
+        jobs.publish_manifest_artifacts(
+            &lease,
+            &[],
+            ManifestPublicationStatus::Completed,
+            Some(&[]),
+        )
+        .await
+        .unwrap();
+        let direct = sqlite.list_manifests_awaiting_reindex(10).await.unwrap();
+        assert_eq!(direct.len(), 1, "the publication reaches it too");
     }
 }

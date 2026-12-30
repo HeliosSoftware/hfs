@@ -2568,23 +2568,7 @@ impl SubmitWorkerStorage for SqliteBackend {
             move |conn: &rusqlite::Connection| {
                 let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
                     .or_query_error("mark index pending begin")?;
-                tx.execute(
-                    "UPDATE bulk_manifests SET index_pending = 1
-                     WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
-                       AND manifest_id = ?4",
-                    params![
-                        tenant_id,
-                        submission.submitter,
-                        submission.submission_id,
-                        manifest_id,
-                    ],
-                )
-                .or_query_error("mark index pending")?;
-                if read_reindex_checkpoint(&tx, &tenant_id)?
-                    .is_some_and(|checkpoint| checkpoint.names_manifest(&manifest_id))
-                {
-                    delete_reindex_checkpoint(&tx, &tenant_id)?;
-                }
+                mark_index_pending_in_tx(&tx, &tenant_id, &submission, &manifest_id)?;
                 tx.commit().or_query_error("mark index pending commit")
             }
         })
@@ -2644,11 +2628,13 @@ impl SubmitWorkerStorage for SqliteBackend {
         &self,
         tenant: &TenantContext,
         checkpoint: &ReindexCheckpoint,
+        continues: Option<&str>,
     ) -> StorageResult<bool> {
         let tenant_id = tenant.tenant_id().as_str().to_string();
         let run_id = checkpoint.run_id.clone();
         let scope = checkpoint.encode_scope()?;
         let progress = ReindexCheckpoint::encode_progress(&checkpoint.progress)?;
+        let continues = continues.map(str::to_string);
         retry_bookkeeping_on_busy_async(
             self,
             "begin reindex checkpoint",
@@ -2658,7 +2644,19 @@ impl SubmitWorkerStorage for SqliteBackend {
                 let run_id = run_id.clone();
                 let scope = scope.clone();
                 let progress = progress.clone();
+                let continues = continues.clone();
                 move |conn: &rusqlite::Connection| {
+                    if let Some(previous) = continues {
+                        let taken = conn
+                            .execute(
+                                "UPDATE search_reindex_checkpoints
+                                 SET run_id = ?2, scope = ?3, progress = ?4
+                                 WHERE tenant_id = ?1 AND run_id = ?5",
+                                params![tenant_id, run_id, scope, progress, previous],
+                            )
+                            .or_query_error("take reindex checkpoint over")?;
+                        return Ok(taken == 1);
+                    }
                     conn.execute(
                         "INSERT INTO search_reindex_checkpoints
                              (tenant_id, run_id, scope, progress)
@@ -3323,8 +3321,10 @@ impl SubmitWorkerStorage for SqliteBackend {
         lease: &ManifestLease,
         files: &[SubmitFileRecord],
         terminal: ManifestPublicationStatus,
+        index_pending: Option<&[String]>,
     ) -> Result<ManifestPublicationResult, LeaseError> {
-        SqliteBackend::publish_manifest_artifacts(self, lease, files, terminal).await
+        self.publish_index_pending(lease, files, terminal, index_pending)
+            .await
     }
 
     async fn checkpoint_after_file(&self) {
@@ -3893,12 +3893,25 @@ impl SqliteBackend {
     /// The entire attempt—state selection, staged-row replacement, and
     /// terminal fencing update—runs in one immediate transaction. A
     /// successful commit is the only point at which a new generation becomes
-    /// visible to future publication queries.
+    /// visible to future publication queries. The manifest owes no index rebuild.
     pub async fn publish_manifest_artifacts(
         &self,
         lease: &ManifestLease,
         files: &[SubmitFileRecord],
         terminal: ManifestPublicationStatus,
+    ) -> Result<ManifestPublicationResult, LeaseError> {
+        self.publish_index_pending(lease, files, terminal, None)
+            .await
+    }
+
+    /// [`Self::publish_manifest_artifacts`], recording in the same transaction
+    /// the index rebuild the manifest owes, if any.
+    pub(crate) async fn publish_index_pending(
+        &self,
+        lease: &ManifestLease,
+        files: &[SubmitFileRecord],
+        terminal: ManifestPublicationStatus,
+        index_pending: Option<&[String]>,
     ) -> Result<ManifestPublicationResult, LeaseError> {
         let canonical = canonical_publication_files(files).map_err(LeaseError::Storage)?;
         let outcome = retry_bookkeeping_on_busy(
@@ -3916,6 +3929,14 @@ impl SqliteBackend {
                 else {
                     return Ok(None);
                 };
+                if index_pending.is_some() && outcome == ManifestPublicationResult::Published {
+                    mark_index_pending_in_tx(
+                        &tx,
+                        lease.tenant.tenant_id().as_str(),
+                        &lease.submission_id,
+                        &lease.manifest_id,
+                    )?;
+                }
                 tx.commit()
                     .map_err(|e| {
                         StorageError::Backend(classify_sqlite_error("commit publication", e))
@@ -4242,6 +4263,34 @@ fn publication_row_from_parts(
         byte_count: record.byte_count,
         count_severity: record.count_severity,
     })
+}
+
+/// Sets the #1125 marker of a manifest and drops a rebuild checkpoint that
+/// names it. The types are not stored: the listing derives them.
+fn mark_index_pending_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    tenant_id: &str,
+    submission: &SubmissionId,
+    manifest_id: &str,
+) -> StorageResult<()> {
+    tx.execute(
+        "UPDATE bulk_manifests SET index_pending = 1
+         WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
+           AND manifest_id = ?4",
+        params![
+            tenant_id,
+            submission.submitter,
+            submission.submission_id,
+            manifest_id,
+        ],
+    )
+    .or_query_error("mark index pending")?;
+    if read_reindex_checkpoint(tx, tenant_id)?
+        .is_some_and(|checkpoint| checkpoint.names_manifest(manifest_id))
+    {
+        delete_reindex_checkpoint(tx, tenant_id)?;
+    }
+    Ok(())
 }
 
 /// Returns `None` for lease loss and `Some` for a committed publication. All
@@ -6841,7 +6890,7 @@ mod tests {
         let mut stored = checkpoint("run-1", "m-1");
         assert!(
             backend
-                .begin_reindex_checkpoint(&tenant, &stored)
+                .begin_reindex_checkpoint(&tenant, &stored, None)
                 .await
                 .unwrap()
         );
@@ -6861,7 +6910,7 @@ mod tests {
         // Another run takes it over.
         let taken = checkpoint("run-2", "m-1");
         backend
-            .begin_reindex_checkpoint(&tenant, &taken)
+            .begin_reindex_checkpoint(&tenant, &taken, None)
             .await
             .unwrap();
         assert!(
@@ -6904,7 +6953,7 @@ mod tests {
 
         for (named, kept) in [("another-manifest", true), (&*lease.manifest_id, false)] {
             backend
-                .begin_reindex_checkpoint(&tenant, &checkpoint("run", named))
+                .begin_reindex_checkpoint(&tenant, &checkpoint("run", named), None)
                 .await
                 .unwrap();
             backend
@@ -6917,7 +6966,7 @@ mod tests {
 
         for owner in [&tenant, &other] {
             backend
-                .begin_reindex_checkpoint(owner, &checkpoint("run", "m"))
+                .begin_reindex_checkpoint(owner, &checkpoint("run", "m"), None)
                 .await
                 .unwrap();
         }

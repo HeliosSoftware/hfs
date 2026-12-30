@@ -874,9 +874,10 @@ impl SubmitWorkerStorage for IndexingSubmitJobs {
         lease: &ManifestLease,
         files: &[SubmitFileRecord],
         terminal: ManifestPublicationStatus,
+        index_pending: Option<&[String]>,
     ) -> Result<ManifestPublicationResult, LeaseError> {
         self.inner
-            .publish_manifest_artifacts(lease, files, terminal)
+            .publish_manifest_artifacts(lease, files, terminal, index_pending)
             .await
     }
 
@@ -954,9 +955,10 @@ impl SubmitWorkerStorage for IndexingSubmitJobs {
         &self,
         tenant: &TenantContext,
         checkpoint: &ReindexCheckpoint,
+        continues: Option<&str>,
     ) -> StorageResult<bool> {
         self.inner
-            .begin_reindex_checkpoint(tenant, checkpoint)
+            .begin_reindex_checkpoint(tenant, checkpoint, continues)
             .await
     }
 
@@ -1314,6 +1316,19 @@ mod tests {
                 .is_empty(),
             "clearing through the wrapper cleared the inner store's marker"
         );
+
+        // #4342: the worker has the publication write it.
+        h.jobs
+            .publish_manifest_artifacts(
+                &h.lease,
+                &[],
+                ManifestPublicationStatus::Completed,
+                Some(&[]),
+            )
+            .await
+            .unwrap();
+        let direct = h.sqlite.list_manifests_awaiting_reindex(16).await.unwrap();
+        assert_eq!(direct.len(), 1, "the publication reaches it too");
     }
 
     /// #4342: the rebuild checkpoint is the inner store's, so every checkpoint call

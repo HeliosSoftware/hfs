@@ -74,7 +74,7 @@ use crate::tenant::{TenantContext, TenantId, TenantPermissions};
 
 use super::MongoBackend;
 use super::bulk_ingest::BatchOutcome;
-use super::retry::{BULK_INGEST_RETRY, or_exhausted, retry_transient, retry_transient_with};
+use super::retry::{BULK_INGEST_RETRY, SETTINGS_RETRY, or_exhausted, retry_transient_with};
 use crate::perf::{self, Phase};
 use crate::search::reindex_checkpoint::{CheckpointProgress, ReindexCheckpoint};
 
@@ -359,6 +359,35 @@ fn fenced_filter(lease: &ManifestLease) -> Document {
     filter
 }
 
+/// What says that a manifest owes a search-index rebuild of `resource_types`.
+fn index_pending_fields(resource_types: &[String]) -> Document {
+    doc! { "index_pending": true, "index_pending_types": resource_types }
+}
+
+/// The update that makes a manifest `completed`.
+fn completed_fields() -> Document {
+    doc! {
+        "status": ManifestStatus::Completed.to_string(),
+        "worker_id": null,
+        "lease_expiry": null,
+        // Nothing fetches for a finished manifest (GHSA-g93p-8hm6-4f25).
+        "file_request_headers": null,
+        "file_encryption_key": null,
+    }
+}
+
+/// The update that makes a manifest `failed`.
+fn failed_fields(error_message: &str) -> Document {
+    doc! {
+        "status": ManifestStatus::Failed.to_string(),
+        "error_message": error_message,
+        "worker_id": null,
+        "lease_expiry": null,
+        "file_request_headers": null,
+        "file_encryption_key": null,
+    }
+}
+
 /// Selects the tenant's rebuild checkpoint. The compound `_id` is built only
 /// here.
 fn checkpoint_filter(tenant_id: &str) -> Document {
@@ -393,6 +422,38 @@ fn checkpoint_document(tenant_id: &str, checkpoint: &ReindexCheckpoint) -> Stora
             .collect::<Vec<_>>(),
     );
     Ok(document)
+}
+
+/// Runs a command on the checkpoints under the settings store's retry policy.
+async fn retry_checkpoint<T, F, Fut>(op: F) -> mongodb::error::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = mongodb::error::Result<T>>,
+{
+    retry_transient_with(&SETTINGS_RETRY, None, REINDEX_CHECKPOINTS_COLLECTION, op)
+        .await
+        .result
+}
+
+/// Turns a refusal for lack of privileges into `refused`. Under a role that
+/// lists HFS's collections and predates this one no checkpoint can be stored,
+/// so there is none to read or delete, and recording the marker, a purge or a
+/// `clearOnly` run must not fail because of it.
+fn unless_refused<T>(result: mongodb::error::Result<T>, refused: T) -> mongodb::error::Result<T> {
+    match result {
+        // 13 is `Unauthorized`; Atlas answers 8000.
+        Err(error)
+            if matches!(error.kind.as_ref(), mongodb::error::ErrorKind::Command(command)
+                if matches!(command.code, 13 | 8000)) =>
+        {
+            tracing::warn!(
+                error = %error,
+                "the database role needs find, insert, update and remove on {REINDEX_CHECKPOINTS_COLLECTION}; without them an interrupted search index rebuild starts over"
+            );
+            Ok(refused)
+        }
+        other => other,
+    }
 }
 
 /// Reads back [`checkpoint_document`]. `None` when this build cannot read it.
@@ -763,12 +824,21 @@ impl MongoBackend {
         Ok(())
     }
 
+    /// Deletes the tenant's rebuild checkpoint if it covers the leased manifest,
+    /// whose resources may have been rewritten behind its cursor.
+    async fn discard_reindex_checkpoint_naming(&self, lease: &ManifestLease) -> StorageResult<()> {
+        let mut filter = checkpoint_filter(lease.tenant.tenant_id().as_str());
+        filter.insert("manifest_ids", lease.manifest_id.as_str());
+        self.delete_reindex_checkpoint(filter).await?;
+        Ok(())
+    }
+
     async fn delete_reindex_checkpoint(&self, filter: Document) -> StorageResult<u64> {
         let checkpoints = self.reindex_checkpoints().await?;
-        let deleted = retry_transient(|| async { checkpoints.delete_one(filter.clone()).await })
-            .await
-            .map_err(|e| internal_error(format!("delete reindex checkpoint: {e}")))?;
-        Ok(deleted.deleted_count)
+        let deleted =
+            retry_checkpoint(|| async { checkpoints.delete_one(filter.clone()).await }).await;
+        unless_refused(deleted.map(|result| result.deleted_count), 0)
+            .map_err(|e| internal_error(format!("delete reindex checkpoint: {e}")))
     }
 
     async fn entry_results(&self) -> StorageResult<Collection<Document>> {
@@ -2580,20 +2650,14 @@ impl SubmitWorkerStorage for MongoBackend {
         lease: &ManifestLease,
         resource_types: &[String],
     ) -> StorageResult<()> {
-        // The manifest's resources may have been rewritten behind the cursor
-        // of a rebuild that covers it. The checkpoint goes first: a stop in
-        // between must not leave the marker next to progress that skips them.
-        let mut stale = checkpoint_filter(lease.tenant.tenant_id().as_str());
-        stale.insert("manifest_ids", lease.manifest_id.as_str());
-        self.delete_reindex_checkpoint(stale).await?;
+        // The checkpoint goes first: a stop in between must not leave the marker
+        // next to progress that skips the manifest's resources.
+        self.discard_reindex_checkpoint_naming(lease).await?;
         self.manifests()
             .await?
             .update_one(
                 manifest_filter(&lease.tenant, &lease.submission_id, &lease.manifest_id),
-                doc! { "$set": {
-                    "index_pending": true,
-                    "index_pending_types": resource_types,
-                }},
+                doc! { "$set": index_pending_fields(resource_types) },
             )
             .await
             .map_err(|e| internal_error(format!("mark index pending: {e}")))?;
@@ -2677,8 +2741,9 @@ impl SubmitWorkerStorage for MongoBackend {
     ) -> StorageResult<Option<ReindexCheckpoint>> {
         let filter = checkpoint_filter(tenant.tenant_id().as_str());
         let checkpoints = self.reindex_checkpoints().await?;
-        let document = retry_transient(|| async { checkpoints.find_one(filter.clone()).await })
-            .await
+        let document =
+            retry_checkpoint(|| async { checkpoints.find_one(filter.clone()).await }).await;
+        let document = unless_refused(document, None)
             .map_err(|e| internal_error(format!("read reindex checkpoint: {e}")))?;
         Ok(document.as_ref().and_then(decode_checkpoint))
     }
@@ -2687,20 +2752,29 @@ impl SubmitWorkerStorage for MongoBackend {
         &self,
         tenant: &TenantContext,
         checkpoint: &ReindexCheckpoint,
+        continues: Option<&str>,
     ) -> StorageResult<bool> {
         let tenant_id = tenant.tenant_id().as_str();
-        let filter = checkpoint_filter(tenant_id);
+        let mut filter = checkpoint_filter(tenant_id);
+        if let Some(previous) = continues {
+            // Also this run's own id: a retry follows an attempt that may have
+            // landed.
+            filter.insert(
+                "run_id",
+                doc! { "$in": [previous, checkpoint.run_id.as_str()] },
+            );
+        }
         let document = checkpoint_document(tenant_id, checkpoint)?;
         let checkpoints = self.reindex_checkpoints().await?;
-        retry_transient(|| async {
+        let result = retry_checkpoint(|| async {
             checkpoints
                 .replace_one(filter.clone(), document.clone())
-                .upsert(true)
+                .upsert(continues.is_none())
                 .await
         })
         .await
         .map_err(|e| internal_error(format!("begin reindex checkpoint: {e}")))?;
-        Ok(true)
+        Ok(continues.is_none() || result.matched_count == 1)
     }
 
     /// Never an upsert: a tenant purge that ran under the rebuild must stay
@@ -2714,7 +2788,7 @@ impl SubmitWorkerStorage for MongoBackend {
         let filter = owned_checkpoint_filter(tenant.tenant_id().as_str(), run_id);
         let update = doc! { "$set": { "progress": ReindexCheckpoint::encode_progress(progress)? } };
         let checkpoints = self.reindex_checkpoints().await?;
-        let result = retry_transient(|| async {
+        let result = retry_checkpoint(|| async {
             checkpoints.update_one(filter.clone(), update.clone()).await
         })
         .await
@@ -3061,40 +3135,40 @@ impl SubmitWorkerStorage for MongoBackend {
     /// Publishes by canonical validation, then fenced per-row writes and the
     /// fenced terminal update. Mongo provides no atomic full-set publication;
     /// this intentionally preserves the existing non-atomic backend behavior.
+    /// The rebuild marker is on the manifest, so the terminal update writes it.
     async fn publish_manifest_artifacts(
         &self,
         lease: &ManifestLease,
         files: &[SubmitFileRecord],
         terminal: ManifestPublicationStatus,
+        index_pending: Option<&[String]>,
     ) -> Result<ManifestPublicationResult, LeaseError> {
         let canonical = canonical_publication_files(files).map_err(LeaseError::Storage)?;
         for file in &canonical {
             self.record_submit_file(lease, file).await?;
         }
-        match terminal {
-            ManifestPublicationStatus::Completed => self.finish_manifest(lease).await?,
-            ManifestPublicationStatus::Failed { error_message } => {
-                self.fail_manifest(lease, &error_message).await?
-            }
+        let mut fields = match terminal {
+            ManifestPublicationStatus::Completed => completed_fields(),
+            ManifestPublicationStatus::Failed { error_message } => failed_fields(&error_message),
+        };
+        if let Some(resource_types) = index_pending {
+            // First, as in `mark_manifest_index_pending`. If the lease turns out
+            // to be lost, only progress is.
+            self.discard_reindex_checkpoint_naming(lease)
+                .await
+                .map_err(LeaseError::Storage)?;
+            fields.extend(index_pending_fields(resource_types));
         }
+        self.fenced_update_while_processing(lease, doc! { "$set": fields })
+            .await?;
         Ok(ManifestPublicationResult::Published)
     }
 
     async fn finish_manifest(&self, lease: &ManifestLease) -> Result<(), LeaseError> {
         // Guarded on `processing` so a worker finishing just after an abort
         // cannot rewrite the abort's `failed` verdict back to `completed` (#968).
-        self.fenced_update_while_processing(
-            lease,
-            doc! { "$set": {
-                "status": ManifestStatus::Completed.to_string(),
-                "worker_id": null,
-                "lease_expiry": null,
-                // Nothing fetches for a finished manifest (GHSA-g93p-8hm6-4f25).
-                "file_request_headers": null,
-                "file_encryption_key": null,
-            }},
-        )
-        .await
+        self.fenced_update_while_processing(lease, doc! { "$set": completed_fields() })
+            .await
     }
 
     async fn fail_manifest(
@@ -3103,18 +3177,8 @@ impl SubmitWorkerStorage for MongoBackend {
         error_message: &str,
     ) -> Result<(), LeaseError> {
         // Same `processing` guard as `finish_manifest` (#968).
-        self.fenced_update_while_processing(
-            lease,
-            doc! { "$set": {
-                "status": ManifestStatus::Failed.to_string(),
-                "error_message": error_message,
-                "worker_id": null,
-                "lease_expiry": null,
-                "file_request_headers": null,
-                "file_encryption_key": null,
-            }},
-        )
-        .await
+        self.fenced_update_while_processing(lease, doc! { "$set": failed_fields(error_message) })
+            .await
     }
 
     async fn set_manifest_fetch_params(
@@ -4057,7 +4121,7 @@ mod reindex_checkpoint_tests {
         for (tenant, run) in [(&a, "run-1"), (&b, "run-b"), (&a, "run-2")] {
             assert!(
                 backend
-                    .begin_reindex_checkpoint(tenant, &checkpoint(run, &["m-1"]))
+                    .begin_reindex_checkpoint(tenant, &checkpoint(run, &["m-1"]), None)
                     .await
                     .unwrap()
             );
@@ -4112,11 +4176,14 @@ mod reindex_checkpoint_tests {
         let named = checkpoint("run", &["other", manifest.as_str()]);
         let unnamed = checkpoint("run", &["other"]);
         let types = ["Patient".to_string()];
-        backend.begin_reindex_checkpoint(&b, &named).await.unwrap();
+        backend
+            .begin_reindex_checkpoint(&b, &named, None)
+            .await
+            .unwrap();
 
         // Marking a manifest takes only the checkpoint that names it.
         backend
-            .begin_reindex_checkpoint(&a, &unnamed)
+            .begin_reindex_checkpoint(&a, &unnamed, None)
             .await
             .unwrap();
         backend
@@ -4124,7 +4191,10 @@ mod reindex_checkpoint_tests {
             .await
             .unwrap();
         assert!(owner(&backend, &a).await.is_some());
-        backend.begin_reindex_checkpoint(&a, &named).await.unwrap();
+        backend
+            .begin_reindex_checkpoint(&a, &named, None)
+            .await
+            .unwrap();
         backend
             .mark_manifest_index_pending(&lease, &types)
             .await
@@ -4132,14 +4202,20 @@ mod reindex_checkpoint_tests {
         assert_eq!(owner(&backend, &a).await, None);
 
         // `a` owes a rebuild and `b` does not.
-        backend.begin_reindex_checkpoint(&a, &named).await.unwrap();
+        backend
+            .begin_reindex_checkpoint(&a, &named, None)
+            .await
+            .unwrap();
         assert_eq!(
             backend.clear_orphaned_reindex_checkpoints().await.unwrap(),
             1
         );
         assert!(owner(&backend, &a).await.is_some());
         assert_eq!(owner(&backend, &b).await, None);
-        backend.begin_reindex_checkpoint(&b, &named).await.unwrap();
+        backend
+            .begin_reindex_checkpoint(&b, &named, None)
+            .await
+            .unwrap();
 
         backend
             .clear_search_index_for_types(&a, Some(&[]))
@@ -4152,11 +4228,17 @@ mod reindex_checkpoint_tests {
             .unwrap();
         assert_eq!(owner(&backend, &a).await, None);
 
-        backend.begin_reindex_checkpoint(&a, &named).await.unwrap();
+        backend
+            .begin_reindex_checkpoint(&a, &named, None)
+            .await
+            .unwrap();
         backend.purge_all(&a, "Patient").await.unwrap();
         assert_eq!(owner(&backend, &a).await, None);
 
-        backend.begin_reindex_checkpoint(&a, &named).await.unwrap();
+        backend
+            .begin_reindex_checkpoint(&a, &named, None)
+            .await
+            .unwrap();
         backend.purge_tenant_data("a").await.unwrap();
         assert_eq!(owner(&backend, &a).await, None);
         assert!(owner(&backend, &b).await.is_some());

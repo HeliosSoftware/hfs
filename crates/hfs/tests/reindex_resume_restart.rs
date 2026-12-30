@@ -368,7 +368,7 @@ async fn a_killed_server_resumes_its_index_rebuild_and_never_repeats_a_finished_
     }
     assert!(
         store
-            .begin_reindex_checkpoint(&tenant, &finished)
+            .begin_reindex_checkpoint(&tenant, &finished, None)
             .await
             .expect("put the checkpoint back")
     );

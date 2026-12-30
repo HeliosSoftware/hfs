@@ -3003,29 +3003,7 @@ impl SubmitWorkerStorage for PostgresBackend {
             .transaction()
             .await
             .map_err(|e| internal_error(format!("begin mark index pending: {e}")))?;
-        tx.execute(
-            "UPDATE bulk_manifests SET index_pending = TRUE, index_pending_types = $5
-                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
-                   AND manifest_id = $4",
-            &[
-                &lease.tenant.tenant_id().as_str(),
-                &lease.submission_id.submitter,
-                &lease.submission_id.submission_id,
-                &lease.manifest_id,
-                &resource_types,
-            ],
-        )
-        .await
-        .map_err(|e| internal_error(format!("mark index pending: {e}")))?;
-        // A scope without a manifest list is one this build cannot judge, so it
-        // goes too.
-        tx.execute(
-            "DELETE FROM search_reindex_checkpoints
-             WHERE tenant_id = $1 AND COALESCE(scope -> 'manifest_ids' ? $2, TRUE)",
-            &[&lease.tenant.tenant_id().as_str(), &lease.manifest_id],
-        )
-        .await
-        .map_err(|e| internal_error(format!("invalidate reindex checkpoint: {e}")))?;
+        mark_index_pending_in_tx(&tx, lease, resource_types).await?;
         tx.commit()
             .await
             .map_err(|e| internal_error(format!("commit mark index pending: {e}")))?;
@@ -3110,10 +3088,29 @@ impl SubmitWorkerStorage for PostgresBackend {
         &self,
         tenant: &TenantContext,
         checkpoint: &ReindexCheckpoint,
+        continues: Option<&str>,
     ) -> StorageResult<bool> {
         let scope = serde_json::to_value(&checkpoint.scope)?;
         let progress = ReindexCheckpoint::encode_progress(&checkpoint.progress)?;
         let client = self.get_client().await?;
+        if let Some(previous) = continues {
+            let taken = client
+                .execute(
+                    "UPDATE search_reindex_checkpoints
+                     SET run_id = $2, scope = $3, progress = $4, updated_at = NOW()
+                     WHERE tenant_id = $1 AND run_id = $5",
+                    &[
+                        &tenant.tenant_id().as_str(),
+                        &checkpoint.run_id,
+                        &scope,
+                        &progress,
+                        &previous,
+                    ],
+                )
+                .await
+                .map_err(|e| internal_error(format!("take reindex checkpoint over: {e}")))?;
+            return Ok(taken == 1);
+        }
         client
             .execute(
                 "INSERT INTO search_reindex_checkpoints (tenant_id, run_id, scope, progress)
@@ -3547,8 +3544,10 @@ impl SubmitWorkerStorage for PostgresBackend {
         lease: &ManifestLease,
         files: &[SubmitFileRecord],
         terminal: ManifestPublicationStatus,
+        index_pending: Option<&[String]>,
     ) -> Result<ManifestPublicationResult, LeaseError> {
-        PostgresBackend::publish_manifest_artifacts(self, lease, files, terminal).await
+        self.publish_index_pending(lease, files, terminal, index_pending)
+            .await
     }
 
     async fn finish_manifest(&self, lease: &ManifestLease) -> Result<(), LeaseError> {
@@ -4825,12 +4824,26 @@ impl PostgresBackend {
     ///
     /// State selection, staged-row replacement, and the terminal fencing update
     /// all run on one locked manifest row. A successful commit is the only point
-    /// at which the generation becomes visible to publication queries.
+    /// at which the generation becomes visible to publication queries. The
+    /// manifest owes no index rebuild.
     pub async fn publish_manifest_artifacts(
         &self,
         lease: &ManifestLease,
         files: &[SubmitFileRecord],
         terminal: ManifestPublicationStatus,
+    ) -> Result<ManifestPublicationResult, LeaseError> {
+        self.publish_index_pending(lease, files, terminal, None)
+            .await
+    }
+
+    /// [`Self::publish_manifest_artifacts`], recording in the same transaction
+    /// the index rebuild the manifest owes, if any.
+    async fn publish_index_pending(
+        &self,
+        lease: &ManifestLease,
+        files: &[SubmitFileRecord],
+        terminal: ManifestPublicationStatus,
+        index_pending: Option<&[String]>,
     ) -> Result<ManifestPublicationResult, LeaseError> {
         let canonical = canonical_publication_files(files).map_err(LeaseError::Storage)?;
         let mut client = self.get_client().await.map_err(LeaseError::Storage)?;
@@ -4843,6 +4856,11 @@ impl PostgresBackend {
         else {
             return Err(lease_lost(lease));
         };
+        if let Some(resource_types) = index_pending
+            && outcome == ManifestPublicationResult::Published
+        {
+            mark_index_pending_in_tx(&tx, lease, resource_types).await?;
+        }
         tx.commit()
             .await
             .map_err(|e| LeaseError::Storage(internal_error(format!("commit publication: {e}"))))?;
@@ -5121,6 +5139,39 @@ fn publication_row_from_parts(
         byte_count: record.byte_count,
         count_severity: record.count_severity,
     })
+}
+
+/// Sets the #1125 marker of a manifest and drops a rebuild checkpoint that
+/// names it.
+async fn mark_index_pending_in_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    lease: &ManifestLease,
+    resource_types: &[String],
+) -> StorageResult<()> {
+    tx.execute(
+        "UPDATE bulk_manifests SET index_pending = TRUE, index_pending_types = $5
+             WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+               AND manifest_id = $4",
+        &[
+            &lease.tenant.tenant_id().as_str(),
+            &lease.submission_id.submitter,
+            &lease.submission_id.submission_id,
+            &lease.manifest_id,
+            &resource_types,
+        ],
+    )
+    .await
+    .map_err(|e| internal_error(format!("mark index pending: {e}")))?;
+    // A scope without a manifest list is one this build cannot judge, so it
+    // goes too.
+    tx.execute(
+        "DELETE FROM search_reindex_checkpoints
+         WHERE tenant_id = $1 AND COALESCE(scope -> 'manifest_ids' ? $2, TRUE)",
+        &[&lease.tenant.tenant_id().as_str(), &lease.manifest_id],
+    )
+    .await
+    .map_err(|e| internal_error(format!("invalidate reindex checkpoint: {e}")))?;
+    Ok(())
 }
 
 /// Returns `None` for lease loss and `Some` for a committed publication. All

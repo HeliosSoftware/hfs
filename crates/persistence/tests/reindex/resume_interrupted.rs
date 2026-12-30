@@ -33,12 +33,16 @@ const PATIENTS: usize = 8;
 const PAGE: u32 = 2;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The cursors a source was read with, and the read it never answers.
+/// The cursors a source was read with, the read it never answers, and what
+/// happens in the store while the source is counted.
 #[derive(Default)]
 struct Reads {
     cursors: Mutex<Vec<Option<String>>>,
     hang_on: Option<usize>,
+    /// The rebuild has no time floor, so it walks its types whole.
+    no_floor: bool,
     hung: tokio::sync::Notify,
+    during_count: tokio::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
 
 impl Reads {
@@ -74,6 +78,9 @@ impl ReindexSource for TrackedSource {
     }
 
     async fn count_resources(&self, tenant: &TenantContext, t: &str) -> StorageResult<u64> {
+        if let Some(event) = self.reads.during_count.lock().await.take() {
+            event.await;
+        }
         self.inner.count_resources(tenant, t).await
     }
 
@@ -131,6 +138,21 @@ struct LostClear<B> {
     finished: tokio::sync::Notify,
 }
 
+impl<B> LostClear<B> {
+    fn over(store: &Arc<B>) -> Arc<Self> {
+        Arc::new(Self {
+            store: store.clone(),
+            finished: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn await_finished(&self) {
+        tokio::time::timeout(TIMEOUT, self.finished.notified())
+            .await
+            .expect("the server finishes the rebuild");
+    }
+}
+
 #[async_trait::async_trait]
 impl<B: SubmitWorkerStorage> DeferredReindexLedger for LostClear<B> {
     async fn rebuild_finished(&self, _tenant: &TenantContext, _manifest_id: &str) -> bool {
@@ -149,9 +171,10 @@ impl<B: SubmitWorkerStorage> DeferredReindexLedger for LostClear<B> {
         &self,
         tenant: &TenantContext,
         checkpoint: &ReindexCheckpoint,
+        continues: Option<&str>,
     ) -> StorageResult<bool> {
         self.store
-            .begin_reindex_checkpoint(tenant, checkpoint)
+            .begin_reindex_checkpoint(tenant, checkpoint, continues)
             .await
     }
 
@@ -167,7 +190,7 @@ impl<B: SubmitWorkerStorage> DeferredReindexLedger for LostClear<B> {
     }
 }
 
-fn tenant(prefix: &str) -> TenantContext {
+pub fn tenant(prefix: &str) -> TenantContext {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     TenantContext::new(
         TenantId::new(format!("{prefix}-{suffix}")),
@@ -203,6 +226,14 @@ async fn seed<B>(backend: &B, tenant: &TenantContext) -> String
 where
     B: StreamingBulkSubmitProvider + SubmitClaimStrategy + SubmitWorkerStorage,
 {
+    seed_ids(backend, tenant, "p").await
+}
+
+/// [`seed`] with resource ids that start with `prefix`.
+async fn seed_ids<B>(backend: &B, tenant: &TenantContext, prefix: &str) -> String
+where
+    B: StreamingBulkSubmitProvider + SubmitClaimStrategy + SubmitWorkerStorage,
+{
     let submission = SubmissionId::generate("resume-interrupted");
     backend
         .create_submission(tenant, &submission, None)
@@ -221,7 +252,9 @@ where
     let lease = claim(backend, &manifest_id).await;
     let lines: String = (0..PATIENTS)
         .map(|i| {
-            format!("{{\"resourceType\":\"Patient\",\"id\":\"p{i}\",\"gender\":\"female\"}}\n")
+            format!(
+                "{{\"resourceType\":\"Patient\",\"id\":\"{prefix}{i}\",\"gender\":\"female\"}}\n"
+            )
         })
         .collect();
     let ingested = backend
@@ -271,14 +304,15 @@ async fn owed<B: SubmitWorkerStorage>(backend: &B, manifest_id: &str) -> Vec<Pen
     pending
 }
 
-/// What a starting server does with the rebuild `manifest_id` owes, on an
-/// operation of its own that reads through `reads`.
+/// What a starting server does with the rebuilds `manifest_ids` owe, on an
+/// operation of its own that reads through `reads` and writes to `writers`.
 async fn start_server<B>(
     backend: &Arc<B>,
     registries: &Arc<TenantSearchRegistries>,
+    writers: &[Arc<dyn ReindexTarget>],
     ledger: Arc<dyn DeferredReindexLedger>,
     reads: &Arc<Reads>,
-    manifest_id: &str,
+    manifest_ids: &[&str],
 ) where
     B: StreamingBulkSubmitProvider + SubmitWorkerStorage + ReindexSource + ReindexTarget + 'static,
 {
@@ -288,16 +322,19 @@ async fn start_server<B>(
     });
     let operation = Arc::new(ReindexOperation::with_parts(
         source,
-        vec![backend.clone()],
+        writers.to_vec(),
         registries.clone(),
     ));
     let hook = ReindexOnFinish::new(operation)
         .with_batch_size(PAGE)
         .with_ledger(ledger);
     backend.clear_orphaned_reindex_checkpoints().await.unwrap();
-    let pending =
-        order_pending_reindexes(backend.as_ref(), owed(&**backend, manifest_id).await).await;
-    assert_eq!(pending.len(), 1, "the rebuild is still owed");
+    let mut pending = Vec::new();
+    for manifest_id in manifest_ids {
+        pending.extend(owed(&**backend, manifest_id).await);
+    }
+    assert_eq!(pending.len(), manifest_ids.len(), "still owed");
+    let pending = order_pending_reindexes(backend.as_ref(), pending).await;
     for manifest in pending {
         fire_deferred_reindex(
             backend.as_ref(),
@@ -306,7 +343,7 @@ async fn start_server<B>(
             &manifest.submission,
             &manifest.manifest_id,
             manifest.resource_types,
-            manifest.added_at,
+            manifest.added_at.filter(|_| !reads.no_floor),
             DeferredReindexScoping {
                 since_margin: Duration::from_secs(60),
                 // By type and time, as a manifest too large to list its ids.
@@ -339,7 +376,8 @@ async fn wait_settled<B: SubmitWorkerStorage>(
 }
 
 /// A server that stops in the middle of a rebuild leaves part of the index and
-/// a checkpoint; the next one reads on from it and completes the index.
+/// a checkpoint; the next one reads on from it and completes the index, whether
+/// the rebuild has a time floor or walks the type whole.
 pub async fn assert_interrupted_rebuild_resumes<B>(
     backend: Arc<B>,
     registries: Arc<TenantSearchRegistries>,
@@ -352,49 +390,126 @@ pub async fn assert_interrupted_rebuild_resumes<B>(
         + ReindexTarget
         + 'static,
 {
-    let tenant = tenant("resume-interrupted");
-    let manifest_id = seed(&*backend, &tenant).await;
-    assert_eq!(found(&*backend, &tenant).await, 0, "indexing was deferred");
+    let writers: [Arc<dyn ReindexTarget>; 1] = [backend.clone()];
+    for no_floor in [false, true] {
+        let tenant = tenant("resume-interrupted");
+        let manifest_id = seed(&*backend, &tenant).await;
+        assert_eq!(found(&*backend, &tenant).await, 0, "indexing was deferred");
 
+        let first = Arc::new(Reads {
+            hang_on: Some(3),
+            no_floor,
+            ..Default::default()
+        });
+        start_server(
+            &backend,
+            &registries,
+            &writers,
+            backend.clone(),
+            &first,
+            &[&manifest_id],
+        )
+        .await;
+        tokio::time::timeout(TIMEOUT, first.hung.notified())
+            .await
+            .expect("the first server reaches its third page");
+
+        let indexed = found(&*backend, &tenant).await;
+        assert_eq!(indexed, 2 * PAGE as usize, "two pages were written");
+        let stored = backend
+            .load_reindex_checkpoint(&tenant)
+            .await
+            .unwrap()
+            .expect("the interrupted rebuild left a checkpoint");
+        let [stream] = &stored.progress.streams[..] else {
+            panic!("one stream of one type: {stored:?}");
+        };
+        assert_eq!(stored.scope.since.is_none(), no_floor);
+        assert!(!stream.done && stream.cursor.is_some(), "{stream:?}");
+        assert!(
+            (1..=indexed as u64).contains(&stream.processed),
+            "the checkpoint never leads the index: {stream:?}"
+        );
+
+        let second = Arc::new(Reads {
+            no_floor,
+            ..Default::default()
+        });
+        start_server(
+            &backend,
+            &registries,
+            &writers,
+            backend.clone(),
+            &second,
+            &[&manifest_id],
+        )
+        .await;
+        wait_settled(&*backend, &tenant, &manifest_id).await;
+
+        assert_eq!(
+            second.cursors.lock().first(),
+            Some(&stream.cursor),
+            "the second server starts where the checkpoint says"
+        );
+        assert_eq!(found(&*backend, &tenant).await, PATIENTS);
+    }
+}
+
+/// Another manifest that is pending next to the interrupted rebuild, and which
+/// its checkpoint does not name, neither discards the progress nor is skipped.
+pub async fn assert_another_pending_manifest_keeps_the_progress<B>(
+    backend: Arc<B>,
+    registries: Arc<TenantSearchRegistries>,
+) where
+    B: StreamingBulkSubmitProvider
+        + SubmitClaimStrategy
+        + SubmitWorkerStorage
+        + SearchProvider
+        + ReindexSource
+        + ReindexTarget
+        + 'static,
+{
+    let writers: [Arc<dyn ReindexTarget>; 1] = [backend.clone()];
+    let tenant = tenant("resume-two");
+    let interrupted = seed(&*backend, &tenant).await;
     let first = Reads::hanging_on(3);
-    start_server(&backend, &registries, backend.clone(), &first, &manifest_id).await;
+    start_server(
+        &backend,
+        &registries,
+        &writers,
+        backend.clone(),
+        &first,
+        &[&interrupted],
+    )
+    .await;
     tokio::time::timeout(TIMEOUT, first.hung.notified())
         .await
         .expect("the first server reaches its third page");
-
-    let indexed = found(&*backend, &tenant).await;
-    assert_eq!(indexed, 2 * PAGE as usize, "two pages were written");
+    let other = seed_ids(&*backend, &tenant, "q").await;
     let stored = backend
         .load_reindex_checkpoint(&tenant)
         .await
         .unwrap()
         .expect("the interrupted rebuild left a checkpoint");
-    let [stream] = &stored.progress.streams[..] else {
-        panic!("one stream of one type: {stored:?}");
-    };
-    assert!(!stream.done && stream.cursor.is_some(), "{stream:?}");
-    assert!(
-        (1..=indexed as u64).contains(&stream.processed),
-        "the checkpoint never leads the index: {stream:?}"
-    );
 
     let second = Arc::new(Reads::default());
     start_server(
         &backend,
         &registries,
+        &writers,
         backend.clone(),
         &second,
-        &manifest_id,
+        &[&other, &interrupted],
     )
     .await;
-    wait_settled(&*backend, &tenant, &manifest_id).await;
+    wait_settled(&*backend, &tenant, &interrupted).await;
+    wait_settled(&*backend, &tenant, &other).await;
 
     assert_eq!(
         second.cursors.lock().first(),
-        Some(&stream.cursor),
-        "the second server starts where the checkpoint says"
+        Some(&stored.progress.streams[0].cursor)
     );
-    assert_eq!(found(&*backend, &tenant).await, PATIENTS);
+    assert_eq!(found(&*backend, &tenant).await, 2 * PATIENTS);
 }
 
 /// A rebuild that finished but whose marker survived is owed on paper only: the
@@ -411,18 +526,22 @@ pub async fn assert_finished_rebuild_is_not_repeated<B>(
         + ReindexTarget
         + 'static,
 {
+    let writers: [Arc<dyn ReindexTarget>; 1] = [backend.clone()];
     let tenant = tenant("resume-finished");
     let manifest_id = seed(&*backend, &tenant).await;
 
-    let ledger = Arc::new(LostClear {
-        store: backend.clone(),
-        finished: tokio::sync::Notify::new(),
-    });
+    let ledger = LostClear::over(&backend);
     let first = Arc::new(Reads::default());
-    start_server(&backend, &registries, ledger.clone(), &first, &manifest_id).await;
-    tokio::time::timeout(TIMEOUT, ledger.finished.notified())
-        .await
-        .expect("the first server finishes the rebuild");
+    start_server(
+        &backend,
+        &registries,
+        &writers,
+        ledger.clone(),
+        &first,
+        &[&manifest_id],
+    )
+    .await;
+    ledger.await_finished().await;
     assert!(!first.cursors.lock().is_empty());
     assert_eq!(found(&*backend, &tenant).await, PATIENTS);
 
@@ -430,13 +549,170 @@ pub async fn assert_finished_rebuild_is_not_repeated<B>(
     start_server(
         &backend,
         &registries,
+        &writers,
         backend.clone(),
         &second,
-        &manifest_id,
+        &[&manifest_id],
     )
     .await;
     wait_settled(&*backend, &tenant, &manifest_id).await;
 
     assert_eq!(*second.cursors.lock(), [], "nothing was read again");
     assert_eq!(found(&*backend, &tenant).await, PATIENTS);
+}
+
+/// Whatever invalidates the checkpoint after a run read it, and before the run
+/// takes it over, wins: here the index is cleared while the run counts its
+/// types. Taking the old progress over would skip them and clear the marker
+/// over an empty index.
+pub async fn assert_a_checkpoint_invalidated_while_counting_is_not_resumed<B>(
+    backend: Arc<B>,
+    registries: Arc<TenantSearchRegistries>,
+) where
+    B: StreamingBulkSubmitProvider
+        + SubmitClaimStrategy
+        + SubmitWorkerStorage
+        + SearchProvider
+        + ReindexSource
+        + ReindexTarget
+        + 'static,
+{
+    let tenant = tenant("resume-invalidated");
+    let manifest_id = seed(&*backend, &tenant).await;
+    let writers: [Arc<dyn ReindexTarget>; 1] = [backend.clone()];
+    let ledger = LostClear::over(&backend);
+    let first = Arc::new(Reads::default());
+    start_server(
+        &backend,
+        &registries,
+        &writers,
+        ledger.clone(),
+        &first,
+        &[&manifest_id],
+    )
+    .await;
+    ledger.await_finished().await;
+    assert_eq!(found(&*backend, &tenant).await, PATIENTS);
+
+    let second = Arc::new(Reads::default());
+    let cleared = (backend.clone(), tenant.clone());
+    *second.during_count.lock().await = Some(Box::pin(async move {
+        let (backend, tenant) = cleared;
+        backend
+            .clear_search_index_for_types(&tenant, Some(&["Patient".to_string()]))
+            .await
+            .unwrap();
+    }));
+    start_server(
+        &backend,
+        &registries,
+        &writers,
+        backend.clone(),
+        &second,
+        &[&manifest_id],
+    )
+    .await;
+    wait_settled(&*backend, &tenant, &manifest_id).await;
+
+    assert_eq!(found(&*backend, &tenant).await, PATIENTS);
+    assert_eq!(second.cursors.lock().first(), Some(&None));
+}
+
+/// A checkpoint is only as good as the index it describes, which here is
+/// `index` and not the store that keeps the checkpoint: it is continued while
+/// that index still holds what was written to it, also when the rebuild itself
+/// created it, and dropped once `lose` took some of it away (#4342).
+/// `interrupted` runs when the first server has stopped after two pages.
+#[allow(dead_code)]
+pub async fn assert_a_checkpoint_does_not_outlive_its_index<B, I>(
+    tenant: TenantContext,
+    backend: Arc<B>,
+    registries: Arc<TenantSearchRegistries>,
+    index: Arc<I>,
+    interrupted: impl AsyncFnOnce(),
+    lose: impl AsyncFnOnce(),
+) where
+    B: StreamingBulkSubmitProvider
+        + SubmitClaimStrategy
+        + SubmitWorkerStorage
+        + ReindexSource
+        + ReindexTarget
+        + 'static,
+    I: SearchProvider + ReindexTarget + 'static,
+{
+    let manifest_id = seed(&*backend, &tenant).await;
+    let writers: [Arc<dyn ReindexTarget>; 2] = [backend.clone(), index.clone()];
+
+    let first = Reads::hanging_on(3);
+    start_server(
+        &backend,
+        &registries,
+        &writers,
+        backend.clone(),
+        &first,
+        &[&manifest_id],
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, first.hung.notified())
+        .await
+        .expect("the first server reaches its third page");
+    interrupted().await;
+
+    let ledger = LostClear::over(&backend);
+    let second = Arc::new(Reads::default());
+    start_server(
+        &backend,
+        &registries,
+        &writers,
+        ledger.clone(),
+        &second,
+        &[&manifest_id],
+    )
+    .await;
+    ledger.await_finished().await;
+    assert!(
+        matches!(second.cursors.lock().first(), Some(Some(_))),
+        "the same index continues from the checkpoint"
+    );
+    wait_found(&*index, &tenant, PATIENTS).await;
+
+    let ledger = LostClear::over(&backend);
+    let third = Arc::new(Reads::default());
+    start_server(
+        &backend,
+        &registries,
+        &writers,
+        ledger.clone(),
+        &third,
+        &[&manifest_id],
+    )
+    .await;
+    ledger.await_finished().await;
+    assert_eq!(*third.cursors.lock(), [], "a finished type is not repeated");
+
+    lose().await;
+    let last = Arc::new(Reads::default());
+    start_server(
+        &backend,
+        &registries,
+        &writers,
+        backend.clone(),
+        &last,
+        &[&manifest_id],
+    )
+    .await;
+    wait_settled(&*backend, &tenant, &manifest_id).await;
+    assert_eq!(last.cursors.lock().first(), Some(&None));
+    wait_found(&*index, &tenant, PATIENTS).await;
+}
+
+/// [`found`] on an index that shows a write only after its next refresh.
+async fn wait_found<I: SearchProvider>(index: &I, tenant: &TenantContext, expected: usize) {
+    tokio::time::timeout(TIMEOUT, async {
+        while found(index, tenant).await != expected {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("a search never found the {expected} resources"));
 }

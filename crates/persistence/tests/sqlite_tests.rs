@@ -6022,6 +6022,17 @@ async fn test_bulk_submit_marked_manifest_is_listed_until_cleared() {
     .await;
 }
 
+/// See `index_pending_contract::publication_records_the_owed_rebuild` (#4342).
+#[tokio::test]
+async fn test_bulk_submit_publication_records_the_owed_rebuild() {
+    index_pending_contract::publication_records_the_owed_rebuild(
+        &create_backend(),
+        &create_tenant("submit-publication-owes"),
+        false,
+    )
+    .await;
+}
+
 /// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
 #[tokio::test]
 async fn test_bulk_submit_finished_rebuild_clears_the_marker() {
@@ -6054,11 +6065,31 @@ async fn sqlite_reindex_checkpoint_resumes_an_interrupted_rebuild() {
 }
 
 #[tokio::test]
+async fn sqlite_reindex_checkpoint_survives_another_pending_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_file_backend(&dir));
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_another_pending_manifest_keeps_the_progress(backend, registries)
+        .await;
+}
+
+#[tokio::test]
 async fn sqlite_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker() {
     let dir = tempfile::tempdir().unwrap();
     let backend = Arc::new(create_file_backend(&dir));
     let registries = backend.tenant_registries().clone();
     resume_interrupted::assert_finished_rebuild_is_not_repeated(backend, registries).await;
+}
+
+#[tokio::test]
+async fn sqlite_reindex_checkpoint_invalidated_while_counting_is_not_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_file_backend(&dir));
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_a_checkpoint_invalidated_while_counting_is_not_resumed(
+        backend, registries,
+    )
+    .await;
 }
 
 #[tokio::test]

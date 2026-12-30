@@ -3639,8 +3639,9 @@ resource). A SQLite row `fetch_resources_page` cannot parse is reported as a
 per-resource error and no longer ends the rebuild of its type.
 
 A manifest ingested with indexing deferred records that it still owes a
-rebuild, in `bulk_manifests.index_pending` (SQLite schema v30), in a separate
-write right after the transaction that publishes it.
+rebuild, in `bulk_manifests.index_pending` (SQLite schema v30), in the same
+atomic write that makes it terminal (`publish_manifest_artifacts` with
+`index_pending`).
 `SubmitWorkerStorage::list_manifests_awaiting_reindex` is what a restarted
 server scans to re-fire those rebuilds. The marker is cleared once a generation
 finishes clean or with only permanent errors, and kept when it failed twice or
@@ -3654,12 +3655,22 @@ document per tenant, through the `*_reindex_checkpoint` methods of
 them starts every interrupted rebuild over, and a wrapper store has to forward
 them. The progress is saved only after the index rows it describes, so it can lag
 behind the index but never lead it. `src/search/reindex_checkpoint.rs` states what
-a store must guarantee and when a checkpoint is discarded. Builds before #4342 do
-not know the table and leave its rows in place when they purge or clear, so if one
-ran on the database, delete those rows before starting a newer build again
-(MongoDB: `mongodb/schema-version.md`). Rebuilds by resource id
-and explicit `$reindex` jobs keep no checkpoint. With Elasticsearch as the index,
-the guarantee also needs `index.translog.durability` at its default, `request`.
+a store must guarantee and when a checkpoint is discarded. Rebuilds by resource id
+and explicit `$reindex` jobs keep no checkpoint. An index kept outside the
+checkpoint's store (Elasticsearch) says which index it is and how far it was
+written through `ReindexTarget::index_state`, and a rebuild starts over when it is
+another index or went back.
+
+> **Warning: going back to a build before #4342 and then upgrading again.** The
+> older build does not know `search_reindex_checkpoints` and leaves its rows in
+> place when it purges or clears the index (`$reindex` with `clearOnly`). The newer
+> build cannot tell, continues from the stale row and leaves resources out of the
+> search index. Stop every replica of the older build (do not mix both on one
+> database), and before starting the newer one again, run
+> `DELETE FROM search_reindex_checkpoints;` (SQLite, PostgreSQL) or
+> `db.search_reindex_checkpoints.deleteMany({})` (MongoDB, see
+> [`mongodb/schema-version.md`](mongodb/schema-version.md)). An interrupted rebuild
+> then starts over. If it already happened, run `$reindex`.
 
 The `hfs` binary exposes these as `HFS_ELASTICSEARCH_REQUEST_TIMEOUT_MS`,
 `HFS_ELASTICSEARCH_BULK_MAX_BYTES`, `HFS_ELASTICSEARCH_BULK_CONCURRENCY`,

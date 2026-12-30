@@ -66,6 +66,12 @@ use helios_persistence::types::StoredResource;
 #[path = "common/container_cleanup.rs"]
 mod container_cleanup;
 
+/// Shared with the primaries' suites, which use the rest of it.
+#[cfg(feature = "sqlite")]
+#[allow(dead_code)]
+#[path = "reindex/resume_interrupted.rs"]
+mod resume_interrupted;
+
 // ============================================================================
 // Shared fixtures
 // ============================================================================
@@ -757,12 +763,16 @@ mod es_integration {
     use elasticsearch::http::Method;
     use elasticsearch::http::headers::HeaderMap;
     use elasticsearch::http::transport::Transport;
+    #[cfg(feature = "sqlite")]
+    use elasticsearch::indices::{IndicesDeleteParts, IndicesPutTemplateParts};
     use elasticsearch::params::WaitForStatus;
     #[cfg(feature = "sqlite")]
     use helios_fhir::FhirVersion;
     use helios_persistence::backends::elasticsearch::{ElasticsearchBackend, ElasticsearchConfig};
     #[cfg(feature = "postgres")]
     use helios_persistence::backends::postgres::{PostgresBackend, PostgresConfig};
+    #[cfg(feature = "sqlite")]
+    use helios_persistence::backends::sqlite::{SqliteBackend, SqliteBackendConfig};
     use helios_persistence::composite::{
         CompositeConfig, CompositeStorage, CompositeSubmitJobs, DynStorage, IndexingSubmitJobs,
         IngestIndexSink, IngestIndexSinkConfig, SyncMode,
@@ -834,7 +844,9 @@ mod es_integration {
     /// The heap is 512 MB because the tests run one at a time (see
     /// [`ONE_ES_TEST_AT_A_TIME`]): one 512 MB node uses less host memory than
     /// the three 256 MB nodes that used to run at once.
-    async fn start_es_container() -> testcontainers::ContainerAsync<ElasticSearch> {
+    ///
+    /// `cmd` is what the image's entrypoint runs; `eswrapper` is its default.
+    async fn start_es_container(cmd: &[&str]) -> testcontainers::ContainerAsync<ElasticSearch> {
         let run_id = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
         let mut last_err = None;
         for attempt in 1..=ES_START_ATTEMPTS {
@@ -849,6 +861,7 @@ mod es_integration {
                         r#""message": "started""#,
                     )])
                     .with_label("github.run_id", &run_id)
+                    .with_cmd(cmd.iter().copied())
                     .with_startup_timeout(ES_STARTUP_TIMEOUT),
             )
             .start()
@@ -891,7 +904,12 @@ mod es_integration {
     /// a node that is done starting.
     #[cfg(any(feature = "sqlite", feature = "postgres"))]
     async fn start_es() -> EsNode {
-        let container = start_es_container().await;
+        start_es_with(&["eswrapper"]).await
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    async fn start_es_with(cmd: &[&str]) -> EsNode {
+        let container = start_es_container(cmd).await;
         let host = container.get_host().await.expect("ES host").to_string();
         let port = container
             .get_host_port_ipv4(9200)
@@ -2021,6 +2039,136 @@ mod es_integration {
             PATIENTS as u64,
             "after the repair Elasticsearch matches PostgreSQL"
         );
+    }
+
+    /// Runs Elasticsearch as a child and starts it again whenever it ends, so a
+    /// test can kill it, and change its data directory, in one container (and
+    /// on one host port).
+    #[cfg(feature = "sqlite")]
+    const RESTARTING_ES: &str = "while :; do
+        docker-entrypoint.sh eswrapper & echo $! > /tmp/es.pid; wait
+        while [ -e /tmp/hold ]; do sleep 0.1; done
+    done";
+
+    /// Kills the node of a [`RESTARTING_ES`] container without warning, runs
+    /// `while_down` in its home directory and waits for it to be back.
+    #[cfg(feature = "sqlite")]
+    async fn crash_es(node: &EsNode, while_down: &str) {
+        let script = format!(
+            "touch /tmp/hold; pid=$(cat /tmp/es.pid); kill -9 $pid
+             while kill -0 $pid 2>/dev/null; do sleep 0.1; done
+             cd /usr/share/elasticsearch && {while_down}; status=$?
+             rm /tmp/hold; exit $status"
+        );
+        let mut run = node
+            .container
+            .exec(testcontainers::core::ExecCommand::new([
+                "sh", "-c", &script,
+            ]))
+            .await
+            .unwrap();
+        let stderr = run.stderr_to_vec().await.unwrap();
+        assert_eq!(
+            run.exit_code().await.unwrap(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        wait_for_yellow(&node.url).await;
+    }
+
+    /// #4342: the checkpoint is on the primary and the index is not. A rebuild
+    /// continues over the index it was writing, which it may have created
+    /// itself, also after that node crashed. It starts over when the index was
+    /// deleted, went back to an older copy of itself, or lost writes it had
+    /// acknowledged before they reached the disk.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn es_checkpoint_does_not_outlive_its_index() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Loss {
+            Deleted,
+            OlderCopy,
+            NeverSynced,
+        }
+
+        let _one_at_a_time = ONE_ES_TEST_AT_A_TIME.lock().await;
+        let node = start_es_with(&["sh", "-c", RESTARTING_ES]).await;
+        let client = Elasticsearch::new(Transport::single_node(&node.url).unwrap());
+        for loss in [Loss::Deleted, Loss::OlderCopy, Loss::NeverSynced] {
+            println!("{loss:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut primary = SqliteBackend::with_config(
+                dir.path().join("primary.db").to_str().unwrap(),
+                SqliteBackendConfig::default(),
+            )
+            .unwrap();
+            primary.init_schema().unwrap();
+            primary.set_search_offloaded(true);
+            let registries = search_registry();
+            let es = Arc::new(
+                ElasticsearchBackend::with_shared_registry(
+                    ElasticsearchConfig {
+                        nodes: vec![node.url.clone()],
+                        request_timeout_ms:
+                            crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS,
+                        index_prefix: format!("hfs_{}", Uuid::new_v4().simple()),
+                        number_of_replicas: 0,
+                        ..Default::default()
+                    },
+                    registries.clone(),
+                )
+                .expect("create ES backend"),
+            );
+            es.initialize().await.expect("initialize ES backend");
+            let tenant = super::resume_interrupted::tenant("resume-lost-index");
+            let index = es.index_name(tenant.tenant_id().as_str(), "Patient");
+            if loss == Loss::NeverSynced {
+                let set = client
+                    .indices()
+                    .put_template(IndicesPutTemplateParts::Name("never-synced"))
+                    .body(serde_json::json!({
+                        "index_patterns": [index],
+                        "order": 10,
+                        "settings": {
+                            "index.translog.durability": "async",
+                            "index.translog.sync_interval": "10m"
+                        }
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(set.status_code().is_success());
+            }
+
+            super::resume_interrupted::assert_a_checkpoint_does_not_outlive_its_index(
+                tenant,
+                Arc::new(primary),
+                registries,
+                es,
+                async || match loss {
+                    Loss::Deleted => crash_es(&node, "true").await,
+                    Loss::OlderCopy => crash_es(&node, "cp -a data /tmp/older").await,
+                    Loss::NeverSynced => {}
+                },
+                async || match loss {
+                    Loss::Deleted => {
+                        let deleted = client
+                            .indices()
+                            .delete(IndicesDeleteParts::Index(&[&index]))
+                            .send()
+                            .await
+                            .unwrap();
+                        assert!(deleted.status_code().is_success());
+                    }
+                    Loss::OlderCopy => {
+                        crash_es(&node, "rm -rf data/* && cp -a /tmp/older/. data/").await;
+                    }
+                    Loss::NeverSynced => crash_es(&node, "true").await,
+                },
+            )
+            .await;
+        }
     }
 
     /// With the sink on, Elasticsearch's document count equals the receipt

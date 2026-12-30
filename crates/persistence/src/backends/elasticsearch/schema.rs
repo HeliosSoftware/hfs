@@ -7,9 +7,12 @@ use elasticsearch::indices::{
     IndicesCreateParts, IndicesExistsParts, IndicesGetMappingParts, IndicesGetSettingsParts,
     IndicesPutMappingParts, IndicesPutSettingsParts, IndicesPutTemplateParts, IndicesStatsParts,
 };
+use elasticsearch::params::Level;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 use crate::error::{BackendError, StorageResult};
+use crate::search::IndexState;
 
 use super::backend::ElasticsearchBackend;
 
@@ -1213,6 +1216,130 @@ pub async fn ensure_index(
     }
 }
 
+/// How long [`index_state`] waits for an index whose shards are still starting,
+/// as they are for a moment after the node did.
+const INDEX_STATE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The state of the index of a tenant's resource type, creating the index if
+/// necessary, for [`ReindexTarget::index_state`](crate::search::ReindexTarget::index_state).
+pub(super) async fn index_state(
+    backend: &ElasticsearchBackend,
+    tenant_id: &str,
+    resource_type: &str,
+) -> StorageResult<IndexState> {
+    ensure_index(backend, tenant_id, resource_type).await?;
+    let index = backend.index_name(tenant_id, resource_type);
+    let names = [index.as_str()];
+    let indices = backend.client().indices();
+    let settings = index_info(
+        &index,
+        indices
+            .get_settings(IndicesGetSettingsParts::IndexName(
+                &names,
+                &[
+                    "index.uuid",
+                    "index.history.uuid",
+                    "index.number_of_shards",
+                    "index.translog.durability",
+                ],
+            ))
+            .flat_settings(true)
+            .send()
+            .await,
+    )
+    .await?;
+    let deadline = Instant::now() + INDEX_STATE_TIMEOUT;
+    loop {
+        let stats = index_info(
+            &index,
+            indices
+                .stats(IndicesStatsParts::IndexMetric(&names, &["docs"]))
+                .level(Level::Shards)
+                .filter_path(&["indices.*.shards.*.routing", "indices.*.shards.*.seq_no"])
+                .send()
+                .await,
+        )
+        .await?;
+        if let Some(state) = state_from_answers(&settings, &stats) {
+            return Ok(state);
+        }
+        if Instant::now() >= deadline {
+            return Err(index_unavailable(
+                "The index does not have all its primary shards started",
+                &index,
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The JSON of a successful answer about `index`.
+async fn index_info(
+    index: &str,
+    response: Result<elasticsearch::http::response::Response, elasticsearch::Error>,
+) -> StorageResult<Value> {
+    let failed = |e| index_unavailable("Failed to read index state", &format!("{index}: {e}"));
+    let response = response.map_err(failed)?;
+    let status = response.status_code();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(index_unavailable(
+            &format!("Failed to read index state (status {status})"),
+            &format!("{index}: {body}"),
+        ));
+    }
+    response.json().await.map_err(failed)
+}
+
+/// Puts an [`IndexState`] together from a flat `_settings` answer and a shard
+/// level `_stats` one. `None` unless every primary shard has started: one that
+/// is still replaying its translog counts fewer writes than it holds.
+///
+/// `index.uuid` is new whenever an index is created, a snapshot restored under
+/// a free name included. Restoring over a closed index keeps it and renews
+/// `index.history.uuid`, which only such an index has. Neither changes when a
+/// node restarts, or when settings and mappings are updated.
+///
+/// A shard numbers its writes. With the default translog durability
+/// `local_checkpoint` is the last one up to which all are on disk, and it does
+/// not count what is still in flight, which a crash may undo. With `async` it
+/// lags behind acknowledged writes, so the highest number is used instead.
+///
+/// An alias answers with the indexes behind it.
+fn state_from_answers(settings: &Value, stats: &Value) -> Option<IndexState> {
+    let mut identities = Vec::new();
+    let mut state = IndexState::default();
+    for (name, index) in settings.as_object()? {
+        let setting = |key: &str| index.get("settings")?.get(key)?.as_str();
+        let uuid = setting("index.uuid")?;
+        identities.push(match setting("index.history.uuid") {
+            Some(history) => format!("{uuid}/{history}"),
+            None => uuid.to_string(),
+        });
+        let last_kept = match setting("index.translog.durability") {
+            Some(durability) if durability.eq_ignore_ascii_case("async") => "max_seq_no",
+            _ => "local_checkpoint",
+        };
+        let shards = stats.get("indices")?.get(name)?.get("shards")?;
+        for shard in 0..setting("index.number_of_shards")?.parse::<u32>().ok()? {
+            let primary = shards
+                .get(shard.to_string())?
+                .as_array()?
+                .iter()
+                .find(|copy| {
+                    copy["routing"]["primary"] == true && copy["routing"]["state"] != "INITIALIZING"
+                })?;
+            let number = |key: &str| primary["seq_no"][key].as_i64();
+            let shard = format!("{name}/{shard}");
+            state.written.insert(shard.clone(), number(last_kept)?);
+            state.reached.insert(shard, number("max_seq_no")?);
+        }
+    }
+    identities.sort_unstable();
+    state.identity = identities.join(",");
+    (!identities.is_empty()).then_some(state)
+}
+
 /// One attempt of [`ensure_index`]: `Ok(None)` when the index exists or was
 /// created, `Ok(Some(_))` when the cluster asked for the attempt to be
 /// repeated.
@@ -1438,6 +1565,43 @@ async fn warn_on_misplaced_documents(backend: &ElasticsearchBackend) {
 mod tests {
     use super::*;
     use crate::backends::elasticsearch::ElasticsearchConfig;
+
+    /// #4342: a restore over a closed index keeps `index.uuid` and is only
+    /// visible in `index.history.uuid`; a shard that is not up says nothing.
+    #[test]
+    fn the_index_state_names_the_index_and_its_last_kept_write() {
+        let settings = |extra: Value| {
+            let mut settings = json!({ "index.uuid": "a", "index.number_of_shards": "1" });
+            settings
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({ "patient": { "settings": settings } })
+        };
+        let shard = |state: &str| {
+            json!({ "indices": { "patient": { "shards": { "0": [
+                { "routing": { "primary": false, "state": "STARTED" },
+                  "seq_no": { "max_seq_no": 1, "local_checkpoint": 1 } },
+                { "routing": { "primary": true, "state": state },
+                  "seq_no": { "max_seq_no": 9, "local_checkpoint": 7 } },
+            ] } } } })
+        };
+        let read = |extra: Value| state_from_answers(&settings(extra), &shard("STARTED")).unwrap();
+
+        let state = read(json!({}));
+        assert_eq!(state.identity, "a");
+        assert_eq!(state.written["patient/0"], 7);
+        assert_eq!(state.reached["patient/0"], 9);
+        let state = read(json!({ "index.translog.durability": "async" }));
+        assert_eq!(state.written["patient/0"], 9);
+        let state = read(json!({ "index.history.uuid": "h" }));
+        assert_eq!(state.identity, "a/h");
+
+        let up = settings(json!({}));
+        assert_eq!(state_from_answers(&up, &shard("INITIALIZING")), None);
+        assert_eq!(state_from_answers(&up, &json!({})), None);
+        assert_eq!(state_from_answers(&json!({}), &shard("STARTED")), None);
+    }
 
     #[test]
     fn test_create_index_mapping_structure() {

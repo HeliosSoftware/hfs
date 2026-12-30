@@ -5,11 +5,12 @@ use persistence::core::bulk_submit::{BulkSubmitProvider, SubmissionId};
 use persistence::core::bulk_submit_worker::{
     ManifestLease, PendingReindex, SubmitClaimStrategy, SubmitWorkerStorage,
 };
-use persistence::core::{DeferredReindexScoping, fire_deferred_reindex};
-use persistence::core::{ResourceStorage, WorkerId};
+use persistence::core::{DeferredReindexScoping, ManifestPublicationStatus, fire_deferred_reindex};
+use persistence::core::{PurgableStorage, ResourceStorage, WorkerId};
 use persistence::search::{
     CheckpointProgress, CheckpointScope, CheckpointWalk, ReindexCheckpoint, ReindexOnFinish,
-    ReindexOperation, ReindexableStorage, StreamCheckpoint, TenantSearchRegistries,
+    ReindexOperation, ReindexRequest, ReindexStatus, ReindexableStorage, StreamCheckpoint,
+    TenantSearchRegistries,
 };
 use persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 use std::sync::Arc;
@@ -49,6 +50,70 @@ where
     reached.expect("the fixture's manifest is claimable")
 }
 
+/// A manifest turns terminal and records the rebuild it owes in one step, also
+/// when it failed, and drops the checkpoint that names it. A publication whose
+/// lease is gone records nothing (#4342).
+pub async fn publication_records_the_owed_rebuild<B>(
+    backend: &B,
+    tenant: &TenantContext,
+    stores_types: bool,
+) where
+    B: BulkSubmitProvider + SubmitClaimStrategy + SubmitWorkerStorage,
+{
+    let submission = SubmissionId::generate("publication-owes");
+    backend
+        .create_submission(tenant, &submission, None)
+        .await
+        .unwrap();
+    let failed = ManifestPublicationStatus::Failed {
+        error_message: "one file was missing".to_string(),
+    };
+    let types = vec!["Patient".to_string()];
+    for (name, terminal, owed) in [
+        ("completed", ManifestPublicationStatus::Completed, true),
+        ("failed", failed, true),
+        ("nothing-owed", ManifestPublicationStatus::Completed, false),
+    ] {
+        let url = format!("http://provider/{name}.json");
+        let manifest_id = backend
+            .add_manifest(tenant, &submission, Some(&url), None)
+            .await
+            .unwrap()
+            .manifest_id;
+        let worker = WorkerId::new(format!("publication-owes-{}", uuid::Uuid::new_v4()));
+        let lease = claim_manifest(backend, &worker, &submission, &manifest_id).await;
+        let stored = checkpoint("run", &[&manifest_id]);
+        backend
+            .begin_reindex_checkpoint(tenant, &stored, None)
+            .await
+            .unwrap();
+        let index_pending = owed.then_some(&types[..]);
+
+        let stale = ManifestLease {
+            fencing_token: lease.fencing_token + 1,
+            ..lease.clone()
+        };
+        backend
+            .publish_manifest_artifacts(&stale, &[], terminal.clone(), index_pending)
+            .await
+            .expect_err("the lease is not held");
+        assert!(pending_for(backend, &manifest_id).await.is_none());
+
+        backend
+            .publish_manifest_artifacts(&lease, &[], terminal, index_pending)
+            .await
+            .unwrap();
+        let pending = pending_for(backend, &manifest_id).await;
+        assert_eq!(pending.is_some(), owed, "{name}");
+        if let Some(pending) = pending {
+            if stores_types {
+                assert_eq!(pending.resource_types, types, "{name}");
+            }
+            assert_eq!(backend.load_reindex_checkpoint(tenant).await.unwrap(), None);
+        }
+    }
+}
+
 /// The fixture's entry in the startup listing. Other suites may share the
 /// store, so the listing is searched rather than expected to hold only it.
 async fn pending_for<B>(backend: &B, manifest_id: &str) -> Option<PendingReindex>
@@ -61,6 +126,66 @@ where
         .unwrap()
         .into_iter()
         .find(|pending| pending.manifest_id == manifest_id)
+}
+
+/// With every command on the checkpoints refused for lack of privileges,
+/// publishing records the marker, and `clearOnly` and purges succeed (#4342).
+#[allow(dead_code)]
+pub async fn refused_checkpoints_break_nothing<B>(
+    backend: &Arc<B>,
+    registries: Arc<TenantSearchRegistries>,
+    tenant: &TenantContext,
+) where
+    B: BulkSubmitProvider
+        + SubmitClaimStrategy
+        + SubmitWorkerStorage
+        + PurgableStorage
+        + ReindexableStorage
+        + 'static,
+{
+    let submission = SubmissionId::generate("refused-checkpoints");
+    backend
+        .create_submission(tenant, &submission, None)
+        .await
+        .unwrap();
+    let manifest_id = backend
+        .add_manifest(tenant, &submission, Some("http://provider/r.json"), None)
+        .await
+        .unwrap()
+        .manifest_id;
+    let worker = WorkerId::new("refused-checkpoints");
+    let lease = claim_manifest(&**backend, &worker, &submission, &manifest_id).await;
+    let types = ["Patient".to_string()];
+    backend
+        .publish_manifest_artifacts(
+            &lease,
+            &[],
+            ManifestPublicationStatus::Completed,
+            Some(&types),
+        )
+        .await
+        .unwrap();
+    assert!(pending_for(&**backend, &manifest_id).await.is_some());
+
+    let operation = Arc::new(ReindexOperation::new(backend.clone(), registries));
+    let _hook = ReindexOnFinish::new(operation.clone()).with_ledger(backend.clone());
+    let job = operation
+        .start(tenant.clone(), ReindexRequest::all().clear_only(), None)
+        .await
+        .unwrap();
+    let status = loop {
+        let status = operation.get_progress(&job).await.unwrap().status;
+        if !status.is_running() {
+            break status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(status, ReindexStatus::Completed);
+    backend.purge_all(tenant, "Patient").await.unwrap();
+    backend
+        .purge_tenant_data(tenant.tenant_id().as_str())
+        .await
+        .unwrap();
 }
 
 /// A marked manifest is what a restarted server finds and re-fires, for the
@@ -160,7 +285,11 @@ pub async fn finished_rebuild_clears_the_marker<B>(
     registries: Arc<TenantSearchRegistries>,
     tenant: &TenantContext,
 ) where
-    B: BulkSubmitProvider + SubmitClaimStrategy + SubmitWorkerStorage + ReindexableStorage + 'static,
+    B: BulkSubmitProvider
+        + SubmitClaimStrategy
+        + SubmitWorkerStorage
+        + ReindexableStorage
+        + 'static,
 {
     let submission = SubmissionId::generate("index-pending-ledger");
     backend
@@ -247,7 +376,11 @@ fn progress(cursor: &str, processed: u64) -> CheckpointProgress {
 /// store's checkpoints meanwhile.
 pub async fn checkpoint_is_owned_isolated_and_invalidated<B>(backend: &B, tenant: &TenantContext)
 where
-    B: BulkSubmitProvider + SubmitClaimStrategy + SubmitWorkerStorage + ResourceStorage,
+    B: BulkSubmitProvider
+        + SubmitClaimStrategy
+        + SubmitWorkerStorage
+        + ResourceStorage
+        + PurgableStorage,
 {
     let other = TenantContext::new(
         TenantId::new(format!("{}-other", tenant.tenant_id().as_str())),
@@ -258,7 +391,7 @@ where
     let begin = async |tenant: &TenantContext, checkpoint: &ReindexCheckpoint| {
         assert!(
             backend
-                .begin_reindex_checkpoint(tenant, checkpoint)
+                .begin_reindex_checkpoint(tenant, checkpoint, None)
                 .await
                 .unwrap(),
             "this backend keeps checkpoints"
@@ -286,11 +419,27 @@ where
     assert!(!save("run-1", &later).await, "run-1 lost it");
     assert_eq!(load(tenant).await, Some(second.clone()));
     assert!(save("run-2", &later).await);
+
+    // A run that continues what it read takes over only from that run, and
+    // never brings back a checkpoint that is gone.
+    let continues = async |checkpoint: &ReindexCheckpoint, from: &str| {
+        backend
+            .begin_reindex_checkpoint(tenant, checkpoint, Some(from))
+            .await
+            .unwrap()
+    };
+    let third = checkpoint("run-3", &["m-1", "m-2"]);
+    assert!(!continues(&third, "run-1").await, "run-1 lost it");
+    assert_eq!(load(tenant).await.unwrap().run_id, "run-2");
+    assert!(continues(&third, "run-2").await);
+    assert_eq!(load(tenant).await, Some(third));
+    assert!(continues(&second, "run-3").await);
+    assert!(save("run-2", &later).await);
     assert_eq!(
         load(tenant).await,
         Some(ReindexCheckpoint {
             progress: later.clone(),
-            ..second
+            ..second.clone()
         })
     );
     backend
@@ -302,6 +451,8 @@ where
         .clear_reindex_checkpoint(tenant, "run-2")
         .await
         .unwrap();
+    assert_eq!(load(tenant).await, None);
+    assert!(!continues(&second, "run-2").await, "it was cleared");
     assert_eq!(load(tenant).await, None);
     assert_eq!(load(&other).await, Some(theirs.clone()));
 
@@ -347,6 +498,11 @@ where
     assert_eq!(load(tenant).await, Some(named.clone()));
     assert_eq!(load(&other).await, None, "nothing would resume this one");
     backend.release(lease).await.unwrap();
+
+    // Purging a type takes the whole checkpoint.
+    backend.purge_all(tenant, "Patient").await.unwrap();
+    assert_eq!(load(tenant).await, None);
+    begin(tenant, &named).await;
 
     // A purge under a running rebuild, whose next save must not bring it back.
     begin(&other, &theirs).await;

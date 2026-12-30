@@ -14469,7 +14469,7 @@ mod postgres_integration_migrations {
         );
         assert!(
             backend
-                .begin_reindex_checkpoint(&tenant, &first)
+                .begin_reindex_checkpoint(&tenant, &first, None)
                 .await
                 .unwrap()
         );
@@ -14489,7 +14489,7 @@ mod postgres_integration_migrations {
         );
         assert_eq!(backend.load_reindex_checkpoint(&other).await.unwrap(), None);
         backend
-            .begin_reindex_checkpoint(&tenant, &checkpoint("run-2"))
+            .begin_reindex_checkpoint(&tenant, &checkpoint("run-2"), None)
             .await
             .unwrap();
         assert!(
@@ -14565,7 +14565,7 @@ mod postgres_integration_migrations {
         // `cp-a` still owes a rebuild; `cp-b` owes none.
         for t in [&tenant, &other] {
             backend
-                .begin_reindex_checkpoint(t, &checkpoint("run-3"))
+                .begin_reindex_checkpoint(t, &checkpoint("run-3"), None)
                 .await
                 .unwrap();
         }
@@ -14584,12 +14584,12 @@ mod postgres_integration_migrations {
 
         // Removing index rows, of any type, drops the tenant's checkpoint only.
         backend
-            .begin_reindex_checkpoint(&other, &checkpoint("run-3"))
+            .begin_reindex_checkpoint(&other, &checkpoint("run-3"), None)
             .await
             .unwrap();
         for step in ["clear", "purge_all", "purge_tenant"] {
             backend
-                .begin_reindex_checkpoint(&tenant, &checkpoint("run-4"))
+                .begin_reindex_checkpoint(&tenant, &checkpoint("run-4"), None)
                 .await
                 .unwrap();
             match step {

@@ -20,7 +20,9 @@
 //! them back.
 //!
 //! - `begin` replaces the tenant's checkpoint, whoever owned it, in one atomic
-//!   write. It is the only call that creates a row.
+//!   write. It is the only call that creates a row. A run that continues a
+//!   checkpoint names the `run_id` it read, and then `begin` only takes over
+//!   from that run: whatever deleted the checkpoint since then must win.
 //! - `save` updates the progress **only where `run_id` still matches** and
 //!   reports whether it did. It must never insert: a tenant purge or another
 //!   server taking the rebuild over removes the row under a running job, and an
@@ -37,8 +39,20 @@
 //! only after the index rows it describes were written, so a store that keeps
 //! both in one database needs nothing more: a crash loses the tail of its log,
 //! and the progress is the later write.
+//!
+//! An index that lives elsewhere can also be lost, or go back in time, on its
+//! own. A type's entry in [`CheckpointProgress::indexes`] says which physical
+//! index its pages went to and how many writes that index had seen by then
+//! ([`ReindexTarget::index_state`](super::ReindexTarget::index_state)); a run
+//! does not continue over another index, nor over one that has seen fewer. It is
+//! read again for every save, after the pages the save describes were written.
+//! This notices an index that was deleted, recreated or restored from a
+//! snapshot, one whose data directory was put back from an older copy, and one
+//! that lost acknowledged writes in a crash. It does not notice an index that
+//! lost writes and took at least as many new ones before anything compared the
+//! two, nor documents someone deleted.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -147,6 +161,37 @@ impl StreamCheckpoint {
     }
 }
 
+/// What a writer with an index of its own says about it, so that a rebuild can
+/// tell whether the pages it wrote are still there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexState {
+    /// Names the physical index: the same for as long as it exists, restarts
+    /// included, and never used again for another one.
+    pub identity: String,
+    /// For each shard, the number of the last write a crash of the index is not
+    /// supposed to undo. The numbers only grow while the index is intact.
+    pub written: BTreeMap<String, i64>,
+    /// For each shard, the number of the last write it holds right now. A crash
+    /// may undo the most recent ones, so this is compared and never stored.
+    #[serde(skip)]
+    pub reached: BTreeMap<String, i64>,
+}
+
+impl IndexState {
+    /// Whether the index still holds every write it had when it answered
+    /// `earlier`.
+    fn continues(&self, earlier: &Self) -> bool {
+        self.identity == earlier.identity
+            && earlier
+                .written
+                .iter()
+                .all(|(shard, written)| self.reached.get(shard).is_some_and(|r| r >= written))
+    }
+}
+
+/// The states of the indexes a type is written to, by the writer's position.
+pub(crate) type IndexStates = BTreeMap<usize, IndexState>;
+
 /// How far a checkpointed rebuild got.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointProgress {
@@ -157,6 +202,11 @@ pub struct CheckpointProgress {
     /// the checkpoint has served its purpose and is deleted.
     #[serde(default)]
     pub finished_manifests: BTreeSet<String>,
+    /// The indexes each type reached is written to, by the writer's position,
+    /// for the writers that keep theirs elsewhere. A type without any has no
+    /// entry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub indexes: BTreeMap<String, BTreeMap<usize, IndexState>>,
 }
 
 impl CheckpointProgress {
@@ -184,6 +234,33 @@ impl CheckpointProgress {
         let done = streams.iter().all(|s| s.done);
         let opaque = streams.iter().any(|s| s.walk == CheckpointWalk::Opaque);
         (advanced && !done && !opaque).then_some(streams)
+    }
+
+    /// The types reached so far.
+    pub(crate) fn types(&self) -> BTreeSet<&str> {
+        self.streams
+            .iter()
+            .map(|stream| stream.resource_type.as_str())
+            .collect()
+    }
+
+    /// Whether `indexes` still hold what was written of `resource_type`.
+    pub(crate) fn is_held_by(&self, resource_type: &str, indexes: &IndexStates) -> bool {
+        let empty = IndexStates::new();
+        let recorded = self.indexes.get(resource_type).unwrap_or(&empty);
+        recorded.keys().eq(indexes.keys())
+            && indexes
+                .iter()
+                .all(|(writer, index)| index.continues(&recorded[writer]))
+    }
+
+    /// Records the indexes `resource_type` is written to.
+    pub(crate) fn set_indexes(&mut self, resource_type: &str, indexes: IndexStates) {
+        if indexes.is_empty() {
+            self.indexes.remove(resource_type);
+        } else {
+            self.indexes.insert(resource_type.to_string(), indexes);
+        }
     }
 
     /// Replaces the streams of `resource_type`.
@@ -333,9 +410,15 @@ pub(crate) mod test_support {
         };
         let stored = async || primary.load_reindex_checkpoint(&tenant).await.unwrap();
 
-        let begun = wrapper.begin_reindex_checkpoint(&tenant, &checkpoint).await;
+        let begun = wrapper
+            .begin_reindex_checkpoint(&tenant, &checkpoint, None)
+            .await;
         assert!(begun.unwrap(), "begin");
         assert_eq!(stored().await.as_ref(), Some(&checkpoint), "begin");
+        let taken = wrapper
+            .begin_reindex_checkpoint(&tenant, &checkpoint, Some("not the owner"))
+            .await;
+        assert!(!taken.unwrap(), "begin forwards the run it continues");
 
         checkpoint.progress.streams = vec![StreamCheckpoint {
             cursor: Some("c".to_string()),
@@ -356,7 +439,7 @@ pub(crate) mod test_support {
         assert_eq!(stored().await, None, "clear");
 
         primary
-            .begin_reindex_checkpoint(&tenant, &checkpoint)
+            .begin_reindex_checkpoint(&tenant, &checkpoint, None)
             .await
             .unwrap();
         let orphans = wrapper.clear_orphaned_reindex_checkpoints().await.unwrap();
@@ -403,6 +486,17 @@ mod tests {
                     )
                 }],
                 finished_manifests: manifests(&["m-2"]),
+                indexes: BTreeMap::from([(
+                    "Patient".to_string(),
+                    BTreeMap::from([(
+                        1,
+                        IndexState {
+                            identity: "uuid".to_string(),
+                            written: BTreeMap::from([("0".to_string(), 7)]),
+                            ..IndexState::default()
+                        },
+                    )]),
+                )]),
             },
         }
     }
