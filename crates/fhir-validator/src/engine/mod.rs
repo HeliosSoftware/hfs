@@ -90,6 +90,11 @@ pub struct ValidationOptions {
     /// storage; a caller that has a store prefetches relative `Type/id`
     /// targets here.
     pub resolution_resources: Vec<Value>,
+    /// Instant used as "now" when evaluating a Duration `minValue` /
+    /// `maxValue` on a `date` / `dateTime` / `instant`, as milliseconds since
+    /// the Unix epoch. Unset (the default) uses the time the walk starts, so
+    /// every bound in one run shares one clock.
+    pub now_unix_ms: Option<i64>,
 }
 
 impl Default for ValidationOptions {
@@ -102,6 +107,7 @@ impl Default for ValidationOptions {
             slice_terminology: None,
             slice_binding_version: None,
             resolution_resources: Vec::new(),
+            now_unix_ms: None,
         }
     }
 }

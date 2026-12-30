@@ -308,6 +308,11 @@ pub(crate) fn msg_primitive_regex(type_name: &str, value: &str) -> String {
     format!("value '{value}' is not a valid {type_name}")
 }
 
+/// [helios] a `string` or `markdown` longer than the core 1,048,576-character cap.
+pub(crate) fn msg_primitive_string_length(type_name: &str, actual: usize) -> String {
+    format!("{type_name} length {actual} exceeds 1048576 characters")
+}
+
 /// [helios] a string value longer than the element's `maxLength`.
 pub(crate) fn msg_max_length(max: u64, actual: usize) -> String {
     format!("string length {actual} exceeds maxLength {max}")
@@ -564,6 +569,10 @@ mod tests {
         assert_eq!(
             msg_min_value(&json!("2020-01-01"), &json!("2019-12-31")),
             "value '2019-12-31' is less than minValue '2020-01-01'"
+        );
+        assert_eq!(
+            msg_primitive_string_length("string", 1_048_577),
+            "string length 1048577 exceeds 1048576 characters"
         );
     }
 

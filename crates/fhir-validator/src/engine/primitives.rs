@@ -101,6 +101,20 @@ pub(super) fn validate_primitive(ctx: &mut WalkCtx<'_>, schema: &FhirSchema, dat
         return;
     }
 
+    // Before the regex: a 1 MiB+ string is already invalid, and running the
+    // pattern over it is wasted work. Byte length is an upper bound on the
+    // character count, so short strings skip `chars()`.
+    if matches!(type_name, "string" | "markdown")
+        && let Some(s) = data.as_str()
+        && let Some(length) = string_length_if_over_max(s)
+    {
+        ctx.error(
+            ErrorKind::PrimitiveValue,
+            errors::msg_primitive_string_length(type_name, length),
+        );
+        return;
+    }
+
     if let Some(pattern) = &schema.regex
         && let Some(s) = data.as_str()
         && let Some(re) = compiled(pattern)
@@ -204,6 +218,23 @@ impl JsonClass {
             JsonClass::String => v.is_string(),
         }
     }
+}
+
+/// Core `string.value` `maxLength`, in characters (R4–R6). R5/R6 restate the
+/// same figure as "1,048,576 (1024*1024) characters in size"; R4's informal
+/// "1MB in size" is that number, not a UTF-8 byte cap. `maxLength` in the
+/// engine counts characters (#3922, #3927). `markdown` is a string.
+const STRING_MAX_CHARS: usize = 1_048_576;
+
+/// UTF-8 byte length is at least the character count, so a string whose bytes
+/// fit the character cap cannot exceed it. This is not a byte limit: a longer
+/// UTF-8 payload of fewer characters still has `chars()` counted.
+fn string_length_if_over_max(s: &str) -> Option<usize> {
+    if s.len() <= STRING_MAX_CHARS {
+        return None;
+    }
+    let n = s.chars().count();
+    (n > STRING_MAX_CHARS).then_some(n)
 }
 
 /// The range of the 32-bit integer primitives: `integer` is a signed 32-bit
@@ -412,6 +443,22 @@ mod tests {
     #[test]
     fn invalid_pattern_is_skipped() {
         assert!(compiled("([unclosed").is_none());
+    }
+
+    #[test]
+    fn string_length_cap_is_characters_not_bytes() {
+        assert_eq!(
+            string_length_if_over_max(&"a".repeat(STRING_MAX_CHARS)),
+            None
+        );
+        assert_eq!(
+            string_length_if_over_max(&"a".repeat(STRING_MAX_CHARS + 1)),
+            Some(STRING_MAX_CHARS + 1)
+        );
+        // More than 1 MiB of UTF-8 that is still within the character cap.
+        let emoji = "\u{1F600}".repeat(300_000);
+        assert!(emoji.len() > STRING_MAX_CHARS);
+        assert_eq!(string_length_if_over_max(&emoji), None);
     }
 
     // Rust's `regex` makes `\s`/`\S` Unicode-aware by default, which wrongly

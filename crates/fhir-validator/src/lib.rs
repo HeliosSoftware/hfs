@@ -70,7 +70,20 @@
 //! - `minValue[x]` / `maxValue[x]` report only when the order is certain.
 //!   Dates of different precision that agree as far as both go, date-times in
 //!   different time zones, and Quantities with a `comparator` or another unit
-//!   than the bound are not compared (`engine/bounds.rs`).
+//!   than the bound are not compared (`engine/bounds.rs`). A Duration bound
+//!   on a `date` / `dateTime` / `instant` is evaluated against the validation
+//!   time when the unit is a definite UCUM duration (`ms`, `s`, `min`, `h`,
+//!   `d`, `wk`): minValue subtracts from now, maxValue adds. Calendar units
+//!   (`a`, `mo`) and unknown units are not compared; conversion warns that
+//!   they are not checked. Callers pin the clock with
+//!   [`ValidationOptions::now_unix_ms`]; otherwise the walk uses the current
+//!   time.
+//! - Core `string` and `markdown` values longer than 1,048,576 **characters**
+//!   are rejected (`engine/primitives.rs`). That is `string.value`'s
+//!   `maxLength` (R4–R6) and the R5/R6 wording "1,048,576 (1024*1024)
+//!   characters in size"; UTF-8 byte length is only a fast path because it is
+//!   an upper bound on the character count. `HFS_MAX_BODY_SIZE` defaults to
+//!   128 MiB, so the HTTP body cap does not make this check moot.
 //! - `extensible`-strength bindings are never checked (only `required`,
 //!   per the FHIR Schema spec); a warning mode may come later.
 //! - Constraint evaluation resolves `%resource`/`%rootResource` (and
@@ -85,6 +98,7 @@
 //!   references core extension URLs report `unknown-schema` when exercised.
 
 pub mod converter;
+mod duration;
 pub mod editor;
 pub mod effects;
 pub mod engine;

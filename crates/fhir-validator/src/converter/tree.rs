@@ -11,6 +11,7 @@ use super::{Ed, EdConstraint, EdDiscriminator};
 use crate::resolver::strip_canonical_version as strip_version;
 use crate::schema::{Binding, Constraint, FhirSchema};
 use indexmap::IndexMap;
+use serde_json::Value;
 use std::sync::Arc;
 
 /// One `id` step: an element name plus an optional slice name.
@@ -402,12 +403,14 @@ fn apply_value_keywords(
             && !key.starts_with('_')
             && bound_applies_to_choice_branch(rest, choice_branch, key, ed, warnings)
         {
+            warn_if_duration_relative(rest, choice_branch, key, ed, value, warnings);
             schema.min_value = Some(value.clone());
         } else if let Some(rest) = key.strip_prefix("maxValue")
             && !rest.is_empty()
             && !key.starts_with('_')
             && bound_applies_to_choice_branch(rest, choice_branch, key, ed, warnings)
         {
+            warn_if_duration_relative(rest, choice_branch, key, ed, value, warnings);
             schema.max_value = Some(value.clone());
         }
     }
@@ -437,6 +440,38 @@ fn bound_applies_to_choice_branch(
         ed.path
     ));
     false
+}
+
+/// A `minValueQuantity` / `maxValueQuantity` on a `date` / `dateTime` /
+/// `instant` is a Duration relative to now (R4 ElementDefinition comment).
+/// Definite UCUM units (`ms`/`s`/`min`/`h`/`d`/`wk`) are evaluated at
+/// validation time; calendar units and anything else we cannot convert are
+/// not checked — say so rather than fail silently (#3927).
+fn warn_if_duration_relative(
+    suffix: &str,
+    choice_branch: Option<(&str, &str)>,
+    key: &str,
+    ed: &Ed,
+    value: &Value,
+    warnings: &mut Vec<String>,
+) {
+    if suffix != "Quantity" {
+        return;
+    }
+    let temporal = |code: &str| matches!(code, "date" | "dateTime" | "instant");
+    let is_temporal = match choice_branch {
+        Some((code, _)) => temporal(code),
+        None => ed.types.iter().any(|t| temporal(&t.effective_code())),
+    };
+    if is_temporal
+        && crate::duration::looks_like_relative_duration(value)
+        && crate::duration::duration_to_millis(value).is_none()
+    {
+        warnings.push(format!(
+            "{}: {key} is a Duration relative to the current time and is not checked",
+            ed.path
+        ));
+    }
 }
 
 /// Carry FHIRPath constraints. On non-root elements the ubiquitous inherited

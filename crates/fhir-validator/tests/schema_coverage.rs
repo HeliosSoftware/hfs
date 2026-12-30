@@ -174,9 +174,9 @@ fn expected_absent(ctx: Ctx) -> BTreeSet<String> {
         //
         // `maxLength`, `minValue` and `maxValue` appear in the core spec only
         // on primitive `.value` elements (the `integer` / `integer64` ranges,
-        // the 1 MiB `string` length), which the primitive converter does not
-        // carry. The engine's primitive checks enforce the integer ranges; the
-        // string length is not enforced. Profiles set them.
+        // the 1,048,576-character `string` length), which the primitive
+        // converter does not carry. The engine's primitive checks enforce the
+        // integer ranges and that character cap. Profiles set the rest.
         //
         // `elementPart` comes from a snapshot that expands a primitive into
         // `id` / `extension` / `value`, which the core spec never does.
