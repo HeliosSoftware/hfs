@@ -1517,7 +1517,7 @@ pub(crate) async fn write_resource_in_transaction(
             replaces_same_supplement =
                 supplement_stored_as(client, cs, Some(&cs.resource_json)).await?;
         }
-        delete_resource_in_transaction(client, kind, id).await?;
+        delete_resource_in_transaction(client, kind, id, replaces_same_supplement).await?;
     }
     // Read after the delete: a replacement may reuse the identity it frees.
     let mut identities = resource_identity::ImportIdentities::load(client, &parsed, true).await?;
@@ -1575,17 +1575,29 @@ pub(crate) async fn write_resource_in_transaction(
 }
 
 /// Exact public-ID deletion with all derived rows in the same transaction.
+/// `rewrites_same_supplement` is true when the caller writes the supplement
+/// again as it is stored, which leaves the stored expansions right.
 pub(crate) async fn delete_resource_in_transaction(
     client: &impl GenericClient,
     kind: crate::backends::resource_identity::ResourceKind,
     id: &str,
+    rewrites_same_supplement: bool,
 ) -> Result<(), HtsError> {
+    let is_code_system = matches!(
+        kind,
+        crate::backends::resource_identity::ResourceKind::CodeSystem
+    );
+    let declared_properties = if is_code_system {
+        DECLARES_PROPERTIES
+    } else {
+        "false"
+    };
     // Delete the parent first, matching schema and import lock order.
     // RETURNING also avoids a separate read and a later lock upgrade.
     let deleted = client
         .query_opt(
             &format!(
-                "DELETE FROM {} WHERE {} = $1 RETURNING url",
+                "DELETE FROM {} WHERE {} = $1 RETURNING url, {declared_properties}",
                 kind.table(),
                 kind.postgres_identity_expression()
             ),
@@ -1594,13 +1606,13 @@ pub(crate) async fn delete_resource_in_transaction(
         .await
         .map_err(|error| HtsError::StorageError(error_chain(&error)))?;
     if let Some(row) = deleted
-        && matches!(
-            kind,
-            crate::backends::resource_identity::ResourceKind::CodeSystem
-        )
+        && is_code_system
     {
         let url: String = row.get(0);
         invalidate_expansion_cache_for_system(client, &url).await?;
+        if row.get(1) && !rewrites_same_supplement {
+            invalidate_expansions_for_property_supplement(client).await?;
+        }
     }
     Ok(())
 }
@@ -1642,6 +1654,34 @@ async fn invalidate_expansion_cache_for_system(
         )
         .await
         .map_err(|error| HtsError::StorageError(error_chain(&error)))?;
+    Ok(())
+}
+
+/// True for a `code_systems` row that is a supplement that declares
+/// properties; the same test as
+/// [`crate::backends::supplement_filters::declares_properties`].
+const DECLARES_PROPERTIES: &str = "(CASE WHEN content = 'supplement' \
+     AND jsonb_typeof(resource_json->'property') = 'array' \
+     THEN jsonb_array_length(resource_json->'property') > 0 ELSE false END)";
+
+/// Drop every stored expansion, after a write or removal of a supplement that
+/// declares properties.
+///
+/// Compose filters read the property values of the supplements in use. An
+/// expansion such a filter contributed to is never stored, but one stored
+/// before a supplement was written may lack the codes its values now select,
+/// in a value set of the supplemented code system or in one that imports such
+/// a value set, and the rows do not say which. The same goes for removing a
+/// supplement, or its properties: another one that was not read before, such
+/// as an older version of it, may take its place. All of them go; they are a
+/// cache.
+async fn invalidate_expansions_for_property_supplement(
+    client: &impl GenericClient,
+) -> Result<(), HtsError> {
+    client
+        .execute("DELETE FROM value_set_expansions", &[])
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
     Ok(())
 }
 
@@ -1724,11 +1764,26 @@ async fn write_code_system(
     let mut stored_resource = cs.resource_json.clone();
     stored_resource["id"] = serde_json::Value::String(public_id);
     let resource_json = Some(stored_resource);
-    // Asked before the row is written.
+    // Asked before the row is written. A supplement that stops declaring
+    // properties counts too: an older version of it may take over.
     let drops_expansions =
-        crate::backends::supplement_filters::declares_properties(&cs.resource_json)
-            && !replaces_same_supplement
-            && !supplement_stored_as(client, cs, resource_json.as_ref()).await?;
+        if crate::backends::supplement_filters::declares_properties(&cs.resource_json) {
+            !replaces_same_supplement
+                && !supplement_stored_as(client, cs, resource_json.as_ref()).await?
+        } else {
+            client
+                .query_opt(
+                    &format!(
+                        "SELECT 1 FROM code_systems \
+                         WHERE url = $1 AND COALESCE(version, '') = COALESCE($2, '') \
+                           AND {DECLARES_PROPERTIES}"
+                    ),
+                    &[&cs.url, &cs.version],
+                )
+                .await
+                .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+                .is_some()
+        };
 
     // Upsert keyed on (url, version). The composite UNIQUE index
     // `idx_code_systems_url_version` is the conflict arbiter; the legacy
@@ -1966,16 +2021,7 @@ async fn write_code_system(
 
     invalidate_expansion_cache_for_system(client, &cs.url).await?;
     if drops_expansions {
-        // Compose filters read the property values of the supplements in
-        // use. An expansion such a filter contributed to is never stored,
-        // but one stored before this supplement was written may lack the
-        // codes its values now select, in a value set of the supplemented
-        // code system or in one that imports such a value set, and the rows
-        // do not say which. All of them go; they are a cache.
-        client
-            .execute("DELETE FROM value_set_expansions", &[])
-            .await
-            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+        invalidate_expansions_for_property_supplement(client).await?;
     }
     stats.code_systems += 1;
     Ok(())

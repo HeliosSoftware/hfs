@@ -1357,13 +1357,12 @@ expansions of inline value sets are not used for it either). On PostgreSQL the
 process keeps it in memory like any other expansion, under a key that holds
 the request's `useSupplement` and what an inline value set asks for itself, and
 answers later `$expand` requests from there until the next terminology write.
-Writing a supplement that declares properties drops every
-persisted expansion, so that an expansion computed before the supplement
-existed is not served afterwards (not when the supplement is stored exactly
+Writing or deleting a supplement that declares properties, or writing it
+without them, drops every persisted expansion, so that one computed before the
+supplement existed, or before an older version of it took over again, is not
+served afterwards (not when the supplement is stored exactly
 as it is written again, as on a periodic re-import or an identical `PUT`;
-`meta.versionId` and `meta.lastUpdated` are not compared); since no persisted
-expansion holds what a supplement contributed, changing or deleting one
-leaves nothing stale. Value
+`meta.versionId` and `meta.lastUpdated` are not compared). Value
 sets whose filters read no supplement keep their stored expansions and fast
 paths.
 
