@@ -526,6 +526,8 @@ impl PageFailure {
                 if matches!(classification, BackendError::Internal { .. })
                     && (error.contains_label("RetryableWriteError")
                         || error.contains_label("RetryableError")
+                        || crate::error::mongodb_error_code(error)
+                            .is_some_and(is_transient_write_code)
                         || concern.is_some_and(|error| is_transient_write_code(error.code))
                         || matches!(
                             error.kind.as_ref(),
@@ -690,8 +692,8 @@ fn copy_page_error(error: &Arc<StorageError>) -> StorageError {
 /// `FailedToSatisfyReadPreference`: `mongos` found no primary in a shard.
 const NO_PRIMARY_IN_SHARD: i32 = 133;
 
-/// Whether the code of a write error or a write-concern error says that the
-/// primary changed or went away. The server labels only some of those, and a
+/// Whether the code of a failed command, a write error or a write-concern error
+/// says that the primary changed or went away. The server labels only some of those, and a
 /// write that was applied may be rolled back. The shared classifier leaves such
 /// an error `Internal`; a page can be written again.
 pub(super) fn is_transient_write_code(code: i32) -> bool {
@@ -2717,6 +2719,30 @@ mod tests {
                     ),
                     "{write}, code {code}"
                 );
+            }
+        }
+    }
+
+    /// `mongos` also refuses a whole command, a read or a delete, while a shard
+    /// has no primary (#4342).
+    #[test]
+    fn a_command_a_shard_could_not_take_fails_the_page_as_transient() {
+        let write_error = |code: i32| -> mongodb::error::Error {
+            let error = mongodb::bson::from_document(doc! { "code": code, "errmsg": "refused" });
+            mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(
+                error.unwrap(),
+            ))
+            .into()
+        };
+        for (code, transient) in [(133, true), (121, false)] {
+            for error in [command_error(code), write_error(code)] {
+                let failure = PageFailure::driver("delete page", error);
+                assert_eq!(failure.is_transient_page(), transient, "{failure:?}");
+                let unavailable = matches!(
+                    failure.classified(),
+                    StorageError::Backend(BackendError::Unavailable { .. })
+                );
+                assert_eq!(unavailable, transient, "{failure:?}");
             }
         }
     }
