@@ -1032,9 +1032,6 @@ impl TerminologyProvider for RemoteTerminologyProvider {
     }
 }
 
-/// What a `$validate-code` response says, keeping "cannot tell" apart.
-type CodeVerdict = Membership;
-
 impl RemoteTerminologyProvider {
     /// The cached `$validate-code` answer. A failure to get one is an error.
     async fn answer(
@@ -1065,7 +1062,7 @@ impl RemoteTerminologyProvider {
         &self,
         value_set: &str,
         coded: &CodedValue,
-    ) -> Result<CodeVerdict, TerminologyError> {
+    ) -> Result<Membership, TerminologyError> {
         let url = format!("{}/ValueSet/$validate-code", self.base_url);
         let response = self
             .client
@@ -1081,16 +1078,14 @@ impl RemoteTerminologyProvider {
                 ))
             })?;
         if !response.status().is_success() {
-            let status = response.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Ok(Membership::Unknown(format!(
-                    "the terminology server does not hold '{value_set}'"
-                )));
-            }
+            // HTTP errors stay errors for `validate_code` (fail-closed
+            // bindings still fire). `membership` maps them to unknown, so
+            // slice matching does not treat a missing ValueSet as "not in
+            // the set". Failures are not cached.
             return Err(TerminologyError(format!(
                 "{} returned {}",
                 redact_url(&url),
-                status
+                response.status()
             )));
         }
         let body = crate::terminology::read_json(response, self.max_response_bytes)
@@ -1900,7 +1895,8 @@ mod slice_terminology_answer_tests {
             provider.membership(EDD, &lab_code()).await,
             Membership::Unknown(_)
         ));
-        // The binding check keeps reading "not disproved", as before.
+        // Bindings treat an unchecked system as "not disproved", matching
+        // the embedded core pack, rather than as a failed membership.
         assert!(provider.validate_code(EDD, &lab_code()).await.unwrap());
     }
 
@@ -1917,6 +1913,8 @@ mod slice_terminology_answer_tests {
             provider.membership(EDD, &lab_code()).await,
             Membership::Unknown(_)
         ));
+        // Bindings still see an HTTP error, so fail-closed can report it.
+        assert!(provider.validate_code(EDD, &lab_code()).await.is_err());
     }
 
     #[tokio::test]
@@ -1953,14 +1951,16 @@ mod slice_terminology_answer_tests {
         assert!(provider.validate_code(EDD, &lab_code()).await.is_err());
     }
 
-    /// Optional local check against a terminology server that holds SNOMED CT
-    /// and LOINC, such as a developer's HTS with those releases loaded. CI
-    /// does not run this: those systems are not shipped here. Set
-    /// `HFS_SLICE_TEST_TERMINOLOGY` to the server base URL to run it.
+    /// Optional local check against a running terminology server. CI does
+    /// not set `HFS_SLICE_TEST_TERMINOLOGY`; a developer who has HTS (or
+    /// another `$validate-code` endpoint) locally sets that to the base URL.
     ///
-    /// The IPS ValueSets themselves need not be stored: a server that does
-    /// not hold them answers unknown, which slice matching must keep apart
-    /// from "not in the set".
+    /// `male` in `administrative-gender` must not come back as not-in-set:
+    /// a seed HTS that holds the core ValueSet answers in-set, and one that
+    /// cannot judge it answers unknown. The IPS EDD ValueSet need not be
+    /// stored. A 404 or unknown-system answer is unknown to slice matching,
+    /// never not-in-set; bindings then see either an HTTP error (fail-closed)
+    /// or "not disproved", matching the mock cases above.
     #[tokio::test]
     async fn local_terminology_server_when_configured() {
         let Ok(base) = std::env::var("HFS_SLICE_TEST_TERMINOLOGY") else {
@@ -1979,14 +1979,16 @@ mod slice_terminology_answer_tests {
                 )
                 .await,
             Membership::NotInSet,
-            "a server that cannot judge administrative-gender must say unknown"
+            "administrative-gender must be in-set or unknown, not a false exclusion"
         );
-        // A ValueSet the server may not hold: unknown is a valid answer,
-        // and must not be reported as a binding failure.
         match provider.membership(EDD, &lab_code()).await {
-            Membership::Unknown(_) => {
-                assert!(provider.validate_code(EDD, &lab_code()).await.unwrap());
-            }
+            Membership::Unknown(_) => match provider.validate_code(EDD, &lab_code()).await {
+                Ok(true) => {}
+                Err(_) => {}
+                Ok(false) => panic!(
+                    "a ValueSet the server could not judge must not fail a binding as not-in-set"
+                ),
+            },
             Membership::InSet | Membership::NotInSet => {}
         }
     }

@@ -185,7 +185,8 @@ pub(super) fn validate_slices(
                 }
             }
             // Before two matches are called ambiguous, check the claims
-            // behind them: a false claim does not put the item in a slice.
+            // behind them: a false or unconfirmed claim is not evidence
+            // the item is in two slices.
             let decided = &mut decided_matches[index];
             if decided.len() > 1 {
                 ctx.verify_claims.set(true);

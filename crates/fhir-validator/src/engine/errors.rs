@@ -550,6 +550,10 @@ mod tests {
             "item matches more than one slice: 'A', 'B'"
         );
         assert_eq!(
+            msg_slice_ambiguous(&["A", "B", "C"]),
+            "item matches more than one slice: 'A', 'B', 'C'"
+        );
+        assert_eq!(
             serde_json::to_value(ErrorKind::SliceUnmatched).unwrap(),
             json!("slice-unmatched")
         );

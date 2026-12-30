@@ -142,7 +142,7 @@ impl Default for ValidationOptions {
             resolution_resources: Vec::new(),
             slice_terminology_provider: None,
             slice_constraints: None,
-            fhir_version: FhirVersion::default(),
+            fhir_version: FhirVersion::default_enabled(),
         }
     }
 }
@@ -189,9 +189,9 @@ impl Validator {
         effects: &EffectHandlers<'_>,
     ) -> Vec<ValidationError> {
         // Slice matching asks terminology questions the synchronous walk
-        // cannot answer itself. Walk once to collect them, ask, and walk
-        // again; an answer can place an item in a slice whose own profile
-        // raises further questions, so repeat until none are new.
+        // cannot answer itself. Walk to collect them, ask, and walk again
+        // only while answers are new; an answer can place an item in a
+        // slice whose own profile raises further questions.
         let mut owned;
         let opts = if opts.fhir_version == version {
             opts
@@ -205,20 +205,35 @@ impl Validator {
             .clone()
             .map(AnsweredTerminology::new);
         let questions = TerminologyQuestions::default();
-        if let Some(answered) = &answered {
-            for _ in 0..MAX_TERMINOLOGY_ROUNDS {
-                walk::validate_asking(self.resolver.as_ref(), resource, opts, answered, &questions);
-                if answered.answer(&questions).await == 0 {
-                    break;
-                }
-            }
-        }
         let SyncOutcome {
             mut errors,
             deferred,
         } = match &answered {
             Some(answered) => {
-                walk::validate_asking(self.resolver.as_ref(), resource, opts, answered, &questions)
+                // Keep the walk that had nothing new to ask: a second walk
+                // after `answer` returns 0 would repeat it. Resources with
+                // no slice-terminology questions (the usual $validate) walk
+                // once, as they did before a provider was wired.
+                let mut outcome = walk::validate_asking(
+                    self.resolver.as_ref(),
+                    resource,
+                    opts,
+                    answered,
+                    &questions,
+                );
+                for _ in 0..MAX_TERMINOLOGY_ROUNDS {
+                    if answered.answer(&questions).await == 0 {
+                        break;
+                    }
+                    outcome = walk::validate_asking(
+                        self.resolver.as_ref(),
+                        resource,
+                        opts,
+                        answered,
+                        &questions,
+                    );
+                }
+                outcome
             }
             None => self.validate_sync(resource, opts),
         };

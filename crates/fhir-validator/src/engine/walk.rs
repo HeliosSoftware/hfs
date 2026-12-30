@@ -323,10 +323,10 @@ fn validate_with(
 /// `slice_constraints`. A binding the terminology cannot judge, or an
 /// invariant with no evaluator to run it, leaves the answer
 /// [`Conformance::Unknown`].
-/// Inside a side walk the answer is `true` without a further walk (the type
-/// was checked by the caller): otherwise a profile that slices by a profile
-/// of its own type would walk a nested value once per enclosing level, twice
-/// over.
+/// Inside a side walk the answer is [`Conformance::Conforms`] without a
+/// further walk (the type was checked by the caller): otherwise a profile
+/// that slices by a profile of its own type would walk a nested value once
+/// per enclosing level, twice over.
 pub(super) fn conforms_to(
     ctx: &WalkCtx<'_>,
     schema: Arc<FhirSchema>,
