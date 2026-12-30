@@ -331,6 +331,7 @@ pub async fn finished_rebuild_clears_the_marker<B>(
             since_margin: Duration::from_secs(60),
             ids_max: 0,
         },
+        true,
     )
     .await;
 

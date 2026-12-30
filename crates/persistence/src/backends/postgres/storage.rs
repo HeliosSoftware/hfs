@@ -7564,11 +7564,11 @@ impl ReindexSource for PostgresBackend {
         })
     }
 
-    /// `ANALYZE`s what searches read, if it is due ([`ANALYZE_DUE_SQL`]). A
-    /// server that lost power also lost the counters autovacuum decides by, so it
-    /// may not do this by itself, and a count over a rebuilt type outlived
-    /// `statement_timeout`.
-    async fn refresh_planner_statistics(&self) {
+    /// `ANALYZE`s what searches read; without `force`, only a table for which it
+    /// is due ([`ANALYZE_DUE_SQL`]). A server that lost power also lost the
+    /// counters autovacuum decides by, so it may not do this by itself, and a
+    /// count over a rebuilt type outlived `statement_timeout`.
+    async fn refresh_planner_statistics(&self, force: bool) {
         // With search offloaded `search_index` is not used.
         let tables: &[&str] = if self.is_search_offloaded() {
             &["resources"]
@@ -7576,7 +7576,7 @@ impl ReindexSource for PostgresBackend {
             &["resources", "search_index"]
         };
         for table in tables {
-            if let Err(error) = self.analyze_if_due(table).await {
+            if let Err(error) = self.analyze(table, force).await {
                 tracing::warn!(
                     table,
                     error = %error,
@@ -7589,8 +7589,10 @@ impl ReindexSource for PostgresBackend {
 
 /// Whether the table `$1` has no statistics, or more than twice the pages it had
 /// when they were taken. Analyzing a large `search_index` takes longer than the
-/// rebuild of a small manifest, so one that has them is left to autovacuum. The
-/// name resolves through the connection's `search_path`, as in the `ANALYZE`.
+/// rebuild of a small manifest, so one that has them is left to autovacuum.
+/// `VACUUM` and `CREATE INDEX` bring `relpages` up to date and leave the
+/// statistics old, so this misses growth that one of them followed. The name
+/// resolves through the connection's `search_path`, as in the `ANALYZE`.
 const ANALYZE_DUE_SQL: &str = "\
     SELECT NOT EXISTS (SELECT 1 FROM pg_stats s \
                        WHERE s.schemaname = n.nspname AND s.tablename = c.relname) \
@@ -7602,13 +7604,14 @@ const ANALYZE_DUE_SQL: &str = "\
 impl PostgresBackend {
     /// One transaction per table, so that the lock on one is not held while the
     /// other is analyzed.
-    async fn analyze_if_due(&self, table: &str) -> StorageResult<()> {
+    async fn analyze(&self, table: &str, force: bool) -> StorageResult<()> {
         let mut client = self.get_client().await?;
-        let due: bool = client
-            .query_one(ANALYZE_DUE_SQL, &[&table])
-            .await
-            .or_query_error("Failed to read the table's statistics")?
-            .get(0);
+        let due = force
+            || client
+                .query_one(ANALYZE_DUE_SQL, &[&table])
+                .await
+                .or_query_error("Failed to read the table's statistics")?
+                .get(0);
         if !due {
             return Ok(());
         }
@@ -8467,8 +8470,8 @@ impl ReindexSource for SincePostgresReindexSource {
             .await
     }
 
-    async fn refresh_planner_statistics(&self) {
-        self.backend.refresh_planner_statistics().await;
+    async fn refresh_planner_statistics(&self, force: bool) {
+        self.backend.refresh_planner_statistics(force).await;
     }
 }
 

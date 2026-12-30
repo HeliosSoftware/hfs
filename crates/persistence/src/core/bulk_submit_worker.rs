@@ -1185,6 +1185,10 @@ pub struct DeferredReindexContext {
     /// resources of the requested types stored since then, instead of the
     /// types whole, tenant-wide. `None` asks for the whole types, as before.
     pub ingested_since: Option<DateTime<Utc>>,
+    /// Whether a restarted server resumes this rebuild. The stop may have taken
+    /// the counters the store keeps its planner statistics by, so they are
+    /// refreshed after it whatever its size (#4342).
+    pub resumed: bool,
 }
 
 /// How the deferred rebuild after a manifest is scoped to what the manifest
@@ -1336,6 +1340,8 @@ where
 /// A ledger that cannot be read, or that names nothing, falls back to the
 /// time-scoped types: the receipts are an optimisation, never the only
 /// record that a rebuild is owed.
+///
+/// `resumed` is [`DeferredReindexContext::resumed`].
 #[allow(clippy::too_many_arguments)]
 pub async fn fire_deferred_reindex<J>(
     jobs: &J,
@@ -1346,6 +1352,7 @@ pub async fn fire_deferred_reindex<J>(
     types: Vec<String>,
     added_at: Option<DateTime<Utc>>,
     scoping: DeferredReindexScoping,
+    resumed: bool,
 ) where
     J: BulkSubmitProvider + ?Sized,
 {
@@ -1354,6 +1361,7 @@ pub async fn fire_deferred_reindex<J>(
         manifest_id: Some(manifest_id.to_string()),
         ingested_since: added_at
             .map(|added_at| deferred_reindex_since(added_at, scoping.since_margin)),
+        resumed,
     };
     match deferred_reindex_ledger_ids(jobs, tenant, submission, manifest_id, scoping.ids_max).await
     {
@@ -4235,6 +4243,7 @@ where
                         submission_id: Some(lease.submission_id.to_string()),
                         manifest_id: Some(lease.manifest_id.clone()),
                         ingested_since: None,
+                        resumed: false,
                     };
                     tracing::info!(
                         submission = %lease.submission_id,
@@ -4277,6 +4286,7 @@ where
                     types,
                     added_at,
                     self.reindex_scoping,
+                    false,
                 )
                 .await;
             }

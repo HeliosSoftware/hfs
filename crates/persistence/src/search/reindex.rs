@@ -545,10 +545,16 @@ pub trait ReindexSource: Send + Sync {
     /// automatic driver has no more of them queued. Best-effort: a failure is
     /// logged and does not fail the rebuild. The default does nothing.
     ///
+    /// Without `force` the store may keep statistics it finds usable, because
+    /// refreshing those of a large store takes far longer than a small rebuild.
+    /// It cannot tell every stale one, so a large or a resumed rebuild forces it.
+    ///
     /// On the source because it is the primary, which still answers part of a
     /// search when only Elasticsearch is a [`ReindexTarget`]. A source that
     /// wraps another has to forward it.
-    async fn refresh_planner_statistics(&self) {}
+    async fn refresh_planner_statistics(&self, force: bool) {
+        let _ = force;
+    }
 }
 
 /// A backend that maintains a search index which can be rebuilt.
@@ -2308,6 +2314,14 @@ struct TypeRequest {
 /// requests that named no manifest.
 type TypeRequests = BTreeMap<Option<String>, TypeRequest>;
 
+/// Whether a rebuild of types is no larger than one that names its resources:
+/// what a small submission gets if it keeps no receipts
+/// (`HFS_BULK_SUBMIT_RECEIPT_MODE=errors_only`). Its planner statistics are then
+/// refreshed as after those, not on every submission.
+fn rebuilds_little(since: Option<DateTime<Utc>>, processed: u64) -> bool {
+    since.is_some() && processed <= DEFAULT_MAX_GENERATION_RESOURCES as u64
+}
+
 /// What a generation over all of `requests` rebuilds: every type, from the
 /// earliest floor ([`PendingSince::merge`]).
 fn merged_type_request(requests: &TypeRequests) -> TypeRequest {
@@ -2353,6 +2367,9 @@ struct AutomaticTenantState {
     /// `type_requests`, instead of replacing it the way `context` is.
     owed_manifests: BTreeSet<String>,
     options: AutomaticRunOptions,
+    /// Whether a restarted server resumes any of the work merged so far
+    /// ([`DeferredReindexContext::resumed`]).
+    resumed: bool,
     waiting_for_generation: bool,
     /// Where to clear the "still owes a rebuild" marker once a generation
     /// finishes (#1125).
@@ -2397,6 +2414,7 @@ impl AutomaticTenantState {
             }
         }
         self.owe_manifest(context);
+        self.resumed |= context.resumed;
     }
 
     fn queued_resources(&self) -> usize {
@@ -3562,7 +3580,8 @@ impl AutomaticReindexCoordinator {
         limits: AutomaticReindexLimits,
         _resident_permit: tokio::sync::OwnedSemaphorePermit,
     ) {
-        let mut rebuilt_by_id = false;
+        // A generation that did not refresh the planner statistics for certain.
+        let mut rebuilt_little = false;
         loop {
             // Read before the requests are taken: it decides which of them the
             // generation takes. `plan_checkpoint` has the last word.
@@ -3782,7 +3801,7 @@ impl AutomaticReindexCoordinator {
             // `Some(n)`: this generation's retry was queued, covering `n`
             // resources, or every resource of its types when `None`.
             let mut retry: Option<Option<usize>> = None;
-            let continue_driver = {
+            let (continue_driver, resumed) = {
                 let mut tenants = self.tenants.lock().await;
                 let Some(state) = tenants.get_mut(&tenant_id) else {
                     return;
@@ -3883,20 +3902,27 @@ impl AutomaticReindexCoordinator {
                 ) {
                     state.owed_manifests.retain(|id| !worked.contains(id));
                 }
+                let resumed = state.resumed;
                 if state.type_requests.is_empty() && state.resource_requests.is_empty() {
                     tenants.remove(&tenant_id);
-                    false
+                    (false, resumed)
                 } else {
-                    true
+                    (true, resumed)
                 }
             };
             self.tenant_changed.notify_waiters();
 
-            // Once for all the generations that named resources, and before the
-            // last markers go, so a restart in between repeats it.
-            rebuilt_by_id |= matches!(scope, GenerationScope::Resources(_));
-            if !continue_driver && rebuilt_by_id {
-                op.source.refresh_planner_statistics().await;
+            // Once for all the small generations, and before the last markers go,
+            // so a restart in between repeats it. The run of a large one did it.
+            rebuilt_little |= match &scope {
+                GenerationScope::Resources(_) => true,
+                GenerationScope::Types { since, .. } => job_id
+                    .as_ref()
+                    .and_then(|id| op.jobs.read().get(id).map(|p| p.processed_resources))
+                    .is_some_and(|processed| rebuilds_little(*since, processed)),
+            };
+            if !continue_driver && rebuilt_little {
+                op.source.refresh_planner_statistics(resumed).await;
             }
 
             // The rebuild these manifests owed has run — cleanly, or with
@@ -6655,7 +6681,12 @@ async fn run_reindex(
     );
 
     if !request.clear_only && named_resources.is_none() {
-        source.refresh_planner_statistics().await;
+        let processed = jobs
+            .read()
+            .get(&job_id)
+            .map_or(0, |progress| progress.processed_resources);
+        let force = !rebuilds_little(request.updated_since, processed);
+        source.refresh_planner_statistics(force).await;
     }
 
     // Tell the writers what was rebuilt in full before the job reads
@@ -8570,6 +8601,7 @@ mod tests {
             submission_id: Some("submission-1213".to_string()),
             manifest_id: Some(manifest_id.to_string()),
             ingested_since: None,
+            resumed: false,
         }
     }
 

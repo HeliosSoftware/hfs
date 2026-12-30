@@ -47,6 +47,8 @@ struct Reads {
     no_floor: bool,
     /// The rebuild drops the value indexes and builds them at its end.
     bulk_index_rebuild: bool,
+    /// The manifests have just been ingested; no server was restarted.
+    live: bool,
     hung: tokio::sync::Notify,
     during_count: tokio::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
@@ -145,8 +147,8 @@ impl ReindexSource for TrackedSource {
         Ok(self.view(self.inner.clone().with_updated_since(since)?))
     }
 
-    async fn refresh_planner_statistics(&self) {
-        self.inner.refresh_planner_statistics().await;
+    async fn refresh_planner_statistics(&self, force: bool) {
+        self.inner.refresh_planner_statistics(force).await;
     }
 }
 
@@ -375,6 +377,7 @@ async fn start_server<B>(
                     0
                 },
             },
+            !reads.live,
         )
         .await;
     }
@@ -605,6 +608,45 @@ pub async fn assert_a_restart_repeats_only_the_manifests_under_way<B>(
         left.len() * PATIENTS
     );
     assert_eq!(found(&*backend, &tenant).await, 5 * PATIENTS);
+}
+
+/// Rebuilds one small manifest to its end, by the ids of its resources or by its
+/// type, `whole` or since the manifest was registered, on a running server
+/// (`live`) or a restarted one.
+#[allow(dead_code)] // Only PostgreSQL keeps planner statistics.
+pub async fn rebuild_one<B>(
+    backend: &Arc<B>,
+    registries: &Arc<TenantSearchRegistries>,
+    by_id: bool,
+    whole: bool,
+    live: bool,
+) where
+    B: StreamingBulkSubmitProvider
+        + SubmitClaimStrategy
+        + SubmitWorkerStorage
+        + ReindexSource
+        + ReindexTarget
+        + 'static,
+{
+    let writers: [Arc<dyn ReindexTarget>; 1] = [backend.clone()];
+    let tenant = tenant("rebuild-one");
+    let manifest_id = seed_ids(&**backend, &tenant, "one").await;
+    let reads = Arc::new(Reads {
+        by_id,
+        no_floor: whole,
+        live,
+        ..Default::default()
+    });
+    start_server(
+        backend,
+        registries,
+        &writers,
+        backend.clone(),
+        &reads,
+        &[&manifest_id],
+    )
+    .await;
+    wait_settled(&**backend, &tenant, &manifest_id).await;
 }
 
 /// Another manifest that is pending next to the interrupted rebuild, and which

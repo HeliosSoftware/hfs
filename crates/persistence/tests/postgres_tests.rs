@@ -2455,9 +2455,10 @@ mod postgres_integration {
     }
 
     /// A power cut takes the counters autovacuum decides by, so the rebuild a
-    /// restart resumes ends with an `ANALYZE` (#4342), but only of a table that
-    /// has no statistics or outgrew them: on a large one it costs more than a
-    /// small manifest. Its own database: every other test's rebuild analyzes the
+    /// restart resumes ends with an `ANALYZE` (#4342), as does one of whole types.
+    /// The one after a small submission analyzes only a table that has no
+    /// statistics or outgrew them: on a large one it costs more than the
+    /// submission. Its own database: every other test's rebuild analyzes the
     /// shared tables.
     #[tokio::test]
     async fn postgres_reindex_ends_with_an_analyze_when_one_is_due() {
@@ -2526,20 +2527,49 @@ mod postgres_integration {
         grow(&backend, 200).await;
         super::resume_interrupted::assert_a_restart_repeats_only_the_manifests_under_way(
             backend.clone(),
-            registries,
+            registries.clone(),
         )
         .await;
         let named = analyzed(&backend).await;
-        assert_eq!(named, resumed.map(|count| count + 1));
+        // Twice if the driver ran out of work before the next manifest came.
+        for (named, resumed) in named.iter().zip(resumed) {
+            assert!((1..=2).contains(&(named - resumed)), "{resumed} {named}");
+        }
 
-        // Little new since then.
-        grow(&backend, 1).await;
-        backend.refresh_planner_statistics().await;
-        assert_eq!(analyzed(&backend).await, named);
+        // Far larger again, but `VACUUM` and `CREATE INDEX` hide it: they bring
+        // `relpages` up to date and leave the statistics old.
+        grow(&backend, 200).await;
+        let client = backend.get_client().await.unwrap();
+        client
+            .batch_execute("VACUUM resources, search_index")
+            .await
+            .unwrap();
+        client
+            .batch_execute("CREATE INDEX hide_growth ON search_index (tenant_id)")
+            .await
+            .unwrap();
+        drop(client);
+        let mut before = named;
+        for (by_id, whole, live, expected) in [
+            (true, false, true, 0),
+            (false, false, true, 0),
+            (false, true, true, 1),
+            (true, false, false, 1),
+            (false, false, false, 1),
+        ] {
+            super::resume_interrupted::rebuild_one(&backend, &registries, by_id, whole, live).await;
+            let after = analyzed(&backend).await;
+            assert_eq!(
+                after,
+                before.map(|count| count + expected),
+                "by_id={by_id} whole={whole} live={live}"
+            );
+            before = after;
+        }
+        let named = before;
 
         // The request timeout, which counts lock waits, does not apply. With
         // search offloaded `search_index` is left alone.
-        grow(&backend, 200).await;
         let mut offloaded = PostgresBackend::new(PostgresConfig {
             statement_timeout_ms: 300,
             ..backend.config().clone()
@@ -2553,7 +2583,7 @@ mod postgres_integration {
             .batch_execute("LOCK TABLE resources IN SHARE UPDATE EXCLUSIVE MODE")
             .await
             .unwrap();
-        let analyze = tokio::spawn(async move { offloaded.refresh_planner_statistics().await });
+        let analyze = tokio::spawn(async move { offloaded.refresh_planner_statistics(true).await });
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
         holder.rollback().await.unwrap();
         drop(client);

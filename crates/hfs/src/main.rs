@@ -4312,6 +4312,7 @@ fn spawn_submit_workers(
                             manifest.resource_types,
                             manifest.added_at,
                             reindex_scoping,
+                            true,
                         )
                         .await;
                     }
