@@ -455,6 +455,10 @@ pub(super) struct Memo {
     /// Of the value set being evaluated: `system|version` of the clauses, its
     /// own and those of what it imports, that pin a version nobody has.
     unknown_pins: BTreeSet<String>,
+    /// What the store has resolved for the evaluations, and whether the value
+    /// set being evaluated was before, for other supplements: the reads the
+    /// store repeats count as they do within one expansion.
+    part: request_rows::EvaluationPart,
     /// What the request asks for itself, once known.
     asked: Option<Asked>,
     /// What this holds of the limit on what a request keeps, apart from the
@@ -1067,10 +1071,13 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
                 // Looking at its references was paid for once.
                 self.charge(REFERENCE_WORK)?;
             }
+            let repeating = !self.memo.nodes[node].codes.is_empty();
+            let repeating_around = std::mem::replace(&mut self.memo.part.repeating, repeating);
             self.memo.nodes[node].evaluating = true;
             let around = std::mem::take(&mut self.memo.unknown_pins);
             let outcome = self.evaluate(node, depth).await;
             self.memo.nodes[node].evaluating = false;
+            self.memo.part.repeating = repeating_around;
             let asked = std::mem::replace(&mut self.asked, asked_around);
             let pins = std::mem::replace(&mut self.memo.unknown_pins, around);
             self.memo.unknown_pins.extend(pins.iter().cloned());
@@ -1141,6 +1148,7 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
         let versions = StoredVersions::of(self.req, &value_set, |_| true);
         let request = self.store_request(value_set);
         let answer = self.overlay.ask_stored(self.ctx, request, &versions);
+        let answer = request_rows::as_part(self.memo.part.clone(), answer);
         let entries = match request_rows::without_persisting(answer).await {
             Ok(response) => response.contains,
             // It is a part of what is evaluated, and that part is empty.
@@ -1737,6 +1745,7 @@ impl<'a, B: TerminologyBackend> Evaluation<'a, B> {
             }
             self.overlay.supplied.budget.charge_store_read()?;
             let answer = self.overlay.ask_stored(self.ctx, request, &versions);
+            let answer = request_rows::as_part(self.memo.part.clone(), answer);
             let response = match request_rows::without_persisting(answer).await {
                 // The clauses left to the store refer to value sets nobody
                 // has. The others were answered here, so it is no error, as

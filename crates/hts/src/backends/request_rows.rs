@@ -6,7 +6,7 @@
 //! budget started inside it also counts towards that total. The expansions of
 //! stored value sets are kept there too, so each is loaded and counted once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -35,6 +35,32 @@ tokio::task_local! {
     static TOTAL: Arc<RequestTotal>;
     static OF_ONE_REQUEST: ();
     static STATING_VERSIONS: ();
+    static PART: EvaluationPart;
+}
+
+/// One of several expansions that are parts of one evaluation. Each starts
+/// without what the others resolved, so what it evaluates again for other
+/// supplements is told from this.
+#[derive(Clone, Default)]
+pub(super) struct EvaluationPart {
+    /// The references the evaluation resolved so far whose codes depend on
+    /// the supplements asked for.
+    pub(super) supplement_dependent: Arc<Mutex<HashSet<String>>>,
+    /// The value set itself was evaluated before, for other supplements.
+    pub(super) repeating: bool,
+}
+
+/// Runs `work`, an expansion that is `part` of an evaluation.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(super) async fn as_part<F: Future>(part: EvaluationPart, work: F) -> F::Output {
+    PART.scope(part, work).await
+}
+
+/// What the current task is a part of ([`as_part`]). It belongs to the task,
+/// as [`current`] does.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(super) fn current_part() -> Option<EvaluationPart> {
+    PART.try_with(Clone::clone).ok()
 }
 
 /// Runs `work`, whose inline value sets were put together for one request:
