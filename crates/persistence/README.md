@@ -3662,6 +3662,18 @@ checkpoint's store (Elasticsearch) says which index it is and how far it was
 written through `ReindexTarget::index_state`, and a rebuild starts over when it is
 another index or went back.
 
+On PostgreSQL every rebuild, resumed or not, `$reindex` included, ends with
+`ANALYZE resources, search_index` (`ReindexSource::refresh_planner_statistics`;
+only `resources` when search is offloaded to Elasticsearch). Bulk-submit rebuilds
+that name their resources share one, after the last. A crash of PostgreSQL resets
+the counters autovacuum decides by, so it may not analyze the tables by itself,
+and `Observation?status=final&_summary=count` then ran into the 30 s
+`statement_timeout` instead of taking 0.73 s. The `ANALYZE` has no
+`statement_timeout`, waits at most 30 s for a lock, and on failure only logs a
+warning. A crash
+that leaves no rebuild pending is **not** covered: nothing runs at that start, so
+if searches are slow after one, run `ANALYZE resources, search_index;` by hand.
+
 > **Warning: going back to a build before #4342 and then upgrading again.** The
 > older build does not know `search_reindex_checkpoints` and leaves its rows in
 > place when it purges or clears the index (`$reindex` with `clearOnly`). The newer

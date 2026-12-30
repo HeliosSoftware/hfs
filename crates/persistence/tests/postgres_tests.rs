@@ -2454,6 +2454,78 @@ mod postgres_integration {
         super::resume_interrupted::assert_interrupted_rebuild_resumes(backend, registries).await;
     }
 
+    /// A power cut takes the counters autovacuum decides by, so the rebuild a
+    /// restart resumes ends with an `ANALYZE` (#4342). Its own database: every
+    /// other test's rebuild analyzes the shared tables.
+    #[tokio::test]
+    async fn postgres_reindex_ends_with_an_analyze() {
+        use helios_persistence::search::ReindexSource;
+
+        /// How often `resources` and `search_index` were analyzed by command.
+        async fn analyzed(backend: &PostgresBackend) -> [i64; 2] {
+            // A session reports its counters at most once a second.
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let client = backend.get_client().await.unwrap();
+            let mut counts = [0; 2];
+            for (count, table) in counts.iter_mut().zip(["resources", "search_index"]) {
+                *count = client
+                    .query_one(
+                        "SELECT analyze_count FROM pg_stat_user_tables WHERE relname = $1",
+                        &[&table],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+            }
+            counts
+        }
+
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(hfs1407_backend(false).await);
+        let registries = backend.tenant_registries().clone();
+        let fresh = analyzed(&backend).await;
+
+        // Whole types: twice interrupted, twice resumed.
+        super::resume_interrupted::assert_interrupted_rebuild_resumes(
+            backend.clone(),
+            registries.clone(),
+        )
+        .await;
+        let resumed = analyzed(&backend).await;
+        assert_eq!(resumed, fresh.map(|count| count + 2));
+
+        // Named resources: not once per group of manifests.
+        super::resume_interrupted::assert_a_restart_repeats_only_the_manifests_under_way(
+            backend.clone(),
+            registries,
+        )
+        .await;
+        let named = analyzed(&backend).await;
+        assert_eq!(named, resumed.map(|count| count + 1));
+
+        // The request timeout, which counts lock waits, does not apply. With
+        // search offloaded `search_index` is left alone.
+        let mut offloaded = PostgresBackend::new(PostgresConfig {
+            statement_timeout_ms: 300,
+            ..backend.config().clone()
+        })
+        .await
+        .unwrap();
+        offloaded.set_search_offloaded(true);
+        let mut client = backend.get_client().await.unwrap();
+        let holder = client.transaction().await.unwrap();
+        holder
+            .batch_execute("LOCK TABLE resources IN SHARE UPDATE EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let analyze = tokio::spawn(async move { offloaded.refresh_planner_statistics().await });
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        holder.rollback().await.unwrap();
+        drop(client);
+        analyze.await.unwrap();
+        assert_eq!(analyzed(&backend).await, [named[0] + 1, named[1]]);
+    }
+
     #[tokio::test]
     async fn postgres_reindex_checkpoint_survives_another_pending_manifest() {
         let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;

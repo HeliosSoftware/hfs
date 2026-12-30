@@ -142,6 +142,10 @@ impl ReindexSource for TrackedSource {
     ) -> StorageResult<Arc<dyn ReindexSource>> {
         Ok(self.view(self.inner.clone().with_updated_since(since)?))
     }
+
+    async fn refresh_planner_statistics(&self) {
+        self.inner.refresh_planner_statistics().await;
+    }
 }
 
 /// The store as the ledger of a server that loses power right after a rebuild:

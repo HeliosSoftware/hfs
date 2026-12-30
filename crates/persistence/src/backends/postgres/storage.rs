@@ -7563,6 +7563,43 @@ impl ReindexSource for PostgresBackend {
             skipped: Vec::new(),
         })
     }
+
+    /// `ANALYZE`s what searches read. A server that lost power also lost the
+    /// counters autovacuum decides by, so it does not do this by itself, and a
+    /// count over a rebuilt type outlived `statement_timeout`. The names resolve
+    /// through the connection's `search_path`, like every other statement's.
+    async fn refresh_planner_statistics(&self) {
+        // With search offloaded `search_index` is not used.
+        let tables = if self.is_search_offloaded() {
+            "resources"
+        } else {
+            "resources, search_index"
+        };
+        let analyzed = async {
+            let mut client = self.get_client().await?;
+            let tx = client
+                .transaction()
+                .await
+                .or_query_error("Failed to begin ANALYZE")?;
+            // The request timeout does not apply; waiting for a VACUUM or a
+            // schema change to let go of the table does have a limit.
+            tx.batch_execute("SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = '30s'")
+                .await
+                .or_query_error("Failed to set the ANALYZE timeouts")?;
+            tx.batch_execute(&format!("ANALYZE {tables}"))
+                .await
+                .or_query_error("Failed to ANALYZE")?;
+            tx.commit().await.or_query_error("Failed to commit ANALYZE")
+        }
+        .await;
+        if let Err(error) = analyzed {
+            tracing::warn!(
+                tables,
+                error = %error,
+                "could not refresh the planner statistics after a search index rebuild; searches may be slow until ANALYZE runs"
+            );
+        }
+    }
 }
 
 impl PostgresBackend {
@@ -8404,6 +8441,10 @@ impl ReindexSource for SincePostgresReindexSource {
         self.backend
             .fetch_resources_by_ids(tenant, resource_type, ids)
             .await
+    }
+
+    async fn refresh_planner_statistics(&self) {
+        self.backend.refresh_planner_statistics().await;
     }
 }
 

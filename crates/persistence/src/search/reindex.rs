@@ -539,6 +539,16 @@ pub trait ReindexSource: Send + Sync {
         let _ = (tenant, resource_types, since);
         Ok(None)
     }
+
+    /// Refreshes the statistics the store plans searches with, once a rebuild
+    /// is over: of whole types when the run ends, of named resources when the
+    /// automatic driver has no more of them queued. Best-effort: a failure is
+    /// logged and does not fail the rebuild. The default does nothing.
+    ///
+    /// On the source because it is the primary, which still answers part of a
+    /// search when only Elasticsearch is a [`ReindexTarget`]. A source that
+    /// wraps another has to forward it.
+    async fn refresh_planner_statistics(&self) {}
 }
 
 /// A backend that maintains a search index which can be rebuilt.
@@ -3543,6 +3553,7 @@ impl AutomaticReindexCoordinator {
             let resumable = match ledger {
                 Some(ledger) => {
                     let fingerprint = op.checkpoint_fingerprint(&tenant);
+        let mut rebuilt_by_id = false;
                     ledger
                         .load_checkpoint(&tenant)
                         .await
@@ -3872,6 +3883,13 @@ impl AutomaticReindexCoordinator {
                 // a marker's clear fails or is lost, the next start finds the
                 // rebuild done and only clears the marker (#4342).
                 let mut finished = BTreeSet::new();
+            // Once for all the generations that named resources, and before the
+            // last markers go, so a restart in between repeats it.
+            rebuilt_by_id |= matches!(scope, GenerationScope::Resources(_));
+            if !continue_driver && rebuilt_by_id {
+                op.source.refresh_planner_statistics().await;
+            }
+
                 for manifest_id in &owed_manifests {
                     if ledger.rebuild_finished(&tenant, manifest_id).await {
                         finished.insert(manifest_id.clone());
@@ -6609,6 +6627,10 @@ async fn run_reindex(
         };
         for writer in &writers {
             writer.reindex_run_completed(&tenant, coverage).await;
+    if !request.clear_only && named_resources.is_none() {
+        source.refresh_planner_statistics().await;
+    }
+
         }
     }
     // A checkpointed run may cover fewer types than the snapshot, or follow a
