@@ -1,9 +1,12 @@
 // Shared #1125 deferred-rebuild marker regressions (#1283), run against every
 // backend whose job store records it. The including module aliases the
 // library as `persistence`.
-use persistence::core::bulk_submit::{BulkSubmitProvider, SubmissionId};
+use persistence::core::bulk_submit::{
+    BulkProcessingOptions, BulkSubmitProvider, StreamingBulkSubmitProvider, SubmissionId,
+};
 use persistence::core::bulk_submit_worker::{
     ManifestLease, PendingReindex, SubmitClaimStrategy, SubmitWorkerStorage,
+    clear_empty_pending_reindex,
 };
 use persistence::core::{DeferredReindexScoping, ManifestPublicationStatus, fire_deferred_reindex};
 use persistence::core::{PurgableStorage, ResourceStorage, WorkerId};
@@ -111,6 +114,57 @@ pub async fn publication_records_the_owed_rebuild<B>(
             }
             assert_eq!(backend.load_reindex_checkpoint(tenant).await.unwrap(), None);
         }
+    }
+}
+
+/// A marker that names no type is cleared if the manifest stored nothing, and
+/// stays if it did (#4342).
+pub async fn a_marker_without_types_is_cleared_unless_something_was_stored<B>(
+    backend: &B,
+    tenant: &TenantContext,
+) where
+    B: StreamingBulkSubmitProvider + SubmitClaimStrategy + SubmitWorkerStorage,
+{
+    for stored in [false, true] {
+        let submission = SubmissionId::generate("no-types");
+        backend
+            .create_submission(tenant, &submission, None)
+            .await
+            .unwrap();
+        let manifest_id = backend
+            .add_manifest(tenant, &submission, Some("http://provider/n.json"), None)
+            .await
+            .unwrap()
+            .manifest_id;
+        let worker = WorkerId::new("no-types");
+        let lease = claim_manifest(backend, &worker, &submission, &manifest_id).await;
+        if stored {
+            backend
+                .process_ndjson_stream(
+                    tenant,
+                    &submission,
+                    &manifest_id,
+                    "Patient",
+                    Box::new(std::io::Cursor::new(
+                        b"{\"resourceType\":\"Patient\",\"id\":\"no-types\"}\n".to_vec(),
+                    )),
+                    &BulkProcessingOptions::new().with_file_url("http://provider/P.ndjson"),
+                )
+                .await
+                .unwrap();
+        }
+        backend
+            .mark_manifest_index_pending(&lease, &[])
+            .await
+            .unwrap();
+        backend.finish_manifest(&lease).await.unwrap();
+        let mut pending = pending_for(backend, &manifest_id).await.unwrap();
+        // SQLite finds the types of a manifest that stored something.
+        assert!(stored || pending.resource_types.is_empty());
+        pending.resource_types.clear();
+
+        clear_empty_pending_reindex(backend, &pending).await;
+        assert_eq!(pending_for(backend, &manifest_id).await.is_some(), stored);
     }
 }
 

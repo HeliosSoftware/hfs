@@ -16232,6 +16232,19 @@ mod bulk_submit {
         .await;
     }
 
+    /// See `index_pending_contract::a_marker_without_types_is_cleared_unless_something_was_stored` (#4342).
+    #[tokio::test]
+    async fn test_submit_a_marker_without_types_is_cleared_unless_something_was_stored() {
+        let Some(backend) = create_backend("submit_no_types").await else {
+            return;
+        };
+        index_pending_contract::a_marker_without_types_is_cleared_unless_something_was_stored(
+            &backend,
+            &create_tenant("submit-no-types"),
+        )
+        .await;
+    }
+
     /// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
     #[tokio::test]
     async fn test_submit_finished_rebuild_clears_the_marker() {

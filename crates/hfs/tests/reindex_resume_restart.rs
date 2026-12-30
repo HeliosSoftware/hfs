@@ -384,3 +384,42 @@ async fn a_killed_server_resumes_its_index_rebuild_and_never_repeats_a_finished_
     assert_eq!(hfs.female_patients().await, PATIENTS);
     hfs.kill();
 }
+
+/// A manifest that stored nothing leaves no receipt to find its types in. A
+/// marker on it would never be cleared, and its submission never purged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_clears_the_marker_of_a_manifest_that_stored_nothing() {
+    let work = Work::new();
+    let tenant = TenantContext::new(TenantId::new("default"), TenantPermissions::full_access());
+    let store = work.store();
+    store.init_schema().expect("schema");
+    let submission = SubmissionId::new("data-provider", "stored-nothing");
+    store
+        .create_submission(&tenant, &submission, None)
+        .await
+        .expect("create submission");
+    store
+        .add_manifest(
+            &tenant,
+            &submission,
+            Some("https://provider.example/manifest.json"),
+            None,
+        )
+        .await
+        .expect("add manifest");
+    let lease = store
+        .claim_next_manifest(&WorkerId::new("seed"), Duration::from_secs(600))
+        .await
+        .expect("claim")
+        .expect("a pending manifest");
+    store.finish_manifest(&lease).await.expect("finish");
+    mark(&store, &lease).await;
+
+    let hfs = Hfs::start(&work, "stored-nothing").await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while owes_rebuild(&store).await {
+        assert!(Instant::now() < deadline, "still owed:\n{}", hfs.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    hfs.kill();
+}

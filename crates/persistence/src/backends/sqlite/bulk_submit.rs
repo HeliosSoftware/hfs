@@ -2803,9 +2803,8 @@ impl SubmitWorkerStorage for SqliteBackend {
                     params![tenant_id, submitter, submission_id, manifest_id],
                     |r| r.get::<_, String>(0),
                 )
-                .map_err(|e| internal_error(format!("query pending types: {e}")))?
-                .filter_map(Result::ok)
-                .collect();
+                .and_then(Iterator::collect)
+                .map_err(|e| internal_error(format!("query pending types: {e}")))?;
             pending.push(PendingReindex {
                 tenant: TenantContext::new(
                     TenantId::new(tenant_id),
@@ -6763,6 +6762,24 @@ mod tests {
             .unwrap()
             .expect("the manifest row");
         assert_eq!(pending[0].added_at, Some(manifest.added_at));
+
+        // A receipt that cannot be read is an error, not a manifest without types,
+        // whose marker the next start would clear (#4342).
+        let set_type = |value: &str| {
+            backend
+                .get_connection()
+                .unwrap()
+                .execute(
+                    &format!(
+                        "UPDATE bulk_entry_results SET resource_type = {value} WHERE line_number = 2"
+                    ),
+                    [],
+                )
+                .unwrap();
+        };
+        set_type("x'ff'");
+        assert!(backend.list_manifests_awaiting_reindex(10).await.is_err());
+        set_type("'Provenance'");
 
         backend
             .clear_manifest_index_pending(&tenant, &lease.manifest_id)

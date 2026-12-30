@@ -551,6 +551,51 @@ where
     }
 }
 
+/// Clears the marker of a `manifest` listed without a type, if it stored nothing:
+/// no rebuild would ever clear it, and until then its submission is not purged
+/// (#4342). If its counters say that it did store something, or cannot be read,
+/// the marker stays.
+pub async fn clear_empty_pending_reindex<J>(jobs: &J, manifest: &PendingReindex)
+where
+    J: BulkSubmitProvider + SubmitWorkerStorage + ?Sized,
+{
+    let cleared: StorageResult<bool> = async {
+        let stored = jobs
+            .get_manifest(
+                &manifest.tenant,
+                &manifest.submission,
+                &manifest.manifest_id,
+            )
+            .await?;
+        if stored.is_some_and(|stored| stored.processed_entries > 0) {
+            return Ok(false);
+        }
+        jobs.clear_manifest_index_pending(&manifest.tenant, &manifest.manifest_id)
+            .await?;
+        Ok(true)
+    }
+    .await;
+    let (submission, manifest_id) = (&manifest.submission, &manifest.manifest_id);
+    match cleared {
+        Ok(true) => tracing::info!(
+            submission = %submission,
+            manifest = %manifest_id,
+            "the manifest stored no resource, so it owes no search-index rebuild"
+        ),
+        Ok(false) => tracing::warn!(
+            submission = %submission,
+            manifest = %manifest_id,
+            "the manifest owes a search-index rebuild, but nothing says of which types; run $reindex. Its submission is kept until then"
+        ),
+        Err(e) => tracing::warn!(
+            submission = %submission,
+            manifest = %manifest_id,
+            error = %e,
+            "could not tell whether the manifest owes a search-index rebuild; the next start looks again"
+        ),
+    }
+}
+
 /// Puts the manifests a stored checkpoint names ahead of their tenant's other
 /// pending manifests, keeping the order otherwise (#4342).
 ///
@@ -877,7 +922,10 @@ pub trait SubmitWorkerStorage: Send + Sync {
     /// move `updated_at`, so age alone does not mean idle. That holds for
     /// `complete` too -- it says the submitter will send no further manifests,
     /// not that the registered ones are done, and a large manifest can ingest
-    /// for longer than the TTL.
+    /// for longer than the TTL. Nor is a submission listed, `aborted` ones
+    /// included, while a manifest of it owes a search-index rebuild
+    /// ([`Self::mark_manifest_index_pending`]): the marker goes with the manifest,
+    /// and a restart would then not resume the rebuild (#4342).
     /// Each entry carries the stored status so [`sweep_expired_submissions`]
     /// can abort the abandoned ones (which resets `updated_at`, giving them one
     /// more TTL of grace) and purge the terminal ones.
@@ -894,7 +942,7 @@ pub trait SubmitWorkerStorage: Send + Sync {
     ///
     /// Re-checks atomically that the submission is still terminal, that
     /// `updated_at < cutoff` and that it has no `pending` / `processing`
-    /// manifest; returns `Ok(false)` (and deletes nothing) when it is not, or
+    /// manifest and none that owes a search-index rebuild; returns `Ok(false)` (and deletes nothing) when it is not, or
     /// when it no longer exists. Idempotent. Callers must delete the
     /// output-store objects first ([`sweep_expired_submissions`] does): once the
     /// record is gone nothing can find those objects any more.

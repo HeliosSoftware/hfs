@@ -4300,6 +4300,11 @@ fn spawn_submit_workers(
                         .await;
                     for manifest in pending {
                         if manifest.resource_types.is_empty() {
+                            helios_persistence::core::bulk_submit_worker::clear_empty_pending_reindex(
+                                jobs.as_ref(),
+                                &manifest,
+                            )
+                            .await;
                             continue;
                         }
                         hook.wait_for_room().await;

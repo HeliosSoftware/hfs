@@ -505,17 +505,30 @@ where
                 .await
                 .unwrap();
         }
+        // Another tenant may use the same id.
+        let other = self::tenant("expired-idle");
+        backend
+            .create_submission(&other, &submission, None)
+            .await
+            .unwrap();
+        backend
+            .complete_submission(&other, &submission)
+            .await
+            .unwrap();
         let later = Utc::now() + chrono::Duration::hours(1);
-        let listed = async || {
+        let listed = async |tenant: &TenantContext| {
             backend
                 .list_expired_submissions(later, Duration::ZERO, 10_000)
                 .await
                 .unwrap()
                 .iter()
-                .any(|expired| expired.id == submission)
+                .any(|expired| {
+                    expired.tenant.tenant_id() == tenant.tenant_id() && expired.id == submission
+                })
         };
 
-        assert!(!listed().await, "aborted: {aborted}");
+        assert!(listed(&other).await, "aborted: {aborted}");
+        assert!(!listed(&tenant).await, "aborted: {aborted}");
         assert!(
             !backend
                 .purge_submission(&tenant, &submission, later)
@@ -528,7 +541,7 @@ where
             .clear_manifest_index_pending(&tenant, &manifest_id)
             .await
             .unwrap();
-        assert!(listed().await, "aborted: {aborted}");
+        assert!(listed(&tenant).await, "aborted: {aborted}");
         assert!(
             backend
                 .purge_submission(&tenant, &submission, later)

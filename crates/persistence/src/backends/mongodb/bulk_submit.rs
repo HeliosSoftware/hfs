@@ -1005,6 +1005,36 @@ impl MongoBackend {
         )))
     }
 
+    /// The submissions with a manifest `filter` matches, over all tenants, as one
+    /// condition on `bulk_submissions` per tenant and submitter: an id says nothing
+    /// without them.
+    async fn submissions_with_manifests(&self, filter: Document) -> StorageResult<Vec<Document>> {
+        let cursor = self
+            .manifests()
+            .await?
+            .aggregate([
+                doc! { "$match": filter },
+                doc! { "$group": {
+                    "_id": { "tenant_id": "$tenant_id", "submitter": "$submitter" },
+                    "ids": { "$addToSet": "$submission_id" },
+                } },
+            ])
+            .await
+            .map_err(|e| internal_error(format!("list submissions with live manifests: {e}")))?;
+        Ok(collect(cursor)
+            .await?
+            .into_iter()
+            .filter_map(|group| {
+                let mut submissions = group.get_document("_id").ok()?.clone();
+                submissions.insert(
+                    "submission_id",
+                    doc! { "$in": group.get_array("ids").ok()? },
+                );
+                Some(submissions)
+            })
+            .collect())
+    }
+
     /// Sums the manifest counters per submission for every manifest `filter`
     /// matches, keyed by `(submitter, submission_id)`.
     ///
@@ -3433,27 +3463,33 @@ impl SubmitWorkerStorage for MongoBackend {
         // manifest are live work (heartbeats do not touch `updated_at`): never
         // list them. `complete` only means no further manifests will come. The
         // active set is read through the `status`-prefixed claim index.
-        let active_ids = self
-            .manifests()
-            .await?
-            .distinct(
-                "submission_id",
-                doc! { "status": { "$in": [
-                    ManifestStatus::Pending.to_string(),
-                    ManifestStatus::Processing.to_string(),
-                ] } },
-            )
-            .await
-            .map_err(|e| internal_error(format!("list active manifests: {e}")))?;
+        let active = self
+            .submissions_with_manifests(doc! { "status": { "$in": [
+                ManifestStatus::Pending.to_string(),
+                ManifestStatus::Processing.to_string(),
+            ] } })
+            .await?;
         // Nor any, aborted or not, that still owes a search-index rebuild: its
         // manifests are the only record of that (#4342). Read through the
         // partial `idx_bulk_manifests_index_pending`.
-        let owing_ids = self
-            .manifests()
-            .await?
-            .distinct("submission_id", doc! { "index_pending": true })
-            .await
-            .map_err(|e| internal_error(format!("list manifests awaiting reindex: {e}")))?;
+        let owing = self
+            .submissions_with_manifests(doc! { "index_pending": true })
+            .await?;
+        let mut idle = doc! { "status": { "$in": [
+            SubmissionStatus::Complete.to_string(),
+            SubmissionStatus::InProgress.to_string(),
+        ] } };
+        // `$nor` takes no empty list.
+        if !active.is_empty() {
+            idle.insert("$nor", active);
+        }
+        let mut expired = doc! {
+            "updated_at": { "$lt": to_bson_time(cutoff) },
+            "$or": [{ "status": SubmissionStatus::Aborted.to_string() }, idle],
+        };
+        if !owing.is_empty() {
+            expired.insert("$nor", owing);
+        }
         let options = FindOptions::builder()
             .sort(doc! { "updated_at": 1_i32 })
             .limit(Some(limit as i64))
@@ -3461,18 +3497,7 @@ impl SubmitWorkerStorage for MongoBackend {
         let cursor = self
             .submissions()
             .await?
-            .find(doc! {
-                "updated_at": { "$lt": to_bson_time(cutoff) },
-                "submission_id": { "$nin": owing_ids },
-                "$or": [
-                    { "status": SubmissionStatus::Aborted.to_string() },
-                    { "status": { "$in": [
-                        SubmissionStatus::Complete.to_string(),
-                        SubmissionStatus::InProgress.to_string(),
-                    ] },
-                      "submission_id": { "$nin": active_ids } },
-                ],
-            })
+            .find(expired)
             .with_options(options)
             .await
             .map_err(|e| internal_error(format!("list expired submissions: {e}")))?;
