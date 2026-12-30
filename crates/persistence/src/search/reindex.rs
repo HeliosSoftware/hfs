@@ -1879,6 +1879,40 @@ async fn index_states(
     Ok(states)
 }
 
+/// How often the stored checkpoint is read before a rebuild starts without it.
+const CHECKPOINT_READ_ATTEMPTS: u32 = 4;
+
+/// Pause before attempt `n + 1` to read the checkpoint is `n` times this.
+#[cfg(not(test))]
+const CHECKPOINT_READ_BACKOFF: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const CHECKPOINT_READ_BACKOFF: Duration = Duration::from_millis(1);
+
+/// Reads the tenant's stored checkpoint. Without it the rebuild starts over, and
+/// after a power cut the store may not be up yet, so any error is retried: a
+/// checkpoint this build cannot read is `None`, not an error.
+async fn load_checkpoint_with_retry(
+    ledger: &Arc<dyn DeferredReindexLedger>,
+    tenant: &TenantContext,
+) -> StorageResult<Option<ReindexCheckpoint>> {
+    let mut attempt = 1;
+    loop {
+        match ledger.load_checkpoint(tenant).await {
+            Err(error) if attempt < CHECKPOINT_READ_ATTEMPTS => {
+                tracing::warn!(
+                    tenant = %tenant.tenant_id(),
+                    attempt,
+                    error = %error,
+                    "could not read the search index rebuild checkpoint; retrying"
+                );
+                tokio::time::sleep(CHECKPOINT_READ_BACKOFF * attempt).await;
+                attempt += 1;
+            }
+            read => return read,
+        }
+    }
+}
+
 /// Reads the tenant's stored checkpoint and decides whether a generation over
 /// `manifests` from `since` can continue from it.
 async fn plan_checkpoint(
@@ -1889,7 +1923,7 @@ async fn plan_checkpoint(
     since: Option<DateTime<Utc>>,
 ) -> CheckpointPlan {
     let fingerprint = op.checkpoint_fingerprint(tenant);
-    let resume = match ledger.load_checkpoint(tenant).await {
+    let resume = match load_checkpoint_with_retry(ledger, tenant).await {
         Ok(Some(checkpoint)) => match checkpoint.discard_reason(&manifests, &fingerprint, since) {
             None => Some(checkpoint),
             Some(reason) => {
@@ -3616,8 +3650,7 @@ impl AutomaticReindexCoordinator {
             let resumable = match ledger {
                 Some(ledger) => {
                     let fingerprint = op.checkpoint_fingerprint(&tenant);
-                    ledger
-                        .load_checkpoint(&tenant)
+                    load_checkpoint_with_retry(&ledger, &tenant)
                         .await
                         .ok()
                         .flatten()
@@ -15488,6 +15521,8 @@ mod tests {
         steal: AtomicBool,
         /// Clearing a marker fails.
         keep_markers: AtomicBool,
+        /// How many more reads of the checkpoint fail.
+        failing_loads: std::sync::atomic::AtomicUsize,
     }
 
     const CP_TENANT: &str = "checkpointed";
@@ -15542,6 +15577,19 @@ mod tests {
             &self,
             tenant: &TenantContext,
         ) -> StorageResult<Option<ReindexCheckpoint>> {
+            let failing =
+                self.failing_loads
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    });
+            if failing.is_ok() {
+                return Err(crate::error::StorageError::Backend(
+                    crate::error::BackendError::ConnectionFailed {
+                        backend_name: "test".to_string(),
+                        message: "the database system is starting up".to_string(),
+                    },
+                ));
+            }
             Ok(self.stored.lock().get(tenant.tenant_id().as_str()).cloned())
         }
 
@@ -16024,6 +16072,28 @@ mod tests {
             ],
             "done, then the marker, then the checkpoint"
         );
+    }
+
+    /// After a power cut the store may still be starting when the rebuild asks for
+    /// its checkpoint. One that never answers does not hold the rebuild back.
+    #[tokio::test]
+    async fn a_checkpoint_that_cannot_be_read_at_first_is_still_continued() {
+        for (failing, first_page) in [(3, Some("4")), (usize::MAX, None)] {
+            let ledger = Arc::new(CheckpointLedger::default());
+            ledger.put(left_behind(
+                &["Patient"],
+                None,
+                &["m-1"],
+                vec![walked("Patient", Some("4"), 4)],
+            ));
+            ledger.failing_loads.store(failing, Ordering::SeqCst);
+            let source = LoggedSource::new(6);
+            let target = Arc::new(CheckpointTarget::new(PLENTY));
+            let server = Server::new(&source, &target, &ledger);
+            server.fire("m-1", &["Patient"], None).await;
+            ledger.await_finished("m-1").await;
+            assert_eq!(source.fetched()[0], fetch("Patient", first_page));
+        }
     }
 
     #[tokio::test]
