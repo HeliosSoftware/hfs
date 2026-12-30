@@ -525,7 +525,8 @@ impl PageFailure {
                 // CRUD/query classifier unchanged.
                 if matches!(classification, BackendError::Internal { .. })
                     && (error.contains_label("RetryableWriteError")
-                        || error.contains_label("RetryableError"))
+                        || error.contains_label("RetryableError")
+                        || concern.is_some_and(|error| is_primary_change(error.code)))
                 {
                     crate::error::mongodb_unavailable(context, error).into()
                 } else {
@@ -549,7 +550,12 @@ impl PageFailure {
                         message,
                     }
                     .into()
-                } else if has_retryable_label(reply) || concern.is_some_and(has_retryable_label) {
+                } else if has_retryable_label(reply)
+                    || concern.is_some_and(|error| {
+                        has_retryable_label(error)
+                            || error.get_i32("code").is_ok_and(is_primary_change)
+                    })
+                {
                     crate::error::mongodb_unavailable_detail(
                         "Unacknowledged reindex missing metadata update",
                         concern.and_then(|c| c.get_i32("code").ok()),
@@ -665,6 +671,14 @@ fn copy_page_error(error: &Arc<StorageError>) -> StorageError {
         .into(),
         _ => internal_error(error.to_string()),
     }
+}
+
+/// Whether a write-concern error's code says that the primary changed or went
+/// away while the write waited to be acknowledged. The server labels only some of
+/// those, and the write may be rolled back. The shared classifier leaves such an
+/// error `Internal` because the write was applied; a page can be written again.
+fn is_primary_change(code: i32) -> bool {
+    crate::error::TRANSIENT_READ_SERVER_CODES.contains(&code)
 }
 
 fn has_retryable_label(reply: &Document) -> bool {
@@ -2652,6 +2666,32 @@ mod tests {
         }
         assert!(logs_contain("retained"));
         assert!(logs_contain("error_code=91"));
+    }
+
+    /// A primary that steps down or shuts down while a write waits for its
+    /// majority answers with that code in `writeConcernError` and no label. The
+    /// page is written again, not given up for good (#4342).
+    #[test]
+    fn a_primary_change_reported_as_a_write_concern_error_is_transient() {
+        for code in crate::error::TRANSIENT_READ_SERVER_CODES {
+            let concern = doc! { "code": code, "errmsg": "operation was interrupted" };
+            let reply = doc! { "ok": 1.0, "n": 1, "writeConcernError": concern.clone() };
+            let metadata = metadata_update_result(&reply, &[(0, doc! {})]).unwrap_err();
+            let concern = mongodb::bson::from_document(concern).unwrap();
+            let error = mongodb::error::ErrorKind::Write(
+                mongodb::error::WriteFailure::WriteConcernError(concern),
+            );
+            let insert = PageFailure::driver("insert", error.into());
+            for (write, failure) in [("metadata", metadata), ("insert", insert)] {
+                assert!(
+                    matches!(
+                        failure.classified(),
+                        StorageError::Backend(BackendError::Unavailable { .. })
+                    ),
+                    "{write}, code {code}"
+                );
+            }
+        }
     }
 
     #[test]
