@@ -3660,7 +3660,10 @@ and explicit `$reindex` jobs keep no checkpoint; the former run in groups of who
 manifests of up to 50,000 resources, and a restart repeats at most one group. An index kept outside the
 checkpoint's store (Elasticsearch) says which index it is and how far it was
 written through `ReindexTarget::index_state`, and a rebuild starts over when it is
-another index or went back.
+another index or went back. That needs `index.translog.durability=request`, the
+Elasticsearch default: what is lost with `async`, or by restoring an old snapshot
+or data directory, after a rebuild has finished is not detected. Repair it with
+`$reindex`.
 
 On PostgreSQL every rebuild, resumed or not, `$reindex` included, ends with
 `ANALYZE resources, search_index` (`ReindexSource::refresh_planner_statistics`;
