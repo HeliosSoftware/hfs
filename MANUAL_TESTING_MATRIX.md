@@ -695,7 +695,7 @@ which mode ran. The rest describes the default.
 
    1. While the banner shows a rebuild well under way, note its percentage and
       `kill -9` the `hfs` process you started.
-   2. Start the server again with the same command, version and data. The log must carry
+   2. Start the server again with the same command, build and data. The log must carry
       `resuming search-index rebuilds left outstanding by an earlier run` and
       `search index rebuild resuming from checkpoint`, with `processed` above 0.
    3. The banner must continue from about the noted percentage. When the rebuild finishes,
@@ -704,7 +704,7 @@ which mode ran. The rest describes the default.
       must **not** carry `resuming search-index rebuilds`.
 
    `search index rebuild checkpoint discarded; starting over` is a failure here unless its
-   `reason` names something you changed between the two starts, such as the server version
+   `reason` names something you changed between the two starts, such as the server build
    or the search parameters. `kill -9` does not reproduce a power loss: the operating
    system still writes what the process had handed to it.
 

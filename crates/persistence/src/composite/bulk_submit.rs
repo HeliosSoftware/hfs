@@ -1600,6 +1600,18 @@ mod tests {
         assert_eq!(jobs.type_count_basis(), sqlite.type_count_basis());
     }
 
+    /// #4342: the rebuild checkpoint is the primary's, so every checkpoint call
+    /// must reach the SQLite row rather than the trait's no-op defaults.
+    #[tokio::test]
+    async fn the_reindex_checkpoint_is_forwarded_to_the_primary() {
+        let (sqlite, jobs, _events) = harness(HashSet::new());
+        crate::search::reindex_checkpoint::test_support::assert_checkpoint_calls_reach(
+            &jobs,
+            sqlite.as_ref(),
+        )
+        .await;
+    }
+
     /// #1672: the submit-jobs wrapper forwards `discover_tenants` to the
     /// composite (and so to its SQLite primary) instead of the trait's
     /// `Unsupported` default.

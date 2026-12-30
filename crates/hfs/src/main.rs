@@ -3465,6 +3465,7 @@ fn wire_reindex(
     audit_state: Option<&Arc<AuditMiddlewareState>>,
 ) -> Arc<ReindexOperation> {
     let op = op
+        .with_build_id(helios_rest::build_info::VERSION_STRING)
         .with_estimate_total(reindex_env_flag("HFS_REINDEX_ESTIMATE_TOTAL"))
         .with_time_scoped_parallel(reindex_env_flag("HFS_REINDEX_TIME_SCOPED_PARALLEL"))
         .with_bulk_index_rebuild_since(reindex_env_flag(

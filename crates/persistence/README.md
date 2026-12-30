@@ -3654,7 +3654,10 @@ document per tenant, through the `*_reindex_checkpoint` methods of
 them starts every interrupted rebuild over, and a wrapper store has to forward
 them. The progress is saved only after the index rows it describes, so it can lag
 behind the index but never lead it. `src/search/reindex_checkpoint.rs` states what
-a store must guarantee and when a checkpoint is discarded. Rebuilds by resource id
+a store must guarantee and when a checkpoint is discarded. Builds before #4342 do
+not know the table and leave its rows in place when they purge or clear, so if one
+ran on the database, delete those rows before starting a newer build again
+(MongoDB: `mongodb/schema-version.md`). Rebuilds by resource id
 and explicit `$reindex` jobs keep no checkpoint. With Elasticsearch as the index,
 the guarantee also needs `index.translog.durability` at its default, `request`.
 

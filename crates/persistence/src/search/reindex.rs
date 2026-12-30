@@ -1780,7 +1780,7 @@ async fn plan_checkpoint(
     since: Option<DateTime<Utc>>,
 ) -> CheckpointPlan {
     let registry = op.registries.for_tenant(tenant.tenant_id().as_str());
-    let fingerprint = checkpoint_fingerprint(&registry.read(), op.writers.len());
+    let fingerprint = checkpoint_fingerprint(&registry.read(), op.writers.len(), &op.build_id);
     let resume = match ledger.load_checkpoint(tenant).await {
         Ok(Some(checkpoint)) => match checkpoint.discard_reason(&manifests, &fingerprint, since) {
             None => Some(checkpoint),
@@ -1808,6 +1808,34 @@ async fn plan_checkpoint(
         manifests,
         fingerprint,
         resume,
+    }
+}
+
+/// Deletes the tenant's checkpoint, whoever owns it, because index entries it
+/// counts as written are being cleared. A target does this itself when it keeps
+/// the checkpoint next to its index; an Elasticsearch secondary cannot, since
+/// the checkpoint is on the primary (#4342).
+async fn discard_checkpoint(
+    ledger: &Arc<dyn DeferredReindexLedger>,
+    tenant: &TenantContext,
+) -> StorageResult<()> {
+    // `clear` is fenced, so another run taking the checkpoint over between the
+    // two calls leaves it in place: look again.
+    for _ in 0..5 {
+        let Some(checkpoint) = ledger.load_checkpoint(tenant).await? else {
+            return Ok(());
+        };
+        ledger.clear_checkpoint(tenant, &checkpoint.run_id).await?;
+    }
+    match ledger.load_checkpoint(tenant).await? {
+        None => Ok(()),
+        Some(_) => Err(crate::error::StorageError::Backend(
+            crate::error::BackendError::Internal {
+                backend_name: "reindex".to_string(),
+                message: "the search index rebuild checkpoint keeps being taken over".to_string(),
+                source: None,
+            },
+        )),
     }
 }
 
@@ -2350,6 +2378,13 @@ pub struct ReindexOperation {
     bulk_index_rebuild_since: bool,
     /// [`CHECKPOINT_SAVE_INTERVAL`] outside tests.
     checkpoint_interval: Duration,
+    /// Identifies the build that extracts the index entries; part of the
+    /// checkpoint fingerprint (see [`Self::with_build_id`]).
+    build_id: String,
+    /// Where automatic rebuilds keep their checkpoint, set by
+    /// [`ReindexOnFinish::with_ledger`]. A `clearOnly` run discards the
+    /// tenant's through it.
+    checkpoints: OnceLock<Arc<dyn DeferredReindexLedger>>,
 }
 
 impl ReindexOperation {
@@ -2392,7 +2427,18 @@ impl ReindexOperation {
             time_scoped_parallel: false,
             bulk_index_rebuild_since: false,
             checkpoint_interval: CHECKPOINT_SAVE_INTERVAL,
+            build_id: env!("CARGO_PKG_VERSION").to_string(),
+            checkpoints: OnceLock::new(),
         }
+    }
+
+    /// Names the build this server runs, by default the crate version. An
+    /// interrupted automatic rebuild is continued only by the same build,
+    /// because another one may extract other index entries (#4342). Pass the
+    /// commit too: unreleased builds share a version.
+    pub fn with_build_id(mut self, build_id: impl Into<String>) -> Self {
+        self.build_id = build_id.into();
+        self
     }
 
     /// Overrides how often a run stores its checkpoint; tests only.
@@ -2641,6 +2687,7 @@ impl ReindexOperation {
         let estimate_total = self.estimate_total;
         let time_scoped_parallel = self.time_scoped_parallel;
         let checkpoint_interval = self.checkpoint_interval;
+        let checkpoints = self.checkpoints.get().cloned();
         let job_id_clone = job_id.clone();
         let audit_tenant = tenant.tenant_id().as_str().to_string();
         let (task_exit_tx, task_exit_rx) = oneshot::channel();
@@ -2667,6 +2714,7 @@ impl ReindexOperation {
                 time_scoped_parallel,
                 checkpoint,
                 checkpoint_interval,
+                checkpoints,
             ))
             .catch_unwind()
             .await;
@@ -5405,6 +5453,7 @@ async fn run_reindex(
     time_scoped_parallel: bool,
     checkpoint: Option<CheckpointPlan>,
     checkpoint_interval: Duration,
+    checkpoints: Option<Arc<dyn DeferredReindexLedger>>,
 ) {
     let run_started = Instant::now();
     let perf_run = crate::perf::enabled().then(|| (Instant::now(), crate::perf::snapshot()));
@@ -5730,8 +5779,18 @@ async fn run_reindex(
         } else {
             "the whole tenant".to_string()
         };
+        // Before the clear, so a stop in between is safe, and again after it,
+        // for a rebuild that began meanwhile and whose first pages went too.
+        let discard = async || match &checkpoints {
+            Some(ledger) => discard_checkpoint(ledger, &tenant).await,
+            None => Ok(()),
+        };
+        let mut discarded = discard().await;
         let mut cleared_writers: Vec<usize> = Vec::new();
         for (index, writer) in writers.iter().enumerate() {
+            if discarded.is_err() {
+                break;
+            }
             let cleared = writer
                 .clear_search_index_for_types(
                     &tenant,
@@ -5757,6 +5816,20 @@ async fn run_reindex(
                     return;
                 }
             }
+        }
+        if discarded.is_ok() {
+            discarded = discard().await;
+        }
+        if let Err(e) = discarded {
+            let message = format!(
+                "Could not discard the checkpoint of an interrupted search index rebuild while \
+                 clearing {scope}: {e}; writers already cleared: {cleared_writers:?} of {}",
+                writers.len()
+            );
+            tracing::error!(job_id = %job_id, tenant = %tenant_label, "{message}");
+            log_job_end(&stats, &jobs, &tenant_label, &job_id, OUTCOME_FAILED);
+            mark_failed(&jobs, &job_id, message);
+            return;
         }
     }
 
@@ -6234,6 +6307,9 @@ impl ReindexOnFinish {
     /// Records rebuild completion in `ledger`, so an outstanding rebuild is
     /// discoverable — and resumable — after a restart (#1125).
     pub fn with_ledger(mut self, ledger: Arc<dyn DeferredReindexLedger>) -> Self {
+        // One operation serves one job store, so a second hook over it brings
+        // the same ledger.
+        let _ = self.op.checkpoints.set(ledger.clone());
         self.ledger = Some(ledger);
         self
     }
@@ -15104,6 +15180,14 @@ mod tests {
             Ok(0)
         }
 
+        async fn clear_search_index_for_types(
+            &self,
+            _: &TenantContext,
+            _: Option<&[String]>,
+        ) -> StorageResult<u64> {
+            Ok(0)
+        }
+
         async fn begin_bulk_index_rebuild(&self) -> StorageResult<()> {
             self.bulk_begun.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -15183,7 +15267,7 @@ mod tests {
         let registries = crate::search::TenantSearchRegistries::base_only();
         let registry = registries.for_tenant(CP_TENANT);
         let registry = registry.read();
-        checkpoint_fingerprint(&registry, 1)
+        checkpoint_fingerprint(&registry, 1, env!("CARGO_PKG_VERSION"))
     }
 
     /// A checkpoint an earlier server left behind.
@@ -15514,6 +15598,81 @@ mod tests {
             let job = server.only_job();
             assert_eq!(job.processed_resources, job.total_resources, "{why}");
             assert_eq!(*target.cleared_dirty.lock(), vec![100], "{why}");
+        }
+    }
+
+    /// Two commits of one version may extract different entries.
+    #[tokio::test]
+    async fn only_the_same_build_continues_a_checkpoint() {
+        for (build, first_cursor) in [("1.0 (git aaa)", Some("2")), ("1.0 (git bbb)", None)] {
+            let ledger = Arc::new(CheckpointLedger::default());
+            let mut stored = left_behind(
+                &["Patient"],
+                Some(at(0)),
+                &["m-1"],
+                vec![walked("Patient", Some("2"), 2)],
+            );
+            let registries = Arc::new(crate::search::TenantSearchRegistries::base_only());
+            stored.scope.fingerprint = checkpoint_fingerprint(
+                &registries.for_tenant(CP_TENANT).read(),
+                1,
+                "1.0 (git aaa)",
+            );
+            ledger.put(stored);
+            let source = LoggedSource::new(4);
+            let op = ReindexOperation::with_parts(
+                Arc::new(source.clone()),
+                vec![Arc::new(CheckpointTarget::new(PLENTY))],
+                registries,
+            )
+            .with_build_id(build);
+            ReindexOnFinish::new(Arc::new(op))
+                .with_batch_size(2)
+                .with_ledger(ledger.clone())
+                .reindex_types_with_context(
+                    &named_tenant(CP_TENANT),
+                    vec!["Patient".to_string()],
+                    since_context("m-1", Some(at(0))),
+                )
+                .await;
+            ledger.await_gone().await;
+            assert_eq!(
+                source.fetched()[0],
+                fetch("Patient", first_cursor),
+                "{build}"
+            );
+        }
+    }
+
+    /// `clearOnly` on a target that does not keep the checkpoint itself, as an
+    /// Elasticsearch secondary: what the checkpoint counts is gone, so it goes.
+    #[tokio::test]
+    async fn clear_only_discards_the_checkpoint_of_an_interrupted_rebuild() {
+        for (request, kept) in [
+            (
+                ReindexRequest::for_types(["Observation"]).clear_only(),
+                false,
+            ),
+            (ReindexRequest::all().clear_only(), false),
+            (ReindexRequest::all(), true),
+        ] {
+            let ledger = Arc::new(CheckpointLedger::default());
+            ledger.put(left_behind(
+                &["Patient"],
+                Some(at(0)),
+                &["m-1"],
+                vec![walked("Patient", Some("2"), 2)],
+            ));
+            let target = Arc::new(CheckpointTarget::new(PLENTY));
+            let server = Server::new(&LoggedSource::new(4), &target, &ledger);
+            let (_, exit) = server
+                .op
+                .start_tracked(named_tenant(CP_TENANT), request, None)
+                .await
+                .unwrap();
+            exit.await.unwrap();
+            assert_eq!(server.only_job().status, ReindexStatus::Completed);
+            assert_eq!(ledger.stored().is_some(), kept);
         }
     }
 

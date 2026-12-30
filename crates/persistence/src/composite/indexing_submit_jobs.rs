@@ -1316,6 +1316,18 @@ mod tests {
         );
     }
 
+    /// #4342: the rebuild checkpoint is the inner store's, so every checkpoint call
+    /// must reach the SQLite row rather than the trait's no-op defaults.
+    #[tokio::test]
+    async fn the_reindex_checkpoint_is_forwarded_to_the_inner_store() {
+        let h = harness(SpyTarget::default()).await;
+        crate::search::reindex_checkpoint::test_support::assert_checkpoint_calls_reach(
+            &h.jobs,
+            h.sqlite.as_ref(),
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn committed_batches_are_indexed_and_the_sync_only_drains_them() {
         let h = harness(SpyTarget::default()).await;

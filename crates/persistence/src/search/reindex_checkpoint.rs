@@ -29,7 +29,9 @@
 //! - Whatever invalidates the progress deletes the checkpoint: a tenant purge,
 //!   clearing the search index (of any type: the whole checkpoint goes),
 //!   purging a type, and marking a manifest named by the scope as pending again
-//!   (its resources may have been rewritten behind the cursor).
+//!   (its resources may have been rewritten behind the cursor). A `clearOnly`
+//!   run also discards the checkpoint itself, for index targets that live
+//!   elsewhere (Elasticsearch).
 //!
 //! Progress may lag behind the index but never lead it. The driver calls `save`
 //! only after the index rows it describes were written, so a store that keeps
@@ -260,7 +262,7 @@ impl ReindexCheckpoint {
             return Some("the rebuild covers a manifest the checkpoint does not");
         }
         if self.scope.fingerprint != fingerprint {
-            return Some("the search parameters or the server version changed");
+            return Some("the search parameters or the server build changed");
         }
         match (self.scope.since, since) {
             (None, _) => None,
@@ -271,14 +273,18 @@ impl ReindexCheckpoint {
 }
 
 /// Identifies what index entries are extracted with: the tenant's search
-/// parameters, this server's version and the number of writers. Entries
+/// parameters, the build of this server and the number of writers. Entries
 /// written under another fingerprint may differ, so progress does not carry
 /// over.
-pub(crate) fn checkpoint_fingerprint(registry: &SearchParameterRegistry, writers: usize) -> String {
+pub(crate) fn checkpoint_fingerprint(
+    registry: &SearchParameterRegistry,
+    writers: usize,
+    build_id: &str,
+) -> String {
     let mut urls = registry.all_urls();
     urls.sort_unstable();
     let mut hasher = Sha256::new();
-    hasher.update(format!("{}|{writers}\n", env!("CARGO_PKG_VERSION")));
+    hasher.update(format!("{build_id}|{writers}\n"));
     for param in urls.iter().filter_map(|url| registry.get_by_url(url)) {
         let mut base = param.base.clone();
         base.sort_unstable();
@@ -296,6 +302,67 @@ pub(crate) fn checkpoint_fingerprint(registry: &SearchParameterRegistry, writers
         hasher.update("\n");
     }
     format!("{:x}", hasher.finalize())
+}
+
+/// For the wrappers around a job store, which have to forward every checkpoint
+/// call: the trait's defaults would drop one silently.
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::backends::sqlite::SqliteBackend;
+    use crate::core::bulk_submit_worker::SubmitWorkerStorage;
+    use crate::tenant::{TenantContext, TenantId, TenantPermissions};
+
+    /// Makes each checkpoint call on `wrapper` and checks it against `primary`,
+    /// which must hold no pending manifest.
+    pub(crate) async fn assert_checkpoint_calls_reach(
+        wrapper: &dyn SubmitWorkerStorage,
+        primary: &SqliteBackend,
+    ) {
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let mut checkpoint = ReindexCheckpoint {
+            run_id: "run".to_string(),
+            scope: CheckpointScope::new(
+                ["Patient".to_string()],
+                None,
+                BTreeSet::from(["m-1".to_string()]),
+                "fingerprint".to_string(),
+                Vec::new(),
+            ),
+            progress: CheckpointProgress::default(),
+        };
+        let stored = async || primary.load_reindex_checkpoint(&tenant).await.unwrap();
+
+        let begun = wrapper.begin_reindex_checkpoint(&tenant, &checkpoint).await;
+        assert!(begun.unwrap(), "begin");
+        assert_eq!(stored().await.as_ref(), Some(&checkpoint), "begin");
+
+        checkpoint.progress.streams = vec![StreamCheckpoint {
+            cursor: Some("c".to_string()),
+            ..StreamCheckpoint::new("Patient", 0, CheckpointWalk::Whole)
+        }];
+        let saved = wrapper
+            .save_reindex_checkpoint(&tenant, "run", &checkpoint.progress)
+            .await;
+        assert!(saved.unwrap(), "save");
+        assert_eq!(stored().await.as_ref(), Some(&checkpoint), "save");
+        let loaded = wrapper.load_reindex_checkpoint(&tenant).await.unwrap();
+        assert_eq!(loaded.as_ref(), Some(&checkpoint), "load");
+
+        wrapper
+            .clear_reindex_checkpoint(&tenant, "run")
+            .await
+            .unwrap();
+        assert_eq!(stored().await, None, "clear");
+
+        primary
+            .begin_reindex_checkpoint(&tenant, &checkpoint)
+            .await
+            .unwrap();
+        let orphans = wrapper.clear_orphaned_reindex_checkpoints().await.unwrap();
+        assert_eq!(orphans, 1, "clear_orphaned");
+        assert_eq!(stored().await, None, "clear_orphaned");
+    }
 }
 
 #[cfg(test)]
@@ -421,22 +488,30 @@ mod tests {
             registry
         };
         let active = SearchParameterStatus::Active;
-        let base = checkpoint_fingerprint(&registry("Patient.name", active), 1);
+        let base = checkpoint_fingerprint(&registry("Patient.name", active), 1, "build");
         assert_eq!(
             base,
-            checkpoint_fingerprint(&registry("Patient.name", active), 1)
+            checkpoint_fingerprint(&registry("Patient.name", active), 1, "build")
         );
         assert_ne!(
             base,
-            checkpoint_fingerprint(&registry("Patient.id", active), 1)
+            checkpoint_fingerprint(&registry("Patient.id", active), 1, "build")
         );
         assert_ne!(
             base,
-            checkpoint_fingerprint(&registry("Patient.name", SearchParameterStatus::Retired), 1)
+            checkpoint_fingerprint(
+                &registry("Patient.name", SearchParameterStatus::Retired),
+                1,
+                "build"
+            )
         );
         assert_ne!(
             base,
-            checkpoint_fingerprint(&registry("Patient.name", active), 2)
+            checkpoint_fingerprint(&registry("Patient.name", active), 2, "build")
+        );
+        assert_ne!(
+            base,
+            checkpoint_fingerprint(&registry("Patient.name", active), 1, "other build")
         );
     }
 }

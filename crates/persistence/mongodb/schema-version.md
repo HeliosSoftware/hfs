@@ -56,6 +56,8 @@ The version does not cover:
 - The `search_index` generations and the contained-row move; see [Downgrading](search-indexes.md#downgrading). A build of generation 3 or lower (v0.2.3 or earlier) that takes writes also leaves date and composite rows the newer build cannot match until a full `$reindex`; see [Upgrading again](#upgrading-again).
 - `missing_params` (from v0.2.5) and `missing_params_fp` (from v0.2.6) on `resources`, and the `missing_params_fingerprints` collection. An older writer can leave stale metadata ([Upgrade and definition maintenance](search-indexes.md#upgrade-and-definition-maintenance)), so after re-upgrading from v0.2.4 or v0.2.5, if it took writes, run the [metadata-only reindex](search-indexes.md#metadata-only-reindex) without `skipExistingMetadata`, which rewrites every resource's metadata (native `mongodb` only). After v0.2.3 or earlier the full `$reindex` above rewrites it too.
 
+- `search_reindex_checkpoints` (#4342): at most one document per tenant, `_id: { tenant_id }`, with how far its automatic search-index rebuild got. Its cursors hold resource ids. MongoDB creates the collection on the first write, and it needs no index. A document only saves work: deleting it makes an interrupted rebuild start over. The newer build deletes the ones no pending rebuild needs at each start. An older build ignores the collection, so its purges, `clearOnly` runs and new rebuild markers leave the documents in place; see [Upgrading again](#upgrading-again).
+
 ### Releases
 
 | Release | `version` | `search_indexes.generation` | Refuses a newer `version` |
@@ -185,6 +187,7 @@ Then follow up:
 - Crossed 13: the repair finishes leftover ledger documents; no action.
 - Crossed 14: write the SQLQuery and SQLView Libraries created or updated meanwhile again. Until they are written again, the newer build expands the dependencies they lack through the terminology server (`HFS_TERMINOLOGY_SERVER`) on demand, when one is set. A Library deleted meanwhile keeps its stored tables, because the older build never released them. Writing a Library again refreshes the tables it uses; to release the deleted one's tables, create it again with the same id and delete it again, or leave them.
 - Crossed 15: marked rebuilds resume at start; no action.
+- The older build has no `search_reindex_checkpoints` (any build before #4342): before starting the newer one, run `db.search_reindex_checkpoints.deleteMany({})`. The older build may have cleared index rows that a checkpoint still counts as written, and a resumed rebuild would skip those resources. An interrupted rebuild then starts over.
 - Crossed 17: run [Crossed 17](#crossed-17-reference-normalization) if the older build took writes. With no writes, no action.
 - Crossed 16, and a purge ran while the older build served: run the cleanup in [Crossed 16: after a purge](#crossed-16-after-a-purge). Until then the prior resource bodies the purge was meant to erase are still in `bulk_submission_changes`. With no purge, no action.
 - The older build was v0.2.3 or earlier (`search_indexes.generation` 3 or lower, or none recorded for v0.2.0 and v0.2.1, see [Releases](#releases)) and took writes: run a full `POST /$reindex`. These builds write date rows without `value_date_end` (#1391) and composite rows without `composite_slot`. Until the rows are rewritten, date searches with the `eq`, `ne`, `gt`, `ge`, `le`, `eb` and `ap` prefixes miss them, and a same-type composite search fails with an error asking for `$reindex`. The newer build logs a `warn` naming `$reindex` at that first start. See [Upgrading: reindex the date rows](search-indexes.md#upgrading-reindex-the-date-rows) and, for the tenant-wide route the composite rows need, [Composite parameters](search-indexes.md#composite-parameters). The full `$reindex` also rewrites `missing_params`, so the metadata-only reindex below is not needed then.
@@ -196,7 +199,7 @@ CI pins the boot behaviour this relies on in `crates/persistence/tests/mongodb/s
 
 ### Crossed 16: after a purge
 
-A purge that ran while an older build served did less than the newer build's purge (row 16 of the [table](#schema-versions)). The newer build's `purge`, `purge_all` and `purge_tenant_data` (`crates/persistence/src/backends/mongodb/storage.rs`) each do work the older build's do not. The commands below do exactly that extra work, with the same collections and filters.
+A purge that ran while an older build served did less than the newer build's purge (row 16 of the [table](#schema-versions)). The newer build's `purge`, `purge_all` and `purge_tenant_data` (`crates/persistence/src/backends/mongodb/storage.rs`) each do work the older build's do not. The commands below do exactly that extra work, with the same collections and filters. The type and tenant purges also delete the tenant's `search_reindex_checkpoints` document (#4342), which every build before #4342 leaves behind, whatever version it records.
 
 The database does not list what was purged, so you supply it: the tenant id and, for a resource or type purge, the resource type and, for an instance purge, the id. Take them from your own record of the purge calls, from the request log, or from the purge AuditEvents when audit logging was on. Set them once:
 
@@ -225,12 +228,13 @@ Each command changes only documents that match the values you give, and a second
   db = db.getSiblingDB('$HFS_MONGODB_DATABASE');
   printjson(db.bulk_submission_changes.updateMany({ tenant_id: '$TENANT', resource_type: '$RTYPE' }, { \$set: { previous_content: null } }));
   printjson(db.secondary_sync_failures.deleteMany({ '_id.tenant_id': '$TENANT', '_id.resource_type': '$RTYPE' }));
+  printjson(db.search_reindex_checkpoints.deleteMany({ '_id.tenant_id': '$TENANT' }));
   "
   ```
 
   The newer build's `POST /{type}/$purge` does the same, but it also purges every resource of that type the tenant holds now.
 
-- A tenant purge (`purge_tenant_data`) deletes the tenant's documents in the five bulk-submit collections (children first, submissions last) and its `secondary_sync_failures` records:
+- A tenant purge (`purge_tenant_data`) deletes the tenant's documents in the five bulk-submit collections (children first, submissions last) and its `secondary_sync_failures` and `search_reindex_checkpoints` documents:
 
   ```bash
   mongosh "$HFS_MONGODB_URL" --quiet --eval "
@@ -239,6 +243,7 @@ Each command changes only documents that match the values you give, and a second
     printjson({ [c]: db.getCollection(c).deleteMany({ tenant_id: '$TENANT' }) });
   }
   printjson(db.secondary_sync_failures.deleteMany({ '_id.tenant_id': '$TENANT' }));
+  printjson(db.search_reindex_checkpoints.deleteMany({ '_id.tenant_id': '$TENANT' }));
   "
   ```
 
