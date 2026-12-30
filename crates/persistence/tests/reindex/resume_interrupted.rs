@@ -634,6 +634,7 @@ pub async fn assert_a_restart_repeats_only_the_manifests_under_way<B>(
 
 /// However many tenants a start resumes, the planner statistics are forced once,
 /// and again by the next start if this one stops before that is over (#4342).
+#[allow(dead_code)] // Only SQLite and PostgreSQL run it.
 pub async fn assert_a_start_forces_the_statistics_once<B>(
     backend: Arc<B>,
     registries: Arc<TenantSearchRegistries>,

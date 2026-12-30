@@ -14701,6 +14701,8 @@ mod tests {
             })
         }
 
+        // `fetch_update`'s replacement, `try_update`, is newer than our MSRV.
+        #[allow(deprecated)]
         fn fail_transiently(left: &std::sync::atomic::AtomicUsize) -> StorageResult<()> {
             left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
@@ -15637,6 +15639,7 @@ mod tests {
             &self,
             tenant: &TenantContext,
         ) -> StorageResult<Option<ReindexCheckpoint>> {
+            #[allow(deprecated)]
             let failing =
                 self.failing_loads
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
