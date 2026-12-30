@@ -5894,11 +5894,18 @@ impl SqliteBackend {
         let prepared = self.prepare_index_batch(tenant_id, &items);
         let conn = match self.get_connection() {
             Ok(conn) => conn,
+            // No connection says nothing about the resources: retryable, or the
+            // rebuild would leave them unindexed for good (#4342).
             Err(e) => {
-                let msg = e.to_string();
+                let message = e.to_string();
                 return resources
                     .iter()
-                    .map(|_| Err(internal_error(msg.clone())))
+                    .map(|_| {
+                        Err(StorageError::Backend(BackendError::Unavailable {
+                            backend_name: "sqlite".to_string(),
+                            message: message.clone(),
+                        }))
+                    })
                     .collect();
             }
         };
@@ -9702,6 +9709,40 @@ mod tests {
         holder.join().unwrap();
         assert_eq!(events.into_inner(), vec!["heartbeat", "call"]);
         answer.expect("the call succeeds once a connection frees up")
+    }
+
+    /// A rebuild page that gets no pooled connection wrote nothing and says
+    /// nothing about its resources: they stay retryable (#4342).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reindex_page_without_a_pooled_connection_is_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let mut page = Vec::new();
+        for _ in 0..2 {
+            let created = backend
+                .create(&tenant, "Patient", json!({}), FhirVersion::default())
+                .await
+                .unwrap();
+            page.push(created);
+        }
+
+        let held = backend.get_connection().unwrap();
+        let outcomes = backend.write_search_entries_page(&tenant, &page).await;
+        drop(held);
+        assert_eq!(outcomes.len(), 2);
+        for outcome in outcomes {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(StorageError::Backend(BackendError::Unavailable { .. }))
+                ),
+                "{outcome:?}"
+            );
+        }
+
+        let outcomes = backend.write_search_entries_page(&tenant, &page).await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
     }
 
     /// #3129: `read` waits for a pooled connection on a blocking thread.
