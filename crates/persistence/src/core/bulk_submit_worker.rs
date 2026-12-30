@@ -585,7 +585,7 @@ where
         Ok(false) => tracing::warn!(
             submission = %submission,
             manifest = %manifest_id,
-            "the manifest owes a search-index rebuild, but nothing says of which types; run $reindex. Its submission is kept until then"
+            "the manifest owes a search-index rebuild, but nothing says of which types; run $reindex to make its resources searchable. $reindex does not clear this marker, so the warning repeats and the submission is kept"
         ),
         Err(e) => tracing::warn!(
             submission = %submission,
