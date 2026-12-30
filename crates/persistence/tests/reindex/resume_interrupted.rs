@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use helios_persistence::core::bulk_submit_worker::{
-    ManifestLease, PendingReindex, SubmitClaimStrategy, SubmitWorkerStorage,
+    ManifestLease, PendingReindex, ResumedRebuilds, SubmitClaimStrategy, SubmitWorkerStorage,
     order_pending_reindexes,
 };
 use helios_persistence::core::{
@@ -49,6 +49,9 @@ struct Reads {
     bulk_index_rebuild: bool,
     /// The manifests have just been ingested; no server was restarted.
     live: bool,
+    /// Every refresh of the planner statistics, and whether it was forced.
+    refreshes: Mutex<Vec<bool>>,
+    hang_on_forced_refresh: bool,
     hung: tokio::sync::Notify,
     during_count: tokio::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
@@ -148,6 +151,11 @@ impl ReindexSource for TrackedSource {
     }
 
     async fn refresh_planner_statistics(&self, force: bool) {
+        self.reads.refreshes.lock().push(force);
+        if force && self.reads.hang_on_forced_refresh {
+            self.reads.hung.notify_one();
+            std::future::pending::<()>().await;
+        }
         self.inner.refresh_planner_statistics(force).await;
     }
 }
@@ -358,6 +366,7 @@ async fn start_server<B>(
     }
     assert_eq!(pending.len(), manifest_ids.len(), "still owed");
     let pending = order_pending_reindexes(backend.as_ref(), pending).await;
+    let resumed = ResumedRebuilds::new(pending.len());
     for manifest in pending {
         fire_deferred_reindex(
             backend.as_ref(),
@@ -377,7 +386,7 @@ async fn start_server<B>(
                     0
                 },
             },
-            !reads.live,
+            (!reads.live).then_some(&resumed),
         )
         .await;
     }
@@ -621,6 +630,68 @@ pub async fn assert_a_restart_repeats_only_the_manifests_under_way<B>(
         left.len() * PATIENTS
     );
     assert_eq!(found(&*backend, &tenant).await, 5 * PATIENTS);
+}
+
+/// However many tenants a start resumes, the planner statistics are forced once,
+/// and again by the next start if this one stops before that is over (#4342).
+pub async fn assert_a_start_forces_the_statistics_once<B>(
+    backend: Arc<B>,
+    registries: Arc<TenantSearchRegistries>,
+) where
+    B: StreamingBulkSubmitProvider
+        + SubmitClaimStrategy
+        + SubmitWorkerStorage
+        + ReindexSource
+        + ReindexTarget
+        + 'static,
+{
+    let forced = |reads: &Reads| reads.refreshes.lock().iter().filter(|f| **f).count();
+    for by_id in [true, false] {
+        let mut manifests = Vec::new();
+        for name in ["one", "two", "three", "one"] {
+            let tenant = tenant(&format!("statistics-{name}"));
+            let prefix = format!("s{}-", manifests.len());
+            let manifest_id = seed_ids(&*backend, &tenant, &prefix).await;
+            manifests.push((tenant, manifest_id));
+        }
+        let writers: [Arc<dyn ReindexTarget>; 1] = [backend.clone()];
+        for hang in [true, false] {
+            let mut left = Vec::new();
+            for (tenant, manifest_id) in &manifests {
+                if !owed(&*backend, manifest_id).await.is_empty() {
+                    left.push((tenant.clone(), manifest_id.as_str()));
+                }
+            }
+            assert!(!left.is_empty(), "the stop left nothing to resume");
+            let reads = Arc::new(Reads {
+                by_id,
+                hang_on_forced_refresh: hang,
+                ..Default::default()
+            });
+            let ids: Vec<&str> = left.iter().map(|(_, id)| *id).collect();
+            start_server(
+                &backend,
+                &registries,
+                &writers,
+                backend.clone(),
+                &reads,
+                &ids,
+            )
+            .await;
+            if hang {
+                tokio::time::timeout(TIMEOUT, reads.hung.notified())
+                    .await
+                    .expect("the statistics are forced");
+                // The other tenants end meanwhile.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            } else {
+                for (tenant, manifest_id) in &left {
+                    wait_settled(&*backend, tenant, manifest_id).await;
+                }
+            }
+            assert_eq!(forced(&reads), 1, "by_id={by_id} hang={hang}");
+        }
+    }
 }
 
 /// Rebuilds one small manifest to its end, by the ids of its resources or by its

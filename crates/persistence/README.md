@@ -3667,15 +3667,17 @@ or data directory, after a rebuild has finished is not detected. Repair it with
 
 On PostgreSQL a rebuild ends with an `ANALYZE` of `resources` and `search_index`
 (`ReindexSource::refresh_planner_statistics`; only `resources` when search is
-offloaded to Elasticsearch): every rebuild of whole types, `$reindex` included,
-and every one a restarted server resumes. A crash of PostgreSQL resets the counters
+offloaded to Elasticsearch): every rebuild of whole types, `$reindex` included, and
+every one by type and time of more than 50,000 resources. A restarted server runs it
+once, after the last of the rebuilds it resumes, whatever their sizes and tenants; if
+it stops before that, the next start does. A crash of PostgreSQL resets the counters
 autovacuum decides by, so it may not analyze the tables by itself, and
 `Observation?status=final&_summary=count` then ran into the 30 s
 `statement_timeout` instead of taking 0.73 s. Statistics taken before a large load
 of other resource types had the same effect as none.
 
-The rebuild after a small live submission (one that names its resources, or up to
-50,000 resources by type and time) analyzes a table only if it has no statistics or
+Any other rebuild (one that names its resources, or up to 50,000 resources by type
+and time) analyzes a table only if it has no statistics or
 more than twice the pages PostgreSQL last recorded (`pg_class.relpages`), because an
 `ANALYZE` of a large `search_index` takes far longer than such a rebuild. `VACUUM`
 and `CREATE INDEX` also update `relpages`, so this can miss growth; autovacuum then

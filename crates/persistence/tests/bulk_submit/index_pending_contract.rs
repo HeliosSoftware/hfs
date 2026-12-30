@@ -5,7 +5,7 @@ use persistence::core::bulk_submit::{
     BulkProcessingOptions, BulkSubmitProvider, StreamingBulkSubmitProvider, SubmissionId,
 };
 use persistence::core::bulk_submit_worker::{
-    ManifestLease, PendingReindex, SubmitClaimStrategy, SubmitWorkerStorage,
+    ManifestLease, PendingReindex, ResumedRebuilds, SubmitClaimStrategy, SubmitWorkerStorage,
     clear_empty_pending_reindex,
 };
 use persistence::core::{DeferredReindexScoping, ManifestPublicationStatus, fire_deferred_reindex};
@@ -385,7 +385,7 @@ pub async fn finished_rebuild_clears_the_marker<B>(
             since_margin: Duration::from_secs(60),
             ids_max: 0,
         },
-        true,
+        Some(&ResumedRebuilds::new(1)),
     )
     .await;
 

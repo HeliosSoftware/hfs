@@ -1233,10 +1233,28 @@ pub struct DeferredReindexContext {
     /// resources of the requested types stored since then, instead of the
     /// types whole, tenant-wide. `None` asks for the whole types, as before.
     pub ingested_since: Option<DateTime<Utc>>,
-    /// Whether a restarted server resumes this rebuild. The stop may have taken
-    /// the counters the store keeps its planner statistics by, so they are
-    /// refreshed after it whatever its size (#4342).
-    pub resumed: bool,
+    /// The rebuilds this one is resumed with, if a restarted server does.
+    pub resumed: Option<ResumedRebuilds>,
+}
+
+/// The rebuilds one start resumes, over all tenants. The stop may have taken the
+/// counters the store keeps its planner statistics by, so they are refreshed
+/// whatever the size of the rebuilds, but only once, after the last of them: the
+/// tables are the same for every tenant (#4342).
+#[derive(Clone, Debug)]
+pub struct ResumedRebuilds(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ResumedRebuilds {
+    /// `manifests` is how many of them [`fire_deferred_reindex`] is called for.
+    pub fn new(manifests: usize) -> Self {
+        Self(Arc::new(manifests.into()))
+    }
+
+    /// Notes that the rebuild of one manifest is over, and returns whether it was
+    /// the last.
+    pub(crate) fn finish_one(&self) -> bool {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1
+    }
 }
 
 /// How the deferred rebuild after a manifest is scoped to what the manifest
@@ -1400,7 +1418,7 @@ pub async fn fire_deferred_reindex<J>(
     types: Vec<String>,
     added_at: Option<DateTime<Utc>>,
     scoping: DeferredReindexScoping,
-    resumed: bool,
+    resumed: Option<&ResumedRebuilds>,
 ) where
     J: BulkSubmitProvider + ?Sized,
 {
@@ -1409,7 +1427,7 @@ pub async fn fire_deferred_reindex<J>(
         manifest_id: Some(manifest_id.to_string()),
         ingested_since: added_at
             .map(|added_at| deferred_reindex_since(added_at, scoping.since_margin)),
-        resumed,
+        resumed: resumed.cloned(),
     };
     match deferred_reindex_ledger_ids(jobs, tenant, submission, manifest_id, scoping.ids_max).await
     {
@@ -4291,7 +4309,7 @@ where
                         submission_id: Some(lease.submission_id.to_string()),
                         manifest_id: Some(lease.manifest_id.clone()),
                         ingested_since: None,
-                        resumed: false,
+                        resumed: None,
                     };
                     tracing::info!(
                         submission = %lease.submission_id,
@@ -4334,7 +4352,7 @@ where
                     types,
                     added_at,
                     self.reindex_scoping,
-                    false,
+                    None,
                 )
                 .await;
             }

@@ -19,6 +19,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch};
 use uuid::Uuid;
 
 use crate::core::DeferredReindexContext;
+use crate::core::bulk_submit_worker::ResumedRebuilds;
 use crate::error::StorageResult;
 use crate::tenant::TenantContext;
 use crate::types::StoredResource;
@@ -547,7 +548,8 @@ pub trait ReindexSource: Send + Sync {
     ///
     /// Without `force` the store may keep statistics it finds usable, because
     /// refreshing those of a large store takes far longer than a small rebuild.
-    /// It cannot tell every stale one, so a large or a resumed rebuild forces it.
+    /// It cannot tell every stale one, so a large rebuild forces it, and so does the
+    /// last of those a restarted server resumes.
     ///
     /// On the source because it is the primary, which still answers part of a
     /// search when only Elasticsearch is a [`ReindexTarget`]. A source that
@@ -2367,9 +2369,8 @@ struct AutomaticTenantState {
     /// `type_requests`, instead of replacing it the way `context` is.
     owed_manifests: BTreeSet<String>,
     options: AutomaticRunOptions,
-    /// Whether a restarted server resumes any of the work merged so far
-    /// ([`DeferredReindexContext::resumed`]).
-    resumed: bool,
+    /// One entry per manifest merged so far that a restarted server resumes.
+    resumed: Vec<ResumedRebuilds>,
     waiting_for_generation: bool,
     /// Where to clear the "still owes a rebuild" marker once a generation
     /// finishes (#1125).
@@ -2414,7 +2415,7 @@ impl AutomaticTenantState {
             }
         }
         self.owe_manifest(context);
-        self.resumed |= context.resumed;
+        self.resumed.extend(context.resumed.clone());
     }
 
     fn queued_resources(&self) -> usize {
@@ -2523,6 +2524,8 @@ struct AutomaticReindexCoordinator {
     limits: OnceLock<AutomaticReindexLimits>,
     tenants: AsyncMutex<HashMap<String, AutomaticTenantState>>,
     tenant_changed: tokio::sync::Notify,
+    /// Held while the planner statistics are refreshed.
+    statistics: AsyncMutex<()>,
     #[cfg(test)]
     terminal_barrier: AsyncMutex<Option<Arc<AutomaticTerminalBarrier>>>,
 }
@@ -2926,17 +2929,20 @@ impl ReindexOperation {
         request: ReindexRequest,
         agent: Option<String>,
     ) -> Result<(String, oneshot::Receiver<()>), ReindexError> {
-        self.start_checkpointed(tenant, request, agent, None).await
+        self.start_checkpointed(tenant, request, agent, None, true)
+            .await
     }
 
     /// [`Self::start_tracked`] for a run that stores its progress, and may
-    /// continue an earlier run's (#4342). Only automatic generations do.
+    /// continue an earlier run's (#4342). Only automatic generations do, and
+    /// their driver refreshes the planner statistics itself.
     async fn start_checkpointed(
         &self,
         tenant: TenantContext,
         request: ReindexRequest,
         agent: Option<String>,
         checkpoint: Option<CheckpointPlan>,
+        refresh_statistics: bool,
     ) -> Result<(String, oneshot::Receiver<()>), ReindexError> {
         let mut request = request;
         request.validate_with_bulk_index_rebuild_since(self.bulk_index_rebuild_since)?;
@@ -3043,6 +3049,7 @@ impl ReindexOperation {
                 checkpoint,
                 checkpoint_interval,
                 checkpoints,
+                refresh_statistics,
             ))
             .catch_unwind()
             .await;
@@ -3551,6 +3558,20 @@ impl AutomaticReindexCoordinator {
         tokio::spawn(self.run_tenant(op, tenant, tenant_id, limits, resident_permit));
     }
 
+    /// Refreshes the planner statistics after a tenant's work. Without `force`
+    /// not next to another refresh, which covers the same tables.
+    async fn refresh_statistics(&self, source: &dyn ReindexSource, force: bool) {
+        let _refreshing = if force {
+            self.statistics.lock().await
+        } else {
+            let Ok(free) = self.statistics.try_lock() else {
+                return;
+            };
+            free
+        };
+        source.refresh_planner_statistics(force).await;
+    }
+
     /// Waits until fewer than [`MAX_QUEUED_RESOURCES`] named resources are
     /// queued over all tenants.
     async fn wait_for_room(&self) {
@@ -3578,10 +3599,10 @@ impl AutomaticReindexCoordinator {
         tenant: TenantContext,
         tenant_id: String,
         limits: AutomaticReindexLimits,
-        _resident_permit: tokio::sync::OwnedSemaphorePermit,
+        resident_permit: tokio::sync::OwnedSemaphorePermit,
     ) {
-        // A generation that did not refresh the planner statistics for certain.
-        let mut rebuilt_little = false;
+        let mut resident_permit = Some(resident_permit);
+        let mut rebuilt_much = false;
         loop {
             // Read before the requests are taken: it decides which of them the
             // generation takes. `plan_checkpoint` has the last word.
@@ -3736,7 +3757,13 @@ impl AutomaticReindexCoordinator {
                 _ => None,
             };
             let mut started = op
-                .start_checkpointed(tenant.clone(), scope.request(options), None, checkpoint)
+                .start_checkpointed(
+                    tenant.clone(),
+                    scope.request(options),
+                    None,
+                    checkpoint,
+                    false,
+                )
                 .await;
             // A source without a time index (S3) refuses a floor (#945 L3):
             // the generation then walks its types whole, as it did before
@@ -3766,6 +3793,7 @@ impl AutomaticReindexCoordinator {
                         scope.unbounded().request(options),
                         None,
                         checkpoint,
+                        false,
                     )
                     .await;
             }
@@ -3902,27 +3930,31 @@ impl AutomaticReindexCoordinator {
                 ) {
                     state.owed_manifests.retain(|id| !worked.contains(id));
                 }
-                let resumed = state.resumed;
                 if state.type_requests.is_empty() && state.resource_requests.is_empty() {
-                    tenants.remove(&tenant_id);
-                    (false, resumed)
+                    let state = tenants.remove(&tenant_id);
+                    (false, state.map(|state| state.resumed).unwrap_or_default())
                 } else {
-                    (true, resumed)
+                    (true, Vec::new())
                 }
             };
             self.tenant_changed.notify_waiters();
 
-            // Once for all the small generations, and before the last markers go,
-            // so a restart in between repeats it. The run of a large one did it.
-            rebuilt_little |= match &scope {
-                GenerationScope::Resources(_) => true,
-                GenerationScope::Types { since, .. } => job_id
-                    .as_ref()
-                    .and_then(|id| op.jobs.read().get(id).map(|p| p.processed_resources))
-                    .is_some_and(|processed| rebuilds_little(*since, processed)),
-            };
-            if !continue_driver && rebuilt_little {
-                op.source.refresh_planner_statistics(resumed).await;
+            if let (GenerationScope::Types { since, .. }, Some(id)) = (&scope, &job_id) {
+                rebuilt_much |= op
+                    .jobs
+                    .read()
+                    .get(id)
+                    .is_some_and(|job| !rebuilds_little(*since, job.processed_resources));
+            }
+            // Once for all the generations, and before the last markers go, so a
+            // restart in between repeats it. Resumed work leaves the forced one
+            // to the last tenant that has any, whose markers then still say so.
+            if !continue_driver {
+                // Another tenant does not have to wait for it.
+                resident_permit.take();
+                let last_resumed = resumed.iter().filter(|all| all.finish_one()).count() > 0;
+                let force = last_resumed || (rebuilt_much && resumed.is_empty());
+                self.refresh_statistics(op.source.as_ref(), force).await;
             }
 
             // The rebuild these manifests owed has run — cleanly, or with
@@ -5891,6 +5923,7 @@ async fn run_reindex(
     checkpoint: Option<CheckpointPlan>,
     checkpoint_interval: Duration,
     checkpoints: Option<Arc<dyn DeferredReindexLedger>>,
+    refresh_statistics: bool,
 ) {
     let run_started = Instant::now();
     let perf_run = crate::perf::enabled().then(|| (Instant::now(), crate::perf::snapshot()));
@@ -6680,7 +6713,7 @@ async fn run_reindex(
         OUTCOME_COMPLETED,
     );
 
-    if !request.clear_only && named_resources.is_none() {
+    if refresh_statistics && !request.clear_only && named_resources.is_none() {
         let processed = jobs
             .read()
             .get(&job_id)
@@ -8601,7 +8634,7 @@ mod tests {
             submission_id: Some("submission-1213".to_string()),
             manifest_id: Some(manifest_id.to_string()),
             ingested_since: None,
-            resumed: false,
+            resumed: None,
         }
     }
 

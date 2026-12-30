@@ -4298,15 +4298,21 @@ fn spawn_submit_workers(
                             pending,
                         )
                         .await;
+                    let (pending, empty): (Vec<_>, Vec<_>) = pending
+                        .into_iter()
+                        .partition(|manifest| !manifest.resource_types.is_empty());
+                    for manifest in &empty {
+                        helios_persistence::core::bulk_submit_worker::clear_empty_pending_reindex(
+                            jobs.as_ref(),
+                            manifest,
+                        )
+                        .await;
+                    }
+                    let resumed =
+                        helios_persistence::core::bulk_submit_worker::ResumedRebuilds::new(
+                            pending.len(),
+                        );
                     for manifest in pending {
-                        if manifest.resource_types.is_empty() {
-                            helios_persistence::core::bulk_submit_worker::clear_empty_pending_reindex(
-                                jobs.as_ref(),
-                                &manifest,
-                            )
-                            .await;
-                            continue;
-                        }
                         hook.wait_for_room().await;
                         helios_persistence::core::fire_deferred_reindex(
                             jobs.as_ref(),
@@ -4317,7 +4323,7 @@ fn spawn_submit_workers(
                             manifest.resource_types,
                             manifest.added_at,
                             reindex_scoping,
-                            true,
+                            Some(&resumed),
                         )
                         .await;
                     }

@@ -2672,6 +2672,15 @@ mod postgres_integration {
     }
 
     #[tokio::test]
+    async fn postgres_a_start_forces_the_statistics_once() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        super::resume_interrupted::assert_a_start_forces_the_statistics_once(backend, registries)
+            .await;
+    }
+
+    #[tokio::test]
     async fn postgres_expired_submission_waits_for_its_owed_rebuild() {
         let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
         let backend = create_backend().await;

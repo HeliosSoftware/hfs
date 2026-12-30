@@ -6101,6 +6101,14 @@ async fn sqlite_reindex_checkpoint_of_a_finished_rebuild_only_clears_the_marker(
 }
 
 #[tokio::test]
+async fn sqlite_a_start_forces_the_statistics_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(create_file_backend(&dir));
+    let registries = backend.tenant_registries().clone();
+    resume_interrupted::assert_a_start_forces_the_statistics_once(backend, registries).await;
+}
+
+#[tokio::test]
 async fn sqlite_expired_submission_waits_for_its_owed_rebuild() {
     let dir = tempfile::tempdir().unwrap();
     let backend = create_file_backend(&dir);
