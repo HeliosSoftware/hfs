@@ -6073,17 +6073,23 @@ async fn run_reindex(
     let resource_types = match (&named_resources, request.resource_types.clone()) {
         (Some(named), _) => named.keys().cloned().collect(),
         (None, Some(types)) => types,
-        (None, None) => match source.list_resource_types(&tenant).await {
-            Ok(types) => types,
-            Err(e) => {
-                mark_failed(
-                    &jobs,
-                    &job_id,
-                    format!("Failed to list resource types: {e}"),
-                );
-                return;
+        (None, None) => {
+            match retry_transient_read(source.list_resource_types(&tenant).await, || {
+                source.list_resource_types(&tenant)
+            })
+            .await
+            {
+                Ok(types) => types,
+                Err(e) => {
+                    mark_failed(
+                        &jobs,
+                        &job_id,
+                        format!("Failed to list resource types: {e}"),
+                    );
+                    return;
+                }
             }
-        },
+        }
     };
 
     // A clear-only run pages no type.
@@ -6144,7 +6150,7 @@ async fn run_reindex(
     // and the status shows the total growing as they land.
     let mut total_resources: u64 = 0;
     let mut type_totals: HashMap<String, u64> = HashMap::new();
-    // Whether the total is the source's estimate and not a count. An estimate
+    // Whether the total is the source's estimate, or unknown, and not a count. An estimate
     // gives way to what the run processed when the run completes (see the end
     // of this function).
     let mut total_is_estimated = false;
@@ -6187,8 +6193,20 @@ async fn run_reindex(
                             }
                         }
                     }
-                    let count = source.count_resources(&tenant, &resource_type).await;
-                    (resource_type, count.map(|count| (count, false)))
+                    match source.count_resources(&tenant, &resource_type).await {
+                        // Only the progress needs it.
+                        Err(e) if is_transient_error(&e) => {
+                            tracing::warn!(
+                                tenant = %tenant.tenant_id(),
+                                job_id = %job_id,
+                                resource_type = %resource_type,
+                                error = %e,
+                                "count_resources failed; continuing with unknown type total"
+                            );
+                            (resource_type, Ok((0, true)))
+                        }
+                        count => (resource_type, count.map(|count| (count, false))),
+                    }
                 }
             })
             .buffer_unordered(COUNT_CONCURRENCY);
@@ -7211,9 +7229,11 @@ mod tests {
                 .unwrap_or(CountBehavior::Clean)
             {
                 CountBehavior::Clean => Ok(1),
-                CountBehavior::Fail => Err(crate::error::BackendError::Unavailable {
+                // Permanent: a transient one does not fail the run.
+                CountBehavior::Fail => Err(crate::error::BackendError::Internal {
                     backend_name: "controlled".into(),
                     message: "injected count failure".into(),
+                    source: None,
                 }
                 .into()),
                 CountBehavior::Panic => panic!("injected count panic"),
@@ -14636,6 +14656,9 @@ mod tests {
         /// When `true`, `estimate_resources` returns an error (e.g. a
         /// statement timeout on the planner probe).
         fail_estimate: bool,
+        /// How many more listings of the types and counts fail, transiently.
+        failing_lists: Arc<std::sync::atomic::AtomicUsize>,
+        failing_counts: Arc<std::sync::atomic::AtomicUsize>,
         /// How many page fetches succeed before every later one fails.
         fail_after_pages: Option<usize>,
         pages_served: Arc<std::sync::atomic::AtomicUsize>,
@@ -14671,8 +14694,24 @@ mod tests {
                 estimate_calls: Arc::default(),
                 estimate,
                 fail_estimate,
+                failing_lists: Arc::default(),
+                failing_counts: Arc::default(),
                 fail_after_pages,
                 pages_served: Arc::default(),
+            })
+        }
+
+        fn fail_transiently(left: &std::sync::atomic::AtomicUsize) -> StorageResult<()> {
+            left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .map_or(Ok(()), |_| {
+                Err(crate::error::StorageError::Backend(
+                    crate::error::BackendError::Unavailable {
+                        backend_name: "test".to_string(),
+                        message: "no primary".to_string(),
+                    },
+                ))
             })
         }
 
@@ -14688,6 +14727,7 @@ mod tests {
     #[async_trait]
     impl ReindexSource for CountingSource {
         async fn list_resource_types(&self, tenant: &TenantContext) -> StorageResult<Vec<String>> {
+            Self::fail_transiently(&self.failing_lists)?;
             self.inner.list_resource_types(tenant).await
         }
 
@@ -14697,6 +14737,7 @@ mod tests {
             resource_type: &str,
         ) -> StorageResult<u64> {
             self.count_calls.fetch_add(1, Ordering::SeqCst);
+            Self::fail_transiently(&self.failing_counts)?;
             self.inner.count_resources(tenant, resource_type).await
         }
 
@@ -14753,6 +14794,8 @@ mod tests {
                 estimate_calls: self.estimate_calls.clone(),
                 estimate: self.estimate,
                 fail_estimate: self.fail_estimate,
+                failing_lists: self.failing_lists.clone(),
+                failing_counts: self.failing_counts.clone(),
                 fail_after_pages: self.fail_after_pages,
                 pages_served: self.pages_served.clone(),
             }))
@@ -14942,6 +14985,23 @@ mod tests {
         assert_eq!(done.processed_resources, 3);
         assert_eq!(source.estimate_calls(), 1);
         assert_eq!(source.count_calls(), 1);
+    }
+
+    /// A store without a primary for a moment must not end the run before its
+    /// first page (#4342).
+    #[tokio::test]
+    async fn a_run_survives_transient_errors_before_its_first_page() {
+        let source = CountingSource::with_estimate(None);
+        source.failing_lists.store(1, Ordering::SeqCst);
+        source.failing_counts.store(usize::MAX, Ordering::SeqCst);
+        let op = estimated_operation(source.clone(), Arc::new(RecordingTarget::default()));
+        let job = op
+            .start(named_tenant("no-primary"), ReindexRequest::all(), None)
+            .await
+            .unwrap();
+        let done = await_finished(&op, &job).await;
+        assert_eq!(done.status, ReindexStatus::Completed, "{done:?}");
+        assert_eq!((done.processed_resources, done.total_resources), (10, 10));
     }
 
     #[tokio::test]

@@ -11754,7 +11754,7 @@ impl ReindexSource for MongoBackend {
                 doc! { "tenant_id": tenant.tenant_id().as_str(), "is_deleted": false },
             )
             .await
-            .map_err(|e| read_driver_error("Failed to list resource types", e))?;
+            .map_err(|e| reindex_read_error("Failed to list resource types", e))?;
 
         Ok(types
             .into_iter()

@@ -733,7 +733,7 @@ async fn mongodb_integration_reindex_source_reads_without_a_primary_are_retryabl
             backend.config().app_name_or_default(),
             doc! {
                 // `count_documents` is an aggregate.
-                "failCommands": ["find", "aggregate"],
+                "failCommands": ["find", "aggregate", "distinct"],
                 "namespace": format!("{}.resources", db.name()),
                 "errorCode": code,
             },
@@ -759,8 +759,10 @@ async fn mongodb_integration_reindex_source_reads_without_a_primary_are_retryabl
         let count = backend.count_resources(&tenant, "Observation").await;
         let count_since = since.count_resources(&tenant, "Observation").await;
         let count_range = range.count_resources(&tenant, "Observation").await;
+        let types = backend.list_resource_types(&tenant).await;
         failpoint.off_and_count().await;
         for (read, outcome) in [
+            ("types", types.map(|_| ())),
             ("start", start),
             ("resumed", resumed),
             ("by ids", by_ids),
