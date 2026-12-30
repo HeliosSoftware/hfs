@@ -13,7 +13,7 @@ use super::*;
 use crate::bulk_submit::FailPoint;
 use futures::{FutureExt, TryStreamExt};
 use helios_persistence::error::StorageResult;
-use helios_persistence::search::{ReindexPageStats, ReindexSource, ReindexTarget};
+use helios_persistence::search::{ReindexIdRange, ReindexPageStats, ReindexSource, ReindexTarget};
 use helios_persistence::types::StoredResource;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
@@ -713,6 +713,15 @@ async fn mongodb_integration_reindex_source_reads_without_a_primary_are_retryabl
         return;
     };
     let ids: Vec<String> = page.iter().map(|r| r.id().to_string()).collect();
+    let since = Arc::new(backend.clone())
+        .with_updated_since(chrono::Utc::now() - chrono::Duration::hours(1))
+        .expect("time-scoped view");
+    let range = Arc::new(backend.clone())
+        .with_id_range(ReindexIdRange {
+            start: Some("obs-10".to_string()),
+            end: None,
+        })
+        .expect("id-range view");
     let cursor = backend
         .fetch_resources_page(&tenant, "Observation", None, 10)
         .await
@@ -723,7 +732,8 @@ async fn mongodb_integration_reindex_source_reads_without_a_primary_are_retryabl
         let Some(failpoint) = FailPoint::enable(
             backend.config().app_name_or_default(),
             doc! {
-                "failCommands": ["find"],
+                // `count_documents` is an aggregate.
+                "failCommands": ["find", "aggregate"],
                 "namespace": format!("{}.resources", db.name()),
                 "errorCode": code,
             },
@@ -746,8 +756,18 @@ async fn mongodb_integration_reindex_source_reads_without_a_primary_are_retryabl
             .fetch_resources_by_ids(&tenant, "Observation", &ids)
             .await
             .map(|_| ());
+        let count = backend.count_resources(&tenant, "Observation").await;
+        let count_since = since.count_resources(&tenant, "Observation").await;
+        let count_range = range.count_resources(&tenant, "Observation").await;
         failpoint.off_and_count().await;
-        for (read, outcome) in [("start", start), ("resumed", resumed), ("by ids", by_ids)] {
+        for (read, outcome) in [
+            ("start", start),
+            ("resumed", resumed),
+            ("by ids", by_ids),
+            ("count", count.map(|_| ())),
+            ("count since", count_since.map(|_| ())),
+            ("count range", count_range.map(|_| ())),
+        ] {
             let unavailable = matches!(
                 outcome,
                 Err(StorageError::Backend(BackendError::Unavailable { .. }))

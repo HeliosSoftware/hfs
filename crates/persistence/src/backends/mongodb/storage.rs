@@ -3395,7 +3395,7 @@ impl ResourceStorage for MongoBackend {
         resources
             .count_documents(filter)
             .await
-            .or_query_error("Failed to count resources")
+            .map_err(|e| reindex_read_error("Failed to count resources", e))
     }
 
     async fn count_by_day(
@@ -11425,7 +11425,7 @@ impl MongoBackend {
         db.collection::<Document>(Self::RESOURCES_COLLECTION)
             .count_documents(filter)
             .await
-            .or_query_error("Failed to count resources")
+            .map_err(|e| reindex_read_error("Failed to count resources", e))
     }
 
     /// Live resources of `resource_type` stored at or after `since`
@@ -11448,7 +11448,7 @@ impl MongoBackend {
             .count_documents(filter)
             .hint(Hint::Name(RESOURCES_TYPE_SCAN_INDEX.to_string()))
             .await
-            .or_query_error("Failed to count resources")
+            .map_err(|e| reindex_read_error("Failed to count resources", e))
     }
 }
 
